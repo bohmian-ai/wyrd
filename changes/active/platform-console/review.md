@@ -219,3 +219,19 @@ Merged cleanly with `ee9979aaa6` and reverified `codegen:check`, `ui:check`,
 `ui:build:spa`, `fmt:check`, `check:deps`, `check:tenant-isolation`, clippy on
 touched crates, and `migrations_apply_and_are_idempotent`. Evidence is recorded
 in [TASK-029-confirmation.md](tasks/TASK-029-confirmation.md).
+
+## TASK-028 · Cleanup
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `6ede16f6ecb9072827e36bee423671b444e82fe1` (base
+`5d612893f3`, Round-1 `875761cec6`) after closing all five Round-1 findings
+(Finding 1 deletion anti-join scope reconciled in maintainer-approved PR `#274`
+`95d82d7e82`; Findings 2–5 fixed: reconciled Card files listed without 503,
+pending status preserved without `measuredAt`, **Open Card** link on Card
+items, and `upload_id` key preserving focus across refresh). Verified with
+`fmt:check`, `codegen:check`, `ui:check`, clippy on touched crates,
+`pg_hosted_files`, `pg_openapi_contract`, and filtered Usage Chromium cases.
+Merged cleanly with `8eaa353205` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, clippy on touched crates, and
+`pg_openapi_contract`. Evidence is recorded in
+[TASK-028-cleanup.md](tasks/TASK-028-cleanup.md).

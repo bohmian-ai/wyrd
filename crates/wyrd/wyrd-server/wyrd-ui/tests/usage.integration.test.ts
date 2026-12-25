@@ -5,10 +5,12 @@
  * administrator wrote three labels of 6 logical bytes through the SDK, with
  * pricing in effect this month and human members holding `usage:read` and
  * not, then runs this file with the `WYRD_UI_USAGE` fixture: the `available`
- * cases first and, after it makes the deployment's accounting unreadable, the
- * `unavailable` case. The `hosted` case reads a second deployment that sells
- * plans through a simulated billing authority with its own checkout page.
- * Nothing here replaces a server response.
+ * cases, the `cleanup` cases over a workspace holding 10 GiB of Files, the
+ * `measured` case once that storage is measured again, the `hosted` case on a
+ * second deployment selling plans through a simulated billing authority, and,
+ * after it makes the deployment's accounting unreadable, the `unavailable`
+ * case. Nothing here replaces a server response; one deletion's reply is
+ * dropped after the server has answered it.
  */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -27,13 +29,15 @@ type Fixture = {
   admin: Member;
   largeTenant: string;
   largeReader: Member;
+  storageTenant: string;
+  storageAdmin: Member;
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture | null;
-if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader) {
+if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader || !fixture.storageTenant || !fixture.storageAdmin) {
   throw new Error('WYRD_UI_USAGE fixture is missing required fields');
 }
-const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader } = fixture;
+const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader, storageTenant, storageAdmin } = fixture;
 const usagePage = (workspace: string) => `${origin}/t/${workspace}/settings/usage`;
 const widths = [1440, 1280, 820, 390];
 const timeout = 90_000;
@@ -288,6 +292,113 @@ test('available: bytes past 2^53 stay exact in the totals, the table and the exp
   expect(lines).toContain(`"${date}","custom_data","9007199254740993"`);
   expect(lines).toContain(`"${date}","traces","2"`);
   await settledReads(recorder, 0);
+  await page.context().close();
+}, timeout);
+
+/** Open Manage storage and wait for its first page. */
+async function manageStorage(page: Page): Promise<Locator> {
+  await pressWithKeyboard(page, region(page, 'Storage now').getByRole('button', { name: 'Manage storage' }), 'Enter');
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('table', { name: 'Stored objects' }).waitFor();
+  return dialog;
+}
+
+/** The product requests sent since the last reset, as `METHOD path`. */
+async function productReads(recorder: SpaRequestRecorder): Promise<string[]> {
+  await recorder.waitForSettled();
+  const sent = recorder.all().filter(({ category }) => category === 'product');
+  recorder.reset();
+  return sent.map(({ method, path }) => `${method} ${path.split('?')[0]}`);
+}
+
+const PENDING = 'Deleted · capacity refresh pending';
+const storageApi = `/v1/tenants/${storageTenant}/storage`;
+
+test('cleanup: a confirmed and an interrupted deletion free Files while capacity waits to be measured', async () => {
+  const { page, recorder } = await signedIn(storageAdmin, storageTenant);
+  await page.goto(usagePage(storageTenant));
+  const now = region(page, 'Storage now');
+  await now.getByText(/including 10\.0 GiB of standalone objects/).waitFor();
+  // Opening the page lists nothing.
+  await settledReads(recorder, 1, { cold: true, workspace: storageTenant });
+  const dialog = await manageStorage(page);
+  expect(await productReads(recorder)).toEqual([`GET ${storageApi}/objects`]);
+  const files = dialog.getByRole('button', { name: /^Delete sha256:/ });
+  expect(await files.count()).toBe(3);
+  const card = dialog.getByRole('row', { name: /Prompt\/storage-prompt@1\.0\.0/ });
+  await card.getByText('Deleted with its Card').waitFor();
+  expect(await card.getByRole('button').count()).toBe(0);
+  await capture(page, 'storage');
+
+  // Cancelling sends nothing. The confirmation names the exact File.
+  const small = dialog.getByRole('button', { name: /^Delete sha256:.*, 1\.0 GiB$/ });
+  await small.first().click();
+  await dialog.getByRole('heading', { name: 'Delete this File?' }).waitFor();
+  await dialog.getByText(/^Upload wyu_[0-9a-f-]{36}$/).waitFor();
+  await capture(page, 'storage-confirm');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(await productReads(recorder)).toEqual([]);
+
+  await small.first().click();
+  await dialog.getByRole('button', { name: 'Delete File' }).click();
+  await dialog.getByText('Deleted', { exact: true }).waitFor();
+  await dialog.getByText(PENDING).waitFor();
+  const [confirmed, ...others] = await productReads(recorder);
+  expect(others).toEqual([]);
+  expect(confirmed).toMatch(new RegExp(`^DELETE ${storageApi}/files/wyu_[0-9a-f-]{36}$`));
+
+  // The server deletes the File, but its answer never arrives.
+  expect(await small.count()).toBe(1);
+  await page.route(`**${storageApi}/files/*`, async (route) => {
+    expect((await route.fetch()).status()).toBe(204);
+    await route.abort('connectionreset');
+  }, { times: 1 });
+  await small.click();
+  await dialog.getByRole('button', { name: 'Delete File' }).click();
+  await dialog.getByText('Outcome unknown. Deleting again is safe.').waitFor();
+  expect(await dialog.getByText('Deleted', { exact: true }).count(), 'only the confirmed deletion reads as deleted').toBe(1);
+  await capture(page, 'storage-unknown');
+  await small.click();
+  await dialog.getByRole('button', { name: 'Delete File' }).click();
+  await expect.poll(() => dialog.getByText('Deleted', { exact: true }).count()).toBe(2);
+  expect(await dialog.getByText('Outcome unknown').count()).toBe(0);
+
+  // Reading again never lowers capacity before it is measured.
+  await dialog.getByRole('button', { name: 'Check again' }).click();
+  await recorder.waitForSettled();
+  await dialog.getByText(PENDING).waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'detached' });
+  await now.getByText(PENDING).waitFor();
+  await now.getByText(/including 10\.0 GiB of standalone objects/).waitFor();
+  await nothingIsClipped(page);
+  await page.context().close();
+}, timeout);
+
+test('cleanup: a usage-only member is refused the listing', async () => {
+  const { page } = await signedIn(reader);
+  await page.goto(usagePage(tenant));
+  await region(page, 'Storage now').getByRole('button', { name: 'Manage storage' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('alert').waitFor();
+  expect(await dialog.getByRole('table').count()).toBe(0);
+  expect(await dialog.getByText(/No stored objects/).count(), 'a refusal is not an empty list').toBe(0);
+  await page.context().close();
+}, timeout);
+
+test('measured: capacity falls by the deleted Files once measured, and nothing is pending', async () => {
+  const { page } = await signedIn(storageAdmin, storageTenant);
+  await page.goto(usagePage(storageTenant));
+  const now = region(page, 'Storage now');
+  await now.getByText(/including 8\.0 GiB of standalone objects/).waitFor();
+  const dialog = await manageStorage(page);
+  expect(await dialog.getByRole('button', { name: /^Delete sha256:/ }).count()).toBe(1);
+  expect(await page.getByText(PENDING).count()).toBe(0);
+
+  // A Card's object is freed at its Card, so its row opens that exact Card.
+  await dialog.getByRole('row', { name: /Prompt\/storage-prompt@1\.0\.0/ }).getByRole('link', { name: 'Open Card' }).click();
+  await page.waitForURL((url) => url.pathname === `/t/${storageTenant}/cards/detail` && url.searchParams.get('name') === 'storage-prompt');
+  await page.getByRole('heading', { name: 'storage-prompt' }).first().waitFor();
   await page.context().close();
 }, timeout);
 

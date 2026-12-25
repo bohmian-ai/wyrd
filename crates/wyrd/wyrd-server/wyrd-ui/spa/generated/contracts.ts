@@ -17057,6 +17057,136 @@ export interface StoredArtifactEntry {
 }
 
 /**
+ * One stored standalone object the caller may see.
+ */
+export type StoredObject = StoredObjectFile | StoredObjectCardFile | StoredObjectCardDefinition;
+
+/**
+ * A Card's stored definition, deleted only with that Card.
+ */
+export interface StoredObjectCardDefinition {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "card_definition";
+  /**
+   * The owning Card; `None` once it is no longer registered.
+   */
+  readonly owner?: CardRef | null;
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+}
+
+/**
+ * A file a Card declared, deleted only with that Card.
+ */
+export interface StoredObjectCardFile {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "card_file";
+  /**
+   * The owning Card; `None` once it is no longer registered.
+   */
+  readonly owner?: CardRef | null;
+  /**
+   * The path the file has inside its Card.
+   */
+  readonly path: string;
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+}
+
+/**
+ * A standalone verification File bound to no Card.
+ */
+export interface StoredObjectFile {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "file";
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * The content's SHA-256 as lowercase hex.
+   */
+  readonly sha256: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+  /**
+   * The id that deletes the File.
+   */
+  readonly upload_id: UploadId;
+}
+
+/**
+ * One page of the stored objects the caller may see, newest first.
+ *
+ * A page reads a bounded span of history, so it can hold fewer objects than
+ * its limit, or none, while `next_cursor` still names older ones.
+ */
+export interface StoredObjectPage {
+  /**
+   * Capacity measured at or before this instant may still count a deleted
+   * object: the latest deletion of an object the caller may see, among
+   * those since `searched_from`, plus the most a server's clock and the
+   * measuring clock can differ by. `None` when none was deleted.
+   */
+  readonly capacity_pending_until?: string | null;
+  /**
+   * Whether standalone Files are listed, which needs an explicit
+   * `storage:delete` grant.
+   */
+  readonly files_included: boolean;
+  /**
+   * The page's objects, newest first.
+   */
+  readonly items: readonly StoredObject[];
+  /**
+   * Continues with older objects; `None` once all of them were searched.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The page holds every visible object stored from this instant up to
+   * where the page began.
+   */
+  readonly searched_from: string;
+}
+
+/**
+ * Position and size of one stored-object page.
+ */
+export interface StoredObjectQuery {
+  /**
+   * The previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size from 1 to 100; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
  * Server-minted identity of one subscription change.
  *
  * Reserved before the billing authority is asked to charge, and reused by
@@ -18435,6 +18565,11 @@ export interface UpdateOperatorConnectionRequestSlack {
    */
   readonly workspace_id?: string | null;
 }
+
+/**
+ * Typed upload identifier displayed as `wyu_{uuid_v7}`.
+ */
+export type UploadId = string;
 
 /**
  * Accepted ingress of one source in one bucket.

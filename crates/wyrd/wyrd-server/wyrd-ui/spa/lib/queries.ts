@@ -112,6 +112,7 @@ import type {
   TraceSpanDetailResponse,
   TraceSpansPageResponse,
   TrustedIssuerPage,
+  StoredObjectPage,
   SubscriptionStatus,
   UsageQuery,
   UsageReport,
@@ -170,6 +171,7 @@ import {
   getTraceSpanDetail,
   getSubscription,
   getUsage,
+  listStoredObjects,
   listAnalyticsAssets,
   listBifrostTables,
   listDestinations,
@@ -442,6 +444,9 @@ export const queryKeys = {
   principalNames: (tenantKey: string, viewerId: string, ids: readonly string[]) =>
     ['tenant', tenantKey, viewerId, 'principals', 'names', ids] as const,
   // Home, Analytics, Dashboards, Bifrost, Cards, Short Links
+  /** Every cached month of one workspace's usage. */
+  usagePrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'usage'] as const,
+  storedObjects: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'storage', 'objects'] as const,
   subscription: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'subscription'] as const,
   usage: (tenantKey: string, viewerId: string, query: UsageQuery) => ['tenant', tenantKey, viewerId, 'usage', query] as const,
   homeSelection: (tenantKey: string, viewerId: string) =>
@@ -1474,6 +1479,18 @@ export function usageQueryOptions(tenantKey: string, viewerId: string, query: Us
     queryKey: queryKeys.usage(tenantKey, viewerId, query),
     queryFn: ({ signal }): Promise<UsageReport> => getUsage(tenantKey, query, signal),
     ...CACHE_TIERS.analytical,
+  });
+}
+
+/** The stored objects this member may see. Each opening reads them again, since any member may delete one. */
+export function storedObjectsQueryOptions(tenantKey: string, viewerId: string) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.storedObjects(tenantKey, viewerId),
+    queryFn: ({ pageParam, signal }): Promise<StoredObjectPage> => listStoredObjects(tenantKey, { cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    staleTime: 0,
+    gcTime: 0,
   });
 }
 

@@ -33,6 +33,7 @@ import { fmtBytes, fmtInstant, fmtNumber } from '@spa/lib/format';
 import type { UsageSearch } from '@spa/lib/investigation';
 import { problemGuidance, shownProblem } from '@spa/lib/problems';
 import { usageQueryOptions } from '@spa/lib/queries';
+import { ManageStorage } from './ManageStorage';
 import { SubscriptionSection } from './SubscriptionSection';
 import { useTenantSession } from './TenantLayout';
 
@@ -473,6 +474,7 @@ function Report({
             ) : (
               <p className={NOTE}>Not measured yet. Storage is measured hourly.</p>
             )}
+            <ManageStorage measuredAt={storage?.measured_at} />
           </Figure>
           <Figure title="Standalone storage time" provisional={accrued.provisional}>
             {accrued.complete ? (

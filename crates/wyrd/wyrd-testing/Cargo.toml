@@ -126,8 +126,10 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 serde_jcs = { workspace = true }
 serde_json = { workspace = true }
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true, features = ["postgres"] }
+tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -195,13 +197,11 @@ oauth2 = { workspace = true }
 rcgen = { workspace = true }
 regex = { workspace = true }
 schemars = { workspace = true }
-sha1 = { workspace = true }
 skald-agent = { workspace = true }
 skald-prompt = { workspace = true }
 skald-runtime = { workspace = true }
 skald-spec = { workspace = true }
 skald-tool = { workspace = true }
-tar = { workspace = true }
 temp-env = { workspace = true }
 wyrd-extract = { workspace = true }
 zip = { workspace = true }

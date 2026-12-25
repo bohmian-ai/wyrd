@@ -265,6 +265,12 @@ pub struct VerifyExecutionRow {
     /// Head commit SHA for pull-request reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// Provider host of the reviewed pull request, such as `github.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_host: Option<String>,
+    /// Stable provider id of the reviewed pull request's base repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_repository_id: Option<String>,
     /// Recorded review policy label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
@@ -593,6 +599,10 @@ pub struct ExecutionReviewAssociationResponse {
     pub execution_id: String,
     /// Repository Card name or identifier.
     pub repository: String,
+    /// Provider host of the reviewed pull request, such as `github.com`.
+    pub host: String,
+    /// Stable provider id of the pull request's base repository.
+    pub repository_id: String,
     /// Pinned pull-request review generation.
     pub generation: String,
     /// Pull request number when recorded.

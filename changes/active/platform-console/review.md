@@ -174,3 +174,19 @@ journey, shutdown byte-counter fix, `docs:check`, and TS SDK checks). Merged
 cleanly with `b79771f7f6` and reverified `codegen:check`, `ui:check`,
 `ui:build:spa`, `fmt:check`, `docs:check`, and clippy on touched crates.
 Evidence is recorded in [TASK-024-capture.md](tasks/TASK-024-capture.md).
+
+## TASK-018 · Reviews
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `747ed8d97b6cd72692433d4ce4093e1e4a0a5337` (base
+`e08e54fa16`, Round-1 `3efb0a64b0`, Round-2 `e7eb130954`) after closing all
+Round-1 and Round-2 findings (latest refresh cursor/selection reset,
+Integrations/Declare directory cache invalidation, member-51 `execution_id`
+page lookup, cross-version preview proof across `1.1.0`/`1.2.0`, and two-size
+1-vs-50 `StatementCapture` cardinality assertions). Verified with `pg_github_`
+(73), `verify_`, `pg_openapi_contract`, `http::spa` (5), `codegen:check`,
+`ui:check`, `fmt:check`, `docs:check`, clippy on touched crates, and filtered
+Board UI (`Repositories|Reviews`, 7/7). Merged cleanly with `95d82d7e82` and
+reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
+`docs:check`, and clippy on touched crates. Evidence is recorded in
+[TASK-018-reviews.md](tasks/TASK-018-reviews.md).

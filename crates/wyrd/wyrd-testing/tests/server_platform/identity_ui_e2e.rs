@@ -145,6 +145,13 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Gateway capture records exactly the chosen content of later calls",
     "Gateway pages at every width and theme",
     "Gateway deployments and negotiated prices",
+    "Repositories connect through GitHub to a declared Card",
+    "Reviews page the latest and a pinned set of Verifiers",
+    "Reviews open a pinned report and return to the latest",
+    "Reviews keep completed reports, feedback and Verify in agreement",
+    "Reviews open from Verify and an execution at the admitting set",
+    "Reviews deny a Repository outside the reader's scope",
+    "Reviews follow a newer review under another policy version",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.
@@ -279,11 +286,18 @@ pub(crate) struct UiVitestRequest<'a> {
 /// # Panics
 /// Panics when no port can be bound.
 fn free_port() -> u16 {
+    free_addr().port()
+}
+
+/// An unused loopback address.
+///
+/// # Panics
+/// Panics when no port can be bound.
+pub(crate) fn free_addr() -> std::net::SocketAddr {
     TcpListener::bind("127.0.0.1:0")
         .expect("loopback port binds")
         .local_addr()
         .expect("bound port has an address")
-        .port()
 }
 
 /// The UI directory.
@@ -2642,15 +2656,41 @@ async fn board_ui_journey() {
         });
         board_fixture["runnerEvidence"] = runner_evidence;
 
+        // The GitHub user and installation `board-b` connects in its journey.
+        github_app.add_installation(202, &[(5252, "beta/storefront"), (5353, "beta/payments")]);
+        github_app.add_user("beta-owner", &[202]);
+        github_app.sign_in("beta-owner");
+        github_app.install_target(202);
+        let reviews = if selected_board
+            .iter()
+            .any(|case| case.starts_with("Reviews "))
+        {
+            let reviews = Box::pin(super::board_reviews::BoardReviews::start()).await;
+            board_fixture["reviews"] = reviews.fixture().clone();
+            Some(reviews)
+        } else {
+            None
+        };
+        let mut origins = vec![account_origin.as_str()];
+        origins.extend(
+            reviews
+                .as_ref()
+                .map(super::board_reviews::BoardReviews::origin),
+        );
+
         let exact = exact_case_filter(&selected_board);
-        run_ui_vitest(UiVitestRequest {
+        let outcome = run_ui_vitest(UiVitestRequest {
             suite: ActiveUiSuite::Board,
-            verify_origins: &[&account_origin],
+            verify_origins: &origins,
             fixture: board_fixture,
             filter: Some(&exact),
             required_cases: &selected_board,
         })
-        .await
+        .await;
+        if let Some(reviews) = reviews {
+            reviews.shutdown().await;
+        }
+        outcome
     };
     gate_task.abort();
     srv.shutdown().await.expect("account server shuts down");

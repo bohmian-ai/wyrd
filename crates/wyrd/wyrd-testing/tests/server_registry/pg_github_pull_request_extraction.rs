@@ -8,20 +8,16 @@
 //! is commit `c…` holding the user module and handler; pull request 7 changes
 //! the handler at head `a…` and again at head `b…`.
 
-use std::io::Write as _;
-
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use serde_json::{Value, json};
-use sha1::{Digest as _, Sha1};
 use uuid::Uuid;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_loader::{build_declaration_input, load};
 use wyrd_runtime::Permission;
-use wyrd_testing::github::{GithubAppMock, PullRequest};
+pub(super) use wyrd_testing::github::sha;
+use wyrd_testing::github::{GithubAppMock, PullRequest, blob, tarball};
 use wyrd_testing::server::ScribeReservation;
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
@@ -72,40 +68,6 @@ pub(super) const PATCH_A: &str = "@@ -1,3 +1,3 @@\n import { lookupUser } from \
 const PATCH_AB: &str = "@@ -1,3 +1,3 @@\n import { lookupUser } from \"./user\";\n \n-export const handle = (id: string) => lookupUser(id.trim());\n+export const handle = (id: string) => lookupUser(id.trim().toLowerCase());";
 /// `main` to head `b…`.
 pub(super) const PATCH_B: &str = "@@ -1,3 +1,3 @@\n import { lookupUser } from \"./user\";\n \n-export const handle = (id: string) => lookupUser(id);\n+export const handle = (id: string) => lookupUser(id.trim().toLowerCase());";
-
-/// Forty copies of `ch`, a commit or tree id.
-pub(super) fn sha(ch: char) -> String {
-    ch.to_string().repeat(40)
-}
-
-/// Git blob id of `bytes`.
-pub(super) fn blob(bytes: &[u8]) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(format!("blob {}\0", bytes.len()).as_bytes());
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-/// Gzipped tarball of `files` under GitHub's single top-level directory.
-///
-/// # Panics
-/// Panics if building or compressing the archive fails.
-pub(super) fn tarball(files: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut builder = tar::Builder::new(Vec::new());
-    for (path, bytes) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, format!("acme-policy-ccccccc/{path}"), *bytes)
-            .expect("entry");
-    }
-    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-    gz.write_all(&builder.into_inner().expect("tar"))
-        .expect("gzip");
-    gz.finish().expect("gzip finish")
-}
 
 /// The files of a tree holding every `(path, text)` of `helpers` and the
 /// handler `handler`.
@@ -288,52 +250,18 @@ impl Deployment {
 
     /// Serve `acme/policy` with `main` at commit `c…` (tree `7…`).
     fn serve_main(&self) {
-        let files = [("src/user.ts", USER), ("src/handler.ts", HANDLER)];
-        self.json(
-            "",
-            &json!({"id": REPOSITORY, "full_name": "acme/policy", "default_branch": "main", "private": true}),
-        );
-        self.json(
-            "/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=1",
-            &json!([]),
-        );
-        self.json(
-            "/branches/main",
-            &json!({"name": "main", "commit": {"sha": sha('c'), "commit": {
-                "tree": {"sha": sha('7')}, "committer": {"date": "2026-02-01T12:00:00Z"}}}}),
-        );
-        self.commit(&sha('c'), &sha('7'), &files);
-        self.mock.serve_repository(
+        self.mock.serve_default_branch(
             REPOSITORY,
-            &format!("/tarball/{}", sha('c')),
-            StatusCode::OK,
-            tarball(&files),
+            "acme/policy",
+            &sha('c'),
+            &sha('7'),
+            &[("src/user.ts", USER), ("src/handler.ts", HANDLER)],
         );
     }
 
-    /// Serve `commit` with root `tree` holding the user module and
-    /// `handler`, its recursive listing and every blob.
+    /// Serve `commit` with root `tree` holding `files`.
     fn commit(&self, commit: &str, tree: &str, files: &[(&str, &[u8])]) {
-        self.json(
-            &format!("/git/commits/{commit}"),
-            &json!({"sha": commit, "tree": {"sha": tree}, "committer": {"date": "2026-03-01T00:00:00Z"}}),
-        );
-        let entries: Vec<_> = files
-            .iter()
-            .map(|(path, bytes)| {
-                self.mock.serve_repository(
-                    REPOSITORY,
-                    &format!("/git/blobs/{}", blob(bytes)),
-                    StatusCode::OK,
-                    bytes.to_vec(),
-                );
-                json!({"path": path, "mode": "100644", "type": "blob", "sha": blob(bytes), "size": bytes.len()})
-            })
-            .collect();
-        self.json(
-            &format!("/git/trees/{tree}?recursive=1"),
-            &json!({"sha": tree, "truncated": false, "tree": entries}),
-        );
+        self.mock.serve_commit(REPOSITORY, commit, tree, files);
     }
 
     /// Serve head `head` (tree `tree`) whose handler is `handler`.
@@ -355,24 +283,18 @@ impl Deployment {
         handler: &[u8],
         patch: &str,
     ) {
-        self.json(
-            &format!("/compare/{base}...{head}"),
-            &json!({"status": "ahead", "base_commit": {"sha": base},
-                    "merge_base_commit": {"sha": merge_base},
-                    "commits": [{"sha": head}],
-                    "files": [{"filename": "src/handler.ts", "status": "modified",
-                               "sha": blob(handler), "patch": patch}]}),
+        self.mock.serve_comparison(
+            REPOSITORY,
+            [base, head],
+            merge_base,
+            ("src/handler.ts", handler),
+            patch,
         );
     }
 
     /// Serve `value` at `path` below the repository.
     fn json(&self, path: &str, value: &Value) {
-        self.mock.serve_repository(
-            REPOSITORY,
-            path,
-            StatusCode::OK,
-            value.to_string().into_bytes(),
-        );
+        self.mock.serve_json(REPOSITORY, path, value);
     }
 
     /// Point PR [`PR`] at `head`, deliver `action`, and return the

@@ -76,6 +76,7 @@ import type {
   ExecutionReviewAssociationResponse,
   ExperimentSpec,
   Finding,
+  FindingFeedback,
   FindingFeedbackPage,
   FindingFeedbackQuery,
   GatewayControlsView,
@@ -93,6 +94,8 @@ import type {
   GatewayUsageSummaryResponse,
   GatewayViewQuery,
   GetCardResponse,
+  GithubConnectionView,
+  GithubConnectResponse,
   HomeServicesRequest,
   HomeServicesResponse,
   HumanConnectionsResponse,
@@ -105,6 +108,8 @@ import type {
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
   LoginInitResponse,
   LoginMethodsQuery,
   LoginMethodsResponse,
@@ -178,6 +183,8 @@ import type {
   Publication,
   PublicationPage,
   PublicationSelector,
+  PullRequestReviewMembersRequest,
+  PullRequestReviewMembersResponse,
   PutRoleRequest,
   PutTableExpirationRequest,
   PutTenantResourcesRequest,
@@ -198,6 +205,9 @@ import type {
   RoleView,
   RumExplorer,
   RumExplorerQuery,
+  SaveFindingFeedbackRequest,
+  SearchPullRequestReviewsRequest,
+  SearchPullRequestReviewsResponse,
   SelectAnalyticsHomeRequest,
   ServiceSpec,
   SetPlatformPasswordRequest,
@@ -1006,6 +1016,99 @@ export async function getExecutionFeedback(
   );
   if (!Array.isArray(raw.others)) malformed(200);
   return raw as unknown as FindingFeedbackPage;
+}
+
+/** `PUT /v1/tenants/{tenantKey}/verification/executions/{executionId}/feedback` (200): the caller's own assessment. */
+export async function putExecutionFeedback(
+  tenantKey: string,
+  executionId: string,
+  body: SaveFindingFeedbackRequest,
+): Promise<FindingFeedback> {
+  const raw = expectObject(
+    await sendSameOrigin(
+      'PUT',
+      tenantApi(tenantKey, `/verification/executions/${encodeURIComponent(executionId)}/feedback`),
+      200,
+      { body },
+    ),
+    200,
+  );
+  if (typeof raw.revision !== 'number') malformed(200);
+  return raw as unknown as FindingFeedback;
+}
+
+/** `POST /v1/tenants/{tenantKey}/verification/reviews/search` (200): one page of pull request reviews, newest first. */
+export async function postReviewSearch(
+  tenantKey: string,
+  body: SearchPullRequestReviewsRequest,
+  signal?: AbortSignal,
+): Promise<SearchPullRequestReviewsResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/verification/reviews/search'), 200, { body, signal }),
+    200,
+  );
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchPullRequestReviewsResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/verification/reviews/members` (200): one page of one exact review's Verifiers. */
+export async function postReviewMembers(
+  tenantKey: string,
+  body: PullRequestReviewMembersRequest,
+  signal?: AbortSignal,
+): Promise<PullRequestReviewMembersResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/verification/reviews/members'), 200, { body, signal }),
+    200,
+  );
+  if (!isRecord(raw.review) || !Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as PullRequestReviewMembersResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/integrations/github` (200). */
+export async function getGithubConnection(tenantKey: string, signal?: AbortSignal): Promise<GithubConnectionView> {
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, '/integrations/github'), 200, { signal }),
+    200,
+  );
+  if (typeof raw.state !== 'string' || !isRecord(raw.app) || !Array.isArray(raw.repositories)) malformed(200);
+  return raw as unknown as GithubConnectionView;
+}
+
+/** `POST /v1/tenants/{tenantKey}/integrations/github/connect` (201): where GitHub continues the installation. */
+export async function postGithubConnect(tenantKey: string): Promise<GithubConnectResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/integrations/github/connect'), 201, { body: {} }), 201);
+  if (typeof raw.authorization_url !== 'string' || !URL.canParse(raw.authorization_url)) malformed(201);
+  return raw as unknown as GithubConnectResponse;
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/integrations/github` (200): releases the installation and answers with the connection left. */
+export async function deleteGithubConnection(tenantKey: string): Promise<GithubConnectionView> {
+  const raw = expectObject(await sendSameOrigin('DELETE', tenantApi(tenantKey, '/integrations/github'), 200), 200);
+  if (typeof raw.state !== 'string') malformed(200);
+  return raw as unknown as GithubConnectionView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/cards/repositories` (200): declared and reachable repositories with their readiness. */
+export async function listRepositories(
+  tenantKey: string,
+  query: ListRepositoriesRequest,
+  signal?: AbortSignal,
+): Promise<ListRepositoriesResponse> {
+  const qs = encodeQuery([
+    ['query', query.query],
+    ['show', query.show],
+    ['repository_id', query.repository_id],
+    ['reachable', query.reachable],
+    ['limit', query.limit],
+    ['cursor', query.cursor],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/cards/repositories${qs}`), 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw.items) || typeof raw.total !== 'number') malformed(200);
+  return raw as unknown as ListRepositoriesResponse;
 }
 
 /** `GET /v1/tenants/{tenantKey}/verification/executions/{executionId}/publications/{stepId}/{name}/text` (200). */

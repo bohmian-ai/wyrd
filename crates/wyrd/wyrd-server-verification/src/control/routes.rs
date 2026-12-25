@@ -26,6 +26,10 @@ use wyrd_spec::verification::execution::{
 use wyrd_spec::verification::feedback::{
     FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery, SaveFindingFeedbackRequest,
 };
+use wyrd_spec::verification::review::{
+    PullRequestReviewMembersRequest, PullRequestReviewMembersResponse,
+    SearchPullRequestReviewsRequest, SearchPullRequestReviewsResponse,
+};
 use wyrd_spec::verification::search::{
     ExecutionDriftHistoryResponse, ExecutionDriftQuery, ExecutionGroupMemberPage,
     ExecutionGroupMembersQuery, ExecutionInputSlotResponse, ExecutionInspectionQuery,
@@ -56,6 +60,8 @@ pub fn verification_router(state: VerificationState) -> OpenApiRouter<()> {
         .routes(routes!(verify_search))
         .routes(routes!(verify_summary))
         .routes(routes!(verify_values))
+        .routes(routes!(search_reviews))
+        .routes(routes!(review_members))
         .routes(routes!(evidence))
         .routes(routes!(publish_evidence))
         .routes(routes!(execute))
@@ -1223,6 +1229,71 @@ async fn get_execution_drift(
     Ok(Json(
         VerifySearch::new(&state, &caller)
             .execution_drift(execution_id, &query)
+            .await?,
+    ))
+}
+
+/// List retained pull request reviews, newest first: one row per review, also
+/// when two reviews share a head commit.
+///
+/// # Errors
+/// Returns validation, authorization, or Bifrost query errors.
+#[utoipa::path(
+    post,
+    path = "/verification/reviews/search",
+    request_body = SearchPullRequestReviewsRequest,
+    responses(
+        (status = 200, description = "Page of the reviews whose Repository executions the caller may read", body = SearchPullRequestReviewsResponse),
+        (status = 400, description = "Invalid range, page size or cursor (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
+    ),
+    tag = "Verification"
+)]
+#[tracing::instrument(
+    skip(state, caller, request),
+    fields(operation = "verification.reviews.search")
+)]
+async fn search_reviews(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<SearchPullRequestReviewsRequest>, JsonRejection>,
+) -> Result<Json<SearchPullRequestReviewsResponse>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|err| body_rejection(&err))?;
+    Ok(Json(
+        VerifySearch::new(&state, &caller).reviews(&request).await?,
+    ))
+}
+
+/// Page the Verifiers of one exact review with each one's recorded execution
+/// and failed requirements.
+///
+/// # Errors
+/// Returns validation, authorization, not-found, or Bifrost query errors.
+#[utoipa::path(
+    post,
+    path = "/verification/reviews/members",
+    request_body = PullRequestReviewMembersRequest,
+    responses(
+        (status = 200, description = "Page of members; a failed execution or judgment read carries its own problem", body = PullRequestReviewMembersResponse),
+        (status = 400, description = "Invalid page size or cursor (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
+        (status = 404, description = "No such review is readable by the caller (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
+    ),
+    tag = "Verification"
+)]
+#[tracing::instrument(
+    skip(state, caller, request),
+    fields(operation = "verification.reviews.members")
+)]
+async fn review_members(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<PullRequestReviewMembersRequest>, JsonRejection>,
+) -> Result<Json<PullRequestReviewMembersResponse>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|err| body_rejection(&err))?;
+    Ok(Json(
+        VerifySearch::new(&state, &caller)
+            .review_members(&request)
             .await?,
     ))
 }

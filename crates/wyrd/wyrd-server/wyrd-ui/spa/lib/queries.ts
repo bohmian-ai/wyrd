@@ -324,6 +324,8 @@ export const queryKeys = {
   /** What was sent through destinations: latest outcomes, history pages, one delivery, or test sends. */
   deliveries: (tenantKey: string, viewerId: string, read: 'latest' | 'history' | 'one' | 'tests', selection: unknown) =>
     ['tenant', tenantKey, viewerId, 'deliveries', read, selection] as const,
+  /** Every cached page of test sends. */
+  testSendsPrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'deliveries', 'tests'] as const,
   /** Every cached page of table expirations. */
   tableExpirationsPrefix: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'expiration', 'tables'] as const,

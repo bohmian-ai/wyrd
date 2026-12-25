@@ -84,6 +84,7 @@ export function Facts({ facts }: { facts: readonly Fact[] }) {
 
 /** One row of a notification list, named by its first cell; `onSelect` opens its inspector. */
 export function ListRow({
+  id,
   kind,
   name,
   detail,
@@ -91,6 +92,8 @@ export function ListRow({
   onSelect,
   children,
 }: {
+  /** The dispatch or test the row stands for. */
+  id?: string;
   kind: Receiver;
   name: string;
   detail: string;
@@ -110,6 +113,7 @@ export function ListRow({
   );
   return (
     <tr
+      data-send={id}
       aria-selected={selected}
       onClick={onSelect}
       className={cn(

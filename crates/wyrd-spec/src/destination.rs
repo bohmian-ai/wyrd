@@ -223,7 +223,7 @@ pub enum MessageSource {
     Binding,
 }
 
-/// The destination target a dispatch froze when its execution failed. Every
+/// The destination target a dispatch froze when its execution settled. Every
 /// attempt sends to it, whatever the destination says now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -241,14 +241,15 @@ pub struct DeliveryTarget {
     pub message_source: MessageSource,
 }
 
-/// One recorded outcome of a dispatch: one reaction of one failed execution.
+/// One recorded outcome of a dispatch: one reaction of one execution, to its
+/// failure or to a changed group verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DestinationDelivery {
     /// The dispatch, shared by all its attempts.
     pub dispatch_id: OperatorDispatchId,
-    /// The failed execution.
+    /// The execution reacted to.
     pub execution_id: ExecutionId,
     /// The binding that declared the reaction.
     pub binding_id: BindingId,

@@ -206,11 +206,11 @@ pub struct FrozenDestination {
 pub struct ClaimedDispatch {
     /// Settlement identity.
     pub lease: DispatchLease,
-    /// The failed execution.
+    /// The execution reacted to.
     pub execution_id: ExecutionId,
     /// Owner Card whose binding declared the reaction.
     pub owner_card_uid: CardUid,
-    /// What created the failed execution; decides how its subject's current
+    /// What created the execution; decides how its subject's current
     /// authority is resolved.
     pub origin: ExecutionOrigin,
     /// The principal the execution served.
@@ -237,7 +237,7 @@ pub struct ClaimedDispatch {
 /// attempt: its budget was spent, or its deadline passed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExhaustedDispatch {
-    /// The principal the failed execution served, and the one that ran it.
+    /// The principal the execution served, and the one that ran it.
     pub attribution: Attribution,
     /// The frozen target of a destination reaction; absent for an HTTP
     /// request.
@@ -271,9 +271,9 @@ impl OperatorDispatchQueue {
     /// Fail the tenant's dispatches that can no longer be attempted and return
     /// them.
     ///
-    /// Run it before [`Self::claim`] on the same transaction. A failed row
-    /// never becomes attemptable again, so a repeat after a rollback fails the
-    /// same rows.
+    /// Run it before [`Self::claim`] on the same transaction. The returned
+    /// rows are failed only once that transaction commits: after a rollback,
+    /// the holder of an expired lease may still settle one of them.
     ///
     /// # Errors
     /// Returns the database error when the statement fails, or a decode error

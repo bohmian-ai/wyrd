@@ -1385,7 +1385,16 @@ async fn history_reads_cost_one_statement_and_show_only_readable_rows() {
             .map(|view| view["destination_id"].clone())
             .collect()
     };
-    for target in visible.iter().take(5) {
+    // One more test send than a page holds, past the limit of one window.
+    for (index, target) in visible.iter().enumerate() {
+        if index % 10 == 0 {
+            delivery
+                .server
+                .state()
+                .verification
+                .test_sends()
+                .end_windows();
+        }
         tests.push(test_send(target).await);
     }
     let sibling = fifty[&many[0].digest].dispatch_id;
@@ -1393,6 +1402,16 @@ async fn history_reads_cost_one_statement_and_show_only_readable_rows() {
     for ((small, submitted, _), (large, resubmitted, _)) in small.iter().zip(&large) {
         assert_eq!((submitted, resubmitted), (&1, &1));
         assert_eq!(small, large, "PostgreSQL statements grew with the rows");
+        // The whole warm cost: naming the System principal the read runs as. A
+        // catalog statement would be a third.
+        let [(_, lookup), (_, commit)] = small.as_slice() else {
+            panic!("one lookup and its commit: {small:?}");
+        };
+        assert!(
+            lookup.contains("FROM wyrd.auth_service_accounts"),
+            "{lookup}"
+        );
+        assert_eq!(commit, "COMMIT");
     }
     let newest = |answer: &Value, list: &str| -> Vec<Uuid> {
         answer[list]
@@ -1411,14 +1430,28 @@ async fn history_reads_cost_one_statement_and_show_only_readable_rows() {
         Some(49),
         "the other reactions of the same run"
     );
-    let recorded: Vec<Value> = large[3].2["items"]
-        .as_array()
-        .expect("tests")
-        .iter()
-        .map(|test| test["result"]["test_id"].clone())
-        .collect();
+    let sent = |page: &Value| -> Vec<Value> {
+        page["items"]
+            .as_array()
+            .expect("tests")
+            .iter()
+            .map(|test| test["result"]["test_id"].clone())
+            .collect()
+    };
+    let mut recorded = sent(&large[3].2);
+    assert_eq!(recorded.len(), 50, "a full page of test sends");
+    let (status, rest) = delivery
+        .history(
+            admin,
+            "destination-tests/search",
+            Some(json!({ "cursor": large[3].2["next_cursor"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    assert_eq!(rest["next_cursor"], Value::Null, "{rest}");
+    recorded.extend(sent(&rest));
     tests.reverse();
-    assert_eq!(recorded, tests, "every test send, newest first");
+    assert_eq!(recorded, tests, "every test send once, newest first");
 
     // Every dispatch once, newest first, tests excluded.
     let search = "destination-deliveries/search";
@@ -2217,10 +2250,10 @@ async fn revoked_connection_fails_closed_and_key_outage_retries() {
 /// deadline, and once PostgreSQL's clock passes that deadline the dispatch
 /// fails `deadline_exceeded` without another provider call. The test moves
 /// `created_at` back instead of waiting, because the deadline is measured
-/// from it in the database.
+/// from it in the database. The history retains the failure no attempt made.
 ///
 /// # Panics
-/// Panics when the schedule, clipping, or deadline failure differs.
+/// Panics when the schedule, clipping, deadline failure, or history differs.
 #[tokio::test]
 async fn production_schedule_retries_within_the_delivery_deadline() {
     let delivery = Delivery::start().await;
@@ -2291,6 +2324,86 @@ async fn production_schedule_retries_within_the_delivery_deadline() {
         (2, Some("deadline_exceeded"))
     );
     assert_eq!(delivery.requests("/hook/flaky").await.len(), 2);
+    let detail = delivery.delivery(row.dispatch_id).await;
+    assert_eq!(
+        attempts(&detail)[0],
+        (2, "failed", Some("deadline_exceeded"), false)
+    );
+}
+
+/// A pass that fails an exhausted dispatch and then rolls back records
+/// nothing: the attempt still in flight settles the dispatch `delivered`, and
+/// that is the only outcome its history retains.
+///
+/// The attempt's lease and deadline are moved into the past while the provider
+/// holds its answer, so the worker's next pass exhausts the dispatch. A
+/// deferred trigger refuses that pass at its commit and counts the refusals in
+/// a sequence, which a rollback leaves advanced.
+///
+/// # Panics
+/// Panics when no pass was rolled back before the provider answered, or when
+/// the settled outcome or the retained history differs.
+#[tokio::test]
+async fn rolled_back_exhaustion_leaves_the_competing_settlement_as_history() {
+    let delivery = Delivery::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(5)))
+        .mount(&delivery.mock)
+        .await;
+    sqlx::raw_sql(
+        "CREATE SEQUENCE wyrd.refused_exhaustions; \
+         CREATE FUNCTION wyrd.refuse_exhaustion() RETURNS trigger \
+             LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN \
+             PERFORM nextval('wyrd.refused_exhaustions'); \
+             RAISE EXCEPTION 'the pass does not commit'; \
+         END $$; \
+         CREATE CONSTRAINT TRIGGER refuse_exhaustion \
+             AFTER UPDATE ON wyrd.operator_dispatches \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+             WHEN (NEW.status = 'failed') EXECUTE FUNCTION wyrd.refuse_exhaustion()",
+    )
+    .execute(&delivery.assertion)
+    .await
+    .expect("the refusal installs");
+    let held = delivery
+        .reaction("held", hook(&delivery.mock.uri(), "/hook/held"))
+        .await;
+    delivery.fail_binding("owner", &[&held]).await;
+    let running = delivery.spawn(
+        delivery.server.state(),
+        &Delivery::limits(),
+        &failing_script(1),
+        &CapabilityCrash::default(),
+    );
+    let run = delivery.new_run(&[]).await;
+    delivery
+        .wait_dispatches(run, 1, |row| row.status == "running")
+        .await;
+    sqlx::query(
+        "UPDATE wyrd.operator_dispatches \
+            SET created_at = created_at - INTERVAL '1 hour', \
+                lease_expires_at = statement_timestamp() \
+          WHERE execution_id = $1 AND status = 'running'",
+    )
+    .bind(run.as_uuid())
+    .execute(&delivery.assertion)
+    .await
+    .expect("the lease and deadline pass");
+
+    let rows = delivery
+        .wait_dispatches(run, 1, |row| row.status != "running")
+        .await;
+    running.stop().await;
+    let row = &rows[&held.digest];
+    assert_eq!((row.status.as_str(), row.attempts), ("delivered", 1));
+    let (refused,): (bool,) = sqlx::query_as("SELECT is_called FROM wyrd.refused_exhaustions")
+        .fetch_one(&delivery.assertion)
+        .await
+        .expect("refusals read");
+    assert!(refused, "a pass exhausted the dispatch and rolled back");
+    let detail = delivery.delivery(row.dispatch_id).await;
+    assert_eq!(attempts(&detail), [(1, "delivered", None, false)]);
 }
 
 /// An attempt that times out after PagerDuty accepted it is ambiguous: the

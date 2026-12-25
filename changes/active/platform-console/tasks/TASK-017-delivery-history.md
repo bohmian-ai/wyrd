@@ -24,7 +24,7 @@ Use 013’s binding selection, 016’s destination controls and 012’s snapshot
 
 ## Implementation and verification evidence
 
-**Status: IMPLEMENTED** on `task/platform-console/TASK-017-delivery-history`, base `ee9979aaa`. No migration was added.
+**Status: IMPLEMENTED** on `task/platform-console/TASK-017-delivery-history`, base `ee9979aaa`. One migration, `20261210100000_destination_references_index.sql`, replaces the destination reference index as amended STORE-1 authorizes.
 
 ### What was built
 
@@ -44,17 +44,28 @@ Surfaces are HTTP and browser only, because the acceptance names only those.
 | 2 | `next_attempt_on_another_replica_uses_the_rotated_credential`: a scheduled partial failure, a public edit of channel and text, a rotation, then a retry on a second replica. The same dispatch ID sends the frozen channel and text with the new token, the delivered siblings are not sent again, and a later run uses the edit. Board `Deliveries retry the target they froze and stop at a disabled destination` repeats the edit and retry through the browser. |
 | 3 | `disabled_destination_stops_its_retry_and_spares_the_sibling`: the disabled destination receives nothing more and its sibling still retries. `history_reads_cost_one_statement_and_show_only_readable_rows`: paging, foreign cursors, refusals, scoped readers, separate tests and no provider body. `destination_references_page_only_readable_cards`: 52 references paged once each, a reader of one Card seeing only that Card, and either grant alone refused. `ambiguous_pagerduty_retry_reuses_the_dedup_key` still passes. Board `Deliveries page outcomes, keep tests apart and hide unreadable rows` covers the same in the browser, and shows refused outcomes as unavailable, not as absent. |
 
+### Round-1 review
+
+- **F1, exhaustion recorded before its commit.** A claim now returns the dispatches it failed, and the claim loop hands them back to be recorded only after the transaction commits. `rolled_back_exhaustion_leaves_the_competing_settlement_as_history` refuses the exhausting pass at its commit while the provider holds the first attempt, which then settles. The history holds `delivered` alone. With recording moved back before the commit, the test fails with both `failed` and `delivered`. `production_schedule_retries_within_the_delivery_deadline` now also requires the history of a committed exhaustion.
+- **F2, references sorted.** The migration above gives the index the listing order. See Readings and limits for the plans.
+- **F3, current target lost beyond the first page.** History now receives the opened destination, and a delivery opened from a link or an unfiltered list reads its own. The Board retry case adds 50 destinations before `payments-on-call`, opens its history from the inspector and then the delivery from a link, and finds the current route both times.
+- **F4, "On failure" on every reference.** "Used by" now says only "Message override" or "Uses default message", because a stored reference does not say which event it reacts to. The empty history text and the contract descriptions no longer say "failed" either.
+- **F5, stale test sends.** A test send invalidates the cached test history when it settles, answered or not. The Board case opens the empty Test sends view first, sends a test, and finds it on return.
+- **Proof.** The history cost test names the two PostgreSQL statements each warm read runs, so a catalog statement fails it. The Board paging case compares the listed dispatch IDs with the API's, in order, across both pages. Test sends are measured and paged at 51. The Board case opens a delivery with Enter and requires the focus to stay on its row.
+- **Visual notes.** The "← Integrations" link is added. The duplicate sidebar entry is explained under Readings and limits.
+
 ### Read cost
 
 | Probe | 1 row | 50 rows |
 |---|---|---|
 | Latest, history page and one delivery, each: Bifrost submissions | 1 | 1 |
-| Same reads: PostgreSQL statements | baseline | identical |
-| Test sends page, measured at 1 and 6 sends: Bifrost submissions / PostgreSQL statements | 1 / baseline | 1 / identical |
+| Same reads: PostgreSQL statements | 1 System principal lookup and its commit | identical |
+| Test sends page, measured at 1 and 51 retained sends: Bifrost submissions / PostgreSQL statements | 1 / the same lookup and commit | 1 / identical |
 | Browser cold entry: product requests / session requests / waves | 3 / 1 / 2 | 3 / 1 / 2 |
 | References of one destination, measured at 1 and 52: reference statements / all PostgreSQL statements | 1 / baseline | 1 / identical |
 | Browser, choosing a destination: requests (its references) / waves | 1 / 1 | 1 / 1 |
 | Browser, warm return: requests | 0 | 0 |
+| Browser, opening history and then a delivery whose destination is beyond the listed page: delivery requests | – | 1 + 1 |
 | Browser, opening history / next page / choosing a delivery: delivery requests | – | 1 / 1 / 1 |
 
 The second wave is the latest-outcome batch, which names the rows the list returned. The test sets a ceiling of two waves and three requests at both sizes. It no longer compares wave counts, because an unrelated read can overlap both waves and make them count as one.
@@ -66,14 +77,35 @@ The second wave is the latest-outcome batch, which names the rows the list retur
 - Each history request reads the tenant's System principal from PostgreSQL once, as query profiles do.
 - Readers with both grants see a binding's override template.
 - An attempt that crashed before settling, or was released at shutdown, has no row. HTTP reactions name no destination, so they need workspace-wide `destinations:read`.
-- Test sends were measured at 6, not 50, because of the limit of 10 tests per minute.
-- `destination_reads_seek_a_tenant_key` explains the references read over 20,000 references. It seeks `card_destination_references_by_destination` and reads Cards by key. That index holds no order, so the read sorts the one destination's references. Avoiding the sort needs an index the specification does not authorize.
+- The 51 test sends are real sends through the public route. The test ends the workspace's 10-per-minute window between batches with a `test-support` method that production builds do not contain.
+- `destination_reads_seek_a_tenant_key` explains the references read over 20,000 references. The first and the continued page walk `card_destination_references_by_destination` in order, without a sort or a scan, and read Cards by key. For a reader of one Card family PostgreSQL starts from that family, reads its references by key and sorts only those. That case is asserted to read by key, not to avoid the sort.
+- A delivery whose destination is not on the listed page reads that destination once, to name its current target.
 - "Used by" names the Card whose binding must change, where the study names the Verifier. The stored reference identifies only the Card.
 - Deleting a Card keeps its references, so a destination it used still cannot be removed, and "Used by" does not list the deleted Card. The delete behavior predates this task and is unchanged.
-- The study's "← Integrations" link is still absent. The Test sends tab and the range filter are additions to the study.
-- The sidebar already listed Integrations twice on the base, and both entries highlight on this page. It is unchanged here.
+- The Test sends tab and the range filter are additions to the study.
+- The sidebar already listed Integrations twice on the base, and both entries highlight on this page. It is unchanged here: one opens Notifications and the other GitHub, and joining them needs the Integrations directory the study describes.
 
 ### Commands
+
+#### Round-1 review
+
+All passed as listed. The first Board run had one failure, in the new paging check: it asked the API for two pages with two different ranges. After that test was corrected, the Deliveries cases were rerun alone. The other four cases passed in the first run.
+
+```bash
+mise run fmt
+mise run codegen:check
+mise run docs:check
+mise run check:tenant-isolation
+mise run ui:check                                                               # 145 passed
+mise run dev:test -- wyrd-server-verification 'test(claims) | test(operators) | test(permits)'   # 11 passed
+mise exec -- cargo clippy --locked -p wyrd-spec -p wyrd-sql -p wyrd-server-verification -p wyrd-testing --lib --test server_verification --test integration -- -D warnings
+scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test server_verification -E "test(pg_operator_delivery)"'   # 19 passed; both migration tests passed
+scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-sql --lib --test integration -E "test(destination_reads_seek) or test(dispatch)"'   # 4 passed; the plan test after its scoped case was corrected
+flock /tmp/wyrd-identity-providers.lock env WYRD_UI_VISUAL_OUT_DIR=/tmp/t017/shots WYRD_UI_BOARD_FILTER='Deliveries|Registry edits one binding|Notifications' mise run test:board:ui   # 5 of 6 passed
+flock /tmp/wyrd-identity-providers.lock env WYRD_UI_VISUAL_OUT_DIR=/tmp/t017/shots WYRD_UI_BOARD_FILTER='Deliveries' mise run test:board:ui   # 2 passed
+```
+
+#### First candidate
 
 All passed. The references read was added last. Lanes it does not touch were not repeated: the library selections, the SQL dispatch tests, and the built-in table and `--test server` checks. The operator delivery lane ran whole with that read in place, and its new journey was corrected and rerun alone.
 

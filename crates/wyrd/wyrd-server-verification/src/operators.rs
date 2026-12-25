@@ -48,7 +48,9 @@ use wyrd_spec::verification::VerificationError;
 use wyrd_sql::queries::cards::get_card_by_uid;
 use wyrd_sql::queries::destinations::get_destination;
 use wyrd_sql::queries::operator_connections::find_connection;
-use wyrd_sql::queries::operator_dispatches::{ClaimedDispatch, OperatorDispatchQueue};
+use wyrd_sql::queries::operator_dispatches::{
+    ClaimedDispatch, ExhaustedDispatch, OperatorDispatchQueue,
+};
 use wyrd_sql::queries::verifier_executions::{ExecutionOrigin, RetryOutcome};
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
@@ -587,6 +589,7 @@ impl CredentialOpener<'_> {
 
 impl LeasedWork for OperatorWorker {
     type Claim = ClaimedDispatch;
+    type Change = Vec<ExhaustedDispatch>;
 
     const CAPABILITY: RuntimeCapability = RuntimeCapability::OperatorWorker;
     const ACTIVE_GAUGE: Option<&'static str> =
@@ -600,8 +603,8 @@ impl LeasedWork for OperatorWorker {
         Ok(self.queue.due_tenants(&self.operator).await?)
     }
 
-    /// Fail and record the tenant's exhausted dispatches, then claim its next
-    /// due one under a fresh lease.
+    /// Fail the tenant's exhausted dispatches, then claim its next due one
+    /// under a fresh lease.
     ///
     /// Claims at most one dispatch whatever `limit` allows; the loop then
     /// keeps the tenant for its next pass.
@@ -614,27 +617,30 @@ impl LeasedWork for OperatorWorker {
         &self,
         conn: &mut TenantConn<'_>,
         _limit: u32,
-    ) -> Result<Vec<ClaimedDispatch>, SqlError> {
+    ) -> Result<(Vec<ClaimedDispatch>, Vec<ExhaustedDispatch>), SqlError> {
         let exhausted = self.queue.exhaust(conn).await?;
         let claimed = self.queue.claim(conn).await?;
-        // Staged before the caller commits: exhaustion is permanent, so a
-        // rolled-back pass fails the same rows again under the same batch.
-        for dispatch in &exhausted {
+        Ok((claimed.into_iter().collect(), exhausted))
+    }
+
+    /// Record the dispatches a committed claim failed. Until the commit, the
+    /// holder of an expired lease may still settle one of them otherwise.
+    fn committed(&self, tenant: DataTenantId, exhausted: Vec<ExhaustedDispatch>) {
+        for dispatch in exhausted {
             self.record(
-                conn.data_tenant_id(),
+                tenant,
                 DeliveryRecord {
                     attribution: dispatch.attribution,
                     destination: dispatch.destination.as_ref(),
                     failure_context: &dispatch.failure_context,
                     attempt: dispatch.attempts,
                     outcome: DeliveryOutcome::Failed,
-                    reason: Some(dispatch.reason.clone()),
+                    reason: Some(dispatch.reason),
                     next_attempt_at: None,
                     occurred_at: Utc::now(),
                 },
             );
         }
-        Ok(claimed.into_iter().collect())
     }
 
     /// Attempt one claimed dispatch and apply its single settlement.

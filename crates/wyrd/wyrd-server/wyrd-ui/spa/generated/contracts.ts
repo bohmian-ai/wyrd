@@ -3540,7 +3540,7 @@ export interface DeclaredChart {
 export type DeliveryOutcome = "delivered" | "retrying" | "failed";
 
 /**
- * The destination target a dispatch froze when its execution failed. Every
+ * The destination target a dispatch froze when its execution settled. Every
  * attempt sends to it, whatever the destination says now.
  */
 export interface DeliveryTarget {
@@ -3597,7 +3597,8 @@ export interface DependsOnAnySucceeded {
 export type DeploymentAccess = "open" | "granted";
 
 /**
- * One recorded outcome of a dispatch: one reaction of one failed execution.
+ * One recorded outcome of a dispatch: one reaction of one execution, to its
+ * failure or to a changed group verdict.
  */
 export interface DestinationDelivery {
   /**
@@ -3614,7 +3615,7 @@ export interface DestinationDelivery {
    */
   readonly dispatch_id: OperatorDispatchId;
   /**
-   * The failed execution.
+   * The execution reacted to.
    */
   readonly execution_id: ExecutionId;
   /**

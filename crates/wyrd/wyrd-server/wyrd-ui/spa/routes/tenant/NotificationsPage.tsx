@@ -11,7 +11,7 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bell, History, Play, Plus } from 'lucide-react';
+import { ArrowLeft, Bell, History, Play, Plus } from 'lucide-react';
 import { CardLink } from '@spa/components/CardLink';
 import { ReadFailed, Refused } from '@spa/components/settings/controls';
 import { Button, EmptyState, Field, Input, LINK, Modal, Notice, SelectMenu, Tabs, Textarea, cn } from '@spa/components/ui/core';
@@ -138,8 +138,13 @@ function TestOutcome({ kind, result }: { kind?: string; result?: DestinationTest
 }
 
 function TestDialog({ target: { channel, request }, onClose }: { target: Target; onClose: () => void }) {
-  const { tenant } = useTenantSession();
-  const test = useMutation({ mutationFn: () => postDestinationTest(tenant, request) });
+  const { tenant, principal_id: viewer } = useTenantSession();
+  const queryClient = useQueryClient();
+  const test = useMutation({
+    mutationFn: () => postDestinationTest(tenant, request),
+    // An unanswered send may have been recorded too.
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: queryKeys.testSendsPrefix(tenant, viewer) }),
+  });
   const problem = test.error && shownProblem(test.error);
   const isSettled = test.isSuccess || test.isError;
   return (
@@ -381,7 +386,7 @@ function UsedBy({ id }: { id: DestinationId }) {
           {references.map(({ card_ref: card, message_source: source }) => (
             <li key={`${card.uid}-${source}`} className="grid min-w-0 justify-items-start">
               <CardLink card={card} className="max-w-full" />
-              <span className="text-[12px] text-[var(--muted)]">On failure · {source === 'binding' ? 'Message override' : 'Uses default'}</span>
+              <span className="text-[12px] text-[var(--muted)]">{source === 'binding' ? 'Message override' : 'Uses default message'}</span>
             </li>
           ))}
         </ul>
@@ -523,11 +528,13 @@ export default function NotificationsPage() {
   const listed = page?.destinations.find((view) => view.destination_id === search.destination);
   const isListRefused = list.isError && shownProblem(list.error).status === 403;
   // A link may name a destination the list does not show or was refused; only then is that one read.
-  const isBeyond = Boolean(search.destination) && (list.isSuccess || isListRefused) && !listed;
+  const isListRead = list.isSuccess || isListRefused;
+  const isBeyond = Boolean(search.destination) && isListRead && !listed;
   const lookup = useQuery({ ...destinationQueryOptions(tenant, viewer, search.destination ?? ''), enabled: isBeyond });
   const selected = listed ?? (isBeyond ? currentData(lookup) : undefined);
 
   const destinations = page?.destinations ?? [];
+  const named = selected && !listed ? [...destinations, selected] : destinations;
   const latest = useQuery({
     ...latestDeliveriesQueryOptions(tenant, viewer, destinations.map((view) => view.destination_id)),
     enabled: !search.view && destinations.length > 0,
@@ -583,7 +590,13 @@ export default function NotificationsPage() {
   return (
     <div className="@container px-[22px] py-5">
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="m-0 text-[18px] font-semibold tracking-[-0.025em]">Notifications</h1>
+        <div>
+          <Link to={`/t/${encodeURIComponent(tenant)}/settings/integrations` as never} className={cn(LINK, 'mb-1 inline-flex items-center gap-1 text-[12px]')}>
+            <ArrowLeft size={14} aria-hidden="true" />
+            Integrations
+          </Link>
+          <h1 className="m-0 text-[18px] font-semibold tracking-[-0.025em]">Notifications</h1>
+        </div>
         {!search.view && (page || isListRefused) && (
           <Button
             type="button"
@@ -607,9 +620,9 @@ export default function NotificationsPage() {
       />
       {said && <Notice tone="ok" title={said} className="mb-4" />}
       {search.view === 'history' ? (
-        <DeliveryHistory search={search} destinations={destinations} onChange={change} />
+        <DeliveryHistory search={search} destinations={named} isListRead={isListRead} onChange={change} />
       ) : search.view === 'tests' ? (
-        <TestHistory search={search} destinations={destinations} onChange={change} />
+        <TestHistory search={search} destinations={named} onChange={change} />
       ) : (
         <>
           <p className="m-0 mb-4 text-[13px] text-[var(--muted)]">

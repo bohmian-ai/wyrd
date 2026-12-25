@@ -4888,6 +4888,7 @@ const notificationsPath = (tenant: string, search: Readonly<Record<string, unkno
 const notificationsTab = (j: Journey, name: string) =>
   j.page.getByRole('navigation', { name: 'Notification views' }).getByRole('button', { name, exact: true });
 const deliveryRows = (j: Journey) => j.page.getByRole('table', { name: 'Delivery history' }).locator('tbody tr');
+const sendIds = (rows: Locator) => attributes(rows, 'data-send');
 const deliveryDetail = (j: Journey) => j.page.getByRole('complementary', { name: 'Delivery details' });
 /** What the page has read of what was sent, since the recorder was last reset. */
 const deliveryReads = (j: Journey) => ({
@@ -4932,26 +4933,33 @@ test(
       expect(deliveryReads(j)).toEqual({ ...NO_READS, destinations: 1, latest: 1 });
 
       // History holds one row for each dispatch, newest first, and pages without repeating one.
+      const bounds = recentBounds();
+      const firstPage = await api.ok('POST', '/destination-deliveries/search', bounds);
+      const nextPage = await api.ok('POST', '/destination-deliveries/search', { ...bounds, cursor: firstPage.next_cursor });
+      const retained = [firstPage, nextPage].flatMap((each) => (each.items as { dispatch_id: string }[]).map((item) => item.dispatch_id));
+      expect(new Set(retained).size).toBe(deliveries.earlier + 3);
       j.recorder.reset();
       await notificationsTab(j, 'Delivery history').click();
-      await expect.poll(() => deliveryRows(j).count()).toBe(50);
+      await expect.poll(() => sendIds(deliveryRows(j))).toEqual(retained.slice(0, 50));
       await j.recorder.waitForSettled();
       expect(deliveryReads(j)).toEqual({ ...NO_READS, history: 1 });
       const names = await deliveryRows(j).locator('button span.font-semibold').allInnerTexts();
       expect(names.slice(0, 3).toSorted()).toEqual(['audit-trail', 'payments-on-call', 'release-alerts']);
       expect(new Set(names.slice(3))).toEqual(new Set(['HTTP request']));
       await button(j, 'More deliveries').click();
-      await expect.poll(() => deliveryRows(j).count()).toBe(deliveries.earlier + 3);
+      await expect.poll(() => sendIds(deliveryRows(j))).toEqual(retained);
       expect(await button(j, 'More deliveries').count()).toBe(0);
       await j.recorder.waitForSettled();
       expect(deliveryReads(j)).toEqual({ ...NO_READS, history: 2 });
 
-      // Selecting a row reads that delivery alone; its message is the binding's own.
+      // Selecting a row from the keyboard reads that delivery alone and keeps the focus on it; its message is the binding's own.
       j.recorder.reset();
-      await deliveryRows(j).filter({ hasText: 'audit-trail' }).click();
+      const audited = deliveryRows(j).filter({ hasText: 'audit-trail' }).getByRole('button');
+      await audited.press('Enter');
       await waitVisible(deliveryDetail(j).getByText('Slack confirmed the message was posted.'));
       await j.recorder.waitForSettled();
       expect(deliveryReads(j)).toEqual({ ...NO_READS, detail: 1 });
+      expect(await audited.evaluate((element) => element === document.activeElement)).toBe(true);
       const shown = await deliveryDetail(j).innerText();
       for (const text of ['C-AUDIT', 'Binding override', 'Record {{execution_id}}.']) expect(shown).toContain(text);
       expect(shown).not.toContain('default text');
@@ -4964,15 +4972,17 @@ test(
       await pick(j, 'Destination', 'All destinations');
       await expect.poll(() => deliveryRows(j).count()).toBe(deliveries.earlier + 3);
 
-      // A test send is listed apart and adds nothing to deliveries.
+      // A test send is listed apart and adds nothing to deliveries. The view already open before it was sent shows it.
+      await notificationsTab(j, 'Test sends').click();
+      await waitVisible(j.page.getByText('No test sends in this range'));
       await notificationsTab(j, 'Destinations').click();
       await directory.filter({ hasText: 'audit-trail' }).click();
       const inspector = j.page.getByRole('complementary', { name: 'Destination details' });
       // Its details name the Card that keeps it, and whose message is sent.
       const usedBy = inspector.getByRole('list', { name: 'Used by' }).getByRole('listitem');
-      await expect.poll(() => usedBy.allInnerTexts()).toEqual([expect.stringMatching(/^payments-service v1\.0\.0\s+On failure · Message override$/)]);
+      await expect.poll(() => usedBy.allInnerTexts()).toEqual([expect.stringMatching(/^payments-service v1\.0\.0\s+Message override$/)]);
       await directory.filter({ hasText: 'release-alerts' }).click();
-      await expect.poll(() => usedBy.allInnerTexts()).toEqual([expect.stringMatching(/^payments-service v1\.0\.0\s+On failure · Uses default$/)]);
+      await expect.poll(() => usedBy.allInnerTexts()).toEqual([expect.stringMatching(/^payments-service v1\.0\.0\s+Uses default message$/)]);
       await directory.filter({ hasText: 'audit-trail' }).click();
       await inspector.getByRole('button', { name: 'Test', exact: true }).click();
       await button(j, 'Send test notification').click();
@@ -5032,6 +5042,7 @@ test(
     const api = await TenantApi.open(fixture);
     const tenant = api.tenant.key;
     const admin = await api.user('delivery-retry');
+    const found = (await api.ok('GET', '/destinations')).destinations as { destination_id: string; name: string }[];
 
     await journey(fixture, async (j) => {
       const replies: Promise<string>[] = [];
@@ -5110,6 +5121,29 @@ test(
         'payments-on-call': 'Accepted',
         'release-alerts': 'Failed',
       });
+
+      // Fifty destinations sorted before it push it off the first page; history still names it and its current route.
+      const channel = { kind: 'slack', connection: 'ops-slack', channel_id: 'C-FILLER', text: 'filler' };
+      for (let index = 0; index < 50; index += 1) {
+        await api.ok('POST', '/destinations', { name: `aaa-${String(index).padStart(2, '0')}`, channel });
+      }
+      const moved = found.find((each) => each.name === 'payments-on-call')!.destination_id;
+      await j.open(notificationsPath(tenant, { destination: moved }));
+      await waitVisible(inspector.getByText('payments-primary'));
+      expect(await directory.count()).toBe(50);
+      expect(await directory.filter({ hasText: 'payments-on-call' }).count()).toBe(0);
+      j.recorder.reset();
+      await inspector.getByRole('button', { name: 'Delivery history' }).click();
+      await expect.poll(() => sendIds(deliveryRows(j))).toEqual([dispatch]);
+      await waitVisible(j.page.getByRole('button', { name: /^Destination payments-on-call/ }));
+      await deliveryRows(j).getByRole('button').press('Enter');
+      const currentRoute = waiting.getByText('Current route').locator('..').getByText('payments-primary');
+      await waitVisible(currentRoute);
+      await j.recorder.waitForSettled();
+      expect(deliveryReads(j)).toEqual({ ...NO_READS, history: 1, detail: 1 });
+      // A link to the delivery alone reads its destination too.
+      await j.open(notificationsPath(tenant, { view: 'history', delivery: dispatch }));
+      await waitVisible(currentRoute);
       expect((await Promise.all(replies)).join('')).not.toContain('raw-provider-body');
     });
   },

@@ -16,7 +16,7 @@ import { Button, EmptyState, LINK, SelectMenu, StatusBadge, cn } from '@spa/comp
 import type { DeliveryOutcome, DestinationDelivery, DestinationView } from '@spa/generated/contracts';
 import { CARD_KINDS } from '@spa/lib/investigation';
 import { currentData } from '@spa/lib/query';
-import { DELIVERY_DAYS, deliveryHistoryQueryOptions, deliveryQueryOptions, destinationTestsQueryOptions } from '@spa/lib/queries';
+import { DELIVERY_DAYS, deliveryHistoryQueryOptions, deliveryQueryOptions, destinationQueryOptions, destinationTestsQueryOptions } from '@spa/lib/queries';
 import { fmtTimestamp } from '@spa/lib/time';
 import { useTenantSession } from '@spa/routes/tenant/TenantLayout';
 import {
@@ -100,9 +100,23 @@ function explain({ outcome, reason }: DestinationDelivery, receiver: Receiver): 
   return `${why} ${outcome === 'retrying' ? 'Wyrd will retry it automatically.' : 'Wyrd will not retry it.'}`;
 }
 
-function DeliveryDetail({ id, destinations, onSelect }: { id: string; destinations: readonly DestinationView[]; onSelect: (id: string) => void }) {
+function DeliveryDetail({
+  id,
+  destinations,
+  isListRead,
+  onSelect,
+}: {
+  id: string;
+  destinations: readonly DestinationView[];
+  isListRead: boolean;
+  onSelect: (id: string) => void;
+}) {
   const { tenant, principal_id: viewer } = useTenantSession();
   const read = useQuery(deliveryQueryOptions(tenant, viewer, id));
+  const sentTo = currentData(read)?.attempts[0].target?.destination_id;
+  const listed = destinations.find((view) => view.destination_id === sentTo);
+  // Its destination may be beyond the listed page; only then is that one read.
+  const lookup = useQuery({ ...destinationQueryOptions(tenant, viewer, sentTo ?? ''), enabled: Boolean(sentTo) && isListRead && !listed });
   if (read.error) {
     return (
       <div className="p-[18px]">
@@ -115,7 +129,7 @@ function DeliveryDetail({ id, destinations, onSelect }: { id: string; destinatio
   const [latest] = detail.attempts;
   const { target } = latest;
   const receiver = receiverOf(latest);
-  const current = destinations.find((view) => view.destination_id === target?.destination_id);
+  const current = listed ?? currentData(lookup);
   const hasMoved = target && current && routingOf(current.channel) !== routingOf(target.channel);
   return (
     <div className="p-[18px] text-[13px]">
@@ -261,7 +275,18 @@ function ListEnd({ read, isEmpty, empty, more }: {
 
 const daysOf = ({ days }: HistorySearch) => (days && days > 0 && days <= 3_650 ? days : DELIVERY_DAYS);
 
-export function DeliveryHistory({ search, destinations, onChange }: { search: HistorySearch; destinations: readonly DestinationView[]; onChange: Change }) {
+export function DeliveryHistory({
+  search,
+  destinations,
+  isListRead,
+  onChange,
+}: {
+  search: HistorySearch;
+  destinations: readonly DestinationView[];
+  /** Whether `destinations` is what the viewer may list, rather than still being read. */
+  isListRead: boolean;
+  onChange: Change;
+}) {
   const { tenant, principal_id: viewer } = useTenantSession();
   const outcome = OUTCOMES.find((each) => each.value && each.value === search.outcome)?.value || undefined;
   const read = useInfiniteQuery(
@@ -295,6 +320,7 @@ export function DeliveryHistory({ search, destinations, onChange }: { search: Hi
                 {rows.map((row) => (
                   <ListRow
                     key={row.dispatch_id}
+                    id={row.dispatch_id}
                     kind={receiverOf(row)}
                     name={row.target?.name ?? receiverLabel('http')}
                     detail={nameOf(row.verifier_ref)}
@@ -317,7 +343,7 @@ export function DeliveryHistory({ search, destinations, onChange }: { search: Hi
                 <EmptyState
                   icon={<History size={18} />}
                   title={search.destination || outcome ? 'No deliveries match these filters' : 'No deliveries in this range'}
-                  description="A delivery appears here once a failed verification has notified a destination you may read."
+                  description="A delivery appears here once a verification has notified a destination you may read."
                 />
               }
             />
@@ -325,7 +351,7 @@ export function DeliveryHistory({ search, destinations, onChange }: { search: Hi
         )}
         {search.delivery && (
           <aside aria-label="Delivery details" className={INSPECTOR}>
-            <DeliveryDetail key={search.delivery} id={search.delivery} destinations={destinations} onSelect={(delivery) => onChange({ delivery })} />
+            <DeliveryDetail key={search.delivery} id={search.delivery} destinations={destinations} isListRead={isListRead} onSelect={(delivery) => onChange({ delivery })} />
           </aside>
         )}
       </div>
@@ -367,6 +393,7 @@ export function TestHistory({ search, destinations, onChange }: { search: Histor
                 return (
                   <ListRow
                     key={result.test_id}
+                    id={result.test_id}
                     kind={result.provider}
                     name={saved?.name ?? (destination_id ? 'Saved destination' : 'New destination')}
                     detail={draft ? 'Unsaved settings' : 'Saved settings'}

@@ -207,8 +207,10 @@ pub struct StoredReference {
 /// first, in one statement: at most `limit` rows after the position `after`.
 ///
 /// Only live Cards inside `visible` (every Card when `None`) are listed. The
-/// read seeks `card_destination_references_by_destination` and orders that one
-/// destination's references; its Cards are read by UID until the page is full.
+/// read walks `card_destination_references_by_destination` in listing order and
+/// reads each reference's Card by UID until the page is full. For a narrow
+/// `visible`, PostgreSQL may instead read those Cards' references by key and
+/// sort them.
 ///
 /// # Errors
 /// Returns the database error when the read fails, or a decode error when a
@@ -425,6 +427,8 @@ mod pg_tests {
     use sqlx::AssertSqlSafe;
     use sqlx::types::Json;
     use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes};
+    use wyrd_spec::auth::CardPermissionScope;
+    use wyrd_spec::envelope::CardKind;
     use wyrd_spec::ids::{CardUid, DestinationId};
 
     use super::{FIND_SQL, GET_SQL, LIST_SQL, references_statement};
@@ -434,8 +438,9 @@ mod pg_tests {
     /// tenant and 300 of this one, reading one or fifty destinations by name
     /// seeks the tenant name key, and a page, first or continued, reads it in
     /// order. Reading one by ID seeks the primary key. None scans or sorts.
-    /// One destination's references are read through their destination index,
-    /// among 20,000 of the tenant's other destinations, with their Cards by key.
+    /// One destination's references, first page or continued, are read in order
+    /// from their destination index, among 20,000 of the tenant's, with their
+    /// Cards by key; a reader of one Card family reads both by key.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
@@ -556,14 +561,24 @@ mod pg_tests {
         }
         let id = DestinationId::new(id).expect("destination ID");
         let last = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("Card UID");
-        for after in [None, Some((&last, "d"))] {
+        let scoped = [CardPermissionScope::Family {
+            kind: CardKind::Service,
+            name: "owner-1".parse().expect("Card name"),
+        }];
+        // A reader of one Card family is served from that family instead, so
+        // only its own references are sorted.
+        for (visible, after, ordered) in [
+            (None, None, true),
+            (None, Some((&last, "d")), true),
+            (Some(&scoped[..]), None, false),
+        ] {
             let (Json(plan),): (Json<Value>,) =
-                references_statement("EXPLAIN (FORMAT JSON) ", id, None, after, 51)
+                references_statement("EXPLAIN (FORMAT JSON) ", id, visible, after, 51)
                     .build_query_as()
                     .fetch_one(&mut **conn.transaction())
                     .await
                     .expect("references explain");
-            let indexes = plan_indexes(&plan, false);
+            let indexes = plan_indexes(&plan, ordered);
             assert!(
                 indexes.contains(&"card_destination_references_by_destination"),
                 "{plan}"

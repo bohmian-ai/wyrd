@@ -74,6 +74,16 @@ pub struct TestSendLimit {
 }
 
 impl TestSendLimit {
+    /// End every workspace's window, so a test can record more sends than one
+    /// window admits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn end_windows(&self) {
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// Admit one test of `tenant` at `now`, dropping every ended window.
     ///
     /// # Errors

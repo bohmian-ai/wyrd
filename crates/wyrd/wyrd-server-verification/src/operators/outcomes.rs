@@ -31,7 +31,7 @@ static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 
 /// One outcome of a dispatch, as it is recorded.
 pub(super) struct DeliveryRecord<'a> {
-    /// The principal the failed execution served, and the one that ran it.
+    /// The principal the execution served, and the one that ran it.
     pub(super) attribution: Attribution,
     /// The frozen target; absent for an HTTP reaction.
     pub(super) destination: Option<&'a FrozenDestination>,

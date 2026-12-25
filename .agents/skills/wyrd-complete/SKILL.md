@@ -8,7 +8,7 @@ description: Replace an active Wyrd packet with one compact record after wyrd-ch
 Require final PASS from [change review](../wyrd-change-review/SKILL.md)
 for the approved revision and all landed slices. Follow the
 [completion rules](../../../changes/spec-driven-development.md#completion).
-This skill grants no Git or deployment authority.
+This skill grants no push, PR, merge or deployment authority.
 
 Use a separate worktree at the reviewed `main` commit. Verify the active
 packet matches that revision and the destination is available. Use only

@@ -200,7 +200,7 @@ The coordinator assigns one writer per slice and an independent reviewer.
 Retain the writer for fixes. Workers return without delegating. Status
 requests are read-only.
 
-Staging, commits, pushes, PR creation or updates, merges and deployment
+Pushes, PR creation or updates, merges and deployment
 each need authorization, which can be given together. Honor the stopping
 point without asking again for covered actions. Implementation alone ends
 at evidence handoff. Report pending actions when authority ends.

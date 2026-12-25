@@ -7,7 +7,7 @@ description: Deliver or resume an approved Wyrd change through independently rev
 
 Follow the [delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence)
 for the entire packet unless the user names a subset. Respect the requested
-stop. This skill grants no Git or deployment authority. Status is read-only.
+stop. This skill grants no push, PR, merge or deployment authority. Status is read-only.
 
 Read `AGENTS.md`, the approved spec, tasks and current findings. Compare the
 worktree with PRs, checks, approvals and landed changes on `main`. Preserve

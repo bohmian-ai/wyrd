@@ -27,8 +27,7 @@
 //! Verifier execution, so one call's decision and capture, or one
 //! execution's inputs and result, keep their order while different calls
 //! and executions are written concurrently; pull request review history
-//! has a lane of its own, so no Verifier write waits behind it, and so do
-//! gateway captures whose objects are still being stored. These producer lanes are not
+//! has a lane of its own, so no Verifier write waits behind it. These producer lanes are not
 //! Scribe shards: Scribe routes every frame it admits by its own key. Each
 //! delivery, from the start of its encoding until Scribe answers it, holds
 //! one of the process's [`SCRIBE_DELIVERIES`] permits, so encoding work a
@@ -150,9 +149,9 @@ pub type ScribeOutbox = Outbox<ScribeSink>;
 pub const SCRIBE_WRITERS: usize = 4;
 
 /// Lanes each tenant's Scribe writes spread over: [`HASHED_LANES`] shared
-/// by key, [`PULL_REQUEST_HISTORY_LANE`], [`USAGE_DELIVERY_LANE`], and
-/// [`OBJECT_CAPTURE_LANE`]; see [`ScribeSink::lane`].
-pub const SCRIBE_LANES: usize = HASHED_LANES + 3;
+/// by key, [`PULL_REQUEST_HISTORY_LANE`], and [`USAGE_DELIVERY_LANE`]; see
+/// [`ScribeSink::lane`].
+pub const SCRIBE_LANES: usize = HASHED_LANES + 2;
 
 /// Lanes a tenant's keyed writes are hashed over.
 const HASHED_LANES: usize = 4;
@@ -168,14 +167,10 @@ pub const PULL_REQUEST_HISTORY_LANE: u64 = HASHED_LANES as u64;
 /// retirement of pressure-sealed generations.
 const USAGE_DELIVERY_LANE: u64 = HASHED_LANES as u64 + 1;
 
-/// The lane of every gateway capture that waits for its objects, apart from
-/// the hashed lanes, so slow object storage never holds back an audit
-/// decision or another call's record.
-const OBJECT_CAPTURE_LANE: u64 = HASHED_LANES as u64 + 2;
-
 /// Longest one write waits for its captures' objects before it gives its
 /// writer back and is retried, so slow object storage never occupies the
-/// process's [`SCRIBE_WRITERS`]. The producer bounds the whole wait.
+/// process's [`SCRIBE_WRITERS`]. Only that lane's later writes wait with it,
+/// and the producer bounds the whole wait.
 const OBJECT_SETTLE_WAIT: Duration = Duration::from_millis(100);
 
 /// Default of `scribe.outbox_capacity`: the most writes the process Scribe
@@ -2559,9 +2554,8 @@ impl OutboxSink for ScribeSink {
 
     /// A gateway capture and every audit decision lane by their request
     /// correlation ID, so one call's decision and capture share a lane and
-    /// different calls spread; a capture that waits for its objects takes
-    /// [`OBJECT_CAPTURE_LANE`] instead. A Verifier execution's inputs record and its
-    /// result lane by their `execution_id`, so the inputs, staged first,
+    /// different calls spread, also while a capture waits for its
+    /// objects. A Verifier execution's inputs record and its result lane by their `execution_id`, so the inputs, staged first,
     /// commit no later than the result while different executions spread. A
     /// queued execution's inputs record lanes by
     /// [`SubmissionSink::admission_lane`] over the hashed lanes, so requests
@@ -2580,9 +2574,6 @@ impl OutboxSink for ScribeSink {
     fn lane(item: &ScribeWrite) -> u64 {
         let execution;
         let key = match item {
-            ScribeWrite::Capture(capture) if capture.awaited.is_some() => {
-                return OBJECT_CAPTURE_LANE;
-            }
             ScribeWrite::Capture(capture) => Some(capture.request_id()),
             ScribeWrite::Audit(Some(row)) | ScribeWrite::QueryProfile(Some(row)) => {
                 row.text(WYRD_REQUEST_ID)

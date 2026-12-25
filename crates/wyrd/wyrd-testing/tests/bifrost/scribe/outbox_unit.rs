@@ -77,8 +77,8 @@ mod tests {
     }
 
     /// Captures waiting for their objects hold back neither their tenant's
-    /// other records nor another tenant's, even with more of them than
-    /// writers, and none is delivered early. Once the objects are given up,
+    /// other lanes nor another tenant, even with more of them than writers,
+    /// and none is delivered early. Once the objects are given up,
     /// each call is recorded without any reference to them.
     ///
     /// # Panics
@@ -86,13 +86,14 @@ mod tests {
     /// Panics when a decision or call is not recorded in time, a waiting call
     /// is recorded early, or a row references an object that was not stored.
     #[tokio::test]
-    async fn waiting_captures_hold_back_no_other_record() {
+    async fn waiting_captures_hold_back_no_other_lane() {
         let scribe = Arc::new(RecordingScribe::default());
         let outbox = ScribeSink::local_outbox(scribe.clone(), None);
         let tenants: Vec<_> = std::iter::repeat_with(DataTenantId::new_v7)
             .take(SCRIBE_WRITERS + 1)
             .collect();
         let mut waiting = Vec::new();
+        let mut held = Vec::new();
         for tenant in &tenants {
             let mut facts = facts(policy(
                 GatewayCaptureMode::Payload,
@@ -107,10 +108,16 @@ mod tests {
                 weight,
                 "waiting objects stay accounted"
             );
+            let call = ScribeWrite::from(call);
+            held.push(ScribeSink::lane(&call));
             assert!(outbox.stage(*tenant, call));
         }
-        for tenant in &tenants {
-            assert!(outbox.stage(*tenant, decision("gateway.chat")));
+        for (tenant, held) in tenants.iter().zip(held) {
+            let elsewhere = std::iter::repeat_with(|| ScribeWrite::from(decision("gateway.chat")))
+                .take(256)
+                .find(|write| ScribeSink::lane(write) != held)
+                .expect("some decision takes another lane");
+            assert!(outbox.stage(*tenant, elsewhere));
         }
         tokio::time::timeout(Duration::from_secs(10), async {
             while scribe.audit_decisions().len() < tenants.len() {
@@ -412,9 +419,10 @@ mod tests {
         ));
         let mut event = decision("gateway.chat");
         event.request_id = selected.request_id.clone();
-        let call = call_capture_from_facts(selected).expect("payload projects");
+        let mut call = call_capture_from_facts(selected).expect("payload projects");
         let content = call.content_bytes();
         assert!(content > 0, "the selected request is accounted");
+        let _waiting = call.defer_objects().expect("the request holds an image");
         let call = ScribeWrite::from(call);
         assert_eq!(
             ScribeSink::lane(&call),

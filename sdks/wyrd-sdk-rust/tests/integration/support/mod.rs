@@ -552,9 +552,9 @@ impl Deployment {
             .expect("the execution details read")
     }
 
-    /// Start a local Operator hook and create the HTTP connection
+    /// Start a local reaction hook and create the HTTP connection
     /// `connection` pointing at it with bearer `token`, so a registered
-    /// Operator naming that connection delivers to the hook.
+    /// reaction naming that connection delivers to the hook.
     ///
     /// # Panics
     /// Panics when the connection cannot be created.
@@ -632,7 +632,7 @@ impl Deployment {
     }
 }
 
-/// A local Operator hook a [`Deployment::hooks`] connection points at.
+/// A local reaction hook a [`Deployment::hooks`] connection points at.
 pub struct Hooks {
     /// The local hook; kept so it keeps listening.
     _server: MockServer,

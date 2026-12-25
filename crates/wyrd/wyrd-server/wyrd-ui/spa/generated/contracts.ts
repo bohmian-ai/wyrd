@@ -40,7 +40,7 @@ export type Action = ActionExtract | ActionAgent | ActionCode | ActionApproval;
 /**
  * Action performed against a resource.
  */
-export type Action2 = "read" | "write" | "delete" | "invoke" | "install" | "lock" | "run" | "approve" | "suspend" | "recover" | "manage_access" | Action2AnyOf | "wildcard";
+export type Action2 = "read" | "write" | "delete" | "invoke" | "use" | "install" | "lock" | "run" | "approve" | "suspend" | "recover" | "manage_access" | Action2AnyOf | "wildcard";
 
 /**
  * One of several actions.
@@ -924,32 +924,6 @@ export interface AuditDelegationStep {
 }
 
 /**
- * Audit artifact or evidence bundle metadata.
- */
-export interface AuditSpec {
-  /**
-   * Audit description.
-   */
-  readonly description?: string | null;
-  /**
-   * Free-form details.
-   */
-  readonly details?: Readonly<Record<string, NonSecretValue>>;
-  /**
-   * Evidence artifact references.
-   */
-  readonly evidence_refs?: readonly Ref[];
-  /**
-   * Policy references.
-   */
-  readonly policy_refs?: readonly Ref[];
-  /**
-   * Subject Card references.
-   */
-  readonly subject_refs?: readonly Ref[];
-}
-
-/**
  * Public synchronous Oracle query request.
  *
  * Every query reads the same sources: its pinned published cut plus
@@ -1434,7 +1408,7 @@ export interface CardInventoryResponse {
 /**
  * Wyrd Card kind.
  */
-export type CardKind = "Data" | "Model" | "Experiment" | "Prompt" | "Agent" | "Verifier" | "Service" | "Policy" | "Mcp" | "Audit" | "Artifact" | "Trigger" | "Operator" | "Source" | "Repository";
+export type CardKind = "Data" | "Model" | "Experiment" | "Prompt" | "Agent" | "Verifier" | "Service" | "Mcp" | "Artifact" | "Repository";
 
 /**
  * How many listed Card versions of one kind the caller may read.
@@ -3090,6 +3064,11 @@ export interface DependsOnAnySucceeded {
 }
 
 /**
+ * Immutable tenant-scoped notification destination name.
+ */
+export type DestinationName = string;
+
+/**
  * One dimension in a field shape.
  */
 export type Dim = DimFixed | DimDynamic;
@@ -4520,24 +4499,24 @@ export interface FrameworkAdapterRef {
 }
 
 /**
- * A frozen reference to one effective Trigger or Operator.
+ * The frozen identity of one effective activation or reaction.
  *
- * A referenced Card is frozen by its exact UID; an inline body, which has no
- * Card, by the canonical digest of its typed spec. Binding projection, runs,
- * and dispatches store this identity so later Card changes never retarget
- * admitted work.
+ * Both are authored inline on a binding and frozen by the canonical digest of
+ * their typed body, so a later Card version never retargets admitted work.
+ * `uid` appears only on retained history that named a separately registered
+ * Card; no new work records it.
  */
 export type FrozenTarget = FrozenTargetUid | FrozenTargetDigest;
 
 /**
- * The canonical spec digest of an inline body.
+ * The canonical digest of the inline body.
  */
 export interface FrozenTargetDigest {
   readonly digest: string;
 }
 
 /**
- * A registered Card version.
+ * The separately registered Card version retained history named.
  */
 export interface FrozenTargetUid {
   readonly uid: CardUid;
@@ -4981,7 +4960,7 @@ export interface HttpConnectionAuthHeader {
 }
 
 /**
- * HTTP methods supported by an HTTP Operator action.
+ * HTTP methods supported by an HTTP reaction.
  */
 export type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
 
@@ -5201,50 +5180,12 @@ export interface InlineableRef_for_AgentSpecSibling {
  * the server rejects unresolved paths at the wire boundary. `Inline`
  * bodies are authored, not synthesized by the loader.
  */
-export type InlineableRef_for_OperatorSpec = CardRef | InlineableRef_for_OperatorSpecSibling | OperatorSpec | string;
-
-/**
- * A declaration-only reference to another submission in the same request.
- */
-export interface InlineableRef_for_OperatorSpecSibling {
-  /**
-   * Identity of the sibling submission; its version may be omitted.
-   */
-  readonly sibling: SiblingRef;
-}
-
-/**
- * A reference position that may carry an embedded child spec.
- *
- * Loaders rewrite `Path` values to `Sibling` values before submitting a request;
- * the server rejects unresolved paths at the wire boundary. `Inline`
- * bodies are authored, not synthesized by the loader.
- */
 export type InlineableRef_for_Prompt = CardRef | InlineableRef_for_PromptSibling | Prompt | string;
 
 /**
  * A declaration-only reference to another submission in the same request.
  */
 export interface InlineableRef_for_PromptSibling {
-  /**
-   * Identity of the sibling submission; its version may be omitted.
-   */
-  readonly sibling: SiblingRef;
-}
-
-/**
- * A reference position that may carry an embedded child spec.
- *
- * Loaders rewrite `Path` values to `Sibling` values before submitting a request;
- * the server rejects unresolved paths at the wire boundary. `Inline`
- * bodies are authored, not synthesized by the loader.
- */
-export type InlineableRef_for_TriggerSpec = CardRef | InlineableRef_for_TriggerSpecSibling | TriggerSpec | string;
-
-/**
- * A declaration-only reference to another submission in the same request.
- */
-export interface InlineableRef_for_TriggerSpecSibling {
   /**
    * Identity of the sibling submission; its version may be omitted.
    */
@@ -5646,60 +5587,6 @@ export interface LocatorRegionRegion {
  */
 export interface LocatorSlide {
   readonly slide: number;
-}
-
-/**
- * Log vendor connection. Discriminated by `vendor`.
- */
-export type LogConnection = LogConnectionLoki | LogConnectionElasticsearch | LogConnectionSplunk;
-
-/**
- * Elasticsearch / OpenSearch.
- */
-export interface LogConnectionElasticsearch {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  /**
-   * Default index or data stream.
-   */
-  readonly index?: string | null;
-  readonly vendor: "elasticsearch";
-}
-
-/**
- * Grafana Loki.
- */
-export interface LogConnectionLoki {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  readonly vendor: "loki";
-}
-
-/**
- * Splunk.
- */
-export interface LogConnectionSplunk {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  readonly vendor: "splunk";
 }
 
 /**
@@ -6177,66 +6064,6 @@ export interface MetricPoint {
 }
 
 /**
- * Metrics vendor connection. Discriminated by `vendor`.
- */
-export type MetricsConnection = MetricsConnectionPrometheus | MetricsConnectionDatadog | MetricsConnectionCloudwatch;
-
-/**
- * AWS CloudWatch.
- */
-export interface MetricsConnectionCloudwatch {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Default metric namespace.
-   */
-  readonly namespace?: string | null;
-  /**
-   * AWS region.
-   */
-  readonly region: string;
-  readonly vendor: "cloudwatch";
-}
-
-/**
- * Datadog metrics.
- */
-export interface MetricsConnectionDatadog {
-  /**
-   * Required API read scopes, e.g. `metrics_read`.
-   */
-  readonly api_scopes?: readonly string[];
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * API site, e.g. `datadoghq.com` or `datadoghq.eu`.
-   */
-  readonly site: string;
-  readonly vendor: "datadog";
-}
-
-/**
- * Prometheus / PromQL. Any PromQL-compatible backend (Grafana Mimir,
- * Grafana Cloud, Thanos, VictoriaMetrics) targets this variant via
- * `endpoint`.
- */
-export interface MetricsConnectionPrometheus {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  readonly vendor: "prometheus";
-}
-
-/**
  * Framework interface tag for a Model spec.
  */
 export type ModelInterface = ModelInterfaceSklearn | ModelInterfaceXgboost | ModelInterfaceLightgbm | ModelInterfaceCatboost | ModelInterfaceTorch | ModelInterfaceLightning | ModelInterfaceTensorflow | ModelInterfaceHuggingface | ModelInterfaceCustom;
@@ -6426,58 +6253,6 @@ export interface NonSecretValueStr {
 }
 
 /**
- * Typed notification destinations.
- */
-export type NotifyChannel = NotifyChannelPagerDuty | NotifyChannelSlack;
-
-/**
- * PagerDuty Events API v2 trigger through a tenant Global Integration key.
- */
-export interface NotifyChannelPagerDuty {
-  /**
-   * Name of the tenant's `pager_duty` connection.
-   */
-  readonly connection: ConnectionName;
-  /**
-   * Optional de-duplication key template; the dispatch ID when omitted.
-   */
-  readonly dedup_key?: string | null;
-  readonly kind: "pager_duty";
-  /**
-   * Route sent as `payload.custom_details.wyrd_route` for PagerDuty
-   * Service Routes.
-   */
-  readonly route: string;
-  /**
-   * PagerDuty event severity.
-   */
-  readonly severity: PagerDutySeverity;
-  /**
-   * Event summary template.
-   */
-  readonly summary: string;
-}
-
-/**
- * Slack `chat.postMessage` through a tenant workspace bot token.
- */
-export interface NotifyChannelSlack {
-  /**
-   * Slack conversation ID the app may post in.
-   */
-  readonly channel_id: string;
-  /**
-   * Name of the tenant's `slack` connection.
-   */
-  readonly connection: ConnectionName;
-  readonly kind: "slack";
-  /**
-   * Message text template.
-   */
-  readonly text: string;
-}
-
-/**
  * Null placement of one declared physical sort key.
  */
 export type NullOrderWire = "first" | "last";
@@ -6504,11 +6279,6 @@ export interface NumpyMeta {
    */
   readonly shape?: readonly number[];
 }
-
-/**
- * Object-store record format.
- */
-export type ObjectFormat = "parquet" | "jsonl" | "arrow_ipc" | "csv";
 
 /**
  * One discovered custom attribute key and all observed native OTel value types.
@@ -8012,7 +7782,7 @@ export interface ObserveTracesSummaryResponse {
 }
 
 /**
- * Operator execution limits.
+ * HTTP reaction execution limits.
  */
 export interface OperatorBudget {
   /**
@@ -8029,7 +7799,7 @@ export interface OperatorBudget {
  * Durable identity of one tenant Operator connection.
  *
  * The server mints it on create; secret rotation, metadata updates,
- * disable, and re-enable keep it, so Cards name the connection by its
+ * disable, and re-enable keep it, so destinations and HTTP reactions name the connection by its
  * immutable name while management surfaces address it by this ID.
  */
 export type OperatorConnectionId = string;
@@ -8171,7 +7941,7 @@ export interface OperatorConnectionViewSlack {
  * Durable identity of one Operator dispatch in `wyrd.operator_dispatches`.
  *
  * Settlement of a failed binding-created run mints one per distinct
- * configured Operator. Every delivery retry keeps it, so it is also the
+ * configured reaction. Every delivery retry keeps it, so it is also the
  * idempotency key an external destination may honor.
  */
 export type OperatorDispatchId = string;
@@ -8189,7 +7959,7 @@ export interface OperatorDispatchState {
    */
   readonly error?: VerificationError | null;
   /**
-   * The frozen Operator Card UID or inline-spec digest.
+   * The frozen reaction identity.
    */
   readonly operator: FrozenTarget;
   /**
@@ -8202,76 +7972,6 @@ export interface OperatorDispatchState {
  * Delivery state of one Operator dispatch.
  */
 export type OperatorDispatchStatus = "pending" | "running" | "retrying" | "delivered" | "failed";
-
-/**
- * A server-owned side-effect template.
- */
-export type OperatorSpec = OperatorSpecNotify | OperatorSpecHttp;
-
-/**
- * Perform an HTTP request.
- */
-export interface OperatorSpecHttp {
-  /**
-   * Credential authority; omitted for an unauthenticated request.
-   */
-  readonly auth?: HttpAuth | null;
-  /**
-   * Optional structured JSON body; string values are templates.
-   */
-  readonly body?: JsonValue;
-  /**
-   * Optional execution limits.
-   */
-  readonly budget?: OperatorBudget | null;
-  /**
-   * Optional human-readable purpose.
-   */
-  readonly description?: string | null;
-  /**
-   * Optional expected response status; any 2xx is accepted when omitted.
-   */
-  readonly expect_status?: number | null;
-  /**
-   * Optional request headers; values are templates.
-   */
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly kind: "http";
-  /**
-   * HTTP method.
-   */
-  readonly method: HttpMethod;
-  /**
-   * Optional request timeout, clipped to [`MAX_ATTEMPT_SECONDS`].
-   */
-  readonly timeout_seconds?: number | null;
-  /**
-   * URL template; its origin is literal and `{{field}}` placeholders may
-   * appear only in the path and query. A template beginning with `/` is
-   * path-only and is sent to the origin stored on the `auth`
-   * connection, read at each attempt; it requires `auth`.
-   */
-  readonly url: string;
-}
-
-/**
- * Send a typed notification.
- */
-export interface OperatorSpecNotify {
-  /**
-   * Optional execution limits.
-   */
-  readonly budget?: OperatorBudget | null;
-  /**
-   * Notification destination and payload.
-   */
-  readonly channel: NotifyChannel;
-  /**
-   * Optional human-readable purpose.
-   */
-  readonly description?: string | null;
-  readonly kind: "notify";
-}
 
 /**
  * Group source-list order: recorded_at (server-recorded input time, the default) or inputs.<slot> with .field and [n] selectors naming a sortable key of a source slot that reads a source input. Ties order by recorded_at, then execution ID.
@@ -8349,11 +8049,6 @@ export interface OwnerInvitationView {
    */
   readonly recipient: string;
 }
-
-/**
- * PagerDuty Events API v2 severities.
- */
-export type PagerDutySeverity = "critical" | "error" | "warning" | "info";
 
 /**
  * Pandas interface metadata.
@@ -8849,7 +8544,7 @@ export interface PermissionCatalogEntry {
 /**
  * Kind of object scope a catalog operation accepts.
  */
-export type PermissionScopeKind = "all" | "card" | "verifier_card" | "service_card" | "bifrost" | "gateway" | "tool" | "analytics" | "github_connection";
+export type PermissionScopeKind = "all" | "card" | "verifier_card" | "service_card" | "bifrost" | "gateway" | "tool" | "analytics" | "destination" | "connection" | "github_connection";
 
 /**
  * The authoritative physical layout of one Bifrost table.
@@ -9117,50 +8812,6 @@ export interface PolarsMeta {
    * Installed polars version inferred by the Python boundary.
    */
   readonly framework_version: string;
-}
-
-/**
- * One policy rule.
- */
-export interface PolicyRule {
-  /**
-   * Action such as `allow`, `warn`, `block`, or `approval_required`.
-   */
-  readonly action: string;
-  /**
-   * Rule expression.
-   */
-  readonly expression: string;
-  /**
-   * Rule metadata.
-   */
-  readonly metadata?: Readonly<Record<string, NonSecretValue>>;
-  /**
-   * Rule name.
-   */
-  readonly name: string;
-}
-
-/**
- * Declarative policy rule set.
- */
-export interface PolicySpec {
-  /**
-   * Policy description.
-   */
-  readonly description?: string | null;
-  /**
-   * Free-form details.
-   */
-  readonly details?: Readonly<Record<string, NonSecretValue>>;
-  /**
-   * Enforcement mode.
-   */
-  readonly enforcement?: string | null;
-  /**
-   * Policy rules.
-   */
-  readonly rules?: readonly PolicyRule[];
 }
 
 /**
@@ -10054,6 +9705,77 @@ export interface RangeSpecVariant1 {
 }
 
 /**
+ * One authored entry of a binding's `on_failure` or `on_verdict_change` list.
+ *
+ * Each reaction is dispatched independently. A `destination` reaction names a
+ * workspace destination, whose connection, routing, and default message live
+ * outside the Card; an `http` reaction carries its complete request inline.
+ */
+export type Reaction = ReactionDestination | ReactionHttp;
+
+/**
+ * Send a message through a workspace notification destination.
+ */
+export interface ReactionDestination {
+  /**
+   * Name of the workspace destination.
+   */
+  readonly destination: DestinationName;
+  readonly kind: "destination";
+  /**
+   * Message template used instead of the destination's default: the Slack
+   * text or the PagerDuty summary.
+   */
+  readonly message?: string | null;
+}
+
+/**
+ * Perform an HTTP request.
+ */
+export interface ReactionHttp {
+  /**
+   * Credential authority; omitted for an unauthenticated request.
+   */
+  readonly auth?: HttpAuth | null;
+  /**
+   * Optional structured JSON body; string values are templates.
+   */
+  readonly body?: JsonValue;
+  /**
+   * Optional execution limits.
+   */
+  readonly budget?: OperatorBudget | null;
+  /**
+   * Optional human-readable purpose.
+   */
+  readonly description?: string | null;
+  /**
+   * Optional expected response status; any 2xx is accepted when omitted.
+   */
+  readonly expect_status?: number | null;
+  /**
+   * Optional request headers; values are templates.
+   */
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly kind: "http";
+  /**
+   * HTTP method.
+   */
+  readonly method: HttpMethod;
+  /**
+   * Optional request timeout, clipped to [`MAX_ATTEMPT_SECONDS`].
+   */
+  readonly timeout_seconds?: number | null;
+  /**
+   * URL template; its origin is literal and `{{field}}` placeholders may
+   * appear only in the path and query. A template beginning with `/` is
+   * path-only and is sent to the origin stored on the `auth` connection,
+   * read at each attempt; it requires `auth`.
+   */
+  readonly url: string;
+}
+
+/**
  * How much a reasoning model reasons before it answers.
  *
  * The levels are the Chat Completions `reasoning_effort` values; a
@@ -10182,39 +9904,9 @@ export interface RegisteredArtifactCard {
 }
 
 /**
- * Registered `Audit` Card envelope.
- */
-export interface RegisteredAuditCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Audit";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: AuditSpec;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
  * One registered Card envelope as `cards.get` returns it, discriminated by `kind`.
  */
-export type RegisteredCard = RegisteredDataCard | RegisteredModelCard | RegisteredArtifactCard | RegisteredExperimentCard | RegisteredPromptCard | RegisteredAgentCard | RegisteredMcpCard | RegisteredServiceCard | RegisteredAuditCard | RegisteredVerifierCard | RegisteredTriggerCard | RegisteredOperatorCard | RegisteredRepositoryCard | RegisteredUntypedCard;
+export type RegisteredCard = RegisteredDataCard | RegisteredModelCard | RegisteredArtifactCard | RegisteredExperimentCard | RegisteredPromptCard | RegisteredAgentCard | RegisteredMcpCard | RegisteredServiceCard | RegisteredVerifierCard | RegisteredRepositoryCard;
 
 /**
  * Registered `Data` Card envelope.
@@ -10337,66 +10029,6 @@ export interface RegisteredModelCard {
 }
 
 /**
- * Registered `Operator` Card envelope.
- */
-export interface RegisteredOperatorCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Operator";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: OperatorSpec;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
- * Registered `Policy` Card envelope; its spec is not typed yet.
- */
-export interface RegisteredPolicyCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Policy";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: Readonly<Record<string, JsonValue>>;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
  * Registered `Prompt` Card envelope.
  */
 export interface RegisteredPromptCard {
@@ -10485,71 +10117,6 @@ export interface RegisteredServiceCard {
    */
   readonly status?: Status | null;
 }
-
-/**
- * Registered `Source` Card envelope; its spec is not typed yet.
- */
-export interface RegisteredSourceCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Source";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: Readonly<Record<string, JsonValue>>;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
- * Registered `Trigger` Card envelope.
- */
-export interface RegisteredTriggerCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Trigger";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: TriggerSpec;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
- * Registered Card envelope of a kind whose spec is not typed yet.
- */
-export type RegisteredUntypedCard = RegisteredPolicyCard | RegisteredSourceCard;
 
 /**
  * Registered `Verifier` Card envelope.
@@ -11072,7 +10639,7 @@ export interface ResolvedShortLink {
 /**
  * Resource the permission applies to.
  */
-export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "rum_source" | "tool" | "analytics" | "usage" | "storage" | ResourceAnyOf | "wildcard";
+export type Resource = "cards" | "services" | "destinations" | "connections" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "rum_source" | "tool" | "analytics" | "usage" | "storage" | ResourceAnyOf | "wildcard";
 
 /**
  * One of several resources.
@@ -13464,172 +13031,6 @@ export interface SourceAnchor {
 }
 
 /**
- * Credential reference for Source read access. Every secret is a named
- * server-side environment variable resolved at read time; the Card carries
- * only the env-var *name*, never a secret value (Doctrine #7).
- *
- * `CredentialRef` (see `common.rs`) is a distinct type used on ServiceSpec
- * for outbound service identity. `SourceAuth` is the read-path credential
- * shape, scoped to Source Cards.
- */
-export type SourceAuth = SourceAuthNone | SourceAuthEnv | SourceAuthBasic | SourceAuthMultiEnv | SourceAuthSecretStore;
-
-/**
- * Username (non-secret) plus a password read from an env var.
- */
-export interface SourceAuthBasic {
-  /**
-   * Server-side env-var name holding the password.
-   */
-  readonly password_env: string;
-  readonly scheme: "basic";
-  /**
-   * Login user (redacted in Debug output; omitted from logs to avoid accidental exposure).
-   */
-  readonly username: string;
-}
-
-/**
- * Single secret read from one env var (bearer token, password, connection
- * secret, key-pair, or service-account JSON delivered via env).
- */
-export interface SourceAuthEnv {
-  /**
-   * Server-side env-var name holding the secret.
-   */
-  readonly env: string;
-  readonly scheme: "env";
-}
-
-/**
- * Multiple named secrets, each read from its own env var. Keys are logical
- * credential names (e.g. `api_key`, `app_key`); values are env-var names.
- */
-export interface SourceAuthMultiEnv {
-  readonly scheme: "multi_env";
-  /**
-   * Logical credential name → server-side env-var name.
-   */
-  readonly vars: Readonly<Record<string, string>>;
-}
-
-/**
- * No credential (public/unauthenticated endpoint).
- */
-export interface SourceAuthNone {
-  readonly scheme: "none";
-}
-
-/**
- * Secret stored in a server-side secret store (Vault, AWS SSM, GCP
- * Secret Manager). Carries only the provider identifier and secret path,
- * never the secret value.
- */
-export interface SourceAuthSecretStore {
-  /**
-   * Secret name or path within the provider.
-   */
-  readonly name: string;
-  /**
-   * Provider identifier, e.g. `vault`, `aws-ssm`, `gcp-secretmanager`.
-   */
-  readonly provider: string;
-  readonly scheme: "secret_store";
-}
-
-/**
- * Read-shape bucket. The top-level discriminator (`kind`) is the *shape of
- * data a consumer reads*, not the vendor. Vendors live inside each variant.
- */
-export type SourceKind = SourceKindObjectStore | SourceKindSqlWarehouse | SourceKindMetrics | SourceKindLogs | SourceKindTraces;
-
-/**
- * Log query. Yields log records.
- */
-export interface SourceKindLogs {
-  /**
-   * Vendor connection coordinates and auth.
-   */
-  readonly connection: LogConnection;
-  readonly kind: "logs";
-}
-
-/**
- * Metric/time-series query. Yields a labeled time series.
- */
-export interface SourceKindMetrics {
-  /**
-   * Vendor connection coordinates and auth.
-   */
-  readonly connection: MetricsConnection;
-  readonly kind: "metrics";
-}
-
-/**
- * Blobs at a URI parsed by `format`. Vendor (GCS/S3/Azure/file) is the
- * URI scheme. Yields a record stream.
- */
-export interface SourceKindObjectStore {
-  /**
-   * Credential reference for the object store. Defaults to `None`
-   * (unauthenticated / ambient IAM). Use `Env` for service-account
-   * keys or `SecretStore` for Vault/SSM-managed credentials.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * On-disk record format.
-   */
-  readonly format: ObjectFormat;
-  readonly kind: "object_store";
-  /**
-   * Object URI, e.g. `gs://bucket/prefix`, `s3://bucket/prefix`,
-   * `az://container/prefix`, or `file:///path`. Must not embed
-   * credentials in the authority component (Doctrine #7).
-   */
-  readonly uri: string;
-}
-
-/**
- * SQL query against a warehouse. Yields a row set.
- */
-export interface SourceKindSqlWarehouse {
-  /**
-   * Vendor connection coordinates and auth.
-   */
-  readonly connection: SqlConnection;
-  readonly kind: "sql_warehouse";
-}
-
-/**
- * Trace/span query. Yields spans.
- */
-export interface SourceKindTraces {
-  /**
-   * Vendor connection coordinates and auth.
-   */
-  readonly connection: TraceConnection;
-  readonly kind: "traces";
-}
-
-/**
- * Read-side reference to an external data system. Wyrd reads, never writes.
- */
-export interface SourceSpec {
-  /**
-   * Non-secret read defaults (projection, page size, time-window hints).
-   */
-  readonly defaults?: Readonly<Record<string, NonSecretValue>>;
-  /**
-   * Source description.
-   */
-  readonly description?: string | null;
-  /**
-   * Read-shape bucket plus its vendor connection.
-   */
-  readonly source: SourceKind;
-}
-
-/**
  * Group source reference: verifiers.<name>.inputs.<slot> or verifiers.<name>.requirements.<requirement>.outcome, selecting one whole slot or requirement outcome per source execution.
  */
 export type SourceText = string;
@@ -13637,7 +13038,7 @@ export type SourceText = string;
 /**
  * One typed Wyrd Card spec variant.
  */
-export type Spec = DataSpec | ModelSpec | ExperimentSpec | PromptSpec | AgentSpec | VerifierSpec | ServiceSpec | PolicySpec | McpSpec | AuditSpec | ArtifactSpec | TriggerSpec | OperatorSpec | SourceSpec | RepositorySpec;
+export type Spec = DataSpec | ModelSpec | ExperimentSpec | PromptSpec | AgentSpec | VerifierSpec | ServiceSpec | McpSpec | ArtifactSpec | RepositorySpec;
 
 /**
  * Canonical hash of a [`Spec`] over its RFC 8785 (JCS) canonicalized JSON.
@@ -13722,92 +13123,6 @@ export interface SplitStrategyIndices {
 export interface SplitStrategyMaterialized {
   readonly kind: "Materialized";
   readonly value: Ref;
-}
-
-/**
- * SQL-warehouse vendor connection. Discriminated by `vendor`.
- */
-export type SqlConnection = SqlConnectionBigQuery | SqlConnectionSnowflake | SqlConnectionPostgres;
-
-/**
- * Google BigQuery.
- */
-export interface SqlConnectionBigQuery {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Default dataset.
-   */
-  readonly dataset?: string | null;
-  /**
-   * Processing location, e.g. `US` or `EU`.
-   */
-  readonly location?: string | null;
-  /**
-   * GCP project id.
-   */
-  readonly project: string;
-  readonly vendor: "big_query";
-}
-
-/**
- * PostgreSQL (and wire-compatible engines).
- */
-export interface SqlConnectionPostgres {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Database name.
-   */
-  readonly database: string;
-  /**
-   * Host name.
-   */
-  readonly host: string;
-  /**
-   * TCP port.
-   */
-  readonly port?: number | null;
-  /**
-   * TLS mode, e.g. `require` or `verify-full`.
-   */
-  readonly sslmode?: string | null;
-  readonly vendor: "postgres";
-}
-
-/**
- * Snowflake.
- */
-export interface SqlConnectionSnowflake {
-  /**
-   * Account identifier.
-   */
-  readonly account: string;
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Database.
-   */
-  readonly database: string;
-  /**
-   * Session role.
-   */
-  readonly role?: string | null;
-  /**
-   * Default schema.
-   */
-  readonly schema?: string | null;
-  readonly vendor: "snowflake";
-  /**
-   * Virtual warehouse.
-   */
-  readonly warehouse: string;
 }
 
 /**
@@ -14364,61 +13679,6 @@ export type TorchSaveFormat = "Safetensors" | "Pickle";
  */
 export type TorchSaveFormat2 = "Safetensors" | "Pickle";
 
-/**
- * Trace vendor connection. Discriminated by `vendor`.
- *
- * No `OtlpHttp` variant: OTLP (OpenTelemetry Protocol) is an
- * ingestion/push protocol. Wyrd reads traces from vendor query APIs
- * (Jaeger HTTP Query API, Tempo HTTP API, Datadog APM REST), which are
- * distinct from OTLP ingest endpoints.
- */
-export type TraceConnection = TraceConnectionTempo | TraceConnectionDatadogApm | TraceConnectionJaeger;
-
-/**
- * Datadog APM.
- */
-export interface TraceConnectionDatadogApm {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * API site, e.g. `datadoghq.com`.
-   */
-  readonly site: string;
-  readonly vendor: "datadog_apm";
-}
-
-/**
- * Jaeger.
- */
-export interface TraceConnectionJaeger {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  readonly vendor: "jaeger";
-}
-
-/**
- * Grafana Tempo.
- */
-export interface TraceConnectionTempo {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  readonly vendor: "tempo";
-}
-
 export type TraceId = string;
 
 /**
@@ -14829,7 +14089,7 @@ export interface TrustedIssuerView {
 /**
  * Card kinds whose `spec` and `status` `cards.get` types.
  */
-export type TypedCardKind = "Data" | "Model" | "Artifact" | "Experiment" | "Prompt" | "Agent" | "Mcp" | "Service" | "Audit" | "Verifier" | "Trigger" | "Operator" | "Repository";
+export type TypedCardKind = "Data" | "Model" | "Artifact" | "Experiment" | "Prompt" | "Agent" | "Mcp" | "Service" | "Verifier" | "Repository";
 
 /**
  * One named evidence slot.
@@ -15067,20 +14327,21 @@ export interface VerdictTransformScore {
  * One inline declaration attaching a Verifier to its containing subject.
  *
  * Authored on a Service, a Service component occurrence, or a standalone
- * Agent. Registration resolves and UID-pins the Verifier, the effective
- * Trigger, and every effective Operator before the owning Card persists.
+ * Agent. Declaration resolves and UID-pins the Verifier and every
+ * workspace destination before the owning Card persists; the activation and
+ * reactions are part of the owning Card version and its digest.
  */
 export interface VerificationBinding {
   /**
-   * Operators dispatched independently after a `failed` verdict.
+   * Reactions dispatched independently after a `failed` verdict.
    *
    * Empty means a failed result stays durable with no reaction. A
    * `group_end` binding refuses this list; it reacts through
    * [`Self::on_verdict_change`] instead.
    */
-  readonly on_failure?: readonly InlineableRef_for_OperatorSpec[];
+  readonly on_failure?: readonly Reaction[];
   /**
-   * Operators dispatched independently when a settled group judgment's
+   * Reactions dispatched independently when a settled group judgment's
    * verdict differs from the preceding settled judgment of the same
    * binding and group.
    *
@@ -15088,14 +14349,14 @@ export interface VerificationBinding {
    * the baseline and dispatches nothing; an unchanged verdict dispatches
    * nothing.
    */
-  readonly on_verdict_change?: readonly InlineableRef_for_OperatorSpec[];
+  readonly on_verdict_change?: readonly Reaction[];
   /**
-   * When the bound Verifier runs, inline or as a referenced Trigger Card.
+   * When the bound Verifier runs.
    *
    * Absent means explicit-only: the binding attaches the Verifier to its
    * subject for direct invocation and nothing activates it.
    */
-  readonly runs_on?: InlineableRef_for_TriggerSpec | null;
+  readonly runs_on?: TriggerSpec | null;
   /**
    * The exact Verifier Card this subject is verified by.
    */
@@ -16394,10 +15655,10 @@ export type WyrdErrorCode =
   | "WYRD_SESSION_500_APPEND"
   | "WYRD_SESSION_500_RECENT"
   | "WYRD_SOURCE_400_VALIDATION"
+  | "WYRD_SPEC_400_DESTINATION_UNAVAILABLE"
   | "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR"
   | "WYRD_SPEC_400_DUPLICATE_SUBMISSION"
   | "WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING"
-  | "WYRD_SPEC_400_INVALID_BINDING_REF_KIND"
   | "WYRD_SPEC_400_INVALID_OPERATOR"
   | "WYRD_SPEC_400_INVALID_SERVICE_COMPONENT_KIND"
   | "WYRD_SPEC_400_INVALID_VERIFIER_REF_KIND"

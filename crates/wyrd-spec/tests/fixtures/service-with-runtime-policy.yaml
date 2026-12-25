@@ -10,7 +10,7 @@ metadata:
     team: retention
 
 spec:
-  description: Autonomous churn remediation operator + drift trigger
+  description: Autonomous churn remediation agent
   service_type: agent
 
   runtime:
@@ -26,13 +26,8 @@ spec:
         value: 4.0
 
   components:
-    - alias: trigger
+    - alias: remediator
       ref:
-        kind: Trigger
-        name: churn-drift-trigger
-        version: 1.0.0
-    - alias: operator
-      ref:
-        kind: Operator
-        name: churn-retrain-on-drift
+        kind: Agent
+        name: churn-remediator
         version: 1.0.0

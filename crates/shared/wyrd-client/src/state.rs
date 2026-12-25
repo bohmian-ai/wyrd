@@ -3317,7 +3317,7 @@ pub(crate) mod tests {
         .expect("static drift Verifier decodes")
     }
 
-    /// Build a binding that attaches `verifier`, with an inline Trigger
+    /// Build a binding that attaches `verifier`, with an inline
     /// activation when one is given and explicit-only otherwise.
     ///
     /// # Panics
@@ -3328,11 +3328,9 @@ pub(crate) mod tests {
     ) -> VerificationBinding {
         VerificationBinding {
             verifier: Ref::Ref(verifier),
-            runs_on: activation.map(|activation| {
-                InlineableRef::Inline(Box::new(TriggerSpec {
-                    description: None,
-                    activation,
-                }))
+            runs_on: activation.map(|activation| TriggerSpec {
+                description: None,
+                activation,
             }),
             on_failure: Vec::new(),
             on_verdict_change: Vec::new(),

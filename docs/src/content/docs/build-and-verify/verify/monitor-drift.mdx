@@ -10,7 +10,7 @@ order: 4
 
 Have the server check a checkout Service's latency on a schedule, with no call from your application.
 
-The application only records samples. A `schedule` Trigger tells the server when to judge them: each run judges the samples recorded since the previous one, called a window.
+The application only records samples. A `schedule` on the binding tells the server when to judge them: each run judges the samples recorded since the previous one, called a window.
 
 ## Before you start
 
@@ -18,13 +18,11 @@ Finish [Set up Wyrd](/get-started/setup/). Work in its `quickstart` directory wi
 
 ## 1. Declare the check
 
-Save three Cards: the `checkout` Service, the `latency-budget` Verifier it is checked by, and the `every-minute` Trigger that runs it.
+Save two Cards: the `checkout` Service, whose binding sets the schedule, and the `latency-budget` Verifier it is checked by.
 
 <CodeFromFile file="examples/scheduled-check/checkout/checkout.yaml" lang="yaml" title="checkout/checkout.yaml" />
 
 <CodeFromFile file="examples/scheduled-check/checkout/latency-budget.yaml" lang="yaml" title="checkout/latency-budget.yaml" />
-
-<CodeFromFile file="examples/scheduled-check/checkout/every-minute.yaml" lang="yaml" title="checkout/every-minute.yaml" />
 
 The check fails a window whose mean latency is above 100 ms. Declare the Cards and pull the Service, as a deployment does:
 
@@ -204,7 +202,7 @@ Each stored result names the exact Verifier and Service versions it judged.
 
 <Aside type="note" title="Choose a real schedule">
 
-A minute keeps this guide short. A production check usually runs hourly or daily, such as `cron: "0 * * * *"`. `cron` is evaluated in UTC unless the Trigger sets `tz`. A window missed while the server was down is skipped, not judged later.
+A minute keeps this guide short. A production check usually runs hourly or daily, such as `cron: "0 * * * *"`. `cron` is evaluated in UTC unless the binding sets `tz`. A window missed while the server was down is skipped, not judged later.
 
 </Aside>
 

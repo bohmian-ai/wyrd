@@ -15,7 +15,6 @@ import type {
   RegisteredCard,
   RegisteredModelCard,
   RegisteredVerifierCard,
-  TypedCardKind,
   VerificationResult,
   WyrdState,
 } from "wyrd-ai";
@@ -27,14 +26,7 @@ expectTypeOf<
   >["state"]
 >().toEqualTypeOf<DriftBaselineState>();
 
-// Deferred kinds keep an untyped spec until the kind is typed.
-expectTypeOf<"Policy">().not.toExtend<TypedCardKind>();
-expectTypeOf({
-  apiVersion: "wyrd/v1",
-  kind: "Policy",
-  metadata: { name: "policy" },
-  spec: { rules: [] },
-} as const).toExtend<RegisteredCard>();
+expectTypeOf<"Policy">().not.toExtend<CardKind>();
 expectTypeOf<"Workflow">().not.toExtend<CardKind>();
 
 const undeclared: RegisteredVerifierCard = {

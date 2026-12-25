@@ -11,8 +11,8 @@ ever returns redacted metadata; this handle only calls it::
     connections.update(view["connection_id"], {"provider": "slack", "bot_token": rotated})
     connections.disable(view["connection_id"])
 
-Operator Cards name a connection by provider and name; rotating its secret
-never requires a Card revision.
+Destinations and HTTP reactions name a connection; rotating its secret never
+requires a new Card version.
 """
 
 from .._wyrd.operators import OperatorConnections

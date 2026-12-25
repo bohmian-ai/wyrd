@@ -761,7 +761,7 @@ mod tests {
 
     use super::*;
     use crate::card::agent::{AgentRunConfigSpec, AgentSpec};
-    use crate::card::audit::AuditSpec;
+    use crate::card::experiment::ExperimentSpec;
     use crate::card::service::{ServiceComponent, ServiceSpec};
 
     fn sample_ref() -> CardRef {
@@ -964,23 +964,23 @@ mod tests {
             uid: None,
             ..authored_ref.clone()
         };
-        let spec = Spec::Audit(AuditSpec {
-            subject_refs: vec![authored_ref.into()],
-            ..AuditSpec::default()
+        let spec = Spec::Experiment(ExperimentSpec {
+            target_refs: vec![authored_ref.into()],
+            ..ExperimentSpec::default()
         });
 
         let bound = bind_scoped_card_ref_uids(
-            &CardKind::Audit,
+            &CardKind::Experiment,
             spec,
             &[(lookup_ref, resolved_uid.clone())],
         )
-        .expect("Audit spec remains valid after UID binding");
+        .expect("Experiment spec remains valid after UID binding");
 
-        let Spec::Audit(bound) = bound else {
-            panic!("expected an Audit spec");
+        let Spec::Experiment(bound) = bound else {
+            panic!("expected an Experiment spec");
         };
         assert_eq!(
-            bound.subject_refs[0]
+            bound.target_refs[0]
                 .as_card_ref()
                 .and_then(|card_ref| card_ref.uid.clone()),
             Some(resolved_uid)
@@ -1063,17 +1063,13 @@ mod tests {
         assert!(!with_uid.same_identity(&different_version));
     }
 
-    /// Build a verification binding whose Verifier, Trigger, and Operator
-    /// slots are all unresolved authored paths under `dir`.
+    /// Build a verification binding whose Verifier is an unresolved authored
+    /// path under `dir`.
     fn path_binding(dir: &str) -> crate::card::verifier::VerificationBinding {
         crate::card::verifier::VerificationBinding {
             verifier: Ref::Path(PathBuf::from(format!("{dir}/verifier.yaml"))),
-            runs_on: Some(InlineableRef::Path(PathBuf::from(format!(
-                "{dir}/trigger.yaml"
-            )))),
-            on_failure: vec![InlineableRef::Path(PathBuf::from(format!(
-                "{dir}/operator.yaml"
-            )))],
+            runs_on: None,
+            on_failure: Vec::new(),
             on_verdict_change: Vec::new(),
         }
     }
@@ -1098,11 +1094,7 @@ mod tests {
             vec![
                 PathBuf::from("components/model.yaml"),
                 PathBuf::from("component/verifier.yaml"),
-                PathBuf::from("component/trigger.yaml"),
-                PathBuf::from("component/operator.yaml"),
                 PathBuf::from("service/verifier.yaml"),
-                PathBuf::from("service/trigger.yaml"),
-                PathBuf::from("service/operator.yaml"),
             ]
         );
     }
@@ -1280,9 +1272,9 @@ mod tests {
     /// loses the embedded spec's message.
     #[test]
     fn inlineable_ref_reports_the_inline_spec_error() {
-        use crate::card::trigger::TriggerSpec;
+        use crate::card::agent::AgentSpec;
         let decode =
-            |value: serde_json::Value| serde_json::from_value::<InlineableRef<TriggerSpec>>(value);
+            |value: serde_json::Value| serde_json::from_value::<InlineableRef<AgentSpec>>(value);
         let card_ref = serde_json::to_value(sample_ref()).expect("ref encodes");
 
         assert_eq!(
@@ -1290,24 +1282,28 @@ mod tests {
             Some(&sample_ref())
         );
         assert_eq!(
-            decode(serde_json::json!({ "sibling": card_ref }))
+            decode(serde_json::json!({ "sibling": card_ref.clone() }))
                 .expect("sibling decodes")
                 .as_sibling(),
             Some(&SiblingRef::from(&sample_ref()))
         );
         assert!(
-            decode(serde_json::json!({ "kind": "group_end", "after": "365d" }))
-                .expect("inline decodes")
-                .as_inline()
-                .is_some()
+            decode(serde_json::json!({
+                "prompt": card_ref, "execution_route": {"kind": "native"}
+            }))
+            .expect("inline decodes")
+            .as_inline()
+            .is_some()
         );
         assert!(matches!(
-            decode(serde_json::json!("./trigger.yaml")).expect("path decodes"),
+            decode(serde_json::json!("./agent.yaml")).expect("path decodes"),
             InlineableRef::Path(_)
         ));
-        let refused = decode(serde_json::json!({ "kind": "group_end", "after": "366d" }))
-            .expect_err("over a year is refused")
-            .to_string();
-        assert!(refused.contains("365d"), "{refused}");
+        let refused = decode(serde_json::json!({
+            "prompt": card_ref, "execution_route": {"kind": "native"}, "temprature": 1
+        }))
+        .expect_err("an unknown field is refused")
+        .to_string();
+        assert!(refused.contains("temprature"), "{refused}");
     }
 }

@@ -113,7 +113,7 @@ def test_registering_the_graph_again_is_idempotent(
 
     assert again.root == support_desk["support-desk"]
     status = cards.get(again.root).status
-    # The desk's only binding has no schedule Trigger, so none is projected.
+    # The desk's only binding has no schedule, so none is projected.
     assert status is not None and status.get("verification") is None
 
 
@@ -121,7 +121,6 @@ def test_cards_get_returns_every_kind_as_envelope(
     cards: Cards, support_desk: dict[str, CardRef]
 ) -> None:
     baseline = declare(cards, "cards/latency_baseline/latency-baseline.yaml")["latency-baseline"]
-    daily = declare(cards, "cards/scheduled_drift_alerts_operator/daily.yaml")["daily"]
     refs = [
         (CardKind.Data, baseline),
         (CardKind.Model, support_desk["support-model"]),
@@ -129,8 +128,6 @@ def test_cards_get_returns_every_kind_as_envelope(
         (CardKind.Agent, support_desk["support-agent"]),
         (CardKind.Verifier, support_desk["no-refund-promise"]),
         (CardKind.Service, support_desk["support-desk"]),
-        (CardKind.Trigger, daily),
-        (CardKind.Operator, support_desk["notify-support"]),
     ]
 
     envelopes = [cards.get(ref) for _, ref in refs]
@@ -150,15 +147,13 @@ def test_cards_get_returns_every_kind_as_envelope(
         assert dumped["metadata"] == envelope.metadata
         assert json.loads(envelope.model_dump_json()) == dumped
 
-    data, model, prompt, agent, verifier, service, trigger, operator = envelopes
+    data, model, prompt, agent, verifier, service = envelopes
     assert [column["name"] for column in data.spec["schema"]["columns"]] == ["latency", "tier"]
     assert model.metadata["artifact_hash"]
     assert prompt.spec["model"] == "gpt-4o"
     assert agent.spec["run_config"]["max_iterations"] == 2
     assert verifier.spec["requirements"][0]["check"]["kind"] == "assert"
     assert service.spec["service_type"] == "agent"
-    assert trigger.spec["kind"] == "schedule"
-    assert operator.spec["kind"] == "http"
 
 
 def test_artifact_without_digest_declares(cards: Cards, support_desk: dict[str, CardRef]) -> None:

@@ -84,7 +84,7 @@ impl OperatorConnections {
     ///   secret.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the caller lacks `operators:write`, the body
+    /// Returns a Wyrd error when the caller lacks `connections:write`, the body
     /// is invalid, the name is taken for the provider, the server's active key
     /// is unavailable, or the request fails.
     pub async fn create(
@@ -101,7 +101,7 @@ impl OperatorConnections {
     /// order.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the caller lacks `operators:read` or the
+    /// Returns a Wyrd error when the caller lacks `connections:read` or the
     /// request fails.
     pub async fn list(&self) -> Result<Vec<OperatorConnectionView>, WyrdError> {
         let page: OperatorConnectionPage = self
@@ -118,7 +118,7 @@ impl OperatorConnections {
     /// * `connection_id` - The connection to read.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the caller lacks `operators:read`, the
+    /// Returns a Wyrd error when the caller lacks `connections:read`, the
     /// connection is not in the caller's tenant, or the request fails.
     pub async fn get(
         &self,
@@ -139,7 +139,7 @@ impl OperatorConnections {
     ///   stored one, and omitted fields keep their stored values.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the caller lacks `operators:write`, the
+    /// Returns a Wyrd error when the caller lacks `connections:write`, the
     /// connection is unknown, the provider tag differs, the update is invalid,
     /// the active key is unavailable, or the request fails.
     pub async fn update(
@@ -159,7 +159,7 @@ impl OperatorConnections {
     /// * `connection_id` - The connection to disable.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the caller lacks `operators:write`, the
+    /// Returns a Wyrd error when the caller lacks `connections:write`, the
     /// connection is unknown, or the request fails.
     pub async fn disable(
         &self,
@@ -185,7 +185,7 @@ impl OperatorConnections {
     /// * `connection_id` - The connection whose secret is resealed.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the caller lacks `operators:write`, the
+    /// Returns a Wyrd error when the caller lacks `connections:write`, the
     /// connection is unknown, a concurrent write changed it first, the stored
     /// secret cannot be opened or resealed, or the request fails.
     #[cfg(feature = "internal")]

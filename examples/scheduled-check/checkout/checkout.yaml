@@ -5,6 +5,9 @@ metadata:
   version: 1.0.0
 spec:
   verified_by:
-    # The server judges latency-budget on every-minute's schedule; no client call runs it.
+    # The server judges latency-budget every minute; no client call runs it.
     - verifier: ./latency-budget.yaml
-      runs_on: ./every-minute.yaml
+      runs_on:
+        description: At the start of every minute, UTC.
+        kind: schedule
+        cron: "* * * * *"

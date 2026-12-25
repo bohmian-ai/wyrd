@@ -495,7 +495,6 @@ export type {
   AgentSpec,
   ArtifactSelection,
   ArtifactSpec,
-  AuditSpec,
   CardKind,
   CardRef,
   DataSpec,
@@ -513,22 +512,17 @@ export type {
   PublicationSummary,
   Metadata as CardMetadata,
   ModelSpec,
-  OperatorSpec,
   PromptSpec,
   RegisteredAgentCard,
   RegisteredArtifactCard,
-  RegisteredAuditCard,
   RegisteredCard,
   RegisteredDataCard,
   RegisteredExperimentCard,
   RegisteredMcpCard,
   RegisteredModelCard,
-  RegisteredOperatorCard,
   RegisteredPromptCard,
   RegisteredRepositoryCard,
   RegisteredServiceCard,
-  RegisteredTriggerCard,
-  RegisteredUntypedCard,
   RegisteredVerifierCard,
   Relationships as CardRelationships,
   RepositorySpec,
@@ -2200,12 +2194,9 @@ export class Cards {
   /**
    * Fetch one declared Card envelope by exact reference, without artifacts.
    *
-   * The envelope is discriminated by `kind`: `spec` and `status` are typed for
-   * Data, Model, Artifact, Experiment, Prompt, Agent, Mcp, Service, Audit,
-   * Verifier, Trigger, Operator, and Repository Cards, including a Drift
-   * Verifier's `status.verification.baseline` state and a Repository's
-   * `status.repository` selection. Other kinds return
-   * {@link RegisteredUntypedCard}, whose `spec` is a plain record.
+   * The envelope is discriminated by `kind`, with `spec` and `status` typed for
+   * every kind, including a Drift Verifier's `status.verification.baseline`
+   * state and a Repository's `status.repository` selection.
    *
    * @param ref - A Card reference, or its `Kind/name@version[#uid]` text.
    * @returns The declared envelope.
@@ -2383,7 +2374,7 @@ export class OperatorConnections {
   }
 
   /**
-   * Create one connection; requires `operators:write`.
+   * Create one connection; requires `connections:write`.
    *
    * @param request - The provider config and its write-only secret.
    * @returns The connection's redacted view.
@@ -2395,7 +2386,7 @@ export class OperatorConnections {
   }
 
   /**
-   * List the caller tenant's connections; requires `operators:read`.
+   * List the caller tenant's connections; requires `connections:read`.
    *
    * @returns Every connection's redacted view.
    * @throws {@link WyrdError} for a transport or authorization failure.
@@ -2405,7 +2396,7 @@ export class OperatorConnections {
   }
 
   /**
-   * Read one connection; requires `operators:read`.
+   * Read one connection; requires `connections:read`.
    *
    * @param connectionId - The connection's UUID.
    * @returns The connection's redacted view.
@@ -2417,7 +2408,7 @@ export class OperatorConnections {
   }
 
   /**
-   * Update config, re-enable, or rotate the secret; requires `operators:write`.
+   * Update config, re-enable, or rotate the secret; requires `connections:write`.
    *
    * @param connectionId - The connection's UUID.
    * @param request - The fields to replace; omitted fields are preserved.
@@ -2430,7 +2421,7 @@ export class OperatorConnections {
   }
 
   /**
-   * Disable one connection; requires `operators:write`.
+   * Disable one connection; requires `connections:write`.
    *
    * @param connectionId - The connection's UUID.
    * @returns The connection's redacted view.
@@ -3396,7 +3387,6 @@ export namespace verify {
   export import Agent = definitions.Agent;
   export import Artifact = definitions.Artifact;
   export import ArtifactFile = definitions.ArtifactFile;
-  export import Audit = definitions.Audit;
   export import AuthoredCard = definitions.AuthoredCard;
   export import Binding = definitions.Binding;
   export import CardRef = definitions.CardRef;
@@ -3410,7 +3400,7 @@ export namespace verify {
   export import Mcp = definitions.Mcp;
   export import Model = definitions.Model;
   export import NoulQuestion = definitions.NoulQuestion;
-  export import Operator = definitions.Operator;
+  export import Reaction = definitions.Reaction;
   export import Prompt = definitions.Prompt;
   export import Requirement = definitions.Requirement;
   export import ScoreQuestion = definitions.ScoreQuestion;
@@ -3431,9 +3421,9 @@ export namespace verify {
   export type DataOptions = definitions.DataOptions;
   export type ExperimentOptions = definitions.ExperimentOptions;
   export type McpOptions = definitions.McpOptions;
-  export type AuditOptions = definitions.AuditOptions;
-  export type TriggerOptions = definitions.TriggerOptions;
-  export type OperatorOptions = definitions.OperatorOptions;
+  export type ScheduleOptions = definitions.ScheduleOptions;
+  export type DestinationReactionOptions = definitions.DestinationReactionOptions;
+  export type HttpReactionOptions = definitions.HttpReactionOptions;
   export type ComponentOptions = definitions.ComponentOptions;
   export type BindingOptions = definitions.BindingOptions;
   export type StepOptions = definitions.StepOptions;

@@ -26,6 +26,7 @@ use crate::ids::{ConnectionName, OperatorConnectionId};
     Copy,
     PartialEq,
     Eq,
+    Hash,
     Serialize,
     Deserialize,
     schemars::JsonSchema,

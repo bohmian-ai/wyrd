@@ -2027,7 +2027,7 @@ async fn the_card_lookup_returns_only_live_readable_cards() {
 /// An editor of the `support-model` family declares a release whose file
 /// uploads and completes, and deletes a later release by UID; a Prompt
 /// declaration, a Prompt delete and a desk graph that also carries
-/// uncovered Agent, Verifier and Operator members are refused, and the
+/// uncovered Agent and Verifier members are refused, and the
 /// refused graph persists no member. An editor of exactly 1.0.0 deletes it
 /// by reference and is refused the Prompt.
 ///
@@ -2124,12 +2124,7 @@ async fn scoped_editors_change_only_the_cards_they_cover() {
         .iter()
         .map(|card| card.name.as_str())
         .collect();
-    for member in [
-        "support-desk",
-        "support-agent",
-        "no-refund-promise",
-        "notify-support",
-    ] {
+    for member in ["support-desk", "support-agent", "no-refund-promise"] {
         assert!(!names.contains(member), "{member} persisted: {names:?}");
     }
 

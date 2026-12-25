@@ -3956,13 +3956,8 @@ fn kind_from_card_kind(kind: &CardKind) -> Kind {
         CardKind::Agent => Kind::Agent,
         CardKind::Verifier => Kind::Verifier,
         CardKind::Service => Kind::Service,
-        CardKind::Policy => Kind::Policy,
         CardKind::Mcp => Kind::Mcp,
-        CardKind::Audit => Kind::Audit,
         CardKind::Artifact => Kind::Artifact,
-        CardKind::Trigger => Kind::Trigger,
-        CardKind::Operator => Kind::Operator,
-        CardKind::Source => Kind::Source,
         CardKind::Repository => Kind::Repository,
         CardKind::External => Kind::External,
     }

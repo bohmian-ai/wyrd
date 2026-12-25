@@ -13,7 +13,7 @@ use crate::auth::permission_scope::{
     CardPermissionScope, GatewayAccess, PermissionScope, PermissionScopeError,
 };
 use crate::card::agent::ToolId;
-use crate::ids::GithubConnectionId;
+use crate::ids::{DestinationId, GithubConnectionId, OperatorConnectionId};
 use serde::{Deserialize, Serialize};
 
 /// One operation/object authorization triple.
@@ -83,8 +83,17 @@ pub enum Resource {
     Cards,
     /// Service cards and deployment-facing service operations.
     Services,
-    /// Operator cards and invocations.
-    Operators,
+    /// Workspace notification destinations: their configuration and their
+    /// use as verification reactions.
+    ///
+    /// Invoking a saved destination grants no access to its connection's
+    /// credential. Workspace-wide invocation also covers HTTP reactions.
+    Destinations,
+    /// Credential-bearing delivery connections.
+    ///
+    /// Reading one returns redacted metadata only; using one attaches it to a
+    /// destination or an HTTP reaction without revealing its secret.
+    Connections,
     /// Running a Verifier Card and deciding its approvals, scoped to the
     /// Verifier's family or exact version.
     ///
@@ -104,12 +113,10 @@ pub enum Resource {
     Drift,
     /// Artifact bytes and metadata.
     Artifacts,
-    /// Audit records and audit cards.
+    /// Audit records.
     Audit,
-    /// Policy cards and policy administration.
+    /// Tenant resource policy administration.
     Policy,
-    /// Trigger cards.
-    Triggers,
     /// Service and agent API-key principals.
     ServiceAccounts,
     /// Human user administration.
@@ -246,6 +253,8 @@ pub enum Action {
     Delete,
     /// Invoke runtime behavior.
     Invoke,
+    /// Attach or draw on a resource without reading or changing it.
+    Use,
     /// Install or deploy.
     Install,
     /// Lock.
@@ -321,14 +330,14 @@ impl Resource {
         Some(match self {
             Self::Cards => "cards",
             Self::Services => "services",
-            Self::Operators => "operators",
+            Self::Destinations => "destinations",
+            Self::Connections => "connections",
             Self::Verifier => "verifier",
             Self::Executions => "executions",
             Self::Drift => "drift",
             Self::Artifacts => "artifacts",
             Self::Audit => "audit",
             Self::Policy => "policy",
-            Self::Triggers => "triggers",
             Self::ServiceAccounts => "service_accounts",
             Self::Users => "users",
             Self::IdentityConnections => "identity_connections",
@@ -387,6 +396,7 @@ impl Action {
             Self::Write => "write",
             Self::Delete => "delete",
             Self::Invoke => "invoke",
+            Self::Use => "use",
             Self::Install => "install",
             Self::Lock => "lock",
             Self::Run => "run",
@@ -575,33 +585,84 @@ impl Permission {
         }
     }
 
-    /// Read the tenant's redacted Operator connections.
+    /// Read the tenant's notification destinations.
     #[must_use]
-    pub const fn operators_read() -> Self {
+    pub const fn destinations_read() -> Self {
         Self {
-            resource: Resource::Operators,
+            resource: Resource::Destinations,
             action: Action::Read,
             scope: PermissionScope::All,
         }
     }
 
-    /// Create, update, rotate, and disable the tenant's Operator connections.
+    /// Create, change, and remove the tenant's notification destinations.
     #[must_use]
-    pub const fn operators_write() -> Self {
+    pub const fn destinations_write() -> Self {
         Self {
-            resource: Resource::Operators,
+            resource: Resource::Destinations,
             action: Action::Write,
             scope: PermissionScope::All,
         }
     }
 
-    /// Invoke operators.
+    /// Invoke every notification destination, and declare and send HTTP
+    /// reactions.
     #[must_use]
-    pub const fn operator_invoke() -> Self {
+    pub const fn destinations_invoke() -> Self {
         Self {
-            resource: Resource::Operators,
+            resource: Resource::Destinations,
             action: Action::Invoke,
             scope: PermissionScope::All,
+        }
+    }
+
+    /// `action` on one notification destination.
+    #[must_use]
+    pub const fn destination(destination: DestinationId, action: Action) -> Self {
+        Self {
+            resource: Resource::Destinations,
+            action,
+            scope: PermissionScope::Destination(destination),
+        }
+    }
+
+    /// Read the tenant's redacted delivery connections.
+    #[must_use]
+    pub const fn connections_read() -> Self {
+        Self {
+            resource: Resource::Connections,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Create, update, rotate, and disable the tenant's delivery connections.
+    #[must_use]
+    pub const fn connections_write() -> Self {
+        Self {
+            resource: Resource::Connections,
+            action: Action::Write,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Attach any of the tenant's delivery connections.
+    #[must_use]
+    pub const fn connections_use() -> Self {
+        Self {
+            resource: Resource::Connections,
+            action: Action::Use,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// `action` on one delivery connection.
+    #[must_use]
+    pub const fn connection(connection: OperatorConnectionId, action: Action) -> Self {
+        Self {
+            resource: Resource::Connections,
+            action,
+            scope: PermissionScope::Connection(connection),
         }
     }
 
@@ -718,16 +779,6 @@ impl Permission {
             resource: Resource::GithubConnections,
             action,
             scope: PermissionScope::GithubConnection(connection),
-        }
-    }
-
-    /// Write triggers.
-    #[must_use]
-    pub const fn trigger_write() -> Self {
-        Self {
-            resource: Resource::Triggers,
-            action: Action::Write,
-            scope: PermissionScope::All,
         }
     }
 
@@ -1177,14 +1228,14 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
     Ok(match value {
         "cards" => Resource::Cards,
         "services" => Resource::Services,
-        "operators" => Resource::Operators,
+        "destinations" => Resource::Destinations,
+        "connections" => Resource::Connections,
         "verifier" => Resource::Verifier,
         "executions" => Resource::Executions,
         "drift" => Resource::Drift,
         "artifacts" => Resource::Artifacts,
         "audit" => Resource::Audit,
         "policy" => Resource::Policy,
-        "triggers" => Resource::Triggers,
         "service_accounts" => Resource::ServiceAccounts,
         "users" => Resource::Users,
         "identity_connections" => Resource::IdentityConnections,
@@ -1213,6 +1264,7 @@ fn parse_action(value: &str) -> Result<Action, PermissionParseError> {
         "write" => Action::Write,
         "delete" => Action::Delete,
         "invoke" => Action::Invoke,
+        "use" => Action::Use,
         "install" => Action::Install,
         "lock" => Action::Lock,
         "run" => Action::Run,
@@ -1447,20 +1499,20 @@ mod tests {
         let resources = [
             Resource::Cards,
             Resource::Services,
-            Resource::Operators,
+            Resource::Destinations,
+            Resource::Connections,
             Resource::Verifier,
             Resource::Drift,
             Resource::Artifacts,
             Resource::Audit,
             Resource::Policy,
-            Resource::Triggers,
             Resource::ServiceAccounts,
             Resource::Users,
             Resource::IdentityConnections,
             Resource::PersonalCredentials,
             Resource::TableExpiration,
             Resource::Storage,
-            Resource::AnyOf(vec![Resource::Operators, Resource::Triggers]),
+            Resource::AnyOf(vec![Resource::Destinations, Resource::Tool]),
             Resource::Wildcard,
         ];
         for resource in resources {
@@ -1475,6 +1527,7 @@ mod tests {
             Action::Write,
             Action::Delete,
             Action::Invoke,
+            Action::Use,
             Action::Install,
             Action::Lock,
             Action::Run,
@@ -1562,14 +1615,14 @@ mod tests {
     #[test]
     fn covers_anyof_resource() {
         let permission = Permission {
-            resource: Resource::AnyOf(vec![Resource::Operators, Resource::Triggers]),
+            resource: Resource::AnyOf(vec![Resource::Destinations, Resource::Tool]),
             action: Action::Invoke,
             scope: PermissionScope::All,
         };
 
-        assert!(permission.covers(&Permission::operator_invoke()));
+        assert!(permission.covers(&Permission::destinations_invoke()));
         assert!(permission.covers(&Permission {
-            resource: Resource::Triggers,
+            resource: Resource::Tool,
             action: Action::Invoke,
             scope: PermissionScope::All,
         }));
@@ -1617,7 +1670,7 @@ mod tests {
             Permission::card_write(),
             Permission::card_read(),
             Permission {
-                resource: Resource::AnyOf(vec![Resource::Operators, Resource::Triggers]),
+                resource: Resource::AnyOf(vec![Resource::Destinations, Resource::Tool]),
                 action: Action::Invoke,
                 scope: PermissionScope::All,
             },
@@ -1630,7 +1683,7 @@ mod tests {
             json!([
                 {"resource": "cards", "action": "write", "scope": "all"},
                 {"resource": "cards", "action": "read", "scope": "all"},
-                {"resource": {"any_of": ["operators", "triggers"]}, "action": "invoke", "scope": "all"},
+                {"resource": {"any_of": ["destinations", "tool"]}, "action": "invoke", "scope": "all"},
                 {"resource": "wildcard", "action": "wildcard", "scope": "all"}
             ])
         );
@@ -1790,11 +1843,11 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            Permission::operators_read()
+            Permission::destinations_read()
                 .at(PermissionScope::Card(payments.clone()))
                 .validate()
                 .is_err(),
-            "operators accept no Card scope"
+            "destinations accept no Card scope"
         );
         assert!(
             Permission::card_read()
@@ -2398,27 +2451,22 @@ mod tests {
     /// covering.
     #[test]
     fn retired_permission_is_unknown() {
-        for action in ["run", "invoke"] {
-            assert!(
-                format!("evals:{action}").parse::<Permission>().is_err(),
-                "evals:{action}"
-            );
-            assert!(
-                serde_json::from_value::<Permission>(
-                    json!({"resource": "evals", "action": action, "scope": "all"})
-                )
-                .is_err(),
-                "structured evals:{action}"
-            );
-            assert!(
-                serde_json::from_value::<Permission>(json!({
-                    "resource": {"any_of": ["operators", "evals"]},
-                    "action": action,
-                    "scope": "all"
-                }))
-                .is_err(),
-                "any_of evals:{action}"
-            );
+        for retired in ["evals", "operators", "triggers"] {
+            for action in ["read", "write", "run", "invoke"] {
+                assert!(
+                    format!("{retired}:{action}").parse::<Permission>().is_err(),
+                    "{retired}:{action}"
+                );
+                for resource in [json!(retired), json!({"any_of": ["cards", retired]})] {
+                    assert!(
+                        serde_json::from_value::<Permission>(
+                            json!({"resource": resource, "action": action, "scope": "all"})
+                        )
+                        .is_err(),
+                        "structured {resource}:{action}"
+                    );
+                }
+            }
         }
         let verifier = "verifier:run"
             .parse::<Permission>()
@@ -2431,10 +2479,10 @@ mod tests {
             )
         )));
         assert_eq!(
-            "operators:invoke"
+            "destinations:invoke"
                 .parse::<Permission>()
                 .expect("unrelated grant parses"),
-            Permission::operator_invoke()
+            Permission::destinations_invoke()
         );
     }
 }

@@ -90,7 +90,7 @@ Files are mounted unchanged and unparsed. `fs.read` and `fs.search` serve raw te
 
 ### Bindings
 
-A binding attaches a Verifier to what it checks, under `verified_by`. It can sit on a Service, on one of its components (an Agent, Model, Data, Prompt, or any other Card the Service uses), or on a standalone Agent. A binding can also name a Trigger in `runs_on`, so the server runs it on a schedule, and Operators in `on_failure`. On a [Repository](/build-and-verify/declare/declare-a-repository/), the `pull_request` Trigger queues one execution per binding for each new head or base of a ready pull request. Each execution is pinned to that source and to the policy selected when GitHub's delivery was accepted, and a newer source cancels the older one's unfinished work.
+A binding attaches a Verifier to what it checks, under `verified_by`. It can sit on a Service, on one of its components (an Agent, Model, Data, Prompt, or any other Card the Service uses), or on a standalone Agent. A binding can also carry a schedule in `runs_on`, so the server runs it, and reactions in `on_failure`. On a [Repository](/build-and-verify/declare/declare-a-repository/), a `pull_request` binding queues one execution per binding for each new head or base of a ready pull request. Each execution is pinned to that source and to the policy selected when GitHub's delivery was accepted, and a newer source cancels the older one's unfinished work.
 
 ## Code or YAML
 
@@ -111,7 +111,7 @@ Wyrd runs a Verifier on three paths. They differ in when the verdict arrives, an
 | --- | --- | --- | --- |
 | Inline | `verify` | In the call's response | The application must decide before it responds or acts |
 | Queued | `submit` | Later; any process holding the execution can wait for it | The decision can wait, a model judge is too slow for the request, or evidence such as trace spans lands after the call |
-| Scheduled | A binding with a Trigger in `runs_on` | When the server runs the schedule | A time window of recorded samples needs judging. Only drift Verifiers are scheduled, and they refuse `verify` |
+| Scheduled | A binding with a schedule in `runs_on` | When the server runs the schedule | A time window of recorded samples needs judging. Only drift Verifiers are scheduled, and they refuse `verify` |
 
 `verify` runs the Verifier now and returns the result. These calls use `no-refund-promise`, the Verifier from the [setup check](/get-started/setup/#3-check-it-end-to-end). A `failed` verdict is an ordinary value, not an exception:
 
@@ -169,9 +169,9 @@ Spans can land after the call that verifies them. A trace with no visible span h
 
 A completed result is final. Spans that land after it are judged only by a new execution.
 
-### Operators
+### Reactions
 
-An Operator reacts when a scheduled execution of a binding returns `failed`, by sending a Slack or PagerDuty notification or calling a URL. `verify` and `submit` never run Operators; your code reads their verdicts.
+A reaction is sent when a scheduled execution of a binding returns `failed`: a Slack or PagerDuty notification to a workspace destination, or a request to a URL. `verify` and `submit` never send one; your code reads their verdicts.
 
 ## Where the time goes
 

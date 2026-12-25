@@ -57,3 +57,17 @@ tests (including `StatementCapture` and 20k-row `EXPLAIN`), `platform_admin_e2e`
 10/10 platform cases). Merged cleanly with `017a22a37a` (`TASK-020`) and
 reverified `codegen:check`, `ui:check`, `docs:check`, and `fmt:check`. Evidence
 is recorded in [TASK-021-platform.md](tasks/TASK-021-platform.md).
+
+## TASK-012 · Bindings
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `ebb5c749b7dedff36d672730347f6a9dd110f30d` (code `eb1e1f5ca8`,
+base `576cc7bd400311849399010beb42a27482bddd1a`) after closing all seven Round-1
+findings (`F-01`–`F-07`) and landing PR `#265` (`16ecbca42d`) authorizing the
+`verifier_executions_by_binding` index replacement under `STORE-1`. Verified
+with all 11 static checks, 274 server journeys (including shipped-binary
+promotion), 295 `wyrd-sql` tests, 1,663 unit tests, Rust/Python/TS/CLI SDK
+suites, and Round-3 bounded-read & batch-lookup `EXPLAIN` tests. Merged cleanly
+with `16ecbca42d` and reverified `codegen:check`, `ui:check`, `docs:check`,
+`fmt:check`, `wyrd-sql` migration/plan tests, and clippy. Evidence is recorded
+in [TASK-012-bindings.md](tasks/TASK-012-bindings.md).

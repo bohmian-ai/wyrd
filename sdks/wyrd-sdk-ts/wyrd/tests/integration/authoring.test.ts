@@ -40,7 +40,6 @@ const {
   Action,
   Agent,
   Artifact,
-  Audit,
   Binding,
   CardRef,
   Check,
@@ -51,7 +50,7 @@ const {
   InputSlot,
   Mcp,
   Model,
-  Operator,
+  Reaction,
   Prompt,
   Requirement,
   Service,
@@ -838,7 +837,6 @@ test("definitions_register_all_kinds", async ({ cards }) => {
       CardRef.model(model.root.name, model.root.version),
     ),
     new Mcp("authored-mcp", { transport: "http", url: "https://files.example/mcp" }),
-    new Audit("authored-audit", { description: "Quarterly review" }),
     new Artifact("authored-artifact", { artifact_kind: "document", content_type: "application/pdf" }),
   ];
   for (const definition of definitions) {
@@ -860,12 +858,8 @@ test("definitions_register_all_kinds", async ({ cards }) => {
     ),
   );
   const binding = new Binding(checks)
-    .runsOn(new Trigger("authored-trigger", { kind: "schedule", cron: "0 0 * * *" }))
-    .addOnFailure(
-      new Operator("authored-operator", {
-        action: { kind: "http", method: "post", url: "https://hooks.example.com/release" },
-      }),
-    );
+    .runsOn(Trigger.schedule("0 0 * * *"))
+    .addOnFailure(Reaction.http("post", "https://hooks.example.com/release"));
   const writer = new Agent("authored-agent", {
     prompt: Prompt.openaiChat("gpt-4o", { messages: ["Draft release notes for {{change}}."] }),
     execution_route: { kind: "wyrd_gateway", deployment: "openai" },
@@ -884,20 +878,7 @@ test("definitions_register_all_kinds", async ({ cards }) => {
     prompt?.card_ref,
   );
   expect([...kinds].sort(), "every Card kind registers").toEqual(
-    [
-      "Data",
-      "Model",
-      "Artifact",
-      "Experiment",
-      "Prompt",
-      "Agent",
-      "Mcp",
-      "Service",
-      "Audit",
-      "Verifier",
-      "Trigger",
-      "Operator",
-    ].sort(),
+    ["Data", "Model", "Artifact", "Experiment", "Prompt", "Agent", "Mcp", "Service", "Verifier"].sort(),
   );
 });
 

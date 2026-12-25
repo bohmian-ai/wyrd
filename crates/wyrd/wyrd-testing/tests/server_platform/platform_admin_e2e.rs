@@ -29,6 +29,8 @@ mod company_sso;
 mod console;
 mod contacts;
 mod methods;
+/// Upgrading an earlier release through the shipped binary.
+mod promotion;
 mod resets;
 mod setup;
 mod signup;

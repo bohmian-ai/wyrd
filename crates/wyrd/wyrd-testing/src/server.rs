@@ -4870,6 +4870,30 @@ impl WyrdTestServer {
             .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
     }
 
+    /// Store the active workspace notification destination `name` sending
+    /// `channel`, for a journey that binds to one.
+    ///
+    /// Delegates to [`VerificationFixture::destination`].
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Sql`] when the fixture tenant cannot be
+    /// opened or the destination is refused.
+    pub async fn seed_destination(
+        &self,
+        name: &str,
+        channel: &serde_json::Value,
+    ) -> Result<wyrd_spec::ids::DestinationId, WyrdTestServerError> {
+        let failed = |error: VerificationFixtureError| WyrdTestServerError::Sql(error.to_string());
+        Ok(self
+            .verification_fixture()
+            .await
+            .map_err(failed)?
+            .destination(name, channel)
+            .await
+            .map_err(failed)?
+            .destination_id)
+    }
+
     /// Remove settled `execution`'s scheduling row, so a journey reads the
     /// execution from its retained records alone.
     ///
@@ -6757,7 +6781,7 @@ async fn wait_for_ready(
 }
 
 #[derive(Clone, Copy)]
-enum PrincipalTable {
+pub(crate) enum PrincipalTable {
     User,
     ServiceAccount,
 }
@@ -6809,7 +6833,7 @@ fn seeded_role_bindings(tenant: DataTenantId, role: &str) -> RoleBindings {
 }
 
 /// Bind `role` to a fixture account at `scope` and advance the revision.
-async fn bind_role(
+pub(crate) async fn bind_role(
     conn: &mut TenantConn<'_>,
     principal_id: Uuid,
     table: PrincipalTable,

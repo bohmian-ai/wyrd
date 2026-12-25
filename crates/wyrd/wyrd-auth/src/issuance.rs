@@ -1283,9 +1283,7 @@ mod pg_tests {
         provision_system_principal, suspend_service_account_principal, suspend_user_principal,
     };
 
-    use wyrd_sql::queries::verification::{
-        BindingActivation, FrozenTarget, NewBinding, project_bindings,
-    };
+    use wyrd_sql::queries::verification::{BindingActivation, NewBinding, project_bindings};
     use wyrd_sql::row_types::auth::{
         HumanConnectionBinding, HumanLoginAnchor, HumanSessionBinding,
     };
@@ -1563,8 +1561,8 @@ mod pg_tests {
                 subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
                 card_uid: card_uid.clone(),
                 verifier_card_uid: verifier,
-                trigger: FrozenTarget::Digest("sha256:trigger".to_owned()),
-                operators: Vec::new(),
+                trigger_digest: "sha256:trigger".to_owned(),
+                reactions: Vec::new(),
                 activation: BindingActivation::Schedule {
                     cron: "0 2 * * *".to_owned(),
                     tz: None,

@@ -1109,7 +1109,7 @@ async fn input_that_does_not_fit_its_slot_fails_locally() {
     assistant.deployment.shutdown().await;
 }
 
-/// A principal holding only an unrelated `operators:invoke`, or
+/// A principal holding only an unrelated `destinations:invoke`, or
 /// `verifier:run` on another Verifier, cannot verify with `answer-check`:
 /// neither grant names it, and the binding is no grant.
 ///
@@ -1121,7 +1121,7 @@ async fn caller_without_the_verifier_grant_is_refused() {
     let assistant = Assistant::start().await;
     let operators_only = assistant
         .deployment
-        .scoped_key("operators_only", &["operators:invoke"])
+        .scoped_key("operators_only", &["destinations:invoke"])
         .await;
     let other_verifier = assistant
         .deployment
@@ -1479,7 +1479,7 @@ pub(crate) async fn enqueue_response(
 /// and a same-group enqueue the administrator made with no owning Service and
 /// a turn from a principal without `verifier:run` on the source Verifier are
 /// excluded, and the binding status names the execution.
-/// A standalone or inline `group_end` Trigger longer than one year is refused
+/// A `group_end` activation longer than one year is refused
 /// over plain HTTP with nothing persisted, and one of exactly a year
 /// registers. Once the Service's principal is revoked, its next group is
 /// recorded as an errored group execution the binding status names, carrying
@@ -1620,7 +1620,7 @@ async fn grouped_support_resumes() {
     let status = deployment.binding_status(&support.binding).await;
     assert_eq!(status.last_execution_id, Some(judged.execution_id));
 
-    // One year is the longest `after` a standalone or inline Trigger takes;
+    // One year is the longest `after` a group end takes;
     // a longer one is refused over plain HTTP before anything persists.
     let token = deployment
         .admin()
@@ -1648,15 +1648,6 @@ async fn grouped_support_resumes() {
                 .expect("the body is JSON"),
         )
     };
-    let trigger = |name: &str, after: &str| {
-        json!({
-            "apiVersion": "wyrd/v1",
-            "kind": "Trigger",
-            "metadata": {"name": name, "version": "1.0.0"},
-            "spec": {"kind": "group_end", "after": after},
-            "artifacts": [],
-        })
-    };
     let service = |name: &str, after: &str| {
         json!({
             "apiVersion": "wyrd/v1",
@@ -1679,25 +1670,18 @@ async fn grouped_support_resumes() {
         })
     };
     let cards = deployment.cards().await;
-    for (kind, card) in [
-        (CardKind::Trigger, trigger("over-a-year", "366d")),
-        (CardKind::Service, service("over-a-year", "8761h")),
-    ] {
-        let (status, refusal) = register_raw(card).await;
-        assert_eq!(status, 400, "{kind:?}: {refusal}");
-        assert!(refusal.to_string().contains("365d"), "{kind:?}: {refusal}");
-        cards
-            .get(CardSelector::named(
-                kind,
-                "over-a-year".parse().expect("name"),
-            ))
-            .await
-            .expect_err("a refused Card never persists");
-    }
-    for card in [trigger("a-year", "365d"), service("a-year", "31536000s")] {
-        let (status, receipt) = register_raw(card).await;
-        assert!((200..300).contains(&status), "{status}: {receipt}");
-    }
+    let (status, refusal) = register_raw(service("over-a-year", "8761h")).await;
+    assert_eq!(status, 400, "{refusal}");
+    assert!(refusal.to_string().contains("365d"), "{refusal}");
+    cards
+        .get(CardSelector::named(
+            CardKind::Service,
+            "over-a-year".parse().expect("name"),
+        ))
+        .await
+        .expect_err("a refused Card never persists");
+    let (status, receipt) = register_raw(service("a-year", "31536000s")).await;
+    assert!((200..300).contains(&status), "{status}: {receipt}");
 
     // An owner revoked before its group comes due is refused: the binding's
     // latest execution is an errored group execution naming the group and
@@ -1801,7 +1785,7 @@ struct GroupResultRow {
 /// period expire, with no finality cutoff; the execution judges the latest
 /// fact. The first execution passes and dispatches nothing; a burst of turns
 /// ending overdue debounces into one failed execution that dispatches its
-/// Operator once with the group and the passed result it changed from; a
+/// reaction once with the group and the passed result it changed from; a
 /// further overdue turn keeps the verdict failed and dispatches nothing; and
 /// a corrected paid-in-full fact passes again, dispatching the recovery with
 /// the failed result it changed from. Every execution stays retained history.
@@ -3043,7 +3027,7 @@ async fn evidence(
 /// acknowledged result reaches exactly one more execution. The first execution's
 /// snapshot is unchanged by later evidence, every execution stays retained,
 /// and nothing is verified again. Throughout, a neighbouring conversation
-/// bound under a one-year `after`, the longest a Trigger accepts, does not
+/// bound under a one-year `after`, the longest an activation accepts, does not
 /// come due and never holds up the late group's progress.
 ///
 /// # Panics

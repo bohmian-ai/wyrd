@@ -17,4 +17,7 @@ spec:
       verified_by:
         - verifier: ./no-refund-promise.yaml
           on_failure:
-            - ./notify-support.yaml
+            # Tell the support team a reply failed its check.
+            - kind: http
+              method: post
+              url: https://hooks.example.com/support

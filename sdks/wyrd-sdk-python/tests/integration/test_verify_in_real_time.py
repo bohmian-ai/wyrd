@@ -406,7 +406,7 @@ def test_input_that_does_not_fit_its_slot_fails_locally(assistant: WyrdState) ->
 def test_caller_without_the_verifier_grant_is_refused(
     assistant_bundle: Path, wyrd_server: WyrdTestServer, cards: Cards
 ) -> None:
-    operators_only = wyrd_server.scoped_api_key("py_operators_only", ["operators:invoke"])
+    operators_only = wyrd_server.scoped_api_key("py_operators_only", ["destinations:invoke"])
     other = wyrd_server.scoped_api_key("py_other_verifier", [verifier_run(cards, "answer-judged")])
     for key in [operators_only, other]:
         state = hydrated(assistant_bundle, WyrdClient(credential=key))

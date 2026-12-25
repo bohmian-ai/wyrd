@@ -52,7 +52,6 @@ use wyrd_spec::auth::{
 };
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::artifact::{ArtifactSpec, FrameworkAdapterRef};
-use wyrd_spec::card::audit::AuditSpec;
 use wyrd_spec::card::data::{
     DataInterface, DataSchema, DataSpec, DataSplit, DataStats, SplitStrategy, SqlLogic,
 };
@@ -65,19 +64,14 @@ use wyrd_spec::card::model::{
     TaskType, TfSaveFormat, TorchSaveFormat,
 };
 use wyrd_spec::card::operator::{
-    HttpAuth, HttpMethod, NotifyChannel, OperatorAction, OperatorBudget, OperatorFailureContext,
-    OperatorSpec, PagerDutySeverity,
+    DestinationReaction, HttpAction, HttpAuth, HttpMethod, NotifyChannel, OperatorAction,
+    OperatorBudget, OperatorFailureContext, PagerDutySeverity, Reaction,
 };
-use wyrd_spec::card::policy::{InvokeContext, InvokeOutcome, PolicyDecision, PolicySpec};
 use wyrd_spec::card::prompt::{ParameterName, PromptRef, PromptSpec};
 use wyrd_spec::card::repository::{RepositoryProvider, RepositorySpec};
 use wyrd_spec::card::service::{
     LockedComponent, ServiceLock, ServiceRuntime, ServiceRuntimeKind, ServiceRuntimeMode,
     ServiceRuntimePolicy, ServiceSpec,
-};
-use wyrd_spec::card::source::{
-    LogConnection, MetricsConnection, SourceAuth, SourceKind, SourceSpec, SqlConnection,
-    TraceConnection,
 };
 use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
@@ -260,10 +254,7 @@ const TYPED_CARD_KINDS: &[&str] = &[
     "Agent",
     "Mcp",
     "Service",
-    "Audit",
     "Verifier",
-    "Trigger",
-    "Operator",
     "Repository",
 ];
 
@@ -385,7 +376,9 @@ fn contracts() -> Value {
         (RepositoryProvider, SchemaOnly, Output),
         (VerifierSpec, SchemaOnly, Output),
         (VerificationBinding, SchemaOnly, Output),
-        (OperatorSpec, SchemaOnly, Output),
+        (Reaction, SchemaOnly, Output),
+        (DestinationReaction, SchemaOnly, Output),
+        (HttpAction, SchemaOnly, Output),
         (OperatorAction, SchemaOnly, Output),
         (NotifyChannel, SchemaOnly, Output),
         (HttpMethod, SchemaOnly, Output),
@@ -393,24 +386,12 @@ fn contracts() -> Value {
         (OperatorBudget, SchemaOnly, Output),
         (PagerDutySeverity, SchemaOnly, Output),
         (OperatorFailureContext, SchemaOnly, Output),
-        (SourceSpec, SchemaOnly, Output),
-        (SourceKind, SchemaOnly, Output),
-        (SqlConnection, SchemaOnly, Output),
-        (MetricsConnection, SchemaOnly, Output),
-        (LogConnection, SchemaOnly, Output),
-        (TraceConnection, SchemaOnly, Output),
-        (SourceAuth, SchemaOnly, Output),
         (ServiceSpec, SchemaOnly, Output),
         (ServiceRuntime, SchemaOnly, Output),
         (ServiceRuntimeKind, SchemaOnly, Output),
         (ServiceRuntimeMode, SchemaOnly, Output),
         (ServiceRuntimePolicy, SchemaOnly, Output),
-        (PolicySpec, SchemaOnly, Output),
-        (InvokeContext, SchemaOnly, Output),
-        (InvokeOutcome, SchemaOnly, Output),
-        (PolicyDecision, SchemaOnly, Output),
         (McpSpec, SchemaOnly, Output),
-        (AuditSpec, SchemaOnly, Output),
         (ArtifactSpec, SchemaOnly, Output),
         (FrameworkAdapterRef, SchemaOnly, Output),
         // Storage.

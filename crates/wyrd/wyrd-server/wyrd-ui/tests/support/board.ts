@@ -60,6 +60,7 @@ export type BoardFixture = {
   readonly origin: string;
   readonly server: string;
   readonly humanPassword: string;
+  readonly platformToken: string;
   readonly delayControlUrl: string;
   readonly tenants: readonly [TenantFixture, TenantFixture, ...TenantFixture[]];
   readonly boardExecution: {
@@ -162,6 +163,11 @@ export class TenantApi {
   static async open(fixture: BoardFixture, index: 0 | 1 = 0): Promise<TenantApi> {
     const tenant = fixture.tenants[index];
     return new TenantApi(fixture, tenant, await exchangeApiKey(fixture.server, tenant.adminKey));
+  }
+
+  /** The same tenant's API under another access token. */
+  withToken(token: string): TenantApi {
+    return new TenantApi(this.fixture, this.tenant, token);
   }
 
   /** The tenant's API path for `path`. */

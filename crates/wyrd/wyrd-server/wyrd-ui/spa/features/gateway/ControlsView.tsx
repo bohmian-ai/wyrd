@@ -6,22 +6,42 @@
  */
 import { useId, useState, type ReactNode } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowUp, ChevronDown, ChevronRight, CircleAlert, Database, Gauge, Plus, Route, ShieldCheck, Wallet, X, type LucideIcon } from 'lucide-react';
+import { Link } from '@tanstack/react-router';
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  Database,
+  Gauge,
+  Lock,
+  Plus,
+  Route,
+  ShieldCheck,
+  TriangleAlert,
+  Wallet,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
 import { ReadState } from '@spa/components/FacetRail';
 import { NextPageButton } from '@spa/components/library';
 import { Refused } from '@spa/components/settings/controls';
-import { Badge, Button, FOCUS, Input, LINK, SelectMenu, Table, TableCell, TableHead, TableHeaderCell, TableRow, cn } from '@spa/components/ui/core';
+import { Badge, Button, Checkbox, FOCUS, Input, LINK, SelectMenu, Table, TableCell, TableHead, TableHeaderCell, TableRow, cn } from '@spa/components/ui/core';
 import { IconButton, Meter } from '@spa/features/observe/shared';
 import type {
   GatewayBudget,
   GatewayControlsView,
   GatewayLimit,
+  GatewayPayloadField,
   GatewayPolicySubject,
   GatewayQuotaView,
   UnknownCostPolicy,
 } from '@spa/generated/contracts';
 import { fmtExact, fmtMoney, fmtNumber } from '@spa/lib/format';
-import { patchGatewayGovernance, putGatewayFallback } from '@spa/lib/http';
+import { patchGatewayGovernance, putGatewayCapture, putGatewayFallback } from '@spa/lib/http';
 import type { GatewaySection } from '@spa/lib/investigation';
 import { shownProblem } from '@spa/lib/problems';
 import {
@@ -36,6 +56,8 @@ import {
   OPERATION_LABEL,
   budgetKey,
   budgetQuota,
+  captureWrite,
+  capturedFields,
   fallbackDrafts,
   fallbackPolicy,
   limitKey,
@@ -52,6 +74,7 @@ export interface ControlDrafts {
   readonly limits?: readonly GatewayLimit[];
   readonly budgets?: { readonly budgets: readonly GatewayBudget[]; readonly unknown_cost: UnknownCostPolicy };
   readonly fallback?: readonly FallbackDraft[];
+  readonly capture?: readonly GatewayPayloadField[];
 }
 
 type UpdateDrafts = (update: (drafts: ControlDrafts) => ControlDrafts) => void;
@@ -67,6 +90,9 @@ export function useControls(tenant: string, viewer: string) {
       limits: useSectionSave(target, 'limits', (patch: Pick<GatewayControlsView, 'limits'>) => patchGatewayGovernance(tenant, patch)),
       budgets: useSectionSave(target, 'budgets', (patch: BudgetsDraft) => patchGatewayGovernance(tenant, patch)),
       fallback: useSectionSave(target, 'fallback', ({ fallback }: Pick<GatewayControlsView, 'fallback'>) => putGatewayFallback(tenant, fallback)),
+      capture: useSectionSave(target, 'capture', ({ capture: { mode, payload_fields } }: Pick<GatewayControlsView, 'capture'>) =>
+        putGatewayCapture(tenant, { mode, payload_fields }),
+      ),
     },
   };
 }
@@ -152,6 +178,7 @@ function Sections({
     limits: view.limits,
     budgets: { budgets: view.budgets, unknown_cost: view.unknown_cost },
     fallback: fallbackDrafts(view.fallback),
+    capture: capturedFields(view.capture),
   };
   const unsaved = (section: keyof ControlDrafts) => drafts[section] !== undefined && !same(drafts[section], stored[section]);
   const edit = <K extends keyof ControlDrafts>(section: K, draft: ControlDrafts[K]) => onDrafts((all) => ({ ...all, [section]: draft }));
@@ -163,7 +190,7 @@ function Sections({
       icon={icon}
       title={title}
       summary={summary}
-      unsaved={id !== 'capture' && unsaved(id)}
+      unsaved={unsaved(id)}
       open={open === id}
       onOpen={() => go({ tab: 'controls', section: id }, true)}
     >
@@ -212,7 +239,21 @@ function Sections({
           save={saves.fallback}
         />,
       )}
-      {section('capture', Database, 'Capture', CAPTURE[view.capture.mode].label, <Capture view={view} />)}
+      {section(
+        'capture',
+        Database,
+        'Capture',
+        captureLabel(drafts.capture ?? stored.capture),
+        <Capture
+          {...shared}
+          base={base}
+          stored={stored.capture}
+          fields={drafts.capture ?? stored.capture}
+          dirty={unsaved('capture')}
+          onDraft={(draft) => edit('capture', draft)}
+          save={saves.capture}
+        />,
+      )}
     </>
   );
 }
@@ -777,20 +818,126 @@ function Fallback({ rules, choices, dirty, onDraft, save }: SectionProps<'fallba
 
 /* ── Capture ───────────────────────────────────────────────────────────── */
 
-const CAPTURE = {
-  disabled: { label: 'Disabled', effect: 'No request or response content is kept.' },
-  metadata: { label: 'Metadata', effect: 'No request or response content is kept.' },
-  payload: { label: 'Redacted content', effect: 'Redacted content is kept with each call.' },
-} as const;
+const CAPTURE_FIELDS = [
+  { field: 'request', icon: ArrowUp, title: 'Request content', about: 'Inputs sent to the model, including prompts.' },
+  { field: 'response', icon: ArrowDown, title: 'Response content', about: 'Outputs returned by the model, including generated text.' },
+] as const;
 
-function Capture({ view: { capture } }: { readonly view: GatewayControlsView }) {
+function captureLabel(fields: readonly GatewayPayloadField[]): string {
+  if (fields.length === 0) return 'Metadata only';
+  if (fields.length === 2) return 'Request and response';
+  return fields[0] === 'request' ? 'Request only' : 'Response only';
+}
+
+const CAPTURE_ROW =
+  'grid min-h-[67px] grid-cols-[30px_minmax(0,1fr)_130px] items-center gap-x-3.5 gap-y-1.5 border-t border-[var(--border)] px-[22px] py-2.5 max-[760px]:grid-cols-[30px_minmax(0,1fr)]';
+const CAPTURE_END = 'whitespace-nowrap text-[13px] max-[760px]:col-start-2';
+
+function CaptureField({ icon: Icon, title, about, on }: { readonly icon: LucideIcon; readonly title: string; readonly about: string; readonly on: boolean }) {
   return (
-    <div className="grid gap-1.5 px-[22px] py-4 text-[13.5px]">
-      <span className="font-medium">{CAPTURE[capture.mode].label}</span>
-      <p className="m-0 text-[13px] text-[var(--muted)]">
-        {CAPTURE[capture.mode].effect} Wyrd records call metadata in every mode.
-        {capture.payload_fields.length > 0 && ` Fields: ${capture.payload_fields.join(', ')}.`}
-      </p>
-    </div>
+    <>
+      <span
+        aria-hidden="true"
+        className={cn(
+          'inline-flex h-[30px] w-[30px] items-center justify-center rounded-md bg-[var(--surface-2)] text-[var(--muted)]',
+          on && 'bg-[var(--declare-soft)] text-[var(--declare)]',
+        )}
+      >
+        <Icon size={16} />
+      </span>
+      <span>
+        <b className="block text-[14px] font-semibold">{title}</b>
+        <small className="block text-[13px] text-[var(--muted)]">{about}</small>
+      </span>
+    </>
+  );
+}
+
+function Capture({
+  view,
+  base,
+  stored,
+  fields,
+  dirty,
+  onDraft,
+  save,
+}: SectionProps<'capture'> & { readonly base: string; readonly stored: readonly GatewayPayloadField[]; readonly fields: readonly GatewayPayloadField[] }) {
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-[22px] py-4">
+        <div>
+          <h3 className="m-0 text-[15px] font-semibold">Gateway call recording</h3>
+          <p className="m-0 mt-1 text-[13px] text-[var(--muted)]">Applies to future calls across this workspace. Metadata recording stays enabled.</p>
+        </div>
+        <p className="m-0 text-[12.5px] text-[var(--muted)]">
+          Saved policy <b className="font-semibold text-[var(--text)]">{captureLabel(stored)}</b>
+        </p>
+      </div>
+      <div className={CAPTURE_ROW}>
+        <CaptureField icon={Activity} title="Call metadata" about="Model, timing, outcome, token usage and known cost." on={false} />
+        <span className={cn(CAPTURE_END, 'inline-flex items-center gap-2 text-[var(--muted)]')}>
+          <Lock size={14} aria-hidden="true" /> Always enabled
+        </span>
+      </div>
+      {CAPTURE_FIELDS.map(({ field, icon, title, about }) => {
+        const on = fields.includes(field);
+        return (
+          <div key={field} className={cn(CAPTURE_ROW, on && 'bg-[var(--surface-2)]')}>
+            <CaptureField icon={icon} title={title} about={about} on={on} />
+            <Checkbox
+              label="Include"
+              aria-label={`Include ${title.toLowerCase()}`}
+              className={CAPTURE_END}
+              checked={on}
+              // Always in the stored order, so an undone change is no change.
+              onChange={() => onDraft(CAPTURE_FIELDS.map((each) => each.field).filter((each) => (each === field ? !on : fields.includes(each))))}
+            />
+          </div>
+        );
+      })}
+      <div className="grid gap-3 border-t border-[var(--border)] px-[22px] py-4 text-[13px]">
+        {fields.length > 0 ? (
+          <div className="flex gap-2.5 rounded-md bg-[var(--warn-soft)] px-3.5 py-3">
+            <TriangleAlert size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-[var(--warn-text)]" />
+            <div className="grid gap-1">
+              <b className="font-semibold text-[var(--warn-text)]">
+                {fields.length === 2 ? 'Request and response' : fields[0] === 'request' ? 'Request' : 'Response'} content may include sensitive data
+              </b>
+              <span>Wyrd redacts recognized secret fields. Sensitive information in free text can remain.</span>
+              <span>If the recording queue fills, calls continue. Gateway Overview shows how many recordings were dropped.</span>
+            </div>
+          </div>
+        ) : (
+          <div className="flex gap-2.5 rounded-md bg-[var(--surface-2)] px-3.5 py-3">
+            <ShieldCheck size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-[var(--muted)]" />
+            <div className="grid gap-1">
+              <b className="font-semibold">Metadata only</b>
+              <span className="text-[var(--muted)]">
+                Wyrd skips request and response content for new calls. Previously recorded content is unchanged.
+              </span>
+            </div>
+          </div>
+        )}
+        <p className="m-0 flex flex-wrap items-center gap-2 text-[var(--muted)]">
+          <Database size={14} aria-hidden="true" /> Captured content counts toward stored usage.
+          <Link to={`${base}/settings/usage` as never} className={cn(LINK, 'inline-flex items-center gap-1 text-[13px]')}>
+            Usage <ArrowUpRight size={13} aria-hidden="true" />
+          </Link>
+        </p>
+        <p className="m-0 flex flex-wrap items-center gap-2 text-[var(--muted)]">
+          <Lock size={14} aria-hidden="true" />
+          <span>
+            Reading content requires <code className="font-mono text-[12px] text-[var(--text)]">gateway_payload:read</code>.
+          </span>
+        </p>
+      </div>
+      <SaveBar
+        name="capture"
+        dirty={dirty}
+        save={save}
+        onSave={() => save.mutate({ draft: fields, patch: { capture: { ...view.capture, ...captureWrite(fields) } } })}
+        onDiscard={() => onDraft(undefined)}
+      />
+    </>
   );
 }

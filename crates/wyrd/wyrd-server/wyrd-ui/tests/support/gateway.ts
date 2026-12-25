@@ -59,12 +59,12 @@ export async function startProvider(): Promise<Provider> {
   };
 }
 
-/** Call `model` through the public Gateway with `key`, else as the tenant's administrator; the status and any error code. */
-export async function callModel(api: TenantApi, model: string, key = api.tenant.adminKey): Promise<{ readonly status: number; readonly code?: string }> {
+/** Call `model` through the public Gateway with `key`, else as the tenant's administrator, adding `extra` to the request; the status and any error code. */
+export async function callModel(api: TenantApi, model: string, key = api.tenant.adminKey, extra: Readonly<Record<string, unknown>> = {}): Promise<{ readonly status: number; readonly code?: string }> {
   const response = await fetch(`${api.fixture.server}/v1/chat/completions`, {
     method: 'POST',
     headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 }),
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 16, ...extra }),
   });
   const { error } = (await response.json()) as { error?: { code?: string } };
   return { status: response.status, code: error?.code };

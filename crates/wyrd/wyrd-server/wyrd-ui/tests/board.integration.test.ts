@@ -33,6 +33,7 @@ import {
   loseReply,
   requestTo,
 } from './support/holds';
+import { exchangeApiKey } from './support/browser';
 import { callModel, callsRecorded, each, startProvider } from './support/gateway';
 import { assertIntervalsOverlap } from './support/recorder';
 import { readSamples, type Sample } from './support/charts';
@@ -3472,6 +3473,104 @@ test(
 );
 
 test(
+  'Gateway capture records exactly the chosen content of later calls',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    const store = (mode: string) => api.ok('PUT', '/admin/gateway/capture-policy', { mode, payload_fields: [] });
+    try {
+      const deployment = unique('capture');
+      const prompt = unique('prompt');
+      const secret = unique('sk');
+      await provider.deploy(api, deployment, ['m']);
+      const call = async () => {
+        const extra = { messages: [{ role: 'user', content: prompt }], metadata: { api_key: secret } };
+        expect((await callModel(api, `${deployment}/m`, undefined, extra)).status).toBe(200);
+      };
+      await store('disabled');
+      const admin = await api.user('gateway-capture');
+
+      await journey(fixture, async (j) => {
+        const writes = j.bodies('/admin/gateway/capture-policy');
+        const section = j.page.getByRole('region', { name: 'Capture', exact: true });
+        const request = section.getByRole('checkbox', { name: 'Include request content' });
+        const response = section.getByRole('checkbox', { name: 'Include response content' });
+        const save = async () => {
+          await button(j, 'Save capture').click();
+          await waitVisible(section.getByText('Saved', { exact: true }));
+        };
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        await waitVisible(request);
+        // Disabled reads as metadata only, and an undone choice is nothing to save.
+        await waitVisible(section.getByRole('button', { name: /^Capture.*Metadata only/ }));
+        await request.check();
+        await waitVisible(section.getByText('Unsaved', { exact: true }));
+        await request.uncheck();
+        expect(await button(j, 'Save capture').isDisabled()).toBe(true);
+
+        // An unsaved choice records nothing.
+        await request.check();
+        await call();
+        await save();
+        await call();
+        await response.check();
+        await button(j, 'Discard').click();
+        expect([await request.isChecked(), await response.isChecked()]).toEqual([true, false]);
+        await request.uncheck();
+        await response.check();
+        await save();
+        await call();
+        await response.uncheck();
+        await save();
+        await call();
+        expect(writes).toEqual([
+          { mode: 'payload', payload_fields: ['request'] },
+          { mode: 'payload', payload_fields: ['response'] },
+          { mode: 'metadata', payload_fields: [] },
+        ]);
+        await j.open(gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        await waitVisible(section.getByRole('button', { name: /^Capture.*Metadata only/ }));
+      });
+
+      await callsRecorded(api, deployment, 4);
+      const calls = `FROM bifrost.gateway.calls WHERE requested_deployment = '${deployment}'`;
+      const content = `SELECT request_payload, response_payload ${calls} ORDER BY started_at`;
+      const rows = await api.rows(content);
+      expect(rows.map((row) => row.map((value) => value !== null))).toEqual([
+        [false, false],
+        [true, false],
+        [false, true],
+        [false, false],
+      ]);
+      const [asked, answered] = [JSON.stringify(rows[1][0]), JSON.stringify(rows[2][1])];
+      expect(asked).toContain(prompt);
+      expect(asked).toContain('[REDACTED]');
+      expect(asked).not.toContain(secret);
+      expect(answered).toContain('chatcmpl-1');
+
+      // Reading calls does not grant their content, and a platform operator reads neither.
+      const viewer = await serviceAccount(api, unique('capture-viewer'), ['viewer']);
+      const reader = api.withToken(await exchangeApiKey(fixture.server, viewer.key));
+      const read = (as: TenantApi, sql: string) =>
+        as.call('POST', '/analytics/execute', { target: { definition: { kind: 'query', spec: { sql } } } });
+      expect(await reader.rows(`SELECT outcome ${calls}`)).toHaveLength(4);
+      const refused = await read(reader, content);
+      expect(JSON.stringify(refused.json)).toContain('WYRD_VALA_403');
+      expect(JSON.stringify(refused.json)).not.toContain(prompt);
+      const operator = api.withToken(fixture.platformToken);
+      for (const sql of [content, `SELECT outcome ${calls}`]) expect([401, 403]).toContain((await read(operator, sql)).status);
+      expect([401, 403]).toContain((await operator.call('GET', '/admin/gateway/capture-policy')).status);
+    } finally {
+      await store('metadata');
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
   'Gateway pages at every width and theme',
   async () => {
     const fixture = loadFixture();
@@ -3546,6 +3645,10 @@ test(
         await capture('gateway-controls', role);
         await role.getByRole('button', { name: /^Edit/ }).click();
         await capture('budget-editor', j.page.getByRole('dialog', { name: 'Edit budget' }));
+        await j.open(gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        const request = j.page.getByRole('checkbox', { name: 'Include request content' });
+        await request.check();
+        await capture('gateway-capture', request);
         await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
         await waitVisible(j.page.getByRole('list', { name: 'Price versions' }));
         await capture('gateway-pricing', j.page.getByRole('button', { name: `Price history of ${address}` }));

@@ -3974,42 +3974,53 @@ async fn gateway_capture_records_metadata_under_every_policy_and_never_affects_t
     drain_gateway(&unavailable).await;
 }
 
-/// Proves a standalone payload-capturing call waits for a Scribe outbox
-/// capture slot during admission instead of having its capture shed, while a
-/// bound verification call, and any call recording metadata alone, never
-/// waits for one.
-///
-/// While every reservable slot is held, a payload-capturing call with a
-/// short deadline is refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`
-/// after waiting out that deadline, before any provider sees it. A call
-/// bound to its own deadline, as a verification lane's call is, is
-/// dispatched at once and answers well before that bound. A standalone call
-/// admitted while the slots are held waits, is admitted once they are
-/// released, answers, and its capture row is written. Under the `Metadata`
-/// policy a call with the same short deadline answers at once while every
-/// slot is held, and its row is still written.
+/// Stores a payload capture policy recording request and response content.
 ///
 /// # Panics
-/// Panics when the Postgres fixture, a seed or call, or an assertion fails.
+/// Panics when the policy does not store.
+async fn capture_payload(state: &GatewayState, tenant: DataTenantId) {
+    GatewayAdministration::new(state)
+        .put_capture(
+            &admin(tenant),
+            GatewayCapturePolicyWrite {
+                mode: GatewayCaptureMode::Payload,
+                payload_fields: BTreeSet::from([
+                    GatewayPayloadField::Request,
+                    GatewayPayloadField::Response,
+                ]),
+            },
+        )
+        .await
+        .expect("payload policy stores");
+}
+
+/// While every reservable Scribe outbox slot is held, normal and bound calls
+/// under a payload policy, and one under a metadata policy, still dispatch,
+/// settle their exact spend, and write their rows through ordinary staging.
+///
+/// Admission that waited for a slot would outlive each call's deadline, since
+/// the slots are held until every call has answered and settled.
+///
+/// # Panics
+/// Panics when a call is refused, its spend or row is missing, or a loss is
+/// counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
+async fn console_capture_pressure_preserves_dispatch_and_spend() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
     let (state, scribe) = crate::state::test_support::attach_recording_scribe(
         replica(&fixture, dispatch.clone()).await,
     );
-    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
-    GatewayAdministration::new(&state)
-        .put_capture(
-            &admin(tenant),
-            GatewayCapturePolicyWrite {
-                mode: GatewayCaptureMode::Payload,
-                payload_fields: BTreeSet::from([GatewayPayloadField::Response]),
-            },
-        )
-        .await
-        .expect("payload policy stores");
+    configure(
+        &state,
+        tenant,
+        json!([]),
+        daily_budget("1"),
+        "allow_unpriced",
+    )
+    .await;
+    capture_payload(&state, tenant).await;
     let caller = invoker(tenant, 1, [open_access()]);
     let reservable = wyrd_server_outbox::SCRIBE_CAPACITY * wyrd_runtime::outbox::RESERVED_SHARE.0
         / wyrd_runtime::outbox::RESERVED_SHARE.1;
@@ -4018,115 +4029,81 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
         .scribe_outbox()
         .reserve(reservable)
         .expect("every reservable slot is held");
+    let call = || request("dep-a/a", Some((1000, 500)), Duration::from_secs(2));
 
-    let started = tokio::time::Instant::now();
-    let refused = GatewayInvocation::new(&state)
-        .invoke(
-            &caller,
-            request("dep-a/a", Some((1000, 500)), Duration::from_millis(200)),
-        )
-        .await
-        .expect_err("no capture slot frees before the deadline");
-    assert!(
-        matches!(refused, WyrdError::GatewayCaptureStagingFull { .. }),
-        "{refused:?}"
-    );
-    assert!(
-        started.elapsed() >= Duration::from_millis(200),
-        "the call waited for its deadline before refusing"
-    );
-    assert!(
-        dispatch.seen().is_empty(),
-        "a refused call reaches no provider"
-    );
-
-    // A bound call never waits for a capture slot: it is dispatched while
-    // every slot is held and answers before its bound.
     dispatch.push(Step::Return(completed(100, 50)));
-    let started = tokio::time::Instant::now();
+    let normal = GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect("a normal call needs no capture slot");
+    dispatch.push(Step::Return(completed(100, 50)));
     let bound = GatewayInvocation::new(&state)
-        .bounded(started + Duration::from_secs(5))
-        .run(
-            &caller,
-            request("dep-a/a", Some((1000, 500)), Duration::from_secs(10)),
-            &CancellationToken::new(),
-        )
+        .bounded(tokio::time::Instant::now() + Duration::from_secs(2))
+        .run(&caller, call(), &CancellationToken::new())
         .await
-        .expect("a bound call is dispatched without a capture slot");
-    assert_eq!(bound.status, 200);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a bound call waited {:?} for capture capacity",
-        started.elapsed()
-    );
-    assert_eq!(
-        dispatch.seen().len(),
-        1,
-        "the bound call reached its provider"
-    );
-
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        drop(held);
-    });
-    dispatch.push(Step::Return(completed(100, 50)));
-    let answered = GatewayInvocation::new(&state)
-        .invoke(
-            &caller,
-            request("dep-a/a", Some((1000, 500)), Duration::from_secs(10)),
-        )
-        .await
-        .expect("a call waiting for a freed slot is admitted");
-    release.await.expect("release task");
-    assert_eq!(answered.status, 200);
-    drain_gateway(&state).await;
-    captured(&scribe, answered.call_id);
-
+        .expect("a bound call needs no capture slot");
     capture_metadata(&state, tenant).await;
-    let held = state
-        .bifrost
-        .scribe_outbox()
-        .reserve(reservable)
-        .expect("every reservable slot is held again");
     dispatch.push(Step::Return(completed(100, 50)));
-    let started = tokio::time::Instant::now();
     let metadata = GatewayInvocation::new(&state)
-        .invoke(
-            &caller,
-            request("dep-a/a", Some((1000, 500)), Duration::from_millis(200)),
-        )
+        .invoke(&caller, call())
         .await
-        .expect("a metadata-only call reserves no capture slot");
-    assert_eq!(metadata.status, 200);
-    assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "a metadata-only call waited {:?} for capture capacity",
-        started.elapsed()
+        .expect("a metadata call needs no capture slot");
+
+    assert_eq!(
+        [normal.status, bound.status, metadata.status],
+        [200, 200, 200]
     );
+    assert_eq!(dispatch.seen(), ["dep-a", "dep-a", "dep-a"]);
+    settle_gateway_tasks(&state).await;
+    let health = state.gateway.recorder().health(tenant);
+    assert_eq!((health.staged, health.dropped), (3, 0));
     drain_gateway(&state).await;
     drop(held);
-    captured(&scribe, metadata.call_id);
+    for call_id in [normal.call_id, bound.call_id, metadata.call_id] {
+        assert_cost(&row_cost(&captured(&scribe, call_id)), "0.0006");
+    }
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.0018").expect("cost")
+    );
 }
 
-/// Ordinary staging loss affects only recording health, never admission or settlement.
+/// Ordinary staging loss under a payload policy affects only the calling
+/// tenant's recording health, never dispatch, refusal, or settlement, and
+/// recording resumes once the writer drains.
 ///
 /// # Panics
-/// Panics if the writer never stalls, a dropped call is recorded, or accounting changes.
+/// Panics if the writer never stalls, a dropped call is recorded, another
+/// tenant's health moves, or accounting changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_ordinary_capture_saturation() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
+    let other = fixture
+        .seed_additional_tenant("gateway-capture-other")
+        .await
+        .expect("other tenant");
     let dispatch = Scripted::shared();
     let state = replica(&fixture, dispatch.clone()).await;
-    configure(
-        &state,
-        tenant,
-        json!([]),
-        daily_budget("0.02"),
-        "allow_unpriced",
-    )
-    .await;
-    capture_metadata(&state, tenant).await;
+    for (tenant, amount) in [(tenant, "0.02"), (other, "1")] {
+        configure(
+            &state,
+            tenant,
+            json!([]),
+            daily_budget(amount),
+            "allow_unpriced",
+        )
+        .await;
+        capture_payload(&state, tenant).await;
+    }
+    dispatch.push(Step::Return(completed(100, 50)));
+    GatewayInvocation::new(&state)
+        .invoke(
+            &invoker(other, 1, [open_access()]),
+            request("dep-a/a", Some((1000, 500)), Duration::from_secs(2)),
+        )
+        .await
+        .expect("the other tenant's call completes");
     drain_gateway(&state).await;
     let hold = Arc::new(wyrd_server_outbox::EncodingHold::default());
     let scribe = Arc::new(RecordingScribe::default());
@@ -4140,34 +4117,38 @@ async fn console_ordinary_capture_saturation() {
     let state = GatewayState::from_owners_for_test(owners);
     let caller = invoker(tenant, 1, [open_access()]);
     let gateway = GatewayInvocation::new(&state);
-    let bounded = || request("dep-a/a", Some((1000, 500)), Duration::from_secs(2));
-    let other = DataTenantId::new_v7();
+    let call = || request("dep-a/a", Some((1000, 500)), Duration::from_secs(2));
     let recorder = state.gateway.recorder();
     let unaffected = recorder.health(other);
+    assert_eq!(unaffected.staged + unaffected.dropped, 1);
+    let other_spend = day_spend(&fixture, other).await;
     let mut calls = 0;
     while state.bifrost.scribe_outbox().pending() < 8 && calls < 8 {
         dispatch.push(Step::Return(completed(100, 50)));
-        gateway
-            .invoke(&caller, bounded())
-            .await
-            .expect("fill staging");
+        gateway.invoke(&caller, call()).await.expect("fill staging");
         settle_gateway_tasks(&state).await;
         calls += 1;
     }
-    let started = tokio::time::timeout(Duration::from_secs(5), async {
+    let stalled = tokio::time::timeout(Duration::from_secs(5), async {
         while hold.started() == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    if started.is_err() {
+    if stalled.is_err() {
         hold.release();
         panic!("no encoding entered the blocked writer");
     }
     let before = recorder.health(tenant);
     let pending = state.bifrost.scribe_outbox().pending();
-    dispatch.push(Step::Return(completed(100, 50)));
-    let answer = gateway.invoke(&caller, bounded()).await;
+    for _ in 0..2 {
+        dispatch.push(Step::Return(completed(100, 50)));
+    }
+    let normal = gateway.invoke(&caller, call()).await;
+    let bound = GatewayInvocation::new(&state)
+        .bounded(tokio::time::Instant::now() + Duration::from_secs(2))
+        .run(&caller, call(), &CancellationToken::new())
+        .await;
     settle_gateway_tasks(&state).await;
     let dispatched = recorder.health(tenant);
     let over = gateway
@@ -4177,42 +4158,46 @@ async fn console_ordinary_capture_saturation() {
         )
         .await;
     settle_gateway_tasks(&state).await;
-    let started = hold.started();
     hold.release();
-    let answer = answer.expect("pressure cannot refuse dispatch");
-    assert_eq!(answer.status, 200);
-    assert!(
-        started > 0 && pending == 8,
-        "started {started}, pending {pending}"
-    );
+    let normal = normal.expect("saturation cannot refuse a normal call");
+    let bound = bound.expect("saturation cannot refuse a bound call");
+    assert_eq!([normal.status, bound.status], [200, 200]);
+    assert_eq!(pending, 8, "ordinary staging was full");
     assert!(matches!(over, Err(WyrdError::GatewayBudgetExceeded { .. })));
-    assert_eq!(dispatch.seen().len(), calls + 1);
+    assert_eq!(
+        dispatch.seen().len(),
+        calls + 3,
+        "every call but the refusal reached the provider"
+    );
     drain_gateway(&state).await;
     let after = recorder.health(tenant);
     assert_eq!(
         dispatched.dropped,
-        before.dropped + 1,
-        "one lost successful call"
+        before.dropped + 2,
+        "two lost successful calls"
     );
     assert_eq!(after.dropped, dispatched.dropped + 1, "one lost refusal");
     assert_eq!(after.staged, before.staged);
     assert_eq!(after.last_drop_reason.as_deref(), Some("shed"));
     assert_eq!(recorder.health(other), unaffected);
+    let lost = [normal.call_id, bound.call_id].map(|id| id.as_uuid().to_string());
     assert!(
         scribe
             .calls()
             .iter()
-            .all(|row| row["call_id"] != answer.call_id.as_uuid().to_string())
+            .all(|row| lost.iter().all(|id| row["call_id"] != *id))
     );
-    let cost = format!("0.{:04}", 6 * (calls + 1));
+    let cost = format!("0.{:04}", 6 * (calls + 2));
     assert_eq!(
         day_spend(&fixture, tenant).await,
         GatewayCost::parse(&cost).expect("cost")
     );
+    assert_eq!(day_spend(&fixture, other).await, other_spend);
     dispatch.push(Step::Return(completed(100, 50)));
-    let resumed = gateway.invoke(&caller, bounded()).await.expect("recovered");
+    let resumed = gateway.invoke(&caller, call()).await.expect("recovered");
     drain_gateway(&state).await;
     captured(&scribe, resumed.call_id);
+    assert_eq!(recorder.health(tenant).staged, after.staged + 1);
 }
 
 /// Proves a call's Run and Card UID attribution is authorized before

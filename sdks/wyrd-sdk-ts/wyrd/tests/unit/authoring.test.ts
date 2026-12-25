@@ -13,7 +13,6 @@ const {
   Agent,
   Artifact,
   ArtifactFile,
-  Audit,
   Binding,
   CardRef,
   Check,
@@ -24,7 +23,7 @@ const {
   InputSlot,
   Mcp,
   Model,
-  Operator,
+  Reaction,
   Prompt,
   Requirement,
   Service,
@@ -250,9 +249,6 @@ test("every_native_family_constructs_canonical_specs", () => {
       new Mcp("authored", { version: "1.0.0", transport: "http", url: "https://files.example/mcp" }).addScope("read"),
       "Mcp",
     ],
-    [new Audit("authored", { version: "1.0.0", description: "Quarterly review" }), "Audit"],
-    [new Trigger("authored", { version: "1.0.0", kind: "schedule", cron: "0 0 * * *" }), "Trigger"],
-    [new Operator("authored", { version: "1.0.0" }).action(pager), "Operator"],
     [
       new Artifact("authored", { version: "1.0.0", artifact_kind: "document" })
         .addMetadata("owner", { type: "str", value: "finance" })
@@ -266,13 +262,12 @@ test("every_native_family_constructs_canonical_specs", () => {
     expect(card.cardRef()?.kind).toBe(kind);
     card.validate();
   }
-  const kinds = ["Data", "Model", "Artifact", "Experiment", "Agent", "Mcp", "Service", "Audit", "Verifier"];
-  for (const kind of [...kinds, "Trigger", "Operator"]) {
+  const kinds = ["Data", "Model", "Artifact", "Experiment", "Agent", "Mcp", "Service", "Verifier"];
+  for (const kind of kinds) {
     expect(verify, `${kind} is authorable by name`).toHaveProperty(kind);
   }
   expect("CardDefinition" in verify, "no generic constructor admits another kind").toBe(false);
   expect(singles[3]?.[0].spec()).toEqual({ transport: "http", url: "https://files.example/mcp", scopes: ["read"] });
-  expect(singles[6]?.[0].spec(), "an Operator's action is flattened into its spec").toEqual(pager);
   expect(singles[2]?.[0].spec()).toMatchObject({ target_refs: [ref("Model", "ranker")] });
 
   const policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("policy.pdf");
@@ -406,17 +401,17 @@ test("every_native_family_constructs_canonical_specs", () => {
   });
 
   const binding = new Binding(new Verifier("checked", { version: "1.0.0" }), {
-    runs_on: new Trigger("daily", { version: "1.0.0", kind: "schedule", cron: "0 0 * * *" }),
+    runs_on: Trigger.schedule("0 0 * * *", { tz: "Europe/Paris" }),
   });
-  binding.addOnFailure(new Operator("page", { version: "1.0.0", action: pager })).addOnFailure(pager);
-  binding.addOnVerdictChange(CardRef.operator("notify", "1.0.0"));
+  binding.addOnFailure(pager);
+  binding.addOnVerdictChange(Reaction.destination("ops-alerts", { message: "Release changed." }));
   const bound = judge("bound").addVerifiedBy(binding);
   expect(spec(bound).verified_by).toEqual([
     {
       verifier: { sibling: ref("Verifier", "checked") },
-      runs_on: { sibling: ref("Trigger", "daily") },
-      on_failure: [{ sibling: ref("Operator", "page") }, pager],
-      on_verdict_change: [ref("Operator", "notify")],
+      runs_on: { kind: "schedule", cron: "0 0 * * *", tz: "Europe/Paris" },
+      on_failure: [pager],
+      on_verdict_change: [{ kind: "destination", destination: "ops-alerts", message: "Release changed." }],
     },
   ]);
 

@@ -21,7 +21,6 @@ from wyrd.verify import (
     AgentRunConfig,
     Artifact,
     ArtifactFile,
-    Audit,
     Binding,
     CardRef,
     Check,
@@ -34,8 +33,8 @@ from wyrd.verify import (
     InputSlot,
     Mcp,
     Model,
-    Operator,
     Prompt,
+    Reaction,
     Requirement,
     ResponseFormat,
     Service,
@@ -378,9 +377,6 @@ def test_every_native_family_constructs_canonical_specs() -> None:
             ),
             "Mcp",
         ),
-        (Audit("authored", "1.0.0", description="Quarterly review"), "Audit"),
-        (Trigger("authored", "1.0.0", kind="schedule", cron="0 0 * * *"), "Trigger"),
-        (Operator("authored", "1.0.0").action(pager), "Operator"),
         (
             Artifact("authored", "1.0.0", artifact_kind="document")
             .add_metadata("owner", {"type": "str", "value": "finance"})
@@ -399,7 +395,6 @@ def test_every_native_family_constructs_canonical_specs() -> None:
         "url": "https://files.example/mcp",
         "scopes": ["read"],
     }
-    assert singles[6][0].spec() == pager, "an Operator's action is flattened into its spec"
     assert singles[2][0].spec()["target_refs"] == [ref("Model", "ranker")]
 
     policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("policy.pdf")
@@ -529,17 +524,19 @@ def test_every_native_family_constructs_canonical_specs() -> None:
 
     binding = Binding(
         Verifier("checked", "1.0.0"),
-        runs_on=Trigger("daily", "1.0.0", kind="schedule", cron="0 0 * * *"),
+        runs_on=Trigger.schedule("0 0 * * *", tz="Europe/Paris"),
     )
-    binding.add_on_failure(Operator("page", "1.0.0", action=pager)).add_on_failure(pager)
-    binding.add_on_verdict_change(CardRef.operator("notify", "1.0.0"))
+    binding.add_on_failure(pager)
+    binding.add_on_verdict_change(Reaction.destination("ops-alerts", message="Release changed."))
     bound = judge("bound").add_verified_by(binding)
     assert bound.spec()["verified_by"] == [
         {
             "verifier": {"sibling": ref("Verifier", "checked")},
-            "runs_on": {"sibling": ref("Trigger", "daily")},
-            "on_failure": [{"sibling": ref("Operator", "page")}, pager],
-            "on_verdict_change": [ref("Operator", "notify")],
+            "runs_on": {"kind": "schedule", "cron": "0 0 * * *", "tz": "Europe/Paris"},
+            "on_failure": [pager],
+            "on_verdict_change": [
+                {"kind": "destination", "destination": "ops-alerts", "message": "Release changed."}
+            ],
         }
     ]
 

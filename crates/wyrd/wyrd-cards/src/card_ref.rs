@@ -27,20 +27,10 @@ pub enum Kind {
     Verifier,
     /// Service Card.
     Service,
-    /// Policy Card.
-    Policy,
     /// MCP Card.
     Mcp,
-    /// Audit Card.
-    Audit,
     /// Artifact Card.
     Artifact,
-    /// Trigger Card.
-    Trigger,
-    /// Operator Card.
-    Operator,
-    /// Source Card.
-    Source,
     /// Repository Card.
     Repository,
     /// Unknown/external card kind.
@@ -57,13 +47,8 @@ impl Kind {
             Self::Agent => "Agent",
             Self::Verifier => "Verifier",
             Self::Service => "Service",
-            Self::Policy => "Policy",
             Self::Mcp => "Mcp",
-            Self::Audit => "Audit",
             Self::Artifact => "Artifact",
-            Self::Trigger => "Trigger",
-            Self::Operator => "Operator",
-            Self::Source => "Source",
             Self::Repository => "Repository",
             Self::External => "External",
         }
@@ -78,13 +63,8 @@ impl Kind {
             Self::Agent => CardKind::Agent,
             Self::Verifier => CardKind::Verifier,
             Self::Service => CardKind::Service,
-            Self::Policy => CardKind::Policy,
             Self::Mcp => CardKind::Mcp,
-            Self::Audit => CardKind::Audit,
             Self::Artifact => CardKind::Artifact,
-            Self::Trigger => CardKind::Trigger,
-            Self::Operator => CardKind::Operator,
-            Self::Source => CardKind::Source,
             Self::Repository => CardKind::Repository,
             Self::External => CardKind::External,
         }
@@ -99,13 +79,8 @@ impl Kind {
             CardKind::Agent => Self::Agent,
             CardKind::Verifier => Self::Verifier,
             CardKind::Service => Self::Service,
-            CardKind::Policy => Self::Policy,
             CardKind::Mcp => Self::Mcp,
-            CardKind::Audit => Self::Audit,
             CardKind::Artifact => Self::Artifact,
-            CardKind::Trigger => Self::Trigger,
-            CardKind::Operator => Self::Operator,
-            CardKind::Source => Self::Source,
             CardKind::Repository => Self::Repository,
             CardKind::External => Self::External,
         }
@@ -148,8 +123,7 @@ impl CardRefPy {
     ///
     /// `kind` accepts the native wire name of a registered card kind
     /// (one of `Data`, `Model`, `Experiment`, `Prompt`, `Agent`,
-    /// `Verifier`, `Service`, `Policy`, `Mcp`, `Audit`, `Artifact`,
-    /// `Trigger`, `Operator`, `Source`, `Repository`). External
+    /// `Verifier`, `Service`, `Mcp`, `Artifact`, `Repository`). External
     /// kinds are not constructable from Python in v1.
     /// Identity is `(kind, name, version)`; `uid` optionally pins one row.
     ///

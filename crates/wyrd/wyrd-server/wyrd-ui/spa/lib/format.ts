@@ -43,8 +43,8 @@ export function fmtExact(amount: string, currency?: string): string {
 /** Numbers in a chart or stat: grouped, at most three fraction digits. */
 const NUMBER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
 
-/** A plotted or tabulated number → "12,400.5". */
-export function fmtNumber(value: number): string {
+/** A plotted or tabulated number → "12,400.5"; a `bigint` keeps every digit. */
+export function fmtNumber(value: number | bigint): string {
   return NUMBER.format(value);
 }
 
@@ -97,9 +97,9 @@ export function fmtCardRef(ref: { kind: string; name: string; version: string; u
 }
 
 /** Stored bytes → "812 B" / "4.2 KiB" / "1.3 MiB". */
-export function fmtBytes(bytes: number): string {
+export function fmtBytes(bytes: number | bigint): string {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  let value = bytes;
+  let value = Number(bytes);
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) {
     value /= 1024;
@@ -221,4 +221,10 @@ export function diffLines(from: string | undefined, to: string | undefined): Dif
   same = same.concat(a.slice(endA));
   flushSame();
   return lines;
+}
+
+/** The first letters of a name's first two words. */
+export function initials(name: string): string {
+  const words = (name.split('@')[0] ?? '').split(/[\s._-]+/).filter(Boolean);
+  return words.slice(0, 2).map((word) => [...word][0]).join('').toUpperCase();
 }

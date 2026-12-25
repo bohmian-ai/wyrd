@@ -7,10 +7,15 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
     include_str!("../pre_tenant_mount_operations.txt");
 
 /// Every operation added since the tenant mount, as it is served: tenant
-/// discovery and permissions, the Home, Gateway usage, Observe and Verify
-/// reads, short links, and Bifrost bulk load.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 32] = [
+/// discovery and permissions, cancelling a platform re-authentication,
+/// workspace reservation, the Home, Gateway usage, Observe, usage summary and
+/// Verify reads, short links, and Bifrost bulk load.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 37] = [
     "GET /auth/tenant",
+    "DELETE /platform/browser/oidc/reauth",
+    "POST /platform/tenants/reservations",
+    "POST /platform/tenants/{tenant_id}/owner-invitation",
+    "DELETE /platform/tenants/{tenant_id}/owner-invitation",
     "GET /v1/access/permissions",
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/models",
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary",
@@ -34,6 +39,7 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 32] = [
     "POST /v1/tenants/{tenantKey}/observe/values",
     "POST /v1/tenants/{tenantKey}/short-links",
     "GET /v1/tenants/{tenantKey}/short-links/{link_id}",
+    "GET /v1/tenants/{tenantKey}/usage/summary",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/group-members",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/inputs/{slot}",

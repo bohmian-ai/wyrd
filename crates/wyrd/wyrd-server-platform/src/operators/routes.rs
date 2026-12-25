@@ -59,7 +59,7 @@ pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, WyrdError> {
 ///
 /// # Errors
 /// Returns a stable Wyrd error for an invalid body, missing
-/// `operators:write`, an unavailable key, a name conflict, or a failed write.
+/// `connections:write`, an unavailable key, a name conflict, or a failed write.
 #[utoipa::path(
     post,
     path = "/operator-connections",
@@ -71,7 +71,7 @@ pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, WyrdError> {
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
-        (status = 403, description = "The principal lacks operators:write \
+        (status = 403, description = "The principal lacks connections:write \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 409, description = "A connection of this provider and name exists \
           (WYRD_OPERATOR_409_CONNECTION_CONFLICT)", body = WyrdProblem),
@@ -102,7 +102,7 @@ async fn create_connection(
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the query is malformed or its limit is
-/// outside 1–200, the caller lacks `operators:read`, or the read fails.
+/// outside 1–200, the caller lacks `connections:read`, or the read fails.
 #[utoipa::path(
     get,
     path = "/operator-connections",
@@ -114,7 +114,7 @@ async fn create_connection(
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
-        (status = 403, description = "The principal lacks operators:read \
+        (status = 403, description = "The principal lacks connections:read \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 503, description = "The registry is unavailable \
           (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE)", body = WyrdProblem)
@@ -143,7 +143,7 @@ async fn list_connections(
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the path is malformed, the caller lacks
-/// `operators:read`, the connection is not in the caller's tenant, or the
+/// `connections:read`, the connection is not in the caller's tenant, or the
 /// read fails.
 #[utoipa::path(
     get,
@@ -156,7 +156,7 @@ async fn list_connections(
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
-        (status = 403, description = "The principal lacks operators:read \
+        (status = 403, description = "The principal lacks connections:read \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 404, description = "No such connection in the caller's tenant \
           (WYRD_OPERATOR_404_CONNECTION_NOT_FOUND)", body = WyrdProblem),
@@ -183,7 +183,7 @@ async fn get_connection(
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the path or body is malformed, the
-/// provider differs, the caller lacks `operators:write`, the connection is
+/// provider differs, the caller lacks `connections:write`, the connection is
 /// not in the caller's tenant, a supplied secret cannot be sealed, or the
 /// write fails.
 #[utoipa::path(
@@ -198,7 +198,7 @@ async fn get_connection(
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
-        (status = 403, description = "The principal lacks operators:write \
+        (status = 403, description = "The principal lacks connections:write \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 404, description = "No such connection in the caller's tenant \
           (WYRD_OPERATOR_404_CONNECTION_NOT_FOUND)", body = WyrdProblem),
@@ -231,7 +231,7 @@ async fn update_connection(
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the path is malformed, the caller lacks
-/// `operators:write`, the connection is not in the caller's tenant, or the
+/// `connections:write`, the connection is not in the caller's tenant, or the
 /// write fails.
 #[utoipa::path(
     delete,
@@ -244,7 +244,7 @@ async fn update_connection(
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
-        (status = 403, description = "The principal lacks operators:write \
+        (status = 403, description = "The principal lacks connections:write \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 404, description = "No such connection in the caller's tenant \
           (WYRD_OPERATOR_404_CONNECTION_NOT_FOUND)", body = WyrdProblem),
@@ -276,7 +276,7 @@ async fn disable_connection(
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the path is malformed, the caller lacks
-/// `operators:write`, the connection is not in the caller's tenant, the
+/// `connections:write`, the connection is not in the caller's tenant, the
 /// stored secret cannot be opened or resealed, a concurrent write changed the
 /// connection first, or the write fails.
 #[utoipa::path(
@@ -290,7 +290,7 @@ async fn disable_connection(
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
-        (status = 403, description = "The principal lacks operators:write \
+        (status = 403, description = "The principal lacks connections:write \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 404, description = "No such connection in the caller's tenant \
           (WYRD_OPERATOR_404_CONNECTION_NOT_FOUND)", body = WyrdProblem),

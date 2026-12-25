@@ -39,13 +39,9 @@ pub(crate) const REPOSITORY: u64 = 4242;
 pub(crate) const UNSELECTED: u64 = 4343;
 /// The connected installation.
 pub(crate) const INSTALLATION: u64 = 101;
-/// The Repository binding two queued review Verifiers to pull requests:
-/// `a-review` through an inline Trigger, `z-review` through the referenced
-/// [`ON_PULL_REQUEST`] Trigger Card.
-const POLICY: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.0\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n    - verifier: ./z-review.yaml\n      runs_on: ./on-pull-request.yaml\n";
-
-/// A referenced `pull_request` Trigger Card.
-const ON_PULL_REQUEST: &str = "apiVersion: wyrd/v1\nkind: Trigger\nmetadata:\n  name: on-pull-request\n  version: 1.0.0\nspec:\n  description: Every ready pull request.\n  kind: pull_request\n";
+/// The Repository binding the queued review Verifiers `a-review` and
+/// `z-review` to pull requests.
+const POLICY: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.0\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n    - verifier: ./z-review.yaml\n      runs_on: {kind: pull_request}\n";
 
 /// [`POLICY`] re-declared binding only `a-review`.
 const POLICY_V2: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.1\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n";
@@ -54,7 +50,7 @@ const POLICY_V2: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  nam
 const POLICY_EMPTY: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.2\nspec:\n  repository_id: \"4242\"\n  verified_by: []\n";
 
 /// [`POLICY`] re-declared again with both bindings, after [`POLICY_EMPTY`].
-const POLICY_RESTORED: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.3\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n    - verifier: ./z-review.yaml\n      runs_on: ./on-pull-request.yaml\n";
+const POLICY_RESTORED: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.3\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n    - verifier: ./z-review.yaml\n      runs_on: {kind: pull_request}\n";
 
 /// An exact queued Verifier named `name`.
 fn review_verifier(name: &str) -> String {
@@ -177,7 +173,6 @@ impl Deployment {
             &[
                 ("a-review.yaml", review_verifier("a-review")),
                 ("z-review.yaml", review_verifier("z-review")),
-                ("on-pull-request.yaml", ON_PULL_REQUEST.to_owned()),
             ],
             policy,
             key,
@@ -422,17 +417,15 @@ impl Deployment {
         Ok(generations)
     }
 
-    /// The frozen Verifier name and version, the admitting Repository
-    /// version, and whether the Trigger is a referenced Card (else an
-    /// inline digest) of every execution of PR `number`, in [`Self::rows`]
-    /// order.
+    /// The frozen Verifier name and version and the admitting Repository
+    /// version of every execution of PR `number`, in [`Self::rows`] order.
     ///
     /// # Panics
     /// Panics when the read fails.
-    async fn frozen(&self, number: u64) -> Vec<(String, String, String, bool)> {
+    async fn frozen(&self, number: u64) -> Vec<(String, String, String)> {
         let mut conn = self.conn().await;
         let rows = sqlx::query_as(
-            "SELECT v.name, v.version, o.version, e.trigger_uid IS NOT NULL
+            "SELECT v.name, v.version, o.version
                FROM wyrd.verifier_executions e
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                JOIN wyrd.cards o ON o.card_uid = e.owner_card_uid
@@ -710,10 +703,10 @@ async fn pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook()
     assert_eq!(
         deployment.frozen(7).await,
         [
-            ("a-review".into(), "1.0.0".into(), "1.0.0".into(), false),
-            ("z-review".into(), "1.0.0".into(), "1.0.0".into(), true),
+            ("a-review".into(), "1.0.0".into(), "1.0.0".into()),
+            ("z-review".into(), "1.0.0".into(), "1.0.0".into()),
         ],
-        "inline and referenced pull_request Triggers each bind one Verifier"
+        "each pull_request activation binds one Verifier"
     );
     let mut conn = deployment.conn().await;
     let unaccountable: i64 = sqlx::query_scalar(
@@ -1735,9 +1728,9 @@ async fn policy_reselection_affects_only_later_admissions() {
     assert_eq!(
         deployment.frozen(5).await,
         [
-            ("a-review".into(), "1.0.0".into(), "1.0.0".into(), false),
-            ("z-review".into(), "1.0.0".into(), "1.0.0".into(), true),
-            ("a-review".into(), "1.0.0".into(), "1.0.1".into(), false),
+            ("a-review".into(), "1.0.0".into(), "1.0.0".into()),
+            ("z-review".into(), "1.0.0".into(), "1.0.0".into()),
+            ("a-review".into(), "1.0.0".into(), "1.0.1".into()),
         ],
         "each generation freezes the policy selected when it was admitted"
     );

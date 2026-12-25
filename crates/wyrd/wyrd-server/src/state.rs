@@ -199,6 +199,8 @@ pub struct AppStateInner {
     pub postgres: Arc<ServerPostgres>,
     /// Process-wide artifact storage handle.
     pub storage: Arc<StorageHandle>,
+    /// This server's registration as a writer of managed objects.
+    pub storage_producer: Arc<wyrd_server_registry::storage::coverage::StorageProducer>,
     /// One composite owner for the complete Bifrost runtime graph, including
     /// the process Scribe outbox.
     pub bifrost: Arc<Bifrost>,

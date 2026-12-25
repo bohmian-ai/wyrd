@@ -1,4 +1,4 @@
-# Control-charts latency on the daily schedule; no Operator reacts.
+# Control-charts latency on the daily schedule; nothing reacts.
 apiVersion: wyrd/v1
 kind: Service
 metadata:
@@ -7,4 +7,4 @@ metadata:
 spec:
   verified_by:
     - verifier: ./latency-control.yaml
-      runs_on: ./daily.yaml
+      runs_on: {kind: schedule, cron: "0 0 * * *"}

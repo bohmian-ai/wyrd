@@ -14,7 +14,7 @@ use secrecy::{ExposeSecret, SecretString};
 use std::io::{Error as IoError, Result as IoResult, Write};
 use uuid::Uuid;
 use wyrd_auth::platform_credentials::{PlatformCredential, PlatformCredentialError};
-use wyrd_server_platform::platform_administrator_grant;
+use wyrd_server_platform::platform_root_grant;
 use wyrd_spec::auth::PrincipalKindTag;
 use wyrd_sql::queries::platform::credentials::insert_platform_credential_tx;
 use wyrd_sql::queries::platform::principal_grants::set_platform_grant_tx;
@@ -116,7 +116,7 @@ pub async fn initialize_platform_root(
         }
     }
 
-    let grant = serde_json::to_value(platform_administrator_grant().iter().collect::<Vec<_>>())
+    let grant = serde_json::to_value(platform_root_grant().iter().collect::<Vec<_>>())
         .expect("permission set serializes to JSON");
     set_platform_grant_tx(&mut conn, principal_id, &grant).await?;
     insert_platform_credential_tx(
@@ -226,14 +226,14 @@ pub async fn issue_platform_root_credential(
 /// The shape of the grant the administrative root is initialized with.
 #[cfg(test)]
 mod tests {
-    use super::platform_administrator_grant;
+    use super::platform_root_grant;
     use wyrd_runtime::Permission;
 
     /// The administrative root can manage tenant lifecycle and recover tenant
     /// administration, and nothing inside a tenant.
     #[test]
     fn the_root_grant_covers_the_platform_plane_only() {
-        let grant = platform_administrator_grant();
+        let grant = platform_root_grant();
 
         for required in [
             Permission::tenant_create(),

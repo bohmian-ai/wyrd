@@ -35,13 +35,17 @@ import {
   parseSearchValue,
   parseShortLinkRoute,
   parseTraceSearch,
+  parseUsageSearch,
   parseVerifySearch,
   type GatewaySearch,
   type ObserveSearch,
   type RawSearch,
   type SearchResult,
+  type UsageSearch,
   type VerifySearch,
 } from './lib/investigation';
+import { parseDirectorySearch } from './features/platform/directory-search';
+import { parsePerformanceSearch, parseServerTraceSearch } from './features/platform/performance-search';
 import { selectedSessionQueryOptions } from './lib/queries';
 import { isValidTenantKey, type SessionController } from './lib/session';
 import { presetRange, type UtcRange } from './lib/time';
@@ -126,6 +130,9 @@ function canonicalSearch(parse: (search: RawSearch) => SearchResult<object>) {
   };
 }
 
+/** A search value kept only when it is nonempty text. */
+const optionalText = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
+
 /** Keep the supplied search; `ValidatedSearch` decides whether the page may read it. */
 const suppliedSearch = (search: Record<string, unknown>): Record<string, unknown> => search;
 
@@ -173,6 +180,7 @@ const verifySearch: SearchParser<VerifySearch> = (_params, search) => parseVerif
 const gatewaySearch: SearchParser<GatewaySearch> = (_params, search) => parseGatewaySearch(search);
 const observeSearch: SearchParser<ObserveSearch> = (_params, search) => parseObserveSearch(search);
 const homeSearch: SearchParser<RawSearch> = (_params, search) => parseHomeSearch(search);
+const usageSearch: SearchParser<UsageSearch> = (_params, search) => parseUsageSearch(search);
 const querySearch: SearchParser<RawSearch> = (_params, search) => parseQuerySearch(search);
 
 export type RouterContext = {
@@ -457,6 +465,56 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
+  const usageEntry = createGuardedLoader(() => import('./routes/tenant/UsagePage'), getRouter);
+  const tenantUsageRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/usage',
+    validateSearch: suppliedSearch,
+    beforeLoad: usageEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Usage" parse={usageSearch}>
+        {(search) => usageEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const signInEntry = createGuardedLoader(() => import('./routes/tenant/SignInPage'), getRouter);
+  const tenantSignInRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/sign-in',
+    validateSearch: (search: Record<string, unknown>) => ({
+      setup: search.setup === 'register' || search.setup === 'connection' || search.setup === 'candidate' ? search.setup : undefined,
+    }),
+    beforeLoad: signInEntry.guard,
+    component: () => signInEntry.render({}),
+  });
+
+  const secretsEntry = createGuardedLoader(() => import('./routes/tenant/SecretsPage'), getRouter);
+  const tenantSecretsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/secrets',
+    validateSearch: (search: Record<string, unknown>) => ({
+      keys: optionalText(search.keys),
+      connections: optionalText(search.connections),
+      issuers: optionalText(search.issuers),
+      secret: optionalText(search.secret),
+    }),
+    beforeLoad: secretsEntry.guard,
+    component: () => secretsEntry.render({}),
+  });
+
+  const expirationEntry = createGuardedLoader(() => import('./routes/tenant/ExpirationPage'), getRouter);
+  const tenantExpirationRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/expiration',
+    validateSearch: (search: Record<string, unknown>) => ({
+      cursor: optionalText(search.cursor),
+      table: optionalText(search.table),
+    }),
+    beforeLoad: expirationEntry.guard,
+    component: () => expirationEntry.render({}),
+  });
+
   // Honest destination routes for the remaining rail links (no fabricated data).
   const placeholderEntry = createGuardedLoader(() => import('./routes/tenant/PlaceholderPage'), getRouter);
   const placeholder = (path: string, title: string) =>
@@ -467,7 +525,70 @@ export function createSpaRouter(controller: SessionController) {
       component: () => placeholderEntry.render({ title }),
     });
 
+  // The platform console: its own sign-in, session and shell, never a workspace's.
+  const platformLoginEntry = createGuardedLoader(() => import('./features/platform/LoginPage'), getRouter);
+  const platformLoginRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/platform/ui/login',
+    validateSearch: (search: Record<string, unknown>): { ended?: true; refused?: true } => ({
+      ended: search.ended === true || undefined,
+      refused: search.refused === true || undefined,
+    }),
+    beforeLoad: platformLoginEntry.guard,
+    component: () => platformLoginEntry.render({}),
+  });
+  const platformCallbackEntry = createGuardedLoader(() => import('./features/platform/CallbackPage'), getRouter);
+  const platformCallbackRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/platform/ui/callback',
+    beforeLoad: platformCallbackEntry.guard,
+    component: () => platformCallbackEntry.render({}),
+  });
+  const platformEntryRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/platform',
+    beforeLoad: () => {
+      throw redirect({ to: '/platform/ui', replace: true });
+    },
+  });
+  const platformLayoutEntry = createGuardedLoader(() => import('./features/platform/PlatformLayout'), getRouter);
+  const platformLayoutRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/platform/ui',
+    beforeLoad: platformLayoutEntry.guard,
+    component: () => platformLayoutEntry.render({}),
+  });
+  const platformPage = (path: string, importer: () => Promise<{ default: ComponentType }>) => {
+    const entry = createGuardedLoader(importer, getRouter);
+    return { getParentRoute: () => platformLayoutRoute, path, beforeLoad: entry.guard, component: () => entry.render({}) };
+  };
+  const platformRoutes = [
+    createRoute(platformPage('/', () => import('./features/platform/OverviewPage'))),
+    createRoute({
+      ...platformPage('/tenants', () => import('./features/platform/WorkspacesPage')),
+      validateSearch: parseDirectorySearch,
+    }),
+    createRoute({
+      ...platformPage('/admins', () => import('./features/platform/AdminsPage')),
+      validateSearch: parseDirectorySearch,
+    }),
+    createRoute(platformPage('/providers', () => import('./features/platform/ProvidersPage'))),
+    createRoute(platformPage('/mail', () => import('./features/platform/MailPage'))),
+    createRoute({
+      ...platformPage('/performance', () => import('./features/platform/PerformancePage')),
+      validateSearch: parsePerformanceSearch,
+    }),
+    createRoute({
+      ...platformPage('/performance/traces/$traceId', () => import('./features/platform/ServerTracePage')),
+      validateSearch: parseServerTraceSearch,
+    }),
+  ];
+
   const routeTree = rootRoute.addChildren([
+    platformEntryRoute,
+    platformLoginRoute,
+    platformCallbackRoute,
+    platformLayoutRoute.addChildren(platformRoutes),
     indexRoute,
     signupRoute,
     signupVerifyRoute,
@@ -483,6 +604,10 @@ export function createSpaRouter(controller: SessionController) {
       tenantSettingsIndexRoute,
       tenantAccountRoute,
       tenantGatewayRoute,
+      tenantSignInRoute,
+      tenantSecretsRoute,
+      tenantExpirationRoute,
+      tenantUsageRoute,
       tenantVerifyRoute,
       tenantExecutionRoute,
       tenantObserveRoute,

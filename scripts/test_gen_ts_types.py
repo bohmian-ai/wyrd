@@ -106,6 +106,7 @@ def test_both_audiences_and_sdk_export_parity() -> None:
         "DiscoveryPage",
         "PermissionCatalog",
         "CreateUserCredentialRequest",
+        "UsageSummary",
     ):
         assert spa_only in spa_nodes
         assert spa_only not in sdk_nodes
@@ -129,9 +130,9 @@ def test_both_audiences_and_sdk_export_parity() -> None:
         "RunArtifact",
         "MetricPoint",
         "RegisteredCard",
-        "RegisteredUntypedCard",
         "TypedCardKind",
         "BifrostTableDescription",
+        "UsageReport",
     ):
         assert shared in spa_nodes
         assert shared in sdk_nodes
@@ -140,7 +141,6 @@ def test_both_audiences_and_sdk_export_parity() -> None:
         "AlterTableRequest",
         "RunningQuerySummary",
         "GatewayStatusView",
-        "UsageReport",
     ):
         assert sdk_only in sdk_nodes
         assert sdk_only not in spa_nodes
@@ -191,7 +191,6 @@ def test_card_specialization_matches_rust_typed_kinds() -> None:
         nodes = gen_ts_types.lower(bundle, audience=audience)
         for kind in expected_kinds:
             assert f"Registered{kind}Card" in nodes, f"{audience}: Registered{kind}Card"
-        assert "RegisteredUntypedCard" in nodes
         assert "RegisteredCard" in nodes
         typed_union = gen_ts_types.TypeScript().expr(nodes["TypedCardKind"][1])
         assert typed_union == " | ".join(json.dumps(k) for k in expected_kinds)
@@ -227,6 +226,16 @@ def test_browser_only_root_and_nested_field_change_reflect_in_spa_only() -> None
     assert "BrowserOnlySyntheticRead" not in sdk_text
     assert "export interface BrowserOnlySyntheticRead {" in spa_text
     assert "readonly added_flag: boolean;" in spa_text
+
+
+def test_exact_integers_admit_bigint_in_the_browser_only() -> None:
+    bundle = _load_real_bundle()
+    report = "interface UsageReport {"
+    spa = gen_ts_types.render_spa(bundle)[0].split(report)[1].split("\n}")[0]
+    sdk = gen_ts_types.render_sdk(bundle)[0].split(report)[1].split("\n}")[0]
+    assert "readonly total_bytes: number | bigint;" in spa
+    assert "readonly total_bytes: number;" in sdk
+    assert "readonly meter_version: number;" in spa
 
 
 def test_problem_examples_and_tenant_slug_constants_render() -> None:

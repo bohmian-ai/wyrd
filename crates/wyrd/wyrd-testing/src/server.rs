@@ -1031,6 +1031,10 @@ impl WyrdTestServer {
                     .scribe_outbox()
                     .shutdown(deadline.into_std())
                     .await;
+                let closed = self.inner.state.storage_producer.close();
+                if !matches!(tokio::time::timeout_at(deadline, closed).await, Ok(Ok(()))) {
+                    tracing::warn!("storage producer did not close");
+                }
                 bifrost.mark_unsupervised_for_test();
             }
             let drained = !budget.is_zero()
@@ -1476,25 +1480,16 @@ impl WyrdTestServer {
     /// following usage read reports it.
     ///
     /// Flushes accepted rows (which directly emits `usage_hourly` on
-    /// publication), runs one [`StorageReconciler`] pass into
-    /// `bifrost.system.storage_hourly` and `wyrd.tenant_storage_summary`,
-    /// flushes the emitted usage/storage rows to published visibility, and then
+    /// publication), runs [`Self::meter_storage`], flushes the emitted usage/storage rows to published visibility, and then
     /// syncs ingress budget totals and the Scribe watermark past those rows.
     ///
     /// # Errors
     /// Returns flush or sync errors when the pod has no operator pool or
     /// publication fails.
-    ///
-    /// [`StorageReconciler`]: wyrd_server_registry::storage::reconciler::StorageReconciler
     pub async fn project_usage(&self) -> Result<(), WyrdTestServerError> {
-        use wyrd_server_registry::storage::reconciler::StorageReconciler;
         self.flush_bifrost().await?;
-        let operator = self.inner.state.postgres.operator_pool().ok_or_else(|| {
-            WyrdTestServerError::Flush("the pod owns no operator pool".to_owned())
-        })?;
-        StorageReconciler::new(self.inner.state.registry().clone(), operator.clone())
-            .tick()
-            .await;
+        self.meter_storage().await?;
+        let operator = self.operator_pool();
         self.flush_bifrost().await?;
         let local_scribe = self
             .inner
@@ -1510,6 +1505,32 @@ impl WyrdTestServer {
             .sync_once(&operator, Some(&operator), scribe_ref)
             .await
             .map_err(WyrdTestServerError::Flush)
+    }
+
+    /// Report this pod's storage coverage, then run one [`StorageReconciler`]
+    /// pass over every tenant into `bifrost.system.storage_hourly` and
+    /// `wyrd.tenant_storage_summary`, as the pod's hourly worker does.
+    /// Returns how many tenants the pass reconciled.
+    ///
+    /// # Errors
+    /// Returns the coverage report's SQL error.
+    ///
+    /// [`StorageReconciler`]: wyrd_server_registry::storage::reconciler::StorageReconciler
+    pub async fn meter_storage(&self) -> Result<usize, WyrdTestServerError> {
+        self.inner
+            .state
+            .storage_producer
+            .report()
+            .await
+            .map_err(|error| WyrdTestServerError::Flush(error.to_string()))?;
+        Ok(
+            wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+                self.inner.state.registry().clone(),
+                self.operator_pool(),
+            )
+            .tick()
+            .await,
+        )
     }
 
     /// Freeze every writable generation into an immutable staged member.
@@ -2895,7 +2916,7 @@ impl WyrdTestServer {
             .inner
             .state
             .storage
-            .reserve_fact(path)
+            .reserve_fact(path, state)
             .map_err(|error| io(&error))?
             .ok_or_else(|| io(&format!("{} is never recorded", path.full)))?;
         let mut acks = wyrd_storage::recorded::ObjectAcks::default();
@@ -4685,25 +4706,121 @@ impl WyrdTestServer {
         tenant: DataTenantId,
         months: u32,
     ) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(
+            sqlx::query(
+                "UPDATE wyrd.usage_pricing_revisions \
+                    SET effective_from = ((effective_from AT TIME ZONE 'UTC') \
+                        - make_interval(months => $2)) AT TIME ZONE 'UTC' \
+                  WHERE data_tenant_id = $1",
+            )
+            .bind(tenant.as_uuid())
+            .bind(i32::try_from(months).unwrap_or(i32::MAX)),
+        )
+        .await
+    }
+
+    /// Moves `tenant`'s proven storage history back to start at `from`, a UTC
+    /// hour, as if a baseline had been set then and nothing published since.
+    ///
+    /// Storage time accrues only for closed hours after a baseline, which a
+    /// journey cannot wait for. The hours themselves are still reduced and
+    /// published by the production worker from the recorded effects.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn backdate_storage_coverage_for_test(
+        &self,
+        tenant: DataTenantId,
+        from: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(
+            sqlx::query(
+                "INSERT INTO wyrd.storage_coverage \
+                        (data_tenant_id, covered_from, verified_through, facts_seen_through, \
+                         uncertain_from, uncertain_at) \
+                 VALUES ($1, $2, $2, statement_timestamp(), NULL, NULL) \
+                 ON CONFLICT (data_tenant_id) DO UPDATE SET \
+                     covered_from = EXCLUDED.covered_from, \
+                     verified_through = EXCLUDED.verified_through, \
+                     facts_seen_through = EXCLUDED.facts_seen_through, \
+                     uncertain_from = NULL, uncertain_at = NULL",
+            )
+            .bind(tenant.as_uuid())
+            .bind(from),
+        )
+        .await
+    }
+
+    /// Registers another server that last proved its storage record at
+    /// `since` and then stopped without closing, as a crashed replica does.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the insert fails.
+    pub async fn lose_storage_producer_for_test(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(
+            sqlx::query(
+                "INSERT INTO wyrd.storage_producers \
+                        (producer_id, registered_at, covered_through, seen_at) \
+                 VALUES ($1, $2, $2, $2)",
+            )
+            .bind(uuid::Uuid::now_v7())
+            .bind(since),
+        )
+        .await
+    }
+
+    /// Ages every tenant's last storage pass past the window in which a pass
+    /// looks again for facts the one before it already saw.
+    ///
+    /// Passes run hourly, so production leaves that window between two of
+    /// them; a journey that runs several at once does not, and each would
+    /// reopen the hours of the same late fact.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn age_storage_pass_for_test(&self) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(sqlx::query(
+            "UPDATE wyrd.storage_coverage \
+                SET facts_seen_through = facts_seen_through + interval '10 minutes'",
+        ))
+        .await
+    }
+
+    /// Moves every registered producer's proven watermark forward to
+    /// `through`, so a journey can meter the current hour without waiting
+    /// for it to close. Coverage reports never move it back.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn close_storage_hour_for_test(
+        &self,
+        through: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(
+            sqlx::query("UPDATE wyrd.storage_producers SET covered_through = $1").bind(through),
+        )
+        .await
+    }
+
+    /// Runs one statement on the fixture superuser in an operator session.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the pool or the statement fails.
+    async fn operator_sql_for_test(
+        &self,
+        statement: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<(), WyrdTestServerError> {
         let pool = self.inner.fixture.superuser_pool().map_err(sql)?;
         let mut tx = pool.begin().await.map_err(sql)?;
         sqlx::query("SET LOCAL app.operator = 'on'")
             .execute(&mut *tx)
             .await
             .map_err(sql)?;
-        sqlx::query(
-            "UPDATE wyrd.usage_pricing_revisions \
-                SET effective_from = ((effective_from AT TIME ZONE 'UTC') \
-                    - make_interval(months => $2)) AT TIME ZONE 'UTC' \
-              WHERE data_tenant_id = $1",
-        )
-        .bind(tenant.as_uuid())
-        .bind(i32::try_from(months).unwrap_or(i32::MAX))
-        .execute(&mut *tx)
-        .await
-        .map_err(sql)?;
-        tx.commit().await.map_err(sql)?;
-        Ok(())
+        statement.execute(&mut *tx).await.map_err(sql)?;
+        tx.commit().await.map_err(sql)
     }
 
     /// Return the durable Scribe WAL root this fixture composed the server with.
@@ -4868,6 +4985,30 @@ impl WyrdTestServer {
             .make_binding_due(binding)
             .await
             .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
+    }
+
+    /// Store the active workspace notification destination `name` sending
+    /// `channel`, for a journey that binds to one.
+    ///
+    /// Delegates to [`VerificationFixture::destination`].
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Sql`] when the fixture tenant cannot be
+    /// opened or the destination is refused.
+    pub async fn seed_destination(
+        &self,
+        name: &str,
+        channel: &serde_json::Value,
+    ) -> Result<wyrd_spec::ids::DestinationId, WyrdTestServerError> {
+        let failed = |error: VerificationFixtureError| WyrdTestServerError::Sql(error.to_string());
+        Ok(self
+            .verification_fixture()
+            .await
+            .map_err(failed)?
+            .destination(name, channel)
+            .await
+            .map_err(failed)?
+            .destination_id)
     }
 
     /// Remove settled `execution`'s scheduling row, so a journey reads the
@@ -6757,7 +6898,7 @@ async fn wait_for_ready(
 }
 
 #[derive(Clone, Copy)]
-enum PrincipalTable {
+pub(crate) enum PrincipalTable {
     User,
     ServiceAccount,
 }
@@ -6809,7 +6950,7 @@ fn seeded_role_bindings(tenant: DataTenantId, role: &str) -> RoleBindings {
 }
 
 /// Bind `role` to a fixture account at `scope` and advance the revision.
-async fn bind_role(
+pub(crate) async fn bind_role(
     conn: &mut TenantConn<'_>,
     principal_id: Uuid,
     table: PrincipalTable,

@@ -355,7 +355,7 @@ async fn a_listed_service_names_its_description() {
 }
 
 /// Registering the unchanged graph again keeps its root. The desk's only
-/// binding has no schedule Trigger, so no binding is projected either time.
+/// binding has no schedule, so no binding is projected either time.
 ///
 /// # Panics
 /// Panics when the second registration or a read differs.
@@ -379,7 +379,7 @@ async fn declaring_the_graph_again_is_idempotent() {
     deployment.shutdown().await;
 }
 
-/// `cards.get` returns each of the seven kinds the fixtures register as its
+/// `cards.get` returns each of the six kinds the fixtures register as its
 /// typed spec.
 ///
 /// # Panics
@@ -413,7 +413,6 @@ async fn cards_get_returns_every_kind_typed() {
         CardKind::Agent,
         CardKind::Data,
         CardKind::Model,
-        CardKind::Operator,
         CardKind::Prompt,
         CardKind::Service,
         CardKind::Verifier,

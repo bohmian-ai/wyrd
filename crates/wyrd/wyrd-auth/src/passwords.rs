@@ -33,6 +33,7 @@ use wyrd_spec::auth::{
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_sql::TenantConn;
+use wyrd_sql::queries::auth::owner_invitations::activate_reserved_tenant;
 use wyrd_sql::queries::auth::{
     AttemptScope, BrowserSessionAuthority, InvitationRow, PasswordResetRow, SubjectColumns,
     attempt_refusal, consume_invitation, consume_password_reset, insert_invitation,
@@ -467,11 +468,11 @@ pub async fn issue_invitations(
     validate_assignments(conn, assignments).await?;
     let mut issued = Vec::with_capacity(recipients.len());
     for recipient in recipients {
-        let code = SecretBearer::new(random_secret());
+        let (code, digest) = enrollment_code();
         let row = insert_invitation(
             conn,
             Uuid::now_v7(),
-            &Sha256Hex::digest(code.expose().as_bytes()),
+            &digest,
             issuer,
             recipient,
             assignments,
@@ -481,6 +482,14 @@ pub async fn issue_invitations(
         issued.push((row, code));
     }
     Ok(issued)
+}
+
+/// A fresh one-time enrollment code, shown once, and the digest that names it.
+#[must_use]
+pub fn enrollment_code() -> (SecretBearer, Sha256Hex) {
+    let code = SecretBearer::new(random_secret());
+    let digest = Sha256Hex::digest(code.expose().as_bytes());
+    (code, digest)
 }
 
 /// Replace the code of the pending invitation `id` on `conn`, voiding its
@@ -494,8 +503,8 @@ pub async fn reissue(
     conn: &mut TenantConn<'_>,
     id: Uuid,
 ) -> Result<Option<(InvitationRow, SecretBearer)>, WyrdError> {
-    let code = SecretBearer::new(random_secret());
-    let row = reissue_invitation(conn, id, &Sha256Hex::digest(code.expose().as_bytes()))
+    let (code, digest) = enrollment_code();
+    let row = reissue_invitation(conn, id, &digest)
         .await
         .map_err(store_error)?;
     Ok(row.map(|row| (row, code)))
@@ -564,7 +573,7 @@ impl BrowserSessions {
         let password = new_password(&request.password.into_secret_string(), "password")?;
         let postgres = self.connections.postgres();
         let tenant = postgres
-            .resolve_tenant_slug(&request.tenant)
+            .resolve_enrollment_slug(&request.tenant)
             .await
             .map_err(store_error)?
             .ok_or_else(one_time_code_invalid)?;
@@ -589,6 +598,11 @@ impl BrowserSessions {
     /// assignment must still apply; otherwise nothing is granted and the
     /// caller must drop `conn` uncommitted, which also discards the User.
     ///
+    /// The invitation of a reserved tenant's first administrator was issued
+    /// by a platform principal instead. Redeeming it activates the tenant in
+    /// the same transaction, provided that principal is still active and may
+    /// still create tenants.
+    ///
     /// # Errors
     /// Returns [`WyrdError::OneTimeCodeInvalid`] for an unknown, spent,
     /// revoked, superseded or expired invitation, a former issuer, or an
@@ -604,12 +618,18 @@ impl BrowserSessions {
             .await
             .map_err(store_error)?
             .ok_or_else(one_time_code_invalid)?;
-        let issuer_permissions = self
-            .issuer
-            .current_permissions(conn, invitation.issuer_principal_id)
-            .await?;
-        if !issuer_permissions.is_some_and(|held| held.contains(&Permission::wildcard())) {
-            tracing::info!("invitation issuer no longer holds tenant administration");
+        let authorized = if let Some(attempt) = invitation.owner_attempt_id {
+            activate_reserved_tenant(conn, attempt)
+                .await
+                .map_err(store_error)?
+        } else {
+            self.issuer
+                .current_permissions(conn, invitation.issuer_principal_id)
+                .await?
+                .is_some_and(|held| held.contains(&Permission::wildcard()))
+        };
+        if !authorized {
+            tracing::info!("invitation issuer no longer holds the authority it was issued under");
             return Err(one_time_code_invalid());
         }
         bind_assignments(conn, user_subject(user_id), &invitation.assignments.0)

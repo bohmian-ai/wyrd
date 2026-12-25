@@ -7,6 +7,19 @@ spec:
   verified_by:
     # Each minute's window is judged by the schedule; a failed one pages on-call.
     - verifier: ./latency-budget.yaml
-      runs_on: ./every-minute.yaml
+      runs_on:
+        description: At the start of every minute, UTC.
+        kind: schedule
+        cron: "* * * * *"
       on_failure:
-        - ./page-on-call.yaml
+        # Post the failure to a path on the on-call-hooks connection's origin.
+        - kind: http
+          method: post
+          url: /hooks/checkout-latency
+          auth:
+            scheme: bearer
+            connection: on-call-hooks
+          body:
+            execution_id: "{{execution_id}}"
+            verdict: "{{verdict}}"
+            summary: "{{summary}}"

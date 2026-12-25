@@ -400,7 +400,7 @@ async fn list_artifacts_http(
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not write a submitted Card's family, or may not \
-          invoke the Operators a binding's `on_failure` names \
+          invoke a destination or use a connection its bindings' reactions name \
           (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
          body = WyrdProblem),
         (status = 409, description = "The idempotency key was reused with a different \
@@ -426,11 +426,13 @@ async fn list_artifacts_http(
 /// canonical request content, so an exact replay is safe while reuse for a
 /// different request is rejected.
 ///
-/// A request whose verification bindings name any `on_failure` Operator,
-/// inline or referenced, also needs `operators:invoke`: the frozen Operator is
+/// A request whose verification bindings declare reactions also needs
+/// `destinations:invoke` on every destination they name, or at workspace
+/// scope for an inline HTTP request, and `connections:use` on the connection
+/// an HTTP request authenticates with: a reaction is
 /// later dispatched by the system without another end-user decision, so the
 /// declaring caller is the one authorized to create that outbound action.
-/// Operator-free declaration evaluates `cards:write` alone, decided on the
+/// A declaration without reactions evaluates `cards:write` alone, decided on the
 /// family of every submitted Card.
 ///
 /// Every verdict is staged exactly once on the process audit outbox as soon as
@@ -440,7 +442,7 @@ async fn list_artifacts_http(
 /// # Errors
 /// Returns `WYRD_PERMISSION_403_DENIED_RBAC` without `cards:write` on every
 /// submitted family, or without
-/// `operators:invoke` for an Operator-bearing request, a validation
+/// the destination and connection grants its reactions need, a validation
 /// error for a missing or invalid `Idempotency-Key` or Card body, an
 /// idempotency or version conflict, and registry or storage unavailability.
 /// A body whose JSON does not match the flat envelope, such as one naming
@@ -468,17 +470,11 @@ pub async fn declare_card_http(
         // This check is intentionally route-local: authentication answers "who is
         // calling?" while this capability check answers "may they declare cards?".
         service::authorize_declared_families(&state, &caller, &body)?;
-        if service::dispatches_operators(&body) {
-            state.authorize(
-                &caller,
-                &Permission::operator_invoke(),
-                "card.declaration.create",
-                "operators",
-            )?;
-        }
+        let reactions = service::authorize_reactions(&state, &caller, &body).await?;
         let idempotency_key = extract_required_idempotency_key(&headers)?;
         let response =
-            service::declare_card(&state, &caller, idempotency_key.as_str(), body).await?;
+            service::declare_card(&state, &caller, idempotency_key.as_str(), body, reactions)
+                .await?;
         Ok((StatusCode::CREATED, Json(response)))
     }
     .await;

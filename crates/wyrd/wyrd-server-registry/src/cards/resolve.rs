@@ -1,24 +1,27 @@
 //! Resolve non-sibling `CardRef` values before declaration writes begin.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::json;
 use wyrd_spec::card::data::{ArrowFormat, DataInterface};
 use wyrd_spec::card::drift::{DriftSignal, DriftSpec};
-use wyrd_spec::card::operator::OperatorSpec;
-use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
+use wyrd_spec::card::operator::{OperatorAction, Reaction};
+use wyrd_spec::card::trigger::TriggerActivation;
 use wyrd_spec::card::verifier::{InputSlot, SourceField, VerificationBinding, VerifierSpec};
 use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::graph::BindingSite;
-use wyrd_spec::ids::{CardName, CardUid, SlotName};
-use wyrd_spec::operator_connection::OperatorConnectionStatus;
+use wyrd_spec::ids::{CardName, CardUid, ConnectionName, DestinationName, SlotName};
+use wyrd_spec::operator_connection::{
+    OperatorConnectionStatus, OperatorConnectionView, OperatorProvider,
+};
 use wyrd_spec::reference::{CardRef, CardRefIdentity, InlineableRef, Ref, SiblingRef};
 use wyrd_spec::refs::{ReferenceSlotVisitor, SlotValue};
 use wyrd_spec::registry::CardSubmission;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::cards::{get_card_by_uid, select_card_uids_by_ref_batch};
-use wyrd_sql::queries::operator_connections::find_connection;
+use wyrd_sql::queries::destinations::{StoredDestination, find_destinations};
+use wyrd_sql::queries::operator_connections::find_connection_views;
 
 use wyrd_server_foundation::registry_db_error;
 use wyrd_sql::queries::verification::BindingSchedule;
@@ -49,48 +52,214 @@ fn check_activation(verifier: &VerifierSpec, field: &str) -> Result<(), WyrdErro
     })
 }
 
-/// Validate an Operator's shape and the exact connection authority it names.
+/// The workspace destinations and connections a declaration's reactions name.
 ///
-/// `verifier` is the bound Verifier when the Operator is attached to a
-/// binding, so a template field that Verifier cannot fill is refused; a
-/// standalone Operator Card passes `None`.
-///
-/// Reads only the tenant's redacted connection row (never the secret) under
-/// the caller's RLS. Missing, disabled, wrong-provider, and mismatched
-/// authority all answer the same refusal, so a tenant cannot probe which one
-/// applies, and another tenant's connection is indistinguishable from none.
-///
-/// # Errors
-/// Returns `WYRD_SPEC_400_INVALID_OPERATOR` for a shape or template violation
-/// (including a template field the bound Verifier cannot fill),
-/// `WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE` when no active matching
-/// connection exists, and a registry error when the read fails.
-async fn check_operator(
-    conn: &mut TenantConn<'_>,
-    operator: &OperatorSpec,
-    field: &str,
-    verifier: Option<&VerifierSpec>,
-) -> Result<(), WyrdError> {
-    operator.validate(field, verifier)?;
-    let Some((provider, name)) = operator.connection() else {
-        return Ok(());
-    };
-    let usable = find_connection(conn, provider, name)
-        .await
-        .map_err(registry_db_error)?
-        .is_some_and(|stored| {
-            stored.view.status == OperatorConnectionStatus::Active
-                && operator.matches_authority(&stored.view.config)
-        });
-    if usable {
-        return Ok(());
+/// Read once, before authorization, and carried through the declaration:
+/// permission is decided on the identities held here, validation checks the
+/// stored channels and authority held here, and [`Self::fence`] proves inside
+/// the write transaction that the same objects still answer to those names, so
+/// a binding never references an object nobody was authorized for. The default
+/// value holds nothing, so an internal declaration that names a destination or
+/// connection is refused.
+#[derive(Debug, Default)]
+pub struct ReactionResources {
+    /// Stored destination by the name reactions declare.
+    destinations: HashMap<DestinationName, StoredDestination>,
+    /// Redacted connection by provider and name: those authenticated HTTP
+    /// requests name and those the destinations send through.
+    connections: HashMap<(OperatorProvider, ConnectionName), OperatorConnectionView>,
+}
+
+impl ReactionResources {
+    /// Read the named destinations, then the named connections with those the
+    /// destinations send through, share-locked until `conn`'s transaction
+    /// ends.
+    ///
+    /// Costs at most two statements however many are named, and none when
+    /// nothing is. A name the tenant does not have is absent.
+    ///
+    /// # Errors
+    /// Returns a registry error when a read fails.
+    pub(super) async fn load<'a>(
+        conn: &mut TenantConn<'_>,
+        destinations: impl IntoIterator<Item = &'a DestinationName>,
+        connections: impl IntoIterator<Item = &'a (OperatorProvider, ConnectionName)>,
+    ) -> Result<Self, WyrdError> {
+        let names: Vec<_> = destinations
+            .into_iter()
+            .map(DestinationName::as_str)
+            .collect();
+        let destinations: HashMap<_, _> = if names.is_empty() {
+            HashMap::new()
+        } else {
+            find_destinations(conn, &names)
+                .await
+                .map_err(registry_db_error)?
+                .into_iter()
+                .map(|stored| (stored.name.clone(), stored))
+                .collect()
+        };
+        let named: HashSet<_> = connections
+            .into_iter()
+            .map(|(provider, name)| (*provider, name))
+            .chain(
+                destinations
+                    .values()
+                    .map(|stored| stored.channel.connection()),
+            )
+            .collect();
+        let connections = if named.is_empty() {
+            HashMap::new()
+        } else {
+            find_connection_views(conn, named)
+                .await
+                .map_err(registry_db_error)?
+                .into_iter()
+                .map(|view| ((view.config.provider(), view.name.clone()), view))
+                .collect()
+        };
+        Ok(Self {
+            destinations,
+            connections,
+        })
     }
-    Err(WyrdError::SpecOperatorConnectionUnavailable {
-        message: format!(
-            "{field}: no active {provider} connection named {name} with matching authority"
-        ),
-        details: serde_json::json!({ "field": field, "provider": provider, "connection": name }),
-    })
+
+    /// The stored destination named `name`, in any status.
+    pub(super) fn destination(&self, name: &DestinationName) -> Option<&StoredDestination> {
+        self.destinations.get(name)
+    }
+
+    /// The stored HTTP connection named `name`, in any status.
+    pub(super) fn http_connection(&self, name: &ConnectionName) -> Option<&OperatorConnectionView> {
+        self.connections
+            .get(&(OperatorProvider::Http, name.clone()))
+    }
+
+    /// The active destination a reaction at `field` names.
+    ///
+    /// Missing, disabled, and other-tenant destinations answer the same
+    /// refusal, so a caller cannot probe which one applies.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_DESTINATION_UNAVAILABLE` naming `field` when no
+    /// active destination has that name.
+    pub(super) fn active_destination(
+        &self,
+        name: &DestinationName,
+        field: &str,
+    ) -> Result<&StoredDestination, WyrdError> {
+        self.destination(name)
+            .filter(|stored| stored.status == OperatorConnectionStatus::Active)
+            .ok_or_else(|| WyrdError::SpecDestinationUnavailable {
+                message: format!("{field}: no active notification destination named {name}"),
+                details: json!({ "field": field, "destination": name }),
+            })
+    }
+
+    /// Validate one reaction and the exact connection authority it sends
+    /// under.
+    ///
+    /// `verifier` is the bound Verifier, when it resolved, so a template field
+    /// that Verifier cannot fill is refused. A `destination` reaction must
+    /// name an active workspace destination, whose stored templates are
+    /// checked with the reaction's message override applied, exactly as
+    /// delivery would render them. Missing, disabled, wrong-provider, and
+    /// mismatched connection authority all answer the same refusal, so a
+    /// tenant cannot probe which one applies, and another tenant's connection
+    /// is indistinguishable from none.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_INVALID_OPERATOR` for a shape or template
+    /// violation (including a template field the bound Verifier cannot fill),
+    /// the refusal of [`Self::active_destination`], and
+    /// `WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE` when no active matching
+    /// connection exists.
+    fn check(
+        &self,
+        reaction: &Reaction,
+        field: &str,
+        verifier: Option<&VerifierSpec>,
+    ) -> Result<(), WyrdError> {
+        reaction.validate(field, verifier)?;
+        let action = match reaction {
+            Reaction::Http(action) => OperatorAction::Http(action.clone()),
+            Reaction::Destination(reaction) => {
+                let channel = self
+                    .active_destination(&reaction.destination, field)?
+                    .channel
+                    .clone();
+                channel.validate(field, verifier, reaction.message.as_deref())?;
+                OperatorAction::Notify { channel }
+            }
+        };
+        let Some((provider, name)) = action.connection() else {
+            return Ok(());
+        };
+        let usable = self
+            .connections
+            .get(&(provider, name.clone()))
+            .is_some_and(|stored| {
+                stored.status == OperatorConnectionStatus::Active
+                    && action.matches_authority(&stored.config)
+            });
+        if usable {
+            return Ok(());
+        }
+        Err(WyrdError::SpecOperatorConnectionUnavailable {
+            message: format!(
+                "{field}: no active {provider} connection named {name} with matching authority"
+            ),
+            details: json!({ "field": field, "provider": provider, "connection": name }),
+        })
+    }
+
+    /// Lock every object held here on the declaration transaction and prove
+    /// each is still the one that was authorized and validated.
+    ///
+    /// A destination removed and created again under its name, or either kind
+    /// disabled meanwhile, is refused rather than bound. An edit to an object
+    /// that stays the same and active is not: it would reach the declared
+    /// binding just as an edit after the commit does.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_DESTINATION_UNAVAILABLE` or
+    /// `WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE` for an object that was
+    /// replaced, removed, or disabled, and a registry error when a read fails.
+    pub(super) async fn fence(&self, conn: &mut TenantConn<'_>) -> Result<(), WyrdError> {
+        let current = Self::load(conn, self.destinations.keys(), self.connections.keys()).await?;
+        for (name, held) in &self.destinations {
+            let same = current.destination(name).is_some_and(|stored| {
+                stored.destination_id == held.destination_id
+                    && stored.status == OperatorConnectionStatus::Active
+            });
+            if !same {
+                return Err(WyrdError::SpecDestinationUnavailable {
+                    message: format!(
+                        "notification destination {name} was replaced, removed or disabled \
+                         while the Card was being declared"
+                    ),
+                    details: json!({ "destination": name }),
+                });
+            }
+        }
+        for (key, held) in &self.connections {
+            let same = current.connections.get(key).is_some_and(|stored| {
+                stored.connection_id == held.connection_id
+                    && stored.status == OperatorConnectionStatus::Active
+            });
+            if !same {
+                let (provider, name) = key;
+                return Err(WyrdError::SpecOperatorConnectionUnavailable {
+                    message: format!(
+                        "{provider} connection {name} was replaced or disabled while the Card \
+                         was being declared"
+                    ),
+                    details: json!({ "provider": provider, "connection": name }),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Find the one binding of `site` whose Verifier reference is named `name`.
@@ -120,24 +289,6 @@ pub(super) fn source_binding<'a>(
     }
 }
 
-/// Each top-level binding site's subject Card identity, in
-/// [`Spec::binding_sites`] order.
-///
-/// The owner-level site is `None`; a component site is its component's Card
-/// reference identity, or `None` for an inline component.
-pub(super) fn site_subjects(spec: &Spec) -> Vec<Option<CardRefIdentity>> {
-    let mut subjects = vec![None];
-    if let Spec::Service(service) = spec {
-        subjects.extend(
-            service
-                .components
-                .iter()
-                .map(|component| target_identity(&component.card_ref)),
-        );
-    }
-    subjects
-}
-
 /// The owner's top-level binding sites seen from the one being validated.
 ///
 /// Preflight builds it over the submitted spec and binding projection over
@@ -148,8 +299,6 @@ pub(super) fn site_subjects(spec: &Spec) -> Vec<Option<CardRefIdentity>> {
 pub(super) struct GroupSite<'s, 'a> {
     /// Every top-level binding site of the owner spec.
     pub(super) sites: &'s [BindingSite<'a>],
-    /// Each site's subject identity, aligned with `sites`.
-    pub(super) subjects: &'s [Option<CardRefIdentity>],
     /// Index of the site holding the binding being validated.
     pub(super) site: usize,
 }
@@ -158,13 +307,17 @@ impl GroupSite<'_, '_> {
     /// Whether another site with the same subject Card also binds `source`'s
     /// exact Verifier, making their recorded rows indistinguishable.
     pub(super) fn ambiguous(&self, source: &VerificationBinding) -> bool {
-        let Some(subject) = &self.subjects[self.site] else {
+        let subject = |site: &BindingSite<'_>| {
+            site.component
+                .and_then(|component| target_identity(&component.card_ref))
+        };
+        let Some(own) = subject(&self.sites[self.site]) else {
             return false;
         };
         let identity = target_identity(&source.verifier);
         self.sites.iter().enumerate().any(|(index, site)| {
             index != self.site
-                && self.subjects[index].as_ref() == Some(subject)
+                && subject(site).as_ref() == Some(&own)
                 && site
                     .bindings
                     .iter()
@@ -199,7 +352,8 @@ impl EffectiveSpecs {
     /// Resolve every external (non-sibling) `CardRef` to its `CardUid` under RLS.
     ///
     /// `submissions` are the graph-ready submissions, whose siblings already
-    /// name their targets' graph identities. Walks each spec with the
+    /// name their targets' graph identities, and `reactions` holds every
+    /// destination and connection their bindings name. Walks each spec with the
     /// canonical [`ReferenceSlotVisitor`],
     /// rejects loader-only paths and siblings the request did not submit, batches
     /// the remaining identities into one RLS-scoped registry read, and then checks
@@ -219,6 +373,7 @@ impl EffectiveSpecs {
     pub(super) async fn resolve(
         conn: &mut TenantConn<'_>,
         submissions: &[CardSubmission],
+        reactions: &ReactionResources,
     ) -> Result<ResolvedRefs, WyrdError> {
         let siblings = sibling_identities(submissions);
         let mut refs = Vec::new();
@@ -227,9 +382,6 @@ impl EffectiveSpecs {
             let spec = Spec::from_kind_and_value(&submission.kind, submission.spec.clone())
                 .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?;
             validate_and_collect_refs(&spec, &siblings, &mut refs)?;
-            if let Spec::Operator(operator) = &spec {
-                check_operator(conn, operator, "spec", None).await?;
-            }
         }
 
         refs.sort_by_key(display_ref);
@@ -249,7 +401,9 @@ impl EffectiveSpecs {
         }
 
         let mut effective = Self::new(submissions, resolved_refs)?;
-        effective.validate_bindings(conn, submissions).await?;
+        effective
+            .validate_bindings(conn, reactions, submissions)
+            .await?;
         effective.validate_baselines(conn, submissions).await?;
         Ok(effective.resolved)
     }
@@ -282,22 +436,22 @@ impl EffectiveSpecs {
     ///
     /// Binding locations come from the single `Spec::binding_sites` owner, so
     /// an inline-Agent binding was already refused by request validation and
-    /// only the three legal top-level locations reach here. Inline `runs_on`
-    /// and `on_failure` bodies are checked in place; referenced bodies come
+    /// only the three legal top-level locations reach here. The activation and
+    /// reactions are inline; the Verifier comes
     /// from a sibling submission or this tenant's registry. This runs before
     /// the write transaction, so a rejection persists nothing.
     ///
     /// # Errors
-    /// Returns `WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH` when the effective
-    /// Trigger cannot activate the effective Verifier,
-    /// `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when a `schedule` Trigger cannot
-    /// be armed,
-    /// the Operator shape and connection refusals of `check_operator`, and
+    /// Returns `WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH` when `runs_on`
+    /// cannot activate the effective Verifier,
+    /// `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when a `schedule` cannot be armed,
+    /// the reaction refusals of [`ReactionResources::check`], and
     /// `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an undecodable submission.
     /// Registry read failures propagate unchanged.
     async fn validate_bindings(
         &mut self,
         conn: &mut TenantConn<'_>,
+        reactions: &ReactionResources,
         submissions: &[CardSubmission],
     ) -> Result<(), WyrdError> {
         for submission in submissions {
@@ -308,17 +462,15 @@ impl EffectiveSpecs {
                 .into_iter()
                 .filter(|site| !site.nested)
                 .collect();
-            let subjects = site_subjects(&spec);
             for (site_index, site) in sites.iter().enumerate() {
                 for (index, binding) in site.bindings.iter().enumerate() {
                     let field = format!("{}[{index}]", site.field);
                     let group = GroupSite {
                         sites: &sites,
-                        subjects: &subjects,
                         site: site_index,
                     };
                     let repository = submission.kind == CardKind::Repository;
-                    self.validate_binding(conn, binding, &field, group, repository)
+                    self.validate_binding(conn, reactions, binding, &field, group, repository)
                         .await?;
                 }
             }
@@ -326,59 +478,53 @@ impl EffectiveSpecs {
         Ok(())
     }
 
-    /// Check one binding's effective Trigger pairing, schedule, group sources,
-    /// and reaction Operators.
+    /// Check one binding's activation pairing, schedule, group sources, and
+    /// reactions.
     ///
-    /// A binding without `runs_on` is explicit-only: it has no Trigger to pair,
-    /// so only its Verifier and Operators are checked.
+    /// A binding without `runs_on` is explicit-only: it has no activation to
+    /// pair, so only its Verifier and reactions are checked.
     ///
-    /// A `schedule` Trigger must parse as a five-field cron in a known IANA
+    /// A `schedule` must parse as a five-field cron in a known IANA
     /// zone with a future occurrence, because the projected binding arms its
     /// cursor from that schedule on the owner's first machine exchange. A
-    /// Verifier with source inputs is bound only by a `group_end` Trigger,
+    /// Verifier with source inputs is bound only by `group_end`,
     /// which reacts through `on_verdict_change` alone and resolves its sources
     /// through [`Self::validate_sources`]; `on_verdict_change` belongs to a
-    /// `group_end` binding only. A `pull_request` Trigger activates only a
+    /// `group_end` binding only. `pull_request` activates only a
     /// binding of a Repository (`repository`), and a Repository binding's
-    /// Trigger, when it has one, is always `pull_request`.
+    /// activation, when it has one, is always `pull_request`.
     ///
     /// # Errors
-    /// Returns the activation-mismatch and Operator refusals
+    /// Returns the activation-mismatch and reaction refusals
     /// documented on [`EffectiveSpecs::validate_bindings`],
     /// `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an unarmable schedule, the
     /// source refusals of [`Self::validate_sources`], plus any registry read
-    /// failure raised while loading a referenced body.
+    /// failure raised while loading the Verifier.
     async fn validate_binding(
         &mut self,
         conn: &mut TenantConn<'_>,
+        reactions: &ReactionResources,
         binding: &VerificationBinding,
         field: &str,
         group: GroupSite<'_, '_>,
         repository: bool,
     ) -> Result<(), WyrdError> {
-        let verifier = self.load(conn, Some(&binding.verifier)).await?;
-        let trigger = match &binding.runs_on {
-            None => None,
-            Some(InlineableRef::Inline(trigger)) => Some(Spec::Trigger((**trigger).clone())),
-            Some(reference) => self.load(conn, reference.to_durable().as_ref()).await?,
+        let verifier = match self.load(conn, Some(&binding.verifier)).await? {
+            Some(Spec::Verifier(verifier)) => Some(verifier),
+            _ => None,
         };
-        let group_end = matches!(
-            &trigger,
-            Some(Spec::Trigger(TriggerSpec {
-                activation: TriggerActivation::GroupEnd { .. },
-                ..
-            }))
-        );
+        let activation = binding.runs_on.as_ref().map(|runs_on| &runs_on.activation);
+        let group_end = matches!(activation, Some(TriggerActivation::GroupEnd { .. }));
         let mismatch = |field: String, reason: &str| WyrdError::SpecTriggerActivationMismatch {
             message: format!("{field} {reason}"),
             details: json!({ "field": field }),
         };
-        if let Some(Spec::Trigger(trigger)) = &trigger {
-            let pull_request = matches!(trigger.activation, TriggerActivation::PullRequest {});
+        if let Some(activation) = activation {
+            let pull_request = matches!(activation, TriggerActivation::PullRequest {});
             if pull_request && !repository {
                 return Err(mismatch(
                     format!("{field}.runs_on"),
-                    "is a pull_request Trigger, which activates only a Repository binding",
+                    "is a pull_request activation, which only a Repository binding may declare",
                 ));
             }
             if repository && !pull_request {
@@ -397,10 +543,10 @@ impl EffectiveSpecs {
         if !group_end && !binding.on_verdict_change.is_empty() {
             return Err(mismatch(
                 format!("{field}.on_verdict_change"),
-                "requires a group_end Trigger",
+                "requires a group_end activation",
             ));
         }
-        if let Some(Spec::Verifier(verifier)) = &verifier {
+        if let Some(verifier) = &verifier {
             let sources = verifier
                 .inputs
                 .values()
@@ -408,7 +554,7 @@ impl EffectiveSpecs {
             if sources != group_end {
                 return Err(mismatch(
                     format!("{field}.runs_on"),
-                    "must be a group_end Trigger exactly when the Verifier declares source inputs",
+                    "must be a group_end activation exactly when the Verifier declares source inputs",
                 ));
             }
             if group_end {
@@ -416,38 +562,18 @@ impl EffectiveSpecs {
                     .await?;
             }
         }
-        if let (Some(Spec::Verifier(verifier)), Some(Spec::Trigger(trigger))) =
-            (&verifier, &trigger)
-            && matches!(trigger.activation, TriggerActivation::Schedule { .. })
-        {
-            check_activation(verifier, field)?;
-        }
-        if let Some(Spec::Trigger(TriggerSpec {
-            activation: TriggerActivation::Schedule { cron, tz },
-            ..
-        })) = &trigger
-        {
+        if let Some(TriggerActivation::Schedule { cron, tz }) = activation {
+            if let Some(verifier) = &verifier {
+                check_activation(verifier, field)?;
+            }
             BindingSchedule::parse(cron, tz.as_deref())
                 .and_then(|schedule| schedule.next_after(chrono::Utc::now()))
                 .map_err(|error| {
                     WyrdError::registry_invalid_card_spec(format!("{field}.runs_on: {error}"))
                 })?;
         }
-        for (list, operators) in binding.operator_lists() {
-            for (index, operator) in operators.iter().enumerate() {
-                let operator = match operator {
-                    InlineableRef::Inline(operator) => Some(Spec::Operator((**operator).clone())),
-                    reference => self.load(conn, reference.to_durable().as_ref()).await?,
-                };
-                let field = format!("{field}.{list}[{index}]");
-                if let Some(Spec::Operator(operator)) = operator {
-                    let verifier = match &verifier {
-                        Some(Spec::Verifier(verifier)) => Some(verifier),
-                        _ => None,
-                    };
-                    check_operator(conn, &operator, &field, verifier).await?;
-                }
-            }
+        for (at, reaction) in binding.reactions() {
+            reactions.check(reaction, &format!("{field}.{at}"), verifier.as_ref())?;
         }
         Ok(())
     }
@@ -736,16 +862,6 @@ fn collect_card_refs(spec: &Spec, output: &mut Vec<CardRef>) {
                 output.push(card_ref.clone());
             }
         }
-        SlotValue::InlineableTrigger(reference) => {
-            if let InlineableRef::Ref(card_ref) = reference {
-                output.push(card_ref.clone());
-            }
-        }
-        SlotValue::InlineableOperator(reference) => {
-            if let InlineableRef::Ref(card_ref) = reference {
-                output.push(card_ref.clone());
-            }
-        }
     });
 }
 
@@ -784,12 +900,6 @@ pub(super) fn validate_and_collect_refs(
                 result = collect_inline_ref(reference, siblings, output);
             }
             SlotValue::InlineableAgent(reference) => {
-                result = collect_inline_ref(reference, siblings, output);
-            }
-            SlotValue::InlineableTrigger(reference) => {
-                result = collect_inline_ref(reference, siblings, output);
-            }
-            SlotValue::InlineableOperator(reference) => {
                 result = collect_inline_ref(reference, siblings, output);
             }
         }
@@ -886,12 +996,6 @@ pub(crate) fn bind_card_references(
                 bind_inline_ref(reference, external, siblings)
             }
             SlotValue::InlineableAgent(reference) => bind_inline_ref(reference, external, siblings),
-            SlotValue::InlineableTrigger(reference) => {
-                bind_inline_ref(reference, external, siblings)
-            }
-            SlotValue::InlineableOperator(reference) => {
-                bind_inline_ref(reference, external, siblings)
-            }
         };
     });
     result

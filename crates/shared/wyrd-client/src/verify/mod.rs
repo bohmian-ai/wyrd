@@ -59,10 +59,9 @@ pub use wyrd_spec::verification::execution::{
 pub use wyrd_spec::verification::{PublicationName, TaskId, VerificationExecutionStatus};
 
 pub use crate::authoring::{
-    Action, Agent, Artifact, ArtifactFile, Audit, Binding, CardDefinition, CardRef, Check,
-    CodeSource, Component, Data, Declaration, ExecutionPlan, Experiment, FieldValue, InputSlot,
-    LocalArtifact, Mcp, Model, Operator, Requirement, Service, Step, Table, Trace, Trigger,
-    Verifier,
+    Action, Agent, Artifact, ArtifactFile, Binding, CardDefinition, CardRef, Check, CodeSource,
+    Component, Data, Declaration, ExecutionPlan, Experiment, FieldValue, InputSlot, LocalArtifact,
+    Mcp, Model, Reaction, Requirement, Service, Step, Table, Trace, Trigger, Verifier,
 };
 pub use skald_prompt::{
     AnthropicOptions, ChoiceQuestion, DecisionQuestion, GeminiDecisionsOptions, GeminiOptions,

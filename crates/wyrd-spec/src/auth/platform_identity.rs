@@ -88,11 +88,18 @@ pub struct RegisterPlatformAdminRequest {
     /// Claim value matched on this administrator's first login through the
     /// platform OIDC connection only. After that the pinned subject resolves
     /// them and this is no longer consulted. Omit it to register a platform
-    /// `user` that signs in with a platform-user password instead
-    /// (`PUT /platform/admins/{principal_id}/password`); no connection is then
-    /// required.
+    /// `user` that signs in with a platform-user password instead; no
+    /// connection is then required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_claim: Option<String>,
+    /// The platform-user password, held to the same policy as
+    /// `PUT /platform/admins/{principal_id}/password`. The identity, password
+    /// and grant are created together or not at all. When it and
+    /// `match_claim` are both absent the user cannot sign in until a password
+    /// is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub password: Option<SecretBearer>,
 }
 
 /// Body of `PUT /platform/admins/{principal_id}/password`: set or replace a
@@ -230,6 +237,31 @@ pub struct PlatformPrincipalSummary {
     /// Subject pinned at first login, once one has happened. `None` means this
     /// administrator has never signed in.
     pub subject: Option<String>,
+    /// Whether this administrator can sign in with a platform-user password.
+    #[serde(default)]
+    pub has_password: bool,
+}
+
+/// The lifecycle states the administrator directory can be filtered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformPrincipalStatusFilter {
+    /// Principals that may act.
+    Active,
+    /// Principals stopped from acting.
+    Suspended,
+}
+
+impl PlatformPrincipalStatusFilter {
+    /// The stored status label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+        }
+    }
 }
 
 /// Every platform principal, including the ones no longer permitted to act.
@@ -261,6 +293,16 @@ pub struct PlatformPrincipalQuery {
     /// `false` leaves deleted principals out; omitted or `true` lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_deleted: Option<bool>,
+    /// Keep principals whose name or matching claim contains this text,
+    /// ignoring case. At most 128 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 128))]
+    #[cfg_attr(feature = "server", param(max_length = 128))]
+    pub q: Option<String>,
+    /// Keep principals in this lifecycle state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", param(inline))]
+    pub status: Option<PlatformPrincipalStatusFilter>,
 }
 
 /// Change whether a platform principal may act.

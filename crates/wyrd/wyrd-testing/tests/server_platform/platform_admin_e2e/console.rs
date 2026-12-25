@@ -9,6 +9,9 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use wyrd_testing::WyrdTestServer;
 
+/// Workspace reservation and administrator registration journeys.
+mod provisioning;
+
 use super::{SOCIAL_HOST, initialize_platform_root, platform_session, social_call, social_request};
 
 /// The trusted ingress every journey here sits behind.
@@ -19,6 +22,9 @@ const CLIENT_HEADER: &str = "CF-Connecting-IP";
 
 /// The platform operator's password: fifteen characters, not blocklisted.
 const OPERATOR_PASSWORD: &str = "quartz heron 15";
+
+/// The route that begins and cancels a session's IdP re-authentication.
+const REAUTH: &str = "/platform/browser/oidc/reauth";
 
 /// The platform browser-session cookie's name.
 const PLATFORM_COOKIE: &str = "wyrd_platform_session";
@@ -288,7 +294,10 @@ async fn a_registered_operator_signs_in_with_a_platform_password() {
     )
     .await;
     assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{}", foreign.body);
-    let created = browser(
+
+    // That creation answers with a tenant credential, so even fresh proof from
+    // this origin leaves it to the headless platform credential.
+    let disclosed = browser(
         &srv,
         Method::POST,
         "/platform/tenants",
@@ -297,7 +306,19 @@ async fn a_registered_operator_signs_in_with_a_platform_password() {
         Some(&create),
     )
     .await;
-    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(
+        disclosed.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        disclosed.body
+    );
+    assert_eq!(disclosed.body["details"]["reason"], "headless_only");
+    let (status, created) = social_call(
+        &srv,
+        social_request(Method::POST, "/platform/tenants", Some(&api), Some(create)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
 
     // 5. Neither plane accepts the other's cookie.
     let tenant_login = browser(
@@ -1381,11 +1402,10 @@ async fn destructive_console_changes_need_fresh_password_proof() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// A token-endpoint reply whose ID token, for `nonce`, asserts provider
-/// `subject` with verified `email` and an authentication at `auth_time`.
+/// [`authenticated_body`] as a token-endpoint reply.
 ///
 /// # Panics
-/// Panics when the test key does not load or the token does not sign.
+/// As [`authenticated_body`].
 fn authenticated_at(
     issuer: &str,
     nonce: &str,
@@ -1393,6 +1413,22 @@ fn authenticated_at(
     email: &str,
     auth_time: i64,
 ) -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200)
+        .set_body_json(authenticated_body(issuer, nonce, subject, email, auth_time))
+}
+
+/// A token-endpoint body whose ID token, for `nonce`, asserts provider
+/// `subject` with verified `email` and an authentication at `auth_time`.
+///
+/// # Panics
+/// Panics when the test key does not load or the token does not sign.
+fn authenticated_body(
+    issuer: &str,
+    nonce: &str,
+    subject: &str,
+    email: &str,
+    auth_time: i64,
+) -> Value {
     let now = chrono::Utc::now().timestamp();
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
     header.kid = Some("mock-1".to_owned());
@@ -1408,9 +1444,265 @@ fn authenticated_at(
         &key,
     )
     .expect("token signs");
-    wiremock::ResponseTemplate::new(200).set_body_json(json!({
-        "access_token": "provider-access", "token_type": "Bearer", "id_token": id_token,
-    }))
+    json!({ "access_token": "provider-access", "token_type": "Bearer", "id_token": id_token })
+}
+
+/// Begin re-authenticating the console session `cookie` through the platform
+/// IdP, returning the binding cookie pair, state and nonce.
+///
+/// # Panics
+/// Panics when begin is refused or does not force a new provider login.
+async fn begin_reauth(srv: &WyrdTestServer, cookie: &str) -> (String, String, String) {
+    let reply = browser(srv, Method::POST, REAUTH, &[cookie], true, None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let url = url::Url::parse(reply.body["authorization_url"].as_str().expect("url"))
+        .expect("url parses");
+    let query: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(query.get("prompt").map(String::as_str), Some("login"));
+    assert_eq!(query.get("max_age").map(String::as_str), Some("0"));
+    (
+        reply.cookie(LOGIN_COOKIE).expect("binding"),
+        query["state"].clone(),
+        query["nonce"].clone(),
+    )
+}
+
+/// Assert the session `cookie` names is live without recent proof, and that
+/// the server refuses it a sensitive change for that reason.
+///
+/// # Panics
+/// Panics when the proof reads as recent or the change is admitted.
+async fn assert_unproven(srv: &WyrdTestServer, cookie: &str, why: &str) {
+    let session = browser(
+        srv,
+        Method::GET,
+        "/platform/browser/session",
+        &[cookie],
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::OK, "{why}: {}", session.body);
+    assert_eq!(session.body["recent"], false, "{why}: {}", session.body);
+    let settings = json!({ "password_enabled": true, "signup_enabled": false,
+        "signup_workspace_cap": 4, "signup_challenge": null });
+    let reply = browser(
+        srv,
+        Method::PUT,
+        "/platform/login-settings",
+        &[cookie],
+        true,
+        Some(&settings),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{why}: {}", reply.body);
+    assert_eq!(
+        reply.body["code"], "WYRD_AUTH_403_RECENT_LOGIN_REQUIRED",
+        "{why}"
+    );
+}
+
+/// A platform IdP holding every code exchange until the journey answers it,
+/// one operator registered there as `ops-lead` who also has a password, and
+/// that operator's live OIDC console session.
+struct FederatedOperator {
+    /// The provider's issuer, kept serving discovery.
+    provider: wiremock::MockServer,
+    /// The provider's token endpoint.
+    token: HeldTokenEndpoint,
+    /// The operator's OIDC session cookie pair.
+    session: String,
+}
+
+impl FederatedOperator {
+    /// Connect the provider to `srv`, register the operator and sign them in.
+    ///
+    /// # Panics
+    /// Panics when any setup step is refused.
+    async fn start(srv: &WyrdTestServer, api: &str) -> Self {
+        let provider = wiremock::MockServer::start().await;
+        let token = HeldTokenEndpoint::start().await;
+        super::mount_platform_discovery(&provider, super::platform_key_set("mock-1"), &token.url)
+            .await;
+        configure_platform_oidc(srv, api, &provider.uri()).await;
+        let (status, body) = social_call(
+            srv,
+            social_request(
+                Method::POST,
+                "/platform/admins",
+                Some(api),
+                Some(json!({ "name": "ops-lead", "match_claim": "ops@example.com" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let principal = body["principal_id"].as_str().expect("principal id");
+        set_operator_password(srv, api, principal, OPERATOR_PASSWORD).await;
+        let mut operator = Self {
+            provider,
+            token,
+            session: String::new(),
+        };
+        let begun = begin_oidc(srv).await;
+        operator.answer(&begun.nonce);
+        let reply = operator
+            .callback(srv, &[&begun.binding], &begun.state)
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        operator.arrived().await;
+        operator.session = reply.cookie(PLATFORM_COOKIE).expect("platform cookie");
+        operator
+    }
+
+    /// Answer the next code exchange as this operator, freshly authenticated.
+    ///
+    /// # Panics
+    /// Panics when the token endpoint is gone.
+    fn answer(&self, nonce: &str) {
+        let now = chrono::Utc::now().timestamp();
+        self.token
+            .release
+            .send(authenticated_body(
+                &self.provider.uri(),
+                nonce,
+                "provider-subject-1",
+                "ops@example.com",
+                now,
+            ))
+            .expect("endpoint waits");
+    }
+
+    /// Wait until the provider has received the next code exchange.
+    ///
+    /// # Panics
+    /// Panics when the token endpoint is gone.
+    async fn arrived(&mut self) {
+        self.token
+            .arrived
+            .recv()
+            .await
+            .expect("the exchange arrives");
+    }
+
+    /// The provider's return for `state`, presented with `cookies`.
+    async fn callback(&self, srv: &WyrdTestServer, cookies: &[&str], state: &str) -> BrowserReply {
+        oidc_callback(srv, cookies, state, &self.provider.uri()).await
+    }
+}
+
+/// An operator with both ways to sign in confirms a session only through the
+/// one that created it. A mismatched proof is refused, even when valid for the
+/// same person, and leaves the session as unproven as it was:
+///   1. a password does not refresh a session signed in through the IdP;
+///   2. a password session cannot begin an IdP re-authentication, nor finish
+///      one its operator's IdP session began;
+///   3. each session's own method then refreshes it.
+///
+/// # Panics
+/// Panics when a mismatched proof refreshes a session or a matching one does
+/// not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_confirmed_only_through_the_method_that_created_it() {
+    let (srv, _root, api) = console_server().await;
+    let operator = FederatedOperator::start(&srv, &api).await;
+    let federated = operator.session.clone();
+    let local = signed_in(&srv, "ops-lead", OPERATOR_PASSWORD).await;
+    stale_proof(&srv, &federated).await;
+    stale_proof(&srv, &local).await;
+    let password = |cookie: String| {
+        let srv = &srv;
+        async move {
+            let body = json!({ "password": OPERATOR_PASSWORD });
+            let uri = "/platform/browser/password/reauth";
+            browser(srv, Method::POST, uri, &[&cookie], true, Some(&body)).await
+        }
+    };
+
+    // 1. The right password, for a session it did not create.
+    let reply = password(federated.clone()).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
+    assert_unproven(&srv, &federated, "a password on an IdP session").await;
+
+    // 2. The right IdP identity, for a session it did not create.
+    let reply = browser(&srv, Method::POST, REAUTH, &[&local], true, None).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
+    assert!(reply.cookie(LOGIN_COOKIE).is_none(), "nothing has begun");
+    let (binding, state, nonce) = begin_reauth(&srv, &federated).await;
+    operator.answer(&nonce);
+    let reply = operator.callback(&srv, &[&local, &binding], &state).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
+    assert_unproven(&srv, &local, "an IdP return on a password session").await;
+    assert_unproven(&srv, &federated, "a return its session did not present").await;
+
+    // 3. Each session's own method.
+    let reply = password(local.clone()).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["recent"], true);
+    assert_unproven(&srv, &federated, "the other session's proof").await;
+}
+
+/// A cancelled IdP re-authentication refreshes nothing, however its return is
+/// timed:
+///   1. cancelling needs this deployment's Origin and a live session, and
+///      succeeds again when nothing is pending;
+///   2. a return that arrives after the cancellation is refused;
+///   3. a return whose code exchange the provider is still holding when the
+///      cancellation lands is refused too;
+///   4. the session itself stays signed in, another session's cancellation
+///      does not touch it, and a later re-authentication refreshes it.
+///
+/// # Panics
+/// Panics when a cancelled re-authentication refreshes proof, or a later one
+/// does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_confirmation_never_refreshes_its_session() {
+    let (srv, _root, api) = console_server().await;
+    let mut operator = FederatedOperator::start(&srv, &api).await;
+    let session = operator.session.clone();
+    let local = signed_in(&srv, "ops-lead", OPERATOR_PASSWORD).await;
+    stale_proof(&srv, &session).await;
+    let cancel = |cookies: Vec<String>, same_origin: bool| {
+        let srv = &srv;
+        async move {
+            let cookies: Vec<&str> = cookies.iter().map(String::as_str).collect();
+            browser(srv, Method::DELETE, REAUTH, &cookies, same_origin, None)
+                .await
+                .status
+        }
+    };
+
+    // 1. The cancellation is this browser's own.
+    let (binding, state, _) = begin_reauth(&srv, &session).await;
+    let mine = vec![session.clone()];
+    assert_eq!(cancel(mine.clone(), false).await, StatusCode::FORBIDDEN);
+    assert_eq!(cancel(Vec::new(), true).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(cancel(mine.clone(), true).await, StatusCode::NO_CONTENT);
+    assert_eq!(cancel(mine.clone(), true).await, StatusCode::NO_CONTENT);
+
+    // 2. The provider returns afterwards.
+    let reply = operator.callback(&srv, &[&session, &binding], &state).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
+    assert_unproven(&srv, &session, "a return after cancelling").await;
+
+    // 3. The provider is answering while the cancellation lands.
+    let (binding, state, nonce) = begin_reauth(&srv, &session).await;
+    let issuer = operator.provider.uri();
+    let cookies = [session.as_str(), binding.as_str()];
+    let (reply, ()) = tokio::join!(oidc_callback(&srv, &cookies, &state, &issuer), async {
+        operator.arrived().await;
+        assert_eq!(cancel(mine.clone(), true).await, StatusCode::NO_CONTENT);
+        operator.answer(&nonce);
+    });
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
+    assert_unproven(&srv, &session, "a return cancelled in flight").await;
+
+    // 4. Only this session's cancellation counts, and only for what it had begun.
+    let (binding, state, nonce) = begin_reauth(&srv, &session).await;
+    assert_eq!(cancel(vec![local], true).await, StatusCode::NO_CONTENT);
+    operator.answer(&nonce);
+    let reply = operator.callback(&srv, &[&session, &binding], &state).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["recent"], true);
 }
 
 /// Destructive platform changes from the console accept forced-fresh proof
@@ -1476,39 +1768,13 @@ async fn destructive_console_changes_accept_forced_fresh_idp_proof() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
-    let reauth = |cookie: String| {
-        let srv = &srv;
-        async move {
-            let reply = browser(
-                srv,
-                Method::POST,
-                "/platform/browser/oidc/reauth",
-                &[&cookie],
-                true,
-                None,
-            )
-            .await;
-            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-            let url = url::Url::parse(reply.body["authorization_url"].as_str().expect("url"))
-                .expect("url parses");
-            let query: std::collections::HashMap<String, String> =
-                url.query_pairs().into_owned().collect();
-            assert_eq!(query.get("prompt").map(String::as_str), Some("login"));
-            assert_eq!(query.get("max_age").map(String::as_str), Some("0"));
-            (
-                reply.cookie(LOGIN_COOKIE).expect("binding"),
-                query["state"].clone(),
-                query["nonce"].clone(),
-            )
-        }
-    };
 
     // 2. Another operator's, or an old, authentication refreshes nothing.
     for (subject, email, at) in [
         ("provider-subject-2", "deputy@example.com", now),
         ("provider-subject-1", "ops@example.com", now - 600),
     ] {
-        let (binding, state, nonce) = reauth(ops.clone()).await;
+        let (binding, state, nonce) = begin_reauth(&srv, &ops).await;
         mount(authenticated_at(&issuer, &nonce, subject, email, at)).await;
         let reply = oidc_callback(&srv, &[&ops, &binding], &state, &issuer).await;
         assert_eq!(
@@ -1522,7 +1788,7 @@ async fn destructive_console_changes_accept_forced_fresh_idp_proof() {
     }
 
     // 3. A fresh authentication by the same operator refreshes its session.
-    let (binding, state, nonce) = reauth(ops.clone()).await;
+    let (binding, state, nonce) = begin_reauth(&srv, &ops).await;
     mount(authenticated_at(
         &issuer,
         &nonce,

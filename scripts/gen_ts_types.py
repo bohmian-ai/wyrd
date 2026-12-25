@@ -341,6 +341,8 @@ class Lowering:
                     f"{owner}: closed object without properties is not supported"
                 )
             return ("map", self.expr(owner + "Value", extra))
+        if kinds == "integer" and schema.get("x-wyrd-exact-integer"):
+            return ("prim", "exact_integer")
         if kinds in ("string", "integer", "number", "boolean", "null"):
             return ("prim", kinds)
         raise SystemExit(
@@ -372,13 +374,21 @@ class TypeScript:
         "any": "JsonValue",
     }
 
+    def __init__(self, exact_integer: str = "number") -> None:
+        """Render `x-wyrd-exact-integer` counts as `exact_integer`.
+
+        A transport that decodes integers past 2^53 as `bigint` must say so in
+        the types, so a caller cannot sum or print one as a rounded number.
+        """
+        self.prims = {**self.PRIMS, "exact_integer": exact_integer}
+
     def expr(self, expr: tuple) -> str:
         """Render one type expression."""
         tag = expr[0]
         if tag == "ref":
             return expr[1]
         if tag == "prim":
-            return self.PRIMS[expr[1]]
+            return self.prims[expr[1]]
         if tag == "lit":
             return json.dumps(expr[1])
         if tag == "array":
@@ -560,10 +570,9 @@ def audience_selection(bundle: dict, audience: str) -> tuple[list[str], set[str]
 def lower(bundle: dict, audience: str = "sdk") -> dict[str, tuple]:
     """Lower one audience's Card envelopes, wire roots, and reachable definitions.
 
-    Each typed Card kind gets `Registered<Kind>Card` with its typed spec. Every
-    other kind gets an envelope whose spec stays a JSON map, grouped as
-    `RegisteredUntypedCard`, so `RegisteredCard` covers every envelope the
-    registry can return while exposing typed specs only for the registered kinds.
+    Each Card kind gets `Registered<Kind>Card` with its typed spec, and
+    `RegisteredCard` is their union: every envelope the registry can return. A
+    kind missing from `typed_card_kinds` fails generation.
     """
     definitions = bundle["$defs"]
     roots = bundle["roots"]
@@ -605,9 +614,14 @@ def lower(bundle: dict, audience: str = "sdk") -> dict[str, tuple]:
             raise SystemExit(
                 f"typed_card_kinds: unknown CardKind entries {unknown_kinds!r}"
             )
+        untyped_kinds = [kind for kind in card_kinds if kind not in supported_kinds]
+        if untyped_kinds:
+            raise SystemExit(
+                f"typed_card_kinds: CardKind entries without a typed spec {untyped_kinds!r}"
+            )
         synthesized_names = frozenset(
             {f"Registered{kind}Card" for kind in card_kinds}
-            | {"RegisteredUntypedCard", "TypedCardKind", "RegisteredCard"}
+            | {"TypedCardKind", "RegisteredCard"}
         )
 
     lowering = Lowering(
@@ -632,25 +646,6 @@ def lower(bundle: dict, audience: str = "sdk") -> dict[str, tuple]:
                 f"Registered `{kind}` Card envelope.",
             )
             names.append(("ref", name))
-        deferred = [kind for kind in card_kinds if kind not in supported_kinds]
-        untyped = []
-        for kind in deferred:
-            name = f"Registered{kind}Card"
-            envelope(
-                lowering,
-                schema,
-                name,
-                ("lit", kind),
-                ("map", ("prim", "any")),
-                f"Registered `{kind}` Card envelope; its spec is not typed yet.",
-            )
-            untyped.append(("ref", name))
-        lowering.nodes["RegisteredUntypedCard"] = (
-            "alias",
-            ("union", untyped),
-            "Registered Card envelope of a kind whose spec is not typed yet.",
-        )
-        names.append(("ref", "RegisteredUntypedCard"))
         lowering.nodes["TypedCardKind"] = (
             "alias",
             ("union", [("lit", kind) for kind in supported_kinds]),
@@ -743,7 +738,7 @@ def render_spa(bundle: dict) -> tuple[str, int]:
     nodes = lower(bundle, audience="spa")
     if "WyrdProblem" not in nodes:
         raise SystemExit("WyrdProblem: required SPA contract root is missing")
-    return TypeScript().render(nodes, footer=render_spa_constants(bundle)), len(nodes)
+    return TypeScript(exact_integer="number | bigint").render(nodes, footer=render_spa_constants(bundle)), len(nodes)
 
 
 def write_if_changed(path: Path, content: str) -> bool:

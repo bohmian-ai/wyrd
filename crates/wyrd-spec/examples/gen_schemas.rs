@@ -26,22 +26,32 @@ use wyrd_spec::analytics::{
 use wyrd_spec::auth::{
     AbsoluteUrl, AccessCounts, AccessQuery, AccessSummary, BrowserLoginRequest,
     BrowserLoginResponse, BrowserLogoutRequest, BrowserSessionQuery, BrowserSessionView,
-    BrowserSessionsResponse, CallbackQuery, ContactRequest, ContactVerifyRequest,
-    CreateGroupRequest, CreateRoleBindingRequest, CreateServicePrincipalRequest,
-    CreateServicePrincipalResponse, CreateUserCredentialRequest, CredentialListQuery,
-    CredentialListResponse, CurrentUserProfile, DiscoveryPage, DiscoveryQuery, DiscoveryRequest,
-    DiscoveryVerifyRequest, GatewayAccess, GroupList, IssuedCredential, IssuerUrl,
-    LoginInitResponse, LoginMethodsQuery, LoginMethodsResponse, PasswordChangeRequest,
-    PasswordLoginRequest, PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest,
-    PermissionCatalog, PrincipalChoicePage, PrincipalChoiceQuery, PrincipalKindTag, PrincipalPage,
-    PrincipalQuery, ProofStatusResponse, PutRoleRequest, RevokePrincipalRequest, RoleBindingList,
-    RoleBindingQuery, RoleList, RoleQuery, SignupBeginRequest, SignupCompleteRequest,
-    SignupCompleteResponse, SignupProofResponse, SignupVerifyRequest, TokenAudience, TokenRequest,
-    TokenResponse,
+    BrowserSessionsResponse, CallbackQuery, ConfigureMailRelayRequest,
+    ConfigureSocialProviderRequest, ConnectionActivate, ConnectionInput, ConnectionTestRequest,
+    ConnectionTestResponse, ContactRequest, ContactVerifyRequest, CreateGroupRequest,
+    CreateRoleBindingRequest, CreateServicePrincipalRequest, CreateServicePrincipalResponse,
+    CreateUserCredentialRequest, CredentialListQuery, CredentialListResponse, CurrentUserProfile,
+    DiscoveryPage, DiscoveryQuery, DiscoveryRequest, DiscoveryVerifyRequest,
+    EnableSocialProviderRequest, GatewayAccess, GroupList, HumanConnectionView,
+    HumanConnectionsResponse, IssuedCredential, IssuerUrl, LoginInitResponse, LoginMethodsQuery,
+    LoginMethodsResponse, LoginPolicyChange, LoginPolicyView, LoginSettings, MailSettings,
+    MailTestRequest, MailTestResponse, PasswordChangeRequest, PasswordLoginRequest,
+    PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest, PermissionCatalog,
+    PlatformBrowserSessionView, PlatformCallbackRequest, PlatformOverview,
+    PlatformPasswordLoginRequest, PlatformPasswordReauthRequest, PlatformPrincipalListResponse,
+    PlatformPrincipalQuery, PlatformSignInMethods, PrincipalChoicePage, PrincipalChoiceQuery,
+    PrincipalKindTag, PrincipalPage, PrincipalQuery, ProofStatusResponse, ProvisionedTenant,
+    PutRoleRequest, RegisterPlatformAdminRequest, RegisterPlatformAdminResponse,
+    ReplaceOwnerInvitationRequest, ReplaceTrustedIssuerSecretRequest, ReserveTenantRequest,
+    ReservedTenant, RevokePrincipalRequest, RoleBindingList, RoleBindingQuery, RoleList, RoleQuery,
+    SetPlatformPasswordRequest, SetPlatformPrincipalStatusRequest, SetTenantStatusRequest,
+    SignupBeginRequest, SignupCompleteRequest, SignupCompleteResponse, SignupProofResponse,
+    SignupVerifyRequest, SocialProviderTestRequest, SocialProviderTestResponse, SocialProviderView,
+    SocialProvidersResponse, TenantListQuery, TenantListResponse, TokenAudience, TokenRequest,
+    TokenResponse, TrustedIssuerPage, TrustedIssuerQuery,
 };
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::artifact::{ArtifactSpec, FrameworkAdapterRef};
-use wyrd_spec::card::audit::AuditSpec;
 use wyrd_spec::card::data::{
     DataInterface, DataSchema, DataSpec, DataSplit, DataStats, SplitStrategy, SqlLogic,
 };
@@ -54,19 +64,14 @@ use wyrd_spec::card::model::{
     TaskType, TfSaveFormat, TorchSaveFormat,
 };
 use wyrd_spec::card::operator::{
-    HttpAuth, HttpMethod, NotifyChannel, OperatorAction, OperatorBudget, OperatorFailureContext,
-    OperatorSpec, PagerDutySeverity,
+    DestinationReaction, HttpAction, HttpAuth, HttpMethod, NotifyChannel, OperatorAction,
+    OperatorBudget, OperatorFailureContext, PagerDutySeverity, Reaction,
 };
-use wyrd_spec::card::policy::{InvokeContext, InvokeOutcome, PolicyDecision, PolicySpec};
 use wyrd_spec::card::prompt::{ParameterName, PromptRef, PromptSpec};
 use wyrd_spec::card::repository::{RepositoryProvider, RepositorySpec};
 use wyrd_spec::card::service::{
     LockedComponent, ServiceLock, ServiceRuntime, ServiceRuntimeKind, ServiceRuntimeMode,
     ServiceRuntimePolicy, ServiceSpec,
-};
-use wyrd_spec::card::source::{
-    LogConnection, MetricsConnection, SourceAuth, SourceKind, SourceSpec, SqlConnection,
-    TraceConnection,
 };
 use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
@@ -112,7 +117,12 @@ use wyrd_spec::observe::{
     TraceSpanSummary, TraceSpansPageRequest, TraceSpansPageResponse,
 };
 use wyrd_spec::operator_connection::{
-    CreateOperatorConnectionRequest, OperatorConnectionView, UpdateOperatorConnectionRequest,
+    CreateOperatorConnectionRequest, OperatorConnectionPage, OperatorConnectionQuery,
+    OperatorConnectionView, UpdateOperatorConnectionRequest,
+};
+use wyrd_spec::platform_telemetry::{
+    MetricsQueryRequest, MetricsQueryResponse, ServerTraceDetail, TelemetryStatus,
+    TraceSearchRequest, TraceSearchResponse,
 };
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
@@ -149,7 +159,7 @@ use wyrd_spec::tenant_policy::{
     PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision, TenantResourcesRevision,
     UsagePricingDocument, UsagePricingRevision,
 };
-use wyrd_spec::usage::{UsageQuery, UsageReport};
+use wyrd_spec::usage::{UsageQuery, UsageReport, UsageSummary};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{
     AlterTableRequest, AuditEvent, AuditOutcome, AuthMethod, BifrostQueryRequest,
@@ -161,7 +171,10 @@ use wyrd_spec::vala::api::{
     SortDirectionWire, SortKeyWire, TableStatus, TimeGranularityWire, TimeUnit,
     ValidatePredicateRequest, ValidatePredicateResponse,
 };
-use wyrd_spec::vala::expiration::ExpirationHorizon;
+use wyrd_spec::vala::expiration::{
+    ExpirationHorizon, PutTableExpirationRequest, TableExpirationList, TableExpirationListQuery,
+    TenantDefaultRetention,
+};
 use wyrd_spec::vala::query_profile::{
     GetQueryProfileRequest, QueryExecutionProfile, QueryProfileHistoryEntry,
 };
@@ -246,10 +259,7 @@ const TYPED_CARD_KINDS: &[&str] = &[
     "Agent",
     "Mcp",
     "Service",
-    "Audit",
     "Verifier",
-    "Trigger",
-    "Operator",
     "Repository",
 ];
 
@@ -371,7 +381,9 @@ fn contracts() -> Value {
         (RepositoryProvider, SchemaOnly, Output),
         (VerifierSpec, SchemaOnly, Output),
         (VerificationBinding, SchemaOnly, Output),
-        (OperatorSpec, SchemaOnly, Output),
+        (Reaction, SchemaOnly, Output),
+        (DestinationReaction, SchemaOnly, Output),
+        (HttpAction, SchemaOnly, Output),
         (OperatorAction, SchemaOnly, Output),
         (NotifyChannel, SchemaOnly, Output),
         (HttpMethod, SchemaOnly, Output),
@@ -379,24 +391,12 @@ fn contracts() -> Value {
         (OperatorBudget, SchemaOnly, Output),
         (PagerDutySeverity, SchemaOnly, Output),
         (OperatorFailureContext, SchemaOnly, Output),
-        (SourceSpec, SchemaOnly, Output),
-        (SourceKind, SchemaOnly, Output),
-        (SqlConnection, SchemaOnly, Output),
-        (MetricsConnection, SchemaOnly, Output),
-        (LogConnection, SchemaOnly, Output),
-        (TraceConnection, SchemaOnly, Output),
-        (SourceAuth, SchemaOnly, Output),
         (ServiceSpec, SchemaOnly, Output),
         (ServiceRuntime, SchemaOnly, Output),
         (ServiceRuntimeKind, SchemaOnly, Output),
         (ServiceRuntimeMode, SchemaOnly, Output),
         (ServiceRuntimePolicy, SchemaOnly, Output),
-        (PolicySpec, SchemaOnly, Output),
-        (InvokeContext, SchemaOnly, Output),
-        (InvokeOutcome, SchemaOnly, Output),
-        (PolicyDecision, SchemaOnly, Output),
         (McpSpec, SchemaOnly, Output),
-        (AuditSpec, SchemaOnly, Output),
         (ArtifactSpec, SchemaOnly, Output),
         (FrameworkAdapterRef, SchemaOnly, Output),
         // Storage.
@@ -448,7 +448,7 @@ fn contracts() -> Value {
         (TokenResponse, SchemaOnly, Output),
         (AbsoluteUrl, SchemaOnly, Output),
         (IssuerUrl, SchemaOnly, Output),
-        (LoginInitResponse, SchemaOnly, Output),
+        (LoginInitResponse, Spa, Output),
         (CallbackQuery, SchemaOnly, Output),
         (PrincipalKindTag, SchemaOnly, Output),
         (RevokePrincipalRequest, Sdk, Input),
@@ -486,6 +486,43 @@ fn contracts() -> Value {
         (BrowserSessionView, Spa, Output),
         (BrowserSessionsResponse, Spa, Output),
         (PermissionCatalog, Spa, Output),
+        // Platform console.
+        (ConfigureMailRelayRequest, Spa, Input),
+        (ConfigureSocialProviderRequest, Spa, Input),
+        (EnableSocialProviderRequest, Spa, Input),
+        (LoginSettings, Spa, SplitInput),
+        (MailSettings, Spa, Output),
+        (MailTestRequest, Spa, Input),
+        (MailTestResponse, Spa, Output),
+        (PlatformBrowserSessionView, Spa, Output),
+        (PlatformCallbackRequest, Spa, Input),
+        (PlatformOverview, Spa, Output),
+        (PlatformPasswordLoginRequest, Spa, Input),
+        (PlatformPasswordReauthRequest, Spa, Input),
+        (PlatformPrincipalListResponse, Spa, Output),
+        (PlatformPrincipalQuery, Spa, Input),
+        (PlatformSignInMethods, Spa, Output),
+        (ProvisionedTenant, Spa, Output),
+        (RegisterPlatformAdminRequest, Spa, Input),
+        (RegisterPlatformAdminResponse, Spa, Output),
+        (ReplaceOwnerInvitationRequest, Spa, Input),
+        (ReserveTenantRequest, Spa, Input),
+        (ReservedTenant, Spa, Output),
+        (SetPlatformPasswordRequest, Spa, Input),
+        (SetPlatformPrincipalStatusRequest, Spa, Input),
+        (SetTenantStatusRequest, Spa, Input),
+        (SocialProvidersResponse, Spa, Output),
+        (SocialProviderTestRequest, Spa, Input),
+        (SocialProviderTestResponse, Spa, Output),
+        (SocialProviderView, Spa, Output),
+        (TenantListQuery, Spa, Input),
+        (TenantListResponse, Spa, Output),
+        (TelemetryStatus, Spa, Output),
+        (MetricsQueryRequest, Spa, Input),
+        (MetricsQueryResponse, Spa, Output),
+        (TraceSearchRequest, Spa, Input),
+        (TraceSearchResponse, Spa, Output),
+        (ServerTraceDetail, Spa, Output),
         (WyrdProblem, Spa, Output),
         // Scoped access administration.
         (AccessSummary, Sdk, Output),
@@ -503,12 +540,28 @@ fn contracts() -> Value {
         (PrincipalQuery, Sdk, Input),
         (PrincipalChoicePage, Both, Output),
         (PrincipalChoiceQuery, Both, Output),
+        // Company sign-in, trusted issuers, and data expiration settings.
+        (HumanConnectionsResponse, Spa, Output),
+        (HumanConnectionView, Spa, Output),
+        (ConnectionInput, Spa, Input),
+        (ConnectionTestRequest, Spa, Input),
+        (ConnectionTestResponse, Spa, Output),
+        (ConnectionActivate, Spa, Input),
+        (LoginPolicyView, Spa, Output),
+        (LoginPolicyChange, Spa, Input),
+        (TrustedIssuerQuery, Spa, Input),
+        (TrustedIssuerPage, Spa, Output),
+        (ReplaceTrustedIssuerSecretRequest, Spa, Input),
+        (TableExpirationListQuery, Spa, Input),
+        (TableExpirationList, Spa, Output),
+        (PutTableExpirationRequest, Spa, Input),
+        (TenantDefaultRetention, Spa, Output),
         // Security and Gateway.
         (SecretRef, SchemaOnly, Output),
         (TlsConfig, SchemaOnly, Output),
         (GatewayAccess, SchemaOnly, Output),
-        (ProviderCredentialWrite, SchemaOnly, Output),
-        (ProviderCredentialView, Sdk, Output),
+        (ProviderCredentialWrite, Spa, Input),
+        (ProviderCredentialView, Both, Output),
         (ProviderDeployment, Sdk, Input),
         (GatewayFallbackPolicy, Both, Input),
         (GatewayFallbackOverride, SchemaOnly, Output),
@@ -524,7 +577,7 @@ fn contracts() -> Value {
         (GatewayDeploymentsView, Both, Output),
         (GatewayControlsView, Both, Output),
         (GatewayPricingView, Both, Output),
-        (ProviderCredentialInventory, Sdk, Output),
+        (ProviderCredentialInventory, Both, Output),
         (GatewayGovernancePatch, Both, Output),
         (GatewayPriceVersionWrite, Both, Output),
         (GatewayModelPricing, Both, Output),
@@ -626,15 +679,18 @@ fn contracts() -> Value {
         (ExecutionReviewAssociationResponse, Spa, Output),
         (ExecutionPublicationTextResponse, Spa, Output),
         (CreateOperatorConnectionRequest, Sdk, Input),
-        (UpdateOperatorConnectionRequest, Sdk, Input),
-        (OperatorConnectionView, Sdk, Output),
+        (UpdateOperatorConnectionRequest, Both, Input),
+        (OperatorConnectionView, Both, Output),
+        (OperatorConnectionQuery, Spa, Input),
+        (OperatorConnectionPage, Spa, Output),
         (GithubConnectResponse, Sdk, Output),
         (GithubConnectionView, Sdk, Output),
         (GithubPullRequestReviewRequest, Sdk, Output),
         (GithubPullRequestReviewResponse, Sdk, Output),
         // Usage and tenant policy.
-        (UsageQuery, Sdk, Input),
-        (UsageReport, Sdk, Output),
+        (UsageQuery, Both, Input),
+        (UsageReport, Both, Output),
+        (UsageSummary, Spa, Output),
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
         (PutTenantResourcesRequest, Sdk, SplitInput),

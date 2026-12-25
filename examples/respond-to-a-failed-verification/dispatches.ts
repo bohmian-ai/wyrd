@@ -1,4 +1,4 @@
-// Wait for the schedule to fail the current window, then print each Operator dispatch's delivery.
+// Wait for the schedule to fail the current window, then print each reaction's delivery.
 import { Bifrost, Cards, verify } from "wyrd-ai";
 import { z } from "zod";
 
@@ -28,7 +28,7 @@ while (rows.length === 0) {
 const execution = await verify.Execution.connect(rows[0].execution_id);
 console.log("verdict: failed");
 
-// Each Operator run is a dispatch on the execution, delivered on its own.
+// Each reaction is a dispatch on the execution, delivered on its own.
 const settled = (status: string) => status === "delivered" || status === "failed";
 let { dispatches } = await execution.status();
 while (!dispatches.every((dispatch) => settled(dispatch.status))) {

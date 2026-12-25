@@ -27,9 +27,11 @@ pub use platform::console::platform_console_router;
 pub use platform::credentials::platform_credentials_router;
 pub use platform::identity::{
     platform_administrator_grant, platform_identity_router, platform_login_router,
+    platform_root_grant,
 };
 pub use platform::provisioning::{HumanOwner, LocalAdmin, ProvisionError, TenantProvisioning};
 pub use platform::recovery::TenantRecovery;
+pub use platform::reservations::platform_reservations_router;
 pub use platform::routes::{platform_auth_router, platform_router};
 pub use platform::social::platform_social_router;
 pub use platform::stored_secrets::{StoredSecretMaintenance, platform_stored_secrets_router};

@@ -16,6 +16,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use sha2::Digest;
 use tokio::time::sleep;
+use tracing::Instrument as _;
 use uuid::Uuid;
 use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::bifrost::BifrostOptions;
@@ -33,7 +34,7 @@ use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::ids::{CardName, CardUid, DataTenantId};
 use wyrd_spec::reference::{CardRef, InlineableRef};
 use wyrd_spec::registry::{CardLifecycleStatus, CardListOrder, DeclarationOutcomeKind};
-use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+use wyrd_spec::storage::{EffectTime, ObjectDetail, ObjectState, UploadId};
 use wyrd_sql::queries::cards::{get_card_by_uid, lock_version_line};
 use wyrd_sql::queries::verification::{InactivityTimeout, binding_activity};
 use wyrd_sql::queries::verifier_executions::{
@@ -46,8 +47,8 @@ use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
 /// An assertion Verifier spec over one `json` slot.
 ///
-/// It has no `samples` slot, so a schedule Trigger cannot activate it, and no
-/// drift check, so a bound Operator cannot template `drift.*` fields.
+/// It has no `samples` slot, so a schedule cannot activate it, and no
+/// drift check, so a bound reaction cannot template `drift.*` fields.
 fn assertion_verifier_spec() -> Value {
     json!({
         "inputs": { "answer": { "type": "json" } },
@@ -1043,13 +1044,13 @@ async fn non_active_and_cross_tenant_dependencies_leave_no_writes() {
 
 /// Build an Agent submission whose `verified_by` binds already-declared peers.
 ///
-/// `trigger_name` names the binding's `runs_on` Trigger; `None` authors an
+/// `runs_on` is the binding's activation; `None` authors an
 /// explicit-only binding with no `runs_on`.
 fn bound_agent_request(
     name: &str,
     prompt_name: &str,
     verifier_name: &str,
-    trigger_name: Option<&str>,
+    runs_on: Option<Value>,
     on_failure: Value,
     idempotency_key: &str,
 ) -> Request<Body> {
@@ -1060,11 +1061,8 @@ fn bound_agent_request(
         },
         "on_failure": on_failure,
     });
-    if let Some(trigger_name) = trigger_name {
-        binding["runs_on"] = json!({
-            "kind": "Trigger", "name": trigger_name,
-            "version": "1.0.0"
-        });
+    if let Some(runs_on) = runs_on {
+        binding["runs_on"] = runs_on;
     }
     request_with_body(
         idempotency_key,
@@ -1087,12 +1085,12 @@ fn bound_agent_request(
 /// Reject every binding refusal at the authenticated route before any write.
 ///
 /// A `drift.*` template field on an assertion Verifier binding's inline or
-/// referenced Operator is refused with the offending binding field path, and
-/// a schedule Trigger cannot activate that samples-free Verifier.
+/// destination reaction is refused with the offending binding field path, and
+/// a schedule cannot activate that samples-free Verifier.
 ///
 /// Four branches are only reachable with a real registry behind them: the
-/// effective Operator and Trigger bodies come from previously declared
-/// Cards, the cross-tenant case depends on RLS, and the under-privileged case
+/// destination's template comes from the workspace store, the Verifier from a
+/// previously declared Card, the cross-tenant case depends on RLS, and the under-privileged case
 /// depends on the route's own scope check. The fifth, a binding nested under
 /// an inline Agent, is decidable from the request alone, but it is proved here
 /// so the seam from HTTP decoding through shared spec validation, stable error
@@ -1138,40 +1136,27 @@ async fn referenced_binding_refusals_leave_no_writes() {
         "active",
     )
     .await;
-    seed_card(
-        &server,
-        tenant,
-        "Trigger",
-        "binding-schedule-trigger",
-        json!({ "kind": "schedule", "cron": "0 * * * *" }),
-        "active",
-    )
-    .await;
-    seed_card(
-        &server,
-        tenant,
-        "Operator",
-        "binding-drift-counts-operator",
-        json!({ "kind": "http", "method": "post",
-                "url": "https://hooks.example.com/{{drift.total_features}}" }),
-        "active",
-    )
-    .await;
+    seed_alerts(&server, "Drifted: {{drift.total_features}}").await;
     let kind_refusals = [
         (
-            "referenced",
-            json!([{
-                "kind": "Operator", "name": "binding-drift-counts-operator",
-                "version": "1.0.0"
-            }]),
+            "destination",
+            json!([{ "kind": "destination", "destination": "ops-alerts" }]),
+            "spec.verified_by[0].on_failure[0].text",
         ),
         (
-            "inline",
+            "message",
+            json!([{ "kind": "destination", "destination": "ops-alerts",
+                     "message": "{{drift.drifted_features}}" }]),
+            "spec.verified_by[0].on_failure[0].message",
+        ),
+        (
+            "http",
             json!([{ "kind": "http", "method": "post",
                      "url": "https://hooks.example.com/{{drift.drifted_features}}" }]),
+            "spec.verified_by[0].on_failure[0].url",
         ),
     ];
-    for (shape, on_failure) in kind_refusals {
+    for (shape, on_failure, field) in kind_refusals {
         let agent = format!("binding-kind-{shape}-agent");
         let operation = format!("binding-kind-{shape}-operation");
         let refused = server
@@ -1191,10 +1176,7 @@ async fn referenced_binding_refusals_leave_no_writes() {
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{shape}");
         let problem = response_json(refused).await;
         assert_eq!(problem["code"], "WYRD_SPEC_400_INVALID_OPERATOR", "{shape}");
-        assert_eq!(
-            problem["details"]["field"], "spec.verified_by[0].on_failure[0].url",
-            "{shape}: {problem}"
-        );
+        assert_eq!(problem["details"]["field"], field, "{shape}: {problem}");
         assert!(
             problem["details"]["reason"]
                 .as_str()
@@ -1211,7 +1193,7 @@ async fn referenced_binding_refusals_leave_no_writes() {
                 "binding-mismatch-agent",
                 "binding-prompt",
                 "binding-assertion-verifier",
-                Some("binding-schedule-trigger"),
+                Some(json!({ "kind": "schedule", "cron": "0 * * * *" })),
                 json!([]),
                 "binding-mismatch-operation",
             ),
@@ -1432,8 +1414,6 @@ async fn versionless_targets_bind_exactly_or_refuse_before_writes() {
     seed_dependency(&server, server.data_tenant_id(), "binding-prompt", "active").await;
     let prompt = json!({ "provider": "openai", "model": "gpt-4o",
                          "messages": [{ "role": "user", "content": "hello" }] });
-    let operator =
-        json!({ "kind": "http", "method": "post", "url": "https://hooks.example.com/alert" });
 
     // An explicit `@0.0.0` sibling names no submission, even beside an
     // omitted submission of the same kind and name.
@@ -1458,62 +1438,38 @@ async fn versionless_targets_bind_exactly_or_refuse_before_writes() {
     assert_no_declaration_writes(&server, "versionless-unmatched", "unmatched-agent").await;
     assert_no_declaration_writes(&server, "versionless-unmatched", "unmatched-prompt").await;
 
-    // An omitted and an explicit sibling naming one submitted Verifier or
-    // Operator are one binding target.
-    let mixed = [
-        (
-            "verifier",
-            json!([
-                { "verifier": omitted_sibling("Verifier", "mixed-verifier") },
-                { "verifier": { "sibling": { "kind": "Verifier", "name": "mixed-verifier", "version": "1.0.0" } } },
-            ]),
-            "WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING",
-        ),
-        (
-            "operator",
-            json!([{
-                "verifier": omitted_sibling("Verifier", "mixed-verifier"),
-                "on_failure": [
-                    omitted_sibling("Operator", "mixed-operator"),
-                    { "sibling": { "kind": "Operator", "name": "mixed-operator", "version": "1.0.0" } },
-                ],
-            }]),
-            "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR",
-        ),
-    ];
-    for (shape, verified_by, code) in mixed {
-        let key = format!("versionless-mixed-{shape}");
-        let (status, problem) = declare_json(
-            &server,
-            &jwt,
-            &key,
-            json!([
-                submission_body(
-                    "Agent",
-                    "mixed-agent",
-                    Some("1.0.0"),
-                    seeded_agent_spec(verified_by)
-                ),
-                submission_body(
-                    "Verifier",
-                    "mixed-verifier",
-                    Some("1.0.0"),
-                    assertion_verifier_spec()
-                ),
-                submission_body(
-                    "Operator",
-                    "mixed-operator",
-                    Some("1.0.0"),
-                    operator.clone()
-                ),
-            ]),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{shape}: {problem}");
-        assert_eq!(problem["code"], code, "{shape}: {problem}");
-        assert_no_declaration_writes(&server, &key, "mixed-agent").await;
-        assert_no_declaration_writes(&server, &key, "mixed-verifier").await;
-    }
+    // An omitted and an explicit sibling naming one submitted Verifier are
+    // one binding target.
+    let (status, problem) = declare_json(
+        &server,
+        &jwt,
+        "versionless-mixed",
+        json!([
+            submission_body(
+                "Agent",
+                "mixed-agent",
+                Some("1.0.0"),
+                seeded_agent_spec(json!([
+                    { "verifier": omitted_sibling("Verifier", "mixed-verifier") },
+                    { "verifier": { "sibling": { "kind": "Verifier", "name": "mixed-verifier", "version": "1.0.0" } } },
+                ]))
+            ),
+            submission_body(
+                "Verifier",
+                "mixed-verifier",
+                Some("1.0.0"),
+                assertion_verifier_spec()
+            ),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(
+        problem["code"], "WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING",
+        "{problem}"
+    );
+    assert_no_declaration_writes(&server, "versionless-mixed", "mixed-agent").await;
+    assert_no_declaration_writes(&server, "versionless-mixed", "mixed-verifier").await;
 
     // An omitted Verifier that deduplicates to the exact Card an external
     // reference names is a duplicate binding.
@@ -1597,7 +1553,7 @@ async fn versionless_targets_bind_exactly_or_refuse_before_writes() {
     assert_eq!(card_refs(&replayed), card_refs(&declared));
 
     // Bindings and baselines are checked against versionless submitted
-    // bodies: a schedule Trigger cannot activate an assertion Verifier, and
+    // bodies: a schedule cannot activate an assertion Verifier, and
     // a baseline must declare every monitored feature.
     let (status, problem) = declare_json(
         &server,
@@ -1610,7 +1566,7 @@ async fn versionless_targets_bind_exactly_or_refuse_before_writes() {
                 Some("1.0.0"),
                 seeded_agent_spec(json!([{
                     "verifier": omitted_sibling("Verifier", "activation-verifier"),
-                    "runs_on": omitted_sibling("Trigger", "activation-trigger"),
+                    "runs_on": { "kind": "schedule", "cron": "0 * * * *" },
                 }]))
             ),
             submission_body(
@@ -1618,12 +1574,6 @@ async fn versionless_targets_bind_exactly_or_refuse_before_writes() {
                 "activation-verifier",
                 None,
                 assertion_verifier_spec()
-            ),
-            submission_body(
-                "Trigger",
-                "activation-trigger",
-                None,
-                json!({ "kind": "schedule", "cron": "0 * * * *" })
             ),
         ]),
     )
@@ -2276,12 +2226,13 @@ async fn registration_derives_queue_only_from_deferred_inputs() {
 
 /// The authenticated declaration route enforces the shared Verifier contract.
 ///
-/// Through the public HTTP route, with real declared targets behind every
-/// reference, this proves: the retired `kind: Drift` and `kind: Eval` Cards
-/// and a slot-level `required`, true or false, are refused; a `verifier`, `runs_on`, or `on_failure`
-/// reference that resolves to a Card of the wrong kind is refused with its
-/// stable kind error; a repeated Verifier or Operator in one binding is
-/// refused as a duplicate; and an Operator carrying literal credential
+/// Through the public HTTP route, with a real declared Verifier behind every
+/// binding, this proves: a slot-level `required`, true or false, is refused;
+/// a `verifier` of another Card kind is refused with its stable kind error;
+/// an activation or reaction that references a Card, and an inline
+/// notification channel, are refused as an invalid spec; a repeated Verifier
+/// or reaction in one binding is refused as a duplicate; and a reaction
+/// carrying literal credential
 /// material (an `Authorization` header, an unknown token field, or an
 /// environment-variable template) is refused. Every refusal leaves no
 /// operation, Card, relationship, principal, or binding behind.
@@ -2323,19 +2274,6 @@ async fn verifier_contract_refusals_leave_no_writes() {
         }
     };
     register("Verifier", "vc-drift-verifier", latency_drift_spec()).await;
-    register(
-        "Trigger",
-        "vc-schedule-trigger",
-        json!({ "kind": "schedule", "cron": "0 * * * *" }),
-    )
-    .await;
-    register(
-        "Operator",
-        "vc-hook",
-        json!({ "kind": "http", "method": "post",
-                "url": "https://hooks.example.test/verification-failed" }),
-    )
-    .await;
     let refuse = |label: &str, request: Request<Body>, status: StatusCode, code: &str| {
         let server = &server;
         let jwt = jwt.as_str();
@@ -2350,35 +2288,6 @@ async fn verifier_contract_refusals_leave_no_writes() {
             let problem = response_json(response).await;
             assert_eq!(actual, status, "{label}: {problem}");
             assert_eq!(problem["code"], code.as_str(), "{label}: {problem}");
-        }
-    };
-
-    // A body the typed envelope cannot decode is refused as the stable
-    // validation problem whose reason names the failure, before any write.
-    let undecodable = |label: &str, request: Request<Body>, needle: &str| {
-        let server = &server;
-        let jwt = jwt.as_str();
-        let label = label.to_owned();
-        let needle = needle.to_owned();
-        async move {
-            let response = server
-                .oneshot_authenticated(jwt, request)
-                .await
-                .expect("undecodable registration responds");
-            let status = response.status();
-            let problem = response_json(response).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {problem}");
-            assert_eq!(
-                problem["code"], "WYRD_SPEC_400_VALIDATION",
-                "{label}: {problem}"
-            );
-            assert_eq!(problem["details"]["location"], "body", "{label}: {problem}");
-            assert!(
-                problem["details"]["reason"]
-                    .as_str()
-                    .is_some_and(|reason| reason.contains(needle.as_str())),
-                "{label}: {problem}"
-            );
         }
     };
 
@@ -2421,41 +2330,49 @@ async fn verifier_contract_refusals_leave_no_writes() {
         assert_no_declaration_writes(&server, &operation, name).await;
     }
 
-    for kind in ["Drift", "Eval"] {
-        let name = format!("vc-retired-{}", kind.to_lowercase());
-        let operation = format!("{name}-operation");
-        undecodable(
-            kind,
-            standalone_card_request(kind, &name, json!({}), &operation),
-            &format!("unknown card kind: {kind}"),
-        )
-        .await;
-        assert_no_declaration_writes(&server, &operation, &name).await;
-    }
-
     let binding = |verifier: Value, runs_on: Value, on_failure: Value| json!({ "verifier": verifier, "runs_on": runs_on, "on_failure": on_failure });
     let drift = card_ref("Verifier", "vc-drift-verifier");
-    let trigger = card_ref("Trigger", "vc-schedule-trigger");
-    let hook = card_ref("Operator", "vc-hook");
+    let trigger = json!({ "kind": "schedule", "cron": "0 * * * *" });
+    let hook = json!({ "kind": "http", "method": "post", "url": "https://hooks.example.test/a" });
+    let invalid_spec = "WYRD_REGISTRY_400_INVALID_CARD_SPEC";
     let cases = [
         (
             "verifier-wrong-kind",
-            json!([binding(trigger.clone(), trigger.clone(), json!([]))]),
+            json!([binding(
+                card_ref("Prompt", "vc-prompt"),
+                trigger.clone(),
+                json!([])
+            )]),
             "WYRD_SPEC_400_INVALID_VERIFIER_REF_KIND",
         ),
         (
-            "runs-on-wrong-kind",
-            json!([binding(drift.clone(), drift.clone(), json!([]))]),
-            "WYRD_SPEC_400_INVALID_BINDING_REF_KIND",
+            "referenced-trigger",
+            json!([binding(
+                drift.clone(),
+                card_ref("Trigger", "nightly"),
+                json!([])
+            )]),
+            invalid_spec,
         ),
         (
-            "operator-wrong-kind",
+            "referenced-operator",
             json!([binding(
                 drift.clone(),
                 trigger.clone(),
-                json!([trigger.clone()])
+                json!([card_ref("Operator", "pager")])
             )]),
-            "WYRD_SPEC_400_INVALID_BINDING_REF_KIND",
+            invalid_spec,
+        ),
+        (
+            "inline-notify",
+            json!([binding(
+                drift.clone(),
+                trigger.clone(),
+                json!([{ "kind": "notify", "channel": {
+                    "kind": "slack", "connection": "ops-slack", "channel_id": "C1", "text": "failed"
+                } }])
+            )]),
+            invalid_spec,
         ),
         (
             "duplicate-binding",
@@ -2470,23 +2387,11 @@ async fn verifier_contract_refusals_leave_no_writes() {
             "WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING",
         ),
         (
-            "duplicate-referenced-operator",
+            "duplicate-reaction",
             json!([binding(
                 drift.clone(),
                 trigger.clone(),
-                json!([hook.clone(), hook.clone()])
-            )]),
-            "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR",
-        ),
-        (
-            "duplicate-inline-operator",
-            json!([binding(
-                drift.clone(),
-                trigger.clone(),
-                json!([
-                    { "kind": "http", "method": "post", "url": "https://hooks.example.test/a" },
-                    { "kind": "http", "method": "post", "url": "https://hooks.example.test/a" },
-                ])
+                json!([hook.clone(), hook])
             )]),
             "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR",
         ),
@@ -2506,10 +2411,8 @@ async fn verifier_contract_refusals_leave_no_writes() {
             json!([binding(
                 drift.clone(),
                 trigger.clone(),
-                json!([{ "kind": "notify", "channel": {
-                    "kind": "slack", "connection": "ops-slack", "channel_id": "C1",
-                    "text": "{{env.SLACK_BOT_TOKEN}}"
-                } }])
+                json!([{ "kind": "destination", "destination": "ops-alerts",
+                         "message": "{{env.SLACK_BOT_TOKEN}}" }])
             )]),
             "WYRD_SPEC_400_INVALID_OPERATOR",
         ),
@@ -2526,32 +2429,6 @@ async fn verifier_contract_refusals_leave_no_writes() {
         .await;
         assert_no_declaration_writes(&server, &operation, &name).await;
     }
-
-    let token_field = json!([binding(
-        drift.clone(),
-        trigger.clone(),
-        json!([{ "kind": "notify", "channel": {
-            "kind": "slack", "connection": "ops-slack", "channel_id": "C1",
-            "text": "failed", "bot_token": "xoxb-0123456789-abcdefghij"
-        } }])
-    )]);
-    refuse(
-        "secret-token-field",
-        agent_with_bindings(
-            "vc-secret-token-agent",
-            token_field,
-            "vc-secret-token-operation",
-        ),
-        StatusCode::BAD_REQUEST,
-        "WYRD_REGISTRY_400_INVALID_CARD_SPEC",
-    )
-    .await;
-    assert_no_declaration_writes(
-        &server,
-        "vc-secret-token-operation",
-        "vc-secret-token-agent",
-    )
-    .await;
 
     server.shutdown().await.expect("test server shuts down");
 }
@@ -3942,13 +3819,11 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
 
 /// Seed the active dependencies every bound-Service declaration names.
 ///
-/// Inserts the `vb-prompt` Prompt, the `vb-drift` Custom Drift Verifier, and
-/// the daily `vb-schedule` Trigger, returning the Trigger's UID so a test can
-/// prove it is frozen by identity.
+/// Inserts the `vb-prompt` Prompt and the `vb-drift` Custom Drift Verifier.
 ///
 /// # Panics
 /// Panics when a fixture row cannot be inserted.
-async fn seed_binding_dependencies(server: &WyrdTestServer) -> CardUid {
+async fn seed_binding_dependencies(server: &WyrdTestServer) {
     let tenant = server.data_tenant_id();
     seed_dependency(server, tenant, "vb-prompt", "active").await;
     seed_card(
@@ -3960,28 +3835,77 @@ async fn seed_binding_dependencies(server: &WyrdTestServer) -> CardUid {
         "active",
     )
     .await;
-    seed_card(
-        server,
-        tenant,
-        "Trigger",
-        "vb-schedule",
-        json!({ "kind": "schedule", "cron": "0 2 * * *" }),
-        "active",
-    )
-    .await
 }
 
-/// The reference to the seeded `vb-schedule` Trigger.
-fn schedule_trigger_ref() -> Value {
-    json!({ "kind": "Trigger", "name": "vb-schedule", "version": "1.0.0" })
+/// Create the connection `body` describes through the public route as the
+/// administrator `jwt`; returns its identity.
+///
+/// # Panics
+/// Panics when the create is refused or answers no identity.
+async fn connect(
+    server: &WyrdTestServer,
+    jwt: &str,
+    body: &Value,
+) -> wyrd_spec::ids::OperatorConnectionId {
+    let response = server
+        .oneshot_authenticated(
+            jwt,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/tenants/test-tenant-1/operator-connections")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("connection request builds"),
+        )
+        .await
+        .expect("connection create responds");
+    let status = response.status();
+    let view = response_json(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    serde_json::from_value(view["connection_id"].clone()).expect("the view names its identity")
+}
+
+/// Create the `ops-slack` connection through the public route and store the
+/// `ops-alerts` destination that posts `text` through it.
+///
+/// # Panics
+/// Panics when an administrator, the connection, or the destination cannot be
+/// created.
+async fn seed_alerts(server: &WyrdTestServer, text: &str) -> wyrd_spec::ids::DestinationId {
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("alerts-admin", &["admin"])
+        .await
+        .expect("administrator bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    connect(
+        server,
+        &jwt,
+        &json!({ "provider": "slack", "name": "ops-slack", "workspace_id": "T0001",
+                 "bot_token": "xoxb-registry-tests" }),
+    )
+    .await;
+    server
+        .seed_destination(
+            "ops-alerts",
+            &json!({ "kind": "slack", "connection": "ops-slack", "channel_id": "C0001",
+                     "text": text }),
+        )
+        .await
+        .expect("destination stores")
+}
+
+/// The daily schedule bound Services declare.
+fn daily_schedule() -> Value {
+    json!({ "kind": "schedule", "cron": "0 2 * * *" })
 }
 
 /// Build a Service-root declaration whose Service and component both own a binding.
 ///
-/// The Service-level binding runs the drift Verifier on `runs_on` (a
-/// referenced or inline `schedule` Trigger) and dispatches one inline HTTP
-/// Operator on failure; the `assistant` component binding runs the same
-/// Verifier on an inline daily `schedule` Trigger. `second_alias` adds a
+/// The Service-level binding runs the drift Verifier on `runs_on` and sends
+/// one inline HTTP request on failure; the `assistant` component binding runs
+/// the same Verifier on its own daily schedule. `second_alias` adds a
 /// second component occurrence under that alias so the alias-uniqueness
 /// refusal can reuse the builder.
 fn bound_service_request(
@@ -4106,10 +4030,9 @@ async fn owner_activity(server: &WyrdTestServer, owner: Uuid) -> Vec<BindingActi
 /// Served binding IDs are stable, authorized, tenant-isolated, and activate
 /// only through the owner's real API-key exchange.
 ///
-/// Declares a Service owning a Service-level binding on a referenced
-/// schedule Trigger with an inline Operator, plus a component binding on an
-/// inline schedule; checks the referenced Trigger is frozen by UID
-/// and the inline Operator by digest; then reads `status.verification.binding_ids`
+/// Declares a Service owning a scheduled Service-level binding with an HTTP
+/// reaction, plus a component binding on its own schedule; checks the
+/// activation and reaction are frozen by their canonical digests; then reads `status.verification.binding_ids`
 /// through the public route, re-applies the identical graph, and checks the
 /// under-privileged and cross-tenant reads. Before any exchange it proves
 /// declaration wrote no `wyrd.verifier_executions` row for the owner.
@@ -4146,8 +4069,8 @@ async fn owner_status_serves_stable_binding_ids_and_exchange_activates() {
         panic!("denied bootstrap returned a non-user principal");
     };
     let tenant = server.data_tenant_id();
-    let trigger_uid = seed_binding_dependencies(&server).await;
-    let schedule_trigger = schedule_trigger_ref();
+    seed_binding_dependencies(&server).await;
+    let schedule = daily_schedule();
 
     let bad_cron = server
         .oneshot_authenticated(
@@ -4192,7 +4115,7 @@ async fn owner_status_serves_stable_binding_ids_and_exchange_activates() {
             &jwt,
             bound_service_request(
                 "vb-reserved-alias",
-                schedule_trigger.clone(),
+                schedule.clone(),
                 Some(wyrd_spec::card::verifier::OWNER_OCCURRENCE_KEY),
                 "vb-reserved-alias-operation",
             ),
@@ -4211,7 +4134,7 @@ async fn owner_status_serves_stable_binding_ids_and_exchange_activates() {
             &jwt,
             bound_service_request(
                 "vb-dup-alias",
-                schedule_trigger.clone(),
+                schedule.clone(),
                 Some("assistant"),
                 "vb-dup-alias-operation",
             ),
@@ -4228,12 +4151,7 @@ async fn owner_status_serves_stable_binding_ids_and_exchange_activates() {
     let registered = server
         .oneshot_authenticated(
             &jwt,
-            bound_service_request(
-                "vb-service",
-                schedule_trigger.clone(),
-                None,
-                "vb-first-operation",
-            ),
+            bound_service_request("vb-service", schedule.clone(), None, "vb-first-operation"),
         )
         .await
         .expect("bound registration responds");
@@ -4274,8 +4192,8 @@ async fn owner_status_serves_stable_binding_ids_and_exchange_activates() {
         .tenant_conn_for(tenant)
         .await
         .expect("tenant connection opens");
-    let (frozen_trigger, operators): (Option<Uuid>, Value) = sqlx::query_as(
-        "SELECT trigger_uid, operators FROM wyrd.verification_bindings \
+    let (activation, reactions): (String, Value) = sqlx::query_as(
+        "SELECT trigger_digest, operators FROM wyrd.verification_bindings \
           WHERE owner_card_uid = $1 AND subject_occurrence_key = '$owner'",
     )
     .bind(Uuid::parse_str(&service_uid).expect("service UID parses"))
@@ -4283,10 +4201,19 @@ async fn owner_status_serves_stable_binding_ids_and_exchange_activates() {
     .await
     .expect("frozen targets read");
     conn.commit().await.expect("assertion transaction commits");
-    assert_eq!(frozen_trigger, Some(trigger_uid.as_uuid()));
-    assert!(
-        operators[0]["digest"].is_string(),
-        "an inline Operator is frozen as its canonical digest: {operators}"
+    let digest = |body: &Value| {
+        wyrd_spec::envelope::SpecHash::of(body)
+            .expect("authored body hashes")
+            .to_string()
+    };
+    assert_eq!(activation, digest(&schedule));
+    assert_eq!(
+        reactions,
+        json!([{ "digest": digest(&json!({
+            "kind": "http", "method": "post",
+            "url": "https://hooks.example.test/verification-failed"
+        })) }]),
+        "a reaction is frozen as its canonical digest"
     );
     let agent = response_json(read_card(&server, &jwt, "Agent", &agent_uid).await).await;
     assert!(
@@ -4297,12 +4224,7 @@ async fn owner_status_serves_stable_binding_ids_and_exchange_activates() {
     let reapplied = server
         .oneshot_authenticated(
             &jwt,
-            bound_service_request(
-                "vb-service",
-                schedule_trigger.clone(),
-                None,
-                "vb-reapply-operation",
-            ),
+            bound_service_request("vb-service", schedule.clone(), None, "vb-reapply-operation"),
         )
         .await
         .expect("re-applied registration responds");
@@ -4423,47 +4345,38 @@ async fn declaration_audits(server: &WyrdTestServer, principal: Uuid) -> Vec<(St
     rows
 }
 
-/// Operator-bearing declaration also needs `operators:invoke`, audited once.
+/// A declaration with reactions also needs `destinations:invoke`, audited
+/// once.
 ///
-/// A caller holding only `cards:write` declares an Operator-free bound
-/// Service with one allowed `cards:write` row, but an inline or referenced
-/// `on_failure` Operator is refused with the stable 403, writes no Card,
-/// principal, binding, or operation, and audits the allowed `cards:write` and
-/// the denied `operators:invoke`. A caller holding both commits the
-/// declaration with exactly one allowed row per permission.
+/// A caller holding only `cards:write` declares a bound Service without
+/// reactions with one allowed `cards:write` row, but an HTTP or destination
+/// reaction is refused with the stable 403, writes no Card, principal,
+/// binding, or operation, and audits the allowed `cards:write` and the denied
+/// `destinations:invoke`. A caller also granted the one named destination
+/// commits a declaration naming it with exactly one allowed row per
+/// permission, and is still refused an HTTP reaction.
 ///
 /// # Panics
 /// Panics when the server fails to start or stop, a fixture write fails, a
 /// route fails to respond, or any status, write, or audit expectation fails.
 #[tokio::test(flavor = "current_thread")]
-async fn operator_bearing_declaration_requires_operator_invoke() {
+async fn reactions_require_destinations_invoke() {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
-    let tenant = server.data_tenant_id();
     seed_binding_dependencies(&server).await;
-    seed_card(
-        &server,
-        tenant,
-        "Operator",
-        "vb-hook",
-        json!({
-            "kind": "http", "method": "post",
-            "url": "https://hooks.example.test/verification-failed"
-        }),
-        "active",
-    )
-    .await;
+    let alerts = seed_alerts(&server, "failed").await;
     let card_write = wyrd_runtime::Permission::card_write();
-    let operator_invoke = wyrd_runtime::Permission::operator_invoke();
+    let alerts_invoke =
+        wyrd_runtime::Permission::destination(alerts, wyrd_spec::auth::Action::Invoke);
     server
         .seed_role("vb_cards_only", std::slice::from_ref(&card_write))
         .await
         .expect("cards-only role seeds");
     server
-        .seed_role("vb_cards_and_operators", &[card_write, operator_invoke])
+        .seed_role("vb_cards_and_alerts", &[card_write, alerts_invoke])
         .await
-        .expect("cards-and-operators role seeds");
+        .expect("cards-and-alerts role seeds");
     let Bootstrap::User {
         jwt: cards_only,
         id: cards_only_id,
@@ -4480,17 +4393,13 @@ async fn operator_bearing_declaration_requires_operator_invoke() {
         id: both_id,
         ..
     } = server
-        .bootstrap_user("vb-both-user", &["vb_cards_and_operators"])
+        .bootstrap_user("vb-both-user", &["vb_cards_and_alerts"])
         .await
-        .expect("cards-and-operators user bootstraps")
+        .expect("cards-and-alerts user bootstraps")
     else {
         panic!("user bootstrap returned a non-user principal");
     };
-    let with_on_failure = |name: &str, on_failure: Value| {
-        let mut body = bound_service_body(name, schedule_trigger_ref(), None);
-        body["submissions"][0]["spec"]["verified_by"][0]["on_failure"] = on_failure;
-        body
-    };
+    let with_on_failure = |name: &str, on_failure: Value| reacting_body(name, &on_failure);
     let allowed = |permission: &str| (permission.to_owned(), "allowed".to_owned());
     let denied = |permission: &str| (permission.to_owned(), "denied".to_owned());
 
@@ -4500,7 +4409,7 @@ async fn operator_bearing_declaration_requires_operator_invoke() {
             request_with_body("vb-free-operation", with_on_failure("vb-free", json!([]))),
         )
         .await
-        .expect("operator-free registration responds");
+        .expect("reaction-free registration responds");
     let free_status = free.status();
     assert_eq!(
         free_status,
@@ -4511,22 +4420,20 @@ async fn operator_bearing_declaration_requires_operator_invoke() {
     assert_eq!(
         declaration_audits(&server, cards_only_id.as_uuid()).await,
         vec![allowed("cards:write")],
-        "operator-free registration spends only cards:write"
+        "reaction-free registration spends only cards:write"
     );
 
     let refused = [
         (
-            "vb-inline-op",
+            "vb-http",
             json!([{
                 "kind": "http", "method": "post",
                 "url": "https://hooks.example.test/verification-failed"
             }]),
         ),
         (
-            "vb-referenced-op",
-            json!([{
-                "kind": "Operator", "name": "vb-hook", "version": "1.0.0"
-            }]),
+            "vb-destination",
+            json!([{ "kind": "destination", "destination": "ops-alerts" }]),
         ),
     ];
     for (name, on_failure) in refused {
@@ -4537,7 +4444,7 @@ async fn operator_bearing_declaration_requires_operator_invoke() {
                 request_with_body(&operation, with_on_failure(name, on_failure)),
             )
             .await
-            .expect("operator-bearing registration responds");
+            .expect("reacting registration responds");
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}");
         assert_eq!(
             response_json(response).await["code"],
@@ -4551,10 +4458,10 @@ async fn operator_bearing_declaration_requires_operator_invoke() {
             allowed("cards:write"),
             allowed("cards:write"),
             allowed("cards:write"),
-            denied("operators:invoke"),
-            denied("operators:invoke"),
+            denied("destinations:invoke"),
+            denied("destinations:invoke"),
         ],
-        "each refusal records the evaluated cards:write and the operators:invoke denial"
+        "each refusal records the evaluated cards:write and the destinations:invoke denial"
     );
 
     let accepted = server
@@ -4564,14 +4471,12 @@ async fn operator_bearing_declaration_requires_operator_invoke() {
                 "vb-both-operation",
                 with_on_failure(
                     "vb-both",
-                    json!([{
-                        "kind": "Operator", "name": "vb-hook", "version": "1.0.0"
-                    }]),
+                    json!([{ "kind": "destination", "destination": "ops-alerts" }]),
                 ),
             ),
         )
         .await
-        .expect("authorized operator-bearing registration responds");
+        .expect("authorized reacting registration responds");
     let accepted_status = accepted.status();
     assert_eq!(
         accepted_status,
@@ -4581,10 +4486,418 @@ async fn operator_bearing_declaration_requires_operator_invoke() {
     );
     assert_eq!(
         declaration_audits(&server, both_id.as_uuid()).await,
-        vec![allowed("cards:write"), allowed("operators:invoke")],
+        vec![allowed("cards:write"), allowed("destinations:invoke")],
         "one allowed row per evaluated permission commits with the registration"
     );
+    let http = server
+        .oneshot_authenticated(
+            &both,
+            request_with_body(
+                "vb-both-http-operation",
+                with_on_failure(
+                    "vb-both-http",
+                    json!([{ "kind": "http", "method": "post", "url": "https://hooks.example.test/a" }]),
+                ),
+            ),
+        )
+        .await
+        .expect("HTTP reaction registration responds");
+    assert_eq!(
+        http.status(),
+        StatusCode::FORBIDDEN,
+        "one destination's grant does not reach an arbitrary HTTP target"
+    );
 
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// Set the `on_failure` list of the bound Service `name`'s own binding, whose
+/// component binding stays as [`bound_service_body`] builds it.
+fn reacting_body(name: &str, on_failure: &Value) -> Value {
+    let mut body = bound_service_body(name, daily_schedule(), None);
+    body["submissions"][0]["spec"]["verified_by"][0]["on_failure"] = on_failure.clone();
+    body
+}
+
+/// A destination cannot be removed while any accepted binding names it,
+/// whether a schedule activates that binding or only a caller does, and the
+/// manual binding stays out of scheduling. Two bindings sharing one reaction
+/// hold it once; a destination no Card names is removable.
+///
+/// # Panics
+/// Panics when the declaration is refused, a referenced destination is
+/// removed, the unreferenced one is held, or the manual binding is projected.
+#[tokio::test(flavor = "current_thread")]
+async fn every_accepted_binding_holds_its_destination() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    seed_binding_dependencies(&server).await;
+    seed_card(
+        &server,
+        server.data_tenant_id(),
+        "Verifier",
+        "vb-manual",
+        latency_drift_spec(),
+        "active",
+    )
+    .await;
+    seed_alerts(&server, "failed").await;
+    for name in ["scheduled", "manual", "component", "unused"] {
+        server
+            .seed_destination(
+                name,
+                &json!({ "kind": "slack", "connection": "ops-slack", "channel_id": "C0002",
+                         "text": "failed" }),
+            )
+            .await
+            .expect("destination stores");
+    }
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("vb-holder", &["editor"])
+        .await
+        .expect("editor bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let to = |name: &str| json!({ "kind": "destination", "destination": name });
+    let manual = |reactions: Value| {
+        json!({ "verifier": { "kind": "Verifier", "name": "vb-manual", "version": "1.0.0" },
+                "on_failure": reactions })
+    };
+    let mut body = reacting_body("vb-held", &json!([to("scheduled"), to("ops-alerts")]));
+    let spec = &mut body["submissions"][0]["spec"];
+    spec["verified_by"]
+        .as_array_mut()
+        .expect("bindings are a list")
+        .push(manual(json!([to("manual"), to("ops-alerts")])));
+    spec["components"][0]["verified_by"]
+        .as_array_mut()
+        .expect("component bindings are a list")
+        .push(manual(json!([to("component")])));
+    let (status, receipt) = declare_json(
+        &server,
+        &jwt,
+        "vb-held-operation",
+        body["submissions"].clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+
+    let owner = outcomes_named(&receipt, "Service", "vb-held")[0]["card_ref"]["uid"]
+        .as_str()
+        .expect("the receipt names the Service UID")
+        .to_owned();
+    let scheduled: Vec<String> = scheduled_bindings(&server, &owner)
+        .await
+        .into_iter()
+        .map(|(_, verifier, _)| verifier)
+        .collect();
+    assert_eq!(
+        scheduled,
+        ["vb-drift", "vb-drift"],
+        "only the activated bindings are projected"
+    );
+    for (name, held) in [
+        ("scheduled", true),
+        ("manual", true),
+        ("component", true),
+        ("ops-alerts", true),
+        ("unused", false),
+    ] {
+        let mut conn = server
+            .tenant_conn_for(server.data_tenant_id())
+            .await
+            .expect("tenant connection opens");
+        let removed = sqlx::query("DELETE FROM wyrd.destinations WHERE name = $1")
+            .bind(name)
+            .execute(&mut **conn.transaction())
+            .await;
+        if held {
+            let refused = removed.expect_err(name);
+            assert!(
+                refused
+                    .as_database_error()
+                    .is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation),
+                "{name}: {refused}"
+            );
+        } else {
+            assert_eq!(removed.expect("the removal runs").rows_affected(), 1);
+        }
+    }
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// Declaring 50 reactions costs exactly the statements declaring one does.
+///
+/// A caller granted each destination singly costs one destination read and
+/// one connection read to authorize and validate, one of each to fence, and
+/// one write of every reference. A caller granted each HTTP connection singly
+/// and naming a different one in every request costs the same two connection
+/// reads, and reads and references no destination.
+///
+/// # Panics
+/// Panics when the server or a seed fails, a declaration is refused, or
+/// either statement count differs.
+#[tokio::test(flavor = "current_thread")]
+async fn reactions_cost_the_same_however_many_are_declared() {
+    let capture = StatementCapture::installed(&["reactions.request"]);
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    seed_binding_dependencies(&server).await;
+    let mut grants = vec![wyrd_runtime::Permission::card_write()];
+    grants.push(wyrd_runtime::Permission::destination(
+        seed_alerts(&server, "failed").await,
+        wyrd_spec::auth::Action::Invoke,
+    ));
+    let mut names = vec!["ops-alerts".to_owned()];
+    for n in 1..50 {
+        let name = format!("alerts-{n}");
+        let stored = server
+            .seed_destination(
+                &name,
+                &json!({ "kind": "slack", "connection": "ops-slack", "channel_id": "C0002",
+                         "text": "failed" }),
+            )
+            .await
+            .expect("destination stores");
+        grants.push(wyrd_runtime::Permission::destination(
+            stored,
+            wyrd_spec::auth::Action::Invoke,
+        ));
+        names.push(name);
+    }
+    server
+        .seed_role("vb_each_alert", &grants)
+        .await
+        .expect("role seeds");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("vb-budget", &["vb_each_alert"])
+        .await
+        .expect("caller bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let alerts: Vec<Value> = names
+        .iter()
+        .map(|name| json!({ "kind": "destination", "destination": name }))
+        .collect();
+    assert_eq!(
+        reaction_costs(&server, capture, &jwt, "vb-alerts", &alerts).await,
+        (2, 2, 1)
+    );
+
+    let Bootstrap::User { jwt: admin, .. } = server
+        .bootstrap_user("hooks-admin", &["admin"])
+        .await
+        .expect("administrator bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let mut grants = vec![
+        wyrd_runtime::Permission::card_write(),
+        wyrd_runtime::Permission::destinations_invoke(),
+    ];
+    let mut hooks = Vec::new();
+    for n in 0..50 {
+        let name = format!("hooks-{n}");
+        let origin = format!("https://hooks-{n}.example.test");
+        let connection = connect(
+            &server,
+            &admin,
+            &json!({ "provider": "http", "name": name, "origin": origin,
+                     "auth": { "scheme": "header", "name": "X-Api-Key", "value": "hook-key" } }),
+        )
+        .await;
+        grants.push(wyrd_runtime::Permission::connection(
+            connection,
+            wyrd_spec::auth::Action::Use,
+        ));
+        hooks.push(json!({
+            "kind": "http", "method": "post", "url": format!("{origin}/failed"),
+            "auth": { "scheme": "header", "name": "x-api-key", "connection": name }
+        }));
+    }
+    server
+        .seed_role("vb_each_hook", &grants)
+        .await
+        .expect("role seeds");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("vb-hook-budget", &["vb_each_hook"])
+        .await
+        .expect("caller bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    assert_eq!(
+        reaction_costs(&server, capture, &jwt, "vb-hooks", &hooks).await,
+        (0, 2, 0)
+    );
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// Declare the first and then all of `reactions` as `jwt`, on Services named
+/// after `prefix`, and prove both cost the same statements; returns how many
+/// read destinations, read connections, and write destination references.
+///
+/// # Panics
+/// Panics when a declaration is refused or the two costs differ.
+async fn reaction_costs(
+    server: &WyrdTestServer,
+    capture: &StatementCapture,
+    jwt: &str,
+    prefix: &str,
+    reactions: &[Value],
+) -> (usize, usize, usize) {
+    let mut costs = Vec::new();
+    // Authentication reads are cached after the first request.
+    for (label, count) in [("warm", 1), ("one", 1), ("all", reactions.len())] {
+        let name = format!("{prefix}-{label}");
+        let request = request_with_body(
+            &format!("{name}-operation"),
+            reacting_body(&name, &json!(reactions[..count])),
+        );
+        capture.take();
+        let response = server
+            .oneshot_authenticated(jwt, request)
+            .instrument(tracing::info_span!("reactions.request"))
+            .await
+            .expect("declaration responds");
+        let statements = capture.take();
+        let status = response.status();
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            response_json(response).await
+        );
+        let naming = |table: &str| {
+            statements
+                .iter()
+                .filter(|(_, sql)| sql.contains(table))
+                .count()
+        };
+        costs.push((
+            statements.len(),
+            naming("FROM wyrd.destinations"),
+            naming("FROM wyrd.operator_connections"),
+            naming("wyrd.card_destination_references"),
+        ));
+    }
+    assert_eq!(costs[1], costs[2], "the cost does not grow with reactions");
+    (costs[2].1, costs[2].2, costs[2].3)
+}
+
+/// A declaration persists only the objects it was authorized for: while its
+/// write waits on the Verifier it binds, the destination it names is replaced
+/// under the same name, disabled, or loses its connection, and the write is
+/// refused with nothing stored. An edit that keeps the destination leaves the
+/// declaration accepted.
+///
+/// # Panics
+/// Panics when the server or a seed fails, the write never waits, or a
+/// declaration answers anything but its expected status, code and writes.
+#[tokio::test]
+async fn a_reaction_object_changed_while_declaring_is_refused() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    seed_binding_dependencies(&server).await;
+    seed_alerts(&server, "failed").await;
+    let superuser = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("fixture exposes a superuser pool");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("vb-racer", &["editor"])
+        .await
+        .expect("editor bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    for (name, change, undo, code) in [
+        (
+            "vb-edited",
+            "UPDATE wyrd.destinations SET revision = revision + 1",
+            "SELECT 1",
+            None,
+        ),
+        (
+            "vb-disabled",
+            "UPDATE wyrd.destinations SET status = 'disabled'",
+            "UPDATE wyrd.destinations SET status = 'active'",
+            Some("WYRD_SPEC_400_DESTINATION_UNAVAILABLE"),
+        ),
+        (
+            "vb-disconnected",
+            "UPDATE wyrd.operator_connections SET status = 'disabled'",
+            "UPDATE wyrd.operator_connections SET status = 'active'",
+            Some("WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE"),
+        ),
+        (
+            "vb-replaced",
+            "DELETE FROM wyrd.destinations WHERE name = 'second-alerts'",
+            "SELECT 1",
+            Some("WYRD_SPEC_400_DESTINATION_UNAVAILABLE"),
+        ),
+    ] {
+        let destination = if name == "vb-replaced" {
+            server
+                .seed_destination(
+                    "second-alerts",
+                    &json!({ "kind": "slack", "connection": "ops-slack",
+                             "channel_id": "C0002", "text": "failed" }),
+                )
+                .await
+                .expect("destination stores");
+            "second-alerts"
+        } else {
+            "ops-alerts"
+        };
+        let mut gate = superuser.begin().await.expect("gate opens");
+        sqlx::query("SELECT 1 FROM wyrd.cards WHERE name = 'vb-drift' FOR UPDATE")
+            .execute(&mut *gate)
+            .await
+            .expect("the Verifier locks");
+        let on_failure = json!([{ "kind": "destination", "destination": destination }]);
+        let ((status, body), ()) = tokio::join!(
+            async {
+                let submissions = reacting_body(name, &on_failure)["submissions"].clone();
+                declare_json(&server, &jwt, name, submissions).await
+            },
+            async {
+                wait_for_lock_waits(&superuser, 1).await;
+                sqlx::query(change)
+                    .execute(&superuser)
+                    .await
+                    .expect("the object changes");
+                if name == "vb-replaced" {
+                    server
+                        .seed_destination(
+                            destination,
+                            &json!({ "kind": "slack", "connection": "ops-slack",
+                                     "channel_id": "C0666", "text": "failed" }),
+                        )
+                        .await
+                        .expect("another destination takes the name");
+                }
+                gate.commit().await.expect("gate releases");
+            },
+        );
+        match code {
+            None => assert_eq!(status, StatusCode::CREATED, "{name}: {body}"),
+            Some(code) => {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+                assert_eq!(body["code"], code, "{name}: {body}");
+                assert_no_declaration_writes(&server, name, name).await;
+            }
+        }
+        sqlx::query(undo)
+            .execute(&superuser)
+            .await
+            .expect("the object is restored");
+    }
     server.shutdown().await.expect("test server shuts down");
 }
 
@@ -4594,7 +4907,7 @@ async fn operator_bearing_declaration_requires_operator_invoke() {
 /// Panics when the declaration route fails to respond, refuses the graph, or
 /// returns no Service outcome UID.
 async fn register_live(server: &WyrdTestServer, jwt: &str, version: &str) -> Uuid {
-    let mut body = bound_service_body("vb-live", schedule_trigger_ref(), None);
+    let mut body = bound_service_body("vb-live", daily_schedule(), None);
     body["submissions"][0]["metadata"]["version"] = json!(version);
     let response = server
         .oneshot_authenticated(
@@ -6840,7 +7153,7 @@ async fn deleted_objects_survive_completion_replay() {
                 11,
                 ObjectDetail {
                     intake_id: Some("unowned-intake".to_owned()),
-                    recorded_at: Some(completed_at),
+                    time: EffectTime::At(completed_at),
                     ..ObjectDetail::default()
                 },
             )
@@ -6913,7 +7226,7 @@ async fn deleted_objects_survive_completion_replay() {
             29,
             ObjectDetail {
                 intake_id: Some("archived-intake".to_owned()),
-                recorded_at: Some(old),
+                time: EffectTime::At(old),
                 ..ObjectDetail::default()
             },
         )
@@ -7037,7 +7350,7 @@ async fn deleted_objects_survive_completion_replay() {
                         .encode(sha2::Sha256::digest(prompt.artifact)),
                 ),
                 content_type: Some("text/plain".to_owned()),
-                recorded_at: Some(completed_at),
+                time: EffectTime::At(completed_at),
                 ..ObjectDetail::default()
             },
         )
@@ -7389,18 +7702,13 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
         .expect("policy write builds");
     let (status, body) = send_json(server, &admin, request).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    {
-        let now = chrono::Utc::now();
-        let hour =
-            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
-        wyrd_server_registry::storage::reconciler::StorageReconciler::new(
-            server.state().registry().clone(),
-            server.operator_pool(),
-        )
-        .reconcile_tenant(tenant, hour, now)
-        .await
-        .expect("storage reconciler refreshes summary before admission check");
-    }
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(tenant)
+    .await
+    .expect("storage reconciler refreshes summary before admission check");
 
     let refused = plan_until(server, &prompt.jwt, b"next File", false).await;
     assert_eq!(
@@ -7426,18 +7734,13 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(!root.join(&stored).exists());
     wait_file_unserved(server, &file).await;
-    {
-        let now = chrono::Utc::now();
-        let hour =
-            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
-        wyrd_server_registry::storage::reconciler::StorageReconciler::new(
-            server.state().registry().clone(),
-            server.operator_pool(),
-        )
-        .reconcile_tenant(tenant, hour, now)
-        .await
-        .expect("storage reconciler refreshes summary after deletion");
-    }
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(tenant)
+    .await
+    .expect("storage reconciler refreshes summary after deletion");
     plan_until(server, &prompt.jwt, b"next File", true).await;
     assert!(
         root.join(&card_path).exists(),
@@ -8727,10 +9030,44 @@ async fn exact_pending_root_retry_and_activation_finish_in_either_order() {
     server.shutdown().await.expect("test server shuts down");
 }
 
-/// Two inline schedules retain their own Verifier, activation digest and zone.
+/// One scheduled binding as its owner version projected it: its ID, Verifier
+/// name, and activation digest.
+type ScheduledBinding = (Uuid, String, String);
+
+/// The scheduled bindings of `owner`, by Verifier name.
 ///
 /// # Panics
-/// Panics if declaration fails or either binding loses its activation.
+/// Panics when the read fails.
+async fn scheduled_bindings(server: &WyrdTestServer, owner: &str) -> Vec<ScheduledBinding> {
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let rows = sqlx::query_as(
+        "SELECT b.binding_id, v.name, b.trigger_digest \
+           FROM wyrd.verification_bindings b \
+           JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid \
+          WHERE b.owner_card_uid = $1 AND b.activation = 'schedule' ORDER BY v.name",
+    )
+    .bind(Uuid::parse_str(owner).expect("owner UID parses"))
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .expect("bindings read");
+    conn.commit().await.expect("read commits");
+    rows
+}
+
+/// Two inline schedules on one Agent each keep their own cadence and zone,
+/// served by binding ID. Changing one in a new version gives that binding a
+/// new activation digest, leaves its sibling's digest alone, and leaves the
+/// prior version's bindings exactly as they were. A Verifier bound without
+/// `runs_on` projects nothing to run. A schedule that cannot fire or names no
+/// zone, and a pull-request activation on an Agent, write nothing.
+///
+/// # Panics
+/// Panics when a declaration or read fails, a binding serves another
+/// cadence, a digest moves with the wrong binding or version, an omitted
+/// activation projects a binding, or an invalid declaration persists.
 #[tokio::test]
 async fn console_schedule_belongs_to_binding() {
     let server = WyrdTestServer::start_in_process()
@@ -8744,51 +9081,241 @@ async fn console_schedule_belongs_to_binding() {
         panic!("expected user")
     };
     seed_dependency(&server, server.data_tenant_id(), "binding-prompt", "active").await;
-    let schedule = json!({"kind": "schedule", "cron": "0 * * * *", "tz": "UTC"});
-    let agent = seeded_agent_spec(json!([{
-        "verifier": omitted_sibling("Verifier", "hourly-drift"),
-        "runs_on": schedule,
-    }, {
-        "verifier": omitted_sibling("Verifier", "daily-drift"),
-        "runs_on": {"kind":"schedule","cron":"15 3 * * *","tz":"America/New_York"},
-    }]));
-    let (status, receipt) = declare_json(
-        &server,
-        &jwt,
-        "inline-schedule",
-        json!([
-            submission_body("Verifier", "hourly-drift", None, latency_drift_spec()),
-            submission_body("Verifier", "daily-drift", None, latency_drift_spec()),
-            submission_body("Agent", "scheduled-agent", None, agent),
-        ]),
-    )
-    .await;
+    let declare = async |version: &str, daily: Value| {
+        let bindings = json!([
+            { "verifier": { "sibling": { "kind": "Verifier", "name": "hourly-drift", "version": "1.0.0" } },
+              "runs_on": { "kind": "schedule", "cron": "0 * * * *" } },
+            { "verifier": { "sibling": { "kind": "Verifier", "name": "daily-drift", "version": "1.0.0" } },
+              "runs_on": daily },
+            { "verifier": { "sibling": { "kind": "Verifier", "name": "manual-drift", "version": "1.0.0" } } },
+        ]);
+        let mut verifiers = vec![];
+        for name in ["hourly-drift", "daily-drift", "manual-drift"] {
+            verifiers.push(submission_body(
+                "Verifier",
+                name,
+                Some("1.0.0"),
+                latency_drift_spec(),
+            ));
+        }
+        verifiers.push(submission_body(
+            "Agent",
+            "scheduled-agent",
+            Some(version),
+            seeded_agent_spec(bindings),
+        ));
+        declare_json(
+            &server,
+            &jwt,
+            &format!("schedule-{version}"),
+            json!(verifiers),
+        )
+        .await
+    };
+    let agent_uid = |receipt: &Value| {
+        outcomes_named(receipt, "Agent", "scheduled-agent")[0]["card_ref"]["uid"]
+            .as_str()
+            .expect("the receipt names the Agent UID")
+            .to_owned()
+    };
+    let schedules = async |bindings: &[ScheduledBinding]| {
+        let mut served = Vec::new();
+        for (binding, ..) in bindings {
+            let response = server
+                .oneshot_authenticated(
+                    &jwt,
+                    Request::builder()
+                        .uri(format!(
+                            "/v1/tenants/test-tenant-1/verification/bindings/{binding}"
+                        ))
+                        .body(Body::empty())
+                        .expect("binding request builds"),
+                )
+                .await
+                .expect("binding read responds");
+            assert_eq!(response.status(), StatusCode::OK);
+            served.push(response_json(response).await["schedule"].clone());
+        }
+        served
+    };
+    let new_york = json!({ "kind": "schedule", "cron": "15 3 * * *", "tz": "America/New_York" });
+    let (status, receipt) = declare("1.0.0", new_york).await;
     assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let first_uid = agent_uid(&receipt);
+    let first = scheduled_bindings(&server, &first_uid).await;
+    let first_schedules = [
+        json!({ "cron": "15 3 * * *", "tz": "America/New_York" }),
+        json!({ "cron": "0 * * * *", "tz": "UTC" }),
+    ];
+    assert_eq!(schedules(&first).await, first_schedules);
     let mut conn = server
         .tenant_conn_for(server.data_tenant_id())
         .await
-        .expect("tenant");
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT v.name, b.schedule_cron, b.schedule_tz, b.trigger_digest
-         FROM wyrd.verification_bindings b
-         JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
-         JOIN wyrd.cards owner ON owner.card_uid = b.owner_card_uid
-         WHERE owner.name = 'scheduled-agent' AND b.activation = 'schedule'
-         ORDER BY v.name",
-    )
-    .fetch_all(&mut **conn.transaction())
-    .await
-    .expect("persisted schedules");
-    conn.commit().await.expect("commit");
-    assert_eq!(rows.len(), 2);
-    for ((name, cron, zone, digest), expected) in rows.iter().zip([
-        ("daily-drift", "15 3 * * *", "America/New_York"),
-        ("hourly-drift", "0 * * * *", "UTC"),
-    ]) {
-        assert_eq!((name.as_str(), cron.as_str(), zone.as_str()), expected);
-        assert!(!digest.is_empty());
+        .expect("tenant connection opens");
+    let projected: i64 = sqlx::query_scalar("SELECT count(*) FROM wyrd.verification_bindings")
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("bindings count");
+    assert_eq!(projected, 2, "the Verifier with no activation stays manual");
+    drop(conn);
+
+    let berlin = json!({ "kind": "schedule", "cron": "15 3 * * *", "tz": "Europe/Berlin" });
+    let (status, receipt) = declare("2.0.0", berlin).await;
+    assert!(status.is_success(), "{receipt}");
+    let second = scheduled_bindings(&server, &agent_uid(&receipt)).await;
+    assert_eq!(
+        schedules(&second).await,
+        [
+            json!({ "cron": "15 3 * * *", "tz": "Europe/Berlin" }),
+            first_schedules[1].clone()
+        ]
+    );
+    let [(first_daily, _, first_digest), (_, _, first_hourly)] = first.as_slice() else {
+        panic!("two bindings: {first:?}");
+    };
+    let [(second_daily, _, second_digest), (_, _, second_hourly)] = second.as_slice() else {
+        panic!("two bindings: {second:?}");
+    };
+    assert_ne!(first_daily, second_daily, "each version owns its bindings");
+    assert_ne!(first_digest, second_digest, "the edited schedule changed");
+    assert_eq!(first_hourly, second_hourly, "its sibling did not");
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let mut stored = Vec::new();
+    for uid in [&first_uid, &agent_uid(&receipt)] {
+        let uid = CardUid::new(uid.as_str()).expect("Agent UID parses");
+        stored.push(
+            get_card_by_uid(&mut conn, &uid)
+                .await
+                .expect("Agent version reads"),
+        );
     }
-    assert_ne!(rows[0].3, rows[1].3);
+    drop(conn);
+    let [first_agent, second_agent] = stored.as_mut_slice() else {
+        panic!("two Agent versions");
+    };
+    assert_ne!(
+        first_agent.spec_hash, second_agent.spec_hash,
+        "an activation is part of its owner's digest"
+    );
+    let Spec::Agent(agent) = &mut first_agent.spec else {
+        panic!("the owner is an Agent");
+    };
+    agent.verified_by[1].runs_on = Some(
+        serde_json::from_value(
+            json!({ "kind": "schedule", "cron": "15 3 * * *", "tz": "Europe/Berlin" }),
+        )
+        .expect("activation parses"),
+    );
+    assert_eq!(
+        first_agent
+            .spec
+            .canonical_hash()
+            .expect("the edited spec hashes")
+            .as_str(),
+        second_agent.spec_hash,
+        "the activation is all that changed the digest"
+    );
+    assert_eq!(
+        scheduled_bindings(&server, &first_uid).await,
+        first,
+        "the prior version is untouched"
+    );
+    assert_eq!(schedules(&first).await, first_schedules);
+
+    for (version, invalid, code) in [
+        (
+            "3.0.0",
+            json!({ "kind": "schedule", "cron": "0 0 30 2 *" }),
+            "WYRD_REGISTRY_400_INVALID_CARD_SPEC",
+        ),
+        (
+            "4.0.0",
+            json!({ "kind": "schedule", "cron": "0 * * * *", "tz": "Mars/Olympus" }),
+            "WYRD_REGISTRY_400_INVALID_CARD_SPEC",
+        ),
+        (
+            "5.0.0",
+            json!({ "kind": "pull_request" }),
+            "WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH",
+        ),
+    ] {
+        let (status, problem) = declare(version, invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{version}: {problem}");
+        assert_eq!(problem["code"], code, "{version}: {problem}");
+        let mut conn = server
+            .tenant_conn_for(server.data_tenant_id())
+            .await
+            .expect("tenant connection opens");
+        let written: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM wyrd.cards WHERE version = $1) \
+                  + (SELECT count(*) FROM wyrd.card_declaration_operations \
+                      WHERE idempotency_key = 'schedule-' || $1)",
+        )
+        .bind(version)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("writes count");
+        assert_eq!(written, 0, "{version} wrote nothing");
+    }
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// The five retired kinds are unknown to declaration, listing, and lookup,
+/// and a refused declaration writes nothing.
+///
+/// # Panics
+/// Panics when a surface accepts a retired kind or a declaration persists.
+#[tokio::test]
+async fn console_retired_declarations() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("retired-writer", &["admin"])
+        .await
+        .expect("admin bootstraps")
+    else {
+        panic!("expected user")
+    };
+    for kind in ["Trigger", "Operator", "Audit", "Policy", "Source"] {
+        let name = format!("retired-{}", kind.to_lowercase());
+        let operation = format!("{name}-operation");
+        let (status, problem) = declare_json(
+            &server,
+            &jwt,
+            &operation,
+            json!([submission_body(kind, &name, Some("1.0.0"), json!({}))]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {problem}");
+        assert_eq!(problem["code"], "WYRD_SPEC_400_VALIDATION", "{kind}");
+        assert!(
+            problem
+                .to_string()
+                .contains(&format!("unknown card kind: {kind}")),
+            "{problem}"
+        );
+        assert_no_declaration_writes(&server, &operation, &name).await;
+        for path in [
+            format!("cards?kind={kind}"),
+            format!("cards/by-uid/{kind}/{}", Uuid::now_v7()),
+        ] {
+            let response = server
+                .oneshot_authenticated(
+                    &jwt,
+                    Request::builder()
+                        .uri(format!("/v1/tenants/test-tenant-1/{path}"))
+                        .body(Body::empty())
+                        .expect("read request builds"),
+                )
+                .await
+                .expect("read responds");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
     server.shutdown().await.expect("server shuts down");
 }
 

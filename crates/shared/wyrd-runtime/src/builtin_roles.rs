@@ -35,7 +35,8 @@ const VIEWER: &[Operation] = &[
     op(Resource::Cards, Action::Read),
     op(Resource::Executions, Action::Read),
     op(Resource::Artifacts, Action::Read),
-    op(Resource::Operators, Action::Read),
+    op(Resource::Destinations, Action::Read),
+    op(Resource::Connections, Action::Read),
     op(Resource::Gateway, Action::Read),
     op(Resource::BifrostTable, Action::Read),
     op(Resource::BifrostQuery, Action::Read),
@@ -48,15 +49,15 @@ const WORKLOAD: &[Operation] = &[
     op(Resource::Cards, Action::Read),
     op(Resource::Executions, Action::Read),
     op(Resource::Artifacts, Action::Read),
-    op(Resource::Operators, Action::Read),
+    op(Resource::Destinations, Action::Read),
+    op(Resource::Connections, Action::Read),
     op(Resource::Gateway, Action::Read),
     op(Resource::BifrostTable, Action::Read),
     op(Resource::BifrostQuery, Action::Read),
     op(Resource::BifrostTable, Action::Write),
     op(Resource::BifrostRecord, Action::Write),
     op(Resource::Verifier, Action::Run),
-    op(Resource::Triggers, Action::Write),
-    op(Resource::Operators, Action::Invoke),
+    op(Resource::Destinations, Action::Invoke),
     op(Resource::Gateway, Action::Invoke),
 ];
 
@@ -66,15 +67,16 @@ const EDITOR: &[Operation] = &[
     op(Resource::Cards, Action::Read),
     op(Resource::Executions, Action::Read),
     op(Resource::Artifacts, Action::Read),
-    op(Resource::Operators, Action::Read),
+    op(Resource::Destinations, Action::Read),
+    op(Resource::Connections, Action::Read),
     op(Resource::Gateway, Action::Read),
     op(Resource::BifrostTable, Action::Read),
     op(Resource::BifrostQuery, Action::Read),
     op(Resource::BifrostTable, Action::Write),
     op(Resource::BifrostRecord, Action::Write),
     op(Resource::Verifier, Action::Run),
-    op(Resource::Triggers, Action::Write),
-    op(Resource::Operators, Action::Invoke),
+    op(Resource::Destinations, Action::Invoke),
+    op(Resource::Connections, Action::Use),
     op(Resource::Gateway, Action::Invoke),
     op(Resource::Cards, Action::Write),
     op(Resource::Cards, Action::Delete),
@@ -118,7 +120,7 @@ const ANALYTICS_MANAGER: &[Operation] = &[
 ///
 /// Bundles, not a ladder. Only `admin` (through `*`, tenant scope only)
 /// holds credential, user, identity-connection, GitHub-connection,
-/// Operator-secret, and gateway-configuration administration. Platform-plane
+/// destination, delivery-connection, and gateway-configuration administration. Platform-plane
 /// and engine-peer permissions belong to no tenant Role.
 pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     BuiltinRole {
@@ -128,7 +130,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     },
     BuiltinRole {
         name: "editor",
-        description: "Write Cards and tables, run Verifiers, invoke the gateway and Operators",
+        description: "Write Cards and tables, run Verifiers, invoke the gateway and notification destinations",
         operations: EDITOR,
     },
     BuiltinRole {
@@ -301,7 +303,7 @@ mod tests {
             Permission::identity_connections_write(),
             Permission::github_connections_write(),
             Permission::users_manage(),
-            Permission::operators_write(),
+            Permission::connections_write(),
             Permission::gateway_write(),
             Permission::bifrost_peer_invoke(),
             Permission::tenant_create(),

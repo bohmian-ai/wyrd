@@ -9,14 +9,11 @@ use wyrd_testing::WyrdTestServer;
 /// # Panics
 /// Panics when the reconciliation fails.
 pub(super) async fn measure_storage(server: &WyrdTestServer) {
-    let now = chrono::Utc::now();
-    let hour =
-        chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
     wyrd_server_registry::storage::reconciler::StorageReconciler::new(
         server.state().registry().clone(),
         server.operator_pool(),
     )
-    .reconcile_tenant(server.data_tenant_id(), hour, now)
+    .reconcile_tenant(server.data_tenant_id())
     .await
     .expect("the storage reconciler measures the tenant");
 }

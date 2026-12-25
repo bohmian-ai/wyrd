@@ -459,7 +459,7 @@ impl ScribeStagingRuntime {
                 .usage
                 .entries
                 .iter()
-                .map(|entry| entry.hour_start_micros)
+                .map(|entry| entry.accepted_at_micros)
                 .min()
                 && let Some(oldest) = DateTime::from_timestamp_micros(oldest_micros)
             {

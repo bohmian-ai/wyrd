@@ -384,7 +384,8 @@ pub fn platform_stored_secrets_router(state: PlatformState) -> OpenApiRouter<()>
 ///
 /// # Errors
 /// Returns `503` when the deployment has no `[kms]`, and a stable Wyrd error
-/// when the caller is unauthorized or a store read or write fails.
+/// when the caller is a browser session or is unauthorized, or a store read
+/// or write fails.
 #[utoipa::path(
     post,
     path = "/platform/stored-secrets/maintenance",
@@ -394,7 +395,7 @@ pub fn platform_stored_secrets_router(state: PlatformState) -> OpenApiRouter<()>
          body = StoredSecretMaintenanceReport),
         (status = 401, description = "No valid platform credential \
           (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
-        (status = 403, description = "The grant does not cover platform credential writes \
+        (status = 403, description = "A browser session, or a grant without platform credential writes \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 503, description = "The deployment has no [kms] \
           (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem),
@@ -411,6 +412,7 @@ async fn maintain_stored_secrets(
     wyrd_server_http::HttpPlatformCaller(caller): wyrd_server_http::HttpPlatformCaller,
     Json(request): Json<StoredSecretMaintenanceRequest>,
 ) -> Result<Json<StoredSecretMaintenanceReport>, WyrdErrorResponse> {
+    caller.require_headless()?;
     let pool = operator(&state)?;
     let authz =
         PlatformAuthorization::new(pool.clone(), Arc::clone(state.bifrost.scribe_outbox()) as _);

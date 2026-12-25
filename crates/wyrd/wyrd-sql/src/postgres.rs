@@ -228,6 +228,24 @@ impl WyrdPostgres {
         crate::queries::platform::tenant_resolver::resolve_by_slug(&operator, slug).await
     }
 
+    /// Resolve a URL tenant slug to the tenant an invitation link may enroll
+    /// in: [`Self::resolve_tenant_slug`]'s tenants and those reserved for
+    /// their invited first administrator. Only enrollment uses it.
+    ///
+    /// # Errors
+    /// As [`Self::resolve_tenant_slug`].
+    pub async fn resolve_enrollment_slug(
+        &self,
+        slug: &TenantSlug,
+    ) -> Result<Option<DataTenantId>, SqlError> {
+        let operator = self
+            .operator_pool()
+            .ok_or_else(|| SqlError::InsufficientPrivilege {
+                detail: "tenant slug resolution requires the platform operator pool".to_owned(),
+            })?;
+        crate::queries::platform::tenant_resolver::resolve_enrollment_by_slug(&operator, slug).await
+    }
+
     /// Resolve the tenant owning an unconsumed, unexpired login state.
     ///
     /// The common OIDC callback carries only the provider's `state`; it has no

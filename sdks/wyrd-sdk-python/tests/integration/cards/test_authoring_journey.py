@@ -36,7 +36,6 @@ from wyrd.verify import (
     AgentRunConfig,
     Artifact,
     ArtifactFile,
-    Audit,
     Binding,
     CardRef,
     Check,
@@ -48,7 +47,7 @@ from wyrd.verify import (
     InputSlot,
     Mcp,
     Model,
-    Operator,
+    Reaction,
     Requirement,
     Service,
     Step,
@@ -830,7 +829,7 @@ def test_definitions_register_all_kinds(cards: Cards) -> None:
 
     The spec-only kinds declare alone; a Service's Agent holds an inline
     original Prompt, registered as a Prompt Card the Agent references
-    exactly, and binds a Verifier run by a Trigger that pages an Operator.
+    exactly, and binds a Verifier run on a schedule that pages a webhook.
     """
     model = cards.declare(
         Model(
@@ -868,7 +867,6 @@ def test_definitions_register_all_kinds(cards: Cards) -> None:
             CardRef.model(model.root.name, model.root.version)
         ),
         Mcp("authored-mcp", transport="http", url="https://files.example/mcp"),
-        Audit("authored-audit", description="Quarterly review"),
         Artifact("authored-artifact", artifact_kind="document", content_type="application/pdf"),
     ):
         kinds |= wire_kinds(cards.declare(definition))
@@ -897,15 +895,8 @@ def test_definitions_register_all_kinds(cards: Cards) -> None:
             )
         ],
     )
-    binding = Binding(
-        checks, runs_on=Trigger("authored-trigger", kind="schedule", cron="0 0 * * *")
-    )
-    binding.add_on_failure(
-        Operator(
-            "authored-operator",
-            action={"kind": "http", "method": "post", "url": "https://hooks.example.com/release"},
-        )
-    )
+    binding = Binding(checks, runs_on=Trigger.schedule("0 0 * * *"))
+    binding.add_on_failure(Reaction.http("post", "https://hooks.example.com/release"))
     writer = Agent(
         "authored-agent",
         prompt=Prompt.openai_chat("gpt-4o", messages="Draft release notes for {{change}}."),
@@ -922,7 +913,7 @@ def test_definitions_register_all_kinds(cards: Cards) -> None:
     [prompt] = [each.card_ref for each in receipt.outcomes if each.card_ref.kind == CardKind.Prompt]
     assert persisted(cards, receipt, "authored-agent")["prompt"] == prompt.to_dict()
     every = {"Data", "Model", "Artifact", "Experiment", "Prompt", "Agent", "Mcp", "Service"}
-    assert kinds == every | {"Audit", "Verifier", "Trigger", "Operator"}
+    assert kinds == every | {"Verifier"}
 
 
 def test_local_artifacts_and_declaration_parity(

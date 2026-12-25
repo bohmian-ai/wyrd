@@ -2,7 +2,7 @@
  * Session-owned TanStack Query configuration owning freshness, inactive
  * retention, retry, and resource-refusal policy.
  */
-import { QueryCache, QueryClient, type Query } from '@tanstack/react-query';
+import { MutationCache, QueryCache, QueryClient, matchQuery, type Query, type QueryKey } from '@tanstack/react-query';
 import { isAbortError, isWithdrawn, SpaHttpError } from './problems';
 
 /** Exact freshness (`staleTime`) and inactive retention (`gcTime`) tiers. */
@@ -34,6 +34,14 @@ export function shouldRetryRead(failureCount: number, error: unknown): boolean {
   return true;
 }
 
+/**
+ * A read's answer while it still stands. A failed reread keeps the earlier data
+ * in the cache, but what it says may no longer be true, so it counts as unknown.
+ */
+export function currentData<T>(read: { readonly data: T | undefined; readonly isError: boolean }): T | undefined {
+  return read.isError ? undefined : read.data;
+}
+
 /** Exponential backoff with cap for transient read retries. */
 export function retryDelay(attemptIndex: number): number {
   return Math.min(250 * 2 ** attemptIndex, 2_000);
@@ -45,8 +53,8 @@ export function retryDelay(attemptIndex: number): number {
  *
  * The entry stays in its error state instead of being removed: an observed query
  * that disappears is rebuilt and refetched by its observer, which would be
- * refused again without end. Siblings, dependents of other resources, and the
- * session itself are untouched.
+ * refused again without end. Siblings and dependents are untouched unless they
+ * rest on the same permission ([`SessionQueryClientOptions.sharedPermissions`]).
  */
 function suppressRefusedResource(error: unknown, query: Query<unknown, unknown, unknown>): void {
   if (!isWithdrawn(error) || query.state.data === undefined) return;
@@ -55,8 +63,14 @@ function suppressRefusedResource(error: unknown, query: Query<unknown, unknown, 
 
 /** Options for [`createSessionQueryClient`]. */
 export interface SessionQueryClientOptions {
-  /** Invoked when a protected query fails with confirmed authentication expiry (`401`). */
+  /** Invoked when a protected query or mutation fails with confirmed authentication expiry (`401`). */
   readonly onUnauthenticated?: () => void;
+  /**
+   * Key prefixes whose reads all rest on one permission. A `403` on any of them
+   * withdraws the rest: their reads are cancelled and their answers dropped, on
+   * screen or not, so each must be authorized again before it shows anything.
+   */
+  readonly sharedPermissions?: readonly QueryKey[];
 }
 
 /**
@@ -64,13 +78,25 @@ export interface SessionQueryClientOptions {
  * Disables focus/reconnect probing; disposes entirely on identity change.
  */
 export function createSessionQueryClient(options: SessionQueryClientOptions = {}): QueryClient {
-  return new QueryClient({
-    queryCache: new QueryCache({
-      onError(error, query) {
-        suppressRefusedResource(error, query);
-        if (error instanceof SpaHttpError && error.kind === 'unauthenticated') {
-          options.onUnauthenticated?.();
+  const queryCache: QueryCache = new QueryCache({
+    onError(error, query) {
+      suppressRefusedResource(error, query);
+      if (error instanceof SpaHttpError && error.status === 403) {
+        for (const queryKey of options.sharedPermissions ?? []) {
+          if (!matchQuery({ queryKey }, query)) continue;
+          for (const sibling of queryCache.findAll({ queryKey })) if (sibling !== query) sibling.reset();
         }
+      }
+      if (error instanceof SpaHttpError && error.kind === 'unauthenticated') {
+        options.onUnauthenticated?.();
+      }
+    },
+  });
+  return new QueryClient({
+    queryCache,
+    mutationCache: new MutationCache({
+      onError(error) {
+        if (error instanceof SpaHttpError && error.kind === 'unauthenticated') options.onUnauthenticated?.();
       },
     }),
     defaultOptions: {

@@ -59,8 +59,8 @@ pub fn platform_credentials_router(state: PlatformState) -> OpenApiRouter<()> {
 /// logged, or traced, and no later read can recover it.
 ///
 /// # Errors
-/// Returns a stable Wyrd error when the caller is unauthorized, the principal
-/// does not exist, or the write fails.
+/// Returns a stable Wyrd error when the caller is a browser session or is
+/// unauthorized, the principal does not exist, or the write fails.
 #[utoipa::path(
     post,
     path = "/platform/admins/{principal_id}/credentials",
@@ -85,6 +85,7 @@ async fn issue_credential(
     principal_id: Result<Path<Uuid>, PathRejection>,
     Json(request): Json<IssuePlatformCredentialRequest>,
 ) -> Result<Json<IssuedCredential>, WyrdErrorResponse> {
+    caller.require_headless()?;
     let Path(principal_id) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
     let pool = operator(&state)?;
     // The handle must outlive the transaction it lends out.

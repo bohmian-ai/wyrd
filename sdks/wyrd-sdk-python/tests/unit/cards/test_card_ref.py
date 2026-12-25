@@ -64,13 +64,8 @@ def test_rejects_invalid_version() -> None:
         "Agent",
         "Verifier",
         "Service",
-        "Policy",
         "Mcp",
-        "Audit",
         "Artifact",
-        "Trigger",
-        "Operator",
-        "Source",
         "External",
     ],
 )
@@ -100,3 +95,9 @@ def test_has_no_space_attribute() -> None:
 
     assert not hasattr(ref, "space")
     assert "space" not in ref.to_dict()
+
+
+@pytest.mark.parametrize("kind", ["Trigger", "Operator", "Audit", "Policy", "Source"])
+def test_retired_kinds_are_refused(kind: str) -> None:
+    with pytest.raises(WyrdError):
+        CardRef(kind=kind, name="card-x", version="1.0.0")

@@ -849,15 +849,15 @@ async fn scribe_unbound_writer_card_attribution_journey() {
         ..ClientConfig::default()
     })
     .expect("the administrator's SDK client");
-    let trigger = wyrd_client::cards::Cards::connect_with(&client)
+    let verifier = wyrd_client::cards::Cards::connect_with(&client)
         .await
         .expect("handle connects")
         .declare_from_path(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../fixtures/cards/scheduled_drift_alerts_operator/daily.yaml"
+            "/../../../fixtures/cards/scheduled_drift_alerts_operator/latency-error-budget.yaml"
         ))
         .await
-        .expect("the Trigger registers");
+        .expect("the Verifier registers");
     let observed_uid = registry_card_uid(&server, &observed).await;
     append_correlated(
         &client,
@@ -879,7 +879,7 @@ async fn scribe_unbound_writer_card_attribution_journey() {
 
     for refused in [
         uuid::Uuid::now_v7().to_string(),
-        registry_card_uid(&server, &trigger.root).await,
+        registry_card_uid(&server, &verifier.root).await,
     ] {
         let refusal = append_correlated(&client, &table, &[(3, Some(refused.clone()))])
             .await

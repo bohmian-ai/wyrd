@@ -350,7 +350,7 @@ pub async fn take_platform_login_state(
 /// Delete the browser login state `state` that
 /// [`take_platform_login_state`] claimed, on the transaction that grants
 /// its session. Returns `false` when it is gone, because removing the
-/// connection deleted it.
+/// connection or [`cancel_platform_reauth`] deleted it.
 ///
 /// The deletion holds the row until the grant commits, so a concurrent
 /// connection removal either deleted it first or waits and then revokes the
@@ -371,6 +371,20 @@ pub async fn finish_platform_login_state_tx(
     .await
     .map(|done| done.rows_affected() == 1)
     .map_err(SqlError::from)
+}
+
+/// Delete every re-authentication login state browser session `session_id` has
+/// begun, claimed or not, so no provider return can finish it.
+///
+/// # Errors
+/// Returns [`SqlError::Query`] when the delete fails.
+pub async fn cancel_platform_reauth(pool: &OperatorPool, session_id: Uuid) -> Result<(), SqlError> {
+    sqlx::query("DELETE FROM platform.login_state WHERE session_id = $1")
+        .bind(session_id)
+        .execute(pool.pool())
+        .await
+        .map(|_| ())
+        .map_err(SqlError::from)
 }
 
 /// Delete every login-state row that has expired.

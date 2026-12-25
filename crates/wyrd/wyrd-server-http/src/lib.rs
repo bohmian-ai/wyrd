@@ -124,6 +124,22 @@ pub fn extract_required_idempotency_key(
         .map_err(WyrdErrorResponse::from)
 }
 
+/// The trimmed search text of a directory read; `None` when absent or blank.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for text over 128 characters.
+pub fn directory_search(q: Option<&str>) -> Result<Option<&str>, WyrdError> {
+    const MAX_CHARS: usize = 128;
+    let q = q.map(str::trim).filter(|q| !q.is_empty());
+    if q.is_some_and(|q| q.chars().count() > MAX_CHARS) {
+        return Err(WyrdError::Validation {
+            message: format!("q must be at most {MAX_CHARS} characters"),
+            details: serde_json::json!({ "field": "q" }),
+        });
+    }
+    Ok(q)
+}
+
 /// The bound of one redacted directory read that may be paged: every row when
 /// the caller names no `limit`, else at most `limit` rows plus the one that
 /// says whether another page exists.

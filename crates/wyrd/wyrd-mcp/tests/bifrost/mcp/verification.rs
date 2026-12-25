@@ -2185,7 +2185,7 @@ mod pg_tests {
     /// `passed` or `failed` outcome of the one assertion requirement; nothing
     /// is enqueued. The Service plans an evidence upload for a new digest,
     /// and direct execution of its bound drift Verifier is refused as
-    /// unsupported input. A reader and a caller holding only an unrelated `operators:invoke` are
+    /// unsupported input. A reader and a caller holding only an unrelated `destinations:invoke` are
     /// neither offered the write tools nor allowed `verification.execute`,
     /// and another tenant's administrator cannot resolve this tenant's Cards.
     ///
@@ -2265,7 +2265,7 @@ mod pg_tests {
         server
             .seed_role(
                 "mcp_operators_only",
-                &[Permission::card_read(), Permission::operator_invoke()],
+                &[Permission::card_read(), Permission::destinations_invoke()],
             )
             .await?;
         for (name, role) in [

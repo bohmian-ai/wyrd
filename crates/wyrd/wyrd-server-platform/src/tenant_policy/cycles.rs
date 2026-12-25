@@ -48,6 +48,11 @@ const PAYMENT_INTERVAL: Duration = Duration::from_hours(1);
 /// Interval between looks for corrections of an issued invoice.
 const CORRECTION_INTERVAL: Duration = Duration::from_hours(24);
 
+/// How long after the next cycle ends a measurement can still correct an
+/// invoice. Hourly usage is kept at least 13 months; past that, expired usage
+/// would read as an overcharge while an unpaid invoice is still followed.
+const CORRECTION_LIMIT: TimeDelta = TimeDelta::days(300);
+
 /// A stored cycle that breaks an invariant of its table.
 fn corrupt() -> WyrdError {
     WyrdError::Internal {
@@ -292,7 +297,8 @@ pub(super) fn term(row: &SubscriptionStatusRow) -> Result<Option<SubscriptionTer
 /// Later measurements never change it. An overcharge becomes a credit for
 /// exactly the difference, so a full reversal nets to zero. A shortfall is
 /// noticed for the next invoice only while that invoice's cycle still runs, and
-/// waived otherwise.
+/// waived otherwise. An unpaid invoice is followed until it is paid, however
+/// long ago corrections ended.
 ///
 /// # Errors
 /// Returns `Internal` when a stored cycle has no terms.
@@ -367,7 +373,7 @@ pub(super) fn settle(
     };
 
     let prior = |line: &&InvoiceLine| line.kind == InvoiceLineKind::PriorPeriod;
-    if !excess_withheld {
+    if !excess_withheld && now < next.ends_at + CORRECTION_LIMIT {
         let owed = sum(lines.iter().map(|line| &line.amount));
         let carried = next.invoice.iter().flat_map(|invoice| &invoice.lines);
         let billed = sum(invoice
@@ -403,7 +409,7 @@ pub(super) fn settle(
         || (renewal.plan.is_paid() && next.invoice.is_none());
     Ok(if unsent(cycle).next().is_some() {
         Some(RETRY_INTERVAL)
-    } else if !correctable {
+    } else if !correctable && !unpaid(cycle) {
         None
     } else if open(cycle).next().is_some() {
         Some(PAYMENT_INTERVAL)
@@ -432,6 +438,14 @@ fn documents(
 /// The identities of `cycle`'s documents the authority has not accepted yet.
 fn unsent(cycle: &SubscriptionCycleRow) -> impl Iterator<Item = Uuid> {
     documents(cycle).filter_map(|(id, receipt)| receipt.is_none().then_some(id))
+}
+
+/// Whether `cycle`'s invoice asks for money the authority has not collected.
+fn unpaid(cycle: &SubscriptionCycleRow) -> bool {
+    cycle.invoice.as_ref().is_some_and(|invoice| {
+        let paid = invoice.receipt.as_ref().and_then(|receipt| receipt.paid_at);
+        !invoice.subtotal.is_zero() && paid.is_none()
+    })
 }
 
 /// The identities of `cycle`'s documents the authority still has something to
@@ -592,5 +606,38 @@ mod tests {
         settle(&mut closed, None, Some(&next), hour(1600)).expect("settles");
         let credits: Vec<_> = closed.credits.iter().map(|c| c.amount.as_str()).collect();
         assert_eq!(credits, ["2"]);
+    }
+
+    /// An accepted invoice is asked about until it is paid, long after
+    /// corrections ended, and usage that has expired by then credits nothing.
+    ///
+    /// # Panics
+    /// Panics when an unpaid invoice is dropped, a paid one is still followed,
+    /// or expired usage is credited.
+    #[test]
+    fn an_unpaid_invoice_is_followed_after_corrections_end() {
+        let (mut closed, mut next, last) = (cycle(0), cycle(1), cycle(2));
+        measure(&mut closed, 2 * GIB, true);
+        settle(&mut closed, None, Some(&next), hour(744)).expect("settles");
+        settle(&mut next, Some(&closed), Some(&last), hour(1464)).expect("settles");
+        let accepted = |paid_at| {
+            Some(BillingReceipt {
+                provider_reference: "in_1".to_owned(),
+                tax: None,
+                total: None,
+                paid_at,
+            })
+        };
+        let years = hour(2 * 365 * 24);
+        for (at, excess) in [(hour(1500), 2 * GIB), (years, 0)] {
+            measure(&mut closed, excess, true);
+            closed.invoice.as_mut().expect("issued").receipt = accepted(None);
+            let again = settle(&mut closed, None, Some(&next), at).expect("settles");
+            assert_eq!(again, Some(PAYMENT_INTERVAL), "still unpaid");
+        }
+        closed.invoice.as_mut().expect("issued").receipt = accepted(Some(years));
+        let done = settle(&mut closed, None, Some(&next), years).expect("settles");
+        assert_eq!(done, None, "paid, and nothing left to correct");
+        assert!(closed.credits.is_empty(), "expired usage is no overcharge");
     }
 }

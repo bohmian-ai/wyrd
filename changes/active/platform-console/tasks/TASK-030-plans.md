@@ -114,4 +114,6 @@ Run on the committed tree. Clippy used `WYRD_REQUIRE_SPA=1`.
 | `mise run fmt:check` | pass |
 | `uv run python scripts/check_tenant_isolation.py` | pass |
 
+An accepted but unpaid invoice stopped being asked about once its correction window closed. It is now followed until paid, and usage old enough to have expired no longer corrects it. After that change only what it affects was rerun: `cargo nextest run --locked -p wyrd-server-platform --lib -E 'test(tenant_policy::cycles)'` 3 of 3 (new: `an_unpaid_invoice_is_followed_after_corrections_end`), `mise run dev:journey -- server_platform 'test(platform_admin_e2e::tenant_policy::subscription)'` 12 of 12, and clippy on `wyrd-server-platform`, `fmt:check` and tenant isolation, all pass.
+
 `mise run dev:journey -- scribe 'test(ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_outage)'` passed 1 of 1 on `1ed5d4e862` and was not rerun; nothing it covers changed since.

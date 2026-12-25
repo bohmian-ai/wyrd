@@ -1426,6 +1426,7 @@ async fn public_result_table_writes_are_refused_for_every_principal() {
         "bifrost.verification.execution_events",
         "bifrost.verification.evidence",
         "bifrost.verification.approvals",
+        "bifrost.verification.deliveries",
         "bifrost.metrics.series",
         "bifrost.github.pull_request_reviews",
     ] {

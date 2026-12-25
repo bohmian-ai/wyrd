@@ -9,9 +9,11 @@
 //! `bifrost.verification.evidence` holds published deferred evidence before
 //! and while the executions that consume it run, and
 //! `bifrost.verification.approvals` the human decisions their approval
-//! steps wait on.
+//! steps wait on. `bifrost.verification.deliveries` holds each settled attempt
+//! to send a failed execution's reactions.
 
 mod approvals;
+mod deliveries;
 mod evidence;
 mod execution_events;
 mod execution_inputs;
@@ -19,6 +21,7 @@ mod execution_outputs;
 mod results;
 
 pub use approvals::{ApprovalsTable, REASON};
+pub use deliveries::DeliveriesTable;
 pub use evidence::{EVIDENCE, EvidenceTable};
 pub use execution_events::{ExecutionEventsTable, VALUE};
 pub use execution_inputs::{ACTIVATION, ExecutionInputsTable, INPUTS};

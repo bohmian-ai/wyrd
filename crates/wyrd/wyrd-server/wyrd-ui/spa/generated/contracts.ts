@@ -3618,6 +3618,38 @@ export interface DeclaredChart {
 }
 
 /**
+ * How one settled delivery attempt left its dispatch.
+ */
+export type DeliveryOutcome = "delivered" | "retrying" | "failed";
+
+/**
+ * The destination target a dispatch froze when its execution settled. Every
+ * attempt sends to it, whatever the destination says now.
+ */
+export interface DeliveryTarget {
+  /**
+   * Connection, routing, and message template at dispatch.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * The destination it came from, which may since have changed.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * Whether the template is the destination's or the binding's.
+   */
+  readonly message_source: MessageSource;
+  /**
+   * Its name.
+   */
+  readonly name: DestinationName;
+  /**
+   * Its revision at dispatch.
+   */
+  readonly revision: number;
+}
+
+/**
  * A step's dependencies beyond the ones its references imply.
  *
  * The list form orders the step after every listed step whatever its
@@ -3646,6 +3678,79 @@ export interface DependsOnAnySucceeded {
  * or one of its exact models.
  */
 export type DeploymentAccess = "open" | "granted";
+
+/**
+ * One recorded outcome of a dispatch: one reaction of one execution, to its
+ * failure or to a changed group verdict.
+ */
+export interface DestinationDelivery {
+  /**
+   * Attempts charged when the outcome was recorded; `0` when the deadline
+   * passed before the first.
+   */
+  readonly attempt: number;
+  /**
+   * The binding that declared the reaction.
+   */
+  readonly binding_id: BindingId;
+  /**
+   * The dispatch, shared by all its attempts.
+   */
+  readonly dispatch_id: OperatorDispatchId;
+  /**
+   * The execution reacted to.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * When a `retrying` dispatch becomes eligible again.
+   */
+  readonly next_attempt_at: string | null;
+  /**
+   * When the outcome was recorded.
+   */
+  readonly occurred_at: string;
+  /**
+   * How the attempt left the dispatch.
+   */
+  readonly outcome: DeliveryOutcome;
+  /**
+   * Stable reason of a `retrying` or `failed` outcome, such as
+   * `provider_transient`; never provider response content.
+   */
+  readonly reason: string | null;
+  /**
+   * Exact verified Card as `Kind/name@version`.
+   */
+  readonly subject_ref: string;
+  /**
+   * The frozen target; `null` for an HTTP reaction.
+   */
+  readonly target: DeliveryTarget | null;
+  /**
+   * Exact Verifier Card UID.
+   */
+  readonly verifier_card_uid: CardUid;
+  /**
+   * Exact Verifier as `Kind/name@version`.
+   */
+  readonly verifier_ref: string;
+}
+
+/**
+ * One dispatch: its recorded attempts and the other reactions of its
+ * execution.
+ */
+export interface DestinationDeliveryDetail {
+  /**
+   * Every recorded outcome of the dispatch, newest first; never empty.
+   */
+  readonly attempts: readonly DestinationDelivery[];
+  /**
+   * The latest outcome of each other dispatch of the same execution. One
+   * the caller may not read is absent, and nothing says so.
+   */
+  readonly siblings: readonly DestinationDelivery[];
+}
 
 /**
  * Durable identity of one tenant notification destination.
@@ -3690,6 +3795,21 @@ export interface DestinationQuery {
 }
 
 /**
+ * One authored reaction of a Card version's bindings that sends to the
+ * destination. Each one keeps the destination from being removed.
+ */
+export interface DestinationReference {
+  /**
+   * The exact Card version whose bindings declare it, with its UID.
+   */
+  readonly card_ref: CardRef;
+  /**
+   * Whether it sends the destination's message or the binding's own.
+   */
+  readonly message_source: MessageSource;
+}
+
+/**
  * Durable identity of one notification destination test send.
  *
  * The server mints it before sending; it is the PagerDuty dedup key of
@@ -3701,6 +3821,32 @@ export type DestinationTestId = string;
  * What is known about one test send.
  */
 export type DestinationTestOutcome = "accepted" | "failed" | "unknown";
+
+/**
+ * One recorded test send.
+ */
+export interface DestinationTestRecord {
+  /**
+   * The connection it was sent through.
+   */
+  readonly connection: string;
+  /**
+   * The saved destination it named; `null` for a draft that edits none.
+   */
+  readonly destination_id: DestinationId | null;
+  /**
+   * Whether the target sent to was unsaved.
+   */
+  readonly draft: boolean;
+  /**
+   * What the provider answered.
+   */
+  readonly result: DestinationTestResult;
+  /**
+   * The Slack channel ID or PagerDuty route it was sent to.
+   */
+  readonly routing: string;
+}
 
 /**
  * `POST /v1/tenants/{tenantKey}/destination-tests` body: the target one
@@ -7511,6 +7657,35 @@ export interface JsonlMeta {
 export type LabelValue = string;
 
 /**
+ * `POST /v1/tenants/{tenantKey}/destination-deliveries/latest` body.
+ */
+export interface LatestDeliveriesRequest {
+  /**
+   * The destinations to read, 1 to 200.
+   */
+  readonly destination_ids: readonly DestinationId[];
+  /**
+   * Oldest outcome considered, inclusive.
+   */
+  readonly from: string;
+  /**
+   * Newest outcome considered, exclusive.
+   */
+  readonly to: string;
+}
+
+/**
+ * The newest readable outcome of each requested destination. A destination
+ * with none in the range, or none the caller may read, is absent.
+ */
+export interface LatestDeliveriesResponse {
+  /**
+   * At most one outcome per destination.
+   */
+  readonly deliveries: readonly DestinationDelivery[];
+}
+
+/**
  * A policy judging one selected question: a member of an [`AllTransform`].
  */
 export type LeafTransform = LeafTransformChoice | LeafTransformProbability | LeafTransformScore;
@@ -8222,6 +8397,11 @@ export interface MediaSourceUrl {
    */
   readonly url: string;
 }
+
+/**
+ * Whose message a dispatch froze.
+ */
+export type MessageSource = "destination" | "binding";
 
 /**
  * Card metadata common to every kind.
@@ -16172,6 +16352,119 @@ export interface ScopedRoleAssignment {
    * Objects the role's operations reach.
    */
   readonly scope: PermissionScope;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-deliveries/search` body.
+ */
+export interface SearchDeliveriesRequest {
+  /**
+   * `next_cursor` of the previous page of the same selection.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Only this destination's dispatches.
+   */
+  readonly destination_id?: DestinationId | null;
+  /**
+   * Oldest outcome considered, inclusive.
+   */
+  readonly from: string;
+  /**
+   * Page size between 1 and 50; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Only dispatches whose latest outcome is this one.
+   */
+  readonly outcome?: DeliveryOutcome | null;
+  /**
+   * Newest outcome considered, exclusive.
+   */
+  readonly to: string;
+}
+
+/**
+ * One page of dispatches, each at its latest outcome, newest first.
+ */
+export interface SearchDeliveriesResponse {
+  /**
+   * Dispatches the caller may read.
+   */
+  readonly items: readonly DestinationDelivery[];
+  /**
+   * `cursor` of the next page; `null` on the last.
+   */
+  readonly next_cursor: string | null;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-references/search` body.
+ */
+export interface SearchDestinationReferencesRequest {
+  /**
+   * `next_cursor` of the previous page for the same destination.
+   */
+  readonly cursor?: string | null;
+  /**
+   * The destination whose references are read.
+   */
+  readonly destination_id: DestinationId;
+}
+
+/**
+ * One page of at most 50 references, the newest Card version first.
+ */
+export interface SearchDestinationReferencesResponse {
+  /**
+   * References of Cards the caller may read. Others are absent, and
+   * nothing says so.
+   */
+  readonly items: readonly DestinationReference[];
+  /**
+   * `cursor` of the next page; `null` on the last.
+   */
+  readonly next_cursor: string | null;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-tests/search` body.
+ */
+export interface SearchDestinationTestsRequest {
+  /**
+   * `next_cursor` of the previous page of the same selection.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Only tests naming this destination.
+   */
+  readonly destination_id?: DestinationId | null;
+  /**
+   * Oldest test considered, inclusive.
+   */
+  readonly from: string;
+  /**
+   * Page size between 1 and 50; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Newest test considered, exclusive.
+   */
+  readonly to: string;
+}
+
+/**
+ * One page of test sends, newest first.
+ */
+export interface SearchDestinationTestsResponse {
+  /**
+   * Tests the caller may read.
+   */
+  readonly items: readonly DestinationTestRecord[];
+  /**
+   * `cursor` of the next page; `null` on the last.
+   */
+  readonly next_cursor: string | null;
 }
 
 /**

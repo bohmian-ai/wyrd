@@ -77,8 +77,11 @@ use wyrd_spec::card::service::{
 use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
 use wyrd_spec::destination::{
-    CreateDestinationRequest, DestinationPage, DestinationQuery, DestinationTestRequest,
-    DestinationTestResult, UpdateDestinationRequest,
+    CreateDestinationRequest, DestinationDeliveryDetail, DestinationPage, DestinationQuery,
+    DestinationTestRequest, DestinationTestResult, LatestDeliveriesRequest,
+    LatestDeliveriesResponse, SearchDeliveriesRequest, SearchDeliveriesResponse,
+    SearchDestinationReferencesRequest, SearchDestinationReferencesResponse,
+    SearchDestinationTestsRequest, SearchDestinationTestsResponse, UpdateDestinationRequest,
 };
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
@@ -731,6 +734,15 @@ fn contracts() -> Value {
         (DestinationPage, Spa, Output),
         (DestinationTestRequest, Spa, Input),
         (DestinationTestResult, Spa, Output),
+        (LatestDeliveriesRequest, Spa, Input),
+        (LatestDeliveriesResponse, Spa, Output),
+        (SearchDeliveriesRequest, Spa, Input),
+        (SearchDeliveriesResponse, Spa, Output),
+        (DestinationDeliveryDetail, Spa, Output),
+        (SearchDestinationReferencesRequest, Spa, Input),
+        (SearchDestinationReferencesResponse, Spa, Output),
+        (SearchDestinationTestsRequest, Spa, Input),
+        (SearchDestinationTestsResponse, Spa, Output),
         (GithubConnectResponse, Both, Output),
         (GithubConnectionView, Both, Output),
         (GithubPullRequestReviewRequest, Sdk, Output),

@@ -13,6 +13,7 @@ pub use wyrd_spec::auth::{
     GatewayAccess, Permission, PermissionParseError, PermissionScope, PermissionScopeError,
     PermissionSet, Resource, UnrepresentableIntersection,
 };
+use wyrd_spec::ids::DestinationId;
 
 /// The authority one request holds: the account's current grants, bounded by
 /// every mandatory restriction layer.
@@ -133,6 +134,32 @@ impl EffectivePermissions {
         resource: &Resource,
         action: &Action,
     ) -> Option<Vec<CardPermissionScope>> {
+        self.objects(resource, action, |scope| match scope {
+            PermissionScope::Card(scope) => Some(scope.clone()),
+            _ => None,
+        })
+    }
+
+    /// The notification destinations `action` reaches: `None` when it reaches
+    /// every destination, otherwise exactly the granted ones, empty when
+    /// none. A list filters by this before paging.
+    #[must_use]
+    pub fn destination_objects(&self, action: &Action) -> Option<Vec<DestinationId>> {
+        self.objects(&Resource::Destinations, action, |scope| match scope {
+            PermissionScope::Destination(destination) => Some(*destination),
+            _ => None,
+        })
+    }
+
+    /// The objects `pick` finds in the scopes of `action` on `resource`:
+    /// `None` when the operation reaches every object. Authority that has no
+    /// single-set form reaches nothing.
+    fn objects<T>(
+        &self,
+        resource: &Resource,
+        action: &Action,
+        pick: impl Fn(&PermissionScope) -> Option<T>,
+    ) -> Option<Vec<T>> {
         let every = Permission {
             resource: resource.clone(),
             action: action.clone(),
@@ -149,10 +176,7 @@ impl EffectivePermissions {
                 .filter(|granted| {
                     granted.resource.covers(resource) && granted.action.covers(action)
                 })
-                .filter_map(|granted| match &granted.scope {
-                    PermissionScope::Card(scope) => Some(scope.clone()),
-                    _ => None,
-                })
+                .filter_map(|granted| pick(&granted.scope))
                 .collect(),
         )
     }
@@ -304,6 +328,20 @@ mod tests {
         assert_eq!(
             objects(vec![Permission::card_write()]).card_objects(&Resource::Cards, &Action::Read),
             Some(Vec::new())
+        );
+        assert_eq!(
+            objects(vec![Permission::destinations_read()]).destination_objects(&Action::Read),
+            None
+        );
+        let destination = wyrd_spec::ids::DestinationId::new_v7();
+        assert_eq!(
+            objects(vec![
+                Permission::destination(destination, Action::Read),
+                Permission::destinations_write(),
+            ])
+            .destination_objects(&Action::Read),
+            Some(vec![destination]),
+            "another operation's grant adds no destination"
         );
         let narrowed = family.restricted_by(Arc::new(
             [Permission::card_read().at(payments_v1())]

@@ -5,13 +5,19 @@
 //! through it. No contract here carries a credential. A test send names an
 //! unchanged saved destination or carries a draft target, sends one fixed
 //! synthetic message, and reports only what the provider answered.
+//! Delivery and test history carry identities, frozen non-secret targets, and
+//! stable reasons, never a rendered message or provider response.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::card::operator::NotifyChannel;
-use crate::ids::{DestinationId, DestinationName, DestinationTestId};
+use crate::ids::{
+    BindingId, CardUid, DestinationId, DestinationName, DestinationTestId, ExecutionId,
+    OperatorDispatchId,
+};
 use crate::operator_connection::{OperatorConnectionStatus, OperatorProvider};
+use crate::reference::CardRef;
 
 /// `POST /v1/tenants/{tenantKey}/destinations` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -160,4 +166,275 @@ pub struct DestinationTestResult {
     pub reason: Option<String>,
     /// When the outcome was known.
     pub tested_at: DateTime<Utc>,
+}
+
+/// Most destinations one latest-outcome read may name, a full destination page.
+pub const LATEST_DELIVERIES_MAX: usize = 200;
+
+/// Most rows one page of delivery or test history holds.
+pub const DELIVERY_PAGE_MAX: u32 = 50;
+
+/// How one settled delivery attempt left its dispatch.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum DeliveryOutcome {
+    /// The provider accepted the message; for PagerDuty that does not prove an
+    /// incident or page was created.
+    Delivered,
+    /// The attempt failed and another is scheduled automatically.
+    Retrying,
+    /// The dispatch failed and is never attempted again.
+    Failed,
+}
+
+/// Whose message a dispatch froze.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MessageSource {
+    /// The destination's default message.
+    Destination,
+    /// The binding's own message.
+    Binding,
+}
+
+/// The destination target a dispatch froze when its execution settled. Every
+/// attempt sends to it, whatever the destination says now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryTarget {
+    /// The destination it came from, which may since have changed.
+    pub destination_id: DestinationId,
+    /// Its name.
+    pub name: DestinationName,
+    /// Its revision at dispatch.
+    pub revision: i64,
+    /// Connection, routing, and message template at dispatch.
+    pub channel: NotifyChannel,
+    /// Whether the template is the destination's or the binding's.
+    pub message_source: MessageSource,
+}
+
+/// One recorded outcome of a dispatch: one reaction of one execution, to its
+/// failure or to a changed group verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DestinationDelivery {
+    /// The dispatch, shared by all its attempts.
+    pub dispatch_id: OperatorDispatchId,
+    /// The execution reacted to.
+    pub execution_id: ExecutionId,
+    /// The binding that declared the reaction.
+    pub binding_id: BindingId,
+    /// Exact Verifier Card UID.
+    pub verifier_card_uid: CardUid,
+    /// Exact Verifier as `Kind/name@version`.
+    pub verifier_ref: String,
+    /// Exact verified Card as `Kind/name@version`.
+    pub subject_ref: String,
+    /// The frozen target; `null` for an HTTP reaction.
+    #[serde(default)]
+    pub target: Option<DeliveryTarget>,
+    /// Attempts charged when the outcome was recorded; `0` when the deadline
+    /// passed before the first.
+    pub attempt: u32,
+    /// How the attempt left the dispatch.
+    pub outcome: DeliveryOutcome,
+    /// Stable reason of a `retrying` or `failed` outcome, such as
+    /// `provider_transient`; never provider response content.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// When a `retrying` dispatch becomes eligible again.
+    #[serde(default)]
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    /// When the outcome was recorded.
+    pub occurred_at: DateTime<Utc>,
+}
+
+/// `POST /v1/tenants/{tenantKey}/destination-deliveries/latest` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LatestDeliveriesRequest {
+    /// The destinations to read, 1 to 200.
+    #[schemars(length(min = 1, max = 200))]
+    pub destination_ids: Vec<DestinationId>,
+    /// Oldest outcome considered, inclusive.
+    pub from: DateTime<Utc>,
+    /// Newest outcome considered, exclusive.
+    pub to: DateTime<Utc>,
+}
+
+/// The newest readable outcome of each requested destination. A destination
+/// with none in the range, or none the caller may read, is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LatestDeliveriesResponse {
+    /// At most one outcome per destination.
+    pub deliveries: Vec<DestinationDelivery>,
+}
+
+/// `POST /v1/tenants/{tenantKey}/destination-deliveries/search` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SearchDeliveriesRequest {
+    /// Only this destination's dispatches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_id: Option<DestinationId>,
+    /// Only dispatches whose latest outcome is this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<DeliveryOutcome>,
+    /// Oldest outcome considered, inclusive.
+    pub from: DateTime<Utc>,
+    /// Newest outcome considered, exclusive.
+    pub to: DateTime<Utc>,
+    /// Page size between 1 and 50; 50 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<u32>,
+    /// `next_cursor` of the previous page of the same selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One page of dispatches, each at its latest outcome, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SearchDeliveriesResponse {
+    /// Dispatches the caller may read.
+    pub items: Vec<DestinationDelivery>,
+    /// `cursor` of the next page; `null` on the last.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// One dispatch: its recorded attempts and the other reactions of its
+/// execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DestinationDeliveryDetail {
+    /// Every recorded outcome of the dispatch, newest first; never empty.
+    pub attempts: Vec<DestinationDelivery>,
+    /// The latest outcome of each other dispatch of the same execution. One
+    /// the caller may not read is absent, and nothing says so.
+    pub siblings: Vec<DestinationDelivery>,
+}
+
+/// `POST /v1/tenants/{tenantKey}/destination-references/search` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SearchDestinationReferencesRequest {
+    /// The destination whose references are read.
+    pub destination_id: DestinationId,
+    /// `next_cursor` of the previous page for the same destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One authored reaction of a Card version's bindings that sends to the
+/// destination. Each one keeps the destination from being removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DestinationReference {
+    /// The exact Card version whose bindings declare it, with its UID.
+    pub card_ref: CardRef,
+    /// Whether it sends the destination's message or the binding's own.
+    pub message_source: MessageSource,
+}
+
+/// One page of at most 50 references, the newest Card version first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SearchDestinationReferencesResponse {
+    /// References of Cards the caller may read. Others are absent, and
+    /// nothing says so.
+    pub items: Vec<DestinationReference>,
+    /// `cursor` of the next page; `null` on the last.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// `POST /v1/tenants/{tenantKey}/destination-tests/search` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SearchDestinationTestsRequest {
+    /// Only tests naming this destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_id: Option<DestinationId>,
+    /// Oldest test considered, inclusive.
+    pub from: DateTime<Utc>,
+    /// Newest test considered, exclusive.
+    pub to: DateTime<Utc>,
+    /// Page size between 1 and 50; 50 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<u32>,
+    /// `next_cursor` of the previous page of the same selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One recorded test send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DestinationTestRecord {
+    /// The saved destination it named; `null` for a draft that edits none.
+    #[serde(default)]
+    pub destination_id: Option<DestinationId>,
+    /// Whether the target sent to was unsaved.
+    pub draft: bool,
+    /// The connection it was sent through.
+    pub connection: String,
+    /// The Slack channel ID or PagerDuty route it was sent to.
+    pub routing: String,
+    /// What the provider answered.
+    pub result: DestinationTestResult,
+}
+
+/// One page of test sends, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SearchDestinationTestsResponse {
+    /// Tests the caller may read.
+    pub items: Vec<DestinationTestRecord>,
+    /// `cursor` of the next page; `null` on the last.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }

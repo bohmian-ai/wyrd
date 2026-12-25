@@ -276,3 +276,20 @@ with zero added or moved production hot-path waits. Merged cleanly with
 `818dedbe5f` and reverified `ui:check`, `ui:build:spa`, `fmt:check`, and clippy
 on `wyrd-testing`. Evidence is recorded in
 [TASK-025-overview.md](tasks/TASK-025-overview.md).
+
+## TASK-017 · Delivery history
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `5ac7934d86` (base `ee9979aaa6`, Round-1 `a7008cf66c`,
+Round-2 `d2ed2d6d62`) after closing all five Round-1 findings, all three proof
+gaps, and Round-2 F2 (post-commit exhaustion recording verified against
+rollback + competing settlement, `STORE-1` PR `#285` migration
+`20261210100000_destination_references_index.sql` + `LATERAL ... LIMIT 1`
+eliminating PostgreSQL `Sort` for both unrestricted and scoped reference reads,
+off-page current destination resolution beyond row 50, accurate binding message
+labels, test-history cache invalidation, and `VIS-1` / `AC-1` Playwright visual
+inspection across 44 light/dark screenshots). Merged cleanly with `8fda0220e7`
+and reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
+`check:tenant-isolation`, clippy on touched crates,
+`migrations_apply_and_are_idempotent`, and `pg_openapi_contract`. Evidence is
+recorded in [TASK-017-delivery-history.md](tasks/TASK-017-delivery-history.md).

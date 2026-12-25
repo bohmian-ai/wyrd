@@ -74,6 +74,20 @@ export type ReviewsFixture = {
   readonly newer: string;
 };
 
+/**
+ * Notifications sent on their own server: one page of HTTP requests, then one
+ * execution that notified three destinations, of which two wait to retry.
+ */
+export type DeliveriesFixture = {
+  readonly server: string;
+  readonly tenantKey: string;
+  readonly adminKey: string;
+  /** Sends every waiting retry on another runtime, and answers once each is settled. */
+  readonly retryUrl: string;
+  /** HTTP requests the older execution sent. */
+  readonly earlier: number;
+};
+
 export type BoardFixture = {
   readonly origin: string;
   readonly server: string;
@@ -92,6 +106,8 @@ export type BoardFixture = {
   readonly ingress?: Readonly<Record<string, number>>;
   /** Seeded only when a review journey is selected. */
   readonly reviews?: ReviewsFixture;
+  /** Seeded only when a delivery journey is selected. */
+  readonly deliveries?: DeliveriesFixture;
 };
 
 export function loadFixture(): BoardFixture {
@@ -117,6 +133,16 @@ export function reviewsFixture(): { readonly fixture: BoardFixture; readonly rev
   const { server, tenantKey: key, adminKey } = reviews;
   const [first, ...rest] = board.tenants;
   return { reviews, fixture: { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] } };
+}
+
+/** The sent notifications, and this fixture pointed at the server that sent them. */
+export function deliveriesFixture(): { readonly fixture: BoardFixture; readonly deliveries: DeliveriesFixture } {
+  const board = loadFixture();
+  const { deliveries } = board;
+  if (!deliveries) throw new Error('WYRD_UI_BOARD.deliveries was not seeded by the launcher');
+  const { server, tenantKey: key, adminKey } = deliveries;
+  const [first, ...rest] = board.tenants;
+  return { deliveries, fixture: { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] } };
 }
 
 /** A name no other journey on the shared server uses. */

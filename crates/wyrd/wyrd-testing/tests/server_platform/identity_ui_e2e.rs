@@ -72,6 +72,9 @@ const NOTIFICATIONS_CASE: &str =
 /// The Chromium case whose exact-grant sends [`verify_notifications`] checks.
 const NOTIFICATION_GRANTS_CASE: &str =
     "Notifications tests need exactly their own grants, with or without reading destinations";
+/// The Chromium case whose retries `BoardDeliveries::verify_retry` checks.
+const DELIVERY_RETRY_CASE: &str =
+    "Deliveries retry the target they froze and stop at a disabled destination";
 /// The password of each board/account tenant's local User, `<service>-human`.
 const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
 /// The password of the usage workspace's local Users.
@@ -150,6 +153,7 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Getting started published files and return",
     "Getting started holds the approved study and works by keyboard",
     "Registry exact Card links and version bindings",
+    "Registry edits one binding and keeps its sibling and prior version",
     "Registry file previews and downloads",
     "Registry Service charts and scoped Verify",
     "Gateway overview frozen window and independent sections",
@@ -165,6 +169,8 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Reviews open from Verify and an execution at the admitting set",
     "Reviews deny a Repository outside the reader's scope",
     "Reviews follow a newer review under another policy version",
+    "Deliveries page outcomes, keep tests apart and hide unreadable rows",
+    DELIVERY_RETRY_CASE,
     "Settings Overview matches the pages that own its figures",
     "Settings Overview reads once and refuses each section alone",
 ];
@@ -2952,7 +2958,22 @@ async fn board_ui_journey() {
         } else {
             None
         };
+        let deliveries = if selected_board
+            .iter()
+            .any(|case| case.starts_with("Deliveries "))
+        {
+            let deliveries = Box::pin(super::board_deliveries::BoardDeliveries::start()).await;
+            board_fixture["deliveries"] = deliveries.fixture().clone();
+            Some(deliveries)
+        } else {
+            None
+        };
         let mut origins = vec![account_origin.as_str()];
+        origins.extend(
+            deliveries
+                .as_ref()
+                .map(super::board_deliveries::BoardDeliveries::origin),
+        );
         origins.extend(
             reviews
                 .as_ref()
@@ -2970,6 +2991,12 @@ async fn board_ui_journey() {
         .await;
         if let Some(reviews) = reviews {
             reviews.shutdown().await;
+        }
+        if let Some(deliveries) = deliveries {
+            if outcome.is_ok() && selected_board.contains(&DELIVERY_RETRY_CASE) {
+                deliveries.verify_retry().await;
+            }
+            deliveries.shutdown().await;
         }
         outcome
     };

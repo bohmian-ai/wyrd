@@ -25,6 +25,8 @@ import type {
   CurrentUserProfile,
   DashboardDefinition,
   DashboardExecution,
+  DestinationDeliveryDetail,
+  DestinationId,
   DestinationPage,
   DestinationView,
   DiscoveryPage,
@@ -53,6 +55,7 @@ import type {
   HumanConnectionsResponse,
   InvocationPage,
   IssuedCredential,
+  LatestDeliveriesResponse,
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
@@ -114,6 +117,9 @@ import type {
   RunTable,
   RunTablePage,
   RunTablePreview,
+  SearchDeliveriesRequest,
+  SearchDestinationReferencesResponse,
+  SearchDestinationTestsRequest,
   SearchPullRequestReviewsRequest,
   SearchPullRequestReviewsResponse,
   SignupProofResponse,
@@ -159,6 +165,7 @@ import {
   getCardInventory,
   getCurrentUserProfile,
   getDefaultRetention,
+  getDelivery,
   getExecutionDetails,
   getExecutionDrift,
   getExecutionFeedback,
@@ -204,12 +211,16 @@ import {
   listTableExpirations,
   listTrustedIssuers,
   postCreateUserCredential,
+  postDeliverySearch,
+  postDestinationReferenceSearch,
+  postDestinationTestSearch,
   postExecuteAnalytics,
   postExecuteDashboard,
   postExecuteDashboardDefinition,
   postGatewayUsageModels,
   postGatewayUsageSummary,
   postHomeServices,
+  postLatestDeliveries,
   postObserveAttributeKeys,
   postObserveValues,
   postObserveLogDetail,
@@ -331,6 +342,13 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'destinations', 'page', after ?? ''] as const,
   destination: (tenantKey: string, viewerId: string, id: string) =>
     ['tenant', tenantKey, viewerId, 'destinations', 'one', id] as const,
+  destinationReferences: (tenantKey: string, viewerId: string, id: string) =>
+    ['tenant', tenantKey, viewerId, 'destinations', 'references', id] as const,
+  /** What was sent through destinations: latest outcomes, history pages, one delivery, or test sends. */
+  deliveries: (tenantKey: string, viewerId: string, read: 'latest' | 'history' | 'one' | 'tests', selection: unknown) =>
+    ['tenant', tenantKey, viewerId, 'deliveries', read, selection] as const,
+  /** Every cached page of test sends. */
+  testSendsPrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'deliveries', 'tests'] as const,
   /** Every cached page of table expirations. */
   tableExpirationsPrefix: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'expiration', 'tables'] as const,
@@ -726,6 +744,86 @@ export function destinationQueryOptions(tenantKey: string, viewerId: string, id:
     queryKey: queryKeys.destination(tenantKey, viewerId, id),
     queryFn: ({ signal }): Promise<DestinationView> => getDestination(tenantKey, id, signal),
     ...CACHE_TIERS.settings,
+  });
+}
+
+/** The Card versions whose bindings send to one destination, newest first, one server page at a time. */
+export function destinationReferencesQueryOptions(tenantKey: string, viewerId: string, id: DestinationId) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.destinationReferences(tenantKey, viewerId, id),
+    queryFn: ({ pageParam, signal }): Promise<SearchDestinationReferencesResponse> =>
+      postDestinationReferenceSearch(tenantKey, { destination_id: id, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** Days of notification history read unless a viewer chooses otherwise. */
+export const DELIVERY_DAYS = 30;
+
+/** The last `days` days, as a history read selects them. */
+function lastDays(days: number): { from: string; to: string } {
+  const now = Date.now();
+  return { from: new Date(now - days * 86_400_000).toISOString(), to: new Date(now).toISOString() };
+}
+
+/** Continues a history page within the range its first page read. */
+type HistoryPosition = { readonly from: string; readonly to: string; readonly cursor: string } | undefined;
+
+/** The newest outcome of each of `destinations`, in one read. */
+export function latestDeliveriesQueryOptions(tenantKey: string, viewerId: string, destinations: readonly DestinationId[]) {
+  return queryOptions({
+    queryKey: queryKeys.deliveries(tenantKey, viewerId, 'latest', destinations),
+    queryFn: ({ signal }): Promise<LatestDeliveriesResponse> =>
+      postLatestDeliveries(tenantKey, { destination_ids: destinations, ...lastDays(DELIVERY_DAYS) }, signal),
+    enabled: destinations.length > 0,
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** Dispatches at their latest outcome, newest first, one server page at a time. */
+export function deliveryHistoryQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  { days, ...selection }: Pick<SearchDeliveriesRequest, 'destination_id' | 'outcome'> & { readonly days: number },
+) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.deliveries(tenantKey, viewerId, 'history', { days, ...selection }),
+    queryFn: async ({ pageParam, signal }) => {
+      const range = pageParam ?? lastDays(days);
+      return { ...(await postDeliverySearch(tenantKey, { ...selection, ...range }, signal)), from: range.from, to: range.to };
+    },
+    initialPageParam: undefined as HistoryPosition,
+    getNextPageParam: ({ next_cursor: cursor, from, to }): HistoryPosition => (cursor ? { from, to, cursor } : undefined),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** One dispatch's attempts and the other reactions of its execution. */
+export function deliveryQueryOptions(tenantKey: string, viewerId: string, id: string) {
+  return queryOptions({
+    queryKey: queryKeys.deliveries(tenantKey, viewerId, 'one', id),
+    queryFn: ({ signal }): Promise<DestinationDeliveryDetail> => getDelivery(tenantKey, id, signal),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** Recorded test sends, newest first, one server page at a time. */
+export function destinationTestsQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  { days, ...selection }: Pick<SearchDestinationTestsRequest, 'destination_id'> & { readonly days: number },
+) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.deliveries(tenantKey, viewerId, 'tests', { days, ...selection }),
+    queryFn: async ({ pageParam, signal }) => {
+      const range = pageParam ?? lastDays(days);
+      return { ...(await postDestinationTestSearch(tenantKey, { ...selection, ...range }, signal)), from: range.from, to: range.to };
+    },
+    initialPageParam: undefined as HistoryPosition,
+    getNextPageParam: ({ next_cursor: cursor, from, to }): HistoryPosition => (cursor ? { from, to, cursor } : undefined),
+    ...CACHE_TIERS.progress,
   });
 }
 

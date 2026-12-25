@@ -146,6 +146,7 @@ function canonicalSearch(parse: (search: RawSearch) => SearchResult<object>) {
 }
 
 /** A search value kept only when it is nonempty text. */
+const optionalNumber = (value: unknown): number | undefined => (Number.isInteger(value) ? (value as number) : undefined);
 const optionalText = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
 
 /** Keep the supplied search; `ValidatedSearch` decides whether the page may read it. */
@@ -610,6 +611,10 @@ export function createSpaRouter(controller: SessionController) {
     validateSearch: (search: Record<string, unknown>) => ({
       after: optionalText(search.after),
       destination: optionalText(search.destination),
+      view: search.view === 'history' || search.view === 'tests' ? search.view : undefined,
+      outcome: optionalText(search.outcome),
+      days: optionalNumber(search.days),
+      delivery: optionalText(search.delivery),
     }),
     beforeLoad: notificationsEntry.guard,
     component: () => notificationsEntry.render({}),

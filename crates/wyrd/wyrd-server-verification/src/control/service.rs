@@ -62,7 +62,6 @@ use wyrd_server_foundation::registry_db_error;
 use wyrd_server_github::presentation::{inspect, retained_extraction};
 use wyrd_server_http::middleware::edge_timeout::EdgeTimer;
 use wyrd_server_http::middleware::metrics::RequestArrival;
-use wyrd_server_outbox::ScribeWrite;
 use wyrd_server_registry::storage::inventory::ObjectInventory;
 use wyrd_server_registry::storage::routes::minting_storage_caller;
 
@@ -72,7 +71,8 @@ mod evidence;
 mod feedback;
 mod inspection;
 
-pub(crate) use direct::{HostedEngine, ScribeRecording};
+pub(crate) use direct::HostedEngine;
+pub use direct::ScribeRecording;
 pub(crate) use inspection::{InputDownload, Presented};
 
 use direct::DirectCall;
@@ -126,9 +126,10 @@ fn payload_error(error: &ResultPayloadError) -> WyrdError {
 /// Seconds a caller refused staging capacity waits before retrying.
 const STAGING_RETRY_AFTER_SECONDS: u64 = 1;
 
-/// Map a refused outbox reservation to the caller's retryable pressure.
+/// Map a refused outbox reservation to the producer's retryable pressure.
 ///
-/// The refusal admitted nothing, so the identical call may be retried whole.
+/// The refusal admitted nothing, so the identical call may be retried whole
+/// and a scheduled or group source stays due.
 pub fn staging_full(full: OutboxFull) -> WyrdError {
     tracing::warn!(
         outbox = full.outbox,
@@ -737,14 +738,9 @@ impl<'a> VerificationControl<'a> {
         key: Option<&IdempotencyKey>,
     ) -> Result<EnqueueVerificationResponse, WyrdError> {
         self.state.settings.role.require_queued(ENQUEUE)?;
-        let submissions = self
-            .state
-            .bifrost
-            .scribe_outbox()
-            .sink()
-            .reaches_scribe()
-            .then_some(self.state.verification.submissions())
-            .ok_or_else(Self::unavailable)?;
+        if !self.state.bifrost.scribe_outbox().sink().reaches_scribe() {
+            return Err(Self::unavailable());
+        }
         let resource = format!(
             "verifier:{}/subject:{}",
             request.verifier_card_uid, request.card_uid
@@ -831,28 +827,17 @@ impl<'a> VerificationControl<'a> {
         let mut submission = submission;
         std::mem::take(&mut submission.request.inputs);
         std::mem::take(&mut submission.request.execution_route_overrides);
-        let queued = submissions.reserve(1).map_err(staging_full)?;
-        let staged = self
-            .state
-            .bifrost
-            .scribe_outbox()
-            .reserve(1)
-            .map_err(staging_full)?;
+        let capacity = self.state.verification.reserve_submission()?;
         let execution_id = submission.execution_id;
         let (reply, admitted) = AdmissionReply::channel();
-        staged.stage(
+        self.state.verification.submit(
+            capacity,
             caller.data_tenant_id,
-            ScribeWrite::ExecutionInputs {
-                row,
-                attribution: caller.attribution(),
-                queued: Some(crate::submissions::handoff(
-                    queued,
-                    Queued {
-                        admission: Admission::Submitted(submission),
-                        claim: None,
-                        reply: Some(reply),
-                    },
-                )),
+            row,
+            Queued {
+                admission: Admission::Submitted(submission),
+                claim: None,
+                reply: Some(reply),
             },
         );
         match admitted.await {

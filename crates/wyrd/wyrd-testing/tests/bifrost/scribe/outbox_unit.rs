@@ -388,46 +388,26 @@ mod tests {
     ///
     /// Panics when a queued inputs record selects the history lane or one
     /// key's records are split across lanes.
-    #[tokio::test]
-    async fn queued_inputs_stay_off_the_history_lane() {
-        use wyrd_sql::WyrdPostgres;
+    #[test]
+    fn queued_inputs_stay_off_the_history_lane() {
         use wyrd_sql::queries::verifier_executions::{Admission, Submission};
 
         use wyrd_server_outbox::PULL_REQUEST_HISTORY_LANE;
         use wyrd_server_verification::submissions::test_submissions as submissions;
-        use wyrd_server_verification::submissions::{Queued, SubmissionSink, handoff};
+        use wyrd_server_verification::submissions::{Queued, QueuedInput};
 
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
-        let queue = SubmissionSink::outbox(
-            WyrdPostgres::from_pools(pool, None),
-            ScribeSink::bounded_outbox(
-                None,
-                BIFROST_INGEST_REQUEST_LIMIT_BYTES,
-                ScribeSink::DEFAULT_LIMITS,
-                None,
-                None,
-            ),
-        );
         let lane = |submission: Submission| {
-            let ScribeWrite::ExecutionInputs {
-                row, attribution, ..
-            } = direct_inputs(submission.execution_id, background())
+            let ScribeWrite::ExecutionInputs { row, .. } =
+                direct_inputs(submission.execution_id, background())
             else {
                 unreachable!("direct_inputs builds an inputs record");
             };
-            let write = ScribeWrite::ExecutionInputs {
-                row,
-                attribution,
-                queued: Some(handoff(
-                    queue.reserve(1).expect("an empty queue admits one"),
-                    Queued {
-                        admission: Admission::Submitted(submission),
-                        claim: None,
-                        reply: None,
-                    },
-                )),
+            let queued = Queued {
+                admission: Admission::Submitted(submission),
+                claim: None,
+                reply: None,
             };
+            let write = QueuedInput::new(row, &queued).into_write(|_tenant| {});
             ScribeSink::lane(&write) % SCRIBE_LANES as u64
         };
         let mut homes: HashMap<String, u64> = HashMap::new();
@@ -510,7 +490,7 @@ mod tests {
         state: wyrd_spec::verification::state::ExecutionState,
     ) -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
         let (verifier, subject) = (uid(), uid());
-        let row = wyrd_server_verification::state::StateRow {
+        let row = vala_verify::StateRow {
             execution_id,
             identity: wyrd_server_verification::state::stand_in_identity(&verifier, &subject),
             verifier_uid: verifier,

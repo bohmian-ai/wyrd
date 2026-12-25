@@ -1,0 +1,36 @@
+[package]
+name = "vala-verify-eval"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+description = "Provider-free Verifier evaluation: the graph walk, its executor and trace contracts, tool accounting, checkpoints, citations, assertions and comparison operators."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+jsonpath-rust = { workspace = true }
+jsonschema = { workspace = true }
+metrics = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+wyrd-runtime = { workspace = true }
+wyrd-spec = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

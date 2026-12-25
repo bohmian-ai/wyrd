@@ -20,12 +20,8 @@ pub use authoring::{
     PortableMessage, PortableRole, PortableSettings, PromptFormat, ReasoningEffort, ResponseFormat,
 };
 pub use context::{
-    ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS, ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS,
     AccountingMethod, ContextAccountingError, ContextUsage, DEFAULT_RESERVED_OUTPUT_TOKENS,
-    GEMINI_IMAGE_CONSERVATIVE_TOKENS, InputTokenCount, NativeCompactionResult,
-    OPENAI_IMAGE_CONSERVATIVE_TOKENS, OPENAI_IMAGE_LOW_DETAIL_TOKENS,
-    calculate_request_context_usage, calculate_request_input_tokens,
-    extract_reserved_output_tokens, request_dialect_label,
+    InputTokenCount, NativeCompactionResult, extract_reserved_output_tokens, request_dialect_label,
 };
 pub use convert::{ProviderMessageConversion, convert_message_dyn};
 pub use error::{SkaldError, SkaldResult};

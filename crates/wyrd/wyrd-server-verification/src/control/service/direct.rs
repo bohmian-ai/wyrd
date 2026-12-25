@@ -1,28 +1,32 @@
-//! The server's side of direct execution: what the process's one
-//! [`VerificationEngine`] resolves, authorizes, runs on and records to.
+//! The server's side of the process's one [`VerificationEngine`]: what it
+//! resolves, authorizes, runs on and records to.
 //!
 //! The engine decides the order and the outcome; this module supplies the
 //! target cache, RBAC, the ingress budget, the hosted blocks, and the Scribe
 //! outbox it decides over. A [`DirectCall`] borrows one request for the
 //! length of its execution, so the engine itself never holds a caller.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tracing::Instrument as _;
-use vala_verify::blocks::{DriftChecks, VerificationGraph};
 use vala_verify::{
-    DirectRecord, DirectTarget, ExecutionResources, VerificationEngine, VerificationRecording,
+    CheckpointRecord, DirectRecord, DirectTarget, ExecutionResources, VerificationEngine,
+    VerificationRecording,
 };
+use vala_verify_eval::{DriftChecks, VerificationGraph};
 use wyrd_runtime::Permission;
 use wyrd_runtime::outbox::Reservation;
+use wyrd_runtime::resources::{Workload, WorkloadManager};
 use wyrd_server_auth::Caller;
 use wyrd_server_http::middleware::edge_timeout::EdgeTimer;
-use wyrd_server_outbox::{GatewayCallContext, ScribeOutbox, ScribeSink, ScribeWrite};
-use wyrd_spec::auth::CardPermissionScope;
+use wyrd_server_outbox::{
+    GatewayCallContext, ResultPayload, ScribeOutbox, ScribeSink, ScribeWrite,
+};
+use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::tenant_policy::BudgetedResource;
@@ -32,14 +36,25 @@ use super::{EXECUTE, VerificationControl, staging_full};
 use crate::cache::Target;
 use crate::hosted::blocks::{Execution, HostedBlocks, as_one_operation};
 use crate::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use crate::state::{build_checkpoint, revision_batch};
+use crate::submissions::{QueuedInput, SubmissionQueue};
 use crate::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
 
-/// The process's one verification engine over its hosted blocks and Scribe
-/// outbox.
-pub(crate) type HostedEngine = VerificationEngine<Arc<HostedBlocks>, ScribeRecording>;
+/// How long a claim's record waits for outbox capacity in one reservation
+/// before it waits again.
+const CAPACITY_WAIT: Duration = Duration::from_mins(1);
+
+/// The process's one verification engine over its resources `R`, Scribe
+/// outbox and submission queue.
+///
+/// `R` is the hosted blocks where this process runs Verifiers. Any other
+/// process has `()`, over which the engine submits queued work and cannot
+/// execute.
+pub(crate) type HostedEngine<R = Arc<HostedBlocks>> =
+    VerificationEngine<R, ScribeRecording, SubmissionQueue>;
 
 /// One direct request, borrowed for the length of its execution.
-pub(crate) struct DirectCall<'a> {
+pub struct DirectCall<'a> {
     /// The control plane that resolves and authorizes the request.
     pub(super) control: &'a VerificationControl<'a>,
     /// The authenticated caller the execution runs as.
@@ -51,7 +66,7 @@ pub(crate) struct DirectCall<'a> {
 }
 
 /// One resolved direct target with the scope its Verifier is authorized at.
-pub(crate) struct AuthorizedTarget {
+pub struct AuthorizedTarget {
     /// The cached target.
     target: Arc<Target>,
     /// The exact Verifier's scope, for `verifier:run` and for loading its
@@ -190,7 +205,7 @@ impl ExecutionResources<DirectCall<'_>> for Arc<HostedBlocks> {
                         deployment_environment: request.deployment_environment.clone(),
                     },
                     defer_unlanded_traces: false,
-                    drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
+                    drift: DriftChecks::default(),
                     clock: call.telemetry.clock(),
                     envelopes: call.telemetry.envelopes(),
                     execution: None,
@@ -218,22 +233,33 @@ impl ExecutionResources<DirectCall<'_>> for Arc<HostedBlocks> {
     }
 }
 
-/// Records direct executions as Bifrost rows on the process Scribe outbox.
-pub(crate) struct ScribeRecording {
+/// Records direct executions, queued inputs and the state of claimed
+/// executions as Bifrost rows on the process Scribe outbox.
+pub struct ScribeRecording {
     /// The process outbox, which delivers, retries and accounts for every
     /// staged row.
     outbox: Arc<ScribeOutbox>,
+    /// The process workloads whose CPU lanes prepare each state revision as
+    /// its tenant's verification work.
+    workloads: WorkloadManager,
 }
 
 impl ScribeRecording {
-    /// Recording on `outbox`.
-    pub(crate) const fn new(outbox: Arc<ScribeOutbox>) -> Self {
-        Self { outbox }
+    /// Recording on `outbox`, preparing state revisions on `workloads`' CPU
+    /// lanes.
+    #[must_use]
+    pub const fn new(outbox: Arc<ScribeOutbox>, workloads: WorkloadManager) -> Self {
+        Self { outbox, workloads }
     }
 }
 
-impl VerificationRecording<DirectCall<'_>> for ScribeRecording {
+impl VerificationRecording for ScribeRecording {
+    type Call<'a> = DirectCall<'a>;
     type Reservation = Reservation<ScribeSink>;
+    type Input = QueuedInput;
+    type InputReservation = Reservation<ScribeSink>;
+    type CheckpointReservation = Reservation<ScribeSink>;
+    type Result = (ResultPayload, Attribution);
 
     /// Reserve the inputs and result rows together, without waiting.
     ///
@@ -321,5 +347,113 @@ impl VerificationRecording<DirectCall<'_>> for ScribeRecording {
                 }
             }
         });
+    }
+
+    /// Reserve one inputs row.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationStagingFull`] when the outbox lacks
+    /// the item or bytes.
+    fn reserve_input(&self) -> Result<Reservation<ScribeSink>, WyrdError> {
+        self.outbox.reserve(1).map_err(staging_full)
+    }
+
+    /// Stage the inputs row on its reserved slot; Scribe's acknowledgement of
+    /// that row calls `acknowledged`.
+    fn stage_input(
+        &self,
+        reservation: Reservation<ScribeSink>,
+        tenant: DataTenantId,
+        input: QueuedInput,
+        acknowledged: impl FnOnce(DataTenantId) + Send + 'static,
+    ) {
+        reservation.stage(tenant, input.into_write(acknowledged));
+    }
+
+    /// Reserve one outbox slot, waiting again whenever a bounded wait finds
+    /// the outbox still full.
+    async fn reserve_checkpoint(&self) -> Reservation<ScribeSink> {
+        loop {
+            let deadline = std::time::Instant::now() + CAPACITY_WAIT;
+            if let Ok(slot) = self.outbox.reserve_until(1, deadline).await {
+                return slot;
+            }
+        }
+    }
+
+    /// Prepare the revision's row, stage it at once under its batch identity,
+    /// and wait for Scribe to accept it.
+    ///
+    /// Preparation runs on the blocking pool, holding a shared CPU lane as
+    /// the tenant's verification work only while it encodes. It is mandatory
+    /// drain, so it begins without admission and memory pressure never holds
+    /// it. Staging charges exactly the prepared row to the outbox and the
+    /// process memory ledger until it is written. A revision that cannot be
+    /// prepared is logged and not accepted.
+    async fn record_checkpoint(
+        &self,
+        reservation: Reservation<ScribeSink>,
+        record: CheckpointRecord,
+    ) -> bool {
+        let CheckpointRecord {
+            tenant,
+            row,
+            revision,
+            state,
+        } = record;
+        let execution_id = row.execution_id;
+        let attribution = row.attribution;
+        let work = self
+            .workloads
+            .begin(Workload::Verification, Some(tenant), None);
+        let workloads = self.workloads.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            workloads
+                .lanes()
+                .run_blocking(work.context(), || build_checkpoint(revision, &state, &row))
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        let checkpoint = match prepared {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                tracing::warn!(%execution_id, revision, %error, "an execution state revision cannot be prepared");
+                return false;
+            }
+        };
+        let (sender, acked) = oneshot::channel();
+        reservation.stage(
+            tenant,
+            ScribeWrite::ExecutionState {
+                batch: revision_batch(execution_id, revision),
+                checkpoint: Arc::new(checkpoint),
+                attribution,
+                acked: std::sync::Mutex::new(Some(sender)),
+            },
+        );
+        acked.await.is_ok()
+    }
+
+    /// Stage the result's rows on a slot once the outbox has one, and wait
+    /// for Scribe to acknowledge every row.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime with time enabled.
+    async fn record_result(
+        &self,
+        tenant: DataTenantId,
+        (payload, attribution): (ResultPayload, Attribution),
+    ) -> bool {
+        let slot = self.reserve_checkpoint().await;
+        let (sender, acked) = oneshot::channel();
+        slot.stage(
+            tenant,
+            ScribeWrite::Result {
+                payload,
+                attribution,
+                acked: std::sync::Mutex::new(Some(sender)),
+            },
+        );
+        acked.await.is_ok()
     }
 }

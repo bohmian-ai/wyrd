@@ -34,7 +34,7 @@ use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
 /// How long an acknowledged submission may take to become readable.
-const VISIBLE: Duration = Duration::from_secs(10);
+pub(crate) const VISIBLE: Duration = Duration::from_secs(10);
 
 /// An assertion Verifier spec whose one requirement holds when the inline
 /// `answer` slot equals `1`.
@@ -168,7 +168,7 @@ impl Fixture {
     ///
     /// # Panics
     /// Panics when the queue cannot be read.
-    async fn queued(&self) -> usize {
+    pub(crate) async fn queued(&self) -> usize {
         self.seed.executions().await.expect("executions read").len()
     }
 
@@ -275,7 +275,7 @@ async fn execute_in(
 ///
 /// # Panics
 /// Panics when the response carries no execution ID.
-fn execution_id(accepted: &Value) -> ExecutionId {
+pub(crate) fn execution_id(accepted: &Value) -> ExecutionId {
     serde_json::from_value(accepted["execution_id"].clone()).expect("execution_id is an ID")
 }
 

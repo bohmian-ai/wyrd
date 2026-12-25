@@ -727,6 +727,7 @@ impl AppState {
             let verification = Arc::new(Verification::new(
                 dependencies.postgres.wyrd().clone(),
                 Arc::clone(bifrost.scribe_outbox()),
+                process.workloads().clone(),
                 blocks,
                 config.verification.runtime.execution_timeout,
             ));

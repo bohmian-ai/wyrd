@@ -444,7 +444,7 @@ async fn lane_wait_spends_the_agent_call_budget() {
 /// outlives its execution's cancellation.
 #[tokio::test]
 async fn critical_pressure_cancels_the_execution_a_model_call_belongs_to() {
-    use vala_verify::blocks::EngineError;
+    use vala_verify_eval::EngineError;
     use wyrd_runtime::resources::{PressureState, Workload};
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
@@ -472,13 +472,13 @@ async fn critical_pressure_cancels_the_execution_a_model_call_belongs_to() {
         async move {
             // The call runs as one block of the execution, as an Agent's does.
             let call = Box::pin(async {
-                crate::hosted::blocks::cancellable(Box::pin(async {
+                vala_verify::cancellable(Box::pin(async {
                     GatewayInvocation::new(state.gateway_state())
                         .nested(Workload::Verification)
                         .invoke(&caller, call)
                         .await
                         .map(drop)
-                        .map_err(|error| vala_verify::blocks::BlockError::Retryable {
+                        .map_err(|error| vala_verify_eval::BlockError::Retryable {
                             reason: error.to_string(),
                         })
                 }))

@@ -49,10 +49,13 @@ use skald_spec::wire::openai_responses::{
 use skald_spec::{MessageNum, NativeCompactionResult, ProviderRequest, ProviderResponse};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use vala_verify::blocks::{
-    ActionExecutor, AgentCardResolver, AgentExecutor, AgentToolset, BlockCall, BlockClock,
-    BlockError, CallInput, CallValue, DriftChecks, Position, PromptCardResolver, ToolCallsOwner,
-    ToolSession,
+use vala_verify::StateRow;
+use vala_verify_agent::{
+    AgentCardResolver, AgentExecutor, AgentToolset, PromptCardResolver, QueuedSession, ToolSession,
+};
+use vala_verify_eval::{
+    ActionExecutor, BlockCall, BlockClock, BlockError, CallInput, CallValue, DriftChecks, Position,
+    ToolCallsOwner,
 };
 use wyrd_client::WyrdClient;
 use wyrd_client::auth::AuthMiddleware;
@@ -68,8 +71,7 @@ use wyrd_loader::{build_declaration_input, load};
 use wyrd_runtime::{
     AcceptedAuthority, BifrostPermissionScope, BifrostTableScope, Permission, PermissionScope,
 };
-use wyrd_server_auth::Caller;
-use wyrd_server_auth::SystemReadAuthority;
+use wyrd_server_auth::{Caller, SystemReadAuthority};
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_gateway::GatewayAdministration;
 use wyrd_server_outbox::GatewayCallContext;
@@ -77,10 +79,9 @@ use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::hosted::blocks::{Execution, HostedBlocks};
 use wyrd_server_verification::hosted::evidence::TenantEvidence;
 use wyrd_server_verification::hosted::sandbox::Sandbox;
-use wyrd_server_verification::hosted::session::HostedSessionStore;
 use wyrd_server_verification::hosted::tools::HostedTools;
 use wyrd_server_verification::inputs::InputResolver;
-use wyrd_server_verification::state::{RunState, StateRow, stand_in_identity};
+use wyrd_server_verification::state::{self, HostedRunState, stand_in_identity};
 use wyrd_server_verification::telemetry::{Envelopes, ExecutionMode};
 use wyrd_spec::auth::{Attribution, CardPermissionScope, PrincipalId};
 use wyrd_spec::card::agent::{
@@ -720,7 +721,7 @@ async fn verification_query_caller(
     (system, caller)
 }
 
-/// Build a [`StateRow`] identifying one queued execution for [`RunState`]
+/// Build a [`StateRow`] identifying one queued execution for [`HostedRunState`]
 /// persistence and recovery tests, attributing rows to the registered
 /// `card_uid`.
 ///
@@ -740,20 +741,19 @@ fn test_state_row(execution_id: ExecutionId, card_uid: CardUid, system: Principa
     }
 }
 
-/// Recover a lease-fenced [`RunState`] for `row` through the production
-/// [`RunState::recover`] path backed by `server`'s live Scribe outbox and
-/// Bifrost `execution_events` table.
+/// Recover a lease-fenced [`HostedRunState`] for `row` through production
+/// [`state::recover`] over `server`'s Scribe outbox and `execution_events`.
 ///
 /// # Panics
-/// Panics when [`RunState::recover`] fails.
+/// Panics when [`state::recover`] fails.
 async fn recover_run_state(
     server: &WyrdTestServer,
     row: StateRow,
     lost: CancellationToken,
     query: &AuthorizedQueryRunner,
-) -> Arc<RunState> {
+) -> Arc<HostedRunState> {
     Arc::new(
-        RunState::recover(
+        state::recover(
             server.state().verification_state(),
             Arc::clone(server.state().bifrost.scribe_outbox()),
             server.data_tenant_id(),
@@ -904,19 +904,19 @@ impl ServerHandler for MockExternalMcpHandler {
 }
 
 /// Connected hosted inspect-compact-recover-reread journey through production
-/// [`AgentExecutor`], [`HostedTools`], [`HostedSessionStore`], and lease-fenced
-/// [`RunState`] over real `WyrdTestServer`, repository Postgres, Bifrost, and
+/// [`AgentExecutor`], [`HostedTools`], [`QueuedSession`], and lease-fenced
+/// [`HostedRunState`] over real `WyrdTestServer`, repository Postgres, Bifrost, and
 /// object storage, exercising both summary fallback and native compaction.
 ///
 /// Phase 1 discovers Run A and its Artifact through compact tool discovery,
 /// inspects its ROC plot and predictions table page 1, crosses the context
 /// budget, compacts, and persists its continuation checkpoint to
-/// `bifrost.verification.execution_events` via [`RunState::persisted`]. After
+/// `bifrost.verification.execution_events` via [`HostedRunState::persisted`]. After
 /// lease loss, unaccepted writes are refused and never enter the accepted
 /// prefix. While recovering, Run B finishes with decoy evidence. Phase 2
 /// simulates a fresh replica with zero shared local directory: it recovers the
-/// accepted revision from Bifrost via [`RunState::accepted`] /
-/// [`RunState::recover`], opens a fresh [`HostedSessionStore`] and
+/// accepted revision from Bifrost via [`state::accepted`] /
+/// [`state::recover`], opens a fresh [`QueuedSession`] and
 /// [`AgentExecutor`], recovers Run A's retained references solely from the
 /// persisted continuation (with zero externally injected references), rereads
 /// Run A's image and next table page, verifies zero replay of completed calls,
@@ -992,7 +992,7 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
         let summary_tools_disabled = Arc::new(AtomicUsize::new(0));
         let journal = Arc::new(RecordingJournal::default());
 
-        // Phase 1: production AgentExecutor + HostedTools + RunState-backed HostedSessionStore.
+        // Phase 1: production AgentExecutor + HostedTools + RunState-backed QueuedSession.
         {
             let phase1_lost = CancellationToken::new();
             let phase1_run_state = recover_run_state(
@@ -1002,9 +1002,7 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
                 &query_caller,
             )
             .await;
-            let session_store = Arc::new(HostedSessionStore::for_run_state(Arc::clone(
-                &phase1_run_state,
-            )));
+            let session_store = Arc::new(QueuedSession::new(Arc::clone(&phase1_run_state)));
             let hosted_tools = build_hosted_tools(&server, caller.clone()).await;
 
             // State discovered dynamically by the model from real hosted tool outputs.
@@ -1473,7 +1471,7 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
                 .expect("phase 1 compacted revision persists to Bifrost");
 
             let (accepted_rev, accepted_state) =
-                RunState::accepted(execution_id, &InputResolver::new(&query_caller, None))
+                state::accepted(execution_id, &InputResolver::new(&query_caller, None))
                     .await
                     .expect("accepted state reads back from Bifrost");
             assert!(
@@ -1520,10 +1518,10 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
                 .await;
             assert!(
                 stale_append.is_err(),
-                "{mode}: lease-lost HostedSessionStore must refuse unaccepted writes"
+                "{mode}: lease-lost QueuedSession must refuse unaccepted writes"
             );
             let (after_loss_rev, after_loss_state) =
-                RunState::accepted(execution_id, &InputResolver::new(&query_caller, None))
+                state::accepted(execution_id, &InputResolver::new(&query_caller, None))
                     .await
                     .expect("accepted state still reads cleanly after lease loss");
             assert_eq!(
@@ -1561,8 +1559,8 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
         let run_b_id = run_b.summary.run_id.to_string();
 
         // 3. Phase 2 (Fresh replica recovery with ZERO shared local directory):
-        //    recover RunState directly from Bifrost (`RunState::recover` ->
-        //    `RunState::accepted`), construct a brand-new HostedSessionStore +
+        //    recover RunState directly from Bifrost (`state::recover` ->
+        //    `state::accepted`), construct a brand-new QueuedSession +
         //    AgentExecutor + HostedTools. Zero Run A Artifact references or
         //    cursors are injected externally; Phase 2 parses them strictly from
         //    the persisted continuation replayed in ProviderRequest.
@@ -1574,9 +1572,7 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
                 &query_caller,
             )
             .await;
-            let recovered_store = Arc::new(HostedSessionStore::for_run_state(Arc::clone(
-                &phase2_run_state,
-            )));
+            let recovered_store = Arc::new(QueuedSession::new(Arc::clone(&phase2_run_state)));
             let hosted_tools = build_hosted_tools(&server, caller.clone()).await;
 
             let phase2_saw_roc_a = Arc::new(AtomicUsize::new(0));
@@ -2085,7 +2081,7 @@ async fn hosted_governed_gateway_summary_fallback_and_stop() {
                     routes: &BTreeMap::new(),
                     subject: GatewayCallContext::default(),
                     defer_unlanded_traces: false,
-                    drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
+                    drift: DriftChecks::default(),
                     clock: BlockClock::default(),
                     envelopes: Envelopes::default(),
                     execution: None,
@@ -2333,7 +2329,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         declare_run_artifact(&cards, "auth-subject", ROC_A_PNG_B64, PREDICTIONS_A_CSV).await;
     let (system_principal, query_caller) = verification_query_caller(&server).await;
 
-    // Run Phase 1 of an accepted AgentExecutor invocation with RunState-backed HostedSessionStore.
+    // Run Phase 1 of an accepted AgentExecutor invocation with RunState-backed QueuedSession.
     let auth_execution_id = ExecutionId::new_v7();
     let auth_state_row = test_state_row(
         auth_execution_id,
@@ -2347,9 +2343,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         &query_caller,
     )
     .await;
-    let auth_session = Arc::new(HostedSessionStore::for_run_state(Arc::clone(
-        &auth_run_state,
-    )));
+    let auth_session = Arc::new(QueuedSession::new(Arc::clone(&auth_run_state)));
     let auth_scope = "accepted-authority-exec".to_owned();
     let auth_step_id = TaskId::new("audit_query").expect("task id");
     let journal = Arc::new(RecordingJournal::default());
@@ -2463,7 +2457,6 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         inputs: BTreeMap::new(),
         workspace: BTreeMap::new(),
     });
-    let calls_owner = ToolCallsOwner::default();
     let run1 = auth_executor
         .execute(BlockCall {
             id: &auth_step_id,
@@ -2472,7 +2465,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
             inputs: BTreeMap::new(),
             workspace: BTreeMap::new(),
             deadline: Instant::now() + Duration::from_secs(30),
-            tool_calls: calls_owner.handle(),
+            tool_calls: ToolCallsOwner::default().handle(),
             item_index: None,
             iteration_index: None,
             attempt: 1,
@@ -2728,9 +2721,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         tenant,
         [Permission::tool_invoke_any(), Permission::card_read()],
     );
-    let mcp_session_store = Arc::new(HostedSessionStore::for_run_state(Arc::clone(
-        &mcp_run_state_phase1,
-    )));
+    let mcp_session_store = Arc::new(QueuedSession::new(Arc::clone(&mcp_run_state_phase1)));
     let mcp_scope = format!("{tenant}:{mcp_execution_id}");
     let mcp_step_id = TaskId::new("mcp_inspect").expect("task id");
     let mcp_source_name = CardName::new("revoked-mlflow").expect("card name");
@@ -2943,7 +2934,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
 
     let hits_after_revoke = upstream_call_hits.load(Ordering::SeqCst);
 
-    // Phase 2a: Recover AgentExecutor from persisted HostedSessionStore with
+    // Phase 2a: Recover AgentExecutor from persisted QueuedSession with
     // the restored tool session handle; attempt to invoke the recovered external
     // tool handle via wyrd_tool -> MUST be refused with ZERO upstream HTTP hits!
     let restored_call_refused = Arc::new(AtomicUsize::new(0));
@@ -2986,7 +2977,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         &query_caller,
     )
     .await;
-    let mcp_recovered_store = Arc::new(HostedSessionStore::for_run_state(mcp_run_state_phase2));
+    let mcp_recovered_store = Arc::new(QueuedSession::new(mcp_run_state_phase2));
     let mcp_executor2 = AgentExecutor::new(
         Arc::new(ProviderRegistry::new()),
         Arc::new(InlineOnlyRegistry),

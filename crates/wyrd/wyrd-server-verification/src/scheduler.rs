@@ -10,10 +10,11 @@
 //! no new run moves the cursor and commits. A run is prepared, never
 //! written: the transaction rolls back, [`DriftEngine::select`] freezes its
 //! observation population, and its schedule input record is staged with
-//! its [`Queued`] admission on the Scribe and queue slots reserved before
-//! the claim. Only once Scribe acknowledges that record does the queue
-//! writer admit the run and move the expected cursor in one transaction, so
-//! no run is claimable before its input is durable.
+//! its [`Queued`] admission through `Verification::submit`, on the
+//! queue and Scribe slots reserved before the claim. Only once Scribe
+//! acknowledges that record does the queue writer admit the run and move the
+//! expected cursor in one transaction, so no run is claimable before its
+//! input is durable.
 //!
 //! In a process hosting Verifier blocks a separate group loop hands expired
 //! pending groups off through [`GroupPoller`]: per item it takes one permit
@@ -44,7 +45,6 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use wyrd_runtime::outbox::Reservation;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
@@ -63,10 +63,9 @@ use super::drift::DriftEngine;
 use super::groups::{GroupPollError, GroupPoller};
 use super::inputs::ScheduleSelector;
 use super::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
-use super::submissions::{Queued, SubmissionSink};
+use super::submissions::Queued;
 use wyrd_server_auth::tenant_policy::TenantPolicies;
 use wyrd_server_outbox::ResultRow;
-use wyrd_server_outbox::{ScribeSink, ScribeWrite};
 
 #[cfg(any(test, feature = "test-support"))]
 use super::CapabilityCrash;
@@ -462,8 +461,9 @@ impl VerificationScheduler {
         let Some(rejected) = self.admit(tenant).await else {
             return Ok(());
         };
+        let verification = self.drift.verification();
         for _ in 0..TICKS_PER_TENANT {
-            let Ok(slots) = self.drift.reserve() else {
+            let Ok(capacity) = verification.reserve_submission() else {
                 tracing::warn!(%tenant, "the Scribe or queue outbox share is full; occurrences stay due");
                 return Ok(());
             };
@@ -525,7 +525,7 @@ impl VerificationScheduler {
                     tick
                 }
                 Some(Step::Candidate(tick, queued, row)) => {
-                    stage(tenant, slots, queued, row);
+                    verification.submit(capacity, tenant, row, *queued);
                     tick
                 }
             };
@@ -588,7 +588,7 @@ impl VerificationScheduler {
     /// `tenant`, one transaction each, appending every outcome to `handed`.
     ///
     /// Each item first takes one permit of the shared execution capacity and
-    /// reserves one Scribe outbox slot and one queue slot; no permit or slot
+    /// reserves one queue slot and one Scribe outbox slot; no permit or slot
     /// ends the tenant's pass before any claim or read. Groups with an
     /// outstanding candidate are passed over. The transaction claims one
     /// pending row and decides it through [`Self::hand_off`]: a settled item
@@ -616,11 +616,12 @@ impl VerificationScheduler {
         let Some(rejected) = self.admit(tenant).await else {
             return Ok(());
         };
+        let verification = self.drift.verification();
         for _ in 0..TICKS_PER_TENANT {
             let Ok(_permit) = groups.capacity.try_acquire() else {
                 return Ok(());
             };
-            let Ok(slots) = groups.poller.reserve() else {
+            let Ok(capacity) = verification.reserve_submission() else {
                 tracing::warn!(%tenant, "the Scribe or queue outbox share is full; groups stay pending");
                 return Ok(());
             };
@@ -686,7 +687,7 @@ impl VerificationScheduler {
                     handoff
                 }
                 Ok(Some(Step::Candidate(handoff, queued, row))) => {
-                    stage(tenant, slots, queued, row);
+                    verification.submit(capacity, tenant, row, *queued);
                     record_pass("group_handoff", started, Ok(handoff))?
                 }
                 other => return record_pass("group_handoff", started, other.map(drop)),
@@ -875,26 +876,6 @@ impl VerificationScheduler {
         record_depth("dispatches", depth.dispatches);
         Ok(())
     }
-}
-
-/// Stage `queued`'s input `row` on the reserved Scribe slot of `slots`,
-/// carrying the reserved queue slot that admits it once Scribe acknowledges
-/// the row.
-fn stage(
-    tenant: DataTenantId,
-    (scribe, queue): (Reservation<ScribeSink>, Reservation<SubmissionSink>),
-    queued: Box<Queued>,
-    row: ResultRow,
-) {
-    let attribution = queued.admission.attribution();
-    scribe.stage(
-        tenant,
-        ScribeWrite::ExecutionInputs {
-            row,
-            attribution,
-            queued: Some(super::submissions::handoff(queue, *queued)),
-        },
-    );
 }
 
 /// Set the depth gauge of one queue's three non-terminal states.

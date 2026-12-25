@@ -817,7 +817,7 @@ async fn verify_search_summary_values_and_progressive_reads() {
             Some(json!({
                 "verifier_card_uid": direct_verifier_uid,
                 "card_uid": svc_a.as_str(),
-                "inputs": { "score": { "kind": "json", "value": if i % 4 == 0 { 0 } else { 1 } } }
+                "inputs": { "score": { "kind": "json", "value": i32::from(i % 4 != 0) } }
             })),
         )
         .await;
@@ -1955,12 +1955,14 @@ async fn verify_statements_bound_every_scan_and_sort() {
 /// Panics when a clean statement fails, a mutation leaves the SQL unchanged,
 /// or a mutation passes or fails for another reason.
 async fn verify_plan_mutations(server: &WyrdTestServer, caller: &Caller, cases: &[PlanCase<'_>]) {
+    /// A statement's name, the edit that breaks it, and the violation reported.
+    type Mutation = (&'static str, fn(&str) -> String, &'static str);
     /// Replace the one occurrence of `from`.
     fn replaced(sql: &str, from: &str, to: &str) -> String {
         assert_eq!(sql.matches(from).count(), 1, "`{from}` in {sql}");
         sql.replace(from, to)
     }
-    let mutations: [(&str, fn(&str) -> String, &str); 6] = [
+    let mutations: [Mutation; 6] = [
         (
             "list",
             |sql| replaced(sql, "i.recorded_at >= $1::timestamptz AND ", ""),

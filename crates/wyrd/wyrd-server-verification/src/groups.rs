@@ -37,7 +37,6 @@ use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use wyrd_runtime::outbox::{OutboxFull, Reservation};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::card::verifier::{OrderBy, PathSegment, SourceText};
 use wyrd_spec::error::WyrdError;
@@ -54,12 +53,10 @@ use wyrd_sql::queries::verifier_executions::{
 use super::drift::ObservationWindow;
 use super::inputs::{GroupSelector, InputResolver, SelectionRange, SlotSelection, SourceRef};
 use super::results::{InputRecord, ResultPayloadBuilder, ResultRun};
-use super::submissions::SubmissionSink;
 use crate::domain_state::VerificationState;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_server_outbox::ResultRow;
-use wyrd_server_outbox::ScribeSink;
 
 /// Why one pending group was not handed off.
 #[derive(Debug, thiserror::Error)]
@@ -104,22 +101,6 @@ impl GroupPoller {
             state,
             query_timeout,
         }
-    }
-
-    /// Reserve the Scribe outbox slot a handoff's selector record is staged
-    /// on and the queue slot that admits it once Scribe acknowledges it,
-    /// before the pending group is claimed.
-    ///
-    /// # Errors
-    /// Returns [`OutboxFull`] when either reserved share is full, so the
-    /// group stays pending.
-    pub fn reserve(
-        &self,
-    ) -> Result<(Reservation<ScribeSink>, Reservation<SubmissionSink>), OutboxFull> {
-        Ok((
-            self.state.bifrost.scribe_outbox().reserve(1)?,
-            self.state.verification.submissions().reserve(1)?,
-        ))
     }
 
     /// Select one snapshot of the claimed pending group `due` and prepare its

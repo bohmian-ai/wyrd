@@ -10,8 +10,9 @@ use bifrost_oracle::scribe::geometry::{
 };
 use bifrost_oracle::scribe::persistence::PersistenceFaults;
 use uuid::Uuid;
-use vala_verify::blocks::Checkpoints as _;
-use wyrd_server_verification::state::{RunState, StateError, revision_fence};
+use vala_verify::StateError;
+use vala_verify_eval::Checkpoints as _;
+use wyrd_server_verification::state::{HostedRunState, revision_fence};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
@@ -1567,7 +1568,7 @@ async fn take_over(
     fixture: &VerificationFixture,
     server: &WyrdTestServer,
     execution: wyrd_spec::ids::ExecutionId,
-) -> Result<RunState, StateError> {
+) -> Result<HostedRunState, StateError> {
     let fixture = fixture.clone().with_state(server.state());
     fixture
         .expire_lease(execution)
@@ -1624,7 +1625,6 @@ async fn execution_recovery_requires_exact_accepted_state() {
     for step in ["review", "judge"] {
         first
             .begin(&Producer::plain(&TaskId::new(step).expect("task"), 1))
-            .await
             .expect("the revision is accepted");
     }
     first.persisted().await.expect("the revisions are accepted");
@@ -1668,7 +1668,6 @@ async fn execution_recovery_requires_exact_accepted_state() {
     assert_eq!(behind.snapshot(), accepted);
     behind
         .begin(&Producer::plain(&TaskId::new("verdict").expect("task"), 1))
-        .await
         .expect("the change is recorded in memory");
     assert!(
         matches!(behind.persisted().await, Err(StateError::Stale)),
@@ -1733,7 +1732,6 @@ async fn execution_recovery_outlives_its_revision_receipts() {
     for step in ["review", "judge"] {
         first
             .begin(&Producer::plain(&TaskId::new(step).expect("task"), 1))
-            .await
             .expect("the revision is accepted");
     }
     first.persisted().await.expect("the revisions are accepted");
@@ -1800,7 +1798,6 @@ async fn execution_recovery_outlives_its_revision_receipts() {
     assert_eq!(behind.snapshot(), accepted);
     behind
         .begin(&Producer::plain(&TaskId::new("verdict").expect("task"), 1))
-        .await
         .expect("the change is recorded in memory");
     assert!(
         matches!(behind.persisted().await, Err(StateError::Stale)),
@@ -1865,7 +1862,6 @@ async fn restart_recovers_an_acknowledged_unpublished_checkpoint() {
     for step in ["review", "judge"] {
         writer
             .begin(&Producer::plain(&TaskId::new(step).expect("task"), 1))
-            .await
             .expect("the revision is accepted");
     }
     writer
@@ -1935,7 +1931,6 @@ async fn execution_takeover_rejects_late_writes_after_replay() {
     let replaced = replaced.expect("a fresh execution's state claims");
     replaced
         .begin(&Producer::plain(&TaskId::new("review").expect("task"), 1))
-        .await
         .expect("A's first revision is recorded");
     replaced
         .persisted()
@@ -1952,12 +1947,10 @@ async fn execution_takeover_rejects_late_writes_after_replay() {
     );
     current
         .begin(&Producer::plain(&TaskId::new("judge").expect("task"), 1))
-        .await
         .expect("B's revision is recorded");
     current.persisted().await.expect("B's revision is accepted");
     replaced
         .begin(&Producer::plain(&TaskId::new("late").expect("task"), 1))
-        .await
         .expect("the replaced writer records its revision in memory");
     replaced
         .persisted()

@@ -984,13 +984,16 @@ async fn upload_declared_file(
 ///
 /// # Errors
 /// Returns why the reader refused the File or could not classify.
+///
+/// # Panics
+/// Panics when the fixed slot name is invalid.
 async fn validate_line(
     srv: &WyrdTestServer,
     index: &Arc<wyrd_server_verification::hosted::index::CitationIndex>,
     declaration: wyrd_spec::verification::execution::InputDeclaration,
     quote: &str,
 ) -> Result<Vec<Option<String>>, String> {
-    use vala_verify::blocks::EvidenceReader as _;
+    use vala_verify_eval::EvidenceReader as _;
     use wyrd_spec::verification::execution::{Citation, Locator};
 
     let slot = wyrd_spec::ids::SlotName::new("policy").expect("slot");

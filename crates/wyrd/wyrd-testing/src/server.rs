@@ -1107,10 +1107,9 @@ impl WyrdTestServer {
             builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
         }
         on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-                .await?
-                .bind()
-                .await
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }
@@ -1190,10 +1189,9 @@ impl WyrdTestServer {
         let storage = Arc::clone(&self.inner.state.storage);
         let storage_root = self.inner.storage_root.clone();
         on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-                .await?
-                .bind()
-                .await
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }

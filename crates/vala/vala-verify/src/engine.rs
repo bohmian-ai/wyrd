@@ -1,25 +1,37 @@
 //! The process-wide verification engine and the contracts its host supplies.
 //!
-//! One [`VerificationEngine`] serves every direct request of a process. It
-//! owns the order of admission, execution and recording, so the recording
-//! reservation it takes before any work is transferred or released exactly
-//! once on every exit. The host owns what those stages act on: it resolves
-//! and authorizes targets, supplies capacity and scoped executors through
-//! [`ExecutionResources`], and reserves and stores records through
-//! [`VerificationRecording`]. Both are statically dispatched over the host's
-//! per-request context `C`, so one handle serves requests that borrow
+//! One [`VerificationEngine`] serves every direct request and every queued
+//! execution of a process. It owns the order of admission, execution and
+//! recording, so each reservation it takes before any work is transferred or
+//! released exactly once on every exit. The host owns what those stages act
+//! on: it resolves and authorizes targets, supplies capacity and scoped
+//! executors through [`ExecutionResources`], reserves and stores records
+//! through [`VerificationRecording`], and admits, claims, renews and settles
+//! queued work through [`VerificationQueue`]. All are statically dispatched, direct calls over the
+//! host's per-request context, so one handle serves requests that borrow
 //! different callers without holding any of them.
+//!
+//! Queued work has one way in, [`VerificationEngine::submit`]: its input is
+//! staged carrying the only call that can admit it, which the host makes once
+//! that input is durable. Work therefore never becomes runnable ahead of its
+//! own input, whichever producer queued it. It has one way out,
+//! [`VerificationEngine::run_worker`], which the host supervises: the queue
+//! claims each execution and drives it through [`Claim::run`](crate::Claim::run).
 //!
 //! Host calls are generic; the decisions between them (deadlines, failure
 //! classification, evidence ownership) are not.
 
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
+use vala_verify_eval::{EngineError, VerificationGraph};
+use wyrd_spec::DataTenantId;
 use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
@@ -27,8 +39,10 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::execution::{
     ExecutedOutcome, VerificationRequest, VerificationResult,
 };
+use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
-use crate::blocks::{EngineError, VerificationGraph};
+use crate::claim::Requeue;
+use crate::state::CheckpointRecord;
 
 /// The exact Verifier and subject one direct execution resolved, borrowed
 /// from the host's target.
@@ -141,24 +155,248 @@ pub struct DirectRecord<'a> {
 
 /// Bounded, asynchronous recording of one host.
 ///
-/// Neither method waits: a record is delivered, retried and accounted for by
-/// the host after the caller has its answer.
-pub trait VerificationRecording<C>: Send + Sync {
-    /// Capacity for one execution's input and result, released when dropped
-    /// unused.
+/// Recording an execution's input and result never waits: the host delivers,
+/// retries and accounts for each after the call returns. Only a claim waits:
+/// [`Self::reserve_checkpoint`] and [`Self::record_checkpoint`] in the
+/// background flush of its [`RunState`](crate::RunState), never while a step
+/// runs, and [`Self::record_result`] once its execution has ended.
+pub trait VerificationRecording: Send + Sync {
+    /// The host's context of one direct request, such as its caller.
+    type Call<'a>: Sync;
+
+    /// Capacity for one direct execution's input and result, released when
+    /// dropped unused.
     type Reservation: Send;
+
+    /// One queued execution's input record.
+    type Input: Send;
+
+    /// Capacity for one queued execution's input, released when dropped
+    /// unused.
+    type InputReservation: Send;
+
+    /// Capacity for one revision of an execution's state, released when
+    /// dropped unused.
+    type CheckpointReservation: Send;
+
+    /// One claimed execution's built result.
+    type Result: Send;
 
     /// Reserve capacity for the input and the result together, or neither.
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationStagingFull`] when the host cannot
     /// hold both.
-    fn reserve(&self, call: &C) -> Result<Self::Reservation, WyrdError>;
+    fn reserve(&self, call: &Self::Call<'_>) -> Result<Self::Reservation, WyrdError>;
 
     /// Record `record` on the capacity `reservation` holds. The verdict is
     /// already decided, so a failure is the host's to account for and never
     /// reaches the caller.
-    fn record(&self, call: &C, reservation: Self::Reservation, record: DirectRecord<'_>);
+    fn record(
+        &self,
+        call: &Self::Call<'_>,
+        reservation: Self::Reservation,
+        record: DirectRecord<'_>,
+    );
+
+    /// Reserve capacity for one queued execution's input.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationStagingFull`] when the host cannot
+    /// hold it.
+    fn reserve_input(&self) -> Result<Self::InputReservation, WyrdError>;
+
+    /// Stage `tenant`'s `input` on the capacity `reservation` holds.
+    ///
+    /// The host calls `acknowledged` with the input's tenant once this input
+    /// is durable, and drops it uncalled when the input is lost.
+    fn stage_input(
+        &self,
+        reservation: Self::InputReservation,
+        tenant: DataTenantId,
+        input: Self::Input,
+        acknowledged: impl FnOnce(DataTenantId) + Send + 'static,
+    );
+
+    /// Reserve capacity for one revision, waiting while there is none, so a
+    /// revision is never shed. Dropping the future stops waiting.
+    fn reserve_checkpoint(&self) -> impl Future<Output = Self::CheckpointReservation> + Send;
+
+    /// Write `record` on the capacity `reservation` holds and return whether
+    /// it is now the accepted content of its revision.
+    ///
+    /// The host retries a physical write itself. It returns `false` when the
+    /// revision already holds other content, cannot be encoded, or its
+    /// acceptance is unknown; the claim then writes nothing more. Dropping
+    /// the future abandons a revision not staged yet, though work the host
+    /// cannot stop may hold `record` until it ends.
+    fn record_checkpoint(
+        &self,
+        reservation: Self::CheckpointReservation,
+        record: CheckpointRecord,
+    ) -> impl Future<Output = bool> + Send;
+
+    /// Record `tenant`'s claimed `result`, waiting for capacity so it is
+    /// never shed, and return whether every row of it is durable.
+    ///
+    /// The host resends the identical rows itself. It returns `false` when
+    /// the result was refused or its acknowledgement was lost; a later claim
+    /// then delivers the same selected result again. Dropping the future
+    /// while it waits for capacity records nothing.
+    fn record_result(
+        &self,
+        tenant: DataTenantId,
+        result: Self::Result,
+    ) -> impl Future<Output = bool> + Send;
+}
+
+/// The one transition a claim ends its execution's lease with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClaimSettlement<C> {
+    /// Its selected result is durable: complete the execution with it.
+    Complete(C),
+    /// End it `cancelled`, `timed_out` or `errored`, without a verdict.
+    Terminate(VerificationExecutionStatus, VerificationError),
+    /// Nothing terminal was decided: queue it again.
+    Requeue(Requeue),
+    /// The process stops before deciding: queue it again at once without
+    /// spending an attempt.
+    Release,
+}
+
+/// What settling a claim committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The execution completed with its result.
+    Completed,
+    /// The execution ended in this status without a verdict.
+    Terminated(VerificationExecutionStatus),
+    /// Another attempt is scheduled.
+    Retrying,
+    /// The retry found no attempt left, so the execution errored.
+    Exhausted,
+    /// The execution is queued again without spending an attempt.
+    Deferred,
+    /// The execution is queued to recheck what it waits for.
+    Parked,
+    /// The execution is queued again as if never claimed.
+    Released,
+    /// The claim no longer holds the lease, so nothing changed.
+    Stale,
+}
+
+impl Settled {
+    /// The stable outcome label of this settlement.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Terminated(status) => status.into(),
+            Self::Retrying => "retrying",
+            Self::Exhausted => "exhausted",
+            Self::Deferred => "deferred",
+            Self::Parked => "parked",
+            Self::Released => "released",
+            Self::Stale => "stale_lease",
+        }
+    }
+}
+
+/// Bounded admission of queued work whose input is durable, the claims and
+/// leases of the worker that runs it, and the fenced settlement of each claim.
+pub trait VerificationQueue: Send + Sync {
+    /// Capacity for one execution, released when dropped unused.
+    type Reservation: Send + 'static;
+
+    /// What the host admits: the execution, its producer's claim and the
+    /// caller awaiting it.
+    type Admission: Send + 'static;
+
+    /// One claimed execution and the lease token its settlement is fenced by,
+    /// owned by that claim, which offers its settlements one at a time.
+    type Lease: Send;
+
+    /// One claim that committed too late to start, borrowed for its
+    /// [release](Self::release).
+    type Late<'a>: Send;
+
+    /// What the host commits, beside the status, for a completed execution.
+    type Completion: Send + Sync;
+
+    /// Why a settlement did not commit.
+    type Error: Display + Send;
+
+    /// What the host's claims are taken and run with, shared by every claim
+    /// of the worker [`VerificationEngine::run_worker`] runs.
+    type Worker: Send + Sync + 'static;
+
+    /// Reserve capacity for one execution without waiting.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationStagingFull`] when none is free.
+    fn reserve(&self) -> Result<Self::Reservation, WyrdError>;
+
+    /// Hand `tenant`'s `admission` to the queue on the capacity `reservation`
+    /// holds, without waiting for it to commit. The engine calls this only
+    /// from the acknowledgement of the execution's own input.
+    fn admit(reservation: Self::Reservation, tenant: DataTenantId, admission: Self::Admission);
+
+    /// Commit `settlement` if `lease` still holds its execution, and report
+    /// what was committed: [`Settled::Stale`], changing nothing, when another
+    /// claim holds it or it already ended.
+    ///
+    /// # Errors
+    /// Returns the host's failure when it could not commit. The claim offers
+    /// the same settlement again while its lease holds.
+    fn settle(
+        lease: &mut Self::Lease,
+        settlement: &ClaimSettlement<Self::Completion>,
+    ) -> impl Future<Output = Result<Settled, Self::Error>> + Send;
+
+    /// Claim due executions with `worker` until `stop` is cancelled, each
+    /// under a fresh lease token, and drive each through
+    /// [`Claim::run`](crate::Claim::run) to its settlement.
+    ///
+    /// The host bounds how many run at once and shares claims fairly between
+    /// tenants. Once `stop` is cancelled it takes no new claim,
+    /// [releases](Self::release) one that committed too late to start, gives
+    /// running claims its drain grace, then abandons them. It returns only
+    /// after every claim has ended. Dropping the future ends them unsettled
+    /// and leaves their executions to lease expiry.
+    fn run_claims(
+        &self,
+        worker: &Arc<Self::Worker>,
+        stop: CancellationToken,
+    ) -> impl Future<Output = ()> + Send;
+
+    /// Keep the lease of every claim `worker` is running until `stop` is
+    /// cancelled, and cancel the [`lost`](crate::Claim::lost) token of a
+    /// claim whose lease is gone.
+    fn run_renewals(
+        &self,
+        worker: &Self::Worker,
+        stop: CancellationToken,
+    ) -> impl Future<Output = ()> + Send;
+
+    /// Give back `late`'s execution without spending an attempt, fenced as a
+    /// [`ClaimSettlement::Release`] offered to [`Self::settle`] is.
+    ///
+    /// # Errors
+    /// As [`Self::settle`]; the lease then expires into a reclaim.
+    fn release(late: Self::Late<'_>) -> impl Future<Output = Result<Settled, Self::Error>> + Send;
+}
+
+/// Capacity to submit one queued execution, from
+/// [`VerificationEngine::reserve_submission`].
+///
+/// [`VerificationEngine::submit`] consumes it; dropping it releases both
+/// halves.
+#[must_use = "dropping the reservation releases its capacity"]
+pub struct SubmissionReservation<W: VerificationRecording, Q: VerificationQueue> {
+    /// The queue slot the acknowledged execution is admitted on.
+    queue: Q::Reservation,
+    /// The recording slot its input is staged on.
+    input: W::InputReservation,
 }
 
 /// Why a direct execution returned no result, by the outcome its host
@@ -254,27 +492,88 @@ impl From<DirectError> for WyrdError {
     }
 }
 
-/// The one verification engine of a process, over the host's `resources` and
-/// `recording`.
+/// The one verification engine of a process, over the host's `resources`,
+/// `recording` and `queue`.
 ///
 /// It holds no request state: each execution's caller arrives with the call
 /// and its graph is built, run and dropped inside it.
 #[derive(Debug)]
-pub struct VerificationEngine<R, W> {
+pub struct VerificationEngine<R, W, Q> {
     /// Targets, capacity and scoped executors.
     resources: R,
     /// Bounded recording of inputs and results.
     recording: W,
+    /// Bounded admission of queued work, and the claims that run it.
+    queue: Q,
 }
 
-impl<R, W> VerificationEngine<R, W> {
-    /// The engine over `resources` and `recording`.
+impl<R, W: VerificationRecording, Q: VerificationQueue> VerificationEngine<R, W, Q> {
+    /// The engine over `resources`, `recording` and `queue`.
     #[must_use]
-    pub const fn new(resources: R, recording: W) -> Self {
+    pub const fn new(resources: R, recording: W, queue: Q) -> Self {
         Self {
             resources,
             recording,
+            queue,
         }
+    }
+
+    /// Reserve everything one queued execution needs before its producer
+    /// claims or stages anything: a queue slot, then its input's slot.
+    ///
+    /// Producers that must not claim a source they cannot hand off reserve
+    /// first; the capacity is held until [`Self::submit`] or its drop.
+    ///
+    /// # Errors
+    /// Returns the queue's or the recording's refusal, holding neither slot.
+    pub fn reserve_submission(&self) -> Result<SubmissionReservation<W, Q>, WyrdError> {
+        let queue = self.queue.reserve()?;
+        let input = self.recording.reserve_input()?;
+        Ok(SubmissionReservation { queue, input })
+    }
+
+    /// Stage `tenant`'s `input` and admit `admission` once that input is
+    /// durable.
+    ///
+    /// This returns when the input is staged; the execution is not queued
+    /// yet. The admission and its queue slot travel with the input, so only
+    /// that input's acknowledgement can admit them, at most once, and a lost
+    /// input drops them: the slot is released and whoever awaits the
+    /// admission sees it gone.
+    pub fn submit(
+        &self,
+        reservation: SubmissionReservation<W, Q>,
+        tenant: DataTenantId,
+        input: W::Input,
+        admission: Q::Admission,
+    ) {
+        let SubmissionReservation { queue, input: slot } = reservation;
+        self.recording
+            .stage_input(slot, tenant, input, move |tenant| {
+                Q::admit(queue, tenant, admission);
+            });
+    }
+
+    /// Run queued executions with the host's `worker` until `stop` is
+    /// cancelled and every claim it took has ended.
+    ///
+    /// Renewal outlives `stop`: claims still draining keep their leases, so
+    /// no other worker takes an execution this one is about to settle.
+    ///
+    /// # Cancellation
+    /// Dropping the future ends every running claim unsettled; another worker
+    /// resumes each from its accepted state once its lease expires.
+    ///
+    /// # Panics
+    /// Panics when the host's claim loop or renewal does, as outside the
+    /// runtime it needs.
+    pub async fn run_worker(&self, worker: &Arc<Q::Worker>, stop: CancellationToken) {
+        let drained = CancellationToken::new();
+        let claims = async {
+            self.queue.run_claims(worker, stop).await;
+            drained.cancel();
+        };
+        tokio::join!(claims, self.queue.run_renewals(worker, drained.clone()));
     }
 
     /// The host resources every execution runs on.
@@ -305,15 +604,14 @@ impl<R, W> VerificationEngine<R, W> {
     /// # Cancellation
     /// Dropping the future drops the running graph and releases the
     /// reservation and capacity; nothing is recorded.
-    pub async fn execute<C: Sync>(
+    pub async fn execute<'c>(
         &self,
-        call: &C,
+        call: &W::Call<'c>,
         mut request: VerificationRequest,
         arrived: Instant,
     ) -> Result<VerificationResult, DirectError>
     where
-        R: ExecutionResources<C>,
-        W: VerificationRecording<C>,
+        R: ExecutionResources<W::Call<'c>>,
     {
         let timeout = self.resources.direct_timeout();
         let deadline = arrived + timeout;
@@ -339,7 +637,7 @@ impl<R, W> VerificationEngine<R, W> {
 
         let target = R::target(&resolved);
         let started_at = Utc::now();
-        let deadline = tightened(target.spec, arrived, deadline);
+        let deadline = tightened(target.spec, arrived, Duration::ZERO, deadline);
         let graph = self
             .resources
             .bind(call, &request, &resolved)
@@ -375,13 +673,19 @@ impl<R, W> VerificationEngine<R, W> {
 }
 
 /// `deadline`, or the Verifier's own `limits.timeout_seconds` after
-/// `arrived` when that is sooner.
-fn tightened(spec: &VerifierSpec, arrived: Instant, deadline: Instant) -> Instant {
+/// `arrived` when that is sooner, less what was already `spent` of it.
+pub(crate) fn tightened(
+    spec: &VerifierSpec,
+    arrived: Instant,
+    spent: Duration,
+    deadline: Instant,
+) -> Instant {
     spec.limits
         .as_ref()
         .and_then(|limits| limits.timeout_seconds)
         .map_or(deadline, |seconds| {
-            deadline.min(arrived + Duration::from_secs(u64::from(seconds)))
+            let limit = Duration::from_secs(u64::from(seconds));
+            deadline.min(arrived + limit.saturating_sub(spent))
         })
 }
 
@@ -402,4 +706,4 @@ fn restore_inputs(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

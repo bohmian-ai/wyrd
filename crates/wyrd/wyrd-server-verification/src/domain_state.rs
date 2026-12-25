@@ -415,6 +415,7 @@ pub(crate) mod test_support {
         let verification = Arc::new(Verification::new(
             postgres.wyrd().clone(),
             Arc::clone(bifrost.scribe_outbox()),
+            resources.workloads().clone(),
             None,
             RuntimeLimits::default().execution_timeout,
         ));

@@ -22,7 +22,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
@@ -36,25 +35,22 @@ use monty_types::{
     CallArgs, ExcType, MontyException, MontyObject, NamedValues, ObjectRef, ResourceLimits,
 };
 use serde_json::{Map, Value};
-use skald_spec::{PreparedSchemas, SharedSchema};
 use skald_tool::ToolError;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use vala_verify::blocks::{
-    ActionExecutor, ActionOutput, BlockCall, BlockError, CallInput, CallValue, CheckExecutor,
-    CheckOutput, Delivery, ToolBridge, verdict_from,
-};
+use vala_verify_agent::{Delivery, ToolBridge};
+use vala_verify_eval::{BlockError, CallInput, CallValue};
 use wyrd_runtime::resources::{
     ByteCharge, ByteLedger, CommitObservation, CpuLanes, Operation, ProcessResources, WorkContext,
     Workload, WorkloadManager,
 };
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
-use wyrd_spec::card::verifier::{Action, Check, CodeCall, CodeSource};
+use wyrd_spec::card::verifier::{CodeCall, CodeSource};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::verification::execution::{CallProvenance, Verdict};
+use wyrd_spec::verification::execution::CallProvenance;
 
 use super::HostedLimits;
 use super::evidence::TenantEvidence;
@@ -1281,7 +1277,7 @@ fn answer(
     }
 }
 
-/// Runs `code` actions and checks for one execution.
+/// Runs the code of one execution's `code` actions and checks.
 pub struct CodeExecutor {
     /// The shared sandbox.
     sandbox: Arc<Sandbox>,
@@ -1296,7 +1292,7 @@ impl CodeExecutor {
         Self { sandbox, evidence }
     }
 
-    /// Run `call` with the bound JSON `inputs` and no mounts, returning its
+    /// Run `call` with the bound JSON `inputs` and no mounts, returning its raw
     /// result and the provenance naming the executed source's digest.
     ///
     /// Inline source runs as written; an Artifact source is loaded through
@@ -1306,7 +1302,7 @@ impl CodeExecutor {
     /// Returns [`BlockError::Terminal`] for an unresolved Artifact path
     /// reference, non-UTF-8 Artifact source, or an evidence input, plus
     /// [`TenantEvidence::artifact`] and [`Sandbox::run`] failures.
-    async fn run(
+    pub async fn run(
         &self,
         call: &CodeCall,
         inputs: &BTreeMap<String, CallInput>,
@@ -1354,60 +1350,6 @@ impl CodeExecutor {
                 runtime: call.runtime,
             },
         ))
-    }
-}
-
-#[async_trait]
-impl ActionExecutor for CodeExecutor {
-    /// Run a `code` action and return its JSON result.
-    ///
-    /// # Errors
-    /// Returns [`BlockError::Terminal`] for a non-code action, plus
-    /// [`Self::run`] failures.
-    async fn execute(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
-        let Action::Code(code) = call.block else {
-            return Err(terminal(
-                "the code executor runs only code actions".to_owned(),
-            ));
-        };
-        let (output, provenance) = self.run(code, &call.inputs, call.deadline).await?;
-        Ok(ActionOutput {
-            output: output.into(),
-            provenance: Some(provenance),
-        })
-    }
-}
-
-#[async_trait]
-impl CheckExecutor for CodeExecutor {
-    /// Run a `code` check and return its Verdict as the code returned it,
-    /// a citation omitting its locator citing the whole source; the engine
-    /// validates its citations.
-    ///
-    /// # Errors
-    /// Returns [`BlockError::Terminal`] for a non-code check or a result
-    /// [`verdict_from`] refuses against the check's declared `verdict`
-    /// format, plus [`Self::run`] failures.
-    async fn execute(&self, call: BlockCall<'_, Check>) -> Result<CheckOutput, BlockError> {
-        let Check::Code(code) = call.block else {
-            return Err(terminal(
-                "the code executor runs only code checks".to_owned(),
-            ));
-        };
-        let schema = code
-            .response_schema()
-            .map_err(|error| terminal(format!("the code check format is invalid: {error}")))?;
-        let (mut value, provenance) = self.run(&code.call, &call.inputs, call.deadline).await?;
-        Verdict::spell_whole_source(&mut value);
-        let schema = SharedSchema::new(Value::Object(schema));
-        let verdict = verdict_from(&PreparedSchemas::default(), &schema, value)?;
-        Ok(CheckOutput {
-            verdict,
-            actual: None,
-            detail: None,
-            provenance: Some(provenance),
-            consumed: std::collections::BTreeSet::new(),
-        })
     }
 }
 

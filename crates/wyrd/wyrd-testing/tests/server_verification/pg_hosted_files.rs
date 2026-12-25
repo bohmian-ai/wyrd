@@ -4,19 +4,15 @@
 //! Each File is uploaded through the shared storage lifecycle, so the reader
 //! locates it only through the completed upload record production writes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use skald_spec::{MediaFormat, MediaSource};
-use vala_verify::blocks::{
-    ActionExecutor, BlockCall, BlockError, CallInput, CallValue, EvidenceReader, Position,
-    ToolCallsOwner,
-};
+use vala_verify_agent::EvidenceMedia;
+use vala_verify_eval::{BlockError, EvidenceReader};
 use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::hosted::evidence::TenantEvidence;
 use wyrd_spec::auth::Sha256Hex;
-use wyrd_spec::card::verifier::Action;
 use wyrd_spec::ids::SlotName;
-use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{CallProvenance, Citation, InputDeclaration, Locator};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
@@ -227,8 +223,8 @@ async fn evidence_binds_native_media_only() {
         .expect("test server shuts down");
 }
 
-/// `extract` reads `from` evidence and returns the locked shape with
-/// extractor provenance; non-evidence `from` is refused.
+/// `extract` reads its evidence and returns the locked shape with extractor
+/// provenance.
 ///
 /// # Panics
 /// Panics when the output or provenance differs.
@@ -237,34 +233,10 @@ async fn extract_action_returns_locked_shape() {
     let uploads = Uploads::start().await;
     let sha256 = uploads.put(b"a,b\n1,2").await;
     let evidence = uploads.reader();
-    let id = TaskId::new("pull").expect("task id");
-    let block: Action =
-        serde_json::from_value(serde_json::json!({"kind": "extract", "from": "inputs.sheet"}))
-            .expect("extract action");
-    let call = |value| BlockCall {
-        id: &id,
-        position: Position::Step,
-        block: &block,
-        inputs: BTreeMap::from([(
-            "from".to_owned(),
-            CallInput {
-                value,
-                sources: BTreeSet::new(),
-            },
-        )]),
-        workspace: BTreeMap::new(),
-        deadline: tokio::time::Instant::now(),
-        attempt: 1,
-        item_index: None,
-        iteration_index: None,
-        tool_calls: ToolCallsOwner::default().handle(),
-    };
-    let output = ActionExecutor::execute(
-        &evidence,
-        call(CallValue::Evidence(file(sha256, 7, MediaFormat::Csv))),
-    )
-    .await
-    .expect("csv extracts");
+    let output = evidence
+        .extract(&file(sha256, 7, MediaFormat::Csv))
+        .await
+        .expect("csv extracts");
     assert_eq!(
         output.output,
         serde_json::json!({"format": "csv", "rows": [["a", "b"], ["1", "2"]]})
@@ -274,14 +246,6 @@ async fn extract_action_returns_locked_shape() {
         Some(CallProvenance::Extract {
             version: wyrd_extract::EXTRACT_VERSION.to_owned()
         })
-    );
-    assert!(
-        ActionExecutor::execute(
-            &evidence,
-            call(CallValue::Json(serde_json::json!(1).into()))
-        )
-        .await
-        .is_err()
     );
     uploads
         .server

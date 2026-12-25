@@ -54,8 +54,8 @@ use wyrd_spec::verification::execution::{PullRequestActivation, PullRequestRef};
 use wyrd_sql::queries::cards::{card_scopes, repository_family_name, selected_repository};
 use wyrd_sql::queries::verifier_executions::{
     Admission, Admitted, PullRequestAdmission, PullRequestCause, PullRequestEnd,
-    PullRequestExecution, PullRequestGeneration, PullRequestKey, PullRequestPins,
-    PullRequestTarget, VerifierExecutionQueue,
+    PullRequestGeneration, PullRequestKey, PullRequestPins, PullRequestTarget,
+    VerifierExecutionQueue,
 };
 
 use crate::authority::{AuthorityRefusal, BackgroundAuthority};
@@ -789,21 +789,19 @@ impl<'a> GithubPullRequests<'a> {
         tenant: DataTenantId,
         generation: &PullRequestGeneration,
     ) -> Result<Vec<ExecutionId>, WyrdError> {
-        let reserved: Vec<&PullRequestExecution> = generation
-            .executions
-            .iter()
-            .filter(|execution| {
+        let unretained = || {
+            generation.executions.iter().filter(|execution| {
                 execution.reserved
                     || execution.refused
                     || execution.status == VerificationExecutionStatus::Cancelled
             })
-            .collect();
+        };
         let executions: Vec<ExecutionId> = generation
             .executions
             .iter()
             .map(|execution| execution.execution_id)
             .collect();
-        if reserved.is_empty() {
+        if unretained().next().is_none() {
             self.record_review(tenant, generation);
             return Ok(executions);
         }
@@ -815,12 +813,13 @@ impl<'a> GithubPullRequests<'a> {
         if !scribe.sink().reaches_scribe() {
             return Err(unavailable());
         }
-        let submissions = self.state.verification.submissions();
-        let staged = scribe
-            .reserve(reserved.len())
-            .map_err(crate::control::service::staging_full)?;
+        // Every member's capacity is held before any input is staged, so a
+        // full outbox refuses the generation whole.
+        let reserved = unretained()
+            .map(|execution| Ok((execution, self.state.verification.reserve_submission()?)))
+            .collect::<Result<Vec<_>, WyrdError>>()?;
         let mut replies = Vec::with_capacity(reserved.len());
-        for execution in reserved {
+        for (execution, capacity) in reserved {
             let row = ResultPayloadBuilder::new(
                 ResultRun {
                     execution_id: execution.execution_id,
@@ -842,26 +841,18 @@ impl<'a> GithubPullRequests<'a> {
             )
             .inputs(InputRecord::PullRequest(&generation.pins.source))
             .map_err(|error| WyrdError::internal(error.to_string()))?;
-            let queued = submissions
-                .reserve(1)
-                .map_err(crate::control::service::staging_full)?;
             let (reply, admitted) = AdmissionReply::channel();
-            staged.stage(
+            self.state.verification.submit(
+                capacity,
                 tenant,
-                ScribeWrite::ExecutionInputs {
-                    row,
-                    attribution: execution.attribution,
-                    queued: Some(crate::submissions::handoff(
-                        queued,
-                        Queued {
-                            admission: Admission::PullRequest(PullRequestAdmission {
-                                execution_id: execution.execution_id,
-                                attribution: execution.attribution,
-                            }),
-                            claim: None,
-                            reply: Some(reply),
-                        },
-                    )),
+                row,
+                Queued {
+                    admission: Admission::PullRequest(PullRequestAdmission {
+                        execution_id: execution.execution_id,
+                        attribution: execution.attribution,
+                    }),
+                    claim: None,
+                    reply: Some(reply),
                 },
             );
             replies.push(admitted);

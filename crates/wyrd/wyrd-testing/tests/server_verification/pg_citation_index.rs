@@ -14,8 +14,8 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tracing::Instrument as _;
-use vala_verify::blocks::{
-    BlockError, CallInput, CallValue, EngineError, EvidenceReader, EvidenceReferences,
+use vala_verify_eval::{
+    BlockError, CallInput, CallValue, DriftChecks, EngineError, EvidenceReader, EvidenceReferences,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -2537,8 +2537,8 @@ impl Desk {
     ///
     /// # Panics
     /// Panics if the fixture Verifier name is invalid.
-    fn highlight_engine(&self, blocks: &HostedBlocks) -> vala_verify::blocks::VerificationGraph {
-        use vala_verify::blocks::{BlockClock, DriftChecks};
+    fn highlight_engine(&self, blocks: &HostedBlocks) -> vala_verify_eval::VerificationGraph {
+        use vala_verify_eval::BlockClock;
         use wyrd_server_outbox::GatewayCallContext;
         use wyrd_server_verification::hosted::blocks::Execution;
         use wyrd_server_verification::telemetry::{Envelopes, ExecutionMode};
@@ -2566,7 +2566,7 @@ impl Desk {
                 routes: &BTreeMap::new(),
                 subject: GatewayCallContext::default(),
                 defer_unlanded_traces: false,
-                drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
+                drift: DriftChecks::default(),
                 clock: BlockClock::default(),
                 envelopes: Envelopes::default(),
                 execution: None,
@@ -3232,7 +3232,6 @@ async fn repeated_selections(include_passage: bool) {
                     assert_eq!(observed.count, 0, "non-payload noise: {observed:?}");
                 }
             }
-            drop(engine);
             let live = memory.used();
             assert_eq!(*settled.get_or_insert(live), live, "residual charge");
         }

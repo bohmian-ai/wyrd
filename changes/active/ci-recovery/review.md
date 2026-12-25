@@ -105,3 +105,12 @@ This review covered planning only. No CI execution or implementation was assesse
   - **F4 (closed):** Native collection wired across all three Vitest configs (`ciCases()`) and nextest (including redirected journeys) with interruption regressions for both.
   - **F5 (closed):** Strict record ordering, single exit, required fields, and raw-byte trailing truncation validated.
   - **F6 (closed):** `ci_report.py:publish()` guards summary I/O and preserves lane exit status.
+
+## TASK-008 — Retire the temporary build recorder
+
+- **Candidate:** Working tree on `feat/ci-recovery-task-008` (base `origin/main` `f671ec7e72`; diff SHA-256 `f6299d1aedecb3da5d6faba292e5f0c33ecb31159d6614859d76828af3dc38e1`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, medium)
+- **Local verdict:** **PASS** (Round 1: zero material findings)
+- **CI / human approval:** Pending PR publication, selected PR CI verification, and merge (separate from local PASS)
+- **Verified scope:** Removed `.github/workflows/ci-debug.yml`, `scripts/ci/diagnose-build.sh`, and `[tasks."ci:diagnose-build"]` in `mise.toml` together; recorded replacement proof in `changes/active/ci-recovery/tasks/TASK-008-retire-build-diagnostics.md` matching all 68 workspace packages and 106 non-`bench` test binaries to green PR #260 run `51716181998` (19/19 passed; tree `d07d3f16b` identical to `main` `f671ec7e72`). Confirmed zero remaining live callers, intact historical records, `mise run check:ci-selection`, `mise run lint:workspace:governance`, and unchanged seven-job full-gate selection.
+- **Residual note:** Remote branch `origin/ci-debug` still holds its historical copy of the workflow; deleting it requires separate maintainer approval.

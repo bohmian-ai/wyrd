@@ -107,9 +107,31 @@ usage = '''
 arg "<target>" help="wyrd-testing test target name (e.g. server_transport, server_platform, server_verification, server_registry, server, oracle, scribe, forge, otlp, gateway)"
 arg "<filter>" help="Nextest filter expression"
 '''
-depends = ["build:server"]
-env = { WYRD_REQUIRE_SPA = "1" }
-run = '''scripts/postgres/with-test-postgres.sh -- bash -lc 'set -euo pipefail; mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test "$1" --no-tests=fail -E "$2"' _ "$usage_target" "$usage_filter"'''
+run = '''
+set -eu
+case "$usage_target" in
+  server_transport|server_platform)
+    unset WYRD_SPA_DIST_DIR
+    export WYRD_REQUIRE_SPA=1
+    mise run build:server
+    ;;
+  *)
+    target_dir="${CARGO_TARGET_DIR:-target}"
+    case "$target_dir" in
+      /*) ;;
+      *) target_dir="$PWD/$target_dir" ;;
+    esac
+    no_spa="$target_dir/no-spa"
+    mkdir -p "$no_spa"
+    [ ! -e "$no_spa/index.html" ] || rm -f "$no_spa/index.html"
+    unset WYRD_REQUIRE_SPA
+    export WYRD_SPA_DIST_DIR="$no_spa"
+    cargo build --locked -p wyrd-server --bin wyrd-server -p workspace-hack -p wyrd-testing
+    "$target_dir/debug/wyrd-server" --version
+    ;;
+esac
+scripts/postgres/with-test-postgres.sh -- bash -lc 'set -euo pipefail; mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test "$1" --no-tests=fail -E "$2"' _ "$usage_target" "$usage_filter"
+'''
 
 [tasks."impl:warm"]
 hide = true

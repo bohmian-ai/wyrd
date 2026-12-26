@@ -442,10 +442,12 @@ def test_named_test_only_and_shared_fixture_routes(repo: LoadedRepo) -> None:
         board_run = str(tasks_map["test:board:ui"].get("run", ""))
         board_env = tasks_map["test:board:ui"].get("env", {}) or {}
         assert board_env.get("WYRD_UI_BOARD_SUITE") != "providers", board_env
+        assert "WYRD_UI_BOARD_SUITE=providers" not in board_run, (
+            f"test:board:ui command body must not set WYRD_UI_BOARD_SUITE=providers: {board_run}"
+        )
         assert any(
             "cargo nextest run" in line
             and "test(=identity_ui_e2e::board_ui_journey)" in line
-            and "WYRD_UI_BOARD_SUITE=providers" not in line
             for line in board_run.splitlines()
         ), f"test:board:ui must run board_ui_journey on the default suite: {board_run}"
 
@@ -490,9 +492,22 @@ def test_named_test_only_and_shared_fixture_routes(repo: LoadedRepo) -> None:
     mutated_tasks["test:board:ui"]["run"] = "true"
     try:
         assert_distinct_board_suites(mutated_tasks)
-        raise AssertionError("removing default board command from test:board:ui must fail")
     except AssertionError as err:
         assert "board_ui_journey" in str(err), err
+    else:
+        raise AssertionError("removing default board command from test:board:ui must fail")
+
+    # Exporting WYRD_UI_BOARD_SUITE=providers anywhere in test:board:ui must fail.
+    mutated_board_export = copy.deepcopy(repo.tasks)
+    mutated_board_export["test:board:ui"]["run"] = (
+        "export WYRD_UI_BOARD_SUITE=providers\n" + str(mutated_board_export["test:board:ui"]["run"])
+    )
+    try:
+        assert_distinct_board_suites(mutated_board_export)
+    except AssertionError as err:
+        assert "WYRD_UI_BOARD_SUITE=providers" in str(err), err
+    else:
+        raise AssertionError("exporting WYRD_UI_BOARD_SUITE=providers in test:board:ui must fail")
 
     # Moving WYRD_UI_BOARD_SUITE=providers onto the neighboring identity command must fail.
     mutated_suite = copy.deepcopy(repo.tasks)
@@ -508,9 +523,10 @@ def test_named_test_only_and_shared_fixture_routes(repo: LoadedRepo) -> None:
     mutated_suite["test:identity:ui:suite"]["run"] = "\n".join(moved_lines)
     try:
         assert_distinct_board_suites(mutated_suite)
-        raise AssertionError("moving WYRD_UI_BOARD_SUITE=providers off board_ui_journey must fail")
     except AssertionError as err:
         assert "WYRD_UI_BOARD_SUITE=providers" in str(err), err
+    else:
+        raise AssertionError("moving WYRD_UI_BOARD_SUITE=providers off board_ui_journey must fail")
 
     for img_name in ("image (ubuntu-24.04)", "image (ubuntu-24.04-arm)", "image (rocky-9-amd64)"):
         assert "test:identity:ui:container" in by_name[img_name].lanes

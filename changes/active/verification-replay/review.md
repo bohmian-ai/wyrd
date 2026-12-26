@@ -28,7 +28,7 @@ verdicts remain open.
 
 - **Revision:** `a0674798c..5f20a0d30` (branch `task/verification-replay/TASK-002`)
 - **Reviewer:** Codex `gpt-6.3-astra` (medium, read-only)
-- **Verdict:** **PASS** (after R1 `FIX_REQUIRED` at `d4b2eb2f4` and R2 repair verification at `5f20a0d30`)
+- **Verdict:** **PASS** (after R1 `FIX_REQUIRED` at `d4b2eb2f4` and R2 repair verification at `5f20a0d30`; merged in [PR #313](https://github.com/bohmian-ai/wyrd/pull/313) at `8966645de`)
 - **Closed findings:**
   1. **F1 — Interrupted remaining budget (`REQ-002, REQ-006`):** Both retry and no-retry interruption branches pin exact attempt numbers, provider requests, tool runs, historical spend, refusal reasons, and subsequent graph capacity.
   2. **F2 — Independent scheduling & publication fields (`REQ-002, REQ-006`):** Live-vs-selected comparisons cover nonempty settlement sources, discarded speculative dispositions with reasons, and distinct JSON/File receipts; restored citations exercise source lineage; ordered File receipts and cumulative byte-budget enforcement (78 refused, 77 accepted) verified across stored history.

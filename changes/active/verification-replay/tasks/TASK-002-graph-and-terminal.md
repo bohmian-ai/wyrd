@@ -1,7 +1,7 @@
 ---
 id: TASK-002
 kind: implementation
-status: review
+status: complete
 spec: SPEC-verification-replay
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-005, REQ-006, REQ-007]

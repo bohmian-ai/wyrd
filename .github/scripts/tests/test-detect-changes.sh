@@ -1133,6 +1133,199 @@ PY
   grep -qx "full_gate=false" "$out_push"
   grep -qx "package_server=true" "$out_push"
 
+  # Real Git unusual-path regressions across PR (base..merge), push (before..head),
+  # and zero-base (ls-tree -z): trailing space, whitespace-only, non-ASCII UTF-8,
+  # and embedded-newline filenames.
+  # 5a. Trailing space on a neutral-looking path -> full gate on PR and push.
+  git checkout -q -b trailing-space "$base2_sha"
+  mkdir -p changes/active/x
+  printf '# trailing space\n' > 'changes/active/x/review.md '
+  git add 'changes/active/x/review.md '
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "add trailing space file"
+  ts_head="$(git rev-parse HEAD)"
+  git checkout -q -b trailing-space-merge "$base2_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$ts_head" -m "merge trailing space"
+  ts_merge="$(git rev-parse HEAD)"
+
+  out_ts_pr="$git_sandbox/out_ts_pr.txt"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$ts_head" \
+    "WYRD_MERGE_SHA=$ts_merge" \
+    "GITHUB_OUTPUT=$out_ts_pr" > /dev/null
+  grep -qx "any=true" "$out_ts_pr"
+  grep -qx "full_gate=true" "$out_ts_pr"
+
+  out_ts_push="$git_sandbox/out_ts_push.txt"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=push" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$ts_head" \
+    "GITHUB_OUTPUT=$out_ts_push" > /dev/null
+  grep -qx "any=true" "$out_ts_push"
+  grep -qx "full_gate=true" "$out_ts_push"
+
+  # 5b. Whitespace-only filename ("   ") -> any=true, full_gate=true on PR and push.
+  git checkout -q -b spaces-only "$base2_sha"
+  printf 'spaces\n' > '   '
+  git add '   '
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "add three-space file"
+  sp_head="$(git rev-parse HEAD)"
+  git checkout -q -b spaces-only-merge "$base2_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$sp_head" -m "merge three-space file"
+  sp_merge="$(git rev-parse HEAD)"
+
+  out_sp_pr="$git_sandbox/out_sp_pr.txt"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$sp_head" \
+    "WYRD_MERGE_SHA=$sp_merge" \
+    "GITHUB_OUTPUT=$out_sp_pr" > /dev/null
+  grep -qx "any=true" "$out_sp_pr"
+  grep -qx "full_gate=true" "$out_sp_pr"
+
+  out_sp_push="$git_sandbox/out_sp_push.txt"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=push" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$sp_head" \
+    "GITHUB_OUTPUT=$out_sp_push" > /dev/null
+  grep -qx "any=true" "$out_sp_push"
+  grep -qx "full_gate=true" "$out_sp_push"
+
+  # 5c. Non-ASCII UTF-8 neutral record (changes/active/café/review.md) -> accounted empty
+  # on PR and push (unquoted via -z), and visible unquoted in zero-base ls-tree summary.
+  git checkout -q -b utf8-neutral "$base2_sha"
+  mkdir -p 'changes/active/café'
+  printf '# utf8 review\n' > 'changes/active/café/review.md'
+  git add 'changes/active/café/review.md'
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "add utf8 neutral review"
+  utf8_head="$(git rev-parse HEAD)"
+  git checkout -q -b utf8-neutral-merge "$base2_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$utf8_head" -m "merge utf8 neutral review"
+  utf8_merge="$(git rev-parse HEAD)"
+
+  out_u8_pr="$git_sandbox/out_u8_pr.txt"
+  sum_u8_pr="$git_sandbox/sum_u8_pr.md"
+  plan_u8_pr="$git_sandbox/plan_u8_pr.json"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$utf8_head" \
+    "WYRD_MERGE_SHA=$utf8_merge" \
+    "WYRD_PLAN_FILE=$plan_u8_pr" \
+    "GITHUB_OUTPUT=$out_u8_pr" \
+    "GITHUB_STEP_SUMMARY=$sum_u8_pr" > /dev/null
+  grep -qx "any=true" "$out_u8_pr"
+  grep -qx "full_gate=false" "$out_u8_pr"
+  grep -q 'changes/active/café/review.md' "$sum_u8_pr"
+  python3 - "$plan_u8_pr" <<'PY'
+import json, sys
+p = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert p["accounted_empty"] is True and p["jobs"] == [], p
+PY
+
+  out_u8_push="$git_sandbox/out_u8_push.txt"
+  plan_u8_push="$git_sandbox/plan_u8_push.json"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=push" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$utf8_head" \
+    "WYRD_PLAN_FILE=$plan_u8_push" \
+    "GITHUB_OUTPUT=$out_u8_push" > /dev/null
+  grep -qx "any=true" "$out_u8_push"
+  grep -qx "full_gate=false" "$out_u8_push"
+  python3 - "$plan_u8_push" <<'PY'
+import json, sys
+p = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert p["accounted_empty"] is True and p["jobs"] == [], p
+PY
+
+  # 5d. Zero-base push (ls-tree -r -z) on a tree containing only UTF-8 neutral files
+  # vs a tree containing a trailing-space file preserves exact paths without quoting.
+  zb_repo="$git_sandbox/zb-repo"
+  mkdir -p "$zb_repo/changes/active/café"
+  (
+    cd "$zb_repo"
+    git init -q -b main
+    cp "$REPO_ROOT/mise.toml" mise.toml
+    printf '# utf8 only\n' > 'changes/active/café/review.md'
+    git add 'changes/active/café/review.md'
+    git -c user.name=Test -c user.email=test@example.com commit -q -m "utf8 neutral root"
+    zb_u8="$(git rev-parse HEAD)"
+    out_zb_u8="$git_sandbox/out_zb_u8.txt"
+    sum_zb_u8="$git_sandbox/sum_zb_u8.md"
+    plan_zb_u8="$git_sandbox/plan_zb_u8.json"
+    run_detect_clean \
+      "WYRD_CARGO_METADATA=$git_meta" \
+      "WYRD_EVENT_NAME=push" \
+      "WYRD_CHANGE_BASE=$(printf '%040d' 0)" \
+      "WYRD_CHANGE_HEAD=$zb_u8" \
+      "WYRD_PLAN_FILE=$plan_zb_u8" \
+      "GITHUB_OUTPUT=$out_zb_u8" \
+      "GITHUB_STEP_SUMMARY=$sum_zb_u8" > /dev/null
+    grep -qx "any=true" "$out_zb_u8"
+    grep -qx "full_gate=false" "$out_zb_u8"
+    grep -q 'changes/active/café/review.md' "$sum_zb_u8"
+    python3 - "$plan_zb_u8" <<'PY'
+import json, sys
+p = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert p["accounted_empty"] is True and p["jobs"] == [], p
+PY
+
+    printf '# trailing space\n' > 'changes/active/café/review.md '
+    git add 'changes/active/café/review.md '
+    git -c user.name=Test -c user.email=test@example.com commit -q -m "add trailing space to zero-base tree"
+    zb_ts="$(git rev-parse HEAD)"
+    out_zb_ts="$git_sandbox/out_zb_ts.txt"
+    run_detect_clean \
+      "WYRD_CARGO_METADATA=$git_meta" \
+      "WYRD_EVENT_NAME=push" \
+      "WYRD_CHANGE_BASE=$(printf '%040d' 0)" \
+      "WYRD_CHANGE_HEAD=$zb_ts" \
+      "GITHUB_OUTPUT=$out_zb_ts" > /dev/null
+    grep -qx "any=true" "$out_zb_ts"
+    grep -qx "full_gate=true" "$out_zb_ts"
+  )
+
+  # 5e. Embedded-newline filename in real Git PR merge fails closed and cannot inject outputs.
+  git checkout -q -b newline-name "$base2_sha"
+  nl_path=$'changes/active/x/bad\nfull_gate=false'
+  mkdir -p changes/active/x
+  printf 'newline\n' > "$nl_path"
+  git add "$nl_path"
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "add newline filename"
+  nl_head="$(git rev-parse HEAD)"
+  git checkout -q -b newline-name-merge "$base2_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$nl_head" -m "merge newline filename"
+  nl_merge="$(git rev-parse HEAD)"
+
+  out_nl_pr="$git_sandbox/out_nl_pr.txt"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$nl_head" \
+    "WYRD_MERGE_SHA=$nl_merge" \
+    "GITHUB_OUTPUT=$out_nl_pr" > /dev/null
+  grep -qx "any=true" "$out_nl_pr"
+  grep -qx "full_gate=true" "$out_nl_pr"
+  if grep -qx "full_gate=false" "$out_nl_pr"; then
+    echo "newline filename injected full_gate=false into GITHUB_OUTPUT" >&2
+    exit 1
+  fi
+
+  # Restore merge_sha before negative PR candidate checks.
+  git checkout -q "$merge_sha"
+
   # Negative PR candidate checks: every mismatch must exit non-zero with a diagnostic.
   expect_candidate_fail() {
     local desc="$1" b="$2" h="$3" m="$4" co="$5"

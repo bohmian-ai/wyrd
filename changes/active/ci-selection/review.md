@@ -103,3 +103,19 @@ checks.
 
 1. Live PR CI run on the published TASK-003 PR.
 2. Integrated change acceptance (`$wyrd-change-review`) after TASK-003 merges to `main` (live scoped + full workflow comparison, recovery `ci_cases.py` reconciliation against `17a1551a57` / run `51780746690`, and outstanding TASK-001 live verification notes).
+
+## Integrated Change Review (`$wyrd-change-review`)
+
+- **Code & local contract status:** `PASS` (Codex `gpt-6.3-astra` medium on `3cc1b11a9c..df2ff80ae4` + follow-up NUL-path fix `df2ff80ae4..e58fe4aaf8`)
+- **Live acceptance status:** `DEFERRED` (packet kept active until Stages 3–4 stabilize hosted `ubuntu-24.04` runners so full-gate and scoped runs complete reliably without hosted-runner drops/flakes)
+- **Landed PRs:**
+  - PR #294 (`d47ab93b5b`) — `TASK-001`: PR merge candidate verification, canonical `CiPlan`, `ci complete` job reconciliation, direct SDK matrices.
+  - PR #299 (`1ef48b4047`) — intervening `main` change moving `lints-test.yml` and `nightly.yml` shards off AWS RunsOn onto free `ubuntu-24.04`.
+  - PR #302 (`29ff968a1b`) — `TASK-002`: downstream consumer closure before Bifrost shortcuts, CLI dev-edge packaging isolation, explicit reviewed test/fixture routes, fast single-load declaration checks.
+  - PR #303 (`df2ff80ae4`) — `TASK-003`: verified `base..merge` PR diffing, positive-ownership-first neutral exclusion, parameterized invariance across all 18 named routes/fixtures.
+  - Follow-up fix (`e58fe4aaf8`) — NUL-delimited (`-z`) Git path collection across PR, push, and zero-base paths, fail-closed control-char/non-UTF-8 handling, and single-line `$GITHUB_OUTPUT` sanitization.
+
+### Remaining live acceptance gates before `$wyrd-complete`
+
+1. **REQ-002 / REQ-005:** Full-green live `ci complete` reconciliation run (including retained-plan continuity across partial reruns) once Stages 3–4 stabilize hosted `ubuntu-24.04` runners (`families`, `journeys`, `bifrost`).
+2. **REQ-003 / REQ-004 / REQ-005:** Post-land qualifying scoped product PR execution, live fork-PR `GITHUB_TOKEN` (`actions: read`) lookup proof, and `ci_cases.py compare` / `ci_report.py run` reconciliation against `17a1551a57:changes/active/ci-recovery/results/expected-cases.json` and run `51780746690`.

@@ -66,7 +66,7 @@ afterEach(async () => {
 async function shown(status: Partial<SubscriptionStatus>, returned = false, readAt = Date.now()) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const session = { tenant: 'acme', principal_id: 'user-1' } as BrowserSessionView;
-  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
   client.setQueryData(queryKeys.subscription(session.tenant, session.principal_id), { ...STATUS, ...status }, { updatedAt: readAt });
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -128,6 +128,39 @@ test('an old quote cannot be accepted until the read replacing it answers', asyn
   await press('Continue to payment');
   await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
   expect(JSON.parse(String(send.mock.calls[1][1]?.body))).toMatchObject({ quoted_at });
+});
+
+test('agreeing to one retention never agrees to a shorter one read later', async () => {
+  let answer = (_: Response) => {};
+  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+  const { host, button, press } = await shown({ term: TERM, offers: [OFFER] }, false, Date.now() - 16 * 60_000);
+  await press('Choose Small');
+  const consent = () => host.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  await act(async () => consent().click());
+  expect(consent().checked).toBe(true);
+  const shorter: SubscriptionOffer = { ...OFFER, shorter_retention: { amount: 1, unit: 'days' } };
+  await act(async () => answer(Response.json({ ...STATUS, term: TERM, catalog_revision: 'r2', offers: [shorter] })));
+  await vi.waitFor(() => expect(button('Schedule change')).toBeDefined());
+  expect(host.textContent).toContain('Data is kept for 1 day');
+  expect(consent().checked).toBe(false);
+  expect(button('Schedule change')?.disabled).toBe(true);
+  await act(async () => consent().click());
+  expect(button('Schedule change')?.disabled).toBe(false);
+});
+
+test('a quote that could not be read again stays refused until one is', async () => {
+  const upgrade: SubscriptionOffer = { ...OFFER, change: 'upgrade', amount_due: '17', effective_at: null, shorter_retention: null };
+  const send = vi.fn(async () => new Response('{}', { status: 403 }));
+  vi.stubGlobal('fetch', send);
+  const { host, button, press } = await shown({ term: TERM, offers: [upgrade] }, false, Date.now() - 16 * 60_000);
+  await press('Choose Small');
+  await vi.waitFor(() => expect(button('Retry')?.disabled).toBe(false));
+  expect(host.textContent).toContain('The latest subscription could not be read');
+  expect(button('Price not updated')?.disabled).toBe(true);
+  send.mockImplementation(async () => Response.json({ ...STATUS, term: TERM, offers: [upgrade] }));
+  await press('Retry');
+  await vi.waitFor(() => expect(button('Continue to payment')?.disabled).toBe(false));
+  expect(button('Retry')).toBeUndefined();
 });
 
 test('a quote left on screen is read again before it can expire', async () => {

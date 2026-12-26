@@ -2,14 +2,11 @@
 
 Status: finalized
 
-**[Verification runtime](../../active/verification-runtime/design/notes.md) has a finalized design.**
-[Specification revision 1](../../active/verification-runtime/spec.md) is approved for planning.
-The [proposed tasks](../../active/verification-runtime/tasks/README.md) start with direct execution.
-The first working path runs a direct Assert
-through the production evaluator with in-memory resources. The same check
-through the hosted route returns the same ordered judgment. This first
-usable path separates execution from infrastructure while keeping storage
-stable.
+**[Verification runtime](../../completed/2026/verification-runtime.md) is completed on `main` (`72676a08b0`, PR #308).**
+Direct and queued work now run through one four-crate Vala engine with
+in-memory or server resources while keeping storage stable, isolating
+evaluation and history builds with Hakari, and moving token estimation to
+Skald providers.
 
 The [initiative design](design.md) and [diagram](architecture.html) describe
 the target. Each change has its own packet and acceptance decision.
@@ -34,8 +31,9 @@ evaluate against the measured bottleneck.
 ## From design to acceptance
 
 - Prepare and check the [combined source](design.md#integration-activation-and-release)
-  separately. For runtime, target `verification-engine` as specified in the
-  [task plan](../../active/verification-runtime/tasks/README.md). Integrate into `main` later.
+  separately. Change 1 ([`verification-runtime`](../../completed/2026/verification-runtime.md))
+  has landed on `main`; deliver changes 2–5 directly to `main` under the
+  standard trunk-based workflow.
 - Open only the selected change. Start its [design, spec and plan](../../spec-driven-development.md#change-artifact-lifecycle)
   from the shared decisions and current owners. Use [coherent PRs](../../spec-driven-development.md#task-contract).
   Name the input, observable checkpoint, failure

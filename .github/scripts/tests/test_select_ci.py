@@ -1108,6 +1108,9 @@ def test_parameterized_neutral_record_invariance_and_unknown_directory_fail_clos
         ("pg_merge_http_protected.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/pg_merge_http_protected.rs",)),
         ("pg_router_smoke/forge_passes.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/pg_router_smoke/forge_passes.rs",)),
         ("keycloak-realm.json", ("tests/fixtures/identity/keycloak-realm.json",)),
+        ("keycloak-realm-2.json", ("tests/fixtures/identity/keycloak-realm-2.json",)),
+        ("dex-config.yaml", ("tests/fixtures/identity/dex-config.yaml",)),
+        ("with-identity-providers.sh", ("scripts/identity/with-identity-providers.sh",)),
         ("connect-github.mdx", ("docs/src/content/docs/operate/connect-github.mdx",)),
         ("pre_tenant_mount_operations.txt", ("crates/wyrd/wyrd-testing/tests/server_transport/pre_tenant_mount_operations.txt",)),
     )

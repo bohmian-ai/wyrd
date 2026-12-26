@@ -880,7 +880,7 @@ fi
 
   # Merge-only conflict resolution edit present only in merge_edit_sha, not head_sha.
   git checkout -q -b merge-edit "$base2_sha"
-  git merge -q --no-ff --no-commit "$head_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff --no-commit "$head_sha"
   printf '# guide merge resolution\n' > docs/src/index.mdx
   git add docs/src/index.mdx
   git -c user.name=Test -c user.email=test@example.com commit -q -m "pr merge with resolution edit"
@@ -958,7 +958,13 @@ fi
   grep -q "$merge_sha" "$sum_ok"
   grep -q "crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs" "$sum_ok"
   grep -q "changes/active/example/review.md" "$sum_ok"
-  ! grep -q "Cargo.lock" "$sum_ok"
+  if grep -q "Cargo.lock" "$sum_ok"; then
+    echo "unexpected trunk-only Cargo.lock in $sum_ok" >&2
+    exit 1
+  fi
+  grep -q "lane test:board:ui:" "$sum_ok"
+  grep -q "lane test:identity:ui:" "$sum_ok"
+  grep -q "neutral: changes/active/example/review.md" "$sum_ok"
   grep -q "Planned jobs" "$sum_ok"
 
   python3 - "$plan_ok" <<'PY'
@@ -998,7 +1004,11 @@ PY
   grep -qx "full_gate=false" "$out_me"
   grep -qx "docs=true" "$out_me"
   grep -q "docs/src/index.mdx" "$sum_me"
-  ! grep -q "Cargo.lock" "$sum_me"
+  grep -q "docs: docs input docs/src/index.mdx" "$sum_me"
+  if grep -q "Cargo.lock" "$sum_me"; then
+    echo "unexpected trunk-only Cargo.lock in $sum_me" >&2
+    exit 1
+  fi
   python3 - "$plan_me" <<'PY'
 import json, sys
 plan = json.loads(open(sys.argv[1], encoding="utf-8").read())
@@ -1072,7 +1082,11 @@ PY
   grep -q "crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs" "$sum_ev"
   grep -q "changes/active/example/review.md" "$sum_ev"
   grep -q "changes/active/example/evidence.md" "$sum_ev"
-  ! grep -q "Cargo.lock" "$sum_ev"
+  grep -q "neutral: changes/active/example/evidence.md" "$sum_ev"
+  if grep -q "Cargo.lock" "$sum_ev"; then
+    echo "unexpected trunk-only Cargo.lock in $sum_ev" >&2
+    exit 1
+  fi
   python3 - "$plan_ok" "$plan_ev" <<'PY'
 import json, sys
 p1 = json.loads(open(sys.argv[1], encoding="utf-8").read())

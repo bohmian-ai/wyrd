@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use sqlx::types::Json;
 use sqlx::{Error, FromRow};
@@ -504,12 +504,13 @@ pub struct Payment {
 ///
 /// A first plan starts a full cycle at the payment, ending any free one there.
 /// An upgrade adds its pinned grant to the cycle it was quoted in, from the
-/// quote on: the one instant its price and grant were both prorated from,
-/// however much later it was paid. Learned of only after a renewal, it also
-/// raises the renewed cycle to the paid plan. The plan's default limits, a new policy revision and
-/// the settled operation commit together. A first plan paid for after an unpaid
-/// workspace went to operator review is recorded as paid, but the review stands
-/// and keeps the workspace shut. Operator overrides and the workspace's own
+/// quote's deadline on: the one instant its price and grant were both prorated
+/// from. The payment comes before it, so usage already accepted keeps its
+/// allowance and rate. Learned of only after a renewal, it also raises the
+/// renewed cycle to the paid plan. The plan's default limits, a new policy
+/// revision and the settled operation commit together. A first plan paid for
+/// after an unpaid workspace went to operator review is recorded as paid, but
+/// the review stands and keeps the workspace shut. Operator overrides and the workspace's own
 /// limits are kept. Returns `false`, changing nothing, when the operation
 /// already settled or does not exist.
 ///
@@ -583,13 +584,15 @@ pub async fn confirm(
         let cycle = open(conn, tenant, at, at, &segment).await?;
         (cycle.starts_at, cycle.ends_at)
     } else {
-        // The authority refuses a payment after the quote expired; one it took
-        // anyway still buys what was paid for, in the cycle it was priced in.
-        let at = quote.quoted_at;
-        segment.effective_at = at;
-        let Some(cycle) = cycle_at(conn, tenant, at).await? else {
+        let starts = quote.expires_at.unwrap_or(payment.confirmed_at);
+        let Some(cycle) = cycle_at(conn, tenant, starts).await? else {
             return Err(Error::RowNotFound);
         };
+        // The authority must refuse a payment past the deadline. One it took
+        // anyway still counts, inside its cycle, but never from before it.
+        let last = cycle.ends_at - TimeDelta::microseconds(1);
+        let at = starts.max(payment.confirmed_at.min(last));
+        segment.effective_at = at;
         let later = cycles(conn, tenant, cycle.ends_at).await?;
         let mut segments = cycle.segments.0;
         segments.push(segment);

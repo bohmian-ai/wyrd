@@ -50,8 +50,8 @@ use wyrd_spec::ids::{SubscriptionOperationId, TenantPolicyRevisionId};
 use wyrd_spec::subscription::{
     AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityPortal,
     AuthorityPortalRequest, AuthorityReceipt, AuthorityRequest, BillingPortalResponse,
-    BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse, CycleDelinquency,
-    CycleUsage, DelinquencyStage, NOTICE_SIGNATURE_HEADER, PendingSubscription,
+    BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse, CycleCorrection,
+    CycleDelinquency, CycleUsage, DelinquencyStage, NOTICE_SIGNATURE_HEADER, PendingSubscription,
     SubscriptionCatalog, SubscriptionChange, SubscriptionCheckout, SubscriptionNotice,
     SubscriptionPlan, SubscriptionStatus,
 };
@@ -565,7 +565,8 @@ impl Subscriptions {
                         {
                             invoice.receipt = Some(receipt.clone());
                         }
-                        for credit in fresh.credits.iter_mut().filter(|c| c.credit_id == *id) {
+                        let credits = fresh.credits.iter_mut().map(|c| &mut c.credit);
+                        for credit in credits.filter(|credit| credit.credit_id == *id) {
                             credit.receipt = Some(receipt.clone());
                         }
                     }
@@ -753,7 +754,9 @@ impl Subscriptions {
                 let path = format!("/v1/invoices/{id}");
                 self.deliver(&path, &document, (id, tenant, &invoice.subtotal))
                     .await
-            } else if let Some(credit) = cycle.credits.iter().find(|c| c.credit_id == id) {
+            } else if let Some(CycleCorrection { credit, .. }) =
+                cycle.credits.iter().find(|c| c.credit.credit_id == id)
+            {
                 let document = AuthorityCredit {
                     tenant_id: tenant,
                     invoice_id: invoice.invoice_id,
@@ -929,11 +932,14 @@ async fn read_subscription(
         offers: cycles::offers(catalog, &row)?,
         term: cycles::term(&row)?,
         invoice: invoiced.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.0.clone())),
-        credits: invoiced.map_or_else(Vec::new, |cycle| cycle.credits.0.clone()),
+        credits: invoiced
+            .iter()
+            .flat_map(|cycle| cycle.credits.iter().map(|c| c.credit.clone()))
+            .collect(),
         // Once the next invoice carries it, its line shows it instead.
         undercharge: previous
             .filter(|_| row.cycle().is_some_and(|cycle| cycle.invoice.is_none()))
-            .and_then(|cycle| cycle.undercharge.as_ref().map(|short| short.0.clone())),
+            .and_then(cycles::undercharge),
         delinquency: cycles::delinquency(&row),
         limits: cycles::limits(&row, None),
         members: u32::try_from(row.members).unwrap_or(u32::MAX),

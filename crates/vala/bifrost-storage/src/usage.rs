@@ -37,7 +37,6 @@ use crate::namespaces::BifrostNamespace;
 use crate::tables::DomainTable as _;
 use crate::tables::managed_columns::MANAGED_COLUMNS;
 use crate::tables::storage::ObjectsTable;
-use crate::tables::{StorageHourlyTable, UsageHourlyTable};
 
 /// Namespace UUID for deterministic `bifrost.system.usage_hourly` delivery ids
 /// derived from `(tenant, node_id, writer_epoch, wal_lsn_min, wal_lsn_max)`.
@@ -220,9 +219,11 @@ impl Keyed {
 /// The source `table`'s accepted rows count under for `tenant`, or `None` when
 /// they are accounting or platform bookkeeping that is never metered.
 ///
-/// The decision reads only the trusted tenant and table identity. The usage
-/// table itself is excluded so metering never meters its own output; the
-/// object inventory is accounting bookkeeping of storage, which is measured
+/// The decision reads only the trusted tenant and table identity. Every table
+/// of `bifrost.system` is excluded: Wyrd alone writes its audit, query profile,
+/// diagnostic and usage records, so a tenant is never charged for reading or
+/// cleaning up, nor metering for its own output. The object inventory is
+/// accounting bookkeeping of storage, which is measured
 /// as retained storage rather than ingress; and the system owner's rows are
 /// platform bookkeeping, not tenant ingress. The match
 /// is exhaustive over [`BifrostNamespace`], so a new namespace cannot compile
@@ -234,14 +235,9 @@ pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSourc
         return None;
     }
     Some(match table.namespace {
-        BifrostNamespace::Audit
-            if table.name == UsageHourlyTable::NAME || table.name == StorageHourlyTable::NAME =>
-        {
-            return None;
-        }
+        BifrostNamespace::Audit => return None,
         BifrostNamespace::Storage if table.name == ObjectsTable::NAME => return None,
-        BifrostNamespace::Audit
-        | BifrostNamespace::Bifrost
+        BifrostNamespace::Bifrost
         | BifrostNamespace::Storage
         | BifrostNamespace::Experiments
         | BifrostNamespace::Rum

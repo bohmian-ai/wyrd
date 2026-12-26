@@ -167,6 +167,8 @@ struct Account {
     checkout: Uuid,
     /// When that checkout stops working.
     checkout_expires_at: DateTime<Utc>,
+    /// When the accepted terms can no longer be paid, by any checkout.
+    expires_at: Option<DateTime<Utc>>,
 }
 
 /// Everything the provider knows, as the test scripts it.
@@ -265,6 +267,16 @@ impl SimulatorState {
         if account.record.outcome == AuthorityOutcome::Pending {
             account.record.outcome = AuthorityOutcome::Declined;
             account.record.version += 1;
+        }
+    }
+
+    /// Settle `operation` as refused once its terms expired unpaid; an unknown
+    /// one stays unknown.
+    fn expire(&mut self, operation: SubscriptionOperationId) {
+        let now = self.clock();
+        let expires_at = self.accounts.get(&operation).and_then(|a| a.expires_at);
+        if expires_at.is_some_and(|at| at <= now) {
+            self.decline(operation);
         }
     }
 
@@ -778,7 +790,8 @@ impl BillingSimulator {
 
 /// Accept an operation, or return the one already accepted with that identity;
 /// other terms under the same identity are refused. A pending operation gets a
-/// new checkout each time, which replaces its last one.
+/// new checkout each time, which replaces its last one; one whose terms expired
+/// is refused for good.
 ///
 /// # Errors
 /// Returns `503` once every handle dropped.
@@ -816,6 +829,7 @@ async fn submit(
             return_url: request.return_url.clone(),
             checkout,
             checkout_expires_at,
+            expires_at: request.expires_at,
         });
         if account.record.tenant_id != request.tenant_id
             || account.record.plan != request.plan
@@ -828,7 +842,11 @@ async fn submit(
             account.checkout = checkout;
             account.checkout_expires_at = checkout_expires_at;
         }
-        Ok(account.record.clone())
+        state.expire(operation);
+        let account = state.accounts.get(&operation);
+        account
+            .map(|account| account.record.clone())
+            .ok_or(StatusCode::NOT_FOUND)
     });
     Ok(simulator.answer("PUT", operation, answer).await)
 }
@@ -926,7 +944,7 @@ async fn credit(
     alive(&inner)?.accept(&headers, id, BillingDocument::Credit(credit))
 }
 
-/// The canonical record.
+/// The canonical record, refused once its terms expired unpaid.
 ///
 /// # Errors
 /// Returns `503` once every handle dropped.
@@ -936,9 +954,10 @@ async fn read(
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let simulator = alive(&inner)?;
-    let answer = simulator
-        .admit(&headers)
-        .and_then(|()| simulator.record(operation).ok_or(StatusCode::NOT_FOUND));
+    let answer = simulator.admit(&headers).and_then(|()| {
+        simulator.state().expire(operation);
+        simulator.record(operation).ok_or(StatusCode::NOT_FOUND)
+    });
     Ok(simulator.answer("GET", operation, answer).await)
 }
 

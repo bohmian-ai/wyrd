@@ -267,6 +267,18 @@ impl CurrencyCode {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Decimal places of the currency's smallest unit, which every charged
+    /// amount is a whole number of: 2 except where ISO 4217 says otherwise.
+    #[must_use]
+    pub fn minor_digits(&self) -> u8 {
+        match self.as_str() {
+            "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF"
+            | "UGX" | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+            "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
+            _ => 2,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for CurrencyCode {

@@ -21,7 +21,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::ids::SubscriptionOperationId;
 use wyrd_spec::subscription::{
-    BillingReceipt, CycleCredit, CycleDelinquency, CycleInvoice, CycleSegment, CycleUndercharge,
+    BillingReceipt, CycleCorrection, CycleDelinquency, CycleInvoice, CycleSegment, CycleShortfall,
     CycleUsage, DelinquencyEnd, DelinquencyStage, ScheduledChange, SubscriptionChange,
     SubscriptionPlan, SubscriptionQuote,
 };
@@ -114,9 +114,9 @@ pub struct SubscriptionCycleRow {
     /// The invoice that closed the cycle.
     pub invoice: Option<Json<CycleInvoice>>,
     /// Credits of that invoice.
-    pub credits: Json<Vec<CycleCredit>>,
+    pub credits: Json<Vec<CycleCorrection>>,
     /// A shortfall the next invoice adds.
-    pub undercharge: Option<Json<CycleUndercharge>>,
+    pub undercharge: Option<Json<CycleShortfall>>,
     /// What the failed payment of that invoice did; absent unless it failed.
     pub delinquency: Option<Json<CycleDelinquency>>,
 }

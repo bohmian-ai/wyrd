@@ -13,7 +13,7 @@ use wyrd_spec::verification::state::{ExecutionState, InvocationRecord};
 
 use super::{History, HistoryError, HistoryReader};
 use crate::chain::tests::{admission, began, captured, key, released, revisions, turn};
-use crate::{Candidate, Fact, Frame, HISTORY_FORMAT, HistoryKey, Parent, Pointer};
+use crate::{Candidate, FRAME_BYTES, Fact, Frame, HISTORY_FORMAT, HistoryKey, Parent, Pointer};
 
 /// Every frame of `candidate`, owned.
 fn frames(candidate: &Candidate) -> Vec<Frame<'static>> {
@@ -150,6 +150,11 @@ fn a_defect_refuses_only_its_own_history() {
     let newer = changed(&one[0], &|frame| frame.header.format = HISTORY_FORMAT + 1);
     let uncounted = changed(&one[0], &|frame| frame.header.facts = 1);
     let out_of_range = changed(&two[2], &|frame| frame.ordinal = 3);
+    let moved = two[1].bytes[FRAME_BYTES - 1];
+    let short = changed(&two[1], &|frame| {
+        frame.bytes.to_mut().pop();
+    });
+    let long = changed(&two[2], &|frame| frame.bytes.to_mut().insert(0, moved));
     let foreign = changed(&one[0], &|frame| {
         frame.header.key.tenant = DataTenantId::new_v7();
     });
@@ -212,6 +217,11 @@ fn a_defect_refuses_only_its_own_history() {
             "another fact count",
             joined(&[&two, &[uncounted], &zero]),
             corrupt(1),
+        ),
+        (
+            "the same content split elsewhere",
+            joined(&[&two[..1], &[short, long], &one, &zero]),
+            corrupt(2),
         ),
         (
             "an extra frame",

@@ -134,6 +134,15 @@ impl ChainReader {
         if frame.ordinal >= frame.frames {
             return Err(corrupt(revision, "a frame is out of range"));
         }
+        let length = frame.bytes.len();
+        let canonical = if frame.ordinal + 1 < frame.frames {
+            length == FRAME_BYTES
+        } else {
+            length <= FRAME_BYTES && (length > 0 || frame.frames == 1)
+        };
+        if !canonical {
+            return Err(corrupt(revision, "a frame has another length"));
+        }
         if let Some(held) = self.assembly.parts.get(&frame.ordinal) {
             return if held[..] == frame.bytes[..] {
                 Ok(())
@@ -147,7 +156,7 @@ impl ChainReader {
             .parts
             .insert(frame.ordinal, frame.bytes.into_owned());
         if u32::try_from(self.assembly.parts.len()) == Ok(frame.frames) {
-            self.verify(frame.header, frame.frames)?;
+            self.verify(frame.header)?;
         }
         Ok(())
     }
@@ -156,10 +165,9 @@ impl ChainReader {
     /// digest and move on to its predecessor.
     ///
     /// # Errors
-    /// Returns [`HistoryError::Corrupt`] when they do not have that digest,
-    /// framing or place, and [`HistoryError::Pressure`] when joining them
-    /// does not fit.
-    fn verify(&mut self, header: Header, frames: u32) -> Result<(), HistoryError> {
+    /// Returns [`HistoryError::Corrupt`] when they do not have that digest or
+    /// place, and [`HistoryError::Pressure`] when joining them does not fit.
+    fn verify(&mut self, header: Header) -> Result<(), HistoryError> {
         let revision = header.pointer.revision;
         let mut parts = std::mem::take(&mut self.assembly.parts);
         self.assembly.shape = None;
@@ -177,9 +185,6 @@ impl ChainReader {
         };
         if header.digest(&payload) != header.pointer.digest {
             return Err(corrupt(revision, "its content has another digest"));
-        }
-        if frame_count(payload.len()) != Some(frames) {
-            return Err(corrupt(revision, "its frames do not fit its payload"));
         }
         let input = self
             .verified

@@ -15,7 +15,7 @@ use wyrd_testing::{StatementCapture, WyrdTestServerBuilder};
 
 use super::super::contacts::relay_to_mailpit;
 use super::super::mail_to;
-use super::subscription::cycles::{billed_workspace, pay, reconciled, subscribe};
+use super::subscription::cycles::{age, billed_workspace, pay, reconciled, subscribe};
 use super::subscription::nonpayment::unpaid_workspace;
 use super::subscription::{quote, start, started, status as subscription};
 use super::*;
@@ -881,11 +881,15 @@ async fn an_operator_erases_an_unpaid_workspace_only_after_review() {
 }
 
 /// A payment the authority took after the approval, whose notice was lost, still
-/// stops the erasure: removal starts only once the authority was asked again.
-/// While it cannot answer nothing starts either.
+/// stops the erasure: removal starts only once the authority was asked again,
+/// also when an earlier attempt was interrupted before it removed anything.
+/// While the authority cannot answer nothing starts either. The approval is then
+/// withdrawn for good: the workspace is back under review, its administrator
+/// reads the subscription and nothing else, and the operator cannot approve
+/// erasing a workspace that paid.
 ///
 /// # Panics
-/// Panics when removal starts, or the operator is not shown what it waits for.
+/// Panics when anything is removed, or the workspace stays in deletion.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_payment_after_approval_stops_the_erasure() {
     let simulator = BillingSimulator::start().expect("simulator starts");
@@ -897,7 +901,7 @@ async fn a_payment_after_approval_stops_the_erasure() {
         .expect("server starts");
     let session = operator(&srv).await;
     let id = srv.data_tenant_id();
-    populate(&srv, id, FIXTURE).await;
+    let subject = populate(&srv, id, FIXTURE).await;
     let root = srv.local_storage_root().expect("local storage").to_owned();
     let bearer = user(&srv, "late-payer", &["admin"]).await;
     subscribe(&srv, &simulator, &bearer, "individual").await;
@@ -918,15 +922,137 @@ async fn a_payment_after_approval_stops_the_erasure() {
     let seen = passed(&srv, &session, id, |_| true).await;
     assert_eq!(seen["deletion"]["state"], "pending", "an outage: {seen}");
 
-    simulator.collect();
+    // The authority said unpaid, then the first removal was interrupted.
     simulator.set_outage(false);
+    let pool = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.interrupt() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'interrupted'; END $$;
+         CREATE TRIGGER interrupt BEFORE DELETE ON vala.bifrost_tables
+             FOR EACH ROW EXECUTE FUNCTION public.interrupt();",
+    )
+    .execute(&pool)
+    .await
+    .expect("removal is interrupted");
+    for _ in 0..2 {
+        let seen = passed(&srv, &session, id, |_| true).await;
+        assert_eq!(seen["deletion"]["state"], "pending", "not begun: {seen}");
+    }
+    sqlx::raw_sql("DROP TRIGGER interrupt ON vala.bifrost_tables;")
+        .execute(&pool)
+        .await
+        .expect("removal can run again");
+
+    simulator.collect();
     let seen = passed(&srv, &session, id, |seen| {
-        seen["deletion"]["state"] != "pending" || seen["blocked_by"] != json!([])
+        seen["deletion"]["state"] != "pending"
     })
     .await;
-    assert_eq!(seen["deletion"]["state"], "pending", "it was paid: {seen}");
-    assert_eq!(seen["blocked_by"], json!(["payment"]), "{seen}");
+    assert_eq!(seen["deletion"]["state"], "restored", "it was paid: {seen}");
+    assert_eq!(seen["blocked_by"], json!([]), "{seen}");
     assert!(stored_files(&root, id) > 1, "the data is kept");
+    let tables = tables_with_rows(&srv, id).await;
+    assert!(
+        tables
+            .iter()
+            .any(|table| table == "wyrd.auth_role_bindings"),
+        "and everyone's access: {tables:?}"
+    );
+
+    let works = async || srv.exchange_api_key(&subject.key).await.is_ok();
+    assert!(
+        within_propagation(&true, works).await,
+        "keys exchange again"
+    );
+    let admin = srv.exchange_api_key(&subject.key).await.expect("exchanges");
+    let shut = within_propagation(&StatusCode::PAYMENT_REQUIRED, async || {
+        query_status(&srv, FIXTURE, &admin).await
+    })
+    .await;
+    assert_eq!(shut, StatusCode::PAYMENT_REQUIRED, "still under review");
+    let review = subscription(&srv, &admin).await.delinquency;
+    assert_eq!(
+        review.map(|unpaid| unpaid.stage),
+        Some(DelinquencyStage::Review)
+    );
+    let (status, body) = approve(&srv, &session, id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "it paid: {body}");
+    srv.shutdown().await.expect("server stops");
+}
+
+/// A closed workspace's administrator who asks for its deletion on day 75 keeps
+/// the whole recovery that began then: day 90 refers the unpaid subscription to
+/// the operator, and the deletion can still be read and undone. Undone, the
+/// workspace waits for that review, where a deletion that is over opens nothing.
+///
+/// # Panics
+/// Panics when day 90 ends the recovery, or undoing it lifts the review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_does_not_shorten_a_deletions_recovery() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let journal = tempfile::tempdir().expect("journal directory");
+    let srv = journaling(journal.path())
+        .with_billing_for_test(&simulator)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let id = srv.data_tenant_id();
+    let subject = populate(&srv, id, FIXTURE).await;
+    let bearer = user(&srv, "closed-admin", &["admin"]).await;
+    subscribe(&srv, &simulator, &bearer, "individual").await;
+    unpaid_workspace(&srv, &simulator, &bearer, DelinquencyStage::Closed).await;
+    let day = chrono::TimeDelta::days(1);
+    age(&srv, day * 45).await;
+    schedule(&srv, &subject).await;
+    age(&srv, day * 15 + chrono::TimeDelta::hours(1)).await;
+    let state = srv.state();
+    run(
+        &srv,
+        id,
+        "UPDATE wyrd.subscription_cycles SET due_at = statement_timestamp()
+          WHERE data_tenant_id = $1",
+    )
+    .await;
+    wyrd_server_platform::reconcile_subscriptions(
+        state.platform_state(),
+        &state.subscription_meter(),
+    )
+    .await
+    .expect("the pass runs");
+    // This replica has learned of the review before anything is asked of it.
+    let known = within_propagation(&Some(DelinquencyStage::Review), async || {
+        let operator = srv.operator_pool();
+        let budgets = state.tenant_policies.budgets(&operator, id);
+        let budgets = budgets.await.expect("the policy reads");
+        budgets.and_then(|budgets| budgets.delinquency)
+    })
+    .await;
+    assert_eq!(known, Some(DelinquencyStage::Review));
+
+    let admin = sign_in(&srv, FIXTURE, "owner", &subject.password)
+        .await
+        .expect("an administrator can still sign in");
+    let uri = route(FIXTURE);
+    let (status, body) = browse(&srv, &admin, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deletion"]["recoverable"], true, "{body}");
+    let undo = format!("{uri}/restore");
+    let (status, body) = browse(&srv, &admin, Method::POST, &undo, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let shut = within_propagation(&StatusCode::PAYMENT_REQUIRED, async || {
+        browse(&srv, &admin, Method::GET, &uri, None).await.0
+    })
+    .await;
+    assert_eq!(
+        shut,
+        StatusCode::PAYMENT_REQUIRED,
+        "only the review is left"
+    );
+    let review = subscription(&srv, &bearer).await.delinquency;
+    assert_eq!(
+        review.map(|unpaid| unpaid.stage),
+        Some(DelinquencyStage::Review)
+    );
     srv.shutdown().await.expect("server stops");
 }
 

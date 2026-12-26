@@ -21,7 +21,8 @@ pub const RECOVERY_DAYS: u32 = 30;
 pub enum WorkspaceDeletionState {
     /// Work has stopped; nothing is removed yet.
     Pending,
-    /// An administrator undid it.
+    /// An administrator undid it, or the workspace paid before an
+    /// operator-approved erasure began, which withdrew the approval.
     Restored,
     /// Its data is being removed; this cannot be undone.
     Removing,

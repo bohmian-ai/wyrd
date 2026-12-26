@@ -52,6 +52,8 @@ pub struct SubscriptionOperationRow {
     pub operation_id: Uuid,
     /// Client request that reserved it.
     pub request_id: Uuid,
+    /// Administrator who reserved it, the only one who can continue its checkout.
+    pub created_by_principal_id: Uuid,
     /// Policy revision the terms were quoted at.
     pub expected_revision: Uuid,
     /// Catalog revision the terms were quoted at.
@@ -135,7 +137,8 @@ impl SubscriptionCycleRow {
 /// What a reservation names.
 #[derive(Debug, Clone, Copy)]
 pub struct Quote<'a> {
-    /// Client request identity; repeating it continues the same operation.
+    /// Client request identity; the same principal repeating it continues the
+    /// same operation.
     pub request_id: Uuid,
     /// Administrator reserving the change.
     pub principal: Uuid,
@@ -170,6 +173,9 @@ pub enum Reservation<'a> {
     /// This request already scheduled the change that waits for the end of the
     /// cycle.
     Scheduled,
+    /// Another administrator reserved this request's pending operation, and only
+    /// they can continue it.
+    Foreign,
     /// This request's operation already settled.
     Settled,
     /// Another change is pending or scheduled.
@@ -313,7 +319,7 @@ async fn lock_policy(
 }
 
 /// Reserves `tenant`'s one pending subscription change for `quote`, or finds
-/// the one the same request already reserved. `decide` prices the quote
+/// the one the same principal's same request already reserved. `decide` prices the quote
 /// against the subscription as it stands under the lock.
 ///
 /// The caller commits before it calls the authority, so the operation survives
@@ -344,10 +350,12 @@ pub async fn reserve<'a>(
                 || own.quoted().quoted_at != quote.quoted_at
             {
                 Reservation::Reused
-            } else if own.state == OperationState::Pending {
-                Reservation::Pending(Box::new(own))
-            } else {
+            } else if own.state != OperationState::Pending {
                 Reservation::Settled
+            } else if own.created_by_principal_id != quote.principal {
+                Reservation::Foreign
+            } else {
+                Reservation::Pending(Box::new(own))
             },
         );
     }
@@ -506,16 +514,22 @@ pub struct Payment {
 /// An upgrade adds its pinned grant to the cycle it was quoted in, from the
 /// payment on, so usage accepted before keeps its allowance and rate; the
 /// caller refuses a payment after the quote expired. Learned of only after a
-/// renewal, it also raises the renewed cycle to the paid plan. The plan's default limits, a new policy
-/// revision and the settled operation commit together. A first plan paid for
+/// renewal, it also raises the renewed cycles to the paid plan, up to the first
+/// one a scheduled change opened: that change was decided on its own and stands.
+///
+/// The limits of the plan now in force, a new policy revision and the settled
+/// operation commit together. The policy may have moved since the quote, for an
+/// operator override or a renewal; what moved it is kept. A first plan paid for
 /// after an unpaid workspace went to operator review is recorded as paid, but
-/// the review stands and keeps the workspace shut. Operator overrides and the workspace's own
-/// limits are kept. Returns `false`, changing nothing, when the operation
-/// already settled or does not exist.
+/// the review stands and keeps the workspace shut. Returns `false`, changing
+/// nothing, when the operation already settled or does not exist.
 ///
 /// # Errors
-/// Returns a SQLx error when Postgres rejects a statement, including outside
-/// an operator session.
+/// Returns `RowNotFound` when the terms an upgrade was priced against are no
+/// longer the ones it would add to, or the operation is no longer pending;
+/// nothing is granted once the caller rolls back, and the payment stays
+/// pending. Returns a SQLx error when Postgres rejects a statement, including
+/// outside an operator session.
 pub async fn confirm(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
@@ -523,15 +537,21 @@ pub async fn confirm(
     settlement: Settlement<'_>,
     payment: &Payment,
 ) -> Result<bool, Error> {
-    if lock_policy(conn, tenant).await?.is_none() {
+    let Some(revision) = lock_policy(conn, tenant).await? else {
         return Ok(false);
-    }
+    };
     let Some(row) = operation(conn, tenant, operation_id)
         .await?
         .filter(|row| row.state == OperationState::Pending)
     else {
         return Ok(false);
     };
+    if revision != row.expected_revision {
+        tracing::info!(
+            %operation_id, quoted = %row.expected_revision, current = %revision,
+            "the policy moved since this payment was quoted; its other changes are kept"
+        );
+    }
     let quote = row.quoted();
     let mut segment = CycleSegment {
         operation_id: Some(
@@ -589,11 +609,20 @@ pub async fn confirm(
         let Some(cycle) = cycle_at(conn, tenant, at).await? else {
             return Err(Error::RowNotFound);
         };
+        if cycle.latest()?.effective_at > quote.quoted_at {
+            tracing::error!(%operation_id, "a paid upgrade was priced against terms since replaced");
+            return Err(Error::RowNotFound);
+        }
         let later = cycles(conn, tenant, cycle.ends_at).await?;
+        let mut decided = cycle.scheduled.is_some();
         let mut segments = cycle.segments.0;
         segments.push(segment);
         save_segments(conn, tenant, cycle.starts_at, &segments).await?;
-        for renewed in later {
+        for renewed in later.into_iter().rev() {
+            if decided {
+                break;
+            }
+            decided = renewed.scheduled.is_some();
             let mut segments = renewed.segments.0;
             for segment in &mut segments {
                 segment.base_amount = row.plan.pricing.base_fee.clone();
@@ -604,7 +633,7 @@ pub async fn confirm(
         }
         (at, cycle.ends_at)
     };
-    sqlx::query(CONFIRM_SQL)
+    let settled = sqlx::query(CONFIRM_SQL)
         .bind(tenant.as_uuid())
         .bind(operation_id)
         .bind(settlement.provider_reference)
@@ -613,7 +642,14 @@ pub async fn confirm(
         .bind(ends_at)
         .execute(&mut **conn.transaction())
         .await?;
-    apply_plan(conn, tenant, &row.plan).await?;
+    // Terms are granted only with the operation that paid for them.
+    if settled.rows_affected() != 1 {
+        return Err(Error::RowNotFound);
+    }
+    let current = cycle_at(conn, tenant, DateTime::<Utc>::MAX_UTC)
+        .await?
+        .ok_or(Error::RowNotFound)?;
+    apply_plan(conn, tenant, &current.latest()?.plan).await?;
     renew(conn, tenant).await?;
     Ok(true)
 }
@@ -1058,7 +1094,9 @@ pub async fn save(
 }
 
 /// Settles `operation_id` as refused in the caller's operator transaction,
-/// freeing the workspace's pending slot; terms are untouched.
+/// freeing the workspace's pending slot; terms are untouched. It takes the
+/// policy lock first like [`confirm`], so of two contradicting answers the first
+/// to commit wins whole.
 ///
 /// Returns `false` when the operation already settled or does not exist.
 ///
@@ -1071,6 +1109,7 @@ pub async fn decline(
     operation_id: Uuid,
     settlement: Settlement<'_>,
 ) -> Result<bool, Error> {
+    lock_policy(conn, tenant).await?;
     sqlx::query(DECLINE_SQL)
         .bind(tenant.as_uuid())
         .bind(operation_id)

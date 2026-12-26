@@ -422,6 +422,11 @@ async fn a_confirmation_interrupted_before_commit_is_applied_once_after_restart(
         "the price and full allowance are the quote's"
     );
     assert!(granted.pending.is_none());
+    let (_, body) = platform(&srv, &session, Method::GET, &operator_uri, None).await;
+    assert_eq!(
+        body["resources"]["member_limit"], 7,
+        "the override made after the quote is kept: {body}"
+    );
 
     // Replay after commit, twice at once, then again during an outage.
     let asked = simulator.requests();
@@ -459,11 +464,12 @@ async fn a_confirmation_interrupted_before_commit_is_applied_once_after_restart(
 /// An outage at checkout refuses the start but keeps the reservation, so the
 /// same request finishes it once the authority is back; a refused payment
 /// frees the workspace to choose again on unchanged terms, and a notice that
-/// arrives after the refusal changes nothing. A lapsed administrator can no
-/// longer continue a change.
+/// arrives after the refusal changes nothing. Only the administrator who
+/// started the change continues it, and no longer once they lapsed.
 ///
 /// # Panics
-/// Panics when an outage loses or repeats a change.
+/// Panics when an outage loses or repeats a change, or another administrator
+/// continues it.
 #[tokio::test]
 async fn an_outage_pauses_only_checkout() {
     let simulator = BillingSimulator::start().expect("simulator starts");
@@ -488,6 +494,19 @@ async fn an_outage_pauses_only_checkout() {
     assert_eq!(body["details"]["dependency"], "billing");
 
     simulator.set_outage(false);
+    for (reader, own) in [(&token, true), (&admin, false)] {
+        let pending = status(&srv, reader).await.pending.expect("reserved");
+        assert_eq!(pending.can_continue, own);
+    }
+    let asked = simulator.requests();
+    let (code_, body) = start(&srv, &admin, &request).await;
+    assert_eq!(
+        (code_, &body["details"]["field"]),
+        (StatusCode::CONFLICT, &json!("started_by_another")),
+        "{body}"
+    );
+    assert_eq!(simulator.requests(), asked, "a refusal asks nothing");
+    let refused = started(start(&srv, &token, &request).await);
     srv.revoke_role(&lapsed, "admin")
         .await
         .expect("the role is revoked");
@@ -496,7 +515,6 @@ async fn an_outage_pauses_only_checkout() {
     })
     .await;
     assert_eq!(continued, StatusCode::FORBIDDEN);
-    let refused = started(start(&srv, &admin, &request).await);
     simulator.decline(refused);
     for _ in 0..2 {
         assert_eq!(
@@ -745,10 +763,7 @@ async fn an_expired_checkout_continues_under_the_same_operation() {
         (started((code_, body)), url.expect("a checkout link"))
     };
 
-    let opened = Utc
-        .with_ymd_and_hms(2027, 3, 1, 9, 0, 0)
-        .single()
-        .expect("a UTC instant");
+    let opened = Utc::now();
     simulator.set_now(opened);
     let request = quote(&status(&srv, &admin).await, "individual");
     let (operation, first) = link(start(&srv, &admin, &request).await);
@@ -773,6 +788,51 @@ async fn an_expired_checkout_continues_under_the_same_operation() {
     let term = status(&srv, &admin).await.term.expect("the paid term");
     assert_eq!(term.operation_id, Some(operation));
     assert_eq!(simulator.charges().len(), 1);
+}
+
+/// A first purchase whose call to the authority was lost, and that nobody
+/// returns to, does not keep the workspace waiting forever: the background pass
+/// hands over the reserved terms under the same operation, and once they expire
+/// unpaid the authority refuses them, charging nothing, so another administrator
+/// can buy a plan.
+///
+/// # Panics
+/// Panics when the operation is never handed over or never ends, other terms
+/// are sent, or the workspace cannot choose again.
+#[tokio::test]
+async fn an_abandoned_checkout_frees_the_workspace() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let gone = user(&srv, "abandoning-admin", &["admin"]).await;
+    let other = user(&srv, "remaining-admin", &["admin"]).await;
+    simulator.set_outage(true);
+    let request = quote(&status(&srv, &gone).await, "individual");
+    let (code_, body) = start(&srv, &gone, &request).await;
+    assert_eq!(code_, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let pending = status(&srv, &other).await.pending.expect("reserved");
+    let operation = pending.operation_id;
+    assert_eq!(simulator.record(operation), None, "it never got there");
+
+    simulator.set_outage(false);
+    cycles::reconciled(&srv, &other, |_| simulator.record(operation).is_some()).await;
+    let record = simulator.record(operation).expect("handed over");
+    assert_eq!(
+        (&record.plan, &record.amount_due),
+        (&pending.plan, &pending.quote.amount_due)
+    );
+    assert!(
+        status(&srv, &other).await.pending.is_some(),
+        "still payable"
+    );
+
+    let expires_at = pending.quote.expires_at.expect("a purchase expires");
+    simulator.set_now(expires_at);
+    let freed = cycles::reconciled(&srv, &other, |seen| seen.pending.is_none()).await;
+    assert_eq!(freed.term, None);
+    assert_eq!(simulator.charges(), []);
+    simulator.set_now(Utc::now());
+    let again = started(start(&srv, &other, &quote(&freed, "team")).await);
+    assert_ne!(again, operation);
 }
 
 /// A deployment with no authority sells nothing, and setting usage prices does

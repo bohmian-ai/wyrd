@@ -9,7 +9,8 @@ mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::Permission;
-    use wyrd_sql::queries::auth::SubjectColumns;
+    use wyrd_sql::queries::auth::{SubjectColumns, insert_local_user, insert_verified_contact};
+    use wyrd_sql::queries::platform::provisioning::set_tenant_suspended;
     use wyrd_sql::queries::platform::tenant_resolver::tenant_admits_credentials;
     use wyrd_sql::queries::workspace_deletions::{
         self as deletions, DeletionDecision, DeletionState, Reapplied, RemovalStart,
@@ -216,8 +217,9 @@ mod pg_tests {
     }
 
     /// Removal waits for the deadline, then for a hold, a paid period and an
-    /// unsettled checkout or cycle, each named; it starts once all are gone.
-    /// A hold placed after that is refused.
+    /// unsettled checkout or cycle, each named; it starts once all are gone,
+    /// however long the renewal a subscription closed for stays unpaid. A hold
+    /// placed after that is refused.
     ///
     /// # Panics
     /// Panics when the fixture fails or an outcome differs.
@@ -261,7 +263,11 @@ mod pg_tests {
             &fixture,
             tenant,
             "UPDATE wyrd.subscription_cycles
-                SET due_at = NULL, ends_at = LEAST(ends_at, statement_timestamp())
+                SET due_at = CASE WHEN ends_at < statement_timestamp()
+                                  THEN statement_timestamp() END,
+                    delinquency = CASE WHEN ends_at < statement_timestamp()
+                                       THEN '{\"stage\": \"closed\", \"ended\": null}'::jsonb END,
+                    ends_at = LEAST(ends_at, statement_timestamp())
               WHERE data_tenant_id = $1",
         )
         .await;
@@ -309,9 +315,11 @@ mod pg_tests {
     /// already accepted, also for a suspended workspace. Its removal takes
     /// every row but the kept accounting, leaves another workspace alone, and
     /// finishes only from `removing`. The unpaid renewal it was reviewed for
-    /// does not hold it back; a hold, that renewal's payment, or another period
-    /// still to be settled does, both before it is accepted and before removal
-    /// starts. So does a new subscription that ended the review meanwhile.
+    /// does not hold it back; a hold or another period still to be settled does,
+    /// both before it is accepted and before removal starts. That renewal's
+    /// payment, or a new subscription that ended the review, refuses the
+    /// approval, and withdraws one already given without lifting the
+    /// suspension, which cannot be lifted while the erasure is pending either.
     ///
     /// # Panics
     /// Panics when the fixture fails or a row survives.
@@ -397,29 +405,25 @@ mod pg_tests {
         assert!(!decide!(fixture, |c| deletions::finish_removal(
             &mut c, tenant, None
         )));
-        run(
-            &fixture,
-            tenant,
-            "UPDATE platform.workspace_deletions
-                SET requested_at = requested_at - interval '1 hour' WHERE data_tenant_id = $1",
-        )
-        .await;
-        run(
-            &fixture,
-            tenant,
-            "UPDATE wyrd.subscription_cycles
-                SET invoice = '{\"receipt\": {\"paid_at\": \"2026-01-01T00:00:00Z\"}}'
-              WHERE data_tenant_id = $1",
-        )
-        .await;
+        let accepted = "UPDATE platform.workspace_deletions
+            SET requested_at = requested_at - interval '1 hour' WHERE data_tenant_id = $1";
+        run(&fixture, tenant, accepted).await;
+        assert!(
+            !decide!(fixture, |c| set_tenant_suspended(&mut c, tenant, false)),
+            "a workspace approved for erasure is not resumed"
+        );
+        let another = "UPDATE wyrd.subscription_cycles SET due_at = statement_timestamp()
+            WHERE data_tenant_id = $1 AND delinquency IS NULL";
+        run(&fixture, tenant, another).await;
         let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
         assert_eq!(start, RemovalStart::Blocked(vec!["payment".into()]));
-        run(&fixture, tenant, unpaid).await;
+        run(&fixture, tenant, settled).await;
         for (reason, cleared) in [
             (
-                "UPDATE wyrd.subscription_cycles SET due_at = statement_timestamp()
-                  WHERE data_tenant_id = $1 AND delinquency IS NULL",
-                settled,
+                "UPDATE wyrd.subscription_cycles
+                    SET invoice = '{\"receipt\": {\"paid_at\": \"2026-01-01T00:00:00Z\"}}'
+                  WHERE data_tenant_id = $1",
+                unpaid,
             ),
             (
                 "UPDATE wyrd.subscription_cycles SET due_at = NULL,
@@ -432,11 +436,18 @@ mod pg_tests {
         ] {
             run(&fixture, tenant, reason).await;
             let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
-            assert_eq!(start, RemovalStart::Blocked(vec!["payment".into()]));
+            let RemovalStart::Withdrawn(row) = start else {
+                panic!("the workspace paid: {start:?}");
+            };
+            assert_eq!(row.state, DeletionState::Restored);
+            assert_eq!(admission(&fixture, tenant).await.0, "suspended");
             run(&fixture, tenant, cleared).await;
+            request_named(&fixture, tenant, None).await;
+            run(&fixture, tenant, accepted).await;
         }
         let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
         assert!(matches!(start, RemovalStart::Started(_)), "{start:?}");
+        assert_eq!(admission(&fixture, tenant).await.0, "deleting");
 
         let operator = fixture.operator_pool();
         assert!(
@@ -711,6 +722,93 @@ mod pg_tests {
         assert_eq!(
             (row.revision, row.state),
             (undone + 2, DeletionState::Restored)
+        );
+    }
+
+    /// Everyone who could undo the deletion is to be told: whoever's roles
+    /// together let them write the policy and manage members, under any name,
+    /// directly or through a group. One without a verified address is still named.
+    /// Holding only half of that, or access that was revoked, is not enough.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or another set of people is named.
+    #[tokio::test]
+    async fn every_administrator_is_told_whatever_their_role_is_called() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let mut conn = fixture.tenant_conn().await.expect("connects");
+        let both = [Permission::policy_write(), Permission::users_manage()];
+        let [direct, grouped, silent, half, revoked] = [(); 5].map(|()| Uuid::now_v7());
+        let group = Uuid::now_v7();
+        for (user, name) in [
+            (direct, "direct"),
+            (grouped, "grouped"),
+            (silent, "silent"),
+            (half, "half"),
+            (revoked, "revoked"),
+        ] {
+            insert_local_user(&mut conn, user, name, "$argon2id$x", None)
+                .await
+                .expect("user inserts");
+            if user != silent {
+                insert_verified_contact(&mut conn, user, &format!("{name}@example.test"))
+                    .await
+                    .expect("contact inserts");
+            }
+        }
+        sqlx::query(
+            "INSERT INTO wyrd.auth_groups (id, data_tenant_id, name) VALUES ($1, $2, 'owners')",
+        )
+        .bind(group)
+        .bind(tenant.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("group inserts");
+        sqlx::query(
+            "INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(group)
+        .bind(grouped)
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("membership inserts");
+        for user in [direct, silent, half, revoked] {
+            let held = if user == half { &both[..1] } else { &both[..] };
+            let subject = SubjectColumns {
+                user_id: Some(user),
+                ..SubjectColumns::default()
+            };
+            wyrd_dev_fixtures::pg::bind_test_permissions(&mut conn, subject, held)
+                .await
+                .expect("permissions seed");
+        }
+        let subject = SubjectColumns {
+            group_id: Some(group),
+            ..SubjectColumns::default()
+        };
+        wyrd_dev_fixtures::pg::bind_test_permissions(&mut conn, subject, &both)
+            .await
+            .expect("permissions seed");
+        sqlx::query("UPDATE wyrd.auth_users SET status = 'suspended' WHERE id = $1")
+            .bind(revoked)
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("access is revoked");
+        conn.commit().await.expect("commits");
+
+        request_named(&fixture, tenant, Some(WINDOW)).await;
+        let named = deletions::administrators_to_notify(fixture.operator_pool(), tenant)
+            .await
+            .expect("reads");
+        assert_eq!(
+            named,
+            [
+                (direct, Some("direct@example.test".to_owned())),
+                (grouped, Some("grouped@example.test".to_owned())),
+                (silent, None),
+            ]
         );
     }
 

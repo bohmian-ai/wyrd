@@ -402,6 +402,7 @@ const USAGE_MEASURED_CASES: &[&str] =
 const USAGE_HOSTED_CASES: &[&str] = &[
     "hosted: an administrator buys, upgrades and cancels a plan through the simulated checkout",
     "hosted: a renewed workspace over its seats sees what it paid, what it owes and what to do",
+    "hosted: a change another administrator started is shown without its payment",
 ];
 
 /// The usage-suite Chromium case that schedules a deletion and undoes it.
@@ -1669,10 +1670,15 @@ async fn hosted_usage_cases() {
         .await
         .expect("server starts");
     let mut tenants = vec![srv.data_tenant_id()];
-    for slug in ["ui-usage", "ui-usage-other"] {
+    let slugs = [
+        "test-tenant-1",
+        "ui-usage",
+        "ui-usage-other",
+        "ui-usage-shared",
+    ];
+    for slug in &slugs[1..] {
         tenants.push(srv.seed_tenant(slug).await.expect("tenant seeds"));
     }
-    let slugs = ["test-tenant-1", "ui-usage", "ui-usage-other"];
     let mut tokens = Vec::new();
     for (tenant, slug) in tenants.iter().copied().zip(slugs) {
         let admin = srv
@@ -1696,6 +1702,29 @@ async fn hosted_usage_cases() {
         .await;
     }
     billed_workspace(&srv, &simulator, &tokens[0]).await;
+    // The service administrator, not the person who reads the page, starts it.
+    let route = "/v1/tenants/ui-usage-shared/tenant/subscription";
+    let shared = async |method, body| {
+        call(
+            &origin,
+            &http_addr.to_string(),
+            &tokens[3],
+            method,
+            route,
+            body,
+        )
+        .await
+    };
+    let quoted = shared(reqwest::Method::GET, Value::Null).await;
+    let started = json!({
+        "request_id": uuid::Uuid::now_v7(),
+        "plan": "team",
+        "catalog_revision": quoted["catalog_revision"],
+        "expected_revision": quoted["policy_revision"],
+        "quoted_at": quoted["quoted_at"],
+        "acknowledge_shorter_retention": true,
+    });
+    shared(reqwest::Method::POST, started).await;
     let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
     let charges = simulator.charges();
     let deletion = deletion_cases(&srv, &origin, &tokens[2], tenants[2]).await;

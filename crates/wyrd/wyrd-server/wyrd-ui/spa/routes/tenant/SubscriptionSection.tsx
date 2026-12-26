@@ -214,25 +214,30 @@ export function SubscriptionSection({ session, returned = false }: { readonly se
             {pending && (
               <Notice
                 title={`Waiting for payment of ${pending.plan.label} · ${fmtExact(pending.quote.amount_due, pending.plan.pricing.currency)} now, before tax`}
-                detail={`${terms(pending.plan)}. Started ${fmtInstant(Date.parse(pending.created_at))}. The plan changes once the payment is confirmed.`}
+                detail={
+                  `${terms(pending.plan)}. Started ${fmtInstant(Date.parse(pending.created_at))}${pending.can_continue ? '' : ' by another administrator, who alone can continue to its payment'}. ` +
+                  `The plan changes once the payment is confirmed.${pending.quote.expires_at ? ` Unpaid, this change is dropped after ${fmtInstant(Date.parse(pending.quote.expires_at))}.` : ''}`
+                }
               >
-                <Button
-                  type="button"
-                  size="xs"
-                  disabled={busy}
-                  onClick={() =>
-                    change.mutate({
-                      request_id: pending.request_id,
-                      plan: pending.plan.name,
-                      catalog_revision: pending.catalog_revision,
-                      expected_revision: pending.expected_revision,
-                      quoted_at: pending.quote.quoted_at,
-                      acknowledge_shorter_retention: true,
-                    })
-                  }
-                >
-                  {busy ? 'Opening…' : 'Continue to payment'}
-                </Button>
+                {pending.can_continue && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={busy}
+                    onClick={() =>
+                      change.mutate({
+                        request_id: pending.request_id,
+                        plan: pending.plan.name,
+                        catalog_revision: pending.catalog_revision,
+                        expected_revision: pending.expected_revision,
+                        quoted_at: pending.quote.quoted_at,
+                        acknowledge_shorter_retention: true,
+                      })
+                    }
+                  >
+                    {busy ? 'Opening…' : 'Continue to payment'}
+                  </Button>
+                )}
               </Notice>
             )}
             {offers.length > 0 && <Compare status={status} current={term?.plan} chosen={offer?.plan.name} busy={busy} onChoose={choose} />}

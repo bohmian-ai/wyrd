@@ -45,7 +45,7 @@ use vala_verify::{
     Claim, ClaimFacts, ClaimHost, ClaimSettlement, ClaimTarget, EngineOutcome, ReadFailure,
     Requeue, Settled, StateError, VerificationQueue as _,
 };
-use vala_verify_eval::{Checkpoints, Decisions, DriftChecks, EngineError, HostWork};
+use vala_verify_eval::{Decisions, DriftChecks, EngineError, HostWork};
 use wyrd_runtime::AcceptedAuthority;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope, PrincipalId};
@@ -841,7 +841,10 @@ impl VerifierRunner {
             Ok(decisions) => decisions,
             Err(unread) => return unread.into(),
         };
-        let engine = state.restore(engine, Arc::clone(state) as Arc<dyn Checkpoints>);
+        let engine = match state.restore(engine) {
+            Ok(engine) => engine,
+            Err(error) => return EngineOutcome::classify(run.lease.execution_id, error),
+        };
         let engine = engine
             .with_approvals(decisions)
             .with_host_work(work.clone());

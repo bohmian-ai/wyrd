@@ -66,10 +66,8 @@ async fn array_fanout_freezes_and_orders_items() {
     let first = script();
     let ledger = Arc::new(Ledger::default());
     let outcome = run(
-        &engine(&first, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        ),
+        &engine(&first, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default()),
         &spec,
         json!({"doc": {"sections": ["b", "a", "a"], "none": []}, "answer": 3}),
     )
@@ -205,10 +203,8 @@ async fn array_fanout_freezes_and_orders_items() {
         ..ExecutionState::default()
     };
     let outcome = run(
-        &engine(&recovered, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::new(Ledger::default()) as Arc<dyn Checkpoints>,
-            &controls_only,
-        ),
+        &engine(&recovered, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::new(Ledger::default()), &controls_only),
         &spec,
         json!({"doc": {"sections": ["z"], "none": []}, "answer": 3}),
     )
@@ -228,10 +224,8 @@ async fn array_fanout_freezes_and_orders_items() {
         ..ExecutionState::default()
     };
     let outcome = run(
-        &engine(&refused, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::new(Ledger::default()) as Arc<dyn Checkpoints>,
-            &oversized,
-        ),
+        &engine(&refused, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::new(Ledger::default()), &oversized),
         &spec,
         json!({"doc": {"sections": ["z"], "none": []}, "answer": 3}),
     )
@@ -413,10 +407,8 @@ async fn action_memory_survives_settlement_and_returns_on_cancellation_or_refusa
     assert_eq!(ledger.used(), 0);
 
     let checkpoints = Arc::new(Ledger::default());
-    let checkpointed = engine.with_checkpoints(
-        Arc::clone(&checkpoints) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let checkpointed =
+        engine.with_checkpoints(Arc::clone(&checkpoints), &ExecutionState::default());
     assert!(matches!(
         run(&checkpointed, &spec, inputs).await,
         Err(EngineError::Busy(_))

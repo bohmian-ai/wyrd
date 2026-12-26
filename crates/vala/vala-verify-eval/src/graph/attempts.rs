@@ -22,7 +22,7 @@ use super::scope::{Missing, Settled, StepDone, attempt_records};
 use super::{Instance, VerificationGraph};
 use crate::block::{ActionOutput, BlockCall, EffectBound, Position, Retained};
 use crate::calls::ToolCallsOwner;
-use crate::checkpoints::Growth;
+use crate::checkpoints::{Checkpoints, Growth};
 use crate::error::{BlockError, EngineError};
 
 /// Step or requirement reason when the run's `max_agent_invocations` budget
@@ -322,7 +322,7 @@ pub(super) fn reason(error: &BlockError) -> String {
     }
 }
 
-impl VerificationGraph {
+impl<C: Checkpoints> VerificationGraph<C> {
     /// The accepted decision of approval `step`'s `instance` as the step's
     /// output: its receipt.
     ///
@@ -434,7 +434,7 @@ impl VerificationGraph {
         bindings: &Bindings,
         producer: &'a Producer,
         call: &BlockCall<'_, Action>,
-        tool_calls: &ToolCallsOwner,
+        tool_calls: &ToolCallsOwner<C::Room>,
     ) -> Growth<'a> {
         let mut sources = bindings.sources();
         sources.insert(pull_request_source());
@@ -486,8 +486,9 @@ impl VerificationGraph {
     /// attempts already spent its retries fails without dispatching again.
     /// An Agent action finding the run's invocation budget spent fails
     /// without dispatching, with reason [`BUDGET_SPENT`]. Each attempt first
-    /// waits, spending nothing, for room to record all it may produce, which
-    /// `tool_calls` keeps until the caller committed the result.
+    /// waits, spending nothing and holding no permit, for room to record all it
+    /// may produce, which `tool_calls` keeps until the caller committed the
+    /// result.
     ///
     /// # Errors
     /// Returns [`EngineError::Busy`] as soon as an attempt is refused process
@@ -507,7 +508,7 @@ impl VerificationGraph {
         bindings: &Bindings,
         deadline: Instant,
         instance: Instance,
-        tool_calls: &mut ToolCallsOwner,
+        tool_calls: &mut ToolCallsOwner<C::Room>,
     ) -> Result<Attempted, EngineError> {
         let mut attempts = self.recorded(&step.id, instance);
         if attempts > step.retries {
@@ -518,8 +519,7 @@ impl VerificationGraph {
                 tool_calls: Vec::new(),
             });
         }
-        let _permits = self.admit().await;
-        let started = Instant::now();
+        let (mut permits, mut started) = (None, None);
         let agent = matches!(step.action, Action::Agent(_));
         loop {
             let producer = producer(&step.id, instance, attempts + 1);
@@ -535,11 +535,19 @@ impl VerificationGraph {
                 iteration_index: instance.1,
                 tool_calls: tool_calls.handle(),
             };
-            tool_calls.hold(None);
-            if self.checkpoints.is_some() {
-                let growth = self.action_growth(step, bindings, &producer, &call, tool_calls);
-                tool_calls.hold(Some(self.room(growth).await?));
+            // Whoever waits for room holds no permit, so whoever has room can
+            // always run and give it back.
+            if C::LIMITED {
+                permits = None;
             }
+            self.keep(tool_calls, |tool_calls| {
+                self.action_growth(step, bindings, &producer, &call, tool_calls)
+            })
+            .await?;
+            if permits.is_none() {
+                permits = Some(self.admit().await);
+            }
+            let started = *started.get_or_insert_with(Instant::now);
             if agent && !self.spend() {
                 return Ok(Attempted {
                     attempts,
@@ -574,6 +582,7 @@ impl VerificationGraph {
             };
             tool_calls.settle().await;
             timer.finish(result.is_ok());
+            self.consumed(Some(&producer))?;
             match result {
                 Err(BlockError::Busy { reason }) => {
                     self.note_step(&producer, attempts - 1);

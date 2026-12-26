@@ -40,6 +40,7 @@ use wyrd_spec::verification::execution::{
     CallProvenance, Citation, InputDeclaration, Producer, VERDICT_FORMAT, Verdict,
 };
 
+use super::session::AgentSession;
 use super::tools::{AgentToolset, ToolSession};
 use super::{VerdictTransformer, verdict_from};
 
@@ -137,7 +138,7 @@ pub struct AgentResources {
     pub journal: Arc<dyn Journal>,
     /// The queued execution's session store and scope prefix; `None` for a
     /// direct execution, which recovers nothing.
-    pub session: Option<(Arc<dyn SessionMemory>, String)>,
+    pub session: Option<(Arc<dyn AgentSession>, String)>,
 }
 
 /// Runs Agent step actions and Agent requirement checks.
@@ -168,7 +169,7 @@ pub struct AgentExecutor {
     journal: Option<Arc<dyn Journal>>,
     /// Optional session store and execution scope prefix for persisting turns
     /// and compaction checkpoints across attempts of the same logical block.
-    session: Option<(Arc<dyn SessionMemory>, String)>,
+    session: Option<(Arc<dyn AgentSession>, String)>,
 }
 
 impl AgentExecutor {
@@ -229,7 +230,7 @@ impl AgentExecutor {
     #[must_use]
     pub fn with_session(
         mut self,
-        session: Arc<dyn SessionMemory>,
+        session: Arc<dyn AgentSession>,
         scope: impl Into<String>,
     ) -> Self {
         self.session = Some((session, scope.into()));
@@ -549,8 +550,12 @@ impl AgentExecutor {
             agent = agent.with_journal(Arc::clone(journal));
         }
         let session_id = if let Some((memory, scope)) = &self.session {
-            agent = agent.with_session(Arc::clone(memory));
-            Some(block_session_id(scope, block))
+            let id = block_session_id(scope, block);
+            agent = agent.with_session(Arc::clone(memory) as Arc<dyn SessionMemory>);
+            if let Some(limit) = Arc::clone(memory).turn_limit(id.clone()) {
+                agent = agent.before_model(limit);
+            }
+            Some(id)
         } else {
             None
         };
@@ -583,6 +588,11 @@ impl AgentExecutor {
         let mut run = run
             .expect("the loop only stops early for a stopped session")
             .map_err(block_error)?;
+        if let Some(error) = run.error.take() {
+            return Err(BlockError::Terminal {
+                reason: error.to_string(),
+            });
+        }
         let consumed = if by_reference {
             // The references expire with the session, so they resolve first.
             resolve_references(

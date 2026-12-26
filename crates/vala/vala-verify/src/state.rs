@@ -18,16 +18,15 @@
 //! ends a claim awaits [`RunState::persisted`] off its computation.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use vala_verify_agent::{QueuedSession, SessionMemory, SessionState};
-use vala_verify_eval::{Checkpoints, EngineError, Growth, Retained, Room, VerificationGraph};
+use vala_verify_agent::{AgentSession, QueuedSession, SessionState};
+use vala_verify_eval::{Checkpoints, EngineError, Growth, Retained, VerificationGraph};
 use vala_verify_history::{Admission, Fact, HistoryError};
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::DataTenantId;
@@ -40,7 +39,8 @@ use wyrd_spec::ids::{
 use wyrd_spec::storage::StoredObjectRef;
 use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::verification::execution::{
-    ExecutedOutcome, InputWait, InvocationSettlement, Producer, Publication, PublicationKind,
+    ExecutedOutcome, InputDeclaration, InputWait, InvocationSettlement, Producer, Publication,
+    PublicationKind,
 };
 use wyrd_spec::verification::state::{
     AcceptedPublication, ApprovalOccurrence, ControlRecord, ExecutionIdentity, ExecutionState,
@@ -302,8 +302,9 @@ impl<W: ClaimRecording> Held<W> {
             .terminal
             .as_ref()
             .map(|selection| {
+                let copied = self.captured.copied(selection);
                 Decision::Selected(Retained {
-                    memory: self.settlement_memory(false),
+                    memory: copied.or_else(|| self.settlement_memory(false)),
                     value: selection.clone(),
                 })
             })
@@ -440,7 +441,7 @@ impl<W: ClaimRecording> Writer<W> {
 }
 
 /// Room kept in one writer's history until dropped.
-struct KeptRoom<W: ClaimRecording> {
+pub struct KeptRoom<W: ClaimRecording> {
     /// The writer keeping it.
     writer: Arc<Writer<W>>,
     /// Its id there.
@@ -616,7 +617,7 @@ impl<W: ClaimRecording> RunState<W> {
     /// the execution gets the same scope, so a later one finds the sessions
     /// an earlier one recorded.
     #[must_use]
-    pub fn agent_session(self: &Arc<Self>) -> (Arc<dyn SessionMemory>, String) {
+    pub fn agent_session(self: &Arc<Self>) -> (Arc<dyn AgentSession>, String) {
         let Writer { tenant, row, .. } = &*self.writer;
         (
             Arc::new(QueuedSession::new(Arc::clone(self))),
@@ -624,14 +625,31 @@ impl<W: ClaimRecording> RunState<W> {
         )
     }
 
-    /// `engine` restoring this execution from the live state, recording
-    /// into `store`.
+    /// `engine` restoring this execution from the live state and recording
+    /// into it. Where memory is limited, what the run copies of the state
+    /// and the input is charged before it is copied.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Busy`], having copied nothing, when the process
+    /// has no memory for the copies now.
     pub fn restore(
-        &self,
+        self: &Arc<Self>,
         engine: VerificationGraph,
-        store: Arc<dyn Checkpoints>,
-    ) -> VerificationGraph {
-        engine.with_checkpoints(store, &self.writer.lock().state)
+    ) -> Result<VerificationGraph<Self>, EngineError> {
+        let held = self.writer.lock();
+        let state = &held.state;
+        let restored = (
+            &state.controls,
+            &state.invocations,
+            &state.agent_sessions,
+            &*self.origin,
+        );
+        let memory = held.captured.restored(&restored).map_err(|_| {
+            EngineError::Busy("the process has no memory to restore the execution".to_owned())
+        })?;
+        Ok(engine
+            .with_restored_memory(memory)
+            .with_checkpoints(Arc::clone(self), state))
     }
 
     /// Wait until an accepted revision holds every change made so far,
@@ -744,7 +762,8 @@ impl<W: ClaimRecording> RunState<W> {
                     .close(&Fact::Selected(Cow::Borrowed(&selected.value)))
                 {
                     held.state.terminal = Some(selected.value);
-                    held.terminal_memory = selected.memory;
+                    // A limited history already charged its own copy.
+                    held.terminal_memory = selected.memory.filter(|_| !W::Captured::LIMITED);
                     None
                 } else {
                     Some(TerminalFailure {
@@ -993,7 +1012,8 @@ impl<W: ClaimRecording> RunState<W> {
             state, captured, ..
         } = &mut *held;
         if change(state, captured)? {
-            if let Some(charge) = memory {
+            // A limited history already charged its own copy.
+            if let Some(charge) = memory.filter(|_| !W::Captured::LIMITED) {
                 match &mut held.action_memory {
                     Some(held) => held.merge(charge),
                     None => held.action_memory = Some(charge),
@@ -1076,20 +1096,20 @@ fn receipt(
         })
 }
 
-#[async_trait]
 impl<W: ClaimRecording> Checkpoints for RunState<W> {
+    const LIMITED: bool = W::Captured::LIMITED;
+
+    type Room = KeptRoom<W>;
+
     /// Keep room for `growth` in the execution's history, waiting while only
-    /// other rooms leave none; without limits there always is.
+    /// other rooms leave none.
     ///
     /// # Errors
     /// Returns [`EngineError::Busy`] when the process has no memory for it
     /// now, which changes nothing, and [`EngineError::Checkpoint`] when the
     /// history can never hold it, it guarantees no maximum, or the writer
     /// broke or lost its lease.
-    async fn admit(&self, growth: Growth<'_>) -> Result<Room, EngineError> {
-        if !W::Captured::LIMITED {
-            return Ok(Box::new(()));
-        }
+    async fn admit(&self, growth: Growth<'_>) -> Result<KeptRoom<W>, EngineError> {
         let need = Need::of(&growth).map_err(|error| EngineError::Checkpoint(error.to_string()))?;
         let settles = match growth {
             Growth::Settlement(producer, _) => Some(producer),
@@ -1115,10 +1135,10 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
             };
             match reserved {
                 Reserved::Room(id) => {
-                    return Ok(Box::new(KeptRoom {
+                    return Ok(KeptRoom {
                         writer: Arc::clone(&self.writer),
                         id,
-                    }));
+                    });
                 }
                 Reserved::Later => {}
                 Reserved::Pressure => {
@@ -1135,6 +1155,32 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
                 () = released => {}
                 () = self.writer.lost.cancelled() => {}
             }
+        }
+    }
+
+    /// Account for the `evidence` only the outcome will hold.
+    ///
+    /// # Errors
+    /// Returns a bounded reason when it is more than there was room for or
+    /// the writer broke or lost its lease.
+    fn evidence(
+        &self,
+        producer: Option<&Producer>,
+        evidence: &BTreeMap<SlotName, InputDeclaration>,
+    ) -> Result<(), String> {
+        let mut held = self.writer.lock();
+        if !self.writer.current(&held) {
+            return Err(StateError::Stale.to_string());
+        }
+        let fits = held.captured.evidence(producer, evidence);
+        drop(held);
+        // Reported evidence may leave room for others, and a refusal ends
+        // every wait for it.
+        self.writer.released.notify_waiters();
+        if fits {
+            Ok(())
+        } else {
+            Err(exhausted().message)
         }
     }
 
@@ -1340,10 +1386,22 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
 }
 
 impl<W: ClaimRecording> SessionState for RunState<W> {
+    const LIMITED: bool = W::Captured::LIMITED;
+
     /// The live state's checkpoint, which may not be accepted yet.
     fn checkpoint(&self, session_id: &str) -> Option<serde_json::Value> {
         let held = self.writer.lock();
         held.state.agent_session_checkpoint(session_id).cloned()
+    }
+
+    /// Whether the history has room for the turn of another model call; none
+    /// is left once it refused one.
+    fn admits_turn(&self, session_id: &str) -> bool {
+        let admitted = self.writer.lock().captured.admits_turn(session_id);
+        if !admitted {
+            self.writer.released.notify_waiters();
+        }
+        admitted
     }
 
     /// Record `turn` in the live state; the background flush persists it.

@@ -278,10 +278,8 @@ async fn refused_attempts_keep_their_tool_spend() {
         })
     };
     let ledger = Arc::new(Ledger::default());
-    let refused = engine(&spends(), InMemoryTraceSource::new(), 1).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let refused = engine(&spends(), InMemoryTraceSource::new(), 1)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     assert!(matches!(
         run(&refused, &spec, json!({"answer": 1})).await,
         Err(EngineError::Busy(_))
@@ -301,8 +299,7 @@ async fn refused_attempts_keep_their_tool_spend() {
             .lock()
             .expect("attempts")
             .insert("draft".to_owned(), 1);
-        engine(&script, InMemoryTraceSource::new(), 1)
-            .with_checkpoints(Arc::clone(&ledger) as Arc<dyn Checkpoints>, state)
+        engine(&script, InMemoryTraceSource::new(), 1).with_checkpoints(Arc::clone(&ledger), state)
     };
     let resumed = run(&reclaimed(&ledger.recorded()), &spec, json!({"answer": 1}))
         .await
@@ -380,10 +377,8 @@ async fn capacity_refusal_lets_dispatched_work_settle() {
     let refused = script(vec![1]);
     let ledger = Arc::new(Ledger::default());
     let outcome = run(
-        &engine(&refused, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        ),
+        &engine(&refused, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default()),
         &spec,
         json!({"answer": 1}),
     )
@@ -397,10 +392,8 @@ async fn capacity_refusal_lets_dispatched_work_settle() {
 
     let reclaimed = script(Vec::new());
     let outcome = run(
-        &engine(&reclaimed, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::new(Ledger::default()) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        ),
+        &engine(&reclaimed, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::new(Ledger::default()), &ledger.recorded()),
         &spec,
         json!({"answer": 1}),
     )
@@ -680,10 +673,8 @@ async fn waiting_checks_spend_only_after_admission() {
     });
     let ledger = Arc::new(Ledger::default());
     let interrupted = run(
-        &engine(&stalled, InMemoryTraceSource::new(), 4).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        ),
+        &engine(&stalled, InMemoryTraceSource::new(), 4)
+            .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default()),
         &spec,
         json!({"answer": {"text": "a"}}),
     )
@@ -708,10 +699,8 @@ async fn waiting_checks_spend_only_after_admission() {
         ..Script::default()
     });
     let outcome = run(
-        &engine(&recovered, InMemoryTraceSource::new(), 4).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        ),
+        &engine(&recovered, InMemoryTraceSource::new(), 4)
+            .with_checkpoints(Arc::clone(&ledger), &ledger.recorded()),
         &spec,
         json!({"answer": {"text": "a"}}),
     )
@@ -775,10 +764,8 @@ async fn capacity_refusal_lets_dispatched_checks_settle() {
         ..Script::default()
     });
     let ledger = Arc::new(Ledger::default());
-    let engine_under_test = engine(&refusing, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let engine_under_test = engine(&refusing, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let refusal = run(&engine_under_test, &spec, json!({"answer": {"text": "a"}}));
     tokio::pin!(refusal);
     assert!(
@@ -808,10 +795,8 @@ async fn capacity_refusal_lets_dispatched_checks_settle() {
         ..Script::default()
     });
     let outcome = run(
-        &engine(&recovered, InMemoryTraceSource::new(), 4).with_checkpoints(
-            Arc::new(Ledger::default()) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        ),
+        &engine(&recovered, InMemoryTraceSource::new(), 4)
+            .with_checkpoints(Arc::new(Ledger::default()), &ledger.recorded()),
         &spec,
         json!({"answer": {"text": "a"}}),
     )
@@ -845,10 +830,8 @@ async fn a_resumed_execution_keeps_its_spent_agent_budget() {
     let ledger = Arc::new(Ledger::default());
     let parked = Arc::new(Script::default());
     let waiting = run(
-        &engine(&parked, InMemoryTraceSource::new(), 4).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        ),
+        &engine(&parked, InMemoryTraceSource::new(), 4)
+            .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default()),
         &spec,
         json!({"answer": 1}),
     )
@@ -861,10 +844,8 @@ async fn a_resumed_execution_keeps_its_spent_agent_budget() {
 
     let resumed = Arc::new(Script::default());
     let outcome = run(
-        &engine(&resumed, InMemoryTraceSource::new(), 4).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        ),
+        &engine(&resumed, InMemoryTraceSource::new(), 4)
+            .with_checkpoints(Arc::clone(&ledger), &ledger.recorded()),
         &spec,
         json!({"answer": 1, "ci": {"ok": true}}),
     )
@@ -991,10 +972,8 @@ async fn agent_budget_counts_retries_and_is_never_replenished() {
         ..Script::default()
     });
     let ledger = Arc::new(Ledger::default());
-    let interrupted = engine(&crashed, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let interrupted = engine(&crashed, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     assert!(matches!(
         run(&interrupted, &resumable, json!({"answer": 1})).await,
         Err(EngineError::DeadlineExceeded)
@@ -1003,10 +982,8 @@ async fn agent_budget_counts_retries_and_is_never_replenished() {
         actions: HashMap::from([("first", Behavior::Attempts(vec![retryable()], json!({})))]),
         ..Script::default()
     });
-    let resumed = engine(&recovered, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ledger.recorded(),
-    );
+    let resumed = engine(&recovered, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ledger.recorded());
     let outcome = run(&resumed, &resumable, json!({"answer": 1}))
         .await
         .expect("outcome");

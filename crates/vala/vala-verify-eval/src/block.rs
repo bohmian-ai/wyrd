@@ -374,7 +374,7 @@ pub struct CheckOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectBound {
     /// JSON bytes of everything it returns: output or judgment, reason,
-    /// provenance, citations and tool-call records.
+    /// provenance, citations with why any was rejected, and tool-call records.
     pub result_bytes: u64,
     /// Tool requests it may spend.
     pub tool_calls: u32,
@@ -383,6 +383,10 @@ pub struct EffectBound {
     /// JSON bytes of each of them, with its identity. A File counts as its
     /// descriptor, never its content.
     pub record_bytes: u64,
+    /// JSON bytes it may add to the evidence only the outcome holds: the
+    /// slot and exact original of each source its tools read beyond the
+    /// supplied evidence.
+    pub evidence_bytes: u64,
 }
 
 impl EffectBound {
@@ -394,6 +398,7 @@ impl EffectBound {
             tool_calls: 0,
             records: 0,
             record_bytes: 0,
+            evidence_bytes: 0,
         }
     }
 }

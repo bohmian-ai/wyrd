@@ -13,11 +13,12 @@
 //! [`HistoryLease`] applies and reports one row's pointer. This module makes
 //! every decision between them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 use vala_verify_eval::Retained;
@@ -25,11 +26,13 @@ use vala_verify_history::{
     Admission, Candidate, Chain, Fact, Facts, Frame, History, HistoryError, HistoryKey,
     HistoryReader, Pointer,
 };
-use wyrd_runtime::resources::{ByteCharge, ByteLedger};
+use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::card::verifier::VerifierSpec;
+use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::CardRef;
+use wyrd_spec::verification::execution::{InputDeclaration, Producer};
 use wyrd_spec::verification::state::ExecutionState;
 
 use crate::account::{HistoryAccount, Need, Reserved};
@@ -66,6 +69,38 @@ pub trait Captured: Send + 'static {
 
     /// Account for what an outcome repeats of `spec`, which is about to run.
     fn declare(&mut self, _spec: &VerifierSpec) {}
+
+    /// Account for `evidence`, everything the outcome holds beyond the
+    /// declared inputs once `producer` returned, or before anything ran, and
+    /// return whether there was room for it.
+    fn evidence(
+        &mut self,
+        _producer: Option<&Producer>,
+        _evidence: &BTreeMap<SlotName, InputDeclaration>,
+    ) -> bool {
+        true
+    }
+
+    /// Whether the attempt whose turns `session` holds may make another
+    /// model call, whose turn is then recorded.
+    fn admits_turn(&mut self, _session: &str) -> bool {
+        true
+    }
+
+    /// The memory of one more copy of `item`, which the live state holds and
+    /// must hand out; `None` when copies are charged otherwise.
+    fn copied(&self, _item: &impl Serialize) -> Option<ByteCharge> {
+        None
+    }
+
+    /// The memory of the two copies a restored run makes of `item`, before
+    /// it makes them; `None` when copies are charged otherwise.
+    ///
+    /// # Errors
+    /// Returns the ledger's refusal, which charges nothing.
+    fn restored(&self, _item: &impl Serialize) -> Result<Option<ByteCharge>, LedgerRefusal> {
+        Ok(None)
+    }
 
     /// Keep room for `need`, whose attempt is already recorded as `sequence`
     /// if there is one.
@@ -116,6 +151,34 @@ impl Captured for HistoryAccount {
     }
 
     /// The account's own answer.
+    fn evidence(
+        &mut self,
+        producer: Option<&Producer>,
+        evidence: &BTreeMap<SlotName, InputDeclaration>,
+    ) -> bool {
+        Self::evidence(self, producer, evidence)
+    }
+
+    /// The account's own answer.
+    fn admits_turn(&mut self, session: &str) -> bool {
+        Self::admits_turn(self, session)
+    }
+
+    /// Charged even past the ledger's limit: the decision is already made.
+    fn copied(&self, item: &impl Serialize) -> Option<ByteCharge> {
+        Some(self.ledger().charge_infallible(Self::decoded(item)))
+    }
+
+    /// Charged only when it fits.
+    ///
+    /// # Errors
+    /// Returns the ledger's refusal.
+    fn restored(&self, item: &impl Serialize) -> Result<Option<ByteCharge>, LedgerRefusal> {
+        let copies = Self::decoded(item).saturating_mul(2);
+        self.ledger().try_charge(copies).map(Some)
+    }
+
+    /// The account's own answer.
     fn reserve(&mut self, need: &Need, sequence: Option<i64>) -> Reserved {
         Self::reserve(self, need, sequence)
     }
@@ -156,7 +219,7 @@ pub trait ClaimRecording: Send + Sync + Sized + 'static {
     /// What [`ClaimHost::stored_state`] reads.
     type Stored: Send;
     /// What the execution was admitted with.
-    type Origin: Send + Sync;
+    type Origin: Send + Sync + Serialize;
     /// The accepted end of the execution's progress.
     type Position: std::fmt::Debug + Copy + Send;
     /// Changes not yet frozen.

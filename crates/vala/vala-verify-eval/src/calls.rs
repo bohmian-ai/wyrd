@@ -14,8 +14,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 use wyrd_spec::verification::execution::ToolCallRecord;
 
-use crate::checkpoints::Room;
-
 /// The caller-owned tool-call records, request allowance, and host-work
 /// settlement of one logical invocation: a step action across its retries,
 /// or one check.
@@ -33,7 +31,7 @@ use crate::checkpoints::Room;
 /// discards a speculative step or reaches its deadline, the host work still
 /// owed moves to the [`HostWork`] it was [adopted by](Self::adopted_by), so
 /// the run's owner can settle it before it records what follows.
-pub struct ToolCallsOwner {
+pub struct ToolCallsOwner<R: Send + 'static = ()> {
     /// The state its handles share.
     calls: ToolCalls,
     /// Where settlements still owed go when the owner is dropped; `None`
@@ -41,10 +39,10 @@ pub struct ToolCallsOwner {
     orphans: Option<HostWork>,
     /// What the running attempt may still record; kept until its host work
     /// has ended.
-    room: Option<Room>,
+    room: Option<R>,
 }
 
-impl fmt::Debug for ToolCallsOwner {
+impl<R: Send + 'static> fmt::Debug for ToolCallsOwner<R> {
     /// The calls and whether room is held for them.
     ///
     /// # Errors
@@ -61,17 +59,11 @@ impl fmt::Debug for ToolCallsOwner {
 impl Default for ToolCallsOwner {
     /// A fresh invocation: no records, nothing spent, nothing to settle.
     fn default() -> Self {
-        Self {
-            calls: ToolCalls {
-                inner: Arc::default(),
-            },
-            orphans: None,
-            room: None,
-        }
+        Self::resumed(0)
     }
 }
 
-impl Drop for ToolCallsOwner {
+impl<R: Send + 'static> Drop for ToolCallsOwner<R> {
     /// Hands every settlement whose host work has not ended, including one
     /// a dropped [`Self::settle`] was awaiting, to the adopting
     /// [`HostWork`], with the room that work may still use.
@@ -278,14 +270,24 @@ async fn drain(pending: &Mutex<Vec<Owed>>) {
     }
 }
 
-impl ToolCallsOwner {
+impl<R: Send + 'static> ToolCallsOwner<R> {
     /// The invocation as earlier runs of its execution left it, having
     /// spent `spent` requests.
     #[must_use]
     pub fn resumed(spent: u32) -> Self {
-        let owner = Self::default();
-        owner.calls.inner.spent.store(spent, Ordering::SeqCst);
-        owner
+        Self {
+            calls: ToolCalls {
+                inner: Arc::new(CallLog {
+                    spent: AtomicU32::new(spent),
+                    ceiling: AtomicU32::new(u32::MAX),
+                    recorder: Mutex::default(),
+                    records: Mutex::default(),
+                    settlements: Mutex::default(),
+                }),
+            },
+            orphans: None,
+            room: None,
+        }
     }
 
     /// Leave host work still owed when this owner is dropped to `work`.
@@ -295,10 +297,17 @@ impl ToolCallsOwner {
         self
     }
 
-    /// Keep `room` for what the next attempt records, releasing the last
-    /// attempt's.
-    pub(crate) fn hold(&mut self, room: Option<Room>) {
-        self.room = room;
+    /// Keep `room` for what the next attempt records, whose tool requests may
+    /// spend `more` than spent so far and no other limit raises.
+    pub(crate) fn hold(&mut self, room: R, more: u32) {
+        self.room = Some(room);
+        let ceiling = self.spent().saturating_add(more);
+        self.calls.inner.ceiling.store(ceiling, Ordering::SeqCst);
+    }
+
+    /// Give back the room held.
+    pub(crate) fn release(&mut self) {
+        self.room = None;
     }
 
     /// Whether the running attempt has room for its settlement.
@@ -376,10 +385,12 @@ pub struct ToolCalls {
 }
 
 /// The state behind [`ToolCallsOwner`] and its [`ToolCalls`] handles.
-#[derive(Default)]
 struct CallLog {
     /// Requests spent; never refunded.
     spent: AtomicU32,
+    /// The most requests ever spent within the room the attempt was admitted
+    /// with; no limit until one is.
+    ceiling: AtomicU32,
     /// Where each new spent count is reported.
     recorder: Mutex<Option<Recorder>>,
     /// Admitted calls in start order, each with whether it finished.
@@ -425,8 +436,10 @@ impl ToolCalls {
     }
 
     /// Spend one request of `limit` and report the new count to the
-    /// recorder, or return `false` once all are spent.
+    /// recorder, or return `false` once all are spent, or all the attempt
+    /// was admitted with.
     pub fn spend(&self, limit: u32) -> bool {
+        let limit = limit.min(self.inner.ceiling.load(Ordering::SeqCst));
         let Ok(before) = self
             .inner
             .spent
@@ -565,9 +578,9 @@ mod tests {
     async fn a_room_is_kept_until_its_work_ends() {
         let (release, ended) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
         let work = HostWork::default();
-        let mut owner = ToolCallsOwner::default().adopted_by(&work);
+        let mut owner = ToolCallsOwner::resumed(0).adopted_by(&work);
         let room = Arc::new(());
-        owner.hold(Some(Box::new(Arc::clone(&room))));
+        owner.hold(Arc::clone(&room), 0);
         owner.handle().defer(held(&release, &ended));
         drop(owner);
         assert!(pending(work.settle()).await, "the work goes on");
@@ -621,10 +634,10 @@ mod tests {
     /// refuses one within it, or reports a count other than the spent one.
     #[test]
     fn resumed_invocation_continues_from_its_recorded_spend() {
-        let fresh = ToolCallsOwner::resumed(0).handle();
+        let fresh = ToolCallsOwner::default().handle();
         assert!(fresh.spend(1));
         assert!(!fresh.spend(1), "the allowance holds one request");
-        let known = ToolCallsOwner::resumed(2);
+        let known = ToolCallsOwner::<()>::resumed(2);
         let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&reported);
         known.record_with(std::sync::Arc::new(move |spent| {
@@ -635,5 +648,26 @@ mod tests {
         assert!(!known.handle().spend(4));
         assert_eq!(known.spent(), 4);
         assert_eq!(*reported.lock().expect("reports"), [3, 4]);
+    }
+
+    /// An attempt spends no request past what it was admitted with, whatever
+    /// its own limit, and the next one gets what it is admitted with on top
+    /// of what is spent.
+    ///
+    /// # Panics
+    /// Panics when a request past the admitted ones is spent or one within
+    /// them is refused.
+    #[test]
+    fn an_attempt_spends_only_what_it_was_admitted_with() {
+        let mut owner = ToolCallsOwner::<()>::resumed(2);
+        let calls = owner.handle();
+        for more in [1, 2] {
+            owner.hold((), more);
+            for _ in 0..more {
+                assert!(calls.spend(10));
+            }
+            assert!(!calls.spend(10), "one more than {more}");
+        }
+        assert_eq!(owner.spent(), 5);
     }
 }

@@ -1673,7 +1673,8 @@ fn only_a_wholly_durable_input_is_selected() {
 
 /// A Verifier that cannot complete over its input within what an execution
 /// records is refused before anything is staged: its input alone leaves too
-/// little, or its fanout certainly makes more invocations than fit. Work that
+/// little, or its steps and checks certainly make more invocations than fit,
+/// down to the last fact and however their paths rejoin. Work that
 /// might never run is not held against it.
 ///
 /// # Panics
@@ -1711,12 +1712,47 @@ fn work_that_can_never_fit_is_refused() {
     let when = json!({
         "when": { "path": "inputs.answer", "operator": "equals", "expected": "x" }
     });
+    let whole = |count: u32, requirements: Value| {
+        let mut spec = fanout(count, json!({}));
+        spec.requirements = serde_json::from_value(requirements).expect("requirements");
+        spec
+    };
+    let checks = json!([{
+        "id": "answered", "statement": "There is an answer.",
+        "check": { "kind": "assert", "path": "inputs.answer", "operator": "equals", "expected": "x" }
+    }]);
+    // Two steps after the first join in twenty more pairs, each after both of
+    // the last, so naming every path to the end would never finish.
+    let diamond = |count: u32| {
+        let code =
+            json!({ "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." } });
+        let mut steps = vec![json!({ "id": "s0", "foreach": { "count": count }, "action": code })];
+        for side in ["a", "b"] {
+            steps.push(json!({ "id": format!("{side}0"), "depends_on": ["s0"],
+                "foreach": { "count": count }, "action": code }));
+        }
+        for at in 1..=20 {
+            let after = ["a", "b"].map(|side| format!("{side}{}", at - 1));
+            for side in ["a", "b"] {
+                steps.push(json!({ "id": format!("{side}{at}"), "depends_on": after,
+                    "foreach": { "count": 0 }, "action": code }));
+            }
+        }
+        let spec = json!({
+            "inputs": { "answer": { "type": "json" } }, "steps": steps, "requirements": []
+        });
+        serde_json::from_value::<VerifierSpec>(spec).expect("a spec")
+    };
     let ordinary = usize::try_from(Extent::ORDINARY.bytes).expect("addressable");
     for (case, spec, length, fits) in [
         ("a small input", &*target.spec, 1, true),
         ("a filling input", &*target.spec, ordinary, false),
         ("a fanout that fits", &fanout(24_000, json!({})), 1, true),
         ("a fanout too wide", &fanout(25_000, json!({})), 1, false),
+        ("exactly every fact", &whole(24_999, json!([])), 1, true),
+        ("one check too many", &whole(24_999, checks), 1, false),
+        ("a diamond that fits", &diamond(8_333), 1, true),
+        ("a diamond too wide", &diamond(8_334), 1, false),
         ("one that may be skipped", &fanout(25_000, when), 1, true),
     ] {
         let key = HistoryKey {

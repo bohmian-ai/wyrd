@@ -33,17 +33,25 @@ hosted activation or performance sweep.
    stored frames after 1, 10 and 100 small updates behind a 1 MiB input. Each
    update adds only its own bytes and one header. One batch of them holds the
    same number of facts and is exactly the headers smaller.
-   `extent::both_limits_are_exact` writes and reads 33,554,432 bytes and
-   50,000 facts. One more of either is not offered, and is refused by the
-   reader when another writer stored it.
+   `extent::every_limit_is_reached` writes and reads an open history of
+   33,488,896 bytes and one of 49,999 facts, then closes them with a recorded
+   failure at exactly 33,554,432 bytes and 50,000 facts.
+   `extent::nothing_past_a_limit_is_offered` and
+   `reader::nothing_past_a_limit_is_read` refuse one more of either, and refuse
+   anything but the terminal decision in the closure reserve, in the writer and
+   in the reader when another writer stored it. `extent::a_decision_is_last`
+   lets nothing follow the decision.
    `account::ordinary_work_stops_where_the_reserve_begins` accepts a fact
    ending exactly at 33,488,896 bytes or 49,999 facts and refuses one more of
    either. The failure still fits, and a decision may fill the total limit
    exactly. `extent::a_file_takes_only_its_descriptor` admits 1 byte and 1 TiB
    Files at the same cost.
    `engine::work_that_can_never_fit_is_refused` stages nothing for an input
-   without room for its outcome or for a fanout of 25,000, and accepts one of
-   24,000 or one behind a condition.
+   without room for its outcome or for a fanout of 25,000. It counts every
+   certain action and check: 24,999 members fill all 49,999 ordinary facts and
+   are accepted, and one whole-Verifier assertion more is refused. A graph
+   whose paths rejoin twenty times is decided in one pass. Work behind a
+   condition is not counted.
 2. **REQ-006, 007, 008 — Concurrent admission.** At the real effect boundary
    hold one admitted effect open while another fits alone but both exceed
    capacity. Exercise bytes and events independently. Observe no unauthorized
@@ -69,8 +77,18 @@ hosted activation or performance sweep.
    within the total limit, and a fresh worker delivers the same failure.
    `worker::memory_pressure_only_defers` checks that nothing starts, no
    attempt is spent and nothing is recorded, then completes.
-   A maximum is what the execution scope declares and enforces. The in-memory
-   scope declares one here. Hosted scopes declare none, so their effects are
+   A maximum is declared by the execution scope and enforced by the account:
+   an attempt records only from its own room, and never takes free capacity
+   for more. `worker::an_attempt_past_its_maximum_reaches_nothing_more` gives
+   one Agent step fewer turns, tool calls, result bytes or source bytes than
+   it uses. The provider receives no call whose turn has no room, the tool no
+   run past its count, and no later step starts.
+   `session::a_compaction_needs_room_for_the_call_it_precedes` stops the loop
+   when a compaction took the last turn.
+   `account::nothing_is_recorded_past_an_attempts_maximum` and
+   `account::evidence_only_the_outcome_holds_is_owed` cover each kind of
+   excess, including sources that only the outcome holds. The in-memory scope
+   declares a maximum here. Hosted scopes declare none, so their effects are
    refused under these limits until hosted activation adds them.
 3. **REQ-005, 009 — Memory.** Stream an in-limit chain with enough duplicates
    and losing candidates to exceed 32 MiB of physical input. Compare next
@@ -90,6 +108,17 @@ hosted activation or performance sweep.
    shows the same at the reader. `reader::spare_capacity_is_charged` charges
    allocations, not lengths, for captured and arriving buffers. The reader
    charges its directories, joined copy and decoding too.
+   `reader::compact_values_are_charged_as_decoded` charges a recovered state
+   by what it occupies decoded, not by its encoded length.
+   `progress::copies_of_a_compact_value_are_charged_as_decoded` does the same
+   for the live state, the copies a restored run makes, which are refused
+   before they are made when memory is short, and each copy of the terminal
+   decision, and returns to zero after delivery.
+   `worker::a_compact_input_waits_for_the_memory_it_decodes_into` defers an
+   execution whose stored input fits the free memory several times and whose
+   decoded input does not, then completes it.
+   `worker::a_draining_worker_renews_until_its_claims_end` returns the ledger
+   to zero after a drain.
    `progress::a_waiting_attempt_goes_on_or_ends_with_its_writer` and the
    cancelled case of `steps_that_do_not_fit_together_run_apart` admit nothing
    after the lease is lost and return the ledger to zero.
@@ -109,7 +138,8 @@ hosted activation or performance sweep.
    `worker::a_selected_decision_is_delivered_exactly_as_it_was_made` and
    `worker::a_selected_failure_never_becomes_a_judgment` pass with their
    assertions unchanged. Direct execution has no checkpoints and hosted whole
-   checkpoints have no limits, so neither reserves room. The hosted journeys
+   checkpoints have no limits, which their types say, so neither measures,
+   copies or awaits anything for admission. The hosted journeys
    `batched_checkpoints_recover_exactly_the_accepted_batch`,
    `retained_publications_keep_their_busy_attempt`,
    `deferred_engine_admission_requeues_without_spending_attempts`,

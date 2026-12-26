@@ -9,9 +9,7 @@ use vala_verify_agent::{
     AgentResources, AgentTool, AgentToolset, ProviderError, ProviderResponse, ToolError,
     ToolSession, WyrdGatewayCall, WyrdGatewayCaller,
 };
-use vala_verify_eval::{
-    BlockClock, CallInput, Checkpoints, Decisions, DriftChecks, EffectBound, HostWork,
-};
+use vala_verify_eval::{BlockClock, CallInput, Decisions, DriftChecks, EffectBound, HostWork};
 use wyrd_spec::auth::{Attribution, PrincipalId, Sha256Hex};
 use wyrd_spec::card::agent::{BuiltinTool, McpSelection};
 use wyrd_spec::ids::{EvidenceId, SlotName};
@@ -30,7 +28,7 @@ use super::*;
 use crate::claim::{
     EXECUTION_EXHAUSTED, EXECUTION_TIMED_OUT, RUNTIME_BUSY, STATE_INCOMPATIBLE, STATE_UNAVAILABLE,
 };
-use crate::dispatch::tests::{MemoryScope, sessions};
+use crate::dispatch::tests::{Consumed, MemoryScope, sessions};
 use crate::progress::ClaimRecording as _;
 use crate::state::tests::{report, row};
 use crate::{
@@ -57,6 +55,7 @@ const BOUND: EffectBound = EffectBound {
     tool_calls: 4,
     records: 16,
     record_bytes: 8 * 1024,
+    evidence_bytes: 1024,
 };
 
 /// What the queue is told about every execution here; its input is in its
@@ -94,6 +93,11 @@ struct Agents {
     /// Steps whose attempts may record something other than [`BOUND`];
     /// `None` for one without a maximum.
     bounds: HashMap<&'static str, Option<EffectBound>>,
+    /// The bytes of the source each other tool run reads beyond the supplied
+    /// evidence, if it reads one.
+    source: Option<usize>,
+    /// Every source read so far.
+    sources: Consumed,
     /// The start of every prompt the provider only answers once permitted.
     held: Option<(&'static str, Semaphore)>,
     /// The live state of the last claim that reached them.
@@ -332,7 +336,13 @@ impl AgentTool for ClaimTool {
             });
         }
         if self.tool != BuiltinTool::Publish {
-            self.agents.reads.fetch_add(1, Ordering::SeqCst);
+            let read = self.agents.reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(length) = self.agents.source {
+                let slot = SlotName::new(format!("read_{read}")).expect("slot");
+                let value = json!("x".repeat(length));
+                let mut sources = self.agents.sources.lock().expect("sources");
+                sources.insert(slot, InputDeclaration::Json { value });
+            }
             return Ok(args);
         }
         let producer = self.producer.clone().expect("a step publishes");
@@ -647,8 +657,9 @@ impl ClaimHost for MemoryClaim<'_> {
         }
         let (agents, live) = (Arc::clone(&self.worker.agents), Arc::clone(state));
         let bounds = self.worker.agents.bounds.clone();
+        let consumed = Arc::clone(&self.worker.agents.sources);
         let bound = move |id: &TaskId| bounds.get(id.as_str()).copied().unwrap_or(Some(BOUND));
-        let scope = MemoryScope::supplied(bound, move |resources| AgentResources {
+        let scope = MemoryScope::supplied(consumed, bound, move |resources| AgentResources {
             toolset: Arc::new(ClaimTools {
                 agents: Arc::clone(&agents),
                 run: Arc::clone(&live),
@@ -663,8 +674,11 @@ impl ClaimHost for MemoryClaim<'_> {
             BlockClock::default(),
             defer_unlanded_traces,
         );
-        let graph = state
-            .restore(graph, Arc::clone(state) as Arc<dyn Checkpoints>)
+        let graph = match state.restore(graph) {
+            Ok(graph) => graph,
+            Err(error) => return EngineOutcome::classify(self.execution_id, error),
+        };
+        let graph = graph
             .with_approvals(self.decided())
             .with_host_work(work.clone());
         match graph.run(Arc::clone(spec), input, state.deadline()).await {
@@ -891,6 +905,14 @@ fn answering(frames: Vec<Frame<'static>>) -> MemoryRecording {
 /// Panics when the engine has no capacity for it or the static input does
 /// not decode.
 fn submit(engine: &WorkerEngine, cards: &Cards) -> HistoryKey {
+    submit_over(engine, cards, json!(["a", "a", { "z": 1, "b": null }]))
+}
+
+/// As [`submit`], over `answer`.
+///
+/// # Panics
+/// As [`submit`].
+fn submit_over(engine: &WorkerEngine, cards: &Cards, answer: Value) -> HistoryKey {
     let key = HistoryKey {
         tenant: DataTenantId::new_v7(),
         execution: ExecutionId::new_v7(),
@@ -898,7 +920,7 @@ fn submit(engine: &WorkerEngine, cards: &Cards) -> HistoryKey {
     let input = Admission {
         identity: cards.row.identity.clone(),
         inputs: serde_json::from_value(json!({
-            "answer": { "kind": "json", "value": ["a", "a", { "z": 1, "b": null }] }
+            "answer": { "kind": "json", "value": answer }
         }))
         .expect("the input decodes"),
     };
@@ -2254,6 +2276,8 @@ async fn a_draining_worker_renews_until_its_claims_end() {
         Ok(Settled::Released),
         "the new claim holds the execution"
     );
+    agents.live.lock().expect("live state").take();
+    assert_eq!(recording.history.ledger.used(), 0, "a drain keeps memory");
 }
 
 /// A claim that commits as its worker stops is given back unexecuted,
@@ -2345,10 +2369,13 @@ fn competing() -> Value {
 /// waits, unused room is lost, or memory is kept.
 #[tokio::test(start_paused = true)]
 async fn steps_that_do_not_fit_together_run_apart() {
-    let bytes = EffectBound::returning(Extent::LIMIT.bytes / 3);
+    let bytes = EffectBound {
+        result_bytes: Extent::LIMIT.bytes / 3,
+        ..BOUND
+    };
     let facts = EffectBound {
-        records: 30_000,
-        ..EffectBound::returning(0)
+        tool_calls: 30_000,
+        ..BOUND
     };
     for (bound, cancelled) in [(bytes, false), (facts, false), (bytes, true)] {
         let case = format!("{bound:?}, cancelled: {cancelled}");
@@ -2585,4 +2612,120 @@ async fn losers_change_neither_the_next_step_nor_its_memory() {
     }
     assert_eq!(peaks[1], peaks[2], "losers accumulate");
     assert!(peaks[2] <= peaks[0] + FRAME_BYTES as u64, "{peaks:?}");
+}
+
+/// An input that is small as stored and large as decoded is admitted by its
+/// decoded size: with memory for several of its stored copies an execution
+/// only defers, starting nothing, and with memory for it, it completes and
+/// its delivery keeps none.
+///
+/// # Panics
+/// Panics when it is decoded into memory nobody has, or memory is kept.
+#[tokio::test(start_paused = true)]
+async fn a_compact_input_waits_for_the_memory_it_decodes_into() {
+    let cards = registered(dependent());
+    let restarted = (answering(Vec::new()), MemoryQueue::default());
+    let (recording, queue) = &restarted;
+    let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+    let items = 100_000;
+    submit_over(&engine, &cards, json!({ "items": vec![0; items] }));
+    let ledger = &recording.history.ledger;
+    let elsewhere = ledger.try_charge(ledger.available() - 8 * items as u64);
+    let elsewhere = elsewhere.expect("free memory");
+    deferred("no memory", RUNTIME_BUSY, &cards, &restarted).await;
+    assert!(ledger.available() >= 8 * items as u64, "memory is kept");
+    drop(elsewhere);
+    queue.executions.lock().expect("queue").settled.clear();
+    let agents = Arc::new(Agents::default());
+    let worker = MemoryWorker::new(recording, &cards, &agents, true);
+    complete(&engine, &worker).await;
+    agents.live.lock().expect("live state").take();
+    assert_eq!(ledger.used(), 0, "a delivery keeps memory");
+}
+
+/// A Verifier whose step `first` is asked to `prompt` over `answer`, and is
+/// followed by `after`.
+fn followed(prompt: &str) -> Value {
+    json!({
+        "inputs": { "answer": { "type": "json" } },
+        "steps": [
+            { "id": "first", "action": agent(
+                &format!("{prompt} {{{{answer}}}}."), json!({ "answer": "inputs.answer" })) },
+            { "id": "after", "action": agent(
+                "Finish {{first}}.", json!({ "first": "steps.first.output" })) }
+        ],
+        "requirements": [equals("ended", "steps.after.output.outcome", json!("passed"))]
+    })
+}
+
+/// An attempt that tries to go past the maximum it was admitted with, though
+/// its history has nearly everything left, is stopped before the effect: the
+/// provider gets no call whose turn has no room, the tool no run past its
+/// count, and nothing after a result or a source it had no room for starts.
+/// One that stays within reaches the end, its sources in the outcome.
+///
+/// # Panics
+/// Panics when an excess reaches the provider or the tool, later work starts,
+/// or the execution ends otherwise.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_past_its_maximum_reaches_nothing_more() {
+    let turns = |records| EffectBound { records, ..BOUND };
+    let short = |record_bytes| EffectBound {
+        record_bytes,
+        ..BOUND
+    };
+    let returns = |result_bytes| EffectBound {
+        result_bytes,
+        ..BOUND
+    };
+    let calls = |tool_calls| EffectBound {
+        tool_calls,
+        ..BOUND
+    };
+    let ends = Some(EXECUTION_EXHAUSTED);
+    // The prompt, bound, source read, provider calls with tool runs, and
+    // failure.
+    for (case, prompt, bound, source, (requests, reads), failure) in [
+        ("within", "Review", BOUND, Some(900), (4, 2), None),
+        ("a first turn", "Probe", turns(0), None, (0, 0), ends),
+        ("a second turn", "Probe", turns(1), None, (1, 1), ends),
+        ("a third turn", "Probe", turns(2), None, (2, 2), ends),
+        ("a long turn", "Probe", short(10), None, (1, 1), ends),
+        ("a second read", "Probe", calls(1), None, (2, 1), None),
+        ("a long result", "Review", returns(10), None, (2, 1), ends),
+        ("a long source", "Review", BOUND, Some(1100), (2, 1), ends),
+    ] {
+        let cards = registered(followed(prompt));
+        let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
+        let agents = Arc::new(Agents {
+            bounds: [("first", Some(bound))].into(),
+            source,
+            ..Agents::default()
+        });
+        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+        submit(&engine, &cards);
+        let worker = MemoryWorker::new(&recording, &cards, &agents, true);
+        run_until(&engine, &worker, case, || !queue.settled().is_empty()).await;
+
+        assert_eq!(agents.requests().len(), requests, "{case}");
+        assert_eq!(agents.reads(), reads, "{case}");
+        let settled = queue.settled();
+        let [ended] = &settled[..] else {
+            panic!("{case}: {settled:?}");
+        };
+        match (failure, ended) {
+            (Some(code), ClaimSettlement::Terminate(_, error)) => {
+                assert_eq!(error.code, code, "{case}");
+                assert_eq!(agents.calls().len(), 1, "{case}: later work started");
+            }
+            (None, ClaimSettlement::Complete(_)) => {
+                let evidence = &recording.results.accepted()[0].outcome.evidence;
+                let read = if source.is_some() { reads } else { 0 };
+                assert_eq!(evidence.len(), read, "{case}");
+            }
+            _ => panic!("{case}: {ended:?}"),
+        }
+        agents.live.lock().expect("live state").take();
+        assert_eq!(recording.history.ledger.used(), 0, "{case}: memory is kept");
+    }
 }

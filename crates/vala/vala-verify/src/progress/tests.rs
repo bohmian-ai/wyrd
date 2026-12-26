@@ -2,6 +2,7 @@
 //! replies, hold writes and change owner.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -10,7 +11,9 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vala_verify_agent::SessionState as _;
-use vala_verify_eval::{Checkpoints as _, EffectBound, EngineError, Growth};
+use vala_verify_eval::{
+    BlockClock, Checkpoints as _, DriftChecks, EffectBound, EngineError, Growth,
+};
 use vala_verify_history::{Admission, Candidate, Extent, FRAME_BYTES, Frame, HistoryKey, Pointer};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{EvidenceId, ExecutionId, SlotName};
@@ -23,6 +26,8 @@ use wyrd_spec::verification::{
 };
 
 use super::{HistoryQueue, Recovered, SelectedProgress, Selection};
+use crate::dispatch::Dispatcher;
+use crate::dispatch::tests::MemoryScope;
 use crate::engine::tests::{
     Delivery, LEASE, MemoryHistory, MemoryLease, MemoryQueue, MemoryRecording,
 };
@@ -733,11 +738,11 @@ async fn a_held_batch_coalesces_and_never_repeats_old_facts() {
     assert!(sizes[0] > 2 * FRAME_BYTES);
     assert!(sizes[1] < 20 * 512, "{sizes:?}");
     assert!(sizes[2..].iter().all(|size| *size < 256), "{sizes:?}");
+    // The large value is in the live state and with the run that made it, and
+    // in no batch.
     let held = admitted.history().ledger.used();
-    assert!(
-        held < 2 * FRAME_BYTES as u64,
-        "stored batches stay charged: {held}"
-    );
+    let large = 2 * FRAME_BYTES as u64;
+    assert!((2 * large..3 * large).contains(&held), "{held}");
 }
 
 /// While one admitted attempt may fill the history, another waits: it goes on
@@ -762,13 +767,13 @@ async fn a_waiting_attempt_goes_on_or_ends_with_its_writer() {
     };
     let waits = Duration::from_secs(5);
     let first = admit(0).await.expect("it fits alone");
-    let mut second = admit(1);
+    let mut second = Box::pin(admit(1));
     let waiting = tokio::time::timeout(waits, &mut second).await;
     assert!(waiting.is_err(), "two attempts share one room");
     drop(first);
     let held = second.await.expect("the first's room is free");
 
-    let mut third = admit(2);
+    let mut third = Box::pin(admit(2));
     let waiting = tokio::time::timeout(waits, &mut third).await;
     assert!(waiting.is_err(), "two attempts share one room");
     admitted.queue.expire();
@@ -787,4 +792,85 @@ async fn a_waiting_attempt_goes_on_or_ends_with_its_writer() {
     drop(state);
     quiet().await;
     assert_eq!(admitted.history().ledger.used(), 0, "memory is kept");
+}
+
+/// What a run and its outcome copy of a compact value that is far larger
+/// decoded is charged before it is copied, and so is the decision handed to
+/// delivery: without memory for them nothing is copied and the execution can
+/// go on once there is. Everything is returned with the last holder.
+///
+/// # Panics
+/// Panics when a copy is made without its memory, is charged only as it is
+/// encoded, or stays charged.
+#[tokio::test(start_paused = true)]
+async fn copies_of_a_compact_value_are_charged_as_decoded() {
+    let items = 100_000;
+    let decoded = items as u64 * size_of::<Value>() as u64;
+    let admitted = Admitted::new();
+    let ledger = &admitted.history().ledger;
+    let (state, _lease) = admitted.claim();
+    let step = attempt("a");
+    state.begin(&step).expect("it begins");
+    let InvocationSettlement::Action { mut result, .. } = succeeded("a", 1) else {
+        panic!("an action");
+    };
+    result.output = Some(json!(vec![0; items]));
+    let settlement = InvocationSettlement::Action {
+        result,
+        sources: std::collections::BTreeSet::new(),
+    };
+    state.settle(&step, settlement.into()).expect("it settles");
+    assert!(ledger.used() >= 2 * decoded, "its own copies");
+    persisted(&state).await.expect("it is selected");
+    drop(state);
+    quiet().await;
+    assert_eq!(ledger.used(), 0, "a finished claim keeps memory");
+
+    admitted.queue.expire();
+    let (state, _lease) = admitted.claim();
+    let state = Arc::new(state);
+    let recovered = ledger.used();
+    assert!(recovered >= decoded, "recovered as encoded: {recovered}");
+    let graph = || {
+        Dispatcher::graph(
+            Arc::<MemoryScope>::default(),
+            DriftChecks::default(),
+            BlockClock::default(),
+            false,
+        )
+    };
+    let elsewhere = ledger.try_charge(ledger.available() - decoded);
+    let elsewhere = elsewhere.expect("free memory");
+    let refused = state.restore(graph());
+    assert!(matches!(refused, Err(EngineError::Busy(_))));
+    drop(elsewhere);
+    assert_eq!(ledger.used(), recovered, "a refusal keeps memory");
+    let restored = state.restore(graph()).expect("there is memory");
+    assert!(ledger.used() >= recovered + 2 * decoded, "copied uncharged");
+    drop(restored);
+    assert_eq!(ledger.used(), recovered);
+
+    let invocations = state.snapshot().invocations;
+    let Some(InvocationSettlement::Action { result, .. }) = &invocations[0].settlement else {
+        panic!("it settled");
+    };
+    let outcome = ExecutedOutcome {
+        verdict: VerificationVerdict::Passed,
+        requirements: Vec::new(),
+        steps: vec![(**result).clone()],
+        evidence: BTreeMap::new(),
+    };
+    let decision = state.select(outcome.into(), chrono::Utc::now());
+    let decision = decision.expect("it is decided");
+    persisted(&state).await.expect("the decision is selected");
+    let delivering = ledger.used();
+    let again = state.decision().expect("it is decided");
+    assert!(ledger.used() >= delivering + decoded, "another copy");
+    drop(again);
+    assert_eq!(ledger.used(), delivering);
+    drop(state);
+    quiet().await;
+    assert!(ledger.used() >= decoded, "delivery still holds it");
+    drop(decision);
+    assert_eq!(ledger.used(), 0, "memory is kept");
 }

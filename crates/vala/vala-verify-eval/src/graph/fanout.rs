@@ -25,7 +25,7 @@ use super::readiness::{settled, withheld};
 use super::scope::{Cause, Done, Frame, Iteration, Ledger, Missing, Scope, Settled, StepDone};
 use super::tasks::{Prepared, Tasks};
 use crate::block::{BoundJson, CallInput, CallValue, Retained};
-use crate::checkpoints::Growth;
+use crate::checkpoints::{Checkpoints, Growth};
 use crate::error::EngineError;
 
 /// One member of a step: a fanout item, or the step's only member.
@@ -173,7 +173,7 @@ pub(super) fn merge_memory(held: &mut Option<ByteCharge>, incoming: Option<ByteC
     }
 }
 
-impl VerificationGraph {
+impl<C: Checkpoints> VerificationGraph<C> {
     /// Prepare one step.
     ///
     /// In order: an `any_succeeded` step none of whose candidates succeeded
@@ -564,8 +564,8 @@ impl VerificationGraph {
                             // An invocation whose interrupted attempts spent its
                             // retries settles without having dispatched.
                             if !tool_calls.has_room() {
-                                let growth = Growth::Settlement(&producer, &settled);
-                                tool_calls.hold(Some(self.room(growth).await?));
+                                let growth = |_: &_| Growth::Settlement(&producer, &settled);
+                                self.keep(&mut tool_calls, growth).await?;
                             }
                             self.commit(
                                 &producer,

@@ -8,6 +8,8 @@ use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::verification::execution::InputDeclaration;
+use wyrd_spec::verification::state::TerminalFailure;
+use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
 use super::Extent;
 use crate::chain::CandidateError;
@@ -17,8 +19,33 @@ use crate::{Admission, Candidate, Chain, FRAME_BYTES, Fact, HistoryError, Histor
 /// The bytes of every frame's fixed fields.
 const HEADER: usize = 152;
 
+/// A turn whose JSON takes `length` bytes.
+///
+/// # Panics
+/// Panics when no turn is that short.
+fn sized(length: usize) -> Fact<'static> {
+    let empty = Extent::encoded(&turn("")).expect("it encodes");
+    let empty = usize::try_from(empty).expect("small");
+    turn(&"x".repeat(length - empty))
+}
+
+/// How an execution failed because of `message`.
+///
+/// # Panics
+/// Panics when the static time is invalid.
+pub(crate) fn failed(message: &str) -> Fact<'static> {
+    Fact::Failed(Cow::Owned(TerminalFailure {
+        status: VerificationExecutionStatus::Errored,
+        error: VerificationError {
+            code: "EXECUTION_EXHAUSTED".to_owned(),
+            message: message.to_owned(),
+        },
+        ended_at: "2026-01-01T00:00:00Z".parse().expect("a time"),
+    }))
+}
+
 /// A turn holding `text`.
-fn turn(text: &str) -> Fact<'static> {
+pub(crate) fn turn(text: &str) -> Fact<'static> {
     Fact::Turn {
         session: Cow::Borrowed("s"),
         turn: Cow::Owned(json!(text)),
@@ -47,29 +74,18 @@ fn holding(value: InputDeclaration) -> Admission {
     input
 }
 
-/// The history that follows `chain` by one turn and then takes `total`
-/// bytes.
-///
-/// # Errors
-/// Returns why it cannot be offered.
+/// The payload bytes that take a history from `before` to `total` in one more
+/// revision.
 ///
 /// # Panics
-/// Panics when no turn has the remaining size.
-fn reaching(
-    ledger: &ByteLedger,
-    chain: Chain,
-    before: Extent,
-    total: u64,
-) -> Result<Candidate, CandidateError> {
+/// Panics when no payload does.
+fn payload(before: Extent, total: u64) -> usize {
     let left = usize::try_from(total - before.bytes).expect("addressable");
-    let payload = (1..=256)
+    (1..=256)
         .map(|frames: usize| (frames, left - frames * HEADER))
         .find(|(frames, payload)| payload.div_ceil(FRAME_BYTES) == *frames)
         .expect("a payload of that size")
-        .1;
-    let empty = usize::try_from(Extent::encoded(&turn("")).expect("it encodes")).expect("small");
-    let text = "x".repeat(payload - 8 - empty);
-    chain.next(captured(ledger, &[turn(&text)]))
+        .1
 }
 
 /// Why a complete read of `candidates` cannot be used, if it cannot.
@@ -166,48 +182,108 @@ fn a_file_takes_only_its_descriptor() {
     assert!(huge < 1024, "{huge}");
 }
 
-/// A history of exactly the most bytes, or the most facts, is written and
-/// read; one byte or one fact more is neither offered nor, had another writer
-/// stored it, read. Either limit alone decides.
+/// One turn that takes a history from `before` to `total` bytes.
+fn filling(before: Extent, total: u64) -> Vec<Fact<'static>> {
+    vec![sized(payload(before, total) - 8)]
+}
+
+/// A turn and a failure larger than what is kept back for it, which take a
+/// history from `before` to `total` bytes.
 ///
 /// # Panics
-/// Panics when a history within both limits is refused or one past either is
-/// accepted.
+/// Panics when the static failure does not encode.
+fn ending(before: Extent, total: u64) -> Vec<Fact<'static>> {
+    const LAST: usize = 70_000;
+    let empty = Extent::encoded(&failed("")).expect("it encodes");
+    let message = LAST - usize::try_from(empty).expect("small");
+    vec![
+        sized(payload(before, total) - 8 - LAST - 8),
+        failed(&"x".repeat(message)),
+    ]
+}
+
+/// `count` small turns, then a failure if the history `ends`.
+fn many(count: u64, ends: bool) -> Vec<Fact<'static>> {
+    let turns = (0..count).map(|_| turn(""));
+    turns.chain(ends.then(|| failed(""))).collect()
+}
+
+/// A history of exactly the most ordinary bytes, or facts, is written and
+/// read, and so is one of exactly the most in all that a terminal decision
+/// ends.
+///
+/// # Panics
+/// Panics when a history within its limits is refused.
 #[test]
-fn both_limits_are_exact() {
+fn every_limit_is_reached() {
     let ledger = ByteLedger::new(u64::MAX);
     let input = Candidate::input(key(), &admission(), &ledger).expect("fits");
-    let chain = input.chain();
-    let unlimited = Chain {
-        extent: Extent::default(),
-        ..chain
-    };
-    let (limit, before) = (Extent::LIMIT, chain.extent);
-    let turns = |count: u64| {
-        let mut turns = Vec::new();
-        turns.resize_with(usize::try_from(count).expect("addressable"), || turn(""));
-        captured(&ledger, &turns)
-    };
-
-    let full = reaching(&ledger, chain, before, limit.bytes).expect("fits");
-    assert_eq!(full.chain().extent().bytes, limit.bytes);
-    assert!(full.chain().extent().facts < limit.facts);
-    assert_eq!(refusal(&ledger, &[&input, &full]), None);
-    let many = chain.next(turns(limit.facts - 1)).expect("fits");
-    assert_eq!(many.chain().extent().facts, limit.facts);
-    assert!(many.chain().extent().bytes < limit.bytes);
-    assert_eq!(refusal(&ledger, &[&input, &many]), None);
-
-    let over = |chain| {
-        let long = reaching(&ledger, chain, before, limit.bytes + 1);
-        [long, chain.next(turns(limit.facts))]
-    };
-    for offered in over(chain) {
-        assert!(matches!(offered, Err(CandidateError::TooLarge)));
+    let (chain, before) = (input.chain(), input.chain().extent());
+    let (ordinary, limit) = (Extent::ORDINARY, Extent::LIMIT);
+    for (facts, bytes, count) in [
+        (filling(before, ordinary.bytes), Some(ordinary.bytes), 2),
+        (ending(before, limit.bytes), Some(limit.bytes), 3),
+        (many(ordinary.facts - 1, false), None, ordinary.facts),
+        (many(limit.facts - 2, true), None, limit.facts),
+    ] {
+        let next = chain.next(captured(&ledger, &facts)).expect("fits");
+        let extent = next.chain().extent();
+        assert_eq!(extent.facts, count);
+        assert!(
+            bytes.is_none_or(|bytes| extent.bytes == bytes),
+            "{extent:?}"
+        );
+        assert_eq!(refusal(&ledger, &[&input, &next]), None, "{extent:?}");
     }
-    for stored in over(unlimited) {
-        let stored = stored.expect("another writer stores it");
-        let refused = refusal(&ledger, &[&input, &stored]).expect("it is over");
-        assert_eq!(refused, "its chain exceeds a history's limits");
+}
+
+/// One byte or one fact past a limit is not offered, and what precedes
+/// a terminal decision must itself be within the ordinary limit.
+///
+/// # Panics
+/// Panics when a revision within its limit is refused or one past it is
+/// offered.
+#[test]
+fn nothing_past_a_limit_is_offered() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let input = Candidate::input(key(), &admission(), &ledger).expect("fits");
+    let after = |extent: Extent, facts: &[Fact<'_>]| {
+        let chain = Chain {
+            extent,
+            ..input.chain()
+        };
+        chain.next(captured(&ledger, facts))
+    };
+    let work = sized(1_000);
+    let end = failed(&"x".repeat(70_000));
+    for (limit, fact) in [(Extent::ORDINARY, &work), (Extent::LIMIT, &end)] {
+        let full = limit.less(Extent::of(fact).expect("it encodes"));
+        let fact = std::slice::from_ref(fact);
+        assert!(after(full, fact).is_ok());
+        for over in [Extent { bytes: 1, facts: 0 }, Extent { bytes: 0, facts: 1 }] {
+            let offered = after(full.plus(over), fact);
+            assert!(matches!(offered, Err(CandidateError::TooLarge)));
+        }
+    }
+    let early = after(Extent::ORDINARY, &[work, failed("")]);
+    assert!(matches!(early, Err(CandidateError::TooLarge)));
+}
+
+/// Nothing follows a terminal decision: not in its batch, and no later
+/// revision another writer stored, an empty one included.
+///
+/// # Panics
+/// Panics when something does.
+#[test]
+fn a_decision_is_last() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let input = Candidate::input(key(), &admission(), &ledger).expect("fits");
+    let mut facts = captured(&ledger, &[failed("")]);
+    assert!(!facts.capture_if(&turn(""), |_, _| true));
+    let ended = input.chain().next(facts).expect("fits");
+    assert_eq!(refusal(&ledger, &[&input, &ended]), None);
+    for later in [vec![], vec![turn("")]] {
+        let later = ended.chain().next(captured(&ledger, &later)).expect("fits");
+        assert!(refusal(&ledger, &[&input, &ended, &later]).is_some());
     }
 }

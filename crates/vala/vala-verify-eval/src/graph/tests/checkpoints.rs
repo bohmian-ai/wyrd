@@ -59,10 +59,8 @@ async fn checkpoints_restore_settled_blocks_and_count_interrupted_attempts() {
         ..Script::default()
     });
     let ledger = Arc::new(Ledger::default());
-    let first = engine(&crashed, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let first = engine(&crashed, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     assert!(matches!(
         run(&first, &spec, json!({"answer": 1})).await,
         Err(EngineError::DeadlineExceeded)
@@ -83,10 +81,8 @@ async fn checkpoints_restore_settled_blocks_and_count_interrupted_attempts() {
         actions: HashMap::from([("late", Behavior::Attempts(Vec::new(), json!("late")))]),
         ..Script::default()
     });
-    let second = engine(&recovered, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ledger.recorded(),
-    );
+    let second = engine(&recovered, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ledger.recorded());
     let outcome = run(&second, &spec, json!({"answer": 1}))
         .await
         .expect("outcome");
@@ -148,10 +144,8 @@ async fn interrupted_agent_checks_keep_their_invocation() {
     });
     let ledger = Arc::new(Ledger::default());
     let interrupted = run(
-        &engine(&stalled, InMemoryTraceSource::new(), 4).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        ),
+        &engine(&stalled, InMemoryTraceSource::new(), 4)
+            .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default()),
         &spec,
         json!({"answer": {"text": "a"}}),
     )
@@ -168,10 +162,8 @@ async fn interrupted_agent_checks_keep_their_invocation() {
         ..Script::default()
     });
     let outcome = run(
-        &engine(&recovered, InMemoryTraceSource::new(), 4).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        ),
+        &engine(&recovered, InMemoryTraceSource::new(), 4)
+            .with_checkpoints(Arc::clone(&ledger), &ledger.recorded()),
         &spec,
         json!({"answer": {"text": "a"}}),
     )
@@ -213,10 +205,8 @@ async fn deferred_inputs_hold_only_their_consumers_until_supplied() {
     }));
     let ledger = Arc::new(Ledger::default());
     let parked = Arc::new(Script::default());
-    let first = engine(&parked, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let first = engine(&parked, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let waiting = run(&first, &spec, json!({"answer": 1})).await;
     let Err(EngineError::Waiting { inputs: slots, .. }) = waiting else {
         panic!("the execution waits: {waiting:?}");
@@ -231,10 +221,8 @@ async fn deferred_inputs_hold_only_their_consumers_until_supplied() {
     assert_eq!(parked.calls(), vec!["action:independent"]);
 
     let resumed = Arc::new(Script::default());
-    let second = engine(&resumed, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ledger.recorded(),
-    );
+    let second = engine(&resumed, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ledger.recorded());
     let outcome = run(
         &second,
         &spec,
@@ -286,10 +274,8 @@ async fn input_waits_report_only_direct_consumers_before_dispatch() {
     }));
     let ledger = Arc::new(Ledger::default());
     let script = Arc::new(Script::default());
-    let engine = engine(&script, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let engine = engine(&script, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let waiting = run(&engine, &spec, json!({"answer": 1})).await;
     assert!(
         matches!(waiting, Err(EngineError::Waiting { .. })),
@@ -334,10 +320,8 @@ async fn a_reached_approval_is_recorded_while_independent_work_runs() {
         ..Script::default()
     });
     let ledger = Arc::new(Ledger::default());
-    let engine = engine(&script, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let engine = engine(&script, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let recorded = async {
         while ledger.reached.lock().expect("ledger").is_empty() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -395,10 +379,8 @@ async fn approvals_hold_only_their_dependents_until_decided() {
     }));
     let ledger = Arc::new(Ledger::default());
     let parked = Arc::new(Script::default());
-    let first = engine(&parked, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let first = engine(&parked, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let waiting = run(&first, &spec, json!({"answer": 1})).await;
     let Err(EngineError::Waiting { inputs, approvals }) = waiting else {
         panic!("the execution waits: {waiting:?}");
@@ -441,10 +423,7 @@ async fn approvals_hold_only_their_dependents_until_decided() {
     ]);
     let resumed = Arc::new(Script::default());
     let second = engine(&resumed, InMemoryTraceSource::new(), 4)
-        .with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        )
+        .with_checkpoints(Arc::clone(&ledger), &ledger.recorded())
         .with_approvals(decisions);
     let outcome = run(&second, &spec, json!({"answer": 1}))
         .await
@@ -462,10 +441,8 @@ async fn approvals_hold_only_their_dependents_until_decided() {
     );
 
     let replayed = Arc::new(Script::default());
-    let third = engine(&replayed, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ledger.recorded(),
-    );
+    let third = engine(&replayed, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ledger.recorded());
     let again = run(&third, &spec, json!({"answer": 1}))
         .await
         .expect("a recovered run restores every decision");

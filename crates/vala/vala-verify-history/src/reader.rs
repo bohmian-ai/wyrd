@@ -13,7 +13,9 @@ use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_spec::verification::state::ExecutionState;
 
 use crate::chain::{FRAME_BYTES, frame_count};
-use crate::{Admission, Chain, Extent, Frame, HISTORY_FORMAT, Header, HistoryKey, Pointer, fact};
+use crate::{
+    Admission, Chain, Extent, Footprint, Frame, HISTORY_FORMAT, Header, HistoryKey, Pointer, fact,
+};
 
 /// Why a selected history cannot be used. None of them permits an older
 /// revision or fresh state in its place.
@@ -55,14 +57,17 @@ pub struct History {
     pub admission: Admission,
     /// The state its facts make.
     pub state: ExecutionState,
-    /// The bytes of the facts the state was decoded from, charged while the
-    /// state is held.
+    /// The most [`Self::admission`] and [`Self::state`] occupy, charged while
+    /// they are held.
     pub memory: ByteCharge,
 }
 
 /// What a part costs beside its bytes until its revision is joined: at most
 /// one leaf of the map that holds it, which has eleven entries and its links.
 const PART: u64 = 12 * size_of::<(u32, Vec<u8>)>() as u64;
+
+/// Why a history past its limits is corrupt.
+const TOO_LARGE: &str = "its chain exceeds a history's limits";
 
 /// One selected revision, verified.
 struct Verified {
@@ -176,7 +181,7 @@ impl ChainReader {
             self.extent.facts += u64::from(frame.header.facts);
         }
         if !self.extent.fits(Extent::LIMIT) {
-            return Err(corrupt(revision, "its chain exceeds a history's limits"));
+            return Err(corrupt(revision, TOO_LARGE));
         }
         self.memory.try_grow(PART)?;
         self.assembly
@@ -257,13 +262,15 @@ impl ChainReader {
 
     /// Fold the complete chain forward once.
     ///
-    /// Each payload is released as it is decoded; its charge stays for the
-    /// state that replaces it.
+    /// What every fact occupies decoded is charged before the first is, and
+    /// the largest twice, for the buffers it is decoded through. Only the
+    /// former stays charged, for the state that holds it.
     ///
     /// # Errors
     /// Returns [`HistoryError::Missing`] when the input was not reached,
     /// [`HistoryError::Pressure`] when decoding does not fit, and
-    /// [`HistoryError::Corrupt`] when a verified fact cannot be folded.
+    /// [`HistoryError::Corrupt`] when a verified fact cannot be folded or
+    /// anything but the terminal decision is past [`Extent::ORDINARY`].
     fn finish(mut self) -> Result<History, HistoryError> {
         if let Some(wanted) = self.wanted {
             return Err(HistoryError::Missing {
@@ -277,20 +284,43 @@ impl ChainReader {
             revision: header.pointer.revision,
             reason,
         };
-        let largest = self.verified.iter().map(|held| held.payload.len()).max();
-        let decoding = largest.unwrap_or(0).max(root.payload.len()) as u64;
-        self.memory.try_grow(decoding)?;
-        let stored = self.verified.iter().map(|held| held.payload.len());
-        let stored = (stored.sum::<usize>() + root.payload.len()) as u64;
+        let (mut decoded, mut largest) = (0, 0);
+        for held in self.verified.iter().chain([&root]) {
+            fact::items(&held.payload, held.header.facts, |item| {
+                let item = Footprint::decoded(item);
+                decoded += item;
+                largest = largest.max(item);
+                Ok(())
+            })
+            .map_err(|reason| refused(&held.header, reason))?;
+        }
+        self.memory.try_grow(decoded + largest)?;
         let admission = fact::admission(&root.payload, root.header.facts)
             .map_err(|reason| refused(&root.header, reason))?;
+        drop(root.payload);
         let mut state = admission.state();
+        let mut ordinary = self.extent;
         while let Some(Verified { header, payload }) = self.verified.pop() {
-            fact::fold(&mut state, &payload, header.facts)
+            let last = fact::fold(&mut state, &payload, header.facts)
                 .map_err(|reason| refused(&header, reason))?;
+            if state.terminal.is_some() || state.failure.is_some() {
+                if !self.verified.is_empty() {
+                    return Err(corrupt(selected.revision, "it follows a terminal decision"));
+                }
+                ordinary = ordinary
+                    .less(Extent::revision(payload.len(), header.facts))
+                    .plus(match header.facts - 1 {
+                        0 => Extent::default(),
+                        facts => Extent::revision(payload.len() - 8 - last, facts),
+                    });
+            }
         }
+        if !ordinary.fits(Extent::ORDINARY) {
+            return Err(corrupt(selected.revision, TOO_LARGE));
+        }
+        let identity = Footprint::of(&state.identity).map_or(0, |identity| identity.decoded);
         self.memory
-            .shrink(self.memory.bytes().saturating_sub(stored));
+            .shrink(self.memory.bytes().saturating_sub(decoded + identity));
         Ok(History {
             chain: Chain {
                 key: self.key,

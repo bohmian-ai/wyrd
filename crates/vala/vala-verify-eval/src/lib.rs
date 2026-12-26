@@ -32,7 +32,7 @@ pub use block::{
     CheckOutput, EffectBound, Position, Retained,
 };
 pub use calls::{HostWork, Recorder, Settlement, ToolCalls, ToolCallsOwner};
-pub use checkpoints::{Checkpoints, Growth, Room};
+pub use checkpoints::{Checkpoints, Growth, Unrecorded};
 pub use citation::{
     EvidenceReader, EvidenceReferences, citation_reasons, classify_citations, resolve_references,
 };

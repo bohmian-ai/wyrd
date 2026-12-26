@@ -826,10 +826,8 @@ async fn condition_errors_and_admitted_failures_stay_failures() {
         ..Script::default()
     });
     let outcome = run(
-        &engine(&script, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        ),
+        &engine(&script, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default()),
         &spec,
         json!({"answer": 1}),
     )

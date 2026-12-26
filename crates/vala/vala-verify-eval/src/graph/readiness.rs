@@ -16,6 +16,7 @@ use super::binding::condition;
 use super::judgment::missing_requirements;
 use super::scope::{Cause, Done, Ledger, Missing, Scope, Settled, StepDone};
 use super::tasks::{Prepared, Tasks};
+use crate::checkpoints::Checkpoints;
 use crate::drift::DriftChecks;
 use crate::error::EngineError;
 
@@ -142,7 +143,7 @@ pub(super) async fn settled<K: PartialEq, O>(
     finished
 }
 
-impl VerificationGraph {
+impl<C: Checkpoints> VerificationGraph<C> {
     /// Release every block as soon as the blocks it depends on are complete,
     /// until every step and whole-Verifier requirement has settled.
     ///

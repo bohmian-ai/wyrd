@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
+use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::verification::TaskId;
@@ -35,6 +36,7 @@ use wyrd_spec::verification::execution::{ApprovalReceipt, ExecutedOutcome, Input
 
 use crate::block::{ActionExecutor, CheckExecutor, Retained};
 use crate::calls::HostWork;
+use crate::checkpoints::{Checkpoints, Unrecorded};
 use crate::citation::EvidenceReader;
 use crate::drift::DriftChecks;
 use crate::error::EngineError;
@@ -64,8 +66,12 @@ use scope::{Done, Settled, StepDone};
 /// Built per execution with executors that carry the accepted caller
 /// authority, and consumed by [`Self::run`]. Cloning shares the same executors
 /// and concurrency bound, but copies any scored drift reports.
+///
+/// `C` is the store a queued execution records its progress in, known at
+/// compile time, so a run without one, or with one that has no limits, never
+/// measures what it records.
 #[derive(Clone)]
-pub struct VerificationGraph {
+pub struct VerificationGraph<C: Checkpoints = Unrecorded> {
     /// Runs step actions.
     actions: Arc<dyn ActionExecutor>,
     /// Runs Agent and code checks.
@@ -93,7 +99,10 @@ pub struct VerificationGraph {
     /// them afresh each run.
     attached: Arc<Attached>,
     /// The queued execution's invocation record; `None` runs without one.
-    checkpoints: Option<Arc<Checkpointed>>,
+    checkpoints: Option<Arc<Checkpointed<C>>>,
+    /// The memory of what [`Self::checkpoints`] restored and of the copy the
+    /// outcome repeats, in equal parts.
+    restored: Option<Arc<ByteCharge>>,
     /// The current run's Agent invocation budget; `None` without
     /// `limits.max_agent_invocations`.
     budget: Option<Arc<Budget>>,
@@ -144,6 +153,7 @@ impl VerificationGraph {
             reads: TraceReads::default(),
             attached: Arc::default(),
             checkpoints: None,
+            restored: None,
             budget: None,
             run_permits: None,
             begun: Begun::default(),
@@ -151,7 +161,9 @@ impl VerificationGraph {
             host_work: HostWork::default(),
         }
     }
+}
 
+impl<C: Checkpoints> VerificationGraph<C> {
     /// Settle each approval occurrence in `decisions` with its accepted
     /// decision; every other approval occurrence the run reaches waits.
     #[must_use]
@@ -276,6 +288,7 @@ impl VerificationGraph {
             self.reads = TraceReads::default();
             self.begun = Begun::default();
             self.attached = Arc::new(attached);
+            self.consumed(None)?;
             self.budget = limits
                 .and_then(|limits| limits.max_agent_invocations)
                 .map(|limit| Arc::new(Budget::new(limit, self.agent_attempts(&spec))));
@@ -327,6 +340,13 @@ impl VerificationGraph {
             if let Some(Done::Requirement(result)) = take(&requirement.id) {
                 requirements.push(*result);
             }
+        }
+        // Restored settlements are now only in the outcome, which keeps its
+        // half of their charge.
+        drop(self.checkpoints.take());
+        if let Some(mut restored) = self.restored.take().and_then(Arc::into_inner) {
+            let copied = restored.bytes() / 2;
+            merge_memory(&mut memory, restored.split(copied));
         }
         let verdict = decide(
             spec.decide,

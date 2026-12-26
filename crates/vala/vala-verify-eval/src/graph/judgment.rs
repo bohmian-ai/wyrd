@@ -27,7 +27,7 @@ use super::{Instance, VerificationGraph};
 use crate::assertion::{Compared, capture_actual, evaluate_item_mode, evaluate_single};
 use crate::block::{BlockCall, CallInput, CallValue, CheckOutput, Position};
 use crate::calls::ToolCallsOwner;
-use crate::checkpoints::Growth;
+use crate::checkpoints::{Checkpoints, Growth};
 use crate::citation::classify_citations;
 use crate::drift::DriftChecks;
 use crate::error::{BlockError, EngineError, ExecError};
@@ -264,7 +264,7 @@ pub(super) fn decide(
     }
 }
 
-impl VerificationGraph {
+impl<C: Checkpoints> VerificationGraph<C> {
     /// Prepare one requirement at `key` for the owner's `instance`, with the
     /// `scored` judgment of a drift check. A step's requirement has none,
     /// since validation refuses steps beside drift checks.
@@ -273,11 +273,12 @@ impl VerificationGraph {
     /// and every explicit binding gap; the strongest cause wins, so a failed
     /// binding is never hidden behind an intentionally skipped owner. A
     /// requirement with a gap takes the gap's outcome without calling its
-    /// check. Otherwise the prepared check first waits for capacity, the run's
-    /// bound then the engine's, then for room to record what it may produce,
+    /// check. Otherwise the prepared check first waits for room to record what
+    /// it may produce, then for capacity, the run's bound then the engine's,
     /// and only once admitted spends an Agent invocation and records its
-    /// attempt, so a check waiting for either spends nothing; an Agent check finding the run's budget spent is
-    /// inconclusive without a call.
+    /// attempt, so a check waiting for either spends nothing and one waiting
+    /// for room holds no permit; an Agent check finding the run's budget spent
+    /// is inconclusive without a call.
     ///
     /// The prepared check fails with [`EngineError::Busy`] when it is refused
     /// process capacity, [`EngineError::DefinitionUnavailable`] when its
@@ -315,25 +316,23 @@ impl VerificationGraph {
         let spec = Arc::clone(spec);
         Prepared::Run(Box::pin(async move {
             let requirement = requirement_at(&spec, key);
-            let _permits = engine.admit().await;
             let attempt = engine.recorded(&requirement.id, instance) + 1;
             let producer = producer(&requirement.id, instance, attempt);
             let step = key.0.map(|index| &spec.steps[index].id);
             let mut tool_calls = engine.resumed_tool_calls(&requirement.id, instance);
-            let effect = match &requirement.check {
-                Check::Agent(_) | Check::Code(_) => Some(InvocationSettlement::Requirement {
-                    result: Box::new(
-                        Judged::inconclusive(String::new()).report(&spec, key, instance),
-                    ),
-                }),
-                Check::Assert { .. } | Check::Trace(_) | Check::Drift(_) => None,
-            };
-            let native = effect.is_none();
-            if engine.checkpoints.is_some() {
-                let growth = match effect {
-                    Some(settlement) => Growth::Effect {
+            let native = !matches!(requirement.check, Check::Agent(_) | Check::Code(_));
+            engine
+                .keep(&mut tool_calls, |tool_calls| {
+                    if native {
+                        return Growth::Attempt(&producer);
+                    }
+                    Growth::Effect {
                         producer: &producer,
-                        settlement,
+                        settlement: InvocationSettlement::Requirement {
+                            result: Box::new(
+                                Judged::inconclusive(String::new()).report(&spec, key, instance),
+                            ),
+                        },
                         bound: engine.checks.bound(&BlockCall {
                             id: &requirement.id,
                             position: position(step),
@@ -346,11 +345,10 @@ impl VerificationGraph {
                             iteration_index: instance.1,
                             tool_calls: tool_calls.handle(),
                         }),
-                    },
-                    None => Growth::Attempt(&producer),
-                };
-                tool_calls.hold(Some(engine.room(growth).await?));
-            }
+                    }
+                })
+                .await?;
+            let permits = engine.admit().await;
             if matches!(requirement.check, Check::Agent(_)) && !engine.spend() {
                 return Ok(
                     Judged::inconclusive(BUDGET_SPENT.to_owned()).report(&spec, key, instance)
@@ -358,7 +356,7 @@ impl VerificationGraph {
             }
             engine.begin(&producer)?;
             if native {
-                tool_calls.hold(None);
+                tool_calls.release();
             }
             let capture = spec.context_capture.unwrap_or(ContextCapture::Full);
             let judged = engine
@@ -372,6 +370,7 @@ impl VerificationGraph {
                 )
                 .await?;
             let result = judged.report(&spec, key, instance);
+            drop(permits);
             // Only a checkpointed run records the settlement, so only it
             // copies the judged actual value into one.
             if engine.checkpoints.is_some() {
@@ -380,8 +379,8 @@ impl VerificationGraph {
                 };
                 // What the engine judged itself is known exactly, and only now.
                 if native {
-                    let growth = Growth::Settlement(&producer, &settled);
-                    tool_calls.hold(Some(engine.room(growth).await?));
+                    let growth = |_: &_| Growth::Settlement(&producer, &settled);
+                    engine.keep(&mut tool_calls, growth).await?;
                 }
                 engine.commit(&producer, settled.into())?;
             }
@@ -426,7 +425,7 @@ impl VerificationGraph {
         bindings: Bindings,
         capture: ContextCapture,
         deadline: Instant,
-        (producer, tool_calls): (&Producer, &ToolCallsOwner),
+        (producer, tool_calls): (&Producer, &ToolCallsOwner<C::Room>),
     ) -> Result<Judged, EngineError> {
         let sources = bindings.sources();
         let Bindings {
@@ -505,6 +504,7 @@ impl VerificationGraph {
                     Err(error) => Err(error),
                 };
                 tool_calls.settle().await;
+                self.consumed(Some(producer))?;
                 let (judged, ok) = match result {
                     Ok((output, rejected))
                         if required

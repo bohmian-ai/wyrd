@@ -10,13 +10,13 @@ use vala_verify_eval::{EffectBound, Growth};
 use vala_verify_history::{Admission, Candidate, Extent, Fact, HistoryKey, HistoryReader};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::ids::{ExecutionId, SlotName};
 use wyrd_spec::verification::TaskId;
-use wyrd_spec::verification::execution::{InvocationSettlement, Producer};
+use wyrd_spec::verification::execution::{InputDeclaration, InvocationSettlement, Producer};
 use wyrd_spec::verification::state::{ExecutionState, TerminalFailure};
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
-use super::{HistoryAccount, Need, Reserved};
+use super::{HistoryAccount, Need, Reserved, owed};
 use crate::state::tests::{row, succeeded};
 
 /// The first attempt of `step`.
@@ -165,7 +165,7 @@ fn attempts_never_hold_more_than_fits_together() {
         assert!(!account.exhausted());
     }
     let too_many = EffectBound {
-        records: 50_000,
+        tool_calls: 50_000,
         ..EffectBound::returning(0)
     };
     for bound in [
@@ -177,6 +177,114 @@ fn attempts_never_hold_more_than_fits_together() {
         assert_eq!(account.reserve(&effect("a", bound), None), Reserved::Never);
         assert!(account.exhausted(), "{bound:?}");
     }
+}
+
+/// An attempt with most of a history free still records nothing beyond the
+/// maximum it was admitted with: not one more turn, nor a longer one, nor a
+/// longer settlement. The execution then goes on to nothing but its failure,
+/// and another attempt's room was never touched.
+///
+/// # Panics
+/// Panics when an excess is recorded, or an exact fit is not.
+#[test]
+fn nothing_is_recorded_past_an_attempts_maximum() {
+    let own = "claim:step:a:-:-";
+    let encoded = |fact: &Fact<'_>| Extent::encoded(fact).expect("it encodes");
+    let asked = turn(own, "asked");
+    let bound = EffectBound {
+        records: 1,
+        record_bytes: encoded(&asked),
+        ..EffectBound::returning(0)
+    };
+    let (producer, result) = (attempt("a"), succeeded("a", 1));
+    let mut longer = result.clone();
+    let InvocationSettlement::Action { result: step, .. } = &mut longer else {
+        panic!("an action");
+    };
+    step.output = Some(json!("x".repeat(1000)));
+    let started = || {
+        let mut account = account(Extent::default());
+        let large = EffectBound::returning(1 << 20);
+        for need in [effect("a", Some(bound)), effect("b", Some(large))] {
+            assert!(matches!(account.reserve(&need, None), Reserved::Room(_)));
+        }
+        assert!(account.capture(&began(1, &producer)));
+        assert!(account.admits_turn(own));
+        account
+    };
+    let mut exact = started();
+    assert!(exact.capture(&asked) && exact.capture(&settled(1, &result)));
+
+    let mut spent = started();
+    assert!(spent.capture(&asked));
+    assert!(!spent.admits_turn(own), "a turn past the last");
+    assert!(spent.exhausted());
+    for excess in [
+        vec![turn(own, "asked?")],
+        vec![asked.clone(), asked],
+        vec![settled(1, &longer)],
+    ] {
+        let mut account = started();
+        let (last, fitting) = excess.split_last().expect("an excess");
+        assert!(fitting.iter().all(|fact| account.capture(fact)));
+        let beside = account.rooms[1].left;
+        assert!(!account.capture(last), "{last:?}");
+        assert!(account.exhausted());
+        assert_eq!(account.rooms[1].left, beside);
+        assert!(account.close(&failed(0)), "no way to end");
+    }
+}
+
+/// Evidence only the outcome holds is owed from the moment it may be added:
+/// it may grow by what running attempts were given for it, whichever of them
+/// read it, and no further. What an attempt that never reported may have
+/// added stays owed.
+///
+/// # Panics
+/// Panics when evidence is free, an allowance is given twice or refused, or
+/// an excess is accepted.
+#[test]
+fn evidence_only_the_outcome_holds_is_owed() {
+    let read = |slot: &str, length: usize| {
+        let value = json!("x".repeat(length));
+        (
+            SlotName::new(slot).expect("slot"),
+            InputDeclaration::Json { value },
+        )
+    };
+    let size = |evidence: &BTreeMap<_, _>| Extent::encoded(evidence).expect("it encodes");
+    let attached = BTreeMap::from([read("file", 100)]);
+    let mut full = super::tests::account(Extent::ORDINARY.less(owed(size(&attached) - 1)));
+    assert!(!full.evidence(None, &attached), "it cannot fit");
+    let mut all = attached.clone();
+    all.extend([read("more", 500)]);
+    let bound = EffectBound {
+        evidence_bytes: size(&all) - size(&attached),
+        ..EffectBound::returning(0)
+    };
+    let started = || {
+        let mut account = account(Extent::default());
+        assert!(account.evidence(None, &attached));
+        assert_eq!(account.used().bytes, owed(size(&attached)).bytes);
+        let room = account.reserve(&effect("a", Some(bound)), None);
+        assert!(account.capture(&began(1, &attempt("a"))));
+        let Reserved::Room(room) = room else {
+            panic!("it fits");
+        };
+        (account, room)
+    };
+    let (mut account, _) = started();
+    assert!(account.evidence(Some(&attempt("a")), &all));
+    assert_eq!(account.evidence, size(&all));
+    assert!(account.evidence(Some(&attempt("a")), &all), "unchanged");
+    let mut over = all.clone();
+    over.extend([read("again", 0)]);
+    assert!(!account.evidence(Some(&attempt("a")), &over), "given twice");
+    assert!(account.exhausted());
+
+    let (mut account, room) = started();
+    account.release(room);
+    assert_eq!(account.evidence, size(&all), "it may have been added");
 }
 
 /// What an attempt records comes out of its own room until it is spent:
@@ -199,7 +307,7 @@ fn an_attempt_spends_its_own_room() {
         let reserved = account.reserve(&effect(step, Some(bound)), None);
         assert!(matches!(reserved, Reserved::Room(_)));
     }
-    let promised = |account: &HistoryAccount| account.used().plus(account.promised(None));
+    let promised = |account: &HistoryAccount| account.used().plus(account.promised());
     let whole = promised(&account);
     let (producer, result) = (attempt("a"), succeeded("a", 1));
     let spent = Fact::Spent {

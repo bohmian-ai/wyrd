@@ -196,7 +196,11 @@ impl Candidate {
         ledger: &ByteLedger,
     ) -> Result<Self, CandidateError> {
         let mut facts = Facts::new(ledger);
-        facts.append(admission);
+        let length = Extent::encoded(admission)?;
+        facts.append(
+            admission,
+            usize::try_from(length).map_err(|_| CandidateError::TooLarge)?,
+        );
         Self::new(key, 0, None, facts, Extent::default())
     }
 
@@ -205,7 +209,8 @@ impl Candidate {
     ///
     /// # Errors
     /// Returns [`CandidateError::Encode`] when a fact did not encode, and
-    /// [`CandidateError::TooLarge`] past [`Extent::LIMIT`].
+    /// [`CandidateError::TooLarge`] past [`Extent::LIMIT`], or when what
+    /// precedes a terminal decision is past [`Extent::ORDINARY`].
     pub(crate) fn new(
         key: HistoryKey,
         revision: i64,
@@ -213,9 +218,10 @@ impl Candidate {
         facts: Facts,
         before: Extent,
     ) -> Result<Self, CandidateError> {
-        let (facts, payload, memory) = facts.into_parts()?;
+        let (facts, payload, memory, open) = facts.into_parts()?;
         let extent = before.plus(Extent::revision(payload.len(), facts));
-        if !extent.fits(Extent::LIMIT) {
+        let ordinary = open.map_or(extent, |open| before.plus(open));
+        if !ordinary.fits(Extent::ORDINARY) || !extent.fits(Extent::LIMIT) {
             return Err(CandidateError::TooLarge);
         }
         let mut header = Header {

@@ -154,4 +154,4 @@ impl io::Write for Length {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

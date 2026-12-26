@@ -87,6 +87,13 @@ alone cannot select images. Keep full coverage on global inputs, mixed Bifrost
 and other Rust, unresolved deletions, ambiguous ownership, unknown paths or
 unusable metadata on a verified tree.
 
+Establish test-only and fixture ownership from reviewed Cargo targets, module
+membership, fixture readers and existing lane commands. Encode proven
+exceptions explicitly in the existing selector using exact paths or reviewed,
+bounded path groups; route unresolved ownership to full coverage. Independent
+case discovery and comparison belong to routing review and qualification, not
+runtime source scanning inside the selector.
+
 The current Bifrost shortcut returns before dependency expansion. Compare
 `verify:bifrost` with the resolved obligations first. Keep it for Bifrost-only
 inputs and add uncovered work. Reuse equivalent proof only in the same

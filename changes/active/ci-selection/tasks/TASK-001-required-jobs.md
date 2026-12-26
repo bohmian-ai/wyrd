@@ -20,12 +20,15 @@ Do not introduce partitions, new permissions or a second workflow.
 
 ## Delivery order and shared proof
 
-The critical path is **001 → 002**. Land the packet with the first PR.
-Verify the enforced plan on main before TASK-002 changes which jobs run.
-Both tasks edit the selector and detection tests. Keep those writes serial.
-TASK-002 combines diff correction, consumer routing and integrated proof
-because they use the same path classification and execution evidence.
-Reuse the second PR's full CI results for integrated proof where equivalent.
+The critical path is **001 → 002 → 003 → integrated change acceptance**.
+Land the packet with TASK-001 first (enforced plan on `main`), fix downstream
+consumer selection and explicit reviewed test-only routing in TASK-002 before
+narrowing diff inputs, then activate verified `base..merge` diffing and
+positive-ownership-first neutral record exclusion in TASK-003. Perform live
+scoped/full workflow comparison and historical recovery case reconciliation in
+integrated change acceptance (`$wyrd-change-review`) after all three slices
+land. All three tasks edit the selector and detection tests; keep those writes
+serial. Reuse each PR's CI results where equivalent.
 
 Stage 3 design can proceed while either PR runs. Plan Stage 3 once its own
 spec is approved. Recheck assumptions about selectors and commands against

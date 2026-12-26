@@ -7,13 +7,19 @@ rust-version = { workspace = true }
 repository = { workspace = true }
 authors = { workspace = true }
 publish = false
-description = "Conversion between a Verifier execution's recoverable state and its stored checkpoint value."
+description = "Conversion between a Verifier execution's recoverable state and its stored checkpoint value or selected history."
 
 [lib]
 path = "src/lib.rs"
 
 [dependencies]
-serde_json = { workspace = true }
+serde = { workspace = true }
+# Replayed numbers must equal the recorded ones to the last bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+wyrd-runtime = { workspace = true }
 wyrd-spec = { workspace = true }
 
 [lints]

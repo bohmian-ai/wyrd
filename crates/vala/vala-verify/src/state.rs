@@ -4,18 +4,20 @@
 //! while a claim runs it; direct executions have no recoverable state. Steps
 //! validate and change the live state in memory under a short lock and return
 //! at once: no step waits for a lease confirmation, recording capacity, or a
-//! write. A background flush persists the state through the host's
-//! [`VerificationRecording`]: it freezes every change so far into the next
-//! complete revision, one at a time, so changes made while a revision is in
-//! flight coalesce into the one after it.
+//! write. A background flush persists the state through the claim's
+//! [`ClaimRecording`]: it freezes every change so far into the next
+//! revision, one at a time, so changes made while a revision is in
+//! flight coalesce into the one after it. The recording decides whether a
+//! revision holds the complete state or only the changes since the last.
 //!
-//! The host keeps the first content it accepts for a revision and refuses
-//! any other, so a writer resumed from an older revision than the accepted
-//! one is refused instead of overwriting it. A refused revision, an unknown
+//! One content is accepted for a revision and any other is refused, so a
+//! writer resumed from an older revision than the accepted one is refused
+//! instead of overwriting it. A refused revision, an unknown
 //! acceptance, or a lost lease breaks the writer, whose next step then
 //! fails. Live progress not yet accepted is lost with its process. Whatever
 //! ends a claim awaits [`RunState::persisted`] off its computation.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -25,6 +27,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use vala_verify_agent::{QueuedSession, SessionMemory, SessionState};
 use vala_verify_eval::{Checkpoints, Retained, VerificationGraph};
+use vala_verify_history::{Admission, Fact, HistoryError};
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, Sha256Hex};
@@ -43,7 +46,8 @@ use wyrd_spec::verification::state::{
 };
 use wyrd_spec::verification::{TaskId, VerificationError, VerificationExecutionStatus};
 
-use crate::VerificationRecording;
+use crate::progress::{Captured, ClaimRecording, Recovered};
+use crate::{HistoryLease, HistoryRecording, SelectedProgress, VerificationRecording};
 
 /// The server-issued id of `execution`'s approval `occurrence`: derived from
 /// the step, fanout item, and repeat iteration, so distinct occurrences never
@@ -89,10 +93,32 @@ pub enum StateError {
     /// The accepted revision is in a format this worker does not run.
     #[error(transparent)]
     Incompatible(#[from] ExecutionStateError),
+    /// The accepted history contradicts its own selection. Nothing runs until
+    /// the original history is readable again.
+    #[error("the execution state is corrupt: {0}")]
+    Corrupt(String),
     /// A revision was refused, could not be staged, or its acceptance is
     /// unknown; this writer releases nothing more.
     #[error("the execution state no longer accepts this writer's changes")]
     Stale,
+}
+
+impl From<HistoryError> for StateError {
+    /// A history that is not wholly visible is unavailable, one that does
+    /// not fit now is refused admission, and an unreadable format and a
+    /// contradiction keep their own kind.
+    fn from(error: HistoryError) -> Self {
+        match error {
+            HistoryError::Missing { .. } => Self::Unavailable(error.to_string()),
+            HistoryError::Incompatible { found, .. } => {
+                Self::Incompatible(ExecutionStateError::Incompatible {
+                    found: found.into(),
+                })
+            }
+            HistoryError::Pressure(_) => Self::Busy,
+            HistoryError::Corrupt { .. } => Self::Corrupt(error.to_string()),
+        }
+    }
 }
 
 /// The one terminal decision an execution's state holds: a selected
@@ -199,9 +225,14 @@ pub enum PublicationAcceptance {
 }
 
 /// The live state, and how much of it the host accepted from this writer.
-struct Held {
+struct Held<W: ClaimRecording> {
     /// The live state steps read and change.
     state: ExecutionState,
+    /// What the changes no revision holds yet were, as the recording needs
+    /// them.
+    captured: W::Captured,
+    /// The buffers `state` was recovered with.
+    _recovered: Option<ByteCharge>,
     /// Hosted outputs retained by this claim's invocation settlements.
     action_memory: Option<ByteCharge>,
     /// Hosted outputs moved into the terminal selection.
@@ -209,8 +240,8 @@ struct Held {
     /// Changes applied to `state` since the claim; a change's ticket is this
     /// count once it is applied.
     changes: u64,
-    /// The accepted revision; 0 before any.
-    revision: i64,
+    /// Where the accepted revision ends.
+    position: W::Position,
     /// The last change the accepted revision holds.
     covered: u64,
     /// Whether the background flush is running; at most one per writer, so
@@ -221,15 +252,23 @@ struct Held {
     broken: bool,
 }
 
-impl Held {
-    /// `state`, accepted at `revision`, with nothing pending.
-    const fn new(state: ExecutionState, revision: i64) -> Self {
+impl<W: ClaimRecording> Held<W> {
+    /// `state`, accepted at `position` and holding `memory`, with nothing
+    /// pending in `captured`.
+    const fn new(
+        state: ExecutionState,
+        position: W::Position,
+        memory: Option<ByteCharge>,
+        captured: W::Captured,
+    ) -> Self {
         Self {
             state,
+            captured,
+            _recovered: memory,
             action_memory: None,
             terminal_memory: None,
             changes: 0,
-            revision,
+            position,
             covered: 0,
             writing: false,
             broken: false,
@@ -265,7 +304,7 @@ impl Held {
 
 /// One writer's live state and its background persistence: everything a
 /// revision is written with, shared with the flush that writes it.
-struct Writer<W> {
+struct Writer<W: ClaimRecording> {
     /// The host recording every revision is written through.
     recording: W,
     /// The execution's tenant.
@@ -277,20 +316,20 @@ struct Writer<W> {
     lost: CancellationToken,
     /// The live state and its acceptance, locked only to read or change
     /// memory, never across a host call.
-    held: Mutex<Held>,
+    held: Mutex<Held<W>>,
     /// Notified whenever the flush accepts a revision, breaks, or stops.
     flushed: Notify,
 }
 
-impl<W: VerificationRecording + 'static> Writer<W> {
+impl<W: ClaimRecording> Writer<W> {
     /// The live state under its short lock.
-    fn lock(&self) -> MutexGuard<'_, Held> {
+    fn lock(&self) -> MutexGuard<'_, Held<W>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether this writer may change the state: nothing broke it and its
     /// lease has not been lost.
-    fn current(&self, held: &Held) -> bool {
+    fn current(&self, held: &Held<W>) -> bool {
         !held.broken && !self.lost.is_cancelled()
     }
 
@@ -299,7 +338,7 @@ impl<W: VerificationRecording + 'static> Writer<W> {
     ///
     /// # Panics
     /// Panics outside a Tokio runtime, where the flush cannot start.
-    fn changed(self: &Arc<Self>, held: &mut Held) {
+    fn changed(self: &Arc<Self>, held: &mut Held<W>) {
         held.changes += 1;
         if !held.writing {
             held.writing = true;
@@ -327,11 +366,11 @@ impl<W: VerificationRecording + 'static> Writer<W> {
             let accepted = self.write_next().await;
             {
                 let mut held = self.lock();
-                if let Some((revision, covered)) = accepted {
-                    held.revision = revision;
+                if let Some((position, covered)) = accepted {
+                    held.position = position;
                     held.covered = covered;
                 } else {
-                    tracing::warn!(execution_id = %self.row.execution_id, after = held.revision, lease_lost = self.lost.is_cancelled(), "the next execution state revision was not accepted; its writer stops");
+                    tracing::warn!(execution_id = %self.row.execution_id, after = ?held.position, lease_lost = self.lost.is_cancelled(), "the next execution state revision was not accepted; its writer stops");
                     held.broken = true;
                 }
             }
@@ -339,37 +378,36 @@ impl<W: VerificationRecording + 'static> Writer<W> {
         }
     }
 
-    /// Write the next revision and return it with the last change it holds,
-    /// or `None` when the host refused it or the lease was lost first.
+    /// Write the next revision and return where it ends with the last change
+    /// it holds, or `None` when it was refused or the lease was lost first.
     ///
-    /// The host's capacity is reserved before the state is copied, so the
-    /// copy holds every change made while waiting for it. Only the copy
-    /// takes the state's lock.
-    async fn write_next(&self) -> Option<(i64, u64)> {
+    /// Capacity is reserved before the revision is frozen, so it holds every
+    /// change made while waiting for it. Only freezing takes the state's
+    /// lock.
+    async fn write_next(&self) -> Option<(W::Position, u64)> {
         let reservation = tokio::select! {
             biased;
             () = self.lost.cancelled() => return None,
-            reservation = self.recording.reserve_checkpoint() => reservation,
+            reservation = self.recording.reserve() => reservation,
         };
-        let (covered, record) = {
-            let held = self.lock();
-            let record = CheckpointRecord {
-                tenant: self.tenant,
-                row: Arc::clone(&self.row),
-                revision: held.revision + 1,
-                state: Retained {
-                    memory: held.settlement_memory(true),
-                    value: held.state.clone(),
-                },
-            };
-            (held.changes, record)
+        let (covered, frozen) = {
+            let mut held = self.lock();
+            let captured = std::mem::replace(&mut held.captured, self.recording.captured());
+            let frozen =
+                self.recording
+                    .freeze(self.tenant, &self.row, held.position, captured, || {
+                        Retained {
+                            memory: held.settlement_memory(true),
+                            value: held.state.clone(),
+                        }
+                    });
+            (held.changes, frozen)
         };
-        let revision = record.revision;
         tokio::select! {
             biased;
             () = self.lost.cancelled() => None,
-            accepted = self.recording.record_checkpoint(reservation, record) => {
-                accepted.then_some((revision, covered))
+            position = self.recording.persist(reservation, frozen) => {
+                position.map(|position| (position, covered))
             }
         }
     }
@@ -378,11 +416,13 @@ impl<W: VerificationRecording + 'static> Writer<W> {
 /// The recoverable state of one running execution and its only writer.
 ///
 /// Steps change the live state in memory and return at once; a background
-/// flush persists it as revisions through the host recording `W`. Whatever
+/// flush persists it as revisions through the claim's recording `W`. Whatever
 /// ends a claim awaits [`Self::persisted`] off its computation.
-pub struct RunState<W> {
+pub struct RunState<W: ClaimRecording> {
     /// The live state and its background persistence.
     writer: Arc<Writer<W>>,
+    /// What the execution was admitted with, when its recording holds it.
+    origin: Arc<W::Origin>,
     /// The instant this writer's attempt ends.
     deadline: tokio::time::Instant,
 }
@@ -400,18 +440,54 @@ impl<W: VerificationRecording + 'static> RunState<W> {
         recording: W,
         tenant: DataTenantId,
         row: StateRow,
-        (revision, mut state): (i64, ExecutionState),
+        (position, state): (i64, ExecutionState),
         deadline: tokio::time::Instant,
         lost: CancellationToken,
     ) -> Self {
+        let accepted = Recovered {
+            position,
+            state,
+            origin: (),
+            memory: None,
+        };
+        Self::resume(recording, tenant, row, accepted, deadline, lost)
+    }
+}
+
+impl<W: HistoryRecording, L: HistoryLease> RunState<SelectedProgress<W, L>> {
+    /// The pinned input the execution's verified history starts from.
+    #[must_use]
+    pub fn admission(&self) -> &Admission {
+        &self.origin
+    }
+}
+
+impl<W: ClaimRecording> RunState<W> {
+    /// A writer resuming `accepted`, as [`Self::new`] does.
+    pub(crate) fn resume(
+        recording: W,
+        tenant: DataTenantId,
+        row: StateRow,
+        accepted: Recovered<W>,
+        deadline: tokio::time::Instant,
+        lost: CancellationToken,
+    ) -> Self {
+        let Recovered {
+            position,
+            mut state,
+            origin,
+            memory,
+        } = accepted;
         state.identity.get_or_insert_with(|| row.identity.clone());
+        let captured = recording.captured();
         Self {
+            origin: Arc::new(origin),
             writer: Arc::new(Writer {
                 recording,
                 tenant,
                 row: Arc::new(row),
                 lost,
-                held: Mutex::new(Held::new(state, revision)),
+                held: Mutex::new(Held::new(state, position, memory, captured)),
                 flushed: Notify::new(),
             }),
             deadline,
@@ -423,6 +499,7 @@ impl<W: VerificationRecording + 'static> RunState<W> {
     pub(crate) fn share(&self) -> Arc<Self> {
         Arc::new(Self {
             writer: Arc::clone(&self.writer),
+            origin: Arc::clone(&self.origin),
             deadline: self.deadline,
         })
     }
@@ -608,10 +685,16 @@ impl<W: VerificationRecording + 'static> RunState<W> {
         }
         match decision() {
             Decision::Selected(selected) => {
+                held.captured
+                    .capture(&Fact::Selected(Cow::Borrowed(&selected.value)));
                 held.state.terminal = Some(selected.value);
                 held.terminal_memory = selected.memory;
             }
-            Decision::Failed(failure) => held.state.failure = Some(failure),
+            Decision::Failed(failure) => {
+                held.captured
+                    .capture(&Fact::Failed(Cow::Borrowed(&failure)));
+                held.state.failure = Some(failure);
+            }
         }
         held.state.input_waits.clear();
         self.writer.changed(&mut held);
@@ -645,10 +728,16 @@ impl<W: VerificationRecording + 'static> RunState<W> {
         if !self.writer.current(&held) {
             return Err(StateError::Stale);
         }
-        let mut changed = held.state.waiting != waiting;
-        held.state.waiting = waiting;
+        let Held {
+            state, captured, ..
+        } = &mut *held;
+        let mut changed = state.waiting != waiting;
+        if changed {
+            captured.capture(&Fact::Waiting(Cow::Borrowed(&waiting)));
+            state.waiting = waiting;
+        }
         for occurrence in approvals {
-            if record_approval(&mut held.state, self.writer.row.execution_id, occurrence) {
+            if record_approval(state, captured, self.writer.row.execution_id, occurrence) {
                 changed = true;
             }
         }
@@ -675,12 +764,11 @@ impl<W: VerificationRecording + 'static> RunState<W> {
         if !self.writer.current(&held) {
             return Err(StateError::Stale);
         }
-        let mut waited = held.state.waiting.remove(slot);
-        for wait in &mut held.state.input_waits {
-            waited |= wait.slots.remove(slot);
-        }
-        held.state.input_waits.retain(|wait| !wait.slots.is_empty());
-        if held.state.evidence.insert(slot.clone(), evidence) != Some(evidence) || waited {
+        if held.state.supply(slot, evidence) {
+            held.captured.capture(&Fact::Evidence {
+                slot: Cow::Borrowed(slot),
+                evidence,
+            });
             self.writer.changed(&mut held);
         }
         Ok(())
@@ -738,16 +826,20 @@ impl<W: VerificationRecording + 'static> RunState<W> {
         if retained.saturating_add(call.retained_bytes) > budget.max_bytes {
             return PublicationAcceptance::OverBudget(PublicationLimit::Bytes);
         }
-        let state = &mut held.state;
+        let Held {
+            state, captured, ..
+        } = &mut *held;
         state.sequence += 1;
-        state.publications.push(AcceptedPublication {
+        let accepted = AcceptedPublication {
             sequence: state.sequence,
             publication: call.publication.clone(),
             call_id: call.call_id.to_owned(),
             arguments: *call.arguments,
             objects: call.objects.to_vec(),
             retained_bytes: call.retained_bytes,
-        });
+        };
+        captured.capture(&Fact::Published(Cow::Borrowed(&accepted)));
+        state.publications.push(accepted);
         self.writer.changed(&mut held);
         PublicationAcceptance::Accepted
     }
@@ -780,7 +872,8 @@ impl<W: VerificationRecording + 'static> RunState<W> {
     }
 
     /// Apply `change` to the live state as one change; the background flush
-    /// persists it. `change` returns `false` when it changed nothing.
+    /// persists it. `change` captures each fact it applies, and returns
+    /// `false` when it changed nothing.
     ///
     /// # Errors
     /// Returns a bounded reason when the writer broke or lost its lease, or
@@ -791,7 +884,7 @@ impl<W: VerificationRecording + 'static> RunState<W> {
     /// background flush.
     fn change(
         &self,
-        change: impl FnOnce(&mut ExecutionState) -> Result<bool, String>,
+        change: impl FnOnce(&mut ExecutionState, &mut W::Captured) -> Result<bool, String>,
     ) -> Result<(), String> {
         self.change_with_memory(None, change)
     }
@@ -807,13 +900,16 @@ impl<W: VerificationRecording + 'static> RunState<W> {
     fn change_with_memory(
         &self,
         memory: Option<ByteCharge>,
-        change: impl FnOnce(&mut ExecutionState) -> Result<bool, String>,
+        change: impl FnOnce(&mut ExecutionState, &mut W::Captured) -> Result<bool, String>,
     ) -> Result<(), String> {
         let mut held = self.writer.lock();
         if !self.writer.current(&held) {
             return Err(StateError::Stale.to_string());
         }
-        if change(&mut held.state)? {
+        let Held {
+            state, captured, ..
+        } = &mut *held;
+        if change(state, captured)? {
             if let Some(charge) = memory {
                 match &mut held.action_memory {
                     Some(held) => held.merge(charge),
@@ -827,9 +923,11 @@ impl<W: VerificationRecording + 'static> RunState<W> {
 }
 
 /// Record `occurrence` in `state` under its [`approval_id`] for `execution`
-/// unless it is already recorded, and report whether `state` changed.
+/// unless it is already recorded, capture it, and report whether `state`
+/// changed.
 fn record_approval(
     state: &mut ExecutionState,
+    captured: &mut impl Captured,
     execution: ExecutionId,
     occurrence: ApprovalOccurrence,
 ) -> bool {
@@ -840,11 +938,23 @@ fn record_approval(
     {
         return false;
     }
-    state.approvals.push(RecordedApproval {
+    let recorded = RecordedApproval {
         approval_id: approval_id(execution, &occurrence),
         occurrence,
-    });
+    };
+    captured.capture(&Fact::Approval(Cow::Borrowed(&recorded)));
+    state.approvals.push(recorded);
     true
+}
+
+/// What the unsettled attempt `record` has spent, and whether it was given
+/// back.
+const fn spend(record: &InvocationRecord) -> Fact<'static> {
+    Fact::Spent {
+        sequence: record.sequence,
+        tool_calls: record.tool_calls_spent,
+        released: record.released,
+    }
 }
 
 /// The receipt `call` holds in `state`: replayed with the accepted kind for
@@ -881,7 +991,7 @@ fn receipt(
         })
 }
 
-impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
+impl<W: ClaimRecording> Checkpoints for RunState<W> {
     /// Record in the live state that the attempt `producer` started.
     ///
     /// # Errors
@@ -891,8 +1001,12 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
     /// Panics outside a Tokio runtime when the change must start the
     /// background flush.
     fn begin(&self, producer: &Producer) -> Result<(), String> {
-        self.change(|state| {
+        self.change(|state, captured| {
             state.sequence += 1;
+            captured.capture(&Fact::Began {
+                sequence: state.sequence,
+                producer: Cow::Borrowed(producer),
+            });
             state.invocations.push(InvocationRecord {
                 sequence: state.sequence,
                 producer: producer.clone(),
@@ -921,7 +1035,7 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
     /// Panics outside a Tokio runtime when the change must start the
     /// background flush.
     fn forget(&self, producer: &Producer, tool_calls_spent: u32) -> Result<(), String> {
-        self.change(|state| {
+        self.change(|state, captured| {
             let retained = state
                 .publications
                 .iter()
@@ -933,6 +1047,7 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
             };
             record.tool_calls_spent = record.tool_calls_spent.max(tool_calls_spent);
             record.released = !retained;
+            captured.capture(&spend(record));
             Ok(true)
         })
     }
@@ -946,15 +1061,18 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
     /// Panics outside a Tokio runtime when the change must start the
     /// background flush.
     fn spent(&self, producer: &Producer, tool_calls_spent: u32) {
-        let recorded = self.change(|state| {
+        let recorded = self.change(|state, captured| {
             let Some(record) = state.invocations.iter_mut().find(|record| {
                 &record.producer == producer && record.settlement.is_none() && !record.released
             }) else {
                 return Ok(false);
             };
-            let raised = record.tool_calls_spent < tool_calls_spent;
-            record.tool_calls_spent = record.tool_calls_spent.max(tool_calls_spent);
-            Ok(raised)
+            if record.tool_calls_spent >= tool_calls_spent {
+                return Ok(false);
+            }
+            record.tool_calls_spent = tool_calls_spent;
+            captured.capture(&spend(record));
+            Ok(true)
         });
         if let Err(reason) = recorded {
             tracing::debug!(%reason, "a tool spend was not recorded");
@@ -976,7 +1094,7 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
         producer: &Producer,
         settled: Retained<InvocationSettlement>,
     ) -> Result<(), String> {
-        self.change_with_memory(settled.memory, |state| {
+        self.change_with_memory(settled.memory, |state, captured| {
             let record = state
                 .invocations
                 .iter_mut()
@@ -984,6 +1102,10 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
                     &record.producer == producer && record.settlement.is_none() && !record.released
                 })
                 .ok_or_else(|| "the invocation attempt is not recorded unsettled".to_owned())?;
+            captured.capture(&Fact::Settled {
+                sequence: record.sequence,
+                settlement: Cow::Borrowed(&settled.value),
+            });
             record.settlement = Some(settled.value);
             Ok(true)
         })
@@ -1001,7 +1123,7 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
     /// Panics outside a Tokio runtime when the change must start the
     /// background flush.
     fn control(&self, control: &ControlRecord) -> Result<(), String> {
-        self.change(|state| {
+        self.change(|state, captured| {
             match state
                 .controls
                 .iter()
@@ -1012,6 +1134,7 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
                     Err("a different decision about the step is already recorded".to_owned())
                 }
                 None => {
+                    captured.capture(&Fact::Control(Cow::Borrowed(control)));
                     state.controls.push(control.clone());
                     Ok(true)
                 }
@@ -1031,7 +1154,14 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
     /// background flush.
     fn reached(&self, occurrence: &ApprovalOccurrence) -> Result<(), String> {
         let execution = self.writer.row.execution_id;
-        self.change(|state| Ok(record_approval(state, execution, occurrence.clone())))
+        self.change(|state, captured| {
+            Ok(record_approval(
+                state,
+                captured,
+                execution,
+                occurrence.clone(),
+            ))
+        })
     }
 
     /// Replace the live state's task input waits with `waits`; the same
@@ -1044,17 +1174,18 @@ impl<W: VerificationRecording + 'static> Checkpoints for RunState<W> {
     /// Panics outside a Tokio runtime when the change must start the
     /// background flush.
     fn waits(&self, waits: &[InputWait]) -> Result<(), String> {
-        self.change(|state| {
+        self.change(|state, captured| {
             if state.input_waits == waits {
                 return Ok(false);
             }
+            captured.capture(&Fact::InputWaits(Cow::Borrowed(waits)));
             waits.clone_into(&mut state.input_waits);
             Ok(true)
         })
     }
 }
 
-impl<W: VerificationRecording + 'static> SessionState for RunState<W> {
+impl<W: ClaimRecording> SessionState for RunState<W> {
     /// The live state's checkpoint, which may not be accepted yet.
     fn checkpoint(&self, session_id: &str) -> Option<serde_json::Value> {
         let held = self.writer.lock();
@@ -1070,7 +1201,11 @@ impl<W: VerificationRecording + 'static> SessionState for RunState<W> {
     /// Panics outside a Tokio runtime when the change must start the
     /// background flush.
     fn record(&self, session_id: &str, turn: serde_json::Value) -> Result<(), String> {
-        self.change(|state| {
+        self.change(|state, captured| {
+            captured.capture(&Fact::Turn {
+                session: Cow::Borrowed(session_id),
+                turn: Cow::Borrowed(&turn),
+            });
             state.record_agent_session_turn(session_id, turn);
             Ok(true)
         })

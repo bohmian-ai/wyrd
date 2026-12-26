@@ -21,7 +21,7 @@
 //! Host calls are generic; the decisions between them (deadlines, failure
 //! classification, evidence ownership) are not.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,7 @@ use thiserror::Error;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use vala_verify_eval::{EngineError, VerificationGraph};
+use vala_verify_history::{Admission, Candidate, HistoryKey};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::error::WyrdError;
@@ -42,6 +43,7 @@ use wyrd_spec::verification::execution::{
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
 use crate::claim::Requeue;
+use crate::progress::{HistoryQueue, HistoryRecording};
 use crate::state::CheckpointRecord;
 
 /// The exact Verifier and subject one direct execution resolved, borrowed
@@ -683,6 +685,47 @@ impl<R, W: VerificationRecording, Q: VerificationQueue> VerificationEngine<R, W,
             outcome: judged.value.compact(),
             deployment_environment: request.deployment_environment,
         })
+    }
+}
+
+impl<R, W: HistoryRecording, Q: HistoryQueue> VerificationEngine<R, W, Q> {
+    /// Stage `input` as revision zero of the execution `key`'s history and
+    /// activate `admission` with exactly that revision selected, once every
+    /// frame of it is acknowledged.
+    ///
+    /// Like [`Self::submit`], this returns when the input is staged, only
+    /// its own acknowledgements activate it, at most once, and a lost input
+    /// releases everything it held.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationInputTooLarge`] when the input cannot
+    /// be recorded, holding nothing.
+    pub fn submit_history(
+        &self,
+        reservation: SubmissionReservation<W, Q>,
+        key: HistoryKey,
+        input: &Admission,
+        admission: Q::Admission,
+    ) -> Result<(), WyrdError> {
+        let SubmissionReservation { queue, input: slot } = reservation;
+        let candidate = Candidate::input(key, input, self.recording.ledger()).map_err(|error| {
+            WyrdError::VerificationInputTooLarge {
+                message: "the verification input cannot be recorded".to_owned(),
+                details: serde_json::json!({ "reason": error.to_string() }),
+            }
+        })?;
+        let selected = candidate.pointer();
+        let mut unacknowledged: BTreeSet<_> = candidate.frames().map(|frame| frame.id()).collect();
+        let mut activation = Some((queue, admission));
+        self.recording.stage_history(slot, candidate, move |frame| {
+            unacknowledged.remove(&frame);
+            if unacknowledged.is_empty()
+                && let Some((queue, admission)) = activation.take()
+            {
+                Q::activate(queue, key, selected, admission);
+            }
+        });
+        Ok(())
     }
 }
 

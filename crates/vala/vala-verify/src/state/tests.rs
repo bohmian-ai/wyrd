@@ -28,8 +28,8 @@ use wyrd_spec::verification::{
 };
 
 use super::{
-    Decision, PublicationAcceptance, PublicationBudget, PublicationCall, RunState, StateError,
-    StateRow, approval_id,
+    ClaimRecording, Decision, PublicationAcceptance, PublicationBudget, PublicationCall, RunState,
+    StateError, StateRow, approval_id,
 };
 use crate::engine::tests::{MemoryCheckpoints, MemoryRecording, reference};
 
@@ -109,7 +109,7 @@ fn task(name: &str) -> TaskId {
 }
 
 /// The settlement of `step`'s action, which succeeded on `attempt`.
-fn succeeded(step: &str, attempt: u32) -> InvocationSettlement {
+pub(crate) fn succeeded(step: &str, attempt: u32) -> InvocationSettlement {
     InvocationSettlement::Action {
         result: Box::new(StepResult {
             id: task(step),
@@ -623,8 +623,8 @@ async fn a_lost_lease_stops_a_queued_writer() {
 ///
 /// # Panics
 /// Panics when `name` is invalid or `value` does not serialize.
-fn publish(
-    state: &RunState<MemoryRecording>,
+pub(crate) fn publish<W: ClaimRecording>(
+    state: &RunState<W>,
     (task_id, attempt): (&str, u32),
     call: &str,
     name: &str,

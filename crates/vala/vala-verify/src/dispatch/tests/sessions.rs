@@ -114,17 +114,42 @@ impl WyrdGatewayCaller for Claim {
             self.stalled.notify_one();
             return std::future::pending().await;
         };
-        let reason = if message.get("tool_calls").is_some() {
-            "tool_calls"
-        } else {
-            "stop"
-        };
-        Ok(serde_json::from_value(json!({
-            "id": "answer", "object": "chat.completion", "created": 0, "model": "gpt-4o",
-            "choices": [{"index": 0, "finish_reason": reason, "message": message}]
-        }))
-        .expect("a chat completion"))
+        Ok(completion(&message))
     }
+}
+
+/// The provider response carrying the assistant `message`.
+///
+/// # Panics
+/// Panics when it is not a chat message.
+pub(crate) fn completion(message: &Value) -> ProviderResponse {
+    let reason = if message.get("tool_calls").is_some() {
+        "tool_calls"
+    } else {
+        "stop"
+    };
+    serde_json::from_value(json!({
+        "id": "answer", "object": "chat.completion", "created": 0, "model": "gpt-4o",
+        "choices": [{"index": 0, "finish_reason": reason, "message": message}]
+    }))
+    .expect("a chat completion")
+}
+
+/// A tool session holding only [`Echo`], which counts its runs in `reads`.
+///
+/// # Panics
+/// Panics when the tool does not register.
+pub(crate) fn echo(reads: &Arc<AtomicUsize>) -> ToolSession {
+    let registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(Echo(Arc::clone(reads))))
+        .expect("one tool registers");
+    let limits = ToolLimits {
+        max_result_bytes: 1 << 16,
+        max_argument_bytes: 1 << 16,
+        max_calls: MAX_CALLS,
+    };
+    ToolSession::new(registry, limits, Box::new(()))
 }
 
 #[async_trait]
@@ -135,8 +160,7 @@ impl AgentToolset for Claim {
     /// Never fails.
     ///
     /// # Panics
-    /// Panics when no attempt is named, a lock is poisoned, or the tool does
-    /// not register.
+    /// Panics when no attempt is named or a lock is poisoned.
     async fn open(
         &self,
         _id: &TaskId,
@@ -148,16 +172,7 @@ impl AgentToolset for Claim {
     ) -> Result<ToolSession, BlockError> {
         let attempt = producer.expect("a step attempt").attempt;
         self.attempts.lock().expect("attempts").push(attempt);
-        let registry = ToolRegistry::new();
-        registry
-            .register(Arc::new(Echo(Arc::clone(&self.reads))))
-            .expect("one tool registers");
-        let limits = ToolLimits {
-            max_result_bytes: 1 << 16,
-            max_argument_bytes: 1 << 16,
-            max_calls: MAX_CALLS,
-        };
-        Ok(ToolSession::new(registry, limits, Box::new(())))
+        Ok(echo(&self.reads))
     }
 }
 
@@ -197,7 +212,7 @@ impl AgentTool for Echo {
 }
 
 /// An assistant message calling `fs.read` on `text`.
-fn read(text: &str) -> Value {
+pub(crate) fn read(text: &str) -> Value {
     let arguments = json!({"tool": "fs.read", "arguments": {"text": text}}).to_string();
     json!({"role": "assistant", "tool_calls": [{"id": "call", "type": "function",
         "function": {"name": "wyrd_tool", "arguments": arguments}}]})

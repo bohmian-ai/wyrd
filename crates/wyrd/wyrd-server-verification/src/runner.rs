@@ -188,10 +188,7 @@ impl ClaimHost for HostedClaim<'_> {
     ///
     /// # Panics
     /// Panics outside a Tokio runtime with time enabled.
-    async fn newest_revision(
-        &self,
-        system: PrincipalId,
-    ) -> Result<Option<(i64, Value)>, StateError> {
+    async fn stored_state(&self, system: PrincipalId) -> Result<Option<(i64, Value)>, StateError> {
         let runner = self.runner;
         crate::hosted::blocks::as_admitted_operation(
             &runner.state,

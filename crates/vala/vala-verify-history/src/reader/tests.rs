@@ -1,0 +1,353 @@
+//! Selected histories read back out of storage that returns too much, too
+//! little, or the wrong bytes.
+
+use std::borrow::Cow;
+
+use serde_json::json;
+use wyrd_runtime::resources::ByteLedger;
+use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::Sha256Hex;
+use wyrd_spec::verification::TaskId;
+use wyrd_spec::verification::execution::Producer;
+use wyrd_spec::verification::state::{ExecutionState, InvocationRecord};
+
+use super::{History, HistoryError, HistoryReader};
+use crate::chain::tests::{admission, began, captured, key, released, revisions, turn};
+use crate::{Candidate, Fact, Frame, HISTORY_FORMAT, HistoryKey, Parent, Pointer};
+
+/// Every frame of `candidate`, owned.
+fn frames(candidate: &Candidate) -> Vec<Frame<'static>> {
+    candidate.frames().map(Frame::into_owned).collect()
+}
+
+/// The history of [`key`] ending at `selected`, out of a completed read of
+/// `read`.
+///
+/// # Errors
+/// Returns why it cannot be used.
+///
+/// # Panics
+/// Panics when the reader lost the execution.
+fn read(
+    ledger: &ByteLedger,
+    selected: Pointer,
+    read: impl IntoIterator<Item = Frame<'static>>,
+) -> Result<History, HistoryError> {
+    let mut reader = HistoryReader::new(ledger, [(key(), selected)]);
+    for frame in read {
+        reader.push(frame);
+    }
+    reader.finish().pop().expect("one execution").1
+}
+
+/// The state after each of the three [`revisions`], written out by hand.
+///
+/// # Panics
+/// Panics when the static step is not a task ID.
+fn states() -> [ExecutionState; 3] {
+    let input = ExecutionState {
+        identity: Some(admission().identity),
+        ..ExecutionState::fresh()
+    };
+    let review = TaskId::new("review").expect("task id");
+    let released = ExecutionState {
+        sequence: 1,
+        invocations: vec![InvocationRecord {
+            sequence: 1,
+            producer: Producer::plain(&review, 1),
+            settlement: None,
+            tool_calls_spent: 2,
+            released: true,
+        }],
+        ..input.clone()
+    };
+    let turned = ExecutionState {
+        agent_sessions: [(
+            "s".to_owned(),
+            vec![json!({ "z": 1, "a": "x".repeat(600_000) })],
+        )]
+        .into(),
+        ..released.clone()
+    };
+    [input, released, turned]
+}
+
+/// From every depth, revision zero included, the reader reaches the exact
+/// input and folds the exact state, out of frames in reverse order, each
+/// stored twice, among siblings of every revision and another tenant's
+/// frames. The next revision it would write is the one the writer offered.
+///
+/// # Panics
+/// Panics when a depth is refused or reads differently.
+#[test]
+fn every_depth_reads_its_exact_state() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let revisions = revisions(&ledger);
+    let siblings: Vec<_> = revisions
+        .iter()
+        .map(|(_, chain)| chain.next(captured(&ledger, &[began(7)])).expect("fits"))
+        .collect();
+    for (depth, expected) in states().into_iter().enumerate() {
+        let (selected, chain) = &revisions[depth];
+        let mut stored = frames(&siblings[depth]);
+        for revision in (0..=depth).rev() {
+            let own = frames(&revisions[revision].0);
+            stored.extend(own.iter().rev().cloned());
+            stored.extend(own.iter().cloned().map(|mut frame| {
+                frame.header.key.tenant = DataTenantId::new_v7();
+                frame
+            }));
+            stored.extend(own);
+            if let Some(below) = revision.checked_sub(1) {
+                stored.extend(frames(&siblings[below]));
+            }
+        }
+        let history = read(&ledger, selected.pointer(), stored).expect("the chain is complete");
+        assert_eq!(history.chain, *chain, "{depth}");
+        assert_eq!(history.admission, admission(), "{depth}");
+        assert_eq!(history.state, expected, "{depth}");
+        let next = |chain: &crate::Chain| {
+            let facts = captured(&ledger, &[began(2)]);
+            chain.next(facts).expect("fits").pointer()
+        };
+        assert_eq!(next(&history.chain), next(chain), "{depth}");
+    }
+    drop((revisions, siblings));
+    assert_eq!(ledger.used(), 0, "every charge is returned");
+}
+
+/// Each defect of a completed read has its own error, whichever healthy
+/// execution shares the read, and none of them folds an older prefix.
+///
+/// # Panics
+/// Panics when a defect is accepted or misclassified, the healthy history is
+/// refused, or a refused one keeps memory.
+#[test]
+fn a_defect_refuses_only_its_own_history() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let revisions = revisions(&ledger);
+    let selected = revisions[2].0.pointer();
+    let [zero, one, two] = [0, 1, 2].map(|at: usize| frames(&revisions[at].0));
+    let sibling = revisions[1].1.next(captured(&ledger, &[began(2)]));
+    let sibling = frames(&sibling.expect("fits"));
+    let changed = |frame: &Frame<'static>, change: &dyn Fn(&mut Frame<'static>)| {
+        let mut frame = frame.clone();
+        change(&mut frame);
+        frame
+    };
+    let other_bytes = changed(&one[0], &|frame| frame.bytes.to_mut()[20] ^= 1);
+    let other_parent = |input: bool| {
+        changed(&one[0], &|frame| {
+            let parent = frame.header.parent.as_mut().expect("a batch");
+            let field = if input {
+                &mut parent.input
+            } else {
+                &mut parent.predecessor
+            };
+            *field = Sha256Hex::digest(b"other");
+        })
+    };
+    let newer = changed(&one[0], &|frame| frame.header.format = HISTORY_FORMAT + 1);
+    let uncounted = changed(&one[0], &|frame| frame.header.facts = 1);
+    let out_of_range = changed(&two[2], &|frame| frame.ordinal = 3);
+    let foreign = changed(&one[0], &|frame| {
+        frame.header.key.tenant = DataTenantId::new_v7();
+    });
+    let joined = |parts: &[&[Frame<'static>]]| parts.concat();
+    let missing = |revision| HistoryError::Missing { revision };
+    let corrupt = |revision| HistoryError::Corrupt {
+        revision,
+        reason: String::new(),
+    };
+    let unreadable = HistoryError::Incompatible {
+        revision: 1,
+        found: HISTORY_FORMAT + 1,
+    };
+    let cases = [
+        ("nothing", vec![], missing(2)),
+        ("only a prefix", joined(&[&one, &zero]), missing(2)),
+        (
+            "only a sibling",
+            joined(&[&sibling, &one, &zero]),
+            missing(2),
+        ),
+        (
+            "no middle frame",
+            joined(&[&two[..1], &two[2..], &one, &zero]),
+            missing(2),
+        ),
+        ("no middle revision", joined(&[&two, &zero]), missing(1)),
+        ("no input", joined(&[&two, &one]), missing(0)),
+        (
+            "another tenant's revision",
+            joined(&[&two, &[foreign], &zero]),
+            missing(1),
+        ),
+        (
+            "a newer format",
+            joined(&[&two, &[newer], &zero]),
+            unreadable,
+        ),
+        (
+            "other content",
+            joined(&[&two, std::slice::from_ref(&other_bytes), &zero]),
+            corrupt(1),
+        ),
+        (
+            "a conflicting copy",
+            joined(&[&two, &one, &[other_bytes], &zero]),
+            corrupt(1),
+        ),
+        (
+            "another predecessor",
+            joined(&[&two, &[other_parent(false)], &zero]),
+            corrupt(1),
+        ),
+        (
+            "another input",
+            joined(&[&two, &[other_parent(true)], &zero]),
+            corrupt(1),
+        ),
+        (
+            "another fact count",
+            joined(&[&two, &[uncounted], &zero]),
+            corrupt(1),
+        ),
+        (
+            "an extra frame",
+            joined(&[&[out_of_range], &two, &one, &zero]),
+            corrupt(2),
+        ),
+    ];
+    let peer = HistoryKey {
+        tenant: DataTenantId::new_v7(),
+        ..key()
+    };
+    let healthy = Candidate::input(peer, &admission(), &ledger).expect("fits");
+    let held = ledger.used();
+    for (case, stored, expected) in cases {
+        let mut reader =
+            HistoryReader::new(&ledger, [(key(), selected), (peer, healthy.pointer())]);
+        for frame in stored.into_iter().chain(frames(&healthy)) {
+            reader.push(frame);
+        }
+        let mut read = reader.finish().into_iter();
+        let (_, refused) = read.next().expect("the defective execution");
+        let error = match refused.expect_err(case) {
+            HistoryError::Corrupt { revision, .. } => corrupt(revision),
+            error => error,
+        };
+        assert_eq!(error, expected, "{case}");
+        let (_, recovered) = read.next().expect("the healthy execution");
+        let recovered = recovered.expect(case);
+        assert_eq!(recovered.chain.selected(), healthy.pointer(), "{case}");
+        drop(recovered);
+        assert_eq!(ledger.used(), held, "{case} keeps memory");
+    }
+}
+
+/// A chain whose every digest matches is still refused when it does not end
+/// in the input it names, names two inputs, or holds a fact that cannot
+/// follow the ones before it.
+///
+/// # Panics
+/// Panics when one of them is accepted.
+#[test]
+fn a_well_formed_chain_must_still_be_coherent() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let (input, chain) = revisions(&ledger).swap_remove(0);
+    let root = input.pointer().digest;
+    let other = Sha256Hex::digest(b"other");
+    let batch = |revision, predecessor, input, facts: &[Fact<'_>]| {
+        let parent = Parent { predecessor, input };
+        Candidate::new(key(), revision, Some(parent), captured(&ledger, facts)).expect("fits")
+    };
+    let misrooted = batch(1, root, other, &[began(1)]);
+    let first = batch(1, root, root, &[began(1)]);
+    let switched = batch(2, first.pointer().digest, other, &[released(1)]);
+    let unstarted = chain.next(captured(&ledger, &[released(1)])).expect("fits");
+    let skipped = chain.next(captured(&ledger, &[began(2)])).expect("fits");
+    let reused = [began(1), released(1), released(1)];
+    let reused = chain.next(captured(&ledger, &reused)).expect("fits");
+    for (case, chain) in [
+        ("another root", vec![&misrooted, &input]),
+        ("two roots", vec![&switched, &first, &input]),
+        ("an attempt that never began", vec![&unstarted, &input]),
+        ("a skipped sequence", vec![&skipped, &input]),
+        ("a released attempt changing", vec![&reused, &input]),
+    ] {
+        let stored: Vec<_> = chain
+            .iter()
+            .flat_map(|candidate| frames(candidate))
+            .collect();
+        let refused = read(&ledger, chain[0].pointer(), stored).expect_err(case);
+        assert!(
+            matches!(refused, HistoryError::Corrupt { .. }),
+            "{case}: {refused}"
+        );
+    }
+}
+
+/// A history that does not fit now is refused under pressure and returns
+/// what it charged, read again it fits, and neither losing siblings nor
+/// repeated copies add to what an accepted one holds.
+///
+/// # Panics
+/// Panics when pressure is misclassified, memory is kept, or the unselected
+/// frames are charged.
+#[test]
+fn only_selected_bytes_are_charged() {
+    let offered = ByteLedger::new(u64::MAX);
+    let revisions = revisions(&offered);
+    let selected = revisions[2].0.pointer();
+    let stored: Vec<_> = [2, 1, 0]
+        .into_iter()
+        .flat_map(|at: usize| frames(&revisions[at].0))
+        .collect();
+    let tight = ByteLedger::new(700_000);
+    let refused = read(&tight, selected, stored.clone()).expect_err("it does not fit");
+    assert!(matches!(refused, HistoryError::Pressure(_)), "{refused}");
+    assert_eq!(tight.used(), 0, "a refused read returns its charge");
+
+    let alone = ByteLedger::new(4_000_000);
+    let history = read(&alone, selected, stored.clone()).expect("it fits");
+    let losers = (0..60).flat_map(|spent| {
+        let loser = [turn(), began(1 + spent)];
+        let loser = revisions[1].1.next(captured(&offered, &loser));
+        frames(&loser.expect("fits"))
+    });
+    let copies = (0..5).flat_map(|_| stored[..3].to_vec());
+    let crowded = ByteLedger::new(4_000_000);
+    let crowd: Vec<_> = losers.chain(copies).chain(stored.clone()).collect();
+    assert!(crowd.iter().map(|frame| frame.bytes.len()).sum::<usize>() > 33_554_432);
+    let same = read(&crowded, selected, crowd).expect("losers do not count");
+    assert_eq!(same.state, history.state);
+    assert_eq!(crowded.used(), alone.used());
+    assert!(alone.used() >= 600_000, "the state's bytes stay charged");
+    drop(history);
+    assert_eq!(alone.used(), 0);
+}
+
+/// Every number and string a fact holds reads back exactly.
+///
+/// # Panics
+/// Panics when one of them changes.
+#[test]
+fn values_read_back_exactly() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let (input, chain) = revisions(&ledger).swap_remove(0);
+    let value = json!({
+        "b": [0.1, 1e-320, 1.797_693_134_862_315_7e308, 0.000_123_456_789_012_345_67],
+        "a": [u64::MAX, i64::MIN, null, "\u{0}\u{1f600}\"\\"],
+    });
+    let fact = Fact::Turn {
+        session: Cow::Borrowed("s"),
+        turn: Cow::Borrowed(&value),
+    };
+    let next = chain.next(captured(&ledger, &[fact])).expect("fits");
+    let stored = frames(&next).into_iter().chain(frames(&input));
+    let state = read(&ledger, next.pointer(), stored)
+        .expect("it reads")
+        .state;
+    assert_eq!(state.agent_sessions["s"][0].to_string(), value.to_string());
+}

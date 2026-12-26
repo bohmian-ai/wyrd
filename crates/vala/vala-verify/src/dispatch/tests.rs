@@ -1,6 +1,6 @@
 //! Dispatch over an in-memory scope that counts every operation it runs.
 
-mod sessions;
+pub(crate) mod sessions;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -75,9 +75,12 @@ impl Asked {
     }
 }
 
+/// Replaces the Agent resources a scope would supply.
+type Supply = Box<dyn Fn(AgentResources) -> AgentResources + Send + Sync>;
+
 /// One execution's in-memory operations.
 #[derive(Default)]
-struct MemoryScope {
+pub(crate) struct MemoryScope {
     /// What was asked of this scope.
     asked: Arc<Asked>,
     /// What every code run and model call answers.
@@ -92,6 +95,20 @@ struct MemoryScope {
     execution: Option<MemoryExecution>,
     /// Set for a claim of a queued execution, whose Agents keep sessions.
     claim: Option<Arc<sessions::Claim>>,
+    /// Set for a scope another module's host supplies the Agents of.
+    supply: Option<Supply>,
+}
+
+impl MemoryScope {
+    /// A scope whose Agents reach what `supply` makes of its own resources.
+    pub(crate) fn supplied(
+        supply: impl Fn(AgentResources) -> AgentResources + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            supply: Some(Box::new(supply)),
+            ..Self::default()
+        })
+    }
 }
 
 /// The retained side of one scope's execution.
@@ -275,9 +292,10 @@ impl ExecutionScope for MemoryScope {
             journal: agent,
             session: None,
         };
-        match &self.claim {
-            Some(claim) => claim.supply(resources),
-            None => resources,
+        match (&self.claim, &self.supply) {
+            (Some(claim), _) => claim.supply(resources),
+            (None, Some(supply)) => supply(resources),
+            (None, None) => resources,
         }
     }
 

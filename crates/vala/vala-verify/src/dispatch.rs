@@ -10,7 +10,7 @@
 
 mod publication;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use publication::{PublicationHost, PublicationSource, PublishCall, Publisher};
 

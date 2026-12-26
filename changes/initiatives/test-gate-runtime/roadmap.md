@@ -4,7 +4,7 @@ Status: finalized
 
 **[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification.
 
-**[CI recovery](../../completed/2026/ci-recovery.md) closed on December 25, 2026 under a maintainer waiver.** The [landed evidence](#landed-evidence) has the runs, coverage, cost and open failures. [Selection](#2-selection) is next.
+**[CI recovery](../../completed/2026/ci-recovery.md) closed on December 25, 2026 under a maintainer waiver.** **[CI selection](../../completed/2026/ci-selection.md) closed on December 26, 2026 under an explicit maintainer deferral for live hosted-runner qualification.** [Commands and compilation](#3-commands-and-compilation) is next.
 
 ## How to use this roadmap
 
@@ -45,6 +45,14 @@ The [temporary recovery exception](design.md#temporary-ci-recovery-policy) is cl
 | Trustworthy [`ci complete`](design.md#what-a-passing-check-means) | Reconcile planned and executed jobs, including partitions and partial reruns. Reject missing required work before narrowing coverage. | REQ-03, REQ-12, REQ-18 |
 | Stable product selection | [Resolve consumers](compiled-builds.md#keep-review-evidence-neutral) before shortcuts. Extend `check:ci-selection` to detect stale packages, targets and lanes. Verify registry, identity UI and outbox routes with and without delivery records. | REQ-12, REQ-16, REQ-17 |
 | Less dispatch overhead | Produce SDK matrices during detection and change the consumers together. Preserve all required combinations. | REQ-12 |
+
+### Selection landed evidence
+
+The [completion record](../../completed/2026/ci-selection.md) holds the full record.
+
+- **Landed on `main`.** PRs [#294](https://github.com/bohmian-ai/wyrd/pull/294), [#299](https://github.com/bohmian-ai/wyrd/pull/299) (free `ubuntu-24.04` runners, zero recurring RunsOn spend), [#302](https://github.com/bohmian-ai/wyrd/pull/302), [#303](https://github.com/bohmian-ai/wyrd/pull/303) and [#305](https://github.com/bohmian-ai/wyrd/pull/305) (`d6f42cc0fc`).
+- **Code and local contracts verified.** Independent Codex `gpt-6.3-astra` medium review passed every slice and the NUL-path follow-up with zero open code findings; `mise run check:ci-selection` passes in ~40–55s across normal, simulated PR CI, zero-ambient-Git-identity and shallow single-commit checkout environments.
+- **Deferred to Stages 3–4.** Live full-green `ci complete` reconciliation, qualifying scoped product PR proof, fork-PR `GITHUB_TOKEN` lookup and recovery `ci_cases.py compare` reconciliation remain deferred under an explicit maintainer exception until Stages 3–4 stabilize hosted `ubuntu-24.04` runners (`families`, `journeys`, `bifrost`).
 
 ## 3. Commands and compilation
 

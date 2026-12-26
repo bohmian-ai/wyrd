@@ -12,7 +12,7 @@ use uuid::Uuid;
 use wyrd_server_outbox::{ScribeTable, ScribeWrite};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::card::operator::OperatorFailureContext;
-use wyrd_spec::destination::DeliveryOutcome;
+use wyrd_spec::destination::{DeliveryFailureReason, DeliveryOutcome};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::OperatorDispatchId;
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
@@ -42,7 +42,7 @@ pub(super) struct DeliveryRecord<'a> {
     /// How the dispatch was left.
     pub(super) outcome: DeliveryOutcome,
     /// Stable reason of a retry or failure.
-    pub(super) reason: Option<String>,
+    pub(super) reason: Option<DeliveryFailureReason>,
     /// When a retry becomes eligible.
     pub(super) next_attempt_at: Option<DateTime<Utc>>,
     /// When the outcome was observed.
@@ -93,7 +93,7 @@ impl DeliveryRecord<'_> {
                 "channel" => Cell::text(channel.as_deref()),
                 "attempt" => Cell::Int(Some(self.attempt.into())),
                 "outcome" => Cell::text(Some(outcome)),
-                "reason" => Cell::text(self.reason.as_deref()),
+                "reason" => Cell::text(self.reason.map(<&str>::from)),
                 "next_attempt_at" => {
                     Cell::Micros(self.next_attempt_at.map(|at| at.timestamp_micros()))
                 }

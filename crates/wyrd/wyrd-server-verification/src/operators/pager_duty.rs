@@ -9,7 +9,7 @@ use wyrd_spec::auth::SecretBearer;
 use wyrd_spec::card::operator::{OperatorFailureContext, PagerDutySeverity};
 use wyrd_spec::ids::DestinationTestId;
 
-use super::{Attempt, INVALID_REQUEST};
+use super::{Attempt, DeliveryFailureReason};
 
 /// The `trigger` event for one dispatch, carrying the routing key in the body.
 ///
@@ -18,8 +18,8 @@ use super::{Attempt, INVALID_REQUEST};
 /// incident-grouping guarantee.
 ///
 /// # Errors
-/// Returns a terminal [`INVALID_REQUEST`] attempt when the summary or dedup
-/// key template does not render against `context`.
+/// Returns a terminal [`DeliveryFailureReason::InvalidRequest`] attempt when
+/// the summary or dedup key template does not render against `context`.
 pub(super) fn event(
     routing_key: &SecretBearer,
     route: &str,
@@ -34,7 +34,7 @@ pub(super) fn event(
     );
     let (Ok(summary), Ok(dedup)) = (context.render(summary), dedup) else {
         return Err(Attempt::terminal(
-            INVALID_REQUEST,
+            DeliveryFailureReason::InvalidRequest,
             "a PagerDuty template is invalid",
         ));
     };

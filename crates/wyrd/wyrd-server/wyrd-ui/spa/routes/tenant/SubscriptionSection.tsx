@@ -28,7 +28,7 @@ import type {
   SubscriptionTerm,
 } from '@spa/generated/contracts';
 import { fmtHorizon } from '@spa/lib/expiration';
-import { fmtExact, fmtInstant, fmtMoney, fmtNumber } from '@spa/lib/format';
+import { exactUnits, fmtExact, fmtInstant, fmtMoney, fmtNumber } from '@spa/lib/format';
 import { deleteScheduledSubscription, postBillingPortal, postSubscription } from '@spa/lib/http';
 import { problemGuidance, shownProblem } from '@spa/lib/problems';
 import { isUnpaid, owesPayment, queryKeys, subscriptionQueryOptions } from '@spa/lib/queries';
@@ -105,6 +105,8 @@ export function SubscriptionSection({ session, returned = false }: { readonly se
   const busy = change.isPending || undo.isPending;
   const failed = change.error ?? undo.error;
   const status = query.data;
+  /** A read replacing what is shown is under way, or waits for the network. */
+  const reading = query.fetchStatus !== 'idle';
 
   if (!status) {
     if (!query.isError) {
@@ -141,6 +143,7 @@ export function SubscriptionSection({ session, returned = false }: { readonly se
       status={status}
       offer={offer}
       busy={busy}
+      quote={reading ? 'reading' : query.isError ? 'unread' : 'current'}
       onClose={() => choose(null)}
       onAccept={(acknowledged) =>
         change.mutate({
@@ -175,7 +178,13 @@ export function SubscriptionSection({ session, returned = false }: { readonly se
         <div className={side ? 'grid items-start gap-5 @min-[760px]:grid-cols-[minmax(0,1fr)_minmax(0,320px)]' : 'grid'}>
           <div className="grid min-w-0 gap-3">
             {failed && <ProblemNotice title="The plan was not changed" problem={shownProblem(failed)} />}
-            {query.isError && <p className={NOTE}>The latest subscription could not be read. This is the last one that was.</p>}
+            {query.isError && (
+              <Notice tone="warn" title="The latest subscription could not be read" detail="This is the last one that was. Plans can be changed once it is read again.">
+                <Button type="button" size="xs" disabled={reading} onClick={() => void query.refetch()}>
+                  {reading ? 'Retrying…' : 'Retry'}
+                </Button>
+              </Notice>
+            )}
             {term && <Charges term={term} renewed={invoice} />}
             {over.length > 0 && (
               <Notice tone="warn" title="Over this plan’s limits">
@@ -326,7 +335,7 @@ function Recovery({
 /** What of the period's price is paid, and what the rest waits for. */
 function paidText({ base_amount: owed, paid_amount: paid, plan }: SubscriptionTerm, renewed: CycleInvoice | null | undefined): string {
   const { currency } = plan.pricing;
-  if (Number(paid) >= Number(owed)) return fmtExact(paid, currency);
+  if (exactUnits(paid) >= exactUnits(owed)) return fmtExact(paid, currency);
   const waits = renewed ? 'see the latest invoice' : 'the renewal is invoiced a day after it starts';
   return `${Number(paid) === 0 ? 'Not yet' : fmtExact(paid, currency)}, ${waits}`;
 }
@@ -374,7 +383,7 @@ function Summary({ status }: { readonly status: SubscriptionStatus }) {
         of={room == null ? undefined : `${fmtCapacity(room)} limit`}
         share={stored == null || room == null ? undefined : Number(stored) / Number(room)}
       >
-        {room == null ? 'No limit' : stored != null && Number(stored) <= Number(room) && `${fmtCapacity(Number(room) - Number(stored))} available`}
+        {room == null ? 'No limit' : stored != null && BigInt(stored) <= BigInt(room) && `${fmtCapacity(BigInt(room) - BigInt(stored))} available`}
       </Figure>
       <Figure label="Members" value={fmtNumber(held)}>
         {seats ? `${fmtNumber(seats)} allowed` : 'No limit'}
@@ -509,17 +518,23 @@ function Preview({
   status,
   offer,
   busy,
+  quote,
   onClose,
   onAccept,
 }: {
   readonly status: SubscriptionStatus;
   readonly offer: SubscriptionOffer;
   readonly busy: boolean;
+  /** Whether the quote shown is the latest, is being replaced, or could not be; only the latest can be accepted. */
+  readonly quote: 'current' | 'reading' | 'unread';
   readonly onClose: () => void;
   readonly onAccept: (acknowledged: boolean) => void;
 }) {
-  const [acknowledged, setAcknowledged] = useState(false);
+  /** The retention that was agreed to; a newer offer of any other asks again. */
+  const [agreed, setAgreed] = useState<string | null>(null);
   const { plan, change, effective_at: later, shorter_retention: shorter, limits } = offer;
+  const kept = shorter && fmtHorizon(shorter);
+  const acknowledged = Boolean(kept) && agreed === kept;
   const { currency } = plan.pricing;
   const current = status.term;
   const over = overLimits(status, limits);
@@ -553,9 +568,9 @@ function Preview({
       {over.map((text) => (
         <Notice key={text} tone="warn" title="Over the new limit" detail={text} />
       ))}
-      {shorter && (
-        <Notice tone="warn" title={`Data is kept for ${fmtHorizon(shorter)}`} detail="Tables that follow the default lose older data permanently. Changing back does not restore it.">
-          <Checkbox label="I understand" checked={acknowledged} disabled={busy} onChange={(event) => setAcknowledged(event.currentTarget.checked)} />
+      {kept && (
+        <Notice tone="warn" title={`Data is kept for ${kept}`} detail="Tables that follow the default lose older data permanently. Changing back does not restore it.">
+          <Checkbox label="I understand" checked={acknowledged} disabled={busy} onChange={(event) => setAgreed(event.currentTarget.checked ? kept : null)} />
         </Notice>
       )}
       <p className="m-0 flex flex-wrap items-baseline justify-between gap-2 border-t border-[var(--border)] pt-3 text-[14px]">
@@ -564,8 +579,8 @@ function Preview({
           <span className="text-[18px] font-semibold">{fmtExact(offer.amount_due, currency)}</span> <span className="text-[13px] text-[var(--muted)]">before tax</span>
         </span>
       </p>
-      <Button type="button" variant="primary" disabled={busy || (Boolean(shorter) && !acknowledged)} onClick={() => onAccept(acknowledged)}>
-        {busy ? 'Sending…' : DECIDED[change]}
+      <Button type="button" variant="primary" disabled={busy || quote !== 'current' || (Boolean(kept) && !acknowledged)} onClick={() => onAccept(acknowledged)}>
+        {busy ? 'Sending…' : quote === 'reading' ? 'Updating price…' : quote === 'unread' ? 'Price not updated' : DECIDED[change]}
       </Button>
     </Panel>
   );

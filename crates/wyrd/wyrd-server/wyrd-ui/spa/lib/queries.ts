@@ -479,7 +479,6 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'gateway', 'view', 'pricing'] as const,
   gatewayPricing: (tenantKey: string, viewerId: string, query: GatewayViewQuery) =>
     ['tenant', tenantKey, viewerId, 'gateway', 'view', 'pricing', query] as const,
-  principalChoices: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'principals', 'choices'] as const,
   principalNames: (tenantKey: string, viewerId: string, ids: readonly string[]) =>
     ['tenant', tenantKey, viewerId, 'principals', 'names', ids] as const,
   // Home, Analytics, Dashboards, Bifrost, Cards, Short Links
@@ -1668,16 +1667,19 @@ export function owesPayment(status: SubscriptionStatus): boolean {
 }
 
 /**
- * The workspace's subscription; read again every five seconds while a payment
- * is waiting to be confirmed, which for an unpaid invoice is after the browser
- * `returned` from the billing portal.
+ * The workspace's subscription, whose offers are quotes the server honors only
+ * for minutes. Shown, it is read again every five minutes and on coming back to
+ * the tab; unseen, it is dropped as soon. While a payment is waiting to be
+ * confirmed, which for an unpaid invoice is after the browser `returned` from
+ * the billing portal, it is read every five seconds.
  */
 export function subscriptionQueryOptions(tenantKey: string, viewerId: string, returned = false) {
   return queryOptions({
     queryKey: queryKeys.subscription(tenantKey, viewerId),
     queryFn: ({ signal }): Promise<SubscriptionStatus> => getSubscription(tenantKey, signal),
-    refetchInterval: ({ state: { data } }) => (data && (data.pending || (returned && owesPayment(data))) ? 5_000 : false),
-    ...CACHE_TIERS.settings,
+    refetchInterval: ({ state: { data } }) => (data && (data.pending || (returned && owesPayment(data))) ? 5_000 : 300_000),
+    refetchOnWindowFocus: true,
+    ...CACHE_TIERS.progress,
   });
 }
 
@@ -2116,9 +2118,10 @@ export function gatewayPricingViewQueryOptions(tenantKey: string, viewerId: stri
 
 const PRINCIPAL_CHOICE_PAGE = 100;
 
+/** People and Service accounts to choose from; a change to any account rereads them. */
 export function principalChoicesQueryOptions(tenantKey: string, viewerId: string) {
   return infiniteQueryOptions({
-    queryKey: queryKeys.principalChoices(tenantKey, viewerId),
+    queryKey: [...queryKeys.access(tenantKey, viewerId, 'accounts'), 'choices'] as const,
     queryFn: ({ pageParam, signal }) =>
       getPrincipalChoices(tenantKey, { after: pageParam, limit: PRINCIPAL_CHOICE_PAGE }, signal),
     initialPageParam: FIRST_PAGE,

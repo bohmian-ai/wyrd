@@ -141,6 +141,21 @@ impl VerificationState {
             .await
     }
 
+    /// Decide [`Self::admit`], with a definitive refusal as the inner error.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when policy cannot be read, so nothing was
+    /// decided and the work should be retried.
+    pub async fn decide(
+        &self,
+        tenant: DataTenantId,
+        resources: &[BudgetedResource],
+    ) -> Result<Result<(), WyrdError>, WyrdError> {
+        self.tenant_policies
+            .decide(self.postgres.operator_pool().as_ref(), tenant, resources)
+            .await
+    }
+
     /// Take back the inner owner graph of an unshared test state.
     ///
     /// # Panics

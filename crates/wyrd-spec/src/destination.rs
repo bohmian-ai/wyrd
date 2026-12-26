@@ -149,6 +149,92 @@ pub enum DestinationTestOutcome {
     Unknown,
 }
 
+/// Why a delivery attempt, a dispatch, or a test send did not succeed.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum DeliveryFailureReason {
+    /// The execution's subject may no longer use the destination, or may no
+    /// longer send HTTP reactions.
+    AuthorityRefused,
+    /// The subject's current authority could not be read this attempt.
+    AuthorityUnavailable,
+    /// The destination the dispatch froze is missing or disabled.
+    DestinationUnavailable,
+    /// The frozen HTTP reaction no longer resolves on its owner Card.
+    OperatorUnavailable,
+    /// The named connection is missing, disabled, of another provider, or of
+    /// another authority; deliberately one reason for all four.
+    ConnectionUnavailable,
+    /// The key provider or the credential store could not supply the
+    /// credential this attempt.
+    CredentialStoreUnavailable,
+    /// The stored credential failed authentication or does not fit its
+    /// provider.
+    CredentialInvalid,
+    /// A template, URL, or header could not be rendered into a valid request.
+    InvalidRequest,
+    /// The destination resolves to an address this deployment must not reach,
+    /// or redirected to another origin.
+    DestinationRejected,
+    /// The destination could not be reached or its answer was cut short.
+    DestinationUnreachable,
+    /// The attempt exceeded its timeout, so it may have been delivered.
+    AttemptTimedOut,
+    /// The provider answered with a transient failure (408, 429, 5xx, or a
+    /// provider-declared transient error).
+    ProviderTransient,
+    /// The provider refused the request as a permission, configuration, or
+    /// payload error.
+    ProviderRejected,
+    /// The dispatch's delivery deadline passed.
+    DeadlineExceeded,
+    /// The dispatch's attempt budget was spent.
+    AttemptsExhausted,
+}
+
+/// A recorded failure reason as it is read back: one this contract defines, or
+/// the text of one it does not, such as a reason since retired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum DeliveryReason {
+    /// A defined reason.
+    Known(DeliveryFailureReason),
+    /// Any other recorded text, kept as it was stored.
+    Unknown(String),
+}
+
+impl DeliveryReason {
+    /// The stored spelling.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Known(reason) => (*reason).into(),
+            Self::Unknown(text) => text,
+        }
+    }
+}
+
+impl From<String> for DeliveryReason {
+    /// Reads stored text, keeping what this contract does not define.
+    fn from(text: String) -> Self {
+        text.parse().map_or(Self::Unknown(text), Self::Known)
+    }
+}
+
 /// The result of one test send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -163,7 +249,7 @@ pub struct DestinationTestResult {
     /// Stable reason of a `failed` or `unknown` outcome, such as
     /// `provider_rejected`; never provider response content.
     #[serde(default)]
-    pub reason: Option<String>,
+    pub reason: Option<DeliveryReason>,
     /// When the outcome was known.
     pub tested_at: DateTime<Utc>,
 }
@@ -270,7 +356,7 @@ pub struct DestinationDelivery {
     /// Stable reason of a `retrying` or `failed` outcome, such as
     /// `provider_transient`; never provider response content.
     #[serde(default)]
-    pub reason: Option<String>,
+    pub reason: Option<DeliveryReason>,
     /// When a `retrying` dispatch becomes eligible again.
     #[serde(default)]
     pub next_attempt_at: Option<DateTime<Utc>>,
@@ -437,4 +523,36 @@ pub struct SearchDestinationTestsResponse {
     /// `cursor` of the next page; `null` on the last.
     #[serde(default)]
     pub next_cursor: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    //! Reading recorded failure reasons.
+
+    use super::{DeliveryFailureReason, DeliveryReason};
+
+    /// Stored and wire text reads as the defined reason, and text this
+    /// contract does not define survives unchanged.
+    #[test]
+    fn a_recorded_reason_is_known_or_kept() {
+        for (text, expected) in [
+            (
+                "connection_unavailable",
+                DeliveryReason::Known(DeliveryFailureReason::ConnectionUnavailable),
+            ),
+            (
+                "retired_reason",
+                DeliveryReason::Unknown("retired_reason".to_owned()),
+            ),
+        ] {
+            assert_eq!(DeliveryReason::from(text.to_owned()), expected);
+            let wire = serde_json::json!(text);
+            assert_eq!(
+                serde_json::from_value::<DeliveryReason>(wire.clone()).expect("reason reads"),
+                expected
+            );
+            assert_eq!(serde_json::to_value(&expected).expect("writes"), wire);
+            assert_eq!(expected.as_str(), text);
+        }
+    }
 }

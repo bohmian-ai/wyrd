@@ -23,11 +23,22 @@ export function fmtCost(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
-/** An amount in its own currency → "$566.77"; under one unit it keeps up to six places → "$0.003". */
+/**
+ * An amount in its own currency → "$566.77"; under one unit it keeps up to six
+ * places → "$0.003", and under a millionth every digit, so only zero reads "$0.00".
+ */
 export function fmtMoney(amount: string | number, currency: string): string {
-  const value = Number(amount);
-  const places = Math.abs(value) < 1 ? { maximumFractionDigits: 6 } : {};
-  return new Intl.NumberFormat('en-US', { style: 'currency', currency, ...places }).format(value);
+  const size = Math.abs(Number(amount));
+  if (size > 0 && size < 0.000_001) return fmtExact(String(amount), currency);
+  const places = size < 1 ? { maximumFractionDigits: 6 } : {};
+  // A decimal string is formatted without passing through a float.
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency, ...places }).format(amount as `${number}`);
+}
+
+/** A decimal amount in whole 10⁻²⁸ths, the finest the server holds, so two compare exactly. */
+export function exactUnits(amount: string): bigint {
+  const [whole, fraction = ''] = amount.split('.');
+  return BigInt(whole + fraction.padEnd(28, '0'));
 }
 
 /**

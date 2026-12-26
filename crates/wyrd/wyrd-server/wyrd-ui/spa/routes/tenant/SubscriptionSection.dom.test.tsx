@@ -63,11 +63,11 @@ afterEach(async () => {
 });
 
 /** The section showing `status`, and the text a reader sees. */
-async function shown(status: Partial<SubscriptionStatus>, returned = false) {
+async function shown(status: Partial<SubscriptionStatus>, returned = false, readAt = Date.now()) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const session = { tenant: 'acme', principal_id: 'user-1' } as BrowserSessionView;
-  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
-  client.setQueryData(queryKeys.subscription(session.tenant, session.principal_id), { ...STATUS, ...status });
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  client.setQueryData(queryKeys.subscription(session.tenant, session.principal_id), { ...STATUS, ...status }, { updatedAt: readAt });
   const host = document.createElement('div');
   const root = createRoot(host);
   unmount = async () => {
@@ -103,6 +103,79 @@ test('a running cycle shows what is left and owed, and never a tax nobody calcul
   expect(host.textContent).toContain('Paid before tax$32');
   expect(host.textContent).toContain('Tax at checkoutNot available yet');
   expect(host.textContent).toContain('Charged at checkoutNot available yet');
+});
+
+test('storage and payment past what a float holds are compared to the last digit', async () => {
+  const limits = { member_limit: null, object_storage_bytes: 2n ** 53n + 1n } as unknown as SubscriptionStatus['limits'];
+  const term: SubscriptionTerm = { ...TERM, base_amount: '9007199254740993', paid_amount: '9007199254740992' };
+  const { host } = await shown({ term, limits, standalone_bytes: 2 ** 53 });
+  expect(host.textContent).toContain('1 B available');
+  expect(host.textContent).toContain('Paid before tax$9,007,199,254,740,992.00, the renewal is invoiced');
+});
+
+test('an old quote cannot be accepted until the read replacing it answers', async () => {
+  const upgrade: SubscriptionOffer = { ...OFFER, change: 'upgrade', amount_due: '17', effective_at: null, shorter_retention: null };
+  let answer = (_: Response) => {};
+  const send = vi.fn((_url: RequestInfo | URL, _init?: RequestInit) => new Promise<Response>((resolve) => (answer = resolve)));
+  vi.stubGlobal('fetch', send);
+  const { host, button, press } = await shown({ term: TERM, offers: [upgrade] }, false, Date.now() - 16 * 60_000);
+  await press('Choose Small');
+  expect(button('Updating price…')?.disabled).toBe(true);
+  const quoted_at = '2026-01-16T12:16:00Z';
+  await act(async () => answer(Response.json({ ...STATUS, term: TERM, quoted_at, offers: [{ ...upgrade, amount_due: '16.5' }] })));
+  await vi.waitFor(() => expect(button('Continue to payment')?.disabled).toBe(false));
+  expect(host.textContent).toContain('$16.50');
+  await press('Continue to payment');
+  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(JSON.parse(String(send.mock.calls[1][1]?.body))).toMatchObject({ quoted_at });
+});
+
+test('agreeing to one retention never agrees to a shorter one read later', async () => {
+  let answer = (_: Response) => {};
+  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+  const { host, button, press } = await shown({ term: TERM, offers: [OFFER] }, false, Date.now() - 16 * 60_000);
+  await press('Choose Small');
+  const consent = () => host.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  await act(async () => consent().click());
+  expect(consent().checked).toBe(true);
+  const shorter: SubscriptionOffer = { ...OFFER, shorter_retention: { amount: 1, unit: 'days' } };
+  await act(async () => answer(Response.json({ ...STATUS, term: TERM, catalog_revision: 'r2', offers: [shorter] })));
+  await vi.waitFor(() => expect(button('Schedule change')).toBeDefined());
+  expect(host.textContent).toContain('Data is kept for 1 day');
+  expect(consent().checked).toBe(false);
+  expect(button('Schedule change')?.disabled).toBe(true);
+  await act(async () => consent().click());
+  expect(button('Schedule change')?.disabled).toBe(false);
+});
+
+test('a quote that could not be read again stays refused until one is', async () => {
+  const upgrade: SubscriptionOffer = { ...OFFER, change: 'upgrade', amount_due: '17', effective_at: null, shorter_retention: null };
+  const send = vi.fn(async () => new Response('{}', { status: 403 }));
+  vi.stubGlobal('fetch', send);
+  const { host, button, press } = await shown({ term: TERM, offers: [upgrade] }, false, Date.now() - 16 * 60_000);
+  await press('Choose Small');
+  await vi.waitFor(() => expect(button('Retry')?.disabled).toBe(false));
+  expect(host.textContent).toContain('The latest subscription could not be read');
+  expect(button('Price not updated')?.disabled).toBe(true);
+  send.mockImplementation(async () => Response.json({ ...STATUS, term: TERM, offers: [upgrade] }));
+  await press('Retry');
+  await vi.waitFor(() => expect(button('Continue to payment')?.disabled).toBe(false));
+  expect(button('Retry')).toBeUndefined();
+});
+
+test('a quote left on screen is read again before it can expire', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+  const send = vi.fn(() => new Promise<Response>(() => {}));
+  vi.stubGlobal('fetch', send);
+  try {
+    await shown({ term: TERM, offers: [OFFER] });
+    expect(send).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTimeAsync(300_000));
+    expect(send).toHaveBeenCalledTimes(1);
+    await unmount();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('a renewal is never called paid before its payment is confirmed', async () => {

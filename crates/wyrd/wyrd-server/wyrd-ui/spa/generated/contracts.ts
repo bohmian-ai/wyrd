@@ -3821,9 +3821,20 @@ export interface DeclaredChart {
 export type DelinquencyStage = "grace" | "restricted" | "closed" | "review";
 
 /**
+ * Why a delivery attempt, a dispatch, or a test send did not succeed.
+ */
+export type DeliveryFailureReason = "authority_refused" | "authority_unavailable" | "destination_unavailable" | "operator_unavailable" | "connection_unavailable" | "credential_store_unavailable" | "credential_invalid" | "invalid_request" | "destination_rejected" | "destination_unreachable" | "attempt_timed_out" | "provider_transient" | "provider_rejected" | "deadline_exceeded" | "attempts_exhausted";
+
+/**
  * How one settled delivery attempt left its dispatch.
  */
 export type DeliveryOutcome = "delivered" | "retrying" | "failed";
+
+/**
+ * A recorded failure reason as it is read back: one this contract defines, or
+ * the text of one it does not, such as a reason since retired.
+ */
+export type DeliveryReason = DeliveryFailureReason | string;
 
 /**
  * The destination target a dispatch froze when its execution settled. Every
@@ -3920,7 +3931,7 @@ export interface DestinationDelivery {
    * Stable reason of a `retrying` or `failed` outcome, such as
    * `provider_transient`; never provider response content.
    */
-  readonly reason: string | null;
+  readonly reason: DeliveryReason | null;
   /**
    * Exact verified Card as `Kind/name@version`.
    */
@@ -4106,7 +4117,7 @@ export interface DestinationTestResult {
    * Stable reason of a `failed` or `unknown` outcome, such as
    * `provider_rejected`; never provider response content.
    */
-  readonly reason: string | null;
+  readonly reason: DeliveryReason | null;
   /**
    * Identity of this test and its retained record.
    */

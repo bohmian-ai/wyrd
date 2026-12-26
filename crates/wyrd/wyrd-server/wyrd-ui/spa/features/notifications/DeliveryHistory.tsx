@@ -13,7 +13,7 @@ import { ArrowUpRight, ChevronRight, History } from 'lucide-react';
 import { CardLink } from '@spa/components/CardLink';
 import { ReadFailed } from '@spa/components/settings/controls';
 import { Button, EmptyState, LINK, SelectMenu, StatusBadge, cn } from '@spa/components/ui/core';
-import type { DeliveryOutcome, DestinationDelivery, DestinationView } from '@spa/generated/contracts';
+import type { DeliveryFailureReason, DeliveryOutcome, DestinationDelivery, DestinationView } from '@spa/generated/contracts';
 import { CARD_KINDS } from '@spa/lib/investigation';
 import { currentData } from '@spa/lib/query';
 import { DELIVERY_DAYS, deliveryHistoryQueryOptions, deliveryQueryOptions, destinationQueryOptions, destinationTestsQueryOptions } from '@spa/lib/queries';
@@ -60,13 +60,13 @@ const OUTCOMES: readonly { value: DeliveryOutcome | ''; label: string }[] = [
 ];
 const RANGES = [7, 30, 90, 365].map((days) => ({ value: String(days), label: `Last ${days} days` }));
 
-/** What each recorded reason means to the person reading it. */
-const REASONS: Readonly<Record<string, (receiver: string) => string>> = {
+/** What each reason the server defines means to the person reading it. */
+const REASONS: Readonly<Record<DeliveryFailureReason, (receiver: string) => string>> = {
   authority_refused: () => 'The owner of the binding may no longer send this. Nothing was sent.',
   authority_unavailable: () => 'The permission to send could not be checked. Nothing was sent.',
   destination_unavailable: () => 'The destination was disabled or removed. Nothing was sent.',
   operator_unavailable: () => 'The reaction can no longer be sent. Nothing was sent.',
-  connection_unavailable: () => 'The connection was disabled or removed. Nothing was sent.',
+  connection_unavailable: () => 'The connection is missing or disabled, or its settings no longer match this delivery. Nothing was sent.',
   credential_store_unavailable: () => 'The credential could not be read. Nothing was sent.',
   credential_invalid: () => 'The stored credential could not be opened. Nothing was sent.',
   invalid_request: () => 'The message could not be built. Nothing was sent.',
@@ -89,14 +89,16 @@ function RefLink({ of: ref, uid, className }: { of: string; uid?: string; classN
   return <CardLink card={{ kind, name: nameOf(ref), version: ref.slice(ref.lastIndexOf('@') + 1), uid }} className={className} />;
 }
 
-function explain({ outcome, reason }: DestinationDelivery, receiver: Receiver): string {
+/** What became of a delivery; a recorded reason the server no longer defines says only that it failed. */
+export function explain({ outcome, reason }: Pick<DestinationDelivery, 'outcome' | 'reason'>, receiver: Receiver): string {
   if (outcome === 'delivered') {
     if (receiver === 'slack') return 'Slack confirmed the message was posted.';
     if (receiver === 'pager_duty') return 'PagerDuty accepted the event. Incident creation and paging are managed in PagerDuty.';
     return 'The endpoint accepted the request.';
   }
   const who = receiver === 'http' ? 'The endpoint' : PROVIDERS[receiver].label;
-  const why = REASONS[reason ?? '']?.(who) ?? 'Delivery did not succeed.';
+  const isKnown = (each: string | null): each is DeliveryFailureReason => each !== null && Object.hasOwn(REASONS, each);
+  const why = isKnown(reason) ? REASONS[reason](who) : 'Delivery did not succeed.';
   return `${why} ${outcome === 'retrying' ? 'Wyrd will retry it automatically.' : 'Wyrd will not retry it.'}`;
 }
 

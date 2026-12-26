@@ -38,7 +38,7 @@ use wyrd_spec::card::operator::{
     OperatorFailureContext, Reaction, operator_url_origin,
 };
 use wyrd_spec::card::verifier::VerificationBinding;
-use wyrd_spec::destination::DeliveryOutcome;
+use wyrd_spec::destination::{DeliveryFailureReason, DeliveryOutcome};
 use wyrd_spec::envelope::{Spec, SpecHash};
 use wyrd_spec::ids::DestinationTestId;
 use wyrd_spec::operator_connection::{
@@ -77,38 +77,6 @@ pub use test_send::{DestinationTester, TestSendLimit};
 /// Audited operation name of one delivery attempt.
 const DELIVER: &str = "verification.reaction.deliver";
 
-/// The execution's subject may no longer use the destination, or may no longer
-/// send HTTP reactions.
-pub const AUTHORITY_REFUSED: &str = "authority_refused";
-/// The subject's current authority could not be read this attempt.
-pub const AUTHORITY_UNAVAILABLE: &str = "authority_unavailable";
-/// The destination the dispatch froze is missing or disabled.
-pub const DESTINATION_UNAVAILABLE: &str = "destination_unavailable";
-/// The frozen HTTP reaction no longer resolves on its owner Card.
-pub const OPERATOR_UNAVAILABLE: &str = "operator_unavailable";
-/// The named connection is missing, disabled, of another provider, or of
-/// another authority; deliberately one code for all four.
-pub const CONNECTION_UNAVAILABLE: &str = "connection_unavailable";
-/// The key provider or Postgres could not supply the credential this attempt.
-pub const CREDENTIAL_STORE_UNAVAILABLE: &str = "credential_store_unavailable";
-/// The stored credential failed authentication or does not fit its provider.
-pub const CREDENTIAL_INVALID: &str = "credential_invalid";
-/// A template, URL, or header could not be rendered into a valid request.
-pub const INVALID_REQUEST: &str = "invalid_request";
-/// The destination resolves to an address this deployment must not reach, or
-/// redirected to another origin.
-pub const DESTINATION_REJECTED: &str = "destination_rejected";
-/// The destination could not be reached or did not answer in time.
-pub const DESTINATION_UNREACHABLE: &str = "destination_unreachable";
-/// The attempt exceeded its timeout.
-pub const ATTEMPT_TIMED_OUT: &str = "attempt_timed_out";
-/// The provider answered with a transient failure (408, 429, 5xx, or a
-/// provider-declared transient error).
-pub const PROVIDER_TRANSIENT: &str = "provider_transient";
-/// The provider refused the request as a permission, configuration, or
-/// payload error.
-pub const PROVIDER_REJECTED: &str = "provider_rejected";
-
 /// Largest provider response body read, in bytes.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Same-origin redirects an HTTP Operator may follow in one attempt.
@@ -141,6 +109,25 @@ impl Default for ProviderEndpoints {
     }
 }
 
+/// Why one attempt failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptFailure {
+    /// The stable reason recorded and read back.
+    pub reason: DeliveryFailureReason,
+    /// Diagnostic text kept on the dispatch only.
+    pub message: String,
+}
+
+impl AttemptFailure {
+    /// The error stored on the dispatch row.
+    fn stored(&self) -> VerificationError {
+        VerificationError {
+            code: <&str>::from(self.reason).to_owned(),
+            message: self.message.clone(),
+        }
+    }
+}
+
 /// How one delivery attempt ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attempt {
@@ -149,28 +136,28 @@ pub enum Attempt {
     /// Try again after the server backoff, or later when the provider asked.
     Retry {
         /// Why this attempt failed.
-        error: VerificationError,
+        error: AttemptFailure,
         /// A provider-requested delay, clipped to the deadline by Postgres.
         retry_after: Option<Duration>,
     },
     /// Fail the dispatch without another attempt.
-    Terminal(VerificationError),
+    Terminal(AttemptFailure),
     /// Shutdown abandoned the attempt; return it with its attempt refunded.
     Release,
 }
 
 impl Attempt {
     /// A retry with no provider-requested delay.
-    fn retry(code: &str, message: &str) -> Self {
+    fn retry(reason: DeliveryFailureReason, message: &str) -> Self {
         Self::Retry {
-            error: failure(code, message),
+            error: failure(reason, message),
             retry_after: None,
         }
     }
 
     /// A terminal failure.
-    fn terminal(code: &str, message: &str) -> Self {
-        Self::Terminal(failure(code, message))
+    fn terminal(reason: DeliveryFailureReason, message: &str) -> Self {
+        Self::Terminal(failure(reason, message))
     }
 }
 
@@ -274,7 +261,10 @@ impl OperatorWorker {
         let Ok(context) =
             serde_json::from_value::<OperatorFailureContext>(dispatch.failure_context.clone())
         else {
-            return Attempt::terminal(INVALID_REQUEST, "the frozen failure context is malformed");
+            return Attempt::terminal(
+                DeliveryFailureReason::InvalidRequest,
+                "the frozen failure context is malformed",
+            );
         };
         let action = match self.resolve(tenant, dispatch).await {
             Ok(action) => action,
@@ -303,15 +293,20 @@ impl OperatorWorker {
     ///
     /// # Errors
     /// Returns [`Self::authorize`]'s attempt; a retry for a transient registry
-    /// failure; and a terminal [`DESTINATION_UNAVAILABLE`] or
-    /// [`OPERATOR_UNAVAILABLE`] when nothing matches.
+    /// failure; and a terminal
+    /// [`DeliveryFailureReason::DestinationUnavailable`] or
+    /// [`DeliveryFailureReason::OperatorUnavailable`] when nothing matches.
     async fn resolve(
         &self,
         tenant: DataTenantId,
         dispatch: &ClaimedDispatch,
     ) -> Result<OperatorAction, Attempt> {
-        let registry_down =
-            || Attempt::retry(CREDENTIAL_STORE_UNAVAILABLE, "the registry is unavailable");
+        let registry_down = || {
+            Attempt::retry(
+                DeliveryFailureReason::CredentialStoreUnavailable,
+                "the registry is unavailable",
+            )
+        };
         let mut conn = self
             .postgres
             .tenant_conn(tenant)
@@ -328,14 +323,14 @@ impl OperatorWorker {
                 })
                 .ok_or_else(|| {
                     Attempt::terminal(
-                        DESTINATION_UNAVAILABLE,
+                        DeliveryFailureReason::DestinationUnavailable,
                         "the notification destination is missing or disabled",
                     )
                 });
         }
         let unavailable = || {
             Attempt::terminal(
-                OPERATOR_UNAVAILABLE,
+                DeliveryFailureReason::OperatorUnavailable,
                 "the frozen HTTP reaction no longer resolves",
             )
         };
@@ -363,9 +358,10 @@ impl OperatorWorker {
     /// `destinations:invoke` for the workspace.
     ///
     /// # Errors
-    /// Returns a terminal [`AUTHORITY_REFUSED`] when the subject is inactive
-    /// or lacks the permission, and a retry [`AUTHORITY_UNAVAILABLE`] when
-    /// its authority cannot be read.
+    /// Returns a terminal [`DeliveryFailureReason::AuthorityRefused`] when the
+    /// subject is inactive or lacks the permission, and a retry
+    /// [`DeliveryFailureReason::AuthorityUnavailable`] when its authority
+    /// cannot be read.
     async fn authorize(
         &self,
         conn: &mut TenantConn<'_>,
@@ -373,7 +369,7 @@ impl OperatorWorker {
     ) -> Result<(), Attempt> {
         let refused = || {
             Attempt::terminal(
-                AUTHORITY_REFUSED,
+                DeliveryFailureReason::AuthorityRefused,
                 "the subject may no longer send this reaction",
             )
         };
@@ -392,7 +388,7 @@ impl OperatorWorker {
             Ok(Err(AuthorityRefusal::Rejected(_))) => return Err(refused()),
             Ok(Err(AuthorityRefusal::Unavailable)) | Err(_) => {
                 return Err(Attempt::retry(
-                    AUTHORITY_UNAVAILABLE,
+                    DeliveryFailureReason::AuthorityUnavailable,
                     "the subject's authority is unavailable",
                 ));
             }
@@ -443,20 +439,25 @@ impl OperatorWorker {
         let lease = dispatch.lease;
         let mut conn = self.postgres.tenant_conn(tenant).await?;
         let reason = match &attempt {
-            Attempt::Terminal(error) | Attempt::Retry { error, .. } => Some(error.code.clone()),
+            Attempt::Terminal(error) | Attempt::Retry { error, .. } => Some(error.reason),
             Attempt::Delivered | Attempt::Release => None,
         };
         let mut next_attempt_at = None;
         let outcome = match attempt {
             Attempt::Delivered => settled(self.queue.deliver(&mut conn, lease).await?, "delivered"),
-            Attempt::Terminal(error) => {
-                settled(self.queue.fail(&mut conn, lease, &error).await?, "failed")
-            }
+            Attempt::Terminal(error) => settled(
+                self.queue.fail(&mut conn, lease, &error.stored()).await?,
+                "failed",
+            ),
             Attempt::Release => settled(self.queue.release(&mut conn, lease).await?, "released"),
             Attempt::Retry { error, retry_after } => {
                 let backoff = self.limits.operator_backoff(dispatch.attempt);
                 let delay = retry_after.map_or(backoff, |after| after.max(backoff));
-                match self.queue.retry(&mut conn, lease, &error, delay).await? {
+                match self
+                    .queue
+                    .retry(&mut conn, lease, &error.stored(), delay)
+                    .await?
+                {
                     RetryOutcome::Scheduled(at) => {
                         next_attempt_at = Some(at);
                         "retrying"
@@ -522,9 +523,10 @@ impl CredentialOpener<'_> {
     /// renamed-provider, or re-pointed connection fails closed here.
     ///
     /// # Errors
-    /// Returns a terminal [`CONNECTION_UNAVAILABLE`] or [`CREDENTIAL_INVALID`],
-    /// or a retry [`CREDENTIAL_STORE_UNAVAILABLE`] when Postgres or the key
-    /// provider is unavailable.
+    /// Returns a terminal [`DeliveryFailureReason::ConnectionUnavailable`] or
+    /// [`DeliveryFailureReason::CredentialInvalid`], or a retry
+    /// [`DeliveryFailureReason::CredentialStoreUnavailable`] when Postgres or
+    /// the key provider is unavailable.
     async fn open(
         &self,
         tenant: DataTenantId,
@@ -535,7 +537,7 @@ impl CredentialOpener<'_> {
         };
         let store_down = || {
             Attempt::retry(
-                CREDENTIAL_STORE_UNAVAILABLE,
+                DeliveryFailureReason::CredentialStoreUnavailable,
                 "the credential store is unavailable",
             )
         };
@@ -553,7 +555,7 @@ impl CredentialOpener<'_> {
                 && action.matches_authority(&stored.view.config)
         }) else {
             return Err(Attempt::terminal(
-                CONNECTION_UNAVAILABLE,
+                DeliveryFailureReason::ConnectionUnavailable,
                 &format!("no active {provider} connection named {name} with matching authority"),
             ));
         };
@@ -572,7 +574,7 @@ impl CredentialOpener<'_> {
                 | KmsError::Authentication
                 | KmsError::InvalidDek
                 | KmsError::Encrypt => Attempt::terminal(
-                    CREDENTIAL_INVALID,
+                    DeliveryFailureReason::CredentialInvalid,
                     "the stored credential failed authentication",
                 ),
             })?;
@@ -581,7 +583,10 @@ impl CredentialOpener<'_> {
             OperatorConnectionConfig::Slack { .. } | OperatorConnectionConfig::PagerDuty {} => None,
         };
         let secret = serde_json::from_slice(&plaintext).map_err(|_| {
-            Attempt::terminal(CREDENTIAL_INVALID, "the stored credential is malformed")
+            Attempt::terminal(
+                DeliveryFailureReason::CredentialInvalid,
+                "the stored credential is malformed",
+            )
         })?;
         Ok(Some((secret, origin)))
     }
@@ -670,7 +675,7 @@ impl LeasedWork for OperatorWorker {
         let attempt = tokio::select! {
             () = abandon.cancelled() => Attempt::Release,
             attempt = tokio::time::timeout(timeout, self.attempt(tenant, &dispatch, timeout)) => {
-                attempt.unwrap_or_else(|_| Attempt::retry(ATTEMPT_TIMED_OUT, "the delivery attempt exceeded its timeout"))
+                attempt.unwrap_or_else(|_| Attempt::retry(DeliveryFailureReason::AttemptTimedOut, "the delivery attempt exceeded its timeout"))
             }
         };
         let attempt = match attempt {
@@ -806,7 +811,9 @@ impl OperatorDelivery {
                     context,
                 ) {
                     Ok(request) => request,
-                    Err(reason) => return Attempt::terminal(INVALID_REQUEST, &reason),
+                    Err(reason) => {
+                        return Attempt::terminal(DeliveryFailureReason::InvalidRequest, &reason);
+                    }
                 };
                 let credential = auth
                     .as_ref()
@@ -816,7 +823,7 @@ impl OperatorDelivery {
                     .await
             }
             _ => Attempt::terminal(
-                CREDENTIAL_INVALID,
+                DeliveryFailureReason::CredentialInvalid,
                 "the stored credential does not fit the Operator's provider",
             ),
         }
@@ -838,7 +845,7 @@ impl OperatorDelivery {
     ) -> Attempt {
         let ConnectionSecret::Token { value } = secret else {
             return Attempt::terminal(
-                CREDENTIAL_INVALID,
+                DeliveryFailureReason::CredentialInvalid,
                 "the stored credential does not fit the Operator's provider",
             );
         };
@@ -870,7 +877,10 @@ impl OperatorDelivery {
             return attempt;
         }
         let Ok(bytes) = bounded_body(response).await else {
-            return Attempt::retry(DESTINATION_UNREACHABLE, "the Slack response was cut short");
+            return Attempt::retry(
+                DeliveryFailureReason::DestinationUnreachable,
+                "the Slack response was cut short",
+            );
         };
         slack::outcome(&bytes)
     }
@@ -931,7 +941,7 @@ impl OperatorDelivery {
                     .and_then(|location| request.url.join(location).ok());
                 let Some(next) = next.filter(|next| next.origin() == request.url.origin()) else {
                     return Attempt::terminal(
-                        DESTINATION_REJECTED,
+                        DeliveryFailureReason::DestinationRejected,
                         "the destination redirected to another origin",
                     );
                 };
@@ -941,13 +951,16 @@ impl OperatorDelivery {
             return match expect_status {
                 Some(expected) if status.as_u16() == expected => Attempt::Delivered,
                 Some(expected) if status.is_success() => Attempt::terminal(
-                    PROVIDER_REJECTED,
+                    DeliveryFailureReason::ProviderRejected,
                     &format!("the destination answered {status}, expected {expected}"),
                 ),
                 _ => status_failure(&response).unwrap_or(Attempt::Delivered),
             };
         }
-        Attempt::terminal(DESTINATION_REJECTED, "the destination redirected too often")
+        Attempt::terminal(
+            DeliveryFailureReason::DestinationRejected,
+            "the destination redirected too often",
+        )
     }
 
     /// POST `body` as JSON to `url` through a screened client, attaching
@@ -978,8 +991,10 @@ impl OperatorDelivery {
     /// A client screened and pinned to `url`'s addresses with `timeout`.
     ///
     /// # Errors
-    /// Returns a terminal [`DESTINATION_REJECTED`] for a blocked address and a
-    /// retry [`DESTINATION_UNREACHABLE`] when the name does not resolve.
+    /// Returns a terminal [`DeliveryFailureReason::DestinationRejected`] for a
+    /// blocked address and a retry
+    /// [`DeliveryFailureReason::DestinationUnreachable`] when the name does not
+    /// resolve.
     async fn client(&self, url: &Url, timeout: Duration) -> Result<Client, Attempt> {
         self.http
             .with_timeout(timeout)
@@ -987,11 +1002,11 @@ impl OperatorDelivery {
             .await
             .map_err(|error| match error {
                 ScreenError::Blocked => Attempt::terminal(
-                    DESTINATION_REJECTED,
+                    DeliveryFailureReason::DestinationRejected,
                     "the destination resolves to a blocked address",
                 ),
                 ScreenError::Unresolved | ScreenError::Client => Attempt::retry(
-                    DESTINATION_UNREACHABLE,
+                    DeliveryFailureReason::DestinationUnreachable,
                     "the destination could not be resolved",
                 ),
             })
@@ -1082,10 +1097,11 @@ impl Credential<'_> {
     /// must come from a client screened and pinned to its URL.
     ///
     /// # Errors
-    /// Returns a terminal [`CREDENTIAL_INVALID`] when the secret does not fit
-    /// the scheme or is not a valid header value.
+    /// Returns a terminal [`DeliveryFailureReason::CredentialInvalid`] when the
+    /// secret does not fit the scheme or is not a valid header value.
     fn attach(&self, builder: RequestBuilder) -> Result<RequestBuilder, Attempt> {
-        let invalid = |message: &str| Attempt::terminal(CREDENTIAL_INVALID, message);
+        let invalid =
+            |message: &str| Attempt::terminal(DeliveryFailureReason::CredentialInvalid, message);
         let (name, value) = match (self.auth, self.secret) {
             (HttpAuth::Bearer { .. }, ConnectionSecret::Token { value }) => {
                 (reqwest::header::AUTHORIZATION, bearer(value.expose())?)
@@ -1178,10 +1194,14 @@ fn render_json(value: &Value, context: &OperatorFailureContext) -> Result<Value,
 /// A sensitive `Bearer` authorization value.
 ///
 /// # Errors
-/// Returns a terminal [`CREDENTIAL_INVALID`] when the token is not a header value.
+/// Returns a terminal [`DeliveryFailureReason::CredentialInvalid`] when the
+/// token is not a header value.
 fn bearer(token: &str) -> Result<HeaderValue, Attempt> {
     sensitive(&format!("Bearer {token}")).map_err(|()| {
-        Attempt::terminal(CREDENTIAL_INVALID, "the stored token is not a header value")
+        Attempt::terminal(
+            DeliveryFailureReason::CredentialInvalid,
+            "the stored token is not a header value",
+        )
     })
 }
 
@@ -1211,7 +1231,7 @@ fn status_failure(response: &Response) -> Option<Attempt> {
             || status.is_server_error()
         {
             Attempt::Retry {
-                error: failure(PROVIDER_TRANSIENT, &message),
+                error: failure(DeliveryFailureReason::ProviderTransient, &message),
                 retry_after: response
                     .headers()
                     .get(RETRY_AFTER)
@@ -1220,7 +1240,7 @@ fn status_failure(response: &Response) -> Option<Attempt> {
                     .map(Duration::from_secs),
             }
         } else {
-            Attempt::terminal(PROVIDER_REJECTED, &message)
+            Attempt::terminal(DeliveryFailureReason::ProviderRejected, &message)
         },
     )
 }
@@ -1229,12 +1249,18 @@ fn status_failure(response: &Response) -> Option<Attempt> {
 /// delivered, so every such failure retries (at-least-once).
 fn transport_failure(error: &ReqwestError) -> Attempt {
     if error.is_builder() {
-        Attempt::terminal(INVALID_REQUEST, "the request could not be built")
+        Attempt::terminal(
+            DeliveryFailureReason::InvalidRequest,
+            "the request could not be built",
+        )
     } else if error.is_timeout() {
-        Attempt::retry(ATTEMPT_TIMED_OUT, "the destination did not answer in time")
+        Attempt::retry(
+            DeliveryFailureReason::AttemptTimedOut,
+            "the destination did not answer in time",
+        )
     } else {
         Attempt::retry(
-            DESTINATION_UNREACHABLE,
+            DeliveryFailureReason::DestinationUnreachable,
             "the destination could not be reached",
         )
     }
@@ -1256,10 +1282,10 @@ async fn bounded_body(mut response: Response) -> Result<Vec<u8>, ReqwestError> {
     Ok(body)
 }
 
-/// A dispatch failure with a stable `code` and diagnostic `message`.
-fn failure(code: &str, message: &str) -> VerificationError {
-    VerificationError {
-        code: code.to_owned(),
+/// An attempt failure with a stable `reason` and diagnostic `message`.
+fn failure(reason: DeliveryFailureReason, message: &str) -> AttemptFailure {
+    AttemptFailure {
+        reason,
         message: message.to_owned(),
     }
 }
@@ -1409,7 +1435,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&blocked, Attempt::Terminal(error) if error.code == DESTINATION_REJECTED),
+            matches!(&blocked, Attempt::Terminal(error) if error.reason == DeliveryFailureReason::DestinationRejected),
             "{blocked:?}"
         );
         assert_eq!(built, 0, "a blocked destination gets no credential");
@@ -1419,7 +1445,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&unresolved, Attempt::Retry { error, .. } if error.code == DESTINATION_UNREACHABLE),
+            matches!(&unresolved, Attempt::Retry { error, .. } if error.reason == DeliveryFailureReason::DestinationUnreachable),
             "{unresolved:?}"
         );
         assert_eq!(built, 0, "an unresolved destination gets no credential");
@@ -1480,7 +1506,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&refused, Attempt::Terminal(error) if error.code == DESTINATION_REJECTED),
+            matches!(&refused, Attempt::Terminal(error) if error.reason == DeliveryFailureReason::DestinationRejected),
             "{refused:?}"
         );
         assert_eq!(built, 1, "the refused redirect target gets no credential");

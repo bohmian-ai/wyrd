@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""In-process declaration validation and routing self-tests for select-ci.py.
+
+Loads locked `cargo metadata`, `mise.toml`, and workflow YAML once per process
+so selector declarations, consumer closures, reviewed test-only and fixture
+routes, combinations, and fail-closed fallbacks verify quickly without
+repository-wide source scans.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import os
+import sys
+import tempfile
+import tomllib
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = SCRIPTS_DIR.parent.parent
+sys.path.insert(0, str(SCRIPTS_DIR))
+sys.dont_write_bytecode = True
+
+_spec = importlib.util.spec_from_file_location("select_ci", SCRIPTS_DIR / "select-ci.py")
+assert _spec is not None and _spec.loader is not None
+select_ci = importlib.util.module_from_spec(_spec)
+sys.modules["select_ci"] = select_ci
+_spec.loader.exec_module(select_ci)
+
+BASE_SHA = "1" * 40
+HEAD_SHA = "2" * 40
+MERGE_SHA = "3" * 40
+CANDIDATE = {"base_sha": BASE_SHA, "head_sha": HEAD_SHA, "tested_sha": MERGE_SHA}
+
+
+@dataclass(frozen=True)
+class LoadedRepo:
+    """Single-load snapshot of workspace metadata, mise tasks, and workflow YAML."""
+
+    root: str
+    metadata: dict[str, Any]
+    workspace: Any
+    tasks: dict[str, Any]
+    shards: dict[str, list[str]]
+    family_rules: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]]
+    bifrost_inner_lanes: list[str]
+    workflow_commands: dict[str, list[str]]
+    workflows: dict[str, dict[str, Any]]
+
+
+def load_repo() -> LoadedRepo:
+    """Load locked metadata, mise.toml, and workflow YAML once."""
+    root = str(REPO_ROOT)
+    metadata = select_ci.read_metadata(root)
+    workspace = select_ci.Workspace(metadata)
+    with (REPO_ROOT / "mise.toml").open("rb") as handle:
+        tasks = tomllib.load(handle)["tasks"]
+    shards = select_ci.gate_shards(root, tasks=tasks)
+    workflows = {}
+    for wf_name in ("lints-test.yml", "nightly.yml"):
+        with (REPO_ROOT / ".github" / "workflows" / wf_name).open(encoding="utf-8") as handle:
+            workflows[wf_name] = yaml.safe_load(handle)
+    return LoadedRepo(
+        root=root,
+        metadata=metadata,
+        workspace=workspace,
+        tasks=tasks,
+        shards=shards,
+        family_rules=select_ci._load_family_rules(root),
+        bifrost_inner_lanes=select_ci._load_bifrost_inner_lanes(root),
+        workflow_commands=select_ci._load_workflow_job_commands(root),
+        workflows=workflows,
+    )
+
+
+def plan_for(
+    repo: LoadedRepo,
+    paths: Sequence[str],
+    *,
+    event: str = "pull_request",
+    root: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, str], Any, dict[str, list[Any]]]:
+    """Run select(), ci_jobs()/gate_jobs(), and build_plan() in-process."""
+    effective_root = repo.root if root is None else root
+    ws = repo.workspace if metadata is None else None
+    sel, outputs = select_ci.select(
+        list(paths),
+        effective_root,
+        metadata=metadata,
+        workspace=ws,
+    )
+    full_gate = bool(sel.full_gate_reason)
+    bifrost_only = bool(outputs.get("bifrost_only")) and not full_gate
+    planned_ci = (
+        select_ci.gate_jobs(effective_root, shards=repo.shards)
+        if full_gate
+        else select_ci.ci_jobs(sel, outputs, effective_root, shards=repo.shards)
+    )
+    plan, matrices = select_ci.build_plan(
+        sel,
+        outputs,
+        planned_ci,
+        root=effective_root,
+        event=event,
+        full_gate=full_gate,
+        bifrost_only=bifrost_only,
+        candidate=CANDIDATE,
+        run_id=42,
+        plan_attempt=1,
+        tasks=repo.tasks,
+        family_rules=repo.family_rules,
+        bifrost_inner_lanes=repo.bifrost_inner_lanes,
+        workflow_commands=repo.workflow_commands,
+    )
+    return sel, outputs, plan, matrices
+
+
+def independent_closure(
+    metadata: Mapping[str, Any], seed_packages: Sequence[str]
+) -> tuple[set[str], set[str]]:
+    """Derive normal/build transitive consumers and direct dev consumers from raw metadata."""
+    members = set(metadata["workspace_members"])
+    pkgs = {pkg["name"]: pkg for pkg in metadata["packages"] if pkg["id"] in members}
+    reverse_shipped: dict[str, set[str]] = {name: set() for name in pkgs}
+    reverse_dev: dict[str, set[str]] = {name: set() for name in pkgs}
+    for name, pkg in pkgs.items():
+        for dep in pkg["dependencies"]:
+            dep_name = dep["name"]
+            if dep_name in pkgs and dep_name != name:
+                if dep.get("kind") == "dev":
+                    reverse_dev[dep_name].add(name)
+                else:
+                    reverse_shipped[dep_name].add(name)
+
+    shipped: set[str] = set(seed_packages)
+    queue: deque[str] = deque(seed_packages)
+    while queue:
+        cur = queue.popleft()
+        for consumer in reverse_shipped[cur]:
+            if consumer not in shipped:
+                shipped.add(consumer)
+                queue.append(consumer)
+    affected = set(shipped)
+    for pkg_name in shipped:
+        affected.update(reverse_dev[pkg_name])
+    return affected, shipped
+
+
+def assert_full_gate_with_sdks_and_images(plan: Any, label: str) -> None:
+    """Assert `plan` is an unfiltered full gate covering all shards, SDKs, UI, and images."""
+    assert plan.full_gate is True, f"{label}: expected full_gate=True"
+    assert plan.bifrost_only is False, f"{label}: expected bifrost_only=False"
+    assert plan.selection.rust_packages == (), f"{label}: full gate must not filter rust_packages"
+    names = {job.name for job in plan.jobs}
+    required = {
+        "ci (gate:checks)",
+        "ci (gate:rust:families)",
+        "ci (gate:rust:gateway)",
+        "ci (gate:rust:bifrost)",
+        "ci (gate:rust:journeys)",
+        "ci (gate:storage)",
+        "ci (gate:python)",
+        "ci (gate:typescript)",
+        "rust client (macos-15)",
+        "typescript (macos-15)",
+        "python (macos-15 / py3.13)",
+        "python (ubuntu-24.04 / py3.14)",
+        "ui",
+        "image (ubuntu-24.04)",
+        "image (ubuntu-24.04-arm)",
+        "rocky bundle (amd64)",
+        "image (rocky-9-amd64)",
+    }
+    assert names == required, f"{label}: unexpected full gate jobs {sorted(names)}"
+
+
+def test_declaration_validation_and_mutation_proofs(repo: LoadedRepo) -> None:
+    # Retired package must be absent from both identity package sets.
+    assert "wyrd-auth-check" not in select_ci.IDENTITY_PACKAGES
+    assert "wyrd-auth-check" not in select_ci.SPA_IDENTITY_PACKAGES
+
+    # Live selector declarations must validate cleanly against locked metadata, mise.toml, workflows.
+    errors = select_ci.validate_declarations(
+        repo.metadata, repo.tasks, repo.workflows, repo.root
+    )
+    assert errors == [], f"selector declarations failed validation: {errors}"
+
+    # Mutation (a): reintroducing retired package wyrd-auth-check fails naming the package and set.
+    bad_sets = {
+        **select_ci.DECLARED_PACKAGE_SETS,
+        "IDENTITY_PACKAGES": {*select_ci.IDENTITY_PACKAGES, "wyrd-auth-check"},
+    }
+    errs = select_ci.validate_declarations(
+        repo.metadata, repo.tasks, repo.workflows, repo.root, package_sets=bad_sets
+    )
+    assert any("wyrd-auth-check" in e and "IDENTITY_PACKAGES" in e for e in errs), errs
+
+    # Mutation (b): missing Cargo target and wrong target root each fail naming the target.
+    bad_meta_target = copy.deepcopy(repo.metadata)
+    wt_pkg = next(p for p in bad_meta_target["packages"] if p["name"] == "wyrd-testing")
+    wt_pkg["targets"] = [t for t in wt_pkg["targets"] if t["name"] != "server_registry"]
+    errs = select_ci.validate_declarations(
+        bad_meta_target, repo.tasks, repo.workflows, repo.root
+    )
+    assert any("wyrd-testing::server_registry" in e for e in errs), errs
+
+    bad_meta_root = copy.deepcopy(repo.metadata)
+    wt_pkg2 = next(p for p in bad_meta_root["packages"] if p["name"] == "wyrd-testing")
+    for target in wt_pkg2["targets"]:
+        if target["name"] == "server_platform":
+            target["src_path"] = str(REPO_ROOT / "crates/wyrd/wyrd-testing/tests/moved/main.rs")
+    errs = select_ci.validate_declarations(
+        bad_meta_root, repo.tasks, repo.workflows, repo.root
+    )
+    assert any("wyrd-testing::server_platform" in e and "root mismatch" in e for e in errs), errs
+
+    # Mutation (c): unavailable required feature fails naming feature and package.
+    bad_meta_feat = copy.deepcopy(repo.metadata)
+    wt_pkg3 = next(p for p in bad_meta_feat["packages"] if p["name"] == "wyrd-testing")
+    wt_pkg3["features"].pop("storage-emulator")
+    errs = select_ci.validate_declarations(
+        bad_meta_feat, repo.tasks, repo.workflows, repo.root
+    )
+    assert any("storage-emulator" in e and "wyrd-testing" in e for e in errs), errs
+
+    # Mutation (d): unresolved mise lane fails naming the lane.
+    bad_tasks = dict(repo.tasks)
+    bad_tasks.pop("test:board:ui")
+    errs = select_ci.validate_declarations(
+        repo.metadata, bad_tasks, repo.workflows, repo.root
+    )
+    assert any("test:board:ui" in e for e in errs), errs
+
+    # Mutation (e): unresolved workflow consumer (missing planned role or output) fails naming it.
+    bad_wfs_role = copy.deepcopy(repo.workflows)
+    bad_wfs_role["lints-test.yml"]["jobs"].pop("image-rocky")
+    errs = select_ci.validate_declarations(
+        repo.metadata, repo.tasks, bad_wfs_role, repo.root
+    )
+    assert any("image-rocky" in e for e in errs), errs
+
+    bad_wfs_out = copy.deepcopy(repo.workflows)
+    bad_wfs_out["lints-test.yml"]["jobs"]["changes"]["outputs"]["phantom_flag"] = (
+        "${{ steps.filter.outputs.phantom_flag }}"
+    )
+    errs = select_ci.validate_declarations(
+        repo.metadata, repo.tasks, bad_wfs_out, repo.root
+    )
+    assert any("phantom_flag" in e for e in errs), errs
+
+
+def test_shipped_consumers_resolve_before_bifrost_shortcuts_and_isolate_cli_dev_edges(
+    repo: LoadedRepo,
+) -> None:
+    # Independently derive wyrd-server-outbox closure from raw metadata and compare.
+    expected_affected, expected_shipped = independent_closure(
+        repo.metadata, ["wyrd-server-outbox"]
+    )
+    assert "wyrd-server" in expected_shipped
+    assert "wyrd-cli" in expected_affected and "wyrd-cli" not in expected_shipped
+
+    sel, outputs, plan, matrices = plan_for(
+        repo, ["crates/wyrd/wyrd-server-outbox/src/lib.rs"]
+    )
+    assert plan.full_gate is False
+    assert plan.bifrost_only is False
+    assert set(outputs["rust_packages"].split()) == expected_affected
+    assert "verify:bifrost" in sel.lanes
+    assert "test:bifrost:gate" not in sel.lanes, "verify:bifrost must not duplicate test:bifrost:gate"
+
+    jobs_by_name = {job.name: job for job in plan.jobs}
+    required_jobs = {
+        "ci (checks)",
+        "ci (rust:families)",
+        "ci (rust:gateway)",
+        "ci (rust:journeys)",
+        "ci (storage)",
+        "ci (python)",
+        "ci (typescript)",
+        "ci (verify:bifrost)",
+        "docs",
+        "rust client (ubuntu-24.04)",
+        "rust client (macos-15)",
+        "typescript (ubuntu-24.04)",
+        "typescript (macos-15)",
+        "python (ubuntu-24.04 / py3.13)",
+        "python (macos-15 / py3.13)",
+        "python (ubuntu-24.04 / py3.14)",
+        "image (ubuntu-24.04)",
+        "image (ubuntu-24.04-arm)",
+        "rocky bundle (amd64)",
+        "image (rocky-9-amd64)",
+    }
+    assert required_jobs <= set(jobs_by_name), sorted(required_jobs - set(jobs_by_name))
+    assert "ci (rust:bifrost)" not in jobs_by_name
+    assert matrices["image_debian"] == ["ubuntu-24.04", "ubuntu-24.04-arm"]
+    assert jobs_by_name["image (rocky-9-amd64)"].needs == ("build-rocky-bundle",)
+
+    # Other shipped Bifrost crates and contracts also resolve downstream consumers without duplicating test:bifrost:gate.
+    for path in (
+        "crates/vala/bifrost-forge/src/forge/worker.rs",
+        "crates/vala/bifrost-oracle/src/lib.rs",
+        "crates/wyrd/wyrd-server-bifrost/src/oracle/peer_service.rs",
+    ):
+        s_sel, _, s_plan, _ = plan_for(repo, [path])
+        s_names = {job.name for job in s_plan.jobs}
+        assert s_plan.full_gate is False and s_plan.bifrost_only is False, path
+        assert "verify:bifrost" in s_sel.lanes and "test:bifrost:gate" not in s_sel.lanes, path
+        assert {"ci (verify:bifrost)", "ci (rust:families)", "image (ubuntu-24.04)", "image (ubuntu-24.04-arm)", "rocky bundle (amd64)", "image (rocky-9-amd64)"} <= s_names, path
+
+    # Bifrost contract & SDK inputs retain ordinary contract/SDK checks alongside verify:bifrost.
+    spec_sel, _, spec_plan, _ = plan_for(repo, ["crates/wyrd-spec/src/vala/error.rs"])
+    assert spec_plan.full_gate is False and spec_plan.bifrost_only is False
+    assert {"verify:bifrost", "codegen:check", "test:wyrd"} <= set(spec_sel.lanes)
+    assert "test:bifrost:gate" not in spec_sel.lanes
+    assert {"ui", "docs", "image (ubuntu-24.04)", "image (rocky-9-amd64)"} <= {j.name for j in spec_plan.jobs}
+
+    # Direct CLI dev edge (wyrd-testing/src/lib.rs) tests wyrd-cli without propagating or selecting images.
+    wt_affected, wt_shipped = independent_closure(repo.metadata, ["wyrd-testing"])
+    assert "wyrd-cli" in wt_affected and "wyrd-cli" not in wt_shipped
+    assert "wyrd-server" not in wt_affected
+    wt_sel, wt_out, wt_plan, wt_matrices = plan_for(repo, ["crates/wyrd/wyrd-testing/src/lib.rs"])
+    assert wt_plan.full_gate is False
+    assert "wyrd-cli" in wt_out["rust_packages"].split()
+    assert "wyrd-server" not in wt_out["rust_packages"].split()
+    assert "test:local-dev:journey" in wt_sel.lanes
+    assert not wt_sel.flags.get("package_server")
+    assert not wt_sel.flags.get("package_server_debian")
+    assert not wt_sel.flags.get("package_server_rocky")
+    assert wt_matrices["image_debian"] == []
+    assert not ({j.role for j in wt_plan.jobs} & {"image", "build-rocky-bundle", "image-rocky"})
+
+    # Shipped wyrd-cli and platform-specific image inputs still package the right platforms.
+    _, _, cli_plan, _ = plan_for(repo, ["crates/wyrd/wyrd-cli/src/init.rs"])
+    assert {"image (ubuntu-24.04)", "image (ubuntu-24.04-arm)", "rocky bundle (amd64)", "image (rocky-9-amd64)"} <= {j.name for j in cli_plan.jobs}
+    _, _, deb_plan, _ = plan_for(repo, ["docker/official/debian/Dockerfile"])
+    assert {j.name for j in deb_plan.jobs} == {"image (ubuntu-24.04)", "image (ubuntu-24.04-arm)"}
+    _, _, rocky_plan, _ = plan_for(repo, ["docker/official/rocky/Dockerfile"])
+    assert {j.name for j in rocky_plan.jobs} == {"rocky bundle (amd64)", "image (rocky-9-amd64)"}
+
+
+def test_named_test_only_and_shared_fixture_routes(repo: LoadedRepo) -> None:
+    origin_filter = "test(=pg_router_smoke::console_configured_origin)"
+    transport_smoke_filter = (
+        "test(/^(pg_bifrost_bulk_load_journeys|pg_grpc_ingest_smoke|pg_grpc_smoke"
+        "|pg_merge_http_protected|pg_router_smoke)::/)"
+    )
+
+    # 1. pg_analytics.rs: owner checks + test:wyrd (wyrd-testing), no SDKs or images.
+    _, out, plan, _ = plan_for(repo, ["crates/wyrd/wyrd-testing/tests/server_registry/pg_analytics.rs"])
+    by_name = {j.name: j for j in plan.jobs}
+    assert plan.full_gate is False and plan.bifrost_only is False
+    assert set(by_name) == {"ci (checks)", "ci (rust:families)"}
+    assert by_name["ci (checks)"].lanes == ("check", "check:deps")
+    assert by_name["ci (rust:families)"].lanes == ("test:wyrd",)
+    assert out["rust_packages"] == "wyrd-testing"
+    assert by_name["ci (rust:families)"].packages == ("wyrd-testing",)
+
+    # 2. identity_ui_e2e.rs: launcher_tests (test:wyrd), core board (test:board:ui),
+    # provider board + identity/onboarding/usage (test:identity:ui with WYRD_UI_BOARD_SUITE=providers),
+    # and container identity on Debian amd64/arm64 + Rocky bundle/image.
+    _, out, plan, _ = plan_for(repo, ["crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs"])
+    by_name = {j.name: j for j in plan.jobs}
+    assert plan.full_gate is False and plan.bifrost_only is False
+    assert set(by_name) == {
+        "ci (checks)",
+        "ci (rust:families)",
+        "ci (rust:journeys)",
+        "image (ubuntu-24.04)",
+        "image (ubuntu-24.04-arm)",
+        "rocky bundle (amd64)",
+        "image (rocky-9-amd64)",
+    }
+    assert by_name["ci (checks)"].lanes == ("check", "check:deps")
+    assert by_name["ci (rust:families)"].lanes == ("test:wyrd",)
+    assert out["rust_packages"] == "wyrd-testing"
+    journeys = by_name["ci (rust:journeys)"]
+    assert set(journeys.lanes) == {"test:identity:ui", "test:board:ui"}
+    assert "WYRD_UI_BOARD_SUITE=providers" in journeys.filters
+    assert "test(=identity_ui_e2e::board_ui_journey)" in journeys.filters
+    assert any("production_ui_journey" in f for f in journeys.filters)
+    for img_name in ("image (ubuntu-24.04)", "image (ubuntu-24.04-arm)", "image (rocky-9-amd64)"):
+        assert "test:identity:ui:container" in by_name[img_name].lanes
+        assert "test(=identity_ui_e2e::production_ui_container_journey)" in by_name[img_name].filters
+
+    # 3. storage_e2e.rs: common checks + test:storage:matrix with storage-emulator.
+    _, _, plan, _ = plan_for(repo, ["crates/wyrd/wyrd-testing/tests/server_registry/storage_e2e.rs"])
+    by_name = {j.name: j for j in plan.jobs}
+    assert plan.full_gate is False and plan.bifrost_only is False
+    assert set(by_name) == {"ci (checks)", "ci (storage)"}
+    assert by_name["ci (checks)"].lanes == ("check", "check:deps")
+    assert by_name["ci (storage)"].lanes == ("test:storage:matrix",)
+    assert "storage-emulator" in by_name["ci (storage)"].features
+    assert "--test server_registry" in by_name["ci (storage)"].targets
+    storage_filters = " ".join(by_name["ci (storage)"].filters)
+    for token in ("local_client_server_round_trip", "s3_multipart_e2e", "gcs_multipart_e2e", "azure_multipart_e2e"):
+        assert token in storage_filters, storage_filters
+
+    # 4. startup_image_journey.rs: common checks + Debian amd64/arm64 + Rocky bundle/image.
+    _, _, plan, _ = plan_for(repo, ["crates/wyrd/wyrd-testing/tests/server_transport/startup_image_journey.rs"])
+    by_name = {j.name: j for j in plan.jobs}
+    assert plan.full_gate is False and plan.bifrost_only is False
+    assert set(by_name) == {
+        "ci (checks)",
+        "image (ubuntu-24.04)",
+        "image (ubuntu-24.04-arm)",
+        "rocky bundle (amd64)",
+        "image (rocky-9-amd64)",
+    }
+    assert by_name["ci (checks)"].lanes == ("check", "check:deps")
+    for img_name in ("image (ubuntu-24.04)", "image (ubuntu-24.04-arm)", "image (rocky-9-amd64)"):
+        assert "test:server:startup" in by_name[img_name].lanes
+        assert "test(=startup_image_journey::startup_image_write)" in by_name[img_name].filters
+        assert "test(=startup_image_journey::startup_image_verify)" in by_name[img_name].filters
+
+    # 5 & 6. Self-contained Scribe write_read.rs, moved Bifrost server_transport smoke modules
+    # (including reviewed submodule forge_passes.rs), and Bifrost docs/advice references.
+    bifrost_only_inputs = (
+        "crates/wyrd/wyrd-testing/tests/bifrost/scribe/write_read.rs",
+        "crates/wyrd/wyrd-testing/tests/server_transport/pg_bifrost_bulk_load_journeys.rs",
+        "crates/wyrd/wyrd-testing/tests/server_transport/pg_grpc_ingest_smoke.rs",
+        "crates/wyrd/wyrd-testing/tests/server_transport/pg_grpc_smoke.rs",
+        "crates/wyrd/wyrd-testing/tests/server_transport/pg_merge_http_protected.rs",
+        "crates/wyrd/wyrd-testing/tests/server_transport/pg_router_smoke.rs",
+        "crates/wyrd/wyrd-testing/tests/server_transport/pg_router_smoke/forge_passes.rs",
+        "architecture/bifrost-design.md",
+        ".agents/skills/wyrd-advise/references/olap-serving.md",
+        ".agents/skills/wyrd-advise/references/iceberg.md",
+        ".agents/skills/wyrd-advise/references/datafusion.md",
+        ".agents/skills/wyrd-advise/references/arrow-analytical-interop.md",
+        ".agents/skills/wyrd-advise/references/analytical-operations-reliability.md",
+    )
+    for path in bifrost_only_inputs:
+        _, _, b_plan, _ = plan_for(repo, [path])
+        assert b_plan.full_gate is False and b_plan.bifrost_only is True, path
+        assert [j.name for j in b_plan.jobs] == ["ci (bifrost)"], path
+        b_job = b_plan.jobs[0]
+        assert b_job.lanes == ("verify:bifrost",), path
+        assert transport_smoke_filter in b_job.filters, path
+        assert origin_filter in b_job.filters, path
+        assert "test:ingress:journey" not in b_job.lanes, path
+
+    # 7a. Explicit shared identity fixtures and launcher reach all four identity environments.
+    for path in (
+        "tests/fixtures/identity/keycloak-realm.json",
+        "tests/fixtures/identity/keycloak-realm-2.json",
+        "tests/fixtures/identity/dex-config.yaml",
+        "scripts/identity/with-identity-providers.sh",
+    ):
+        _, _, id_plan, _ = plan_for(repo, [path])
+        id_by_name = {j.name: j for j in id_plan.jobs}
+        assert id_plan.full_gate is False and id_plan.bifrost_only is False, path
+        assert set(id_by_name) == {
+            "ci (checks)",
+            "ci (rust:journeys)",
+            "image (ubuntu-24.04)",
+            "image (ubuntu-24.04-arm)",
+            "rocky bundle (amd64)",
+            "image (rocky-9-amd64)",
+        }, path
+        assert id_by_name["ci (rust:journeys)"].lanes == (
+            "test:identity:journey",
+            "test:identity:ui",
+            "test:board:ui",
+        ), path
+
+    # 7b. connect-github.mdx retains docs + wyrd-cli & wyrd-server test:wyrd without shipping images.
+    _, out, plan, _ = plan_for(repo, ["docs/src/content/docs/operate/connect-github.mdx"])
+    by_name = {j.name: j for j in plan.jobs}
+    assert plan.full_gate is False
+    assert set(by_name) == {"ci (checks)", "ci (rust:families)", "docs"}
+    assert out["rust_packages"] == "wyrd-cli wyrd-server"
+    assert by_name["ci (rust:families)"].lanes == ("test:wyrd",)
+
+    # 7c. pre_tenant_mount_operations.txt reaches wyrd-testing test:wyrd without images or SDKs.
+    _, out, plan, _ = plan_for(
+        repo, ["crates/wyrd/wyrd-testing/tests/server_transport/pre_tenant_mount_operations.txt"]
+    )
+    by_name = {j.name: j for j in plan.jobs}
+    assert plan.full_gate is False
+    assert set(by_name) == {"ci (checks)", "ci (rust:families)"}
+    assert out["rust_packages"] == "wyrd-testing"
+
+
+def test_combinations_and_fail_closed_fallbacks(repo: LoadedRepo) -> None:
+    # Multiple known test inputs combine cleanly.
+    _, out, plan, _ = plan_for(
+        repo,
+        [
+            "crates/wyrd/wyrd-testing/tests/server_registry/pg_analytics.rs",
+            "crates/wyrd/wyrd-testing/tests/server_registry/storage_e2e.rs",
+        ],
+    )
+    assert plan.full_gate is False
+    assert {j.name for j in plan.jobs} == {"ci (checks)", "ci (rust:families)", "ci (storage)"}
+    assert out["rust_packages"] == "wyrd-testing"
+
+    # Shared fixture + test input combine across all consuming environments.
+    _, out, plan, _ = plan_for(
+        repo,
+        [
+            "docs/src/content/docs/operate/connect-github.mdx",
+            "crates/wyrd/wyrd-testing/tests/server_transport/startup_image_journey.rs",
+        ],
+    )
+    assert plan.full_gate is False
+    assert {j.name for j in plan.jobs} == {
+        "ci (checks)",
+        "ci (rust:families)",
+        "docs",
+        "image (ubuntu-24.04)",
+        "image (ubuntu-24.04-arm)",
+        "rocky bundle (amd64)",
+        "image (rocky-9-amd64)",
+    }
+    assert out["rust_packages"] == "wyrd-cli wyrd-server"
+
+    # Test + shipped input yields full union across environments.
+    _, out, plan, _ = plan_for(
+        repo,
+        [
+            "crates/wyrd/wyrd-testing/tests/server_registry/storage_e2e.rs",
+            "crates/wyrd/wyrd/src/lib.rs",
+        ],
+    )
+    assert plan.full_gate is False
+    assert {j.name for j in plan.jobs} == {"ci (checks)", "ci (rust:families)", "ci (storage)", "docs"}
+    assert out["rust_packages"] == "wyrd"
+
+    _, out, plan, _ = plan_for(
+        repo,
+        [
+            "crates/wyrd/wyrd-testing/tests/server_registry/pg_analytics.rs",
+            "crates/wyrd/wyrd-cli/src/init.rs",
+        ],
+    )
+    assert plan.full_gate is False
+    assert {"wyrd-testing", "wyrd-cli"} <= set(out["rust_packages"].split())
+    assert {"ci (rust:families)", "ci (rust:journeys)", "image (ubuntu-24.04)", "image (rocky-9-amd64)"} <= {
+        j.name for j in plan.jobs
+    }
+
+    # Mixed Bifrost + other Rust (including two explicit test-only files) selects full gate.
+    _, _, plan, _ = plan_for(
+        repo,
+        [
+            "crates/wyrd/wyrd-testing/tests/bifrost/scribe/write_read.rs",
+            "crates/wyrd/wyrd-testing/tests/server_registry/pg_analytics.rs",
+        ],
+    )
+    assert_full_gate_with_sdks_and_images(plan, "mixed scribe write_read + pg_analytics")
+
+    # Global inputs, unclassified files under tests/ and crate tests/, and deleted paths fail closed.
+    fail_closed_cases: tuple[tuple[str, list[str]], ...] = (
+        ("global Cargo.lock", ["Cargo.lock"]),
+        ("global docker-compose.yml", ["docker-compose.yml"]),
+        ("unknown top-level tests file", ["tests/unknown.txt"]),
+        ("unknown identity fixture", ["tests/fixtures/identity/unknown.sh"]),
+        ("unclassified wyrd-testing registry test", ["crates/wyrd/wyrd-testing/tests/server_registry/pg_card_declaration_route.rs"]),
+        ("unclassified wyrd-testing main root", ["crates/wyrd/wyrd-testing/tests/server_platform/main.rs"]),
+        ("unclassified wyrd-testing bench target", ["crates/wyrd/wyrd-testing/tests/bifrost/scribe_bench/main.rs"]),
+        ("unclassified wyrd-testing helper", ["crates/wyrd/wyrd-testing/tests/unknown_helper.rs"]),
+        ("unclassified wyrd-cli test", ["crates/wyrd/wyrd-cli/tests/unknown.rs"]),
+        ("unclassified wyrd-client test", ["crates/shared/wyrd-client/tests/integration/transport/http.rs"]),
+        ("deleted crate path", ["crates/wyrd/wyrd-retired/src/lib.rs"]),
+        ("deleted smoke submodule", ["crates/wyrd/wyrd-testing/tests/server_transport/pg_router_smoke/deleted_sub.rs"]),
+    )
+    for label, paths in fail_closed_cases:
+        _, _, f_plan, _ = plan_for(repo, paths)
+        assert_full_gate_with_sdks_and_images(f_plan, label)
+
+    # Deleted explicit test/fixture (absent on disk in root) fails closed to full gate.
+    with tempfile.TemporaryDirectory() as empty_root:
+        for deleted_path in (
+            "crates/wyrd/wyrd-testing/tests/server_registry/pg_analytics.rs",
+            "tests/fixtures/identity/dex-config.yaml",
+        ):
+            _, _, d_plan, _ = plan_for(repo, [deleted_path], root=empty_root)
+            assert_full_gate_with_sdks_and_images(d_plan, f"deleted {deleted_path}")
+
+    # Ambiguous package ownership (duplicate and nested/overlapping dirs) fails closed.
+    for desc, pkgs in (
+        (
+            "duplicate package directory",
+            [
+                {"id": "a", "name": "pkg-a", "manifest_path": f"{repo.root}/crates/dup/Cargo.toml", "dependencies": []},
+                {"id": "b", "name": "pkg-b", "manifest_path": f"{repo.root}/crates/dup/Cargo.toml", "dependencies": []},
+            ],
+        ),
+        (
+            "overlapping nested package directory",
+            [
+                {"id": "a", "name": "pkg-outer", "manifest_path": f"{repo.root}/crates/outer/Cargo.toml", "dependencies": []},
+                {"id": "b", "name": "pkg-inner", "manifest_path": f"{repo.root}/crates/outer/inner/Cargo.toml", "dependencies": []},
+            ],
+        ),
+    ):
+        ambig_meta = {
+            "workspace_root": repo.root,
+            "workspace_members": ["a", "b"],
+            "packages": pkgs,
+        }
+        target_file = (
+            "crates/dup/src/lib.rs" if "duplicate" in desc else "crates/outer/inner/src/lib.rs"
+        )
+        sel, _, a_plan, _ = plan_for(repo, [target_file], metadata=ambig_meta)
+        assert "ambiguous package ownership" in sel.full_gate_reason, sel.full_gate_reason
+        assert_full_gate_with_sdks_and_images(a_plan, desc)
+
+    # Unreadable metadata fails closed to full gate with all SDKs and images.
+    old_override = os.environ.get("WYRD_CARGO_METADATA")
+    try:
+        os.environ["WYRD_CARGO_METADATA"] = "/nonexistent/wyrd-metadata.json"
+        sel, outputs = select_ci.select(["crates/wyrd/wyrd/src/lib.rs"], repo.root)
+        assert "cannot read the workspace graph" in sel.full_gate_reason
+        u_plan, _ = select_ci.build_plan(
+            sel,
+            outputs,
+            select_ci.gate_jobs(repo.root, shards=repo.shards),
+            root=repo.root,
+            event="pull_request",
+            full_gate=True,
+            bifrost_only=False,
+            candidate=CANDIDATE,
+            run_id=42,
+            plan_attempt=1,
+            tasks=repo.tasks,
+            family_rules=repo.family_rules,
+            bifrost_inner_lanes=repo.bifrost_inner_lanes,
+            workflow_commands=repo.workflow_commands,
+        )
+        assert_full_gate_with_sdks_and_images(u_plan, "unreadable metadata")
+    finally:
+        if old_override is None:
+            os.environ.pop("WYRD_CARGO_METADATA", None)
+        else:
+            os.environ["WYRD_CARGO_METADATA"] = old_override
+
+
+if __name__ == "__main__":
+    loaded = load_repo()
+    tests: dict[str, Callable[[LoadedRepo], None]] = {
+        name: fn for name, fn in globals().items() if name.startswith("test_")
+    }
+    for name, fn in tests.items():
+        fn(loaded)
+        print(f"OK  {name}")
+    print(f"\nResults: {len(tests)} passed")

@@ -218,20 +218,39 @@ head)` before invoking `.github/scripts/select-ci.py`; every downstream job
 verifies its checkout against that candidate SHA. `.github/scripts/select-ci.py`
 produces the single effective `ci_plan` and direct Linux, SDK, and Debian image
 matrices for the candidate and event (retiring `matrix-plan`), and uploads
-`ci-plan-attempt-<N>` for reconciliation. It maps each changed file to its
-workspace package and expands it to that package's consumers via `cargo metadata`.
-A pull request runs `check`, the boundary checks, and the owning lanes of the
-affected packages. Those lanes cover the family lanes, filtered by
-`WYRD_TEST_PACKAGES`, along with codegen, the SDK platform jobs, and the Python,
-TypeScript, Bifrost, gateway, identity, and storage journeys that consume them.
-The selector writes the candidate SHAs, changed paths, reasons, and planned jobs
-to the job summary. Any global, mixed, or unknown change, or a package it cannot
-place, takes `gate`, run as one job per `gate:*` shard, and the SDK platform
-jobs then run on macOS only because the shards cover Linux. Every pull request
-that selects the Python jobs adds Python 3.14 on Ubuntu, a job pushes to `main`
-do not run. `mise run check:ci-selection` pins every route, candidate
-verification, required-job reconciliation, cloud triggers, publisher artifact
-checks, and docs deploy paths.
+`ci-plan-attempt-<N>` for reconciliation. It maps shipped files to their
+workspace package and expands normal and build dependencies transitively (plus
+direct dev-dependency consumers for tests only) via locked `cargo metadata`.
+Server image packaging (`image`, `build-rocky-bundle`, `image-rocky`) follows
+shipped `wyrd-server`/`wyrd-cli` dependencies and explicit packaging or
+image-test inputs, so a direct CLI dev-dependency edge tests `wyrd-cli` without
+triggering image builds. Bifrost-owned paths always resolve consumers before
+shortcuts: `verify:bifrost` runs alone only when it covers every resolved
+obligation (such as self-contained Bifrost tests or Bifrost design/advice
+references); shipped Bifrost libraries such as `wyrd-server-outbox` keep
+`verify:bifrost` (without duplicating `test:bifrost:gate`) alongside every
+uncovered downstream consumer, SDK check, and Debian/Rocky image job.
+
+Explicitly reviewed test-only files (`pg_analytics.rs`, `identity_ui_e2e.rs`,
+`storage_e2e.rs`, `startup_image_journey.rs`, `bifrost/scribe/write_read.rs`,
+and the five moved Bifrost `server_transport` smoke modules) and explicit shared
+fixtures (`tests/fixtures/identity/{keycloak-realm,keycloak-realm-2}.json`,
+`dex-config.yaml`, `scripts/identity/with-identity-providers.sh`,
+`docs/src/content/docs/operate/connect-github.mdx`, and
+`pre_tenant_mount_operations.txt`) route directly to their declared targets and
+consuming environments. Unclassified Rust `tests/` files, unknown files under
+`tests/`, `docker-compose.yml`, unresolved deletions, ambiguous package
+ownership, global inputs, mixed Bifrost and other Rust edits, or unreadable
+metadata fail closed to `gate` with all SDK and image jobs, run as one job per
+`gate:*` shard (with SDK platform jobs on macOS only because the shards cover
+Linux). Every pull request that selects the Python jobs adds Python 3.14 on
+Ubuntu, a job pushes to `main` do not run. The selector writes the candidate
+SHAs, changed paths, reasons, and planned jobs to the job summary.
+`mise run check:ci-selection` validates the selector's declared package sets,
+Cargo targets, required features, mise lanes, and workflow consumers against
+locked `cargo metadata`, `mise.toml`, and workflow YAML, and pins every route,
+candidate verification, required-job reconciliation, cloud triggers, publisher
+artifact checks, and docs deploy paths.
 
 `ci complete` runs `.github/scripts/verify-required-jobs.sh` (the only job with
 `actions: read`) to require successful detection, a valid plan, successful

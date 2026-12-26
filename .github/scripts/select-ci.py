@@ -35,17 +35,20 @@ import subprocess
 import sys
 import tomllib
 from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from ci_plan import CandidateRef, CiPlan, PlannedJob, SelectionSummary
+from ci_plan import WORKFLOW_ROLES, CandidateRef, CiPlan, PlannedJob, SelectionSummary
 
 # Global paths configure every lane at once.
 GLOBAL = re.compile(
-    r"^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|mise\.toml|\.github/)"
+    r"^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|mise\.toml|docker-compose\.yml|\.github/)"
 )
 # Paths that select no verification of their own.
 UNVERIFIED = re.compile(r"^(changes/|architecture/|\.agents/skills/wyrd-advise/references/|[^/]+\.md$)")
@@ -90,33 +93,25 @@ TYPESCRIPT = re.compile(
 )
 # Non-package inputs of the environment-owning journeys; package changes reach
 # them through the closure.
-STORAGE = re.compile(
-    r"^crates/wyrd/(wyrd-storage/docker/"
-    r"|wyrd-testing/tests/server_registry/storage_e2e\.rs$)"
-)
-IDENTITY = re.compile(r"^(docker-compose\.yml|tests/fixtures/identity/)")
-# Paths owned by the Bifrost capability gate. A change made only of these runs
-# verify:bifrost; Bifrost plus other Rust takes the complete gate.
+STORAGE = re.compile(r"^crates/wyrd/wyrd-storage/docker/")
+# Shipped and documentation inputs owned by the Bifrost capability gate.
+# Workspace consumers are resolved before deciding whether verify:bifrost alone
+# covers every obligation; Bifrost plus other Rust takes the complete gate.
 BIFROST_ONLY = re.compile(
     r"^(architecture/bifrost-design\.md"
     r"|\.agents/skills/wyrd-advise/references/(olap-serving|iceberg|datafusion|arrow-analytical-interop|analytical-operations-reliability)\.md"
-    r"|crates/vala/bifrost-(storage|ingest|forge|execution|oracle)/"
+    r"|crates/vala/bifrost-(storage|ingest|forge|execution|oracle)/(?!tests/)"
     r"|crates/shared/wyrd-client/src/bifrost/"
-    r"|crates/vala/vala-sql/(src/(queries|row_types)/(forge|oracle|file_list|maintenance|scribe)"
-    r"|tests/(oracle_admission|pg_(file_list|forge|maintenance|olap|oracle|stream)))"
-    r"|crates/wyrd/wyrd-testing/(src/bifrost/|tests/bifrost/)"
-    r"|crates/wyrd/wyrd-server-(outbox|bifrost)/"
+    r"|crates/vala/vala-sql/src/(queries|row_types)/(forge|oracle|file_list|maintenance|scribe)"
+    r"|crates/wyrd/wyrd-testing/src/bifrost/"
+    r"|crates/wyrd/wyrd-server-(outbox|bifrost)/(?!tests/)"
     r"|crates/wyrd/wyrd-server-analytics/src/(bifrost|query)/"
     r"|crates/wyrd/wyrd-server/src/grpc/(query|scribe_tail)\.rs"
-    r"|crates/wyrd/wyrd-testing/tests/server_transport/(pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke)\.rs"
-    r"|crates/wyrd/wyrd-mcp/(src/bifrost/|tests/bifrost/)"
+    r"|crates/wyrd/wyrd-mcp/src/bifrost/"
     r"|crates/wyrd-spec/src/vala/(api|assignment_authority|error|ids|managed_columns)\.rs"
     r"|sdks/wyrd-sdk-python/(python/wyrd/bifrost/|tests/typecheck/bifrost_contracts\.py|tests/integration/(bifrost/|test_query_bifrost\.py))"
     r"|sdks/wyrd-sdk-ts/wyrd/(tests/unit/bifrost-query\.test\.ts|tests/integration/query-bifrost\.test\.ts))"
 )
-# The Bifrost paths whose generated contracts, wyrd-spec tests, or SDK static
-# checks verify:bifrost does not run. They take the ordinary selection as well.
-BIFROST_CONTRACT = re.compile(r"^(crates/wyrd-spec/|sdks/)")
 # Trees whose every file must be owned by a workspace package.
 PACKAGE_TREES = re.compile(
     r"^(crates/|sdks/[^/]+/(src|native|native-testing)/|examples/)"
@@ -139,7 +134,6 @@ STORAGE_PACKAGES = {"wyrd-storage", "wyrd-server", "wyrd-sql"}
 # The identity journeys drive the server, the CLI, and every SDK's saved login.
 IDENTITY_PACKAGES = {
     "wyrd-auth",
-    "wyrd-auth-check",
     "wyrd-auth-issue",
     "wyrd-auth-oidc",
     "wyrd-auth-verify",
@@ -157,7 +151,6 @@ IDENTITY_PACKAGES = {
 # `test:identity:journey` without indirectly triggering the SPA identity suite.
 SPA_IDENTITY_PACKAGES = {
     "wyrd-auth",
-    "wyrd-auth-check",
     "wyrd-auth-issue",
     "wyrd-auth-oidc",
     "wyrd-auth-verify",
@@ -169,6 +162,197 @@ RUST_CLIENT_PACKAGES = {"wyrd-client", "wyrd-ai"}
 # The Rust SDK package whose story journeys test:rust-sdk:journey runs.
 RUST_SDK_JOURNEY = {"wyrd-ai"}
 EXAMPLE_PACKAGES = {"wyrd-rust-examples", "wyrd-cli"}
+# Packages referenced directly in selector rules and plan construction.
+EXPLICIT_NAMED_PACKAGES = {
+    "wyrd-cli",
+    "wyrd-server",
+    "wyrd-spec",
+    "wyrd-testing",
+    "wyrd-sdk-python",
+    "wyrd-sdk-ts",
+    "wyrd-sdk-ts-testing",
+    "wyrd-rust-examples",
+}
+
+
+@dataclass(frozen=True)
+class CargoTargetRef:
+    """Declared Cargo package target validated against locked cargo metadata."""
+
+    package: str
+    target: str
+    target_root: str
+    required_features: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExplicitRouteRule:
+    """Reviewed test-only or shared-fixture route with explicit lane ownership."""
+
+    name: str
+    kind: str  # "test" or "fixture"
+    paths: tuple[str, ...]
+    path_pattern: re.Pattern[str] | None = None
+    targets: tuple[CargoTargetRef, ...] = ()
+    lanes: tuple[str, ...] = ()
+    flags: tuple[str, ...] = ()
+    rust_packages: tuple[str, ...] = ()
+    bifrost_only: bool = False
+    rust_checks: bool = False
+
+    def matches(self, path: str) -> bool:
+        """Return whether `path` is explicitly covered by this reviewed rule."""
+        return path in self.paths or (
+            self.path_pattern is not None and self.path_pattern.match(path) is not None
+        )
+
+
+_WT = "crates/wyrd/wyrd-testing/tests"
+_IMG_FLAGS = ("package_server", "package_server_debian", "package_server_rocky")
+
+# Explicitly reviewed test-only and shared-fixture routes. Unlisted Rust test
+# paths, unknown fixtures, and ambiguous or deleted inputs fail closed to the
+# full gate rather than inheriting narrowing from a directory prefix.
+EXPLICIT_ROUTE_RULES: tuple[ExplicitRouteRule, ...] = (
+    ExplicitRouteRule(
+        "server_registry pg_analytics test",
+        "test",
+        (f"{_WT}/server_registry/pg_analytics.rs",),
+        targets=(CargoTargetRef("wyrd-testing", "server_registry", f"{_WT}/server_registry/main.rs"),),
+        lanes=("test:wyrd",),
+        rust_packages=("wyrd-testing",),
+        rust_checks=True,
+    ),
+    ExplicitRouteRule(
+        "server_platform identity_ui_e2e test",
+        "test",
+        (f"{_WT}/server_platform/identity_ui_e2e.rs",),
+        targets=(CargoTargetRef("wyrd-testing", "server_platform", f"{_WT}/server_platform/main.rs"),),
+        lanes=("test:wyrd", "test:board:ui", "test:identity:ui"),
+        flags=_IMG_FLAGS,
+        rust_packages=("wyrd-testing",),
+        rust_checks=True,
+    ),
+    ExplicitRouteRule(
+        "server_registry storage_e2e test",
+        "test",
+        (f"{_WT}/server_registry/storage_e2e.rs",),
+        targets=(
+            CargoTargetRef(
+                "wyrd-testing", "server_registry", f"{_WT}/server_registry/main.rs", ("storage-emulator",)
+            ),
+        ),
+        lanes=("test:storage:matrix",),
+        flags=("storage",),
+        rust_checks=True,
+    ),
+    ExplicitRouteRule(
+        "server_transport startup_image_journey test",
+        "test",
+        (f"{_WT}/server_transport/startup_image_journey.rs",),
+        targets=(CargoTargetRef("wyrd-testing", "server_transport", f"{_WT}/server_transport/main.rs"),),
+        flags=_IMG_FLAGS,
+        rust_checks=True,
+    ),
+    ExplicitRouteRule(
+        "bifrost scribe write_read test",
+        "test",
+        (f"{_WT}/bifrost/scribe/write_read.rs",),
+        targets=(CargoTargetRef("wyrd-testing", "scribe", f"{_WT}/bifrost/scribe/main.rs"),),
+        lanes=("verify:bifrost",),
+        bifrost_only=True,
+    ),
+    ExplicitRouteRule(
+        "bifrost server_transport smoke tests",
+        "test",
+        (
+            f"{_WT}/server_transport/pg_bifrost_bulk_load_journeys.rs",
+            f"{_WT}/server_transport/pg_grpc_ingest_smoke.rs",
+            f"{_WT}/server_transport/pg_grpc_smoke.rs",
+            f"{_WT}/server_transport/pg_merge_http_protected.rs",
+            f"{_WT}/server_transport/pg_router_smoke.rs",
+            f"{_WT}/server_transport/pg_router_smoke/forge_passes.rs",
+        ),
+        path_pattern=re.compile(
+            rf"^{_WT}/server_transport/"
+            r"(pg_bifrost_bulk_load_journeys|pg_grpc_ingest_smoke|pg_grpc_smoke"
+            r"|pg_merge_http_protected|pg_router_smoke)/.+\.rs$"
+        ),
+        targets=(CargoTargetRef("wyrd-testing", "server_transport", f"{_WT}/server_transport/main.rs"),),
+        lanes=("verify:bifrost",),
+        bifrost_only=True,
+    ),
+    ExplicitRouteRule(
+        "identity provider fixtures",
+        "fixture",
+        (
+            "tests/fixtures/identity/keycloak-realm.json",
+            "tests/fixtures/identity/keycloak-realm-2.json",
+            "tests/fixtures/identity/dex-config.yaml",
+            "scripts/identity/with-identity-providers.sh",
+        ),
+        lanes=("test:identity:journey", "test:identity:ui", "test:board:ui"),
+        flags=("identity", *_IMG_FLAGS),
+    ),
+    ExplicitRouteRule(
+        "connect-github guide fixture",
+        "fixture",
+        ("docs/src/content/docs/operate/connect-github.mdx",),
+        targets=(
+            CargoTargetRef("wyrd-cli", "cli", "crates/wyrd/wyrd-cli/tests/cli.rs"),
+            CargoTargetRef("wyrd-server", "wyrd_server", "crates/wyrd/wyrd-server/src/lib.rs"),
+        ),
+        lanes=("test:wyrd",),
+        flags=("docs",),
+        rust_packages=("wyrd-cli", "wyrd-server"),
+        rust_checks=True,
+    ),
+    ExplicitRouteRule(
+        "pre_tenant_mount_operations fixture",
+        "fixture",
+        (f"{_WT}/server_transport/pre_tenant_mount_operations.txt",),
+        targets=(CargoTargetRef("wyrd-testing", "server_transport", f"{_WT}/server_transport/main.rs"),),
+        lanes=("test:wyrd",),
+        rust_packages=("wyrd-testing",),
+        rust_checks=True,
+    ),
+)
+
+DECLARED_PACKAGE_SETS: dict[str, set[str]] = {
+    "LANGUAGE_PACKAGES": LANGUAGE_PACKAGES,
+    "BIFROST_JOURNEY": BIFROST_JOURNEY,
+    "GATEWAY_JOURNEY": GATEWAY_JOURNEY,
+    "KMS_VAULT": KMS_VAULT,
+    "STORAGE_PACKAGES": STORAGE_PACKAGES,
+    "IDENTITY_PACKAGES": IDENTITY_PACKAGES,
+    "SPA_IDENTITY_PACKAGES": SPA_IDENTITY_PACKAGES,
+    "CODEGEN_PACKAGES": CODEGEN_PACKAGES,
+    "RUST_CLIENT_PACKAGES": RUST_CLIENT_PACKAGES,
+    "RUST_SDK_JOURNEY": RUST_SDK_JOURNEY,
+    "EXAMPLE_PACKAGES": EXAMPLE_PACKAGES,
+    "EXPLICIT_NAMED_PACKAGES": EXPLICIT_NAMED_PACKAGES,
+}
+DECLARED_MISE_LANES: tuple[str, ...] = (
+    "check", "check:deps", "check:examples", "codegen:check", "docs:check", "ui:check",
+    "verify:bifrost", "test:wyrd", "test:skald", "test:vala", "test:shared",
+    "test:bifrost:gate", "test:gateway:gate", "test:kms:vault", "test:rust-sdk:journey",
+    "test:local-dev:journey", "test:examples", "test:storage:matrix",
+    "test:identity:journey", "test:identity:ui", "test:board:ui",
+    "test:identity:ui:container", "test:server:startup", "test:wyrd-sdk", "test:wyrd-client",
+    "py:format:check", "py:lints", "py:typecheck", "py:test:unit", "py:test:tensorflow",
+    "py:test:integration", "examples:python:datacard", "ts:napi:check", "ts:format:check",
+    "ts:lints", "ts:typecheck", "ts:test:unit", "ts:test:integration",
+)
+OUTPUT_FLAGS: tuple[str, ...] = (
+    "docs", "ui", "python", "typescript", "rust_client", "storage", "identity",
+    *_IMG_FLAGS,
+)
+WORKFLOW_OUTPUT_KEYS: frozenset[str] = frozenset({
+    "any", "full_gate", "full_gate_reason", "bifrost_only", "changed_packages",
+    "rust_packages", "ci_lanes", "ci_jobs", "event_name", "change_base", "change_head",
+    "tested_sha", "rust_client_matrix", "typescript_matrix", "python_matrix",
+    "image_debian_matrix", "ci_plan", *OUTPUT_FLAGS,
+})
 # Each Rust test family is a directory tree; scripts/run-family-tests.sh
 # uses the same prefixes.
 FAMILY_DIRS = (
@@ -196,10 +380,11 @@ def read_families(workspace):
 SHARD_CACHE = {"gate:checks": "clippy", "gate:typescript": "napi"}
 
 
-def gate_shards(root):
+def gate_shards(root, *, tasks=None):
     """Return each `gate:*` shard and its lanes, in mise.toml's gate order."""
-    with open(os.path.join(root, "mise.toml"), "rb") as manifest:
-        tasks = tomllib.load(manifest)["tasks"]
+    if tasks is None:
+        with open(os.path.join(root, "mise.toml"), "rb") as manifest:
+            tasks = tomllib.load(manifest)["tasks"]
     return {shard: tasks[shard]["depends"] for shard in tasks["gate"]["depends"]}
 
 
@@ -222,12 +407,13 @@ def plan_jobs(groups):
     return jobs
 
 
-def gate_jobs(root):
+def gate_jobs(root, *, shards=None):
     """Return the complete gate's ci matrix: each `gate:*` shard as one lane."""
-    return plan_jobs([(shard, shard, [shard]) for shard in gate_shards(root)])
+    resolved = gate_shards(root) if shards is None else shards
+    return plan_jobs([(shard, shard, [shard]) for shard in resolved])
 
 
-def ci_jobs(sel, outputs, root):
+def ci_jobs(sel, outputs, root, *, shards=None):
     """Return the ci matrix for a change that does not take the complete gate.
 
     Selected lanes run in parallel jobs grouped as the gate shards group them,
@@ -238,14 +424,19 @@ def ci_jobs(sel, outputs, root):
     if outputs.get("bifrost_only"):
         return plan_jobs([("verify:bifrost", "bifrost", ["verify:bifrost"])])
     lanes = list(sel.lanes)
-    if lanes:
-        lanes = ["check", "check:deps", *lanes]
-    if sel.flags.get("identity"):
+    if sel.flags.get("identity") and "test:identity:journey" not in lanes:
         lanes.append("test:identity:journey")
     if sel.flags.get("storage") and "test:storage:matrix" not in lanes:
         lanes.append("test:storage:matrix")
+    if lanes or sel.flags.get("rust_checks"):
+        lanes = [
+            "check",
+            "check:deps",
+            *[lane for lane in lanes if lane not in ("check", "check:deps")],
+        ]
+    resolved = gate_shards(root) if shards is None else shards
     groups = []
-    for shard, members in gate_shards(root).items():
+    for shard, members in resolved.items():
         chosen = [lane for lane in members if lane in lanes]
         if chosen:
             groups.append((shard, shard.removeprefix("gate:"), chosen))
@@ -254,11 +445,16 @@ def ci_jobs(sel, outputs, root):
     return plan_jobs(groups)
 
 
+class AmbiguousOwnershipError(ValueError):
+    """Raised when multiple workspace packages claim the same path."""
+
+
 def read_metadata(root):
     """Load the workspace graph without resolving registry dependencies."""
     override = os.environ.get("WYRD_CARGO_METADATA")
     if override:
-        return json.load(open(override, encoding="utf-8"))
+        with open(override, encoding="utf-8") as handle:
+            return json.load(handle)
     raw = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
         cwd=root,
@@ -280,7 +476,11 @@ class Workspace:
         self.dirs = sorted(
             (
                 (
-                    os.path.dirname(p["manifest_path"]).removeprefix(root) + "/",
+                    (
+                        os.path.dirname(p["manifest_path"]).removeprefix(root) + "/"
+                        if os.path.dirname(p["manifest_path"]) != root.rstrip("/")
+                        else ""
+                    ),
                     p["name"],
                 )
                 for p in packages
@@ -297,11 +497,23 @@ class Workspace:
                         (package["name"], dep.get("kind"))
                     )
 
-    def owner(self, path):
-        """Return the package whose directory is the longest prefix of path."""
-        return next(
-            (name for directory, name in self.dirs if path.startswith(directory)), None
-        )
+    def owner_with_dir(self, path: str) -> tuple[str | None, str | None]:
+        """Return (directory, package) owning `path`, failing closed on overlap."""
+        matches = [
+            (directory, name)
+            for directory, name in self.dirs
+            if path.startswith(directory)
+        ]
+        if len(matches) > 1:
+            owners = ", ".join(sorted(name for _, name in matches))
+            raise AmbiguousOwnershipError(
+                f"ambiguous package ownership for {path}: {owners}"
+            )
+        return matches[0] if matches else (None, None)
+
+    def owner(self, path: str) -> str | None:
+        """Return the sole workspace package owning `path`, or None."""
+        return self.owner_with_dir(path)[1]
 
     def closure(self, changed):
         """Return {package: reason} for the changed packages and their consumers.
@@ -352,7 +564,13 @@ class Selection:
             self.notes.append(f"full gate: {reason}")
 
 
-def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
+def select(
+    paths: list[str],
+    root: str,
+    *,
+    metadata: dict[str, Any] | None = None,
+    workspace: Workspace | None = None,
+) -> tuple[Selection, dict[str, str]]:
     """Classify paths and return (selection, outputs)."""
     sel = Selection()
     outputs = {"changed_packages": "", "rust_packages": ""}
@@ -362,15 +580,15 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
     for path in paths:
         if GLOBAL.match(path):
             sel.full_gate(f"global input {path}")
-    bifrost = [p for p in paths if BIFROST_ONLY.match(p)]
-    bifrost_gate = bool(bifrost) and len(bifrost) == len(paths)
-    contracts = [p for p in bifrost if BIFROST_CONTRACT.match(p)]
-    bifrost_only = bifrost_gate and not contracts
 
     try:
-        workspace = Workspace(read_metadata(root))
-        families = read_families(workspace)
-        by_family = {}
+        resolved_workspace = (
+            workspace
+            if workspace is not None
+            else Workspace(read_metadata(root) if metadata is None else metadata)
+        )
+        families = read_families(resolved_workspace)
+        by_family: dict[str, list[str]] = {}
         for pkg, family in sorted(families.items()):
             by_family.setdefault(family, []).append(pkg)
         sel.family_packages = {family: tuple(pkgs) for family, pkgs in by_family.items()}
@@ -378,13 +596,65 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
         sel.full_gate(f"cannot read the workspace graph: {error}")
         return sel, outputs
 
-    changed = {}
+    closure_changed: dict[str, str] = {}
+    changed_packages: set[str] = set()
+    direct_rust_packages: set[str] = set()
+    bifrost_paths: list[str] = []
+    other_rust_paths: list[str] = []
+
     for path in paths:
-        package = None if UI.match(path) else workspace.owner(path)
-        if package:
-            changed.setdefault(package, path)
-            if not BIFROST_ONLY.match(path) and bifrost:
-                sel.full_gate(f"mixed Bifrost ({bifrost[0]}) and other Rust ({path})")
+        matched_rules = [rule for rule in EXPLICIT_ROUTE_RULES if rule.matches(path)]
+        if len(matched_rules) > 1:
+            names = ", ".join(rule.name for rule in matched_rules)
+            sel.full_gate(f"ambiguous explicit route for {path}: {names}")
+            continue
+        if len(matched_rules) == 1:
+            rule = matched_rules[0]
+            if not (Path(root) / path).is_file():
+                sel.full_gate(
+                    f"deleted {rule.kind} input {path} cannot narrow without proven ownership"
+                )
+                continue
+            for lane in rule.lanes:
+                sel.lane(lane, f"{rule.name} ({path})")
+            for flag in rule.flags:
+                sel.flag(flag, f"{rule.name} ({path})")
+            if rule.rust_checks:
+                sel.flag("rust_checks", f"{rule.name} ({path})")
+            direct_rust_packages.update(rule.rust_packages)
+            if rule.kind == "test":
+                for target_ref in rule.targets:
+                    changed_packages.add(target_ref.package)
+            if rule.bifrost_only:
+                bifrost_paths.append(path)
+            elif rule.kind == "test":
+                other_rust_paths.append(path)
+            continue
+
+        if UI.match(path):
+            pkg_dir, package = None, None
+        else:
+            try:
+                pkg_dir, package = resolved_workspace.owner_with_dir(path)
+            except AmbiguousOwnershipError as error:
+                sel.full_gate(str(error))
+                continue
+
+        if package is not None:
+            rel_in_pkg = path.removeprefix(pkg_dir or "")
+            if rel_in_pkg.startswith("tests/") and not (
+                PYTHON.match(path) or TYPESCRIPT.match(path)
+            ):
+                sel.full_gate(f"unclassified test path {path}")
+                continue
+            closure_changed.setdefault(package, path)
+            changed_packages.add(package)
+            if BIFROST_ONLY.match(path):
+                bifrost_paths.append(path)
+            else:
+                other_rust_paths.append(path)
+        elif BIFROST_ONLY.match(path):
+            bifrost_paths.append(path)
         elif PACKAGE_TREES.match(path) and not UI.match(path):
             sel.full_gate(f"{path} is not owned by a workspace package")
         elif not (
@@ -400,10 +670,13 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
             or PYTHON.match(path)
             or TYPESCRIPT.match(path)
             or STORAGE.match(path)
-            or IDENTITY.match(path)
-            or BIFROST_ONLY.match(path)
         ):
             sel.full_gate(f"unclassified path {path}")
+
+    if bifrost_paths and other_rust_paths:
+        sel.full_gate(
+            f"mixed Bifrost ({bifrost_paths[0]}) and other Rust ({other_rust_paths[0]})"
+        )
 
     for path in paths:
         if DOCS.match(path):
@@ -431,8 +704,9 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
             sel.flag("package_server_debian", f"contract generator input {path}")
             sel.flag("package_server_rocky", f"contract generator input {path}")
         if BUNDLE_SCRIPTS.match(path):
-            changed.setdefault("wyrd-cli", path)
-            changed.setdefault("wyrd-server", path)
+            closure_changed.setdefault("wyrd-cli", path)
+            closure_changed.setdefault("wyrd-server", path)
+            changed_packages.update(("wyrd-cli", "wyrd-server"))
             sel.lane("test:wyrd", f"server bundle script {path}")
             sel.lane("test:local-dev:journey", f"server bundle script {path}")
             sel.flag("package_server", f"server bundle script {path}")
@@ -451,26 +725,18 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
         if STORAGE.match(path):
             sel.flag("storage", f"storage journey input {path}")
             sel.lane("test:storage:matrix", f"storage journey input {path}")
-        if IDENTITY.match(path):
-            sel.flag("identity", f"identity environment input {path}")
-            sel.lane("test:identity:ui", f"identity environment input {path}")
 
-    if bifrost_only:
-        sel.notes.append(
-            "bifrost_only: every path is owned by the Bifrost capability gate"
-        )
-        outputs["bifrost_only"] = "true"
-        outputs["changed_packages"] = " ".join(sorted(changed))
-        return sel, outputs
-
-    affected, shipped = workspace.closure(changed)
-    outputs["changed_packages"] = " ".join(sorted(changed))
-    outputs["rust_packages"] = " ".join(sorted(affected))
+    affected, shipped = resolved_workspace.closure(closure_changed)
+    all_rust_packages = set(affected) | direct_rust_packages
+    outputs["changed_packages"] = " ".join(sorted(changed_packages | set(closure_changed)))
+    outputs["rust_packages"] = " ".join(sorted(all_rust_packages))
     for package, reason in sorted(affected.items()):
         sel.notes.append(
             f"package {package}: {reason}"
-            + (f" ({changed[package]})" if package in changed else "")
+            + (f" ({closure_changed[package]})" if package in closure_changed else "")
         )
+    for package in sorted(direct_rust_packages - set(affected)):
+        sel.notes.append(f"package {package}: explicit test/fixture owner")
 
     for package in sorted(affected):
         family = families.get(package)
@@ -510,12 +776,13 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
         sel.lane("test:identity:ui", "SPA browser contracts derive from wyrd-spec")
     if "wyrd-cli" in affected:
         sel.lane("test:local-dev:journey", "wyrd-cli owns local-dev and installer flows")
+    if "wyrd-cli" in shipped:
         sel.flag("package_server", "wyrd-cli owns server bundle verification")
         sel.flag("package_server_debian", "wyrd-cli owns server bundle verification")
         sel.flag("package_server_rocky", "wyrd-cli owns server bundle verification")
-    if bifrost_gate:
-        # Its journeys include every test:bifrost:gate test.
-        sel.lane("verify:bifrost", f"Bifrost contract input {contracts[0]}")
+    if bifrost_paths:
+        # verify:bifrost covers every test:bifrost:gate journey, so never duplicate it.
+        sel.lane("verify:bifrost", f"Bifrost input {bifrost_paths[0]}")
     elif hits := sorted(affected.keys() & BIFROST_JOURNEY):
         sel.lane("test:bifrost:gate", f"Bifrost journeys exercise {hits[0]}")
     if hits := sorted(affected.keys() & GATEWAY_JOURNEY):
@@ -541,7 +808,113 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
         sel.flag("package_server", "the server binary is affected")
         sel.flag("package_server_debian", "the server binary is affected")
         sel.flag("package_server_rocky", "the server binary is affected")
+
+    if (
+        bifrost_paths
+        and not sel.full_gate_reason
+        and not closure_changed
+        and not sel.flags
+        and sel.lanes == ["verify:bifrost"]
+    ):
+        sel.notes.append(
+            "bifrost_only: verify:bifrost covers every obligation for this change"
+        )
+        outputs["bifrost_only"] = "true"
     return sel, outputs
+
+
+def validate_declarations(
+    metadata: Mapping[str, Any],
+    tasks: Mapping[str, Any],
+    workflows: Mapping[str, Mapping[str, Any]],
+    root: str | Path,
+    *,
+    package_sets: Mapping[str, set[str]] = DECLARED_PACKAGE_SETS,
+    explicit_rules: Sequence[ExplicitRouteRule] = EXPLICIT_ROUTE_RULES,
+    declared_lanes: Sequence[str] = DECLARED_MISE_LANES,
+    output_keys: frozenset[str] = WORKFLOW_OUTPUT_KEYS,
+    workflow_roles: Sequence[str] = WORKFLOW_ROLES,
+) -> list[str]:
+    """Validate selector-owned package sets, Cargo targets, features, lanes, and workflows."""
+    errors: list[str] = []
+    repo_root = Path(root)
+    ws_root = str(metadata["workspace_root"]).rstrip("/") + "/"
+    members = set(metadata["workspace_members"])
+    packages = {pkg["name"]: pkg for pkg in metadata["packages"] if pkg["id"] in members}
+
+    for set_name, pkg_names in package_sets.items():
+        for pkg_name in sorted(pkg_names):
+            if pkg_name not in packages:
+                errors.append(f"stale or unknown workspace package '{pkg_name}' in {set_name}")
+
+    for rule in explicit_rules:
+        for rel_path in rule.paths:
+            if not (repo_root / rel_path).is_file():
+                errors.append(f"explicit route '{rule.name}' references missing path '{rel_path}'")
+        for pkg_name in rule.rust_packages:
+            if pkg_name not in packages:
+                errors.append(f"explicit route '{rule.name}' references unknown package '{pkg_name}'")
+        for lane in rule.lanes:
+            if lane not in tasks:
+                errors.append(f"explicit route '{rule.name}' references unresolved mise lane '{lane}'")
+        for tref in rule.targets:
+            pkg = packages.get(tref.package)
+            if pkg is None:
+                errors.append(f"explicit route '{rule.name}' target '{tref.target}' references unknown package '{tref.package}'")
+                continue
+            pkg_targets = {t["name"]: str(t["src_path"]).removeprefix(ws_root) for t in pkg.get("targets", ())}
+            if tref.target not in pkg_targets:
+                errors.append(f"explicit route '{rule.name}' references missing Cargo target '{tref.package}::{tref.target}'")
+            elif pkg_targets[tref.target] != tref.target_root:
+                errors.append(
+                    f"explicit route '{rule.name}' target '{tref.package}::{tref.target}' root mismatch: "
+                    f"declared '{tref.target_root}', metadata has '{pkg_targets[tref.target]}'"
+                )
+            if not (repo_root / tref.target_root).is_file():
+                errors.append(f"explicit route '{rule.name}' target root '{tref.target_root}' does not exist")
+            for feat in tref.required_features:
+                if feat not in pkg.get("features", {}):
+                    errors.append(f"explicit route '{rule.name}' requires unavailable feature '{feat}' on '{tref.package}'")
+
+    for lane in declared_lanes:
+        if lane not in tasks:
+            errors.append(f"unresolved mise lane '{lane}' declared by selector")
+    if "gate" not in tasks:
+        errors.append("unresolved mise task 'gate'")
+    else:
+        for shard in tasks["gate"].get("depends", ()):
+            if shard not in tasks:
+                errors.append(f"unresolved gate shard '{shard}' in mise.toml")
+
+    lints_wf = workflows.get("lints-test.yml")
+    if not isinstance(lints_wf, Mapping) or "jobs" not in lints_wf:
+        errors.append("workflow consumer 'lints-test.yml' is missing or has no jobs")
+    else:
+        jobs = lints_wf["jobs"]
+        for role in workflow_roles:
+            if role not in jobs:
+                errors.append(f"workflow consumer 'lints-test.yml' is missing planned role job '{role}'")
+        changes_outputs = jobs.get("changes", {}).get("outputs") or {}
+        for out_key in sorted(changes_outputs):
+            if out_key not in output_keys:
+                errors.append(f"workflow 'lints-test.yml' declares changes output '{out_key}' not emitted by select-ci.py")
+        for ref in sorted(set(re.findall(r"needs\.changes\.outputs\.([A-Za-z0-9_]+)", json.dumps(jobs)))):
+            if ref not in changes_outputs:
+                errors.append(f"workflow 'lints-test.yml' references undeclared changes output '{ref}'")
+            if ref not in output_keys:
+                errors.append(f"workflow 'lints-test.yml' consumes output '{ref}' not emitted by select-ci.py")
+
+    nightly_wf = workflows.get("nightly.yml")
+    if not isinstance(nightly_wf, Mapping) or "jobs" not in nightly_wf:
+        errors.append("workflow consumer 'nightly.yml' is missing or has no jobs")
+    else:
+        nightly_text = json.dumps(nightly_wf["jobs"])
+        if "select-ci.py --gate" not in nightly_text:
+            errors.append("workflow 'nightly.yml' does not invoke 'select-ci.py --gate'")
+        if "outputs.ci_jobs" not in nightly_text:
+            errors.append("workflow 'nightly.yml' does not consume 'ci_jobs' output")
+
+    return errors
 
 
 def sdk_matrices(
@@ -1388,6 +1761,10 @@ def build_plan(
     candidate: dict[str, str],
     run_id: int | None,
     plan_attempt: int,
+    tasks: dict[str, dict] | None = None,
+    family_rules: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] | None = None,
+    bifrost_inner_lanes: list[str] | None = None,
+    workflow_commands: dict[str, list[str]] | None = None,
 ) -> tuple[CiPlan, dict[str, list]]:
     """Build the single effective CI plan and direct workflow matrices."""
     sdks = sdk_matrices(
@@ -1414,10 +1791,18 @@ def build_plan(
     )
     effective_rust_set = set(rust_packages)
 
-    tasks = _load_mise_tasks(root)
-    family_rules = _load_family_rules(root)
-    bifrost_inner_lanes = _load_bifrost_inner_lanes(root)
-    workflow_commands = _load_workflow_job_commands(root)
+    tasks = _load_mise_tasks(root) if tasks is None else tasks
+    family_rules = _load_family_rules(root) if family_rules is None else family_rules
+    bifrost_inner_lanes = (
+        _load_bifrost_inner_lanes(root)
+        if bifrost_inner_lanes is None
+        else bifrost_inner_lanes
+    )
+    workflow_commands = (
+        _load_workflow_job_commands(root)
+        if workflow_commands is None
+        else workflow_commands
+    )
 
     def _lane_meta(
         lanes: list[str], *, role: str | None = None
@@ -1686,18 +2071,7 @@ def main():
         plan_path.parent.mkdir(parents=True, exist_ok=True)
         plan_path.write_text(plan_json + "\n", encoding="utf-8")
 
-    flags = [
-        "docs",
-        "ui",
-        "python",
-        "typescript",
-        "rust_client",
-        "storage",
-        "identity",
-        "package_server",
-        "package_server_debian",
-        "package_server_rocky",
-    ]
+    flags = OUTPUT_FLAGS
     result = {
         "any": str(bool(paths)).lower(),
         "full_gate": str(full_gate).lower(),

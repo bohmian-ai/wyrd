@@ -86,13 +86,7 @@ impl GatewayCost {
     /// Never for amounts built by this module, like [`Self::to_decimal`].
     #[must_use]
     pub fn to_invoice_decimal(&self, currency: &CurrencyCode) -> Decimal {
-        // ISO 4217 currencies whose smallest unit is not a hundredth.
-        let digits = match currency.as_str() {
-            "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF"
-            | "UGX" | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
-            "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
-            _ => 2,
-        };
+        let digits = i64::from(currency.minor_digits());
         Self(self.0.with_scale_round(digits, RoundingMode::HalfUp)).to_decimal()
     }
 

@@ -393,11 +393,19 @@ fn inclusion_excludes_bookkeeping_and_keeps_sources_closed() {
         .expect("generated evidence is tenant intake");
     assert_eq!(evidence.entries[0].source, UsageSource::Verification);
     assert_eq!(evidence.entries[0].bytes, 3, "managed run_id counts zero");
-    assert_eq!(
-        metered(TableRef::new(BifrostNamespace::Audit, "usage_hourly")),
-        None,
-        "metering never meters its own output"
-    );
+    for table in [
+        "usage_hourly",
+        "storage_hourly",
+        "audit_log",
+        "query_profiles",
+        "destination_tests",
+    ] {
+        assert_eq!(
+            metered(TableRef::new(BifrostNamespace::Audit, table)),
+            None,
+            "{table} is Wyrd's own record, not tenant ingress"
+        );
+    }
     assert_eq!(
         meter_rows(
             DataTenantId::SYSTEM_OWNER,
@@ -416,7 +424,6 @@ fn inclusion_excludes_bookkeeping_and_keeps_sources_closed() {
         (BifrostNamespace::Gateway, UsageSource::Gateway),
         (BifrostNamespace::Datasets, UsageSource::CustomData),
         (BifrostNamespace::Storage, UsageSource::OtherManaged),
-        (BifrostNamespace::Audit, UsageSource::OtherManaged),
         (BifrostNamespace::Rum, UsageSource::OtherManaged),
     ];
     for (namespace, source) in cases {
@@ -427,15 +434,16 @@ fn inclusion_excludes_bookkeeping_and_keeps_sources_closed() {
     }
 }
 
-/// Every namespace a tenant can write meters under a closed source: a new
-/// namespace must name its category in `usage_source`'s exhaustive match, so
-/// none is silently dropped.
+/// Every namespace but Wyrd's own `bifrost.system` meters under a closed
+/// source: a new namespace must name its category in `usage_source`'s
+/// exhaustive match, so none is silently dropped.
 #[test]
 fn every_namespace_meters_under_a_closed_source() {
     for namespace in BifrostNamespace::ALL {
         let source = usage_source(tenant(), &TableRef::new(namespace, "any_table"));
-        assert!(
+        assert_eq!(
             source.is_some_and(|source| UsageSource::ALL.contains(&source)),
+            namespace != BifrostNamespace::Audit,
             "{namespace:?} must meter under a closed source"
         );
     }

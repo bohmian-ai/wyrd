@@ -50,10 +50,10 @@ use wyrd_spec::ids::{SubscriptionOperationId, TenantPolicyRevisionId};
 use wyrd_spec::subscription::{
     AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityPortal,
     AuthorityPortalRequest, AuthorityReceipt, AuthorityRequest, BillingPortalResponse,
-    BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse, CycleDelinquency,
-    CycleUsage, DelinquencyStage, NOTICE_SIGNATURE_HEADER, PendingSubscription,
-    SubscriptionCatalog, SubscriptionChange, SubscriptionCheckout, SubscriptionNotice,
-    SubscriptionPlan, SubscriptionStatus,
+    BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse, CycleCorrection,
+    CycleDelinquency, CycleUsage, DelinquencyStage, IssuedLine, NOTICE_SIGNATURE_HEADER,
+    PendingSubscription, SubscriptionCatalog, SubscriptionChange, SubscriptionCheckout,
+    SubscriptionNotice, SubscriptionPlan, SubscriptionStatus,
 };
 use wyrd_sql::queries::auth::contacts::billing_contacts;
 use wyrd_sql::queries::subscriptions::{
@@ -196,15 +196,16 @@ impl Subscriptions {
     }
 
     /// Calls the authority about one operation and returns its canonical
-    /// record, checked against the terms Wyrd pinned.
+    /// record, checked against the terms Wyrd pinned. Those lock an upgrade's
+    /// price only until its quote expires, so a payment from then on breaks them.
     ///
     /// `submit` carries the terms to charge; without it the record is read.
     /// Callers hold no open transaction.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the authority cannot be reached,
-    /// refuses the call, or answers with a record that is not this
-    /// operation's, which is never applied.
+    /// refuses the call, or answers with a record that breaks this
+    /// operation's terms, which is never applied.
     async fn canonical(
         &self,
         row: &SubscriptionOperationRow,
@@ -212,11 +213,16 @@ impl Subscriptions {
     ) -> Result<AuthorityOperation, WyrdError> {
         let path = format!("/v1/subscription-operations/{}", row.operation_id);
         let record: AuthorityOperation = self.call(&path, submit).await?;
-        if record.operation_id.as_uuid() != row.operation_id
+        let terms = row.quoted();
+        let late = terms.change == SubscriptionChange::Upgrade
+            && matches!(record.outcome, AuthorityOutcome::Confirmed { confirmed_at }
+                if terms.expires_at.is_some_and(|deadline| confirmed_at >= deadline));
+        if late
+            || record.operation_id.as_uuid() != row.operation_id
             || record.tenant_id.as_uuid() != row.data_tenant_id
             || record.catalog_revision != row.catalog_revision
             || record.plan != row.plan.0
-            || record.amount_due != row.quoted().amount_due
+            || record.amount_due != terms.amount_due
         {
             tracing::error!(
                 operation_id = %row.operation_id,
@@ -565,7 +571,8 @@ impl Subscriptions {
                         {
                             invoice.receipt = Some(receipt.clone());
                         }
-                        for credit in fresh.credits.iter_mut().filter(|c| c.credit_id == *id) {
+                        let credits = fresh.credits.iter_mut().map(|c| &mut c.credit);
+                        for credit in credits.filter(|credit| credit.credit_id == *id) {
                             credit.receipt = Some(receipt.clone());
                         }
                     }
@@ -747,13 +754,15 @@ impl Subscriptions {
                 let document = AuthorityInvoice {
                     tenant_id: tenant,
                     currency: invoice.currency.clone(),
-                    lines: invoice.lines.clone(),
+                    lines: invoice.lines.iter().map(IssuedLine::view).collect(),
                     subtotal: invoice.subtotal.clone(),
                 };
                 let path = format!("/v1/invoices/{id}");
                 self.deliver(&path, &document, (id, tenant, &invoice.subtotal))
                     .await
-            } else if let Some(credit) = cycle.credits.iter().find(|c| c.credit_id == id) {
+            } else if let Some(CycleCorrection { credit, .. }) =
+                cycle.credits.iter().find(|c| c.credit.credit_id == id)
+            {
                 let document = AuthorityCredit {
                     tenant_id: tenant,
                     invoice_id: invoice.invoice_id,
@@ -928,12 +937,15 @@ async fn read_subscription(
         quoted_at: row.read_at,
         offers: cycles::offers(catalog, &row)?,
         term: cycles::term(&row)?,
-        invoice: invoiced.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.0.clone())),
-        credits: invoiced.map_or_else(Vec::new, |cycle| cycle.credits.0.clone()),
+        invoice: invoiced.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.view())),
+        credits: invoiced
+            .iter()
+            .flat_map(|cycle| cycle.credits.iter().map(|c| c.credit.clone()))
+            .collect(),
         // Once the next invoice carries it, its line shows it instead.
         undercharge: previous
             .filter(|_| row.cycle().is_some_and(|cycle| cycle.invoice.is_none()))
-            .and_then(|cycle| cycle.undercharge.as_ref().map(|short| short.0.clone())),
+            .and_then(cycles::undercharge),
         delinquency: cycles::delinquency(&row),
         limits: cycles::limits(&row, None),
         members: u32::try_from(row.members).unwrap_or(u32::MAX),

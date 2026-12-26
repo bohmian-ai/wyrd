@@ -727,13 +727,14 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     let checkout = checkout.to_owned();
     let again = started((code_, body));
     let charged = simulator.charges();
+    // Out from here on, so Wyrd cannot learn of the expiry the page shows.
+    simulator.set_outage(true);
     simulator.set_now(deadline);
     assert_eq!(at_checkout(&checkout, "confirm").await, 410);
     assert_eq!(simulator.charges(), charged);
     // Had it been paid a minute earlier instead, with the notice lost and the
     // provider out until the review began.
     simulator.set_now(deadline - TimeDelta::minutes(1));
-    simulator.set_outage(true);
     assert_eq!(at_checkout(&checkout, "delay").await, 303);
     assert_eq!(simulator.charges().len(), charged.len() + 1);
 

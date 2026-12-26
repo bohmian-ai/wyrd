@@ -160,7 +160,8 @@ async fn project_until(server: &WyrdTestServer, usage: &Usage, expected: u64) ->
 /// second projection pass add nothing, stored files are reported apart and
 /// never as standalone object storage, the read is tenant-isolated, a member
 /// holding only `usage:read` reads the summary but no raw usage or inventory
-/// table, and a caller without `usage:read` is refused.
+/// table, and a caller without `usage:read` is refused. The audit history all
+/// those reads and refusals left for the tenant is never metered.
 ///
 /// # Panics
 /// Panics when a total, isolation, or refusal differs from the story.
@@ -317,6 +318,26 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         .await
         .expect_err("an over-long hourly range is refused");
     assert_eq!(invalid.code(), "WYRD_SPEC_400_VALIDATION");
+
+    server.flush_bifrost().await.expect("audit rows publish");
+    let audited: Vec<serde_json::Value> = wyrd_client::Bifrost::query_only(&client)
+        .sql_as(
+            "SELECT operation FROM bifrost.system.audit_log WHERE operation = 'usage.read'",
+            &[],
+        )
+        .await
+        .expect("the tenant reads its audit history");
+    assert!(
+        !audited.is_empty(),
+        "the tenant's reads were audited and published"
+    );
+    server.project_usage().await.expect("usage projects");
+    let report = read(&usage).await;
+    assert_eq!(
+        report.total_bytes, BYTES,
+        "only the rows the tenant sent are its ingress: {:?}",
+        report.totals
+    );
 
     server.shutdown().await.expect("the pod stops");
 }
@@ -1072,7 +1093,8 @@ async fn ambiguous_publication(restart: bool) {
 ///
 /// Three publications of rows accepted in earlier hours arrive one after the
 /// other, as after a stalled projector or a recovered pod: two in hours of
-/// yesterday and one in the last hour of the day before. Each adds to its
+/// yesterday, one in the last hour of the day before and one before the range
+/// read. Each adds to its
 /// original hour, none lands in the hour it was recorded, and the daily read
 /// combines yesterday's two hours into one bucket. The executed ingress and
 /// storage sums open only the published partition files of the days their
@@ -1105,10 +1127,12 @@ async fn late_summaries_update_their_original_hours_and_days() {
         .await
         .expect("storage history starts before the range");
     let direct = emitter(&server);
+    // The last one is outside every range too, for the same reason.
     for (at, bytes) in [
         (yesterday + hour(3), 40_u64),
         (yesterday + hour(20), 2),
         (before + hour(23), 5),
+        (before - hour(1), 9),
     ] {
         let summary = UsageSummary {
             meter_version: USAGE_METER_VERSION,

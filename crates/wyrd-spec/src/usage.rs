@@ -74,8 +74,8 @@ pub enum UsageSource {
     Gateway,
     /// Rows of tenant-defined Bifrost tables.
     CustomData,
-    /// Any other managed data Wyrd retains for the tenant, such as audit
-    /// history.
+    /// Any other managed data Wyrd retains for the tenant, such as browser
+    /// events. Wyrd's own audit and diagnostic records count nowhere.
     OtherManaged,
 }
 

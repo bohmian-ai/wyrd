@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::accounting::Decimal;
 use crate::gateway::CurrencyCode;
 use crate::ids::{DataTenantId, SubscriptionOperationId, TenantPolicyRevisionId};
-use crate::tenant_policy::{TenantPolicyError, TenantResourcePolicyV1, UsagePricing};
+use crate::tenant_policy::{ByteRate, TenantPolicyError, TenantResourcePolicyV1, UsagePricing};
 use crate::vala::expiration::ExpirationHorizon;
 
 /// Longest accepted plan name, label or catalog revision, in bytes.
@@ -50,8 +50,8 @@ impl SubscriptionPlan {
     /// # Errors
     /// Returns [`TenantPolicyError`] naming the first offending field: a name
     /// that is not 1 to 64 lowercase letters, digits and hyphens, an empty or
-    /// overlong label, a base fee or excess rate on the wrong side of zero, no
-    /// included ingress, invalid limits, or per-table retention, which a plan
+    /// overlong label, a base fee or excess rate on the wrong side of zero, a
+    /// base fee finer than the currency's smallest unit, no included ingress, invalid limits, or per-table retention, which a plan
     /// does not enforce.
     pub fn validate(&self, paid: bool) -> Result<(), TenantPolicyError> {
         if self.name.is_empty()
@@ -73,6 +73,15 @@ impl SubscriptionPlan {
             return Err(TenantPolicyError::new(
                 "pricing.base_fee",
                 "a paid plan has a positive monthly price and the free plan has none",
+            ));
+        }
+        // Charged as it is stated, so it must be an amount that can be paid.
+        if self.pricing.base_fee.fraction_digits()
+            > usize::from(self.pricing.currency.minor_digits())
+        {
+            return Err(TenantPolicyError::new(
+                "pricing.base_fee",
+                "must be a whole number of the currency's smallest unit",
             ));
         }
         let Some(ingress) = &self.pricing.bifrost_ingress else {
@@ -273,7 +282,8 @@ pub struct SubscriptionStatus {
 pub enum SubscriptionChange {
     /// The first paid cycle: full price and full allowance from payment.
     Start,
-    /// A dearer plan for the rest of the cycle, from payment.
+    /// A dearer plan for the rest of the cycle, from payment, at the price and
+    /// grant its quote locked.
     Upgrade,
     /// A cheaper paid plan from the end of the cycle.
     Downgrade,
@@ -517,6 +527,133 @@ pub struct CycleUndercharge {
     /// When administrators could first see it: always before the running cycle
     /// ends, so at least a day before the invoice that adds it.
     pub noticed_at: DateTime<Utc>,
+}
+
+/// An invoice as its cycle stores it; [`Self::view`] is what administrators see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuedInvoice {
+    /// [`CycleInvoice::invoice_id`].
+    pub invoice_id: Uuid,
+    /// [`CycleInvoice::issued_at`].
+    pub issued_at: DateTime<Utc>,
+    /// [`CycleInvoice::currency`].
+    pub currency: CurrencyCode,
+    /// [`CycleInvoice::lines`].
+    pub lines: Vec<IssuedLine>,
+    /// [`CycleInvoice::subtotal`].
+    pub subtotal: Decimal,
+    /// [`CycleInvoice::excess_withheld`].
+    pub excess_withheld: bool,
+    /// [`CycleInvoice::receipt`].
+    pub receipt: Option<BillingReceipt>,
+}
+
+impl IssuedInvoice {
+    /// The invoice as administrators see it.
+    #[must_use]
+    pub fn view(&self) -> CycleInvoice {
+        CycleInvoice {
+            invoice_id: self.invoice_id,
+            issued_at: self.issued_at,
+            currency: self.currency.clone(),
+            lines: self.lines.iter().map(IssuedLine::view).collect(),
+            subtotal: self.subtotal.clone(),
+            excess_withheld: self.excess_withheld,
+            receipt: self.receipt.clone(),
+        }
+    }
+}
+
+/// What identifies one charge, however often it is measured again and whatever
+/// plans are called or cost later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssuedCharge {
+    /// The new cycle's monthly price.
+    Renewal,
+    /// The closed cycle's excess at this rate.
+    Excess(ByteRate),
+    /// A shortfall of the invoice before.
+    PriorPeriod,
+}
+
+impl IssuedCharge {
+    /// The kind administrators see.
+    #[must_use]
+    pub const fn kind(&self) -> InvoiceLineKind {
+        match self {
+            Self::Renewal => InvoiceLineKind::Renewal,
+            Self::Excess(_) => InvoiceLineKind::Excess,
+            Self::PriorPeriod => InvoiceLineKind::PriorPeriod,
+        }
+    }
+}
+
+/// One invoice line as its cycle stores it; [`Self::view`] is what
+/// administrators see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuedLine {
+    /// What it charges for, from which [`InvoiceLine::kind`] follows.
+    pub charge: IssuedCharge,
+    /// [`InvoiceLine::from`].
+    pub from: DateTime<Utc>,
+    /// [`InvoiceLine::to`].
+    pub to: DateTime<Utc>,
+    /// [`InvoiceLine::plans`].
+    pub plans: Vec<String>,
+    /// [`InvoiceLine::bytes`].
+    pub bytes: Option<u64>,
+    /// [`InvoiceLine::amount`].
+    pub amount: Decimal,
+}
+
+impl IssuedLine {
+    /// The line as administrators see it.
+    #[must_use]
+    pub fn view(&self) -> InvoiceLine {
+        InvoiceLine {
+            kind: self.charge.kind(),
+            from: self.from,
+            to: self.to,
+            plans: self.plans.clone(),
+            bytes: self.bytes,
+            amount: self.amount.clone(),
+        }
+    }
+}
+
+/// A credit as its cycle stores it: with the one invoice line it reduces, so
+/// that no later credit returns the same charge again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CycleCorrection {
+    /// Position of that line in the cycle's invoice, whose lines never change.
+    pub line: usize,
+    /// The credit as administrators see it.
+    pub credit: CycleCredit,
+}
+
+/// A shortfall as its cycle stores it: each undercharged charge on its own, so
+/// that an overcharge of another one never hides or replaces it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CycleShortfall {
+    /// When administrators could first see it.
+    pub noticed_at: DateTime<Utc>,
+    /// What the invoice left out, never empty.
+    pub charges: Vec<ShortCharge>,
+}
+
+/// One charge an invoice left out, in whole or in part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShortCharge {
+    /// What it is for.
+    pub charge: IssuedCharge,
+    /// Amount left out, before tax.
+    pub amount: Decimal,
 }
 
 /// How far an unpaid renewal has gone.
@@ -832,7 +969,8 @@ pub struct AuthorityOperation {
 pub enum AuthorityOutcome {
     /// Not paid yet.
     Pending,
-    /// Paid; the term starts at `confirmed_at`.
+    /// Paid; the change starts at `confirmed_at`, which for an upgrade must be
+    /// before its `expires_at`.
     Confirmed {
         /// When payment succeeded.
         confirmed_at: DateTime<Utc>,
@@ -1038,7 +1176,7 @@ mod tests {
         catalog(|_| {})
             .validate()
             .expect("the base catalog is valid");
-        let defects: [(&str, Change); 10] = [
+        let defects: [(&str, Change); 12] = [
             ("revision", |c| c["revision"] = json!(" ")),
             ("plans", |c| c["plans"] = json!([])),
             ("plans[0].name", |c| c["plans"][0]["name"] = json!("Team!")),
@@ -1048,6 +1186,14 @@ mod tests {
             }),
             ("plans[0].pricing.base_fee", |c| {
                 c["plans"][0]["pricing"]["base_fee"] = json!("0");
+            }),
+            ("plans[0].pricing.base_fee", |c| {
+                c["plans"][0]["pricing"]["base_fee"] = json!("15.005");
+            }),
+            ("plans[0].pricing.base_fee", |c| {
+                c["free"]["pricing"]["currency"] = json!("JPY");
+                c["plans"][0]["pricing"]["currency"] = json!("JPY");
+                c["plans"][0]["pricing"]["base_fee"] = json!("1500.5");
             }),
             ("plans[0].pricing.bifrost_ingress", |c| {
                 c["plans"][0]["pricing"]["bifrost_ingress"] = json!(null);

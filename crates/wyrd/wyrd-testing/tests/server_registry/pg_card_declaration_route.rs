@@ -7122,10 +7122,9 @@ async fn deleted_objects_survive_completion_replay() {
             .as_array()
             .expect("totals list")
             .iter()
-            .filter(|total| total["source"] != "other_managed")
             .all(|total| total["bytes"] == 0 && total["rows"] == 0),
-        "an artifact-only tenant accepts no typed ingress; only its managed \
-         bookkeeping counts: {usage}"
+        "an artifact-only tenant accepts no ingress, and the audit of its \
+         uploads, reads and cleanup is not its own: {usage}"
     );
     assert!(
         usage["storage"]["stored_bytes"].as_u64() >= Some(card_bytes + file_bytes),

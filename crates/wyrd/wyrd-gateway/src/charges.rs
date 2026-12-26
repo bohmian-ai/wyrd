@@ -9,7 +9,7 @@ use std::num::NonZeroU128;
 
 use chrono::{DateTime, Utc};
 use wyrd_spec::accounting::Decimal;
-use wyrd_spec::subscription::{CycleSegment, InvoiceLine, InvoiceLineKind, SubscriptionPlan};
+use wyrd_spec::subscription::{CycleSegment, IssuedCharge, IssuedLine, SubscriptionPlan};
 use wyrd_spec::tenant_policy::ByteRate;
 
 use crate::pricing::GatewayCost;
@@ -152,18 +152,29 @@ impl<'a> CycleCharges<'a> {
     /// The excess of the cycle `[from, to)` as invoice lines, one per rate,
     /// each rounded once; a line that rounds to nothing is left out.
     #[must_use]
-    pub fn invoice_lines(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<InvoiceLine> {
+    pub fn invoice_lines(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<IssuedLine> {
         self.excess
             .iter()
-            .map(|line| InvoiceLine {
-                kind: InvoiceLineKind::Excess,
-                from,
-                to,
-                plans: line.plans.iter().map(ToString::to_string).collect(),
-                bytes: Some(line.bytes),
-                amount: line.cost().to_invoice_decimal(&line.plan.pricing.currency),
+            .filter_map(|excess| {
+                let rate = excess
+                    .plan
+                    .pricing
+                    .bifrost_ingress
+                    .as_ref()?
+                    .overage
+                    .clone();
+                let line = IssuedLine {
+                    charge: IssuedCharge::Excess(rate),
+                    from,
+                    to,
+                    plans: excess.plans.iter().map(ToString::to_string).collect(),
+                    bytes: Some(excess.bytes),
+                    amount: excess
+                        .cost()
+                        .to_invoice_decimal(&excess.plan.pricing.currency),
+                };
+                (!line.amount.is_zero()).then_some(line)
             })
-            .filter(|line| !line.amount.is_zero())
             .collect()
     }
 }

@@ -14,11 +14,11 @@ use wyrd_gateway::{CycleCharges, GatewayCost, prorate};
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::subscription::{
-    BillingReceipt, CheckoutPayment, CycleCredit, CycleDelinquency, CycleInvoice, CycleSegment,
-    CycleUndercharge, DelinquencyEnd, DelinquencyNotice, DelinquencyStage, InvoiceLine,
-    InvoiceLineKind, NoticeDelivery, SubscriptionCatalog, SubscriptionChange,
-    SubscriptionDelinquency, SubscriptionLimits, SubscriptionOffer, SubscriptionPlan,
-    SubscriptionQuote, SubscriptionTerm, SubscriptionUsage,
+    BillingReceipt, CheckoutPayment, CycleCorrection, CycleCredit, CycleDelinquency, CycleSegment,
+    CycleShortfall, CycleUndercharge, DelinquencyEnd, DelinquencyNotice, DelinquencyStage,
+    IssuedCharge, IssuedInvoice, IssuedLine, NoticeDelivery, ShortCharge, SubscriptionCatalog,
+    SubscriptionChange, SubscriptionDelinquency, SubscriptionLimits, SubscriptionOffer,
+    SubscriptionPlan, SubscriptionQuote, SubscriptionTerm, SubscriptionUsage,
 };
 use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
 use wyrd_spec::vala::expiration::ExpirationHorizon;
@@ -27,7 +27,7 @@ use wyrd_sql::queries::subscriptions::{SubscriptionCycleRow, SubscriptionStatusR
 /// How long after renewal late usage still reaches the closed cycle's invoice.
 const RECONCILIATION_WINDOW: TimeDelta = TimeDelta::hours(24);
 
-/// How long a quote can be accepted.
+/// How long a quote can be accepted, and an upgrade paid at it.
 const QUOTE_LIFETIME: TimeDelta = TimeDelta::minutes(15);
 
 /// Measuring interval of a running cycle whose plan caps ingress, well inside
@@ -88,7 +88,13 @@ fn sum<'a>(amounts: impl IntoIterator<Item = &'a Decimal>) -> GatewayCost {
 ///
 /// Nothing is sold to a workspace restricted for nonpayment, which pays its
 /// invoice instead, or to one waiting for operator review. Once its
-/// subscription closed only a new one is, payable until that review.
+/// subscription closed only a new one is, payable until that review. A plan
+/// priced in another currency than the running one is not offered either: no
+/// proration, renewal or invoice can combine the two.
+///
+/// An upgrade's price and grant are locked for what remains of the cycle at
+/// `at`, for [`QUOTE_LIFETIME`] and never past the cycle; later, the workspace
+/// needs a new quote. Paid within that time, it starts at the payment.
 ///
 /// # Errors
 /// Returns `Internal` when the stored cycle has no terms.
@@ -119,12 +125,15 @@ fn quote(
     if at >= cycle.ends_at || row.read_at >= cycle.ends_at || target.name == current.name {
         return Ok(None);
     }
+    if target.is_paid() && target.pricing.currency != current.pricing.currency {
+        return Ok(None);
+    }
     let fee = |plan: &SubscriptionPlan| GatewayCost::from_decimal(&plan.pricing.base_fee);
-    let (change, (amount_due, added_bytes)) = if fee(target) > fee(current) {
-        let cycle = (cycle.starts_at, cycle.ends_at);
+    let (change, (amount_due, added_bytes), expires_at) = if fee(target) > fee(current) {
         (
             SubscriptionChange::Upgrade,
-            prorate(current, target, cycle, at),
+            prorate(current, target, (cycle.starts_at, cycle.ends_at), at),
+            cycle.ends_at.min(at + QUOTE_LIFETIME),
         )
     } else {
         let change = if target.is_paid() {
@@ -132,20 +141,21 @@ fn quote(
         } else {
             SubscriptionChange::Cancel
         };
-        (change, (GatewayCost::zero().to_decimal(), 0))
+        (change, (GatewayCost::zero().to_decimal(), 0), cycle.ends_at)
     };
     Ok(Some(SubscriptionQuote {
         change,
         quoted_at: at,
         amount_due,
         added_bytes,
-        expires_at: Some(cycle.ends_at),
+        expires_at: Some(expires_at),
     }))
 }
 
 /// The quote for `target` an administrator read at `quoted_at`, if it still
 /// holds: priced at most [`QUOTE_LIFETIME`] ago, never ahead of the database
-/// clock, which would shrink the price.
+/// clock, which would shrink the price, nor before the terms it was priced
+/// against took effect, where an upgrade could not start.
 ///
 /// # Errors
 /// Returns `Internal` when the stored cycle has no terms.
@@ -158,7 +168,12 @@ pub(super) fn accepted_quote(
     if age < TimeDelta::zero() || age > QUOTE_LIFETIME {
         return Ok(None);
     }
-    quote(row, target, quoted_at)
+    let began = match row.cycle() {
+        Some(cycle) => latest(cycle)?.effective_at,
+        None => quoted_at,
+    };
+    let quote = quote(row, target, quoted_at)?;
+    Ok(quote.filter(|quote| quote.change != SubscriptionChange::Upgrade || quoted_at >= began))
 }
 
 /// `target`'s default retention when it keeps less than the current plan's, or
@@ -263,7 +278,7 @@ pub(super) fn term(row: &SubscriptionStatusRow) -> Result<Option<SubscriptionTer
         .filter(|invoice| invoice.receipt.as_ref().is_some_and(settled))
         .into_iter()
         .flat_map(|invoice| &invoice.lines)
-        .filter(|line| line.kind == InvoiceLineKind::Renewal)
+        .filter(|line| line.charge == IssuedCharge::Renewal)
         .map(|line| &line.amount);
     let checkouts: Vec<_> = cycle
         .segments
@@ -317,18 +332,22 @@ pub(super) fn term(row: &SubscriptionStatusRow) -> Result<Option<SubscriptionTer
 /// because its usage is not verified. `next` is charged for when it renewed
 /// `cycle`; one a checkout paid for, or none after closure, is not.
 ///
+/// Only a complete measurement taken once late usage had its
+/// [`RECONCILIATION_WINDOW`] verifies anything; an older one is still shown but
+/// never billed.
+///
 /// # Errors
 /// Returns `Internal` when a stored cycle has no terms.
 fn owed(
     cycle: &SubscriptionCycleRow,
     next: Option<&SubscriptionCycleRow>,
-) -> Result<(Vec<InvoiceLine>, bool), WyrdError> {
+) -> Result<(Vec<IssuedLine>, bool), WyrdError> {
     let mut lines = Vec::new();
     if let Some(next) = next {
         let renewal = next.segments.first().ok_or_else(corrupt)?;
         if renewal.plan.is_paid() && renewal.receipt.is_none() {
-            lines.push(InvoiceLine {
-                kind: InvoiceLineKind::Renewal,
+            lines.push(IssuedLine {
+                charge: IssuedCharge::Renewal,
                 from: next.starts_at,
                 to: next.ends_at,
                 plans: vec![renewal.plan.name.clone()],
@@ -340,7 +359,9 @@ fn owed(
     let excess = cycle
         .usage
         .as_ref()
-        .filter(|usage| usage.complete)
+        .filter(|usage| {
+            usage.complete && usage.measured_at >= cycle.ends_at + RECONCILIATION_WINDOW
+        })
         .and_then(|usage| CycleCharges::new(&cycle.segments, &usage.accepted_bytes))
         .map(|charges| charges.invoice_lines(cycle.starts_at, cycle.ends_at));
     let withheld = excess.is_none();
@@ -348,17 +369,77 @@ fn owed(
     Ok((lines, withheld))
 }
 
-/// What `cycle`'s invoice charges less what was credited since: its
-/// prior-period line, or everything else on it.
-fn billed(cycle: &SubscriptionCycleRow, prior_period: bool) -> GatewayCost {
+/// Each line of `cycle`'s invoice by position, with what it is for and
+/// charges less what was credited of it since.
+fn billed(
+    cycle: &SubscriptionCycleRow,
+) -> impl Iterator<Item = (usize, &IssuedCharge, GatewayCost)> {
     let lines = cycle.invoice.iter().flat_map(|invoice| &invoice.lines);
-    let credits = cycle.credits.iter();
-    sum(lines
-        .filter(|line| (line.kind == InvoiceLineKind::PriorPeriod) == prior_period)
-        .map(|line| &line.amount))
-    .saturating_sub(&sum(credits
-        .filter(|credit| credit.prior_period == prior_period)
-        .map(|credit| &credit.amount)))
+    lines.enumerate().map(|(index, line)| {
+        let credits = cycle.credits.iter().filter(move |c| c.line == index);
+        let credited = sum(credits.map(|c| &c.credit.amount));
+        let net = GatewayCost::from_decimal(&line.amount).saturating_sub(&credited);
+        (index, &line.charge, net)
+    })
+}
+
+/// What `cycle`'s own invoice charged too much, by line, and what it left out,
+/// against what it `owed`. Each charge is compared with itself alone, so
+/// neither ever pays for the other.
+fn corrections(
+    cycle: &SubscriptionCycleRow,
+    owed: &[IssuedLine],
+) -> (Vec<(usize, GatewayCost)>, Vec<ShortCharge>) {
+    let own = || billed(cycle).filter(|(_, charge, _)| **charge != IssuedCharge::PriorPeriod);
+    let over = own()
+        .map(|(index, billed, net)| {
+            let same = owed.iter().filter(|line| &line.charge == billed);
+            let owed = sum(same.map(|line| &line.amount));
+            (index, net.saturating_sub(&owed))
+        })
+        .filter(|(_, over)| !over.is_zero())
+        .collect();
+    let short = owed
+        .iter()
+        .map(|line| {
+            let same = own().filter(|(_, billed, _)| **billed == line.charge);
+            let billed = same.map(|(_, _, net)| net).sum();
+            ShortCharge {
+                charge: line.charge.clone(),
+                amount: GatewayCost::from_decimal(&line.amount)
+                    .saturating_sub(&billed)
+                    .to_decimal(),
+            }
+        })
+        .filter(|charge| !charge.amount.is_zero())
+        .collect();
+    (over, short)
+}
+
+/// The part of the `noticed` charges that is still `short`: of each no more
+/// than was noticed, and nothing that was not.
+fn still_short(noticed: &[ShortCharge], short: &[ShortCharge]) -> Vec<ShortCharge> {
+    noticed
+        .iter()
+        .filter_map(|noticed| {
+            let proven = short.iter().find(|short| short.charge == noticed.charge)?;
+            let least = GatewayCost::from_decimal(&noticed.amount)
+                .min(GatewayCost::from_decimal(&proven.amount));
+            Some(ShortCharge {
+                amount: least.to_decimal(),
+                ..noticed.clone()
+            })
+        })
+        .collect()
+}
+
+/// The shortfall of `cycle` as its administrators see it.
+pub(super) fn undercharge(cycle: &SubscriptionCycleRow) -> Option<CycleUndercharge> {
+    let short = cycle.undercharge.as_ref()?;
+    Some(CycleUndercharge {
+        amount: sum(short.charges.iter().map(|charge| &charge.amount)).to_decimal(),
+        noticed_at: short.noticed_at,
+    })
 }
 
 /// Bills an ended `cycle` as far as `now` allows, and says when to look again;
@@ -366,14 +447,17 @@ fn billed(cycle: &SubscriptionCycleRow, prior_period: bool) -> GatewayCost {
 ///
 /// The invoice is issued once, [`RECONCILIATION_WINDOW`] after renewal: the
 /// next cycle's price, the closed cycle's excess, and a shortfall `previous`
-/// was noticed to have. Excess that could not be verified by then is left out.
-/// Later measurements never change it. An overcharge becomes a credit for
-/// exactly the difference, so a full reversal nets to zero. It credits the
+/// was noticed to have. Both cycles must have been measured since that time; a
+/// measurement that failed is awaited for [`CLOSING_INTERVAL`], and what is not
+/// verified by then is left out.
+/// Later measurements never change it. An overcharge of a line becomes a credit
+/// for exactly the difference, so a full reversal nets to zero, whatever another
+/// line is short of. It credits the
 /// invoice that charged it: a shortfall of `previous` that this invoice added
-/// and that is owed no more is returned here, before anything on the invoice of
-/// `previous` is. A shortfall is
+/// and that is owed no more is returned here. A shortfall is
 /// noticed for the next invoice only while that invoice's cycle still runs, and
-/// waived otherwise. An unpaid invoice is followed until it is paid, however
+/// waived otherwise; until that invoice is issued it only shrinks to what is
+/// still proven. An unpaid invoice is followed until it is paid, however
 /// long ago corrections ended.
 ///
 /// A `closed` subscription's last cycle has no `next`; its excess is still
@@ -406,7 +490,10 @@ pub(super) fn settle(
     let next_ends = next.map_or(cycle.ends_at + CLOSED_CORRECTIONS, |next| next.ends_at);
     let next_invoice_open = match next {
         Some(next) => {
-            next.invoice.is_none() && next.segments.first().ok_or_else(corrupt)?.plan.is_paid()
+            let renewed = &next.segments.first().ok_or_else(corrupt)?.plan;
+            next.invoice.is_none()
+                && renewed.is_paid()
+                && renewed.pricing.currency == plan.pricing.currency
         }
         None => false,
     };
@@ -414,22 +501,35 @@ pub(super) fn settle(
     let (mut lines, excess_withheld) = owed(cycle, next)?;
 
     if cycle.invoice.is_none() {
-        if now < cycle.ends_at + RECONCILIATION_WINDOW {
+        let due = cycle.ends_at + RECONCILIATION_WINDOW;
+        if now < due {
             return Ok(Some(CLOSING_INTERVAL));
         }
-        if let Some((previous, undercharge)) =
-            previous.and_then(|previous| Some((previous, previous.undercharge.as_ref()?)))
-        {
-            lines.push(InvoiceLine {
-                kind: InvoiceLineKind::PriorPeriod,
+        let measured = |cycle: &SubscriptionCycleRow| {
+            let usage = cycle.usage.as_ref();
+            usage.is_some_and(|usage| usage.measured_at >= due)
+        };
+        let short = previous.and_then(|previous| Some((previous, undercharge(previous)?)));
+        let awaited = !measured(cycle) || short.as_ref().is_some_and(|(p, _)| !measured(p));
+        if awaited && now < due + CLOSING_INTERVAL {
+            return Ok(Some(RETRY_INTERVAL));
+        }
+        // `previous` was settled at that measurement, which left of its
+        // shortfall only what is still proven.
+        let proven = |previous: &SubscriptionCycleRow| {
+            measured(previous) && previous.usage.as_ref().is_some_and(|usage| usage.complete)
+        };
+        if let Some((previous, undercharge)) = short.filter(|(previous, _)| proven(previous)) {
+            lines.push(IssuedLine {
+                charge: IssuedCharge::PriorPeriod,
                 from: previous.starts_at,
                 to: previous.ends_at,
                 plans: Vec::new(),
                 bytes: None,
-                amount: undercharge.amount.clone(),
+                amount: undercharge.amount,
             });
         }
-        cycle.invoice = Some(sqlx::types::Json(CycleInvoice {
+        cycle.invoice = Some(sqlx::types::Json(IssuedInvoice {
             invoice_id: Uuid::now_v7(),
             issued_at: now,
             currency,
@@ -442,45 +542,66 @@ pub(super) fn settle(
     }
 
     let mut credits = Vec::new();
-    if !excess_withheld && now < next_ends + CORRECTION_LIMIT {
-        let owed = sum(lines.iter().map(|line| &line.amount));
-        let billed = billed(cycle, false);
-        credits.push((false, billed.saturating_sub(&owed)));
-        if next_invoice_open && now < next_ends {
-            let short = owed.saturating_sub(&billed).to_decimal();
-            let noticed = cycle.undercharge.take();
-            cycle.undercharge = noticed
-                .filter(|noticed| noticed.amount == short)
-                .or_else(|| {
-                    (!short.is_zero()).then_some(sqlx::types::Json(CycleUndercharge {
-                        amount: short,
+    if !excess_withheld {
+        let (over, short) = corrections(cycle, &lines);
+        if now < next_ends + CORRECTION_LIMIT {
+            credits = over;
+        }
+        // However late the next invoice is, it adds only what is proven now.
+        if next_invoice_open {
+            let noticed = cycle.undercharge.take().map(|noticed| noticed.0);
+            let shortfall = if now < next_ends {
+                noticed
+                    .filter(|noticed| noticed.charges == short)
+                    .unwrap_or(CycleShortfall {
                         noticed_at: now,
-                    }))
-                });
+                        charges: short,
+                    })
+                    .into()
+            } else {
+                noticed.map(|noticed| CycleShortfall {
+                    charges: still_short(&noticed.charges, &short),
+                    ..noticed
+                })
+            };
+            cycle.undercharge = shortfall
+                .filter(|short| !short.charges.is_empty())
+                .map(sqlx::types::Json);
         }
     }
-    if let Some(previous) = previous.filter(|_| now < cycle.ends_at + CORRECTION_LIMIT) {
+    let added = billed(cycle).find(|(_, charge, _)| **charge == IssuedCharge::PriorPeriod);
+    if let Some((previous, (index, _, net))) = previous
+        .filter(|_| now < cycle.ends_at + CORRECTION_LIMIT)
+        .zip(added)
+    {
         let (lines, withheld) = owed(previous, Some(cycle))?;
-        if !withheld {
-            // What the previous cycle's own invoice does not already cover.
-            let still =
-                sum(lines.iter().map(|line| &line.amount)).saturating_sub(&billed(previous, false));
-            credits.push((true, billed(cycle, true).saturating_sub(&still)));
+        if !withheld && let Some(noticed) = &previous.undercharge {
+            let (_, short) = corrections(previous, &lines);
+            let still = still_short(&noticed.charges, &short);
+            let over = net.saturating_sub(&sum(still.iter().map(|charge| &charge.amount)));
+            if !over.is_zero() {
+                credits.push((index, over));
+            }
         }
     }
-    for (prior_period, over) in credits {
-        if !over.is_zero() {
-            cycle.credits.push(CycleCredit {
+    for (line, over) in credits {
+        let prior_period = cycle
+            .invoice
+            .as_ref()
+            .is_some_and(|invoice| invoice.lines[line].charge == IssuedCharge::PriorPeriod);
+        cycle.credits.push(CycleCorrection {
+            line,
+            credit: CycleCredit {
                 credit_id: Uuid::now_v7(),
                 created_at: now,
                 prior_period,
                 amount: over.to_decimal(),
                 receipt: None,
-            });
-        }
+            },
+        });
     }
     let correctable = now < next_ends + RECONCILIATION_WINDOW || next_invoice_open;
-    Ok(if unsent(cycle).next().is_some() {
+    let again = if unsent(cycle).next().is_some() {
         Some(RETRY_INTERVAL)
     } else if !correctable && !unpaid(cycle) {
         None
@@ -488,7 +609,13 @@ pub(super) fn settle(
         Some(PAYMENT_INTERVAL)
     } else {
         Some(CORRECTION_INTERVAL)
-    })
+    };
+    // The next invoice adds a shortfall only if it is measured again then.
+    let recheck = (next_invoice_open && cycle.undercharge.is_some()).then(|| {
+        let due = next_ends + RECONCILIATION_WINDOW - now;
+        due.to_std().unwrap_or_default().max(RETRY_INTERVAL)
+    });
+    Ok(again.into_iter().chain(recheck).min())
 }
 
 /// `cycle`'s documents and their receipts, the invoice before its credits. An
@@ -504,7 +631,7 @@ fn documents(
     let credits = cycle
         .credits
         .iter()
-        .map(|credit| (credit.credit_id, credit.receipt.as_ref()));
+        .map(|c| (c.credit.credit_id, c.credit.receipt.as_ref()));
     invoice.chain(credits)
 }
 
@@ -525,7 +652,7 @@ pub(super) fn unpaid(cycle: &SubscriptionCycleRow) -> bool {
 /// say about: not accepted yet, an unpaid invoice, or a total it has not
 /// calculated. Sending one again only reads its current receipt.
 pub(super) fn open(cycle: &SubscriptionCycleRow) -> impl Iterator<Item = Uuid> {
-    let invoice = cycle.invoice.as_ref().map(|invoice| invoice.invoice_id);
+    let invoice = cycle.invoice.as_ref().map(|i| i.invoice_id);
     documents(cycle).filter_map(move |(id, receipt)| {
         let settled = receipt.is_some_and(|receipt| {
             receipt.total.is_some() && (receipt.paid_at.is_some() || Some(id) != invoice)
@@ -559,7 +686,7 @@ pub(super) fn follow(
     let paid = receipt.is_some_and(|receipt| receipt.paid_at.is_some());
     let mut started = false;
     if cycle.delinquency.is_none() {
-        let renewal = |line: &InvoiceLine| line.kind == InvoiceLineKind::Renewal;
+        let renewal = |line: &IssuedLine| line.charge == IssuedCharge::Renewal;
         let failed = receipt.is_some_and(|receipt| receipt.failed_at.is_some());
         if asked.is_none() || held || paid || !failed || !invoice.lines.iter().any(renewal) {
             return false;
@@ -715,7 +842,7 @@ pub(super) fn delinquency(row: &SubscriptionStatusRow) -> Option<SubscriptionDel
 #[cfg(test)]
 mod tests {
     use sqlx::types::Json;
-    use wyrd_spec::subscription::CycleUsage;
+    use wyrd_spec::subscription::{CycleUsage, InvoiceLineKind};
 
     use super::*;
 
@@ -763,13 +890,329 @@ mod tests {
         }
     }
 
-    /// Records `excess` bytes beyond the allowance as measured.
+    /// Records `excess` bytes beyond the allowance as measured when the cycle's
+    /// invoice is due.
     fn measure(cycle: &mut SubscriptionCycleRow, excess: u64, complete: bool) {
+        let at = cycle.ends_at + RECONCILIATION_WINDOW;
+        measure_at(cycle, excess, complete, at);
+    }
+
+    /// Records `excess` bytes beyond the allowance as measured `at`.
+    fn measure_at(
+        cycle: &mut SubscriptionCycleRow,
+        excess: u64,
+        complete: bool,
+        at: DateTime<Utc>,
+    ) {
         cycle.usage = Some(Json(CycleUsage {
             accepted_bytes: vec![25 * GIB + excess],
             complete,
-            measured_at: cycle.ends_at,
+            measured_at: at,
         }));
+    }
+
+    /// Each credit's amount and whether it returns a prior-period line.
+    fn credited(cycle: &SubscriptionCycleRow) -> Vec<(&str, bool)> {
+        let credits = cycle.credits.iter().map(|c| &c.credit);
+        credits
+            .map(|credit| (credit.amount.as_str(), credit.prior_period))
+            .collect()
+    }
+
+    /// The noticed shortfall's amount and first date.
+    fn noticed(cycle: &SubscriptionCycleRow) -> Option<(String, DateTime<Utc>)> {
+        undercharge(cycle).map(|short| (short.amount.as_str().to_owned(), short.noticed_at))
+    }
+
+    /// A workspace in `cycle`, read `at`.
+    fn row(cycle: SubscriptionCycleRow, at: DateTime<Utc>) -> SubscriptionStatusRow {
+        SubscriptionStatusRow {
+            policy_revision: Uuid::nil(),
+            read_at: at,
+            resources: Json::default(),
+            operator_resources: Json::default(),
+            pending: None,
+            cycles: Json(vec![cycle]),
+            owed: None,
+            delinquency: None,
+            members: 1,
+            standalone_bytes: None,
+        }
+    }
+
+    /// `plan` costing `fee` in `currency`.
+    fn priced(name: &str, fee: &str, currency: &str) -> SubscriptionPlan {
+        let mut plan = json!(individual());
+        plan["name"] = json!(name);
+        plan["pricing"]["base_fee"] = json!(fee);
+        plan["pricing"]["currency"] = json!(currency);
+        serde_json::from_value(plan).expect("plan decodes")
+    }
+
+    /// An upgrade can be paid only while its quote holds, and never past its
+    /// cycle; a change that waits for renewal keeps the renewal's date.
+    ///
+    /// # Panics
+    /// Panics when an upgrade stays payable longer, or a downgrade moves.
+    #[test]
+    fn an_upgrade_is_payable_only_while_its_quote_holds() {
+        let expires = |target: &SubscriptionPlan, at| {
+            let quote = quote(&row(cycle(0), at), target, at).expect("prices");
+            quote.expect("offered").expires_at
+        };
+        let (team, lower) = (priced("team", "49", "USD"), priced("small", "5", "USD"));
+        assert_eq!(expires(&team, hour(360)), Some(hour(360) + QUOTE_LIFETIME));
+        let last = hour(720) - TimeDelta::minutes(5);
+        assert_eq!(expires(&team, last), Some(hour(720)));
+        assert_eq!(expires(&lower, hour(360)), Some(hour(720)));
+    }
+
+    /// A catalog that moved to another currency sells a running subscription no
+    /// other paid plan, because no invoice could hold both; the workspace can
+    /// still cancel, and once free start in the new one.
+    ///
+    /// # Panics
+    /// Panics when amounts of two currencies could be combined.
+    #[test]
+    fn a_plan_in_another_currency_waits_for_a_new_subscription() {
+        let at = hour(360);
+        let change = |cycle: &SubscriptionCycleRow, target: &SubscriptionPlan| {
+            let quote = quote(&row(cycle.clone(), at), target, at).expect("prices");
+            quote.map(|quote| quote.change)
+        };
+        let free = priced("free", "0", "EUR");
+        let mut running = cycle(0);
+        for fee in ["49", "5"] {
+            assert_eq!(change(&running, &priced("other", fee, "EUR")), None);
+        }
+        assert_eq!(change(&running, &free), Some(SubscriptionChange::Cancel));
+        running.segments[0].plan = priced("free", "0", "USD");
+        let start = change(&running, &priced("team", "49", "EUR"));
+        assert_eq!(start, Some(SubscriptionChange::Start));
+
+        // A closed subscription's shortfall never reaches an invoice in the
+        // currency of the one that followed it.
+        let (mut closed, mut next) = (cycle(0), cycle(1));
+        next.segments[0].plan = priced("team", "49", "EUR");
+        next.segments[0].receipt = refused(744).0.invoice.and_then(|i| i.receipt.clone());
+        measure(&mut closed, 0, true);
+        settle(&mut closed, None, Some(&next), true, hour(744)).expect("settles");
+        measure(&mut closed, GIB, true);
+        settle(&mut closed, None, Some(&next), true, hour(800)).expect("settles");
+        assert_eq!(noticed(&closed), None);
+    }
+
+    /// Usage measured before late rows had their day is never billed. The
+    /// invoice briefly waits for a new measurement, then leaves the excess out
+    /// and says so; what was measured is still shown.
+    ///
+    /// # Panics
+    /// Panics when an old measurement is invoiced, or lost.
+    #[test]
+    fn an_invoice_never_bills_an_older_measurement() {
+        let (mut closed, next) = (cycle(0), cycle(1));
+        measure_at(
+            &mut closed,
+            36 * GIB,
+            true,
+            hour(744) - TimeDelta::minutes(1),
+        );
+        let again = settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
+        assert_eq!((again, &closed.invoice), (Some(RETRY_INTERVAL), &None));
+
+        let mut measured = closed.clone();
+        measure_at(&mut measured, 2 * GIB, true, hour(744));
+        settle(&mut measured, None, Some(&next), false, hour(744)).expect("settles");
+        let full = [
+            (InvoiceLineKind::Renewal, "15"),
+            (InvoiceLineKind::Excess, "2"),
+        ];
+        assert_eq!(amounts(&measured), full);
+
+        let late = hour(744) + CLOSING_INTERVAL;
+        settle(&mut closed, None, Some(&next), false, late).expect("settles");
+        assert_eq!(amounts(&closed), [(InvoiceLineKind::Renewal, "15")]);
+        assert!(closed.invoice.as_ref().is_some_and(|i| i.excess_withheld));
+        settle(&mut closed, None, Some(&next), false, hour(800)).expect("settles");
+        assert_eq!(noticed(&closed), None, "nor noticed");
+        let kept = closed.usage.as_ref().map(|usage| usage.accepted_bytes[0]);
+        assert_eq!(kept, Some(61 * GIB), "still shown");
+    }
+
+    /// A noticed shortfall is proven again when the next invoice is issued: it
+    /// adds what is still short and never more than was noticed. Nothing is
+    /// added for one that was reversed, or that could not be measured then.
+    ///
+    /// # Panics
+    /// Panics when an amount the workspace no longer provably owes is billed.
+    #[test]
+    fn a_noticed_shortfall_is_proven_again_before_it_is_billed() {
+        let renewal = (InvoiceLineKind::Renewal, "15");
+        let prior = |amount| (InvoiceLineKind::PriorPeriod, amount);
+        for (finally, expected) in [
+            (Some((0, true)), vec![renewal]),
+            (Some((GIB, true)), vec![renewal, prior("1")]),
+            (Some((9 * GIB, true)), vec![renewal, prior("2")]),
+            (Some((2 * GIB, false)), vec![renewal]),
+            (None, vec![renewal]),
+        ] {
+            let (mut closed, mut next, last) = (cycle(0), cycle(1), cycle(2));
+            measure(&mut closed, 0, true);
+            settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
+            measure(&mut closed, 2 * GIB, true);
+            settle(&mut closed, None, Some(&next), false, hour(800)).expect("settles");
+            assert_eq!(noticed(&closed), Some(("2".to_owned(), hour(800))));
+            let again = settle(&mut closed, None, Some(&next), false, hour(1463));
+            assert_eq!(
+                again.expect("settles"),
+                Some(RETRY_INTERVAL),
+                "asked again with the next invoice"
+            );
+
+            measure(&mut next, 0, true);
+            let mut due = hour(1464);
+            settle(&mut next, Some(&closed), Some(&last), false, due).expect("settles");
+            assert_eq!(next.invoice, None, "not proven yet");
+            if let Some((excess, complete)) = finally {
+                measure_at(&mut closed, excess, complete, due);
+                settle(&mut closed, None, Some(&next), false, due).expect("settles");
+            } else {
+                due += CLOSING_INTERVAL;
+            }
+            settle(&mut next, Some(&closed), Some(&last), false, due).expect("settles");
+            assert_eq!(amounts(&next), expected, "{finally:?}");
+        }
+    }
+
+    /// However late the next invoice is issued, it adds only what a measurement
+    /// taken then still proves, even once corrections of issued invoices ended.
+    ///
+    /// # Panics
+    /// Panics when a reversed shortfall is billed, or a proven one lost.
+    #[test]
+    fn a_shortfall_is_proven_however_late_the_next_invoice_is() {
+        let late = hour(1440) + CORRECTION_LIMIT + TimeDelta::days(1);
+        for (excess, added) in [(0, None), (GIB, Some("1"))] {
+            let (mut closed, mut next, last) = (cycle(0), cycle(1), cycle(2));
+            measure(&mut closed, 0, true);
+            settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
+            measure(&mut closed, 2 * GIB, true);
+            settle(&mut closed, None, Some(&next), false, hour(800)).expect("settles");
+            assert_eq!(noticed(&closed), Some(("2".to_owned(), hour(800))));
+
+            measure_at(&mut closed, excess, true, late);
+            settle(&mut closed, None, Some(&next), false, late).expect("settles");
+            measure_at(&mut next, 0, true, late);
+            settle(&mut next, Some(&closed), Some(&last), false, late).expect("settles");
+            let expected: Vec<_> = std::iter::once((InvoiceLineKind::Renewal, "15"))
+                .chain(added.map(|amount| (InvoiceLineKind::PriorPeriod, amount)))
+                .collect();
+            assert_eq!(amounts(&next), expected);
+        }
+    }
+
+    /// A plan sold again under its old name at another rate, after an upgrade in
+    /// between, makes a charge of its own: too much at the first rate is credited
+    /// while too little at the second is noticed, each in full.
+    ///
+    /// # Panics
+    /// Panics when the shared name makes the two rates correct each other.
+    #[test]
+    fn charges_of_one_plan_name_at_two_rates_are_corrected_apart() {
+        let (mut closed, next) = (cycle(0), cycle(1));
+        for (at, name, fee, rate) in [(240, "team", "49", "3"), (480, "individual", "99", "2")] {
+            let mut plan = priced(name, fee, "USD");
+            let ingress = plan.pricing.bifrost_ingress.as_mut().expect("priced");
+            ingress.overage.amount = rate.parse().expect("a decimal");
+            closed.segments.push(CycleSegment {
+                operation_id: None,
+                effective_at: hour(at),
+                plan,
+                base_amount: "1".parse().expect("a decimal"),
+                added_bytes: 10 * GIB,
+                receipt: None,
+            });
+        }
+        let consume = |cycle: &mut SubscriptionCycleRow, first: u64, last: u64| {
+            measure(cycle, 0, true);
+            let usage = cycle.usage.as_mut().expect("measured");
+            usage.accepted_bytes = vec![(25 + first) * GIB, 10 * GIB, (10 + last) * GIB];
+        };
+        consume(&mut closed, 5, 4);
+        settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
+        let billed = [
+            (InvoiceLineKind::Renewal, "15"),
+            (InvoiceLineKind::Excess, "5"),
+            (InvoiceLineKind::Excess, "8"),
+        ];
+        assert_eq!(amounts(&closed), billed);
+        // As the next pass reads it back.
+        let stored = json!(closed.invoice);
+        closed.invoice = serde_json::from_value(stored).expect("the invoice decodes");
+
+        consume(&mut closed, 3, 6);
+        settle(&mut closed, None, Some(&next), false, hour(800)).expect("settles");
+        assert_eq!(credited(&closed), [("2", false)]);
+        assert_eq!(noticed(&closed), Some(("4".to_owned(), hour(800))));
+    }
+
+    /// An upgrade is refused at an instant before the terms it is priced against
+    /// began, because it could not start there.
+    ///
+    /// # Panics
+    /// Panics when such a quote is accepted, or a later one is not.
+    #[test]
+    fn an_upgrade_quote_never_predates_the_running_terms() {
+        let mut running = cycle(0);
+        running.segments[0].effective_at = hour(360);
+        let row = row(running, hour(360) + TimeDelta::minutes(5));
+        let team = priced("team", "49", "USD");
+        let accepted = |at| accepted_quote(&row, &team, at).expect("prices").is_some();
+        assert!(!accepted(hour(360) - TimeDelta::minutes(1)));
+        assert!(accepted(hour(360)));
+    }
+
+    /// An upgrade learned of late covers the excess already billed and makes the
+    /// renewal cost more. The excess is credited in full and the renewal's
+    /// shortfall noticed in full: neither is netted against the other, now or on
+    /// the next invoice.
+    ///
+    /// # Panics
+    /// Panics when one charge hides, shrinks or repeats the correction of
+    /// another.
+    #[test]
+    fn a_credit_and_a_shortfall_of_different_lines_never_net() {
+        let (mut closed, mut next, last) = (cycle(0), cycle(1), cycle(2));
+        measure(&mut closed, 36 * GIB, true);
+        settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
+        next.segments[0].plan = priced("team", "49", "USD");
+        next.segments[0].base_amount = "49".parse().expect("a decimal");
+        measure_at(&mut closed, 0, true, hour(1464));
+        for at in [800, 900, 1464] {
+            settle(&mut closed, None, Some(&next), false, hour(at)).expect("settles");
+            assert_eq!(credited(&closed), [("36", false)]);
+            assert_eq!(noticed(&closed), Some(("34".to_owned(), hour(800))));
+        }
+        measure(&mut next, 0, true);
+        settle(&mut next, Some(&closed), Some(&last), false, hour(1464)).expect("settles");
+        let added = [
+            (InvoiceLineKind::Renewal, "15"),
+            (InvoiceLineKind::PriorPeriod, "34"),
+        ];
+        assert_eq!(amounts(&next), added);
+        // Excess found after that invoice is waived, not set against the $34.
+        measure_at(&mut closed, 5 * GIB, true, hour(1500));
+        settle(&mut closed, None, Some(&next), false, hour(1500)).expect("settles");
+        settle(&mut next, Some(&closed), Some(&last), false, hour(1500)).expect("settles");
+        assert_eq!(credited(&closed), [("36", false)]);
+        assert_eq!(credited(&next), []);
+        // Nor does it keep the $34 once the renewal costs $15 after all.
+        next.segments[0].plan = individual();
+        next.segments[0].base_amount = "15".parse().expect("a decimal");
+        for _ in 0..2 {
+            settle(&mut next, Some(&closed), Some(&last), false, hour(1600)).expect("settles");
+        }
+        assert_eq!(credited(&next), [("34", true)]);
     }
 
     /// The issued invoice's line amounts.
@@ -778,7 +1221,7 @@ mod tests {
             .invoice
             .iter()
             .flat_map(|invoice| &invoice.lines)
-            .map(|line| (line.kind, line.amount.as_str()))
+            .map(|line| (line.charge.kind(), line.amount.as_str()))
             .collect()
     }
 
@@ -807,8 +1250,7 @@ mod tests {
         for _ in 0..2 {
             settle(&mut closed, None, Some(&next), false, hour(800)).expect("settles");
         }
-        let credits: Vec<_> = closed.credits.iter().map(|c| c.amount.as_str()).collect();
-        assert_eq!(credits, ["0.59"], "credited once and in full");
+        assert_eq!(credited(&closed), [("0.59", false)], "once and in full");
         assert_eq!(closed.invoice, issued, "the issued invoice is preserved");
         assert_eq!(unsent(&closed).count(), 2);
     }
@@ -830,15 +1272,11 @@ mod tests {
         measure(&mut closed, 2 * GIB, true);
         for at in [800, 900] {
             settle(&mut closed, None, Some(&next), false, hour(at)).expect("settles");
-            let noticed = closed.undercharge.as_ref().expect("a shortfall");
-            assert_eq!(
-                (noticed.amount.as_str(), noticed.noticed_at),
-                ("2", hour(800))
-            );
+            assert_eq!(noticed(&closed), Some(("2".to_owned(), hour(800))));
         }
         // Found once the next invoice's own cycle ended: too late to notice.
-        measure(&mut closed, 9 * GIB, true);
-        settle(&mut closed, None, Some(&next), false, hour(1441)).expect("settles");
+        measure_at(&mut closed, 9 * GIB, true, hour(1464));
+        settle(&mut closed, None, Some(&next), false, hour(1464)).expect("settles");
 
         measure(&mut next, 0, true);
         settle(&mut next, Some(&closed), Some(&last), false, hour(1464)).expect("settles");
@@ -860,12 +1298,7 @@ mod tests {
         for _ in 0..2 {
             settle(&mut next, Some(&closed), Some(&last), false, hour(1600)).expect("settles");
         }
-        let credits: Vec<_> = next
-            .credits
-            .iter()
-            .map(|credit| (credit.amount.as_str(), credit.prior_period))
-            .collect();
-        assert_eq!(credits, [("2", true)], "credited where it was charged");
+        assert_eq!(credited(&next), [("2", true)], "where it was charged");
     }
 
     /// An accepted invoice is asked about until it is paid, long after
@@ -879,6 +1312,7 @@ mod tests {
         let (mut closed, mut next, last) = (cycle(0), cycle(1), cycle(2));
         measure(&mut closed, 2 * GIB, true);
         settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
+        measure(&mut next, 0, true);
         settle(&mut next, Some(&closed), Some(&last), false, hour(1464)).expect("settles");
         let accepted = |paid_at| {
             Some(BillingReceipt {
@@ -992,7 +1426,7 @@ mod tests {
             assert!(!follow(&mut closed, Some(later), false, later), "once");
         }
         let (mut closed, _) = refused(744);
-        closed.invoice.as_mut().expect("issued").lines[0].kind = InvoiceLineKind::Excess;
+        closed.invoice.as_mut().expect("issued").lines.remove(0);
         assert!(!follow(&mut closed, Some(day(1)), false, day(1)));
     }
 
@@ -1075,18 +1509,10 @@ mod tests {
         let (mut renewal, running) = refused(744);
         follow(&mut renewal, Some(hour(744)), false, hour(744));
         let shown = |last: &SubscriptionCycleRow, owed: Option<&SubscriptionCycleRow>, held| {
-            let row = SubscriptionStatusRow {
-                policy_revision: Uuid::nil(),
-                read_at: hour(1600),
-                resources: Json::default(),
-                operator_resources: Json::default(),
-                pending: None,
-                cycles: Json(vec![last.clone(), renewal.clone()]),
-                owed: owed.cloned().map(Json),
-                delinquency: renewal.delinquency.clone().filter(|_| held),
-                members: 1,
-                standalone_bytes: None,
-            };
+            let mut row = row(last.clone(), hour(1600));
+            row.cycles.push(renewal.clone());
+            row.owed = owed.cloned().map(Json);
+            row.delinquency = renewal.delinquency.clone().filter(|_| held);
             invoiced(&row).map(|cycle| cycle.starts_at)
         };
         let closed = |excess| {

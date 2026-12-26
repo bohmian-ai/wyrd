@@ -98,7 +98,7 @@ async fn operator_sql(
 }
 
 /// Moves every cycle of the workspace, with any shortfall notice and unpaid
-/// renewal on it, `by` into the past.
+/// renewal on it, and the instants of every quote `by` into the past.
 ///
 /// # Panics
 /// Panics when the cycles cannot be rewritten.
@@ -123,6 +123,28 @@ pub(super) async fn age(srv: &WyrdTestServer, by: TimeDelta) {
         .bind(by.num_microseconds().expect("a short interval")),
     )
     .await;
+    // Nothing may rewrite a reserved quote, so only this transaction, which
+    // moves its clock, runs without the trigger that refuses it.
+    let pool = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    let mut tx = pool.begin().await.expect("transaction opens");
+    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers pause");
+    sqlx::query(
+        "UPDATE wyrd.subscription_operations
+            SET quote = quote || jsonb_build_object(
+                    'quoted_at', (quote->>'quoted_at')::timestamptz - d.by,
+                    'expires_at', (quote->>'expires_at')::timestamptz - d.by)
+           FROM (SELECT $2::bigint * interval '1 microsecond' AS by) d
+          WHERE data_tenant_id = $1 AND quote IS NOT NULL",
+    )
+    .bind(srv.data_tenant_id().as_uuid())
+    .bind(by.num_microseconds().expect("a short interval"))
+    .execute(&mut *tx)
+    .await
+    .expect("quotes move");
+    tx.commit().await.expect("commits");
 }
 
 /// Records `deliveries` of `bytes` each accepted at `at` with the billing meter,
@@ -537,10 +559,142 @@ async fn end_period(srv: &WyrdTestServer) {
     age(srv, length + TimeDelta::hours(1)).await;
 }
 
+/// An upgrade quoted exactly halfway and paid fourteen minutes later costs the
+/// locked $17 and adds the locked 37.5 GiB, from the payment on. The 2 GiB of
+/// excess accepted while the checkout was open stays owed beside the $5 from
+/// before the quote, and what is accepted at the payment already uses the grant.
+///
+/// # Panics
+/// Panics when the price or grant moves, the upgrade covers earlier usage, or
+/// it starts later than its payment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delayed_payment_keeps_its_quote_and_covers_nothing_earlier() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let admin = user(&srv, "delay-admin", &["admin"]).await;
+    let bought = subscribe(&srv, &simulator, &admin, "individual").await;
+    let term = bought.term.expect("the paid term");
+    let half = (term.ends_at - term.starts_at) / 2;
+    let quoted_at = Utc::now().trunc_subsecs(6);
+    age(&srv, term.starts_at + half - quoted_at).await;
+    let mut request = quote(&status(&srv, &admin).await, "team");
+    request["quoted_at"] = json!(quoted_at);
+    let operation = started(start(&srv, &admin, &request).await);
+
+    let open = TimeDelta::minutes(14);
+    age(&srv, open).await;
+    let quoted_at = quoted_at - open;
+    let paid_at = quoted_at + open;
+    accept(&srv, quoted_at - TimeDelta::days(1), 1, 30 * GIB).await;
+    accept(&srv, quoted_at + open / 2, 1, 2 * GIB).await;
+    simulator.set_now(paid_at);
+    pay(&srv, &simulator, operation).await;
+    accept(&srv, paid_at, 1, GIB).await;
+
+    let charges = simulator.charges();
+    assert_eq!(charges.last().expect("paid").amount, "17");
+    let seen = reconciled(&srv, &admin, |seen| accepted(seen, 33 * GIB)).await;
+    let term = seen.term.expect("the term");
+    assert_eq!(term.included_bytes, 25 * GIB + 75 * GIB / 2);
+    let usage = term.usage.expect("measured");
+    assert_eq!(billed(&usage.excess_amount), "7");
+    assert!(about(usage.remaining_bytes, 73 * GIB / 2), "{usage:?}");
+}
+
+/// An upgrade the authority took a payment for once its quote expired is refused,
+/// because its price was locked only until then: the workspace keeps its terms,
+/// and the change waits for the authority to correct its record.
+///
+/// # Panics
+/// Panics when the late payment is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_paid_after_its_quote_expired_is_never_applied() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let admin = user(&srv, "late-payer", &["admin"]).await;
+    let quoted = subscribe(&srv, &simulator, &admin, "individual").await;
+    let operation = started(change(&srv, &admin, &quoted, "team").await);
+    let before = status(&srv, &admin).await;
+    let pending = before.pending.as_ref().expect("reserved");
+    let deadline = pending.quote.expires_at.expect("an upgrade expires");
+
+    simulator.set_now(deadline);
+    simulator.confirm(operation);
+    let base = srv.base_url().expect("bound");
+    let answered = simulator.notify(base, operation).await.expect("answers");
+    assert_eq!(answered, StatusCode::SERVICE_UNAVAILABLE);
+    let after = status(&srv, &admin).await;
+    assert_eq!((after.term, after.pending), (before.term, before.pending));
+}
+
+/// An upgrade's price holds only as long as its quote. Left unpaid past that, it
+/// can never be paid: the page takes nothing, the authority refuses the
+/// operation, and the workspace, still on its plan, must accept a new quote,
+/// which costs and grants less because less of the cycle remains.
+///
+/// # Panics
+/// Panics when the old price is still charged or granted, or no new quote can
+/// be accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_upgrade_quote_needs_a_new_one() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let admin = user(&srv, "expiry-admin", &["admin"]).await;
+    let quoted = subscribe(&srv, &simulator, &admin, "individual").await;
+    let (code_, body) = change(&srv, &admin, &quoted, "team").await;
+    let page = body["checkout"]["url"].as_str().expect("a page").to_owned();
+    let expired = started((code_, body));
+    let charged = simulator.charges();
+
+    let pending = status(&srv, &admin).await.pending.expect("reserved");
+    let expires_at = pending.quote.expires_at.expect("an upgrade expires");
+    assert_eq!(
+        expires_at - pending.quote.quoted_at,
+        TimeDelta::minutes(15),
+        "no longer than the quote itself"
+    );
+    simulator.set_now(expires_at);
+    let paid = reqwest::Client::new()
+        .post(format!("{page}/settle"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("outcome=confirm")
+        .send()
+        .await
+        .expect("the page answers");
+    assert_eq!(paid.status().as_u16(), 410);
+    let base = srv.base_url().expect("bound");
+    let notified = simulator.notify(base, expired).await.expect("answers");
+    assert_eq!(notified, StatusCode::NO_CONTENT);
+    assert_eq!(simulator.charges(), charged, "nothing was charged");
+    let seen = status(&srv, &admin).await;
+    assert_eq!(seen.pending, None, "nothing blocks a new quote");
+    assert_eq!(
+        seen.term.as_ref().expect("the term").plan.name,
+        "individual"
+    );
+
+    age(&srv, TimeDelta::days(3)).await;
+    simulator.set_now(Utc::now().trunc_subsecs(6));
+    let requoted = status(&srv, &admin).await;
+    let renewed = offer(&requoted, "team");
+    let (before, after) = (offer(&quoted, "team"), renewed);
+    assert!(after.added_bytes < before.added_bytes);
+    let operation = started(change(&srv, &admin, &requoted, "team").await);
+    assert_ne!(operation, expired);
+    pay(&srv, &simulator, operation).await;
+    let charges = simulator.charges();
+    assert_eq!(charges.len(), charged.len() + 1);
+    assert_eq!(charges[charged.len()].amount, after.amount_due.as_str());
+    let term = status(&srv, &admin).await.term.expect("the term");
+    assert_eq!(term.included_bytes, 25 * GIB + after.added_bytes);
+}
+
 /// An upgrade paid inside a cycle but confirmed only after that cycle was
-/// invoiced turns $51 billed into $49 owed. The $2 difference is credited once:
-/// refunded when the invoice was paid, and taken off what is owed when it was
-/// not, so a later collection takes the net amount.
+/// invoiced leaves its $36 of excess inside the allowance and makes the next
+/// month cost $49, not $15. The $36 is credited once and in full, whatever the
+/// renewal is short of: refunded when the invoice was paid, and taken off what
+/// is owed when it was not, so a later collection takes the net amount. The $34
+/// is noticed for the next invoice instead.
 ///
 /// # Panics
 /// Panics when a credit is missing, repeated or of another amount, or money
@@ -560,7 +714,7 @@ async fn an_overcharge_is_credited_once_whether_or_not_the_invoice_was_paid() {
             .as_ref()
             .is_some_and(|r| r.paid_at.is_some())
     );
-    assert_eq!(simulator.ledger(), ledger("56.1", "2.2", "0"));
+    assert_eq!(simulator.ledger(), ledger("56.1", "39.6", "0"));
 
     let (srv, admin, simulator, seen) = unpaid;
     assert!(
@@ -570,14 +724,14 @@ async fn an_overcharge_is_credited_once_whether_or_not_the_invoice_was_paid() {
             .is_some_and(|r| r.paid_at.is_none())
     );
     assert_eq!(receipt(&seen).and_then(|r| r.paid_at), None);
-    assert_eq!(simulator.ledger(), ledger("0", "0", "53.9"));
+    assert_eq!(simulator.ledger(), ledger("0", "0", "16.5"));
     simulator.collect();
     let seen = reconciled(&srv, &admin, |seen| {
         receipt(seen).is_some_and(|r| r.paid_at.is_some())
     })
     .await;
     assert_eq!(seen.credits.len(), 1);
-    assert_eq!(simulator.ledger(), ledger("53.9", "0", "0"));
+    assert_eq!(simulator.ledger(), ledger("16.5", "0", "0"));
 }
 
 /// Runs one workspace up to the credit
@@ -635,19 +789,20 @@ async fn late_upgrade(
     reconciled(&srv, &admin, credited).await;
     let seen = reconciled(&srv, &admin, credited).await;
     assert_eq!(seen.term.as_ref().expect("the term").plan.name, "team");
-    assert_eq!(seen.undercharge, None);
+    let short = seen.undercharge.as_ref().map(|short| short.amount.as_str());
+    assert_eq!(short, Some("34"), "the renewal's own shortfall");
     let amounts: Vec<_> = seen.credits.iter().map(|c| c.amount.as_str()).collect();
-    assert_eq!(amounts, ["2"], "credited once, for the difference");
+    assert_eq!(amounts, ["36"], "credited once, in full");
     let returned = seen.credits[0].receipt.as_ref();
-    assert_eq!(taxed(returned), (Some("0.2"), Some("2.2")));
+    assert_eq!(taxed(returned), (Some("3.6"), Some("39.6")));
     assert_eq!(simulator.documents().len(), 2);
     (srv, admin, simulator, seen)
 }
 
 /// An upgrade paid inside a cycle is confirmed only after that cycle's $51
-/// invoice was paid and its $1 shortfall went onto the next, unpaid one. The
-/// $49 then owed returns $2 as a refund of the first invoice and takes the $1
-/// off the second, which is where it was charged.
+/// invoice was paid and its $1 shortfall went onto the next, unpaid one. None
+/// of the excess is owed then, so $36 is refunded of the first invoice and the
+/// $1 comes off the second, which is where each was charged.
 ///
 /// # Panics
 /// Panics when a credit reaches the other invoice, differs or is repeated.
@@ -700,7 +855,8 @@ async fn a_reversed_shortfall_is_credited_to_the_invoice_that_added_it() {
     );
     let second = second.invoice.expect("issued").invoice_id;
 
-    simulator.set_now(paid_at);
+    let pending = status(&srv, &admin).await.pending.expect("reserved");
+    simulator.set_now(pending.quote.quoted_at);
     simulator.confirm(upgrade);
     simulator.set_now(Utc::now().trunc_subsecs(6));
     let credited =
@@ -726,14 +882,14 @@ async fn a_reversed_shortfall_is_credited_to_the_invoice_that_added_it() {
     credits.sort();
     assert_eq!(
         credits,
-        [(first, "2".to_owned()), (second, "1".to_owned())],
+        [(first, "36".to_owned()), (second, "1".to_owned())],
         "each invoice returns only what it charged"
     );
     assert_eq!(
         simulator.ledger(),
         BillingLedger {
             collected: "51".to_owned(),
-            refunded: "2".to_owned(),
+            refunded: "36".to_owned(),
             outstanding: "15".to_owned(),
         }
     );

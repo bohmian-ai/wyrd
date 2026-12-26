@@ -70,3 +70,36 @@ checks.
 
 1. Live PR CI run and platform execution evidence (Postgres, browser, storage emulator, Debian amd64/arm64 and Rocky bundle/image) on the published PR.
 2. Integrated scoped/full workflow comparison and recovery `ci_cases.py` reconciliation occur in `$wyrd-change-review` after `TASK-003` lands.
+
+## TASK-003 — Activate merge-diff selection and positive-first neutral records
+
+- **Status:** `PASS` (Local — Codex `gpt-6.3-astra` medium, Round 2)
+- **Reviewed revision:** `29ff968a1b..a1c5856553` (branch `feat/ci-selection-task-003`)
+
+### Covered obligations
+
+`REQ-001` (verified `base..merge` PR diffing via `"$resolved_base" "$checkout_head"` with `--no-renames`, excluding trunk-only global edits while preserving merge-only edits, moves into/out of `changes/`, and cumulative evidence-only pushes), `REQ-002`/`REQ-003` (positive ownership before explicit `NEUTRAL` exclusion, preserving `architecture/bifrost-design.md` and all five owned Bifrost advice references even alongside `docs/`, explicit allowed `changes/` extensions, fail-closed unknown directory paths, full-plan parameterized neutral-record invariance across all 18 named routes and fixtures, `#290`/`#291` verified fixtures with shallow-checkout safety), and local `REQ-005` (`TESTING.md` updated, zero Rust source parsing or repo scans).
+
+### Verification evidence (`a1c5856553`)
+
+- `mise exec -- git diff --check`: exit 0
+- `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null mise run check:ci-selection` (normal shell and simulated PR CI env `GITHUB_EVENT_NAME=pull_request`, 1m21s combined / ~40s each): exit 0
+  - `.github/scripts/tests/test_select_ci.py`: 6/6 passed
+  - `.github/scripts/tests/test-detect-changes.sh`: 105 passed, 0 failed
+  - `scripts/test-family-runner.sh`: 14/14 passed
+  - `scripts/test-rust-disk.py`: PASS
+  - `.github/scripts/tests/test-verify-required-jobs.sh`: CLI usage + 18 passed
+  - `.github/scripts/tests/test_ci_report.py`: 18 passed
+  - `.github/scripts/tests/test_ci_cases.py`: 15 passed
+- Genuine shallow single-commit clone (`git clone --depth 1`, `git rev-list --count HEAD == 1`) on `a2465b8a97` (identical production files): `mise run check:ci-selection` exit 0 (51.4s).
+
+### Resolved findings (Codex `gpt-6.3-astra` medium Round 1 → Round 2)
+
+1. **Clean-runner Git identity (`test-detect-changes.sh:883`):** bound command-local `-c user.name=Test -c user.email=test@example.com` on `git merge --no-commit` and verified with `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null`.
+2. **Explicit `errexit`-safe negative `grep` & reason assertions (`test-detect-changes.sh`):** replaced `! grep -q "Cargo.lock"` with explicit `if grep ...; then exit 1; fi` and added summary selection-reason assertions (`lane test:board:ui:`, `lane test:identity:ui:`, `neutral: ...`, `docs: docs input ...`).
+3. **Complete fixture invariance (`test_select_ci.py`):** added `keycloak-realm-2.json`, `dex-config.yaml`, and `scripts/identity/with-identity-providers.sh` to the AC 2 parameterized invariance suite (18/18 named routes and declared fixtures).
+
+### Open pre-merge / integrated acceptance gates (distinct from local `PASS`)
+
+1. Live PR CI run on the published TASK-003 PR.
+2. Integrated change acceptance (`$wyrd-change-review`) after TASK-003 merges to `main` (live scoped + full workflow comparison, recovery `ci_cases.py` reconciliation against `17a1551a57` / run `51780746690`, and outstanding TASK-001 live verification notes).

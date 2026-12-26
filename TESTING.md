@@ -278,18 +278,15 @@ python3 .github/scripts/ci_cases.py compare <expected.json> <dir> [<environment>
 It exits 1 unless every required lane exited 0 and every expected case passed. No
 workflow runs the comparison.
 
-The selected `gate:typescript` and `gate:rust:journeys` lanes run in that
-order in one job on a RunsOn 8 CPU / 16 GiB x86_64 runner; every other job,
-including the image and SDK platform jobs, runs on GitHub-hosted runners. A
-complete gate is therefore seven parallel `ci` jobs, and nightly runs the same
-seven plus the isolated Postgres checks. Every job starts after selection with
-no warm-up job, restores one Rust cache (`test`, `clippy`, `napi`, a
-per-architecture `image-*`, or the RunsOn job's `journeys-typescript`), and lets
-Cargo build whatever is still missing. GitHub-hosted jobs use GitHub's cache
-and the RunsOn job uses RunsOn's S3 cache; equal keys on the two never share
-entries. One selected job per cache and backend saves it after success. Pull
-requests restore main's cache and save in their own scope; main updates the
-shared cache for future pull requests. CI
+Every `ci` shard job, including `gate:typescript` and `gate:rust:journeys`, runs
+on a GitHub-hosted `ubuntu-24.04` runner alongside the hosted image and SDK
+platform jobs. A complete gate is therefore eight parallel `ci` jobs, and
+nightly runs the same eight plus the isolated Postgres checks. Every job starts
+after selection with no warm-up job, restores one Rust cache (`test`, `clippy`,
+`napi`, or a per-architecture `image-*`), and lets Cargo build whatever is still
+missing. One selected job per cache saves it after success. Pull requests
+restore main's cache and save in their own scope; main updates the shared cache
+for future pull requests. CI
 sets no linker: Rust links with rustc's platform default, except the arm64
 image build, which `scripts/build.sh` links with lld.
 

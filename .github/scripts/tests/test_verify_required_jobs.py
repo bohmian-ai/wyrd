@@ -1517,7 +1517,8 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                         required_names={
                             "ci (checks)",
                             "ci (rust:families)",
-                            "ci (typescript+rust:journeys)",
+                            "ci (rust:journeys)",
+                            "ci (typescript)",
                             "rust client (ubuntu-24.04)",
                             "rust client (macos-15)",
                             "typescript (ubuntu-24.04)",
@@ -1528,7 +1529,8 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                         env_checks={
                             "rust client (ubuntu-24.04)": "ubuntu-24.04",
                             "rust client (macos-15)": "macos-15",
-                            "ci (typescript+rust:journeys)": "runs-on-8cpu-linux-x64",
+                            "ci (rust:journeys)": "ubuntu-24.04",
+                            "ci (typescript)": "ubuntu-24.04",
                         },
                         lane_checks={
                             "rust client (ubuntu-24.04)": ["test:wyrd-sdk", "test:wyrd-client"],
@@ -1552,14 +1554,16 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                         p,
                         exact_names={
                             "ci (checks)",
-                            "ci (typescript+rust:journeys)",
+                            "ci (rust:journeys)",
+                            "ci (typescript)",
                             "typescript (ubuntu-24.04)",
                             "typescript (macos-15)",
                         },
                         env_checks={
                             "typescript (ubuntu-24.04)": "ubuntu-24.04",
                             "typescript (macos-15)": "macos-15",
-                            "ci (typescript+rust:journeys)": "runs-on-8cpu-linux-x64",
+                            "ci (rust:journeys)": "ubuntu-24.04",
+                            "ci (typescript)": "ubuntu-24.04",
                         },
                         target_checks={"typescript (ubuntu-24.04)": ["tsc", "tests/unit"]},
                     )
@@ -1580,7 +1584,7 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                         },
                         env_checks={
                             "python (macos-15 / py3.13)": "macos-15 / py3.13",
-                            "ci (rust:journeys)": "runs-on-8cpu-linux-x64",
+                            "ci (rust:journeys)": "ubuntu-24.04",
                         },
                         lane_checks={"ci (rust:journeys)": ["test:identity:journey"]},
                         target_checks={
@@ -1670,9 +1674,10 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                             "ci (gate:rust:families)",
                             "ci (gate:rust:gateway)",
                             "ci (gate:rust:bifrost)",
+                            "ci (gate:rust:journeys)",
                             "ci (gate:storage)",
                             "ci (gate:python)",
-                            "ci (gate:typescript+gate:rust:journeys)",
+                            "ci (gate:typescript)",
                             "rust client (macos-15)",
                             "typescript (macos-15)",
                             *py_full_names,
@@ -1683,7 +1688,8 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                             "image (rocky-9-amd64)",
                         },
                         env_checks={
-                            "ci (gate:typescript+gate:rust:journeys)": "runs-on-8cpu-linux-x64",
+                            "ci (gate:rust:journeys)": "ubuntu-24.04",
+                            "ci (gate:typescript)": "ubuntu-24.04",
                             "ui": "ubuntu-24.04",
                             "rocky bundle (amd64)": "rockylinux:9",
                         },

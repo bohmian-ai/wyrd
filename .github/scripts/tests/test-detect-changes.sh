@@ -279,7 +279,7 @@ check_selection "identity fixture selects the identity journey" "full_gate=false
   "tests/fixtures/identity/dex-config.yaml"
 
 # describe_jobs: reads a ci_jobs matrix on stdin and prints one line per job:
-#   <name>: <lanes> (cache <cache>[, saves cache][, on RunsOn])
+#   <name>: <lanes> (cache <cache>[, saves cache])
 describe_jobs() {
   python3 -c '
 import json, sys
@@ -287,8 +287,6 @@ for job in json.load(sys.stdin):
     notes = ["cache " + job["cache"]]
     if job.get("save"):
         notes.append("saves cache")
-    if job.get("runs_on"):
-        notes.append("on RunsOn")
     print("{}: {} ({})".format(job["name"], job["lanes"], ", ".join(notes)))
 '
 }
@@ -321,41 +319,44 @@ expect_jobs "Bifrost-only change runs the Bifrost gate, which saves the test cac
   "bifrost: verify:bifrost (cache test, saves cache)" \
   "$(jobs_for crates/vala/bifrost-forge/src/forge/worker.rs)"
 
-expect_jobs "Rust-only leaf runs no RunsOn job" \
+expect_jobs "Rust-only leaf runs hosted check and family shards only" \
   "checks: check check:deps (cache clippy, saves cache)
 rust:families: test:wyrd (cache test, saves cache)" \
   "$(jobs_for crates/wyrd/wyrd/src/lib.rs)"
 
-expect_jobs "identity fixture runs both protocol and SPA identity journeys, on RunsOn" \
+expect_jobs "identity fixture runs both protocol and SPA identity journeys on ubuntu-24.04" \
   "checks: check check:deps (cache clippy, saves cache)
-rust:journeys: test:identity:journey test:identity:ui (cache journeys-typescript, saves cache, on RunsOn)" \
+rust:journeys: test:identity:journey test:identity:ui (cache test, saves cache)" \
   "$(jobs_for tests/fixtures/identity/dex-config.yaml)"
 
-expect_jobs "TypeScript SDK change runs its lanes, then protocol identity journey alone (no SPA identity suite), in one RunsOn job" \
+expect_jobs "TypeScript SDK change runs its lanes on napi cache and protocol identity journey on test cache" \
   "checks: check check:deps codegen:check (cache clippy, saves cache)
-typescript+rust:journeys: ts:napi:check ts:format:check ts:lints ts:test:integration test:identity:journey (cache journeys-typescript, saves cache, on RunsOn)" \
+rust:journeys: test:identity:journey (cache test, saves cache)
+typescript: ts:napi:check ts:format:check ts:lints ts:test:integration (cache napi, saves cache)" \
   "$(jobs_for sdks/wyrd-sdk-ts/wyrd/src/index.ts)"
 
-expect_jobs "server change runs hosted shard jobs, one RunsOn job, and one writer per cache" \
+expect_jobs "server change runs hosted shard jobs with one writer per cache" \
   "checks: check check:deps check:examples codegen:check (cache clippy, saves cache)
 rust:families: test:wyrd test:shared (cache test, saves cache)
 rust:gateway: test:gateway:gate (cache test)
 rust:bifrost: test:bifrost:gate (cache test)
+rust:journeys: test:identity:journey test:identity:ui test:rust-sdk:journey test:local-dev:journey test:examples (cache test)
 storage: test:storage:matrix (cache test)
 python: py:test:integration (cache test)
-typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey test:identity:ui test:rust-sdk:journey test:local-dev:journey test:examples (cache journeys-typescript, saves cache, on RunsOn)" \
+typescript: ts:napi:check ts:test:integration (cache napi, saves cache)" \
   "$(jobs_for crates/wyrd/wyrd-server/src/state.rs)"
 
-# The complete gate runs every gate shard in mise.toml exactly once: six hosted
-# jobs and one RunsOn job for the TypeScript then Rust journey shards.
+# The complete gate runs every gate shard in mise.toml exactly once as eight
+# hosted ubuntu-24.04 jobs with one writer per cache.
 full_gate_jobs="gate:checks: gate:checks (cache clippy, saves cache)
 gate:rust:families: gate:rust:families (cache test, saves cache)
 gate:rust:gateway: gate:rust:gateway (cache test)
 gate:rust:bifrost: gate:rust:bifrost (cache test)
+gate:rust:journeys: gate:rust:journeys (cache test)
 gate:storage: gate:storage (cache test)
 gate:python: gate:python (cache test)
-gate:typescript+gate:rust:journeys: gate:typescript gate:rust:journeys (cache journeys-typescript, saves cache, on RunsOn)"
-expect_jobs "global change runs the full gate as seven jobs" \
+gate:typescript: gate:typescript (cache napi, saves cache)"
+expect_jobs "global change runs the full gate as eight hosted jobs" \
   "$full_gate_jobs" "$(jobs_for Cargo.lock)"
 expect_jobs "unknown path falls back to the full gate's jobs" \
   "$full_gate_jobs" "$(jobs_for scripts/postgres/with-test-postgres.sh)"
@@ -364,7 +365,7 @@ expect_jobs "nightly runs the full gate's jobs" "$full_gate_jobs" \
     | cut -d= -f2- | describe_jobs)"
 
 # No real change selects TypeScript lanes without the identity journey, so the
-# planner is called directly: the lanes still run alone in the RunsOn job.
+# planner is called directly: the lanes run alone on the napi cache.
 typescript_only="$(cd "$SCRIPT_DIR/.." && python3 -c '
 import importlib.util, json
 spec = importlib.util.spec_from_file_location("select_ci", "select-ci.py")
@@ -372,8 +373,8 @@ select_ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(select_ci)
 print(json.dumps(select_ci.plan_jobs([("gate:typescript", "typescript", ["ts:test:unit"])])))
 ' | describe_jobs)"
-expect_jobs "TypeScript-only selection runs as the RunsOn job" \
-  "typescript: ts:test:unit (cache journeys-typescript, saves cache, on RunsOn)" \
+expect_jobs "TypeScript-only selection runs as a hosted napi-cached job" \
+  "typescript: ts:test:unit (cache napi, saves cache)" \
   "$typescript_only"
 
 zero_outputs="$(mktemp)"
@@ -420,16 +421,18 @@ if grep -q 'fromJSON(needs.changes.outputs.ci_jobs)' <<< "$ci_job" \
 else
   fail "ci must run the ci_jobs matrix and each job's lanes"
 fi
-# Only the planned RunsOn job takes a paid runner; every job starts after
-# selection, with no warm-up job, and the required check aggregates them.
+# Every CI and nightly shard job runs on GitHub-hosted ubuntu-24.04 without
+# RunsOn; every job starts after selection, with no warm-up job, and the
+# required check aggregates them.
 for workflow in lints-test.yml:ci nightly.yml:gate; do
   block="$(job "${workflow%%:*}" "${workflow#*:}")"
-  if grep -q "runs-on: \${{ matrix.job.runs_on && format('runs-on={0}/runner=8cpu-linux-x64/ram=16/volume=100gb/extras=s3-cache', github.run_id) || 'ubuntu-24.04' }}" <<< "$block" \
-    && grep -q 'if: matrix.job.runs_on' <<< "$block" \
+  if grep -q 'runs-on: ubuntu-24.04' <<< "$block" \
+    && ! grep -q 'runs-on/action' <<< "$block" \
+    && ! grep -q 'runs-on=' <<< "$block" \
     && grep -q 'run: python3 .github/scripts/ci_report.py lanes \$CI_LANES$' <<< "$block"; then
-    ok "$workflow runs only the planned RunsOn job on RunsOn, lane by lane"
+    ok "$workflow runs all shards on hosted ubuntu-24.04 without RunsOn, lane by lane"
   else
-    fail "$workflow must run only the planned RunsOn job on RunsOn, lane by lane"
+    fail "$workflow must run all shards on hosted ubuntu-24.04 without RunsOn, lane by lane"
   fi
 done
 ci_complete="$(job lints-test.yml ci-complete)"

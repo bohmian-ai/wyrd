@@ -1,5 +1,22 @@
 # Platform console review
 
+## Integration with main for PR #261
+
+**PASS.** Independent medium review of `eb108ed75057d24ebf1c3376b5197ef131af5c2a`
+against `f2d9f3341b44c5702456d25788f8d1570271bbab` found no blocking
+integration issues. The review covered the seven files changed on both
+branches and reused the slice and repair reviews through [#304](https://github.com/bohmian-ai/wyrd/pull/304).
+The merge preserves the Bifrost test helpers and keeps console quickstarts
+in the hosted Rust journeys job. CLI development dependencies still exercise
+quickstarts without scheduling server images.
+
+All seven suites in `mise run check:ci-selection` passed, including 111
+detector scenarios. Focused plans covered CLI development and shipped
+changes, a published quickstart and the platform browser journey.
+`git diff --check` passed. The full gate and hosted jobs were outside
+this local verdict. The four new quickstart binaries still build empty
+test harnesses for the later CI cleanup to assess.
+
 ## Revision 7 · TASK-012–032 readiness
 
 **READY.** The independent reviewer rechecked the revised [plan](tasks/README.md)

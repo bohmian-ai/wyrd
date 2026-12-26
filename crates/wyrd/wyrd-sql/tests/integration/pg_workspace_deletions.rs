@@ -49,12 +49,11 @@ mod pg_tests {
         ))
     }
 
-    /// Whether any session of the database waits for a lock, asked in `conn`'s
-    /// transaction.
+    /// Whether another session waits for a lock that `conn`'s transaction holds.
     ///
     /// # Panics
     /// Panics when a read fails.
-    async fn somebody_waits(conn: &mut TenantConn<'_>) -> bool {
+    async fn blocks_another(conn: &mut TenantConn<'_>) -> bool {
         // The activity view is otherwise frozen for a transaction.
         sqlx::query("SELECT pg_stat_clear_snapshot()")
             .execute(&mut **conn.transaction())
@@ -63,7 +62,7 @@ mod pg_tests {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
               WHERE datname = current_database()
-                AND cardinality(pg_blocking_pids(pid)) > 0)",
+                AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
         )
         .fetch_one(&mut **conn.transaction())
         .await
@@ -693,6 +692,9 @@ mod pg_tests {
                 .await;
             }
             let claimed = read(&fixture, tenant).await.0.revision;
+            deletions::journaled(operator, tenant, claimed)
+                .await
+                .expect("records");
 
             // The hold has taken its first lock, and not yet the deletion's.
             let mut holding = operator.begin_platform_audited().await.expect("operator");
@@ -704,10 +706,18 @@ mod pg_tests {
             .await
             .expect("locks");
             let hold = Uuid::now_v7();
-            let (start, ()) = tokio::join!(begin(&fixture, tenant), async {
+            let starting = async {
+                decide!(fixture, |c| deletions::start_removal(
+                    &mut c, tenant, claimed
+                ))
+            };
+            let (start, ()) = tokio::join!(starting, async {
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                while !somebody_waits(&mut holding).await {
-                    assert!(std::time::Instant::now() < deadline, "nothing waits");
+                while !blocks_another(&mut holding).await {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the start never waits"
+                    );
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 let placed = deletions::place_hold(&mut holding, tenant, hold, hold, "dispute");
@@ -785,7 +795,7 @@ mod pg_tests {
                 // The release commits once the request waits for it, or went by.
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 while !requested.get() {
-                    if somebody_waits(&mut release).await {
+                    if blocks_another(&mut release).await {
                         break;
                     }
                     assert!(std::time::Instant::now() < deadline, "the request hangs");

@@ -1456,6 +1456,10 @@ async fn an_unrecorded_release_lets_nothing_be_removed() {
         .execute(&mut *paused)
         .await
         .expect("the policy locks");
+    let pausing: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *paused)
+        .await
+        .expect("backend reads");
     run(
         &srv,
         id,
@@ -1470,9 +1474,10 @@ async fn an_unrecorded_release_lets_nothing_be_removed() {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                   WHERE datname = current_database()
-                    AND query LIKE '%wyrd.tenant_policies%FOR UPDATE%'
-                    AND cardinality(pg_blocking_pids(pid)) > 0)",
+                    AND query LIKE 'SELECT 1 FROM wyrd.tenant_policies%FOR UPDATE'
+                    AND $1 = ANY(pg_blocking_pids(pid)))",
             )
+            .bind(pausing)
             .fetch_one(&pool)
             .await
             .expect("activity reads");

@@ -534,6 +534,19 @@ test('hosted: an administrator buys, upgrades and cancels a plan through the sim
   await page.context().close();
 }, timeout);
 
+test('hosted: a change another administrator started is shown without its payment', async () => {
+  const { page } = await signedIn(admin, 'ui-usage-shared');
+  await page.goto(usagePage('ui-usage-shared'));
+  const subscription = region(page, 'Subscription');
+  await subscription.getByText('Waiting for payment of Team · $49.00 now, before tax').waitFor();
+  await subscription.getByText(/ by another administrator, who alone can continue to its payment\. /).waitFor();
+  expect(await subscription.getByRole('button', { name: 'Continue to payment' }).count()).toBe(0);
+  expect(await subscription.getByRole('button', { name: /^Choose/ }).count()).toBe(0);
+  await nothingIsClipped(page);
+  await capture(page, 'waiting-shared');
+  await page.context().close();
+}, timeout);
+
 test('hosted: a renewed workspace over its seats sees what it paid, what it owes and what to do', async () => {
   const { page, recorder } = await signedIn(admin, billedTenant);
   await page.goto(usagePage(billedTenant));

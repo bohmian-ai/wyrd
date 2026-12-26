@@ -718,6 +718,8 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert_eq!(subjects(&api, &address).await, expected);
     let ends = format!("ends {}", on_day(&last, 90));
     newest_says(&api, &address, &[ends]).await;
+    reach_day(&srv, &admin, 89).await;
+    let last = status(&srv, &admin).await;
     // Begun so late that the checkout's own life would outlast the deadline:
     // only the deadline can refuse it.
     let deadline = unpaid(&last).review_at;

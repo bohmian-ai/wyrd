@@ -6,7 +6,10 @@
 //! directory status, its authorization revision and its row together, so every
 //! replica starts or stops refusing the workspace at that commit.
 //! [`start_removal`] is the only way out of `pending` that cannot be undone,
-//! and it re-checks recovery, holds and billing under the row's lock.
+//! and it re-checks recovery, holds and billing under the row's lock; its caller
+//! commits it together with the first removed rows, so `pending` means nothing
+//! is gone and `removing` that something is. An approval whose reason the
+//! workspace paid away ends in `restored` instead, back under review.
 //!
 //! Every decision advances `revision`. The server keeps each one outside the
 //! database as well ([`DeletionDecision`]), and [`reapply`] puts back the ones
@@ -186,15 +189,22 @@ UPDATE wyrd.verifier_executions
        settled_at = statement_timestamp(), updated_at = statement_timestamp()
  WHERE data_tenant_id = $1 AND status IN ('pending', 'retrying', 'running')"#;
 
-/// What keeps a due deletion from becoming irreversible. A plan still inside
-/// its paid period, a checkout that may still settle, and a cycle whose
-/// invoice, correction or payment is outstanding each wait their turn.
+/// What keeps a due deletion from becoming irreversible, and whether an unpaid
+/// renewal is still under operator review. A plan still inside its paid period,
+/// a checkout that may still settle, and a cycle whose invoice, correction or
+/// payment is outstanding each wait their turn. The unpaid renewal of a
+/// subscription already closed for it does not: neither a workspace's own
+/// deletion nor an approved one waits for money that may never come.
 ///
-/// `$2` says an operator approved the erasure. The unpaid renewal they reviewed
-/// is then why it happens, so that cycle alone is no reason to wait. Once it is
-/// paid or no longer under review, nothing justifies the erasure and it waits.
+/// `$2` says an operator approved the erasure, which only a review justifies.
 const BLOCKED_SQL: &str = "
-SELECT array_remove(ARRAY[
+WITH review AS (
+    SELECT EXISTS (
+        SELECT 1 FROM wyrd.subscription_cycles
+         WHERE data_tenant_id = $1 AND delinquency->>'stage' = 'review'
+           AND delinquency->>'ended' IS NULL
+           AND invoice->'receipt'->>'paid_at' IS NULL) AS stands)
+SELECT review.stands AS in_review, array_remove(ARRAY[
     CASE WHEN EXISTS (SELECT 1 FROM platform.workspace_holds
                        WHERE data_tenant_id = $1 AND released_at IS NULL)
          THEN 'hold' END,
@@ -204,18 +214,32 @@ SELECT array_remove(ARRAY[
          THEN 'subscription' END,
     CASE WHEN EXISTS (SELECT 1 FROM wyrd.subscription_operations
                        WHERE data_tenant_id = $1 AND state = 'pending')
-           OR ($2 AND NOT EXISTS (
-              SELECT 1 FROM wyrd.subscription_cycles
-               WHERE data_tenant_id = $1 AND delinquency->>'stage' = 'review'
-                 AND delinquency->>'ended' IS NULL
-                 AND invoice->'receipt'->>'paid_at' IS NULL))
+           OR ($2 AND NOT review.stands)
            OR EXISTS (
               SELECT 1 FROM wyrd.subscription_cycles
                WHERE data_tenant_id = $1 AND due_at IS NOT NULL
                  AND ends_at <= statement_timestamp()
-                 AND NOT ($2 AND (delinquency->>'stage' = 'review'
-                                  AND delinquency->>'ended' IS NULL) IS TRUE))
-         THEN 'payment' END], NULL)";
+                 AND (delinquency->>'stage' IN ('closed', 'review')
+                      AND delinquency->>'ended' IS NULL) IS NOT TRUE)
+         THEN 'payment' END], NULL) AS waits_for
+  FROM review";
+
+/// What [`BLOCKED_SQL`] found.
+#[derive(FromRow)]
+struct Blocks {
+    /// Whether an unpaid renewal is still under operator review.
+    in_review: bool,
+    /// Why removal must wait: `hold`, `subscription`, `payment`.
+    waits_for: Vec<String>,
+}
+
+impl Blocks {
+    /// Whether an approved erasure lost its reason: the reviewed renewal was
+    /// paid or ended, or the workspace runs a paid subscription again.
+    fn void_approval(&self) -> bool {
+        !self.in_review || self.waits_for.iter().any(|by| by == "subscription")
+    }
+}
 
 /// What [`BLOCKED_SQL`] finds against `tenant`'s removal, for an erasure an
 /// operator approved or not. The caller holds the billing lock.
@@ -226,8 +250,8 @@ async fn blocks(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
     approved: bool,
-) -> Result<Vec<String>, Error> {
-    sqlx::query_scalar(BLOCKED_SQL)
+) -> Result<Blocks, Error> {
+    sqlx::query_as(BLOCKED_SQL)
         .bind(tenant.as_uuid())
         .bind(approved)
         .fetch_one(&mut **conn.transaction())
@@ -324,7 +348,9 @@ pub async fn deletion(
 /// lock the fence takes. `recovery` is how long an administrator can undo it;
 /// `None` records an operator-approved erasure, which also takes a workspace
 /// already suspended and is refused while anything but the unpaid renewal under
-/// review would block its removal.
+/// review would block its removal. A suspended workspace, which is as closed as
+/// a deleting one, stays marked suspended until its removal starts, so
+/// withdrawing the approval never lifts the suspension.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement.
@@ -353,24 +379,21 @@ pub async fn request(
         return Ok(RequestOutcome::NameMismatch);
     }
     if recovery.is_none() {
-        let blocked = blocks(conn, tenant, true).await?;
+        let blocked = blocks(conn, tenant, true).await?.waits_for;
         if !blocked.is_empty() {
             return Ok(RequestOutcome::Blocked(blocked));
         }
     }
-    let from: &[&str] = if recovery.is_some() {
-        &["active"]
-    } else {
-        &["active", "suspended"]
-    };
-    if !move_status(conn, tenant, from, "deleting").await? {
+    if !move_status(conn, tenant, &["active"], "deleting").await?
+        && (recovery.is_some() || !suspended(conn, tenant).await?)
+    {
         return Ok(RequestOutcome::Unavailable);
     }
     sqlx::query(STOP_WORK_SQL)
         .bind(tenant.as_uuid())
         .execute(&mut **conn.transaction())
         .await?;
-    let row = sqlx::query_as(AssertSqlSafe(format!(
+    let row: Option<WorkspaceDeletionRow> = sqlx::query_as(AssertSqlSafe(format!(
         "INSERT INTO platform.workspace_deletions
                 (data_tenant_id, revision, origin, state, requested_by, requested_at, recover_until)
          VALUES ($1, 1, $2, 'pending', $3, statement_timestamp(), statement_timestamp() + $4)
@@ -381,6 +404,7 @@ pub async fn request(
                 recover_until = EXCLUDED.recover_until, restored_by = NULL, restored_at = NULL,
                 notified = '{{}}', notified_at = NULL, blocked_by = '{{}}',
                 next_attempt_at = statement_timestamp()
+          WHERE platform.workspace_deletions.state = 'restored'
          RETURNING {COLUMNS}"
     )))
     .bind(tenant.as_uuid())
@@ -391,9 +415,25 @@ pub async fn request(
     })
     .bind(by)
     .bind(recovery)
-    .fetch_one(&mut **conn.transaction())
+    .fetch_optional(&mut **conn.transaction())
     .await?;
-    Ok(RequestOutcome::Requested(Box::new(row)))
+    Ok(row.map_or(RequestOutcome::Unavailable, |row| {
+        RequestOutcome::Requested(Box::new(row))
+    }))
+}
+
+/// Whether an operator suspended `tenant`.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the read.
+async fn suspended(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM platform.tenants
+                         WHERE data_tenant_id = $1 AND status = 'suspended')",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(&mut **conn.transaction())
+    .await
 }
 
 /// Undoes a pending deletion before its recovery ends, in the caller's
@@ -678,9 +718,10 @@ pub async fn journaled(
     .map(|_| ())
 }
 
-/// The workspace's administrators with a verified address who were not yet
-/// told of the current request: active Users holding the built-in `admin` role
-/// for the whole workspace, directly or through a group.
+/// The workspace's administrators not yet told of the current request, each with
+/// a verified address if they have one: active Users whose roles for the whole
+/// workspace, direct or through a group, together grant the `policy:write` and
+/// `users:write` that requesting and undoing a deletion take.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the read.
@@ -688,24 +729,27 @@ pub async fn journaled(
 pub async fn administrators_to_notify(
     operator: &OperatorPool,
     tenant: DataTenantId,
-) -> Result<Vec<(Uuid, String)>, Error> {
+) -> Result<Vec<(Uuid, Option<String>)>, Error> {
     sqlx::query_as(
         "SELECT u.id, c.address
            FROM wyrd.auth_users u
-           JOIN wyrd.auth_user_contacts c
+           LEFT JOIN wyrd.auth_user_contacts c
              ON c.data_tenant_id = u.data_tenant_id AND c.user_id = u.id
           WHERE u.data_tenant_id = $1 AND u.status = 'active'
             AND u.id <> ALL (SELECT unnest(notified) FROM platform.workspace_deletions
                               WHERE data_tenant_id = $1)
-            AND EXISTS (
-                SELECT 1 FROM wyrd.auth_role_bindings b
-                  JOIN wyrd.auth_roles r
-                    ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
-                 WHERE b.data_tenant_id = $1 AND r.name = 'admin' AND r.builtin
-                   AND b.scope = to_jsonb('all'::text)
-                   AND (b.user_id = u.id OR b.group_id IN (
-                       SELECT m.group_id FROM wyrd.auth_group_memberships m
-                        WHERE m.data_tenant_id = $1 AND m.user_id = u.id)))
+            AND (SELECT COALESCE(bool_or(p->>'resource' IN ('policy', 'wildcard')
+                                     AND p->>'action' IN ('write', 'wildcard')), false)
+                    AND COALESCE(bool_or(p->>'resource' IN ('users', 'wildcard')
+                                     AND p->>'action' IN ('write', 'wildcard')), false)
+                   FROM wyrd.auth_role_bindings b
+                   JOIN wyrd.auth_roles r
+                     ON r.data_tenant_id = b.data_tenant_id AND r.id = b.role_id
+                  CROSS JOIN LATERAL jsonb_array_elements(r.permissions) p
+                  WHERE b.data_tenant_id = $1 AND b.scope = to_jsonb('all'::text)
+                    AND (b.user_id = u.id OR b.group_id IN (
+                        SELECT m.group_id FROM wyrd.auth_group_memberships m
+                         WHERE m.data_tenant_id = $1 AND m.user_id = u.id)))
           ORDER BY u.id",
     )
     .bind(tenant.as_uuid())
@@ -740,48 +784,80 @@ pub async fn notified(
     .map(|_| ())
 }
 
-/// Whether [`start_removal`] committed to removing the workspace.
+/// What [`start_removal`] decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemovalStart {
     /// It did; the deletion can no longer be undone.
     Started(Box<WorkspaceDeletionRow>),
     /// It must wait for these: `hold`, `subscription`, `payment`.
     Blocked(Vec<String>),
-    /// It is not due, or was undone.
+    /// The workspace paid, so the operator's approval no longer holds. It is out
+    /// of deletion again; a review still in force keeps it shut.
+    Withdrawn(Box<WorkspaceDeletionRow>),
+    /// It is not due, was undone, or was decided anew since it was claimed; the
+    /// new decision is due on its own.
     NotDue,
 }
 
-/// Commits to removing `tenant`'s data, in the caller's operator transaction:
-/// the one step that cannot be undone.
+/// Starts removing `tenant`'s data, in the caller's operator transaction: the
+/// one step that cannot be undone. Everyone's roles go with it, and the caller
+/// removes more before it commits, so a deletion is `removing` only once data
+/// is gone; interrupted before, it is `pending` and is checked again.
+///
+/// `claimed` is the revision the caller claimed and kept outside the database.
+/// Any other one, or one not kept yet, is not acted on: a restore could
+/// otherwise lose the decision that let the data go, such as a released hold.
 ///
 /// Holds, the subscription and outstanding payment are read under the
 /// deletion's lock, which a hold, an undo and another replica also take, so
-/// exactly one of them wins. Free cycles stop being renewed. A deletion
-/// without a recovery window waits until writes accepted before the fence have
-/// reached their tables, which Scribe seals within ten minutes.
+/// exactly one of them wins. An approval the workspace paid away is withdrawn
+/// rather than left waiting, and a new one is needed to erase it. Free cycles
+/// stop being renewed. A deletion without a recovery window waits until writes
+/// accepted before the fence have reached their tables, which Scribe seals
+/// within ten minutes.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement.
 pub async fn start_removal(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
+    claimed: i64,
 ) -> Result<RemovalStart, Error> {
     // Keeps a payment from settling between the check and the commit.
     lock_billing(conn, tenant).await?;
+    lock_workspace(conn, tenant).await?;
     let due: Option<DeletionOrigin> = sqlx::query_scalar(
         "SELECT origin FROM platform.workspace_deletions
           WHERE data_tenant_id = $1 AND state = 'pending'
+            AND revision = $2 AND journaled_revision = $2
             AND COALESCE(recover_until, requested_at + interval '15 minutes')
                 <= statement_timestamp()
             FOR UPDATE",
     )
     .bind(tenant.as_uuid())
+    .bind(claimed)
     .fetch_optional(&mut **conn.transaction())
     .await?;
     let Some(origin) = due else {
         return Ok(RemovalStart::NotDue);
     };
-    let blocked = blocks(conn, tenant, origin == DeletionOrigin::OperatorApproval).await?;
+    let approved = origin == DeletionOrigin::OperatorApproval;
+    let found = blocks(conn, tenant, approved).await?;
+    if approved && found.void_approval() {
+        let row = sqlx::query_as(AssertSqlSafe(format!(
+            "UPDATE platform.workspace_deletions
+                SET state = 'restored', revision = revision + 1, blocked_by = '{{}}',
+                    restored_at = statement_timestamp(), next_attempt_at = statement_timestamp()
+              WHERE data_tenant_id = $1
+             RETURNING {COLUMNS}"
+        )))
+        .bind(tenant.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await?;
+        move_status(conn, tenant, &["deleting"], "active").await?;
+        return Ok(RemovalStart::Withdrawn(Box::new(row)));
+    }
+    let blocked = found.waits_for;
     if !blocked.is_empty() {
         sqlx::query(
             "UPDATE platform.workspace_deletions SET blocked_by = $2 WHERE data_tenant_id = $1",
@@ -792,10 +868,16 @@ pub async fn start_removal(
         .await?;
         return Ok(RemovalStart::Blocked(blocked));
     }
-    sqlx::query("UPDATE wyrd.subscription_cycles SET due_at = NULL WHERE data_tenant_id = $1")
-        .bind(tenant.as_uuid())
-        .execute(&mut **conn.transaction())
-        .await?;
+    for sql in [
+        "UPDATE wyrd.subscription_cycles SET due_at = NULL WHERE data_tenant_id = $1",
+        "DELETE FROM wyrd.auth_role_bindings WHERE data_tenant_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(tenant.as_uuid())
+            .execute(&mut **conn.transaction())
+            .await?;
+    }
+    move_status(conn, tenant, &["suspended"], "deleting").await?;
     sqlx::query_as(AssertSqlSafe(format!(
         "UPDATE platform.workspace_deletions
             SET state = 'removing', revision = revision + 1, blocked_by = '{{}}',
@@ -1039,8 +1121,15 @@ pub async fn reapply(
         .bind(tenant.as_uuid())
         .execute(&mut **conn.transaction())
         .await?;
-    let to = if removing { "deleted" } else { "deleting" };
-    move_status(conn, tenant, &["active", "suspended", "deleting"], to).await?;
+    // As in [`request`], an approved erasure leaves a suspension in place.
+    let (from, to): (&[&str], _) = if removing {
+        (&["active", "suspended", "deleting"], "deleted")
+    } else if deletion.origin == DeletionOrigin::OperatorApproval {
+        (&["active", "deleting"], "deleting")
+    } else {
+        (&["active", "suspended", "deleting"], "deleting")
+    };
+    move_status(conn, tenant, from, to).await?;
     Ok(reapplied)
 }
 

@@ -880,15 +880,15 @@ pub struct SubscriptionQuote {
     pub amount_due: Decimal,
     /// Ingress bytes the cycle gains.
     pub added_bytes: u64,
-    /// When the quote can no longer be paid: the end of the cycle an upgrade
-    /// was priced for.
+    /// When the quote can no longer be paid, which ends a checkout nobody
+    /// finished; absent only on a first plan reserved before those expired too.
     pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// One subscription change reserved but not yet confirmed.
 ///
-/// Any workspace administrator continues it by sending these values back as a
-/// [`ChangeSubscriptionRequest`].
+/// Only the administrator who started it continues it, by sending these values
+/// back as a [`ChangeSubscriptionRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -907,6 +907,8 @@ pub struct PendingSubscription {
     pub quote: SubscriptionQuote,
     /// When the operation was reserved.
     pub created_at: DateTime<Utc>,
+    /// Whether the caller started it and so can continue to its payment.
+    pub can_continue: bool,
 }
 
 /// What Wyrd asks the billing authority to charge for.
@@ -925,14 +927,17 @@ pub struct AuthorityRequest {
     pub plan: SubscriptionPlan,
     /// What to charge once, before tax.
     pub amount_due: Decimal,
-    /// When the authority must stop accepting payment, if ever.
+    /// When the authority must stop accepting payment and answer
+    /// [`AuthorityOutcome::Declined`], also for terms it first receives later.
     pub expires_at: Option<DateTime<Utc>>,
     /// Where the checkout page sends the browser afterwards.
     pub return_url: String,
 }
 
 /// The billing authority's canonical record of one operation, returned by the
-/// `PUT` above and by `GET /v1/subscription-operations/{operation_id}`.
+/// `PUT` above and by `GET /v1/subscription-operations/{operation_id}`, which
+/// answers `404` for an operation the authority never received. Wyrd then sends
+/// the reserved terms.
 ///
 /// Unknown fields are ignored, so an authority can add its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

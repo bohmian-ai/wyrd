@@ -65,6 +65,9 @@ const RECHECK: Duration = Duration::from_mins(1);
 /// Wait before trying again to tell an administrator or to pass a block.
 const RETRY: Duration = Duration::from_mins(5);
 
+/// Wait before looking whether an administrator verified an address meanwhile.
+const UNREACHABLE: Duration = Duration::from_hours(1);
+
 /// Longest a pending deletion goes unread.
 const IDLE: Duration = Duration::from_hours(24);
 
@@ -411,7 +414,10 @@ impl WorkspaceDeletions {
     /// Takes one claimed deletion one step further: keeps its decision, tells
     /// administrators, starts removal once permitted, or removes what is left.
     /// Removal of an approved erasure starts only right after the billing
-    /// authority was asked again whether the workspace paid.
+    /// authority was asked again whether the workspace paid, and commits with
+    /// the first removed rows: an interruption before that leaves the deletion
+    /// pending, and the next pass asks again. A payment found withdraws the
+    /// approval.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when a store fails, or the billing authority
@@ -436,13 +442,13 @@ impl WorkspaceDeletions {
         let next = match claimed.state {
             DeletionState::Restored | DeletionState::Removed => return Ok(()),
             DeletionState::Pending => {
-                let told = self.notify(state, operator, tenant, claimed).await?;
+                let untold = self.notify(state, operator, tenant, claimed).await?;
                 if claimed.origin == DeletionOrigin::OperatorApproval {
                     let billing = state.subscriptions.as_ref().ok_or_else(|| {
                         unavailable("no billing authority can say whether the workspace paid")
                     })?;
                     match billing.recheck_review(state, tenant).await {
-                        // No longer under review: `start_removal` blocks on it.
+                        // No longer under review: `start_removal` withdraws it.
                         Ok(()) | Err(WyrdError::Conflict { .. }) => {}
                         Err(error) => return Err(error),
                     }
@@ -451,12 +457,21 @@ impl WorkspaceDeletions {
                     .begin_platform_audited()
                     .await
                     .map_err(unavailable)?;
-                let start = deletions::start_removal(&mut conn, tenant)
+                let start = deletions::start_removal(&mut conn, tenant, claimed.revision)
                     .await
                     .map_err(unavailable)?;
+                if matches!(start, RemovalStart::Started(_)) {
+                    remove_tenant_tables(&mut conn, tenant)
+                        .await
+                        .map_err(unavailable)?;
+                }
                 conn.commit().await.map_err(unavailable)?;
                 match start {
-                    // The next claim removes, after this decision is kept.
+                    RemovalStart::Withdrawn(_) => {
+                        tracing::warn!(%tenant, "the workspace paid, so its approved erasure is withdrawn");
+                        return self.keep(operator, tenant).await;
+                    }
+                    // The next claim removes the rest, after this decision is kept.
                     RemovalStart::Started(_) => {
                         tracing::info!(%tenant, "workspace removal started");
                         return Ok(());
@@ -465,8 +480,7 @@ impl WorkspaceDeletions {
                         tracing::info!(%tenant, ?by, "workspace removal is waiting");
                         RETRY
                     }
-                    RemovalStart::NotDue if told => IDLE,
-                    RemovalStart::NotDue => RETRY,
+                    RemovalStart::NotDue => untold.unwrap_or(IDLE),
                 }
             }
             DeletionState::Removing => {
@@ -509,9 +523,12 @@ impl WorkspaceDeletions {
     }
 
     /// Emails every administrator not yet told of the request and returns
-    /// whether nobody is left to tell. An erasure without recovery tells
-    /// nobody. Without a mail relay everybody is still to be told, and is once
-    /// the operator configures one while the deletion is pending.
+    /// how long to wait before trying those left, `None` once nobody is. An
+    /// erasure without recovery tells nobody. Without a mail relay everybody is
+    /// still to be told, and is once the operator configures one while the
+    /// deletion is pending. An administrator without a verified address is
+    /// counted in the log and told once they have one; until then the request is
+    /// never recorded as announced to all.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the store fails. An undelivered
@@ -522,12 +539,12 @@ impl WorkspaceDeletions {
         operator: &OperatorPool,
         tenant: DataTenantId,
         claimed: &WorkspaceDeletionRow,
-    ) -> Result<bool, WyrdError> {
+    ) -> Result<Option<Duration>, WyrdError> {
         let (None, Some(recover_until)) = (claimed.notified_at, claimed.recover_until) else {
-            return Ok(true);
+            return Ok(None);
         };
         let Some(mail) = &state.auth.application_mail else {
-            return Ok(false);
+            return Ok(Some(RETRY));
         };
         let Some((slug, name)) = self
             .postgres
@@ -536,7 +553,7 @@ impl WorkspaceDeletions {
             .await
             .map_err(unavailable)?
         else {
-            return Ok(true);
+            return Ok(None);
         };
         let page = state
             .auth
@@ -544,11 +561,16 @@ impl WorkspaceDeletions {
             .join(&format!("/t/{slug}"))
             .map_err(unavailable)?;
         let mut told = Vec::new();
-        let mut all = true;
+        let mut again = None;
+        let mut unreachable = 0_u32;
         for (user, address) in deletions::administrators_to_notify(operator, tenant)
             .await
             .map_err(unavailable)?
         {
+            let Some(address) = address else {
+                unreachable += 1;
+                continue;
+            };
             let sent = match EmailAddress::parse(&address, "address") {
                 Ok(to) => {
                     mail.send_workspace_deletion(&to, &name, page.as_str(), recover_until)
@@ -560,14 +582,24 @@ impl WorkspaceDeletions {
                 Ok(()) => told.push(user),
                 Err(error) => {
                     tracing::warn!(%tenant, %user, %error, "an administrator was not told of the deletion yet");
-                    all = false;
+                    again = Some(RETRY);
                 }
             }
         }
-        deletions::notified(operator, claimed, &told, all)
+        let nobody = again.is_none() && told.is_empty() && claimed.notified.is_empty();
+        if unreachable > 0 || nobody {
+            tracing::warn!(
+                %tenant,
+                unreachable,
+                "administrators without a verified address were not told of the deletion, or \
+                 nobody was"
+            );
+            again = again.or(Some(UNREACHABLE));
+        }
+        deletions::notified(operator, claimed, &told, again.is_none())
             .await
             .map_err(unavailable)?;
-        Ok(all)
+        Ok(again)
     }
 }
 

@@ -276,10 +276,11 @@ pub async fn mark_tenant_failed(
 ///
 /// Suspension freezes a tenant: its principals stop authenticating while every
 /// row, grant, and credential survives, so resuming restores exactly what was
-/// there. Returns whether the transition applied.
+/// there. A tenant whose erasure is pending or under way is not resumed. Returns
+/// whether the transition applied.
 ///
 /// # Errors
-/// Returns [`SqlError::Query`] when the update fails.
+/// Returns [`SqlError::Query`] when a statement fails.
 pub async fn set_tenant_suspended(
     conn: &mut TenantConn<'_>,
     data_tenant_id: DataTenantId,
@@ -290,10 +291,19 @@ pub async fn set_tenant_suspended(
     } else {
         ("active", "suspended")
     };
+    // An approval in progress holds this row and is seen once it commits.
+    sqlx::query("SELECT 1 FROM platform.tenants WHERE data_tenant_id = $1 FOR UPDATE")
+        .bind(data_tenant_id.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .map_err(SqlError::from)?;
     let result = sqlx::query(
         "UPDATE platform.tenants
             SET status = $2, updated_at = now()
-          WHERE data_tenant_id = $1 AND status = $3",
+          WHERE data_tenant_id = $1 AND status = $3
+            AND ($2 <> 'active' OR NOT EXISTS (
+                SELECT 1 FROM platform.workspace_deletions d
+                 WHERE d.data_tenant_id = $1 AND d.state <> 'restored'))",
     )
     .bind(data_tenant_id.as_uuid())
     .bind(next)

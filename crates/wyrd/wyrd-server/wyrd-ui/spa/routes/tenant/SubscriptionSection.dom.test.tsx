@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, test, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { BillingReceipt, BrowserSessionView, SubscriptionDelinquency, SubscriptionOffer, SubscriptionPlan, SubscriptionStatus, SubscriptionTerm } from '@spa/generated/contracts';
+import type { BillingReceipt, BrowserSessionView, PendingSubscription, SubscriptionDelinquency, SubscriptionOffer, SubscriptionPlan, SubscriptionStatus, SubscriptionTerm } from '@spa/generated/contracts';
 import { queryKeys } from '@spa/lib/queries';
 import { SubscriptionSection } from './SubscriptionSection';
 
@@ -94,6 +94,25 @@ test.each<[string, Partial<SubscriptionStatus>]>([
   const { host } = await shown(status);
   expect(host.textContent).toContain(_ === 'scheduled' ? 'then $1.0049 per 1 GiB' : '$1,234,567,890,123,456.789');
   if (_ === 'on offer') expect(host.textContent).toContain('$1.0049 per 1 GiB');
+});
+
+test('only the administrator who started a change is offered its payment', async () => {
+  const pending: PendingSubscription = {
+    operation_id: TERM.operation_id!,
+    request_id: TERM.operation_id!,
+    plan: PLAN,
+    catalog_revision: STATUS.catalog_revision,
+    expected_revision: STATUS.policy_revision,
+    quote: { change: 'start', quoted_at: AT, amount_due: '15', added_bytes: 0, expires_at: TERM.starts_at },
+    created_at: AT,
+    can_continue: true,
+  };
+  const mine = await shown({ pending });
+  expect(mine.button('Continue to payment')).toBeDefined();
+  await unmount();
+  const theirs = await shown({ pending: { ...pending, can_continue: false } });
+  expect(theirs.button('Continue to payment')).toBeUndefined();
+  expect(theirs.host.textContent).toContain('by another administrator, who alone can continue');
 });
 
 test('a running cycle shows what is left and owed, and never a tax nobody calculated', async () => {

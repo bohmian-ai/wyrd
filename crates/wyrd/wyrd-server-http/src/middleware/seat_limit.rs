@@ -13,6 +13,7 @@ use axum::extract::{MatchedPath, State};
 use axum::http::{Method, Request};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use wyrd_server_auth::tenant_policy::ReviewAccess;
 use wyrd_server_auth::{AuthHandles, AuthenticatedPrincipal, TenantPolicies};
 
 use crate::error::WyrdErrorResponse;
@@ -175,11 +176,15 @@ pub async fn require_seats(
     if let Some(principal) = request.extensions().get::<AuthenticatedPrincipal>() {
         let principal = principal.principal();
         let operator = handles.postgres().operator_pool();
-        let reads_subscription =
-            request.method() == Method::GET && route == Some("tenant/subscription");
+        let needed = match (request.method(), route) {
+            (&Method::GET, Some("tenant/subscription")) => ReviewAccess::ReadSubscription,
+            (&Method::GET, Some("tenant/deletion"))
+            | (&Method::POST, Some("tenant/deletion/restore")) => ReviewAccess::RecoverDeletion,
+            _ => ReviewAccess::None,
+        };
         let admitted = async {
             policies
-                .admit_caller(operator.as_ref(), principal, reads_subscription)
+                .admit_caller(operator.as_ref(), principal, needed)
                 .await?;
             if kept {
                 return Ok(());

@@ -94,6 +94,19 @@ impl From<BudgetDecision> for BudgetState {
     }
 }
 
+/// What a request reads or does that a workspace waiting for an operator's
+/// review of its unpaid subscription may still allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewAccess {
+    /// Nothing; the request is refused.
+    None,
+    /// Reading the subscription, which says what happened.
+    ReadSubscription,
+    /// Reading or undoing the workspace's deletion, allowed only while one is in
+    /// force. Its recovery has its own deadline, which nonpayment never shortens.
+    RecoverDeletion,
+}
+
 /// One tenant's effective resource rules and the snapshot published for
 /// exactly that revision, as of `loaded_at`.
 #[derive(Debug)]
@@ -689,9 +702,10 @@ impl TenantPolicies {
     /// workspace's unpaid subscription.
     ///
     /// Once that closed only administrators, who hold `policy:write`, get in;
-    /// once self-service recovery ended nobody does, except to read what happened
-    /// (`reads_subscription`). Answers from [`Self::budgets`], so a cached tenant
-    /// costs no SQL, and without looking on a deployment that sells no plans.
+    /// once self-service recovery ended nobody does, except for what `needed`
+    /// says a workspace under review keeps. Answers from [`Self::budgets`], so a
+    /// cached tenant costs no SQL, and without looking on a deployment that sells
+    /// no plans.
     ///
     /// # Errors
     /// Returns `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` for a refused request, and the
@@ -701,23 +715,25 @@ impl TenantPolicies {
         &self,
         operator: Option<&OperatorPool>,
         principal: &Principal,
-        reads_subscription: bool,
+        needed: ReviewAccess,
     ) -> Result<(), WyrdError> {
         if !self.sells_plans {
             return Ok(());
         }
         let operator =
             operator.ok_or_else(|| unavailable("no operator pool reads tenant policy"))?;
-        let stage = self
-            .budgets(operator, principal.tenant_id)
-            .await?
-            .and_then(|budgets| budgets.delinquency);
+        let budgets = self.budgets(operator, principal.tenant_id).await?;
+        let stage = budgets.as_ref().and_then(|budgets| budgets.delinquency);
         let admitted = match stage {
             None | Some(DelinquencyStage::Grace | DelinquencyStage::Restricted) => return Ok(()),
             Some(DelinquencyStage::Closed) => principal
                 .effective_permissions
                 .contains(&Permission::policy_write()),
-            Some(DelinquencyStage::Review) => reads_subscription,
+            Some(DelinquencyStage::Review) => match needed {
+                ReviewAccess::None => false,
+                ReviewAccess::ReadSubscription => true,
+                ReviewAccess::RecoverDeletion => budgets.is_some_and(|budgets| budgets.deleting),
+            },
         };
         match stage {
             Some(stage) if !admitted => Err(unpaid(stage)),

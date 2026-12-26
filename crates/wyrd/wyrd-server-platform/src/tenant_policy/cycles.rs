@@ -30,6 +30,10 @@ const RECONCILIATION_WINDOW: TimeDelta = TimeDelta::hours(24);
 /// How long a quote can be accepted, and an upgrade paid at it.
 const QUOTE_LIFETIME: TimeDelta = TimeDelta::minutes(15);
 
+/// How long the checkout of a new subscription can be paid. Its price does not
+/// depend on when, so this only frees the workspace of one nobody finished.
+const START_LIFETIME: TimeDelta = TimeDelta::hours(24);
+
 /// Measuring interval of a running cycle whose plan caps ingress, well inside
 /// the five minutes after which admission calls a measurement stale.
 const CAPPED_INTERVAL: Duration = Duration::from_mins(2);
@@ -88,7 +92,8 @@ fn sum<'a>(amounts: impl IntoIterator<Item = &'a Decimal>) -> GatewayCost {
 ///
 /// Nothing is sold to a workspace restricted for nonpayment, which pays its
 /// invoice instead, or to one waiting for operator review. Once its
-/// subscription closed only a new one is, payable until that review. A plan
+/// subscription closed only a new one is, payable until that review. A new
+/// subscription is otherwise payable for [`START_LIFETIME`]. A plan
 /// priced in another currency than the running one is not offered either: no
 /// proration, renewal or invoice can combine the two.
 ///
@@ -103,14 +108,15 @@ fn quote(
     target: &SubscriptionPlan,
     at: DateTime<Utc>,
 ) -> Result<Option<SubscriptionQuote>, WyrdError> {
+    let start = |deadline: DateTime<Utc>| SubscriptionQuote {
+        expires_at: Some(deadline.min(at + START_LIFETIME)),
+        ..start_quote(target, at)
+    };
     if let Some(unpaid) = &row.delinquency {
         match unpaid.stage {
             DelinquencyStage::Grace => {}
             DelinquencyStage::Closed if target.is_paid() => {
-                return Ok(Some(SubscriptionQuote {
-                    expires_at: Some(unpaid.starts(DelinquencyStage::Review)),
-                    ..start_quote(target, at)
-                }));
+                return Ok(Some(start(unpaid.starts(DelinquencyStage::Review))));
             }
             _ => return Ok(None),
         }
@@ -120,7 +126,7 @@ fn quote(
         None => None,
     };
     let Some((cycle, current)) = running else {
-        return Ok(target.is_paid().then(|| start_quote(target, at)));
+        return Ok(target.is_paid().then(|| start(DateTime::<Utc>::MAX_UTC)));
     };
     if at >= cycle.ends_at || row.read_at >= cycle.ends_at || target.name == current.name {
         return Ok(None);

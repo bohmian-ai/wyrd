@@ -373,7 +373,7 @@ async fn authorize_bearer(
         .admit_caller(
             state.postgres.operator_pool().as_ref(),
             &verified.principal,
-            false,
+            wyrd_server_auth::tenant_policy::ReviewAccess::None,
         )
         .await
         .map_err(status)?;

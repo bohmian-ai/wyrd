@@ -132,7 +132,8 @@ impl Subscriptions {
     }
 
     /// Calls the authority at `path`: a `PUT` of `submit`, or a `GET` without
-    /// it. Callers hold no open transaction.
+    /// it, which is `None` for a record the authority does not have. Callers hold
+    /// no open transaction.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the authority cannot be reached,
@@ -141,7 +142,7 @@ impl Subscriptions {
         &self,
         path: &str,
         submit: Option<&(impl Serialize + Sync)>,
-    ) -> Result<T, WyrdError> {
+    ) -> Result<Option<T>, WyrdError> {
         let url = self
             .settings
             .authority
@@ -161,6 +162,9 @@ impl Subscriptions {
             .send()
             .await
             .map_err(authority_unavailable)?;
+        if submit.is_none() && response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !response.status().is_success() {
             return Err(authority_unavailable(response.status()));
         }
@@ -181,7 +185,10 @@ impl Subscriptions {
         document: &(impl Serialize + Sync),
         expected: (Uuid, DataTenantId, &wyrd_spec::accounting::Decimal),
     ) -> Result<BillingReceipt, WyrdError> {
-        let receipt: AuthorityReceipt = self.call(path, Some(document)).await?;
+        let receipt: AuthorityReceipt = self
+            .call(path, Some(document))
+            .await?
+            .ok_or_else(|| authority_unavailable("no receipt"))?;
         if (receipt.document_id, receipt.tenant_id, &receipt.amount) != expected {
             tracing::error!(document = %expected.0, "the billing authority acknowledged another document");
             return Err(authority_unavailable("mismatched receipt"));
@@ -199,8 +206,9 @@ impl Subscriptions {
     /// record, checked against the terms Wyrd pinned. Those lock an upgrade's
     /// price only until its quote expires, so a payment from then on breaks them.
     ///
-    /// `submit` carries the terms to charge; without it the record is read.
-    /// Callers hold no open transaction.
+    /// `submit` hands over those terms, returning the browser to its page;
+    /// without it the record is read, and is `None` when the authority never
+    /// received the operation. Callers hold no open transaction.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the authority cannot be reached,
@@ -209,11 +217,27 @@ impl Subscriptions {
     async fn canonical(
         &self,
         row: &SubscriptionOperationRow,
-        submit: Option<&AuthorityRequest>,
-    ) -> Result<AuthorityOperation, WyrdError> {
+        submit: Option<Url>,
+    ) -> Result<Option<AuthorityOperation>, WyrdError> {
         let path = format!("/v1/subscription-operations/{}", row.operation_id);
-        let record: AuthorityOperation = self.call(&path, submit).await?;
         let terms = row.quoted();
+        let request = match submit {
+            Some(return_url) => Some(AuthorityRequest {
+                tenant_id: DataTenantId::new(row.data_tenant_id).map_err(unavailable)?,
+                catalog_revision: row.catalog_revision.clone(),
+                plan: row.plan.0.clone(),
+                amount_due: terms.amount_due.clone(),
+                expires_at: terms.expires_at,
+                return_url: return_url.into(),
+            }),
+            None => None,
+        };
+        let Some(record) = self
+            .call::<AuthorityOperation>(&path, request.as_ref())
+            .await?
+        else {
+            return Ok(None);
+        };
         let late = terms.change == SubscriptionChange::Upgrade
             && matches!(record.outcome, AuthorityOutcome::Confirmed { confirmed_at }
                 if terms.expires_at.is_some_and(|deadline| confirmed_at >= deadline));
@@ -230,7 +254,7 @@ impl Subscriptions {
             );
             return Err(authority_unavailable("mismatched record"));
         }
-        Ok(record)
+        Ok(Some(record))
     }
 
     /// `page`, a checkout or portal the authority answered with, when it is on
@@ -303,7 +327,9 @@ impl Subscriptions {
     }
 
     /// Reads one operation's canonical record and settles it, whatever told
-    /// Wyrd to look; an operation already settled asks nothing.
+    /// Wyrd to look; an operation already settled asks nothing. One the
+    /// authority never received, because the call after the reservation was lost,
+    /// is handed over now, so its terms can still be paid or expire.
     ///
     /// # Errors
     /// Returns `NotFound` when `tenant` has no such operation and
@@ -330,7 +356,12 @@ impl Subscriptions {
         if row.state != OperationState::Pending {
             return Ok(());
         }
-        let record = self.canonical(&row, None).await?;
+        let mut record = self.canonical(&row, None).await?;
+        if record.is_none() {
+            let (_, page) = subscription_page(state, tenant).await?;
+            record = self.canonical(&row, Some(page)).await?;
+        }
+        let record = record.ok_or_else(|| authority_unavailable("no record"))?;
         Self::settle(state, tenant, &record).await
     }
 
@@ -950,7 +981,10 @@ async fn read_subscription(
         limits: cycles::limits(&row, None),
         members: u32::try_from(row.members).unwrap_or(u32::MAX),
         standalone_bytes: row.standalone_bytes.map(count),
-        pending: row.pending.map(|row| pending(row.0)).transpose()?,
+        pending: row
+            .pending
+            .map(|row| pending(row.0, caller.principal.id.as_uuid()))
+            .transpose()?,
     }))
 }
 
@@ -960,8 +994,8 @@ async fn read_subscription(
 /// its checkout page; the workspace keeps its current terms until the authority
 /// confirms payment. A cheaper plan, or the free one, is scheduled for the end
 /// of the cycle without asking the authority. The same request, sent again by
-/// any administrator, continues the same change, so a timeout never charges
-/// twice.
+/// the same administrator, continues the same change, so a timeout never charges
+/// twice. Nobody else can continue it; an unfinished one expires.
 ///
 /// # Errors
 /// Returns a stable Wyrd error for an invalid body, without `policy:write`,
@@ -983,7 +1017,8 @@ async fn read_subscription(
         (status = 403, description = "The principal lacks policy:write \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 409, description = "The quote is out of date, another change is pending or \
-          scheduled, or this request already settled; read the subscription again \
+          scheduled, another administrator started this one, or this request already settled; \
+          read the subscription again \
           (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
         (status = 503, description = "The policy store or the billing authority is unavailable; \
           send the same request again (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
@@ -1087,6 +1122,13 @@ async fn change_subscription(
         Reservation::Busy => {
             return Err(conflict("pending", "another plan change is pending or scheduled").into());
         }
+        Reservation::Foreign => {
+            return Err(conflict(
+                "started_by_another",
+                "another administrator started this change, and only they can continue its payment",
+            )
+            .into());
+        }
         Reservation::Stale => return Err(stale().into()),
         Reservation::Reused => {
             return Err(WyrdError::Validation {
@@ -1096,20 +1138,10 @@ async fn change_subscription(
             .into());
         }
     };
-    let terms = row.quoted();
     let record = billing
-        .canonical(
-            &row,
-            Some(&AuthorityRequest {
-                tenant_id: tenant,
-                catalog_revision: row.catalog_revision.clone(),
-                plan: row.plan.0.clone(),
-                amount_due: terms.amount_due,
-                expires_at: terms.expires_at,
-                return_url: return_url.into(),
-            }),
-        )
-        .await?;
+        .canonical(&row, Some(return_url))
+        .await?
+        .ok_or_else(|| authority_unavailable("no record"))?;
     if record.outcome != AuthorityOutcome::Pending {
         Subscriptions::settle(&state, tenant, &record).await?;
         return Err(settled().into());
@@ -1177,7 +1209,10 @@ async fn open_billing_portal(
         return_url: return_url.into(),
     };
     let path = format!("/v1/portal-sessions/{}", Uuid::now_v7());
-    let portal: AuthorityPortal = billing.call(&path, Some(&request)).await?;
+    let portal: AuthorityPortal = billing
+        .call(&path, Some(&request))
+        .await?
+        .ok_or_else(|| authority_unavailable("no portal"))?;
     if portal.tenant_id != tenant_id {
         tracing::error!(tenant = %tenant_id, "the billing authority opened another workspace's portal");
         return Err(authority_unavailable("mismatched portal").into());
@@ -1361,7 +1396,7 @@ fn configured(state: &PlatformState) -> Result<Arc<Subscriptions>, WyrdError> {
 ///
 /// # Errors
 /// Returns `Internal` when a stored id is invalid.
-fn pending(row: SubscriptionOperationRow) -> Result<PendingSubscription, WyrdError> {
+fn pending(row: SubscriptionOperationRow, reader: Uuid) -> Result<PendingSubscription, WyrdError> {
     Ok(PendingSubscription {
         quote: row.quoted(),
         operation_id: stored(SubscriptionOperationId::new(row.operation_id))?,
@@ -1370,6 +1405,7 @@ fn pending(row: SubscriptionOperationRow) -> Result<PendingSubscription, WyrdErr
         catalog_revision: row.catalog_revision,
         expected_revision: stored(TenantPolicyRevisionId::new(row.expected_revision))?,
         created_at: row.created_at,
+        can_continue: row.created_by_principal_id == reader,
     })
 }
 

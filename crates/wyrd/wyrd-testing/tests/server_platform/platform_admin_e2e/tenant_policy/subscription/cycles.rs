@@ -102,7 +102,7 @@ async fn operator_sql(
 ///
 /// # Panics
 /// Panics when the cycles cannot be rewritten.
-pub(super) async fn age(srv: &WyrdTestServer, by: TimeDelta) {
+pub(crate) async fn age(srv: &WyrdTestServer, by: TimeDelta) {
     operator_sql(
         srv,
         sqlx::query(

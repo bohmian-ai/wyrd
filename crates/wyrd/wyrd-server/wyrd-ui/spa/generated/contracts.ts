@@ -11737,10 +11737,14 @@ export interface PasswordSignupRequest {
 /**
  * One subscription change reserved but not yet confirmed.
  *
- * Any workspace administrator continues it by sending these values back as a
- * [`ChangeSubscriptionRequest`].
+ * Only the administrator who started it continues it, by sending these values
+ * back as a [`ChangeSubscriptionRequest`].
  */
 export interface PendingSubscription {
+  /**
+   * Whether the caller started it and so can continue to its payment.
+   */
+  readonly can_continue: boolean;
   /**
    * Catalog revision they were quoted at.
    */
@@ -18545,8 +18549,8 @@ export interface SubscriptionQuote {
    */
   readonly change: SubscriptionChange;
   /**
-   * When the quote can no longer be paid: the end of the cycle an upgrade
-   * was priced for.
+   * When the quote can no longer be paid, which ends a checkout nobody
+   * finished; absent only on a first plan reserved before those expired too.
    */
   readonly expires_at?: string | null;
   /**

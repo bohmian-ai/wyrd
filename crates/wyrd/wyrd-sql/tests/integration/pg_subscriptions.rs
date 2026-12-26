@@ -1,18 +1,25 @@
 mod pg_tests {
     //! Who can settle a subscription operation and what settling it grants.
 
+    use std::time::Duration;
+
     use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
     use serde_json::json;
     use tracing::Instrument as _;
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_dev_fixtures::statements::StatementCapture;
-    use wyrd_spec::subscription::{CycleDelinquency, DelinquencyStage, SubscriptionPlan};
-    use wyrd_sql::queries::subscriptions::{
-        Decision, Payment, Quote, Reservation, Settlement, close, confirm, cycles, delinquent,
-        invoiced, operation, reserve, schedule, start_quote, status, undo,
+    use wyrd_spec::DataTenantId;
+    use wyrd_spec::subscription::{
+        CycleDelinquency, DelinquencyStage, SubscriptionChange, SubscriptionPlan, SubscriptionQuote,
     };
-    use wyrd_sql::queries::tenant_policies::tenant_policy;
+    use wyrd_sql::TenantConn;
+    use wyrd_sql::queries::subscriptions::{
+        Decision, Payment, Quote, Reservation, Settlement, close, confirm, cycles, decline,
+        delinquent, invoiced, operation, renew, reserve, schedule, start_quote, status,
+        stop_renewal, undo,
+    };
+    use wyrd_sql::queries::tenant_policies::{tenant_policy, tenant_policy_entries};
 
     /// The SQLSTATE of a refused statement.
     ///
@@ -421,6 +428,241 @@ mod pg_tests {
             let recorded = latest.operation_id.map(|id| id.as_uuid());
             assert_eq!(recorded, bought.last().copied(), "{slug} is recorded");
         }
+    }
+
+    /// Reserves `plan` for `tenant` as quoted at `at` and returns the operation.
+    ///
+    /// # Panics
+    /// Panics when it is not reserved.
+    async fn reserved(
+        conn: &mut TenantConn<'_>,
+        tenant: DataTenantId,
+        plan: &SubscriptionPlan,
+        change: SubscriptionChange,
+        at: DateTime<Utc>,
+    ) -> Uuid {
+        let revision = tenant_policy(conn, tenant)
+            .await
+            .expect("policy reads")
+            .expect("policy exists")
+            .revision;
+        let quote = Quote {
+            request_id: Uuid::now_v7(),
+            principal: Uuid::now_v7(),
+            expected_revision: revision,
+            catalog_revision: "r1",
+            plan_name: &plan.name,
+            quoted_at: at,
+        };
+        let terms = SubscriptionQuote {
+            change,
+            ..start_quote(plan, at)
+        };
+        match reserve(conn, tenant, quote, |_| Decision::Pay(plan, terms))
+            .await
+            .expect("reserves")
+        {
+            Reservation::Pending(row) => row.operation_id,
+            other => panic!("the quote is reserved: {other:?}"),
+        }
+    }
+
+    /// The authority's answer in every case below.
+    const ANSWER: Settlement<'static> = Settlement {
+        provider_reference: "p1",
+        version: 1,
+    };
+
+    /// An upgrade paid before its cycle ended, learned of only after the
+    /// workspace's renewals were stopped and its free cycle opened, keeps what
+    /// was paid and leaves the free cycle, its limits and its renewal alone.
+    ///
+    /// # Panics
+    /// Panics when the free cycle becomes paid or the payment is lost.
+    #[tokio::test]
+    async fn a_late_upgrade_never_replaces_the_free_plan_that_followed() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let (individual, team, free) = (
+            plan("individual", "15"),
+            plan("team", "49"),
+            SubscriptionPlan {
+                resources: serde_json::from_value(json!({ "member_limit": 3 })).expect("limits"),
+                ..plan("free", "0")
+            },
+        );
+        let operator = fixture.operator_pool();
+        let mut conn = operator.begin_platform_audited().await.expect("operator");
+        let bought_at = Utc::now().trunc_subsecs(6) - TimeDelta::days(10);
+        let first = reserved(
+            &mut conn,
+            tenant,
+            &individual,
+            SubscriptionChange::Start,
+            bought_at,
+        )
+        .await;
+        assert!(
+            confirm(&mut conn, tenant, first, ANSWER, &payment(bought_at))
+                .await
+                .expect("confirms")
+        );
+        let paid_at = bought_at + TimeDelta::days(9);
+        let upgrade = reserved(
+            &mut conn,
+            tenant,
+            &team,
+            SubscriptionChange::Upgrade,
+            paid_at,
+        )
+        .await;
+        stop_renewal(&mut conn, tenant, Uuid::now_v7(), &free)
+            .await
+            .expect("renewals stop");
+        sqlx::query("UPDATE wyrd.subscription_cycles SET ends_at = statement_timestamp()")
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("time passes");
+        renew(&mut conn, tenant).await.expect("renews");
+        assert!(
+            confirm(&mut conn, tenant, upgrade, ANSWER, &payment(paid_at))
+                .await
+                .expect("confirms")
+        );
+
+        let seen = status(&mut conn, tenant)
+            .await
+            .expect("reads")
+            .expect("workspace");
+        let [now_free, paid] = seen.cycles.as_slice() else {
+            panic!("the free cycle follows the paid one: {:?}", seen.cycles);
+        };
+        assert_eq!(paid.latest().expect("terms").plan, team);
+        assert_eq!(now_free.segments.len(), 1);
+        assert_eq!(now_free.latest().expect("terms").plan, free);
+        assert_eq!(now_free.scheduled, None);
+        conn.commit().await.expect("commits");
+        let entry = tenant_policy_entries(operator, &[tenant.as_uuid()])
+            .await
+            .expect("the policy reads")
+            .remove(0);
+        assert_eq!(entry.plan_resources.0, free.resources);
+    }
+
+    /// An upgrade whose terms were replaced after it was priced is not applied
+    /// on top of the new ones: nothing is granted and the payment stays pending.
+    ///
+    /// # Panics
+    /// Panics when it is applied or forgotten.
+    #[tokio::test]
+    async fn an_upgrade_priced_against_replaced_terms_is_not_applied() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let (individual, team) = (plan("individual", "15"), plan("team", "49"));
+        let operator = fixture.operator_pool();
+        let mut conn = operator.begin_platform_audited().await.expect("operator");
+        let at = Utc::now().trunc_subsecs(6) - TimeDelta::days(10);
+        let first = reserved(
+            &mut conn,
+            tenant,
+            &individual,
+            SubscriptionChange::Start,
+            at,
+        )
+        .await;
+        confirm(&mut conn, tenant, first, ANSWER, &payment(at))
+            .await
+            .expect("confirms");
+        let quoted_at = at + TimeDelta::days(1);
+        let change = SubscriptionChange::Upgrade;
+        let upgrade = reserved(&mut conn, tenant, &team, change, quoted_at).await;
+        sqlx::query(
+            "UPDATE wyrd.subscription_cycles
+                SET segments = segments || jsonb_build_array(
+                        jsonb_set(segments->0, '{effective_at}', to_jsonb($1::timestamptz)))",
+        )
+        .bind(quoted_at + TimeDelta::minutes(1))
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the terms are replaced");
+        conn.commit().await.expect("commits");
+
+        let mut conn = operator.begin_platform_audited().await.expect("operator");
+        let paid = payment(quoted_at + TimeDelta::minutes(2));
+        let refused = confirm(&mut conn, tenant, upgrade, ANSWER, &paid).await;
+        assert!(refused.is_err(), "{refused:?}");
+        drop(conn);
+        let mut conn = fixture.tenant_conn().await.expect("connects");
+        let seen = status(&mut conn, tenant).await.expect("reads");
+        let seen = seen.expect("workspace");
+        assert_eq!(
+            seen.pending.as_ref().map(|row| row.operation_id),
+            Some(upgrade)
+        );
+        let terms = seen.cycle().expect("a cycle").latest().expect("terms");
+        assert_eq!(terms.plan, individual);
+    }
+
+    /// Two contradicting answers about one operation race: the refusal has not
+    /// committed when the confirmation arrives. The one that wins the workspace's
+    /// lock settles it, and the other grants nothing.
+    ///
+    /// # Panics
+    /// Panics when a refused operation leaves a cycle, or the race never happens.
+    #[tokio::test]
+    async fn a_refusal_and_a_confirmation_never_both_apply() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let operator = fixture.operator_pool();
+        let at = Utc::now().trunc_subsecs(6);
+        let mut conn = operator.begin_platform_audited().await.expect("operator");
+        let start = SubscriptionChange::Start;
+        let bought = reserved(&mut conn, tenant, &plan("team", "49"), start, at).await;
+        conn.commit().await.expect("commits");
+
+        let mut refusing = operator.begin_platform_audited().await.expect("operator");
+        assert!(
+            decline(&mut refusing, tenant, bought, ANSWER)
+                .await
+                .expect("refuses")
+        );
+        let confirmed = async {
+            let mut conn = operator.begin_platform_audited().await.expect("operator");
+            let granted = confirm(&mut conn, tenant, bought, ANSWER, &payment(at)).await;
+            if granted.is_ok() {
+                conn.commit().await.expect("commits");
+            }
+            granted
+        };
+        let refused = async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                sqlx::query("SELECT pg_stat_clear_snapshot()")
+                    .execute(&mut **refusing.transaction())
+                    .await
+                    .expect("snapshot clears");
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                      WHERE datname = current_database()
+                        AND cardinality(pg_blocking_pids(pid)) > 0)",
+                )
+                .fetch_one(&mut **refusing.transaction())
+                .await
+                .expect("activity reads");
+                if waiting {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "nothing waits");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            refusing.commit().await.expect("commits");
+        };
+        let (granted, ()) = tokio::join!(confirmed, refused);
+        assert!(matches!(granted, Ok(false)), "{granted:?}");
+        let mut conn = fixture.tenant_conn().await.expect("connects");
+        let seen = status(&mut conn, tenant).await.expect("reads");
+        let seen = seen.expect("workspace");
+        assert_eq!((seen.cycle(), &seen.pending), (None, &None));
     }
 
     /// Finding the cycle of one invoice, as every signed invoice notice does,

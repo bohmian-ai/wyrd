@@ -504,10 +504,9 @@ pub struct Payment {
 ///
 /// A first plan starts a full cycle at the payment, ending any free one there.
 /// An upgrade adds its pinned grant to the cycle it was quoted in, from the
-/// quote's deadline on: the one instant its price and grant were both prorated
-/// from. The caller refuses a later payment, so usage accepted before one keeps
-/// its allowance and rate. Learned of only after a renewal, it also raises the
-/// renewed cycle to the paid plan. The plan's default limits, a new policy
+/// payment on, so usage accepted before keeps its allowance and rate; the
+/// caller refuses a payment after the quote expired. Learned of only after a
+/// renewal, it also raises the renewed cycle to the paid plan. The plan's default limits, a new policy
 /// revision and the settled operation commit together. A first plan paid for
 /// after an unpaid workspace went to operator review is recorded as paid, but
 /// the review stands and keeps the workspace shut. Operator overrides and the workspace's own
@@ -584,7 +583,8 @@ pub async fn confirm(
         let cycle = open(conn, tenant, at, at, &segment).await?;
         (cycle.starts_at, cycle.ends_at)
     } else {
-        let at = quote.expires_at.unwrap_or(payment.confirmed_at);
+        // The authority's clock may run behind the one that priced the quote.
+        let at = payment.confirmed_at.max(quote.quoted_at);
         segment.effective_at = at;
         let Some(cycle) = cycle_at(conn, tenant, at).await? else {
             return Err(Error::RowNotFound);

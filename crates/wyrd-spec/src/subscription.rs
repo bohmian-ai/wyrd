@@ -282,8 +282,8 @@ pub struct SubscriptionStatus {
 pub enum SubscriptionChange {
     /// The first paid cycle: full price and full allowance from payment.
     Start,
-    /// A dearer plan for the rest of the cycle, counted from the deadline of its
-    /// quote once it is paid.
+    /// A dearer plan for the rest of the cycle, from payment, at the price and
+    /// grant its quote locked.
     Upgrade,
     /// A cheaper paid plan from the end of the cycle.
     Downgrade,
@@ -969,8 +969,8 @@ pub struct AuthorityOperation {
 pub enum AuthorityOutcome {
     /// Not paid yet.
     Pending,
-    /// Paid; a first term starts at `confirmed_at`, and an upgrade at the
-    /// `expires_at` it was priced for, which `confirmed_at` must not pass.
+    /// Paid; the change starts at `confirmed_at`, which for an upgrade must be
+    /// before its `expires_at`.
     Confirmed {
         /// When payment succeeded.
         confirmed_at: DateTime<Utc>,

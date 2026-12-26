@@ -196,9 +196,8 @@ impl Subscriptions {
     }
 
     /// Calls the authority about one operation and returns its canonical
-    /// record, checked against the terms Wyrd pinned. An upgrade paid after its
-    /// deadline, where it starts, would cover usage from before the payment, so
-    /// that record breaks the terms too.
+    /// record, checked against the terms Wyrd pinned. Those lock an upgrade's
+    /// price only until its quote expires, so a payment from then on breaks them.
     ///
     /// `submit` carries the terms to charge; without it the record is read.
     /// Callers hold no open transaction.
@@ -217,7 +216,7 @@ impl Subscriptions {
         let terms = row.quoted();
         let late = terms.change == SubscriptionChange::Upgrade
             && matches!(record.outcome, AuthorityOutcome::Confirmed { confirmed_at }
-                if terms.expires_at.is_some_and(|deadline| confirmed_at > deadline));
+                if terms.expires_at.is_some_and(|deadline| confirmed_at >= deadline));
         if late
             || record.operation_id.as_uuid() != row.operation_id
             || record.tenant_id.as_uuid() != row.data_tenant_id

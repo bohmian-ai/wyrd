@@ -92,11 +92,9 @@ fn sum<'a>(amounts: impl IntoIterator<Item = &'a Decimal>) -> GatewayCost {
 /// priced in another currency than the running one is not offered either: no
 /// proration, renewal or invoice can combine the two.
 ///
-/// An upgrade starts [`QUOTE_LIFETIME`] after `at`, which is also when it can no
-/// longer be paid. That one instant sets its price, its allowance and its start,
-/// so no payment is late for it and none reaches back over usage the workspace
-/// already owes for. None is offered that would start past the cycle or before
-/// the terms it is priced against.
+/// An upgrade's price and grant are locked for what remains of the cycle at
+/// `at`, for [`QUOTE_LIFETIME`] and never past the cycle; later, the workspace
+/// needs a new quote. Paid within that time, it starts at the payment.
 ///
 /// # Errors
 /// Returns `Internal` when the stored cycle has no terms.
@@ -124,7 +122,6 @@ fn quote(
     let Some((cycle, current)) = running else {
         return Ok(target.is_paid().then(|| start_quote(target, at)));
     };
-    let began = latest(cycle)?.effective_at;
     if at >= cycle.ends_at || row.read_at >= cycle.ends_at || target.name == current.name {
         return Ok(None);
     }
@@ -133,14 +130,10 @@ fn quote(
     }
     let fee = |plan: &SubscriptionPlan| GatewayCost::from_decimal(&plan.pricing.base_fee);
     let (change, (amount_due, added_bytes), expires_at) = if fee(target) > fee(current) {
-        let starts = at + QUOTE_LIFETIME;
-        if starts < began || starts >= cycle.ends_at {
-            return Ok(None);
-        }
         (
             SubscriptionChange::Upgrade,
-            prorate(current, target, (cycle.starts_at, cycle.ends_at), starts),
-            starts,
+            prorate(current, target, (cycle.starts_at, cycle.ends_at), at),
+            cycle.ends_at.min(at + QUOTE_LIFETIME),
         )
     } else {
         let change = if target.is_paid() {
@@ -160,9 +153,9 @@ fn quote(
 }
 
 /// The quote for `target` an administrator read at `quoted_at`, if it still
-/// holds: priced at most [`QUOTE_LIFETIME`] ago and never ahead of the database
-/// clock, which would shrink the price. However the instant was chosen, an
-/// upgrade accepted here therefore starts no earlier than now.
+/// holds: priced at most [`QUOTE_LIFETIME`] ago, never ahead of the database
+/// clock, which would shrink the price, nor before the terms it was priced
+/// against took effect, where an upgrade could not start.
 ///
 /// # Errors
 /// Returns `Internal` when the stored cycle has no terms.
@@ -175,7 +168,12 @@ pub(super) fn accepted_quote(
     if age < TimeDelta::zero() || age > QUOTE_LIFETIME {
         return Ok(None);
     }
-    quote(row, target, quoted_at)
+    let began = match row.cycle() {
+        Some(cycle) => latest(cycle)?.effective_at,
+        None => quoted_at,
+    };
+    let quote = quote(row, target, quoted_at)?;
+    Ok(quote.filter(|quote| quote.change != SubscriptionChange::Upgrade || quoted_at >= began))
 }
 
 /// `target`'s default retention when it keeps less than the current plan's, or
@@ -951,24 +949,22 @@ mod tests {
         serde_json::from_value(plan).expect("plan decodes")
     }
 
-    /// An upgrade is priced from the instant its quote stops being payable, and
-    /// none is offered that would start past its cycle; a change that waits for
-    /// renewal keeps the renewal's date.
+    /// An upgrade can be paid only while its quote holds, and never past its
+    /// cycle; a change that waits for renewal keeps the renewal's date.
     ///
     /// # Panics
-    /// Panics when the price and the deadline use different instants, an upgrade
-    /// is sold for no remaining time, or a downgrade moves.
+    /// Panics when an upgrade stays payable longer, or a downgrade moves.
     #[test]
-    fn an_upgrade_is_priced_from_the_deadline_of_its_quote() {
-        let quoted =
-            |target: &SubscriptionPlan, at| quote(&row(cycle(0), at), target, at).expect("prices");
+    fn an_upgrade_is_payable_only_while_its_quote_holds() {
+        let expires = |target: &SubscriptionPlan, at| {
+            let quote = quote(&row(cycle(0), at), target, at).expect("prices");
+            quote.expect("offered").expires_at
+        };
         let (team, lower) = (priced("team", "49", "USD"), priced("small", "5", "USD"));
-        let half = quoted(&team, hour(360) - QUOTE_LIFETIME).expect("offered");
-        assert_eq!(half.expires_at, Some(hour(360)));
-        assert_eq!(half.amount_due.as_str(), "17");
-        assert_eq!(quoted(&team, hour(720) - QUOTE_LIFETIME), None);
-        let waits = quoted(&lower, hour(360)).expect("offered");
-        assert_eq!(waits.expires_at, Some(hour(720)));
+        assert_eq!(expires(&team, hour(360)), Some(hour(360) + QUOTE_LIFETIME));
+        let last = hour(720) - TimeDelta::minutes(5);
+        assert_eq!(expires(&team, last), Some(hour(720)));
+        assert_eq!(expires(&lower, hour(360)), Some(hour(720)));
     }
 
     /// A catalog that moved to another currency sells a running subscription no
@@ -1160,30 +1156,20 @@ mod tests {
         assert_eq!(noticed(&closed), Some(("4".to_owned(), hour(800))));
     }
 
-    /// Whatever instant a request claims it was quoted at, the upgrade it buys
-    /// starts no earlier than the request and never before the terms it is
-    /// priced against, so it covers no usage already accepted.
+    /// An upgrade is refused at an instant before the terms it is priced against
+    /// began, because it could not start there.
     ///
     /// # Panics
-    /// Panics when a claimed instant is accepted that starts one in the past or
-    /// before the running terms.
+    /// Panics when such a quote is accepted, or a later one is not.
     #[test]
-    fn a_claimed_quote_instant_never_starts_an_upgrade_in_the_past() {
-        let now = hour(360);
+    fn an_upgrade_quote_never_predates_the_running_terms() {
+        let mut running = cycle(0);
+        running.segments[0].effective_at = hour(360);
+        let row = row(running, hour(360) + TimeDelta::minutes(5));
         let team = priced("team", "49", "USD");
-        let starts = |running: SubscriptionCycleRow, minutes| {
-            let quoted_at = now + TimeDelta::minutes(minutes);
-            accepted_quote(&row(running, now), &team, quoted_at)
-                .expect("prices")
-                .map(|quote| quote.expires_at.expect("an upgrade expires"))
-        };
-        assert_eq!(starts(cycle(0), -16), None);
-        assert_eq!(starts(cycle(0), -15), Some(now));
-        assert_eq!(starts(cycle(0), 1), None);
-        let mut upgraded = cycle(0);
-        upgraded.segments[0].effective_at = now + TimeDelta::minutes(10);
-        assert_eq!(starts(upgraded.clone(), -6), None);
-        assert_eq!(starts(upgraded, -5), Some(now + TimeDelta::minutes(10)));
+        let accepted = |at| accepted_quote(&row, &team, at).expect("prices").is_some();
+        assert!(!accepted(hour(360) - TimeDelta::minutes(1)));
+        assert!(accepted(hour(360)));
     }
 
     /// An upgrade learned of late covers the excess already billed and makes the

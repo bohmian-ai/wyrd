@@ -1728,8 +1728,8 @@ async fn hosted_usage_cases() {
             .collect();
         assert_eq!(
             charged,
-            [(tenants[1], "15"), (tenants[1], "33.99")],
-            "a purchase and an upgrade from its quote's deadline are one charge each"
+            [(tenants[1], "15"), (tenants[1], "34")],
+            "a purchase and an upgrade are one charge each"
         );
     }
     for case in recovery {

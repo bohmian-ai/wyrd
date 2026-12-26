@@ -663,7 +663,11 @@ pub struct RequirementResult<T = Map<String, Value>> {
     /// Why the outcome holds.
     pub reason: String,
     /// The compared actual value, when capture permits it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::vala::api::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub actual: Option<Value>,
     /// Validated original-evidence citations: the original slot and locator,
     /// never a promise that the input body is echoed or fetchable.
@@ -2061,6 +2065,36 @@ mod tests {
             assert_eq!(written, wire);
             let read: StepResult = serde_json::from_value(wire).expect("a step decodes");
             assert_eq!(read.output, output);
+        }
+    }
+
+    /// A requirement that compared `null` keeps it, alone and inside the
+    /// details that flatten it: only an omitted actual value means none was
+    /// captured, and each form reads back as itself.
+    ///
+    /// # Panics
+    /// Panics when a compared `null` reads as no value or either form does
+    /// not round-trip.
+    #[test]
+    fn a_compared_null_is_not_a_missing_actual_value() {
+        let absent = json!({"id": "none", "statement": "It is null.", "outcome": "passed", "reason": "equal"});
+        let mut null = absent.clone();
+        null["actual"] = Value::Null;
+        for (wire, actual) in [(null, Some(Value::Null)), (absent, None)] {
+            let read: RequirementResult =
+                serde_json::from_value(wire.clone()).expect("a requirement decodes");
+            assert_eq!(read.actual, actual);
+            let written = serde_json::to_value(&read).expect("a requirement serializes");
+            assert_eq!(written, wire);
+
+            let mut details = wire;
+            details["check"] =
+                json!({"kind": "assert", "path": "inputs.answer", "operator": "is_null"});
+            let read: RequirementDetails =
+                serde_json::from_value(details.clone()).expect("the details decode");
+            assert_eq!(read.result.actual, actual);
+            let written = serde_json::to_value(&read).expect("the details serialize");
+            assert_eq!(written.get("actual"), details.get("actual"));
         }
     }
 

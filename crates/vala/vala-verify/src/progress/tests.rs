@@ -15,7 +15,7 @@ use vala_verify_history::{Admission, Candidate, FRAME_BYTES, Frame, HistoryKey, 
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{EvidenceId, ExecutionId, SlotName};
 use wyrd_spec::verification::execution::{ExecutedOutcome, InputWait, Producer};
-use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord};
+use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord, ExecutionState};
 use wyrd_spec::verification::{
     TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
@@ -28,16 +28,16 @@ use crate::state::tests::{publish, row, succeeded};
 use crate::{PublicationAcceptance, RunState, StateError, VerificationQueue as _};
 
 /// A claim's live state here.
-type Live = RunState<SelectedProgress<MemoryRecording, MemoryLease>>;
+pub(crate) type Live = RunState<SelectedProgress<MemoryRecording, MemoryLease>>;
 
 /// One admitted execution, its storage and its queue.
-struct Admitted {
+pub(crate) struct Admitted {
     /// The execution.
     key: HistoryKey,
     /// Its storage.
-    recording: MemoryRecording,
+    pub(crate) recording: MemoryRecording,
     /// Its queue.
-    queue: MemoryQueue,
+    pub(crate) queue: MemoryQueue,
 }
 
 impl Admitted {
@@ -46,7 +46,7 @@ impl Admitted {
     ///
     /// # Panics
     /// Panics when the static input cannot be offered.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let recording = MemoryRecording::default();
         let release = &recording.history.appends.release;
         release.add_permits(Semaphore::MAX_PERMITS);
@@ -97,7 +97,7 @@ impl Admitted {
     ///
     /// # Panics
     /// Panics when it is not runnable or its history cannot be read.
-    fn claim(&self) -> (Live, MemoryLease) {
+    pub(crate) fn claim(&self) -> (Live, MemoryLease) {
         let (selected, lease) = (self.selected(), self.queue.claim());
         let history = self.history().inspect(self.key, selected);
         let history = history.expect("the selected history reads");
@@ -475,6 +475,7 @@ fn changes() -> Vec<Change> {
         iteration: None,
         message: "Ship?".to_owned(),
     };
+    let evidence = EvidenceId::new_v7();
     let turn = |turn: Value| -> Box<dyn Fn(&Live)> {
         Box::new(move |state| state.record("session", turn.clone()).expect("a turn"))
     };
@@ -543,7 +544,6 @@ fn changes() -> Vec<Change> {
         (
             "supply evidence",
             Box::new(move |state| {
-                let evidence = EvidenceId::new_v7();
                 state.accept_evidence(&slot("ci"), evidence).expect("taken");
             }),
         ),
@@ -613,6 +613,53 @@ async fn every_change_reads_back_as_the_live_state() {
         admitted.assert_holds(&state, "decided");
         let selections = if apart { changes.len() + 1 } else { 1 };
         assert_eq!(admitted.queue.advances().len(), selections);
+    }
+}
+
+/// Wherever one claim ends and the next begins, the next holds exactly what
+/// the last one did and makes the rest of the changes to the same state: a
+/// released attempt is begun again under the same number and never twice, no
+/// ended wait returns, no turn repeats and nothing is renumbered.
+///
+/// # Panics
+/// Panics when a fresh claim holds anything else, or continues otherwise.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_claim_makes_every_later_change_the_same() {
+    let admitted = Admitted::new();
+    let changes = changes();
+    let mut held = Vec::new();
+    // What each prefix of the changes leaves in one uninterrupted claim.
+    let (whole, _lease) = admitted.claim();
+    held.push(whole.snapshot());
+    for (_, change) in &changes {
+        change(&whole);
+        held.push(whole.snapshot());
+    }
+    // A state apart from the identities each execution gets anew.
+    let known = |mut state: ExecutionState| {
+        state.identity = None;
+        for approval in &mut state.approvals {
+            approval.approval_id = held[held.len() - 1].approvals[0].approval_id;
+        }
+        state
+    };
+    for cut in 0..=changes.len() {
+        let case = changes.get(cut).map_or("the end", |(case, _)| case);
+        let admitted = Admitted::new();
+        let (first, _lease) = admitted.claim();
+        changes[..cut].iter().for_each(|(_, change)| change(&first));
+        persisted(&first).await.expect(case);
+        let left = first.snapshot();
+        drop(first);
+        admitted.queue.expire();
+        let (next, _lease) = admitted.claim();
+        assert_eq!(next.snapshot(), left, "restored before {case}");
+        assert_eq!(known(left), known(held[cut].clone()), "before {case}");
+        changes[cut..].iter().for_each(|(_, change)| change(&next));
+        persisted(&next).await.expect(case);
+        admitted.assert_holds(&next, case);
+        let whole = held[changes.len()].clone();
+        assert_eq!(known(next.snapshot()), known(whole), "resumed at {case}");
     }
 }
 

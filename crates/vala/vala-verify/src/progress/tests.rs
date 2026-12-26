@@ -14,7 +14,9 @@ use vala_verify_eval::Checkpoints as _;
 use vala_verify_history::{Admission, Candidate, FRAME_BYTES, Frame, HistoryKey, Pointer};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{EvidenceId, ExecutionId, SlotName};
-use wyrd_spec::verification::execution::{ExecutedOutcome, InputWait, Producer};
+use wyrd_spec::verification::execution::{
+    ExecutedOutcome, InputWait, InvocationSettlement, Producer, Speculation,
+};
 use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord, ExecutionState};
 use wyrd_spec::verification::{
     TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
@@ -24,7 +26,7 @@ use super::{HistoryQueue, Recovered, SelectedProgress, Selection};
 use crate::engine::tests::{
     Delivery, LEASE, MemoryHistory, MemoryLease, MemoryQueue, MemoryRecording,
 };
-use crate::state::tests::{publish, row, succeeded};
+use crate::state::tests::{publish, publish_report, row, succeeded};
 use crate::{PublicationAcceptance, RunState, StateError, VerificationQueue as _};
 
 /// A claim's live state here.
@@ -498,14 +500,25 @@ fn changes() -> Vec<Change> {
             }),
         ),
         (
+            "publish a File",
+            Box::new(|state| {
+                let accepted = publish_report(state, attempt("draft"), "upload-a", 40, 1024);
+                assert_eq!(accepted, PublicationAcceptance::Accepted);
+            }),
+        ),
+        (
             "give back an attempt that published",
             Box::new(|state| state.forget(&attempt("draft"), 4).expect("kept")),
         ),
         (
             "settle",
-            Box::new(|state| {
-                let settled = succeeded("draft", 1).into();
-                state.settle(&attempt("draft"), settled).expect("settled");
+            Box::new(move |state| {
+                let mut settled = succeeded("draft", 1);
+                if let InvocationSettlement::Action { sources, .. } = &mut settled {
+                    sources.extend(["answer", "logs"].map(slot));
+                }
+                let settled = state.settle(&attempt("draft"), settled.into());
+                settled.expect("settled");
             }),
         ),
         (
@@ -516,6 +529,17 @@ fn changes() -> Vec<Change> {
                     items: vec![json!({ "b": 1, "a": 2 }), json!(null)],
                 };
                 state.control(&frozen).expect("frozen");
+            }),
+        ),
+        (
+            "discard a speculative step",
+            Box::new(|state| {
+                let discarded = ControlRecord::Disposition {
+                    step: TaskId::new("early").expect("task id"),
+                    speculation: Speculation::Discarded,
+                    reason: "when `steps.guard.output` was false".to_owned(),
+                };
+                state.control(&discarded).expect("discarded");
             }),
         ),
         (

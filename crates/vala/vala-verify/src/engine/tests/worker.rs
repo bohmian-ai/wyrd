@@ -24,7 +24,7 @@ use vala_verify_history::Facts;
 use wyrd_runtime::resources::ByteCharge;
 
 use super::*;
-use crate::claim::{RUNTIME_BUSY, STATE_INCOMPATIBLE, STATE_UNAVAILABLE};
+use crate::claim::{EXECUTION_TIMED_OUT, RUNTIME_BUSY, STATE_INCOMPATIBLE, STATE_UNAVAILABLE};
 use crate::dispatch::tests::{MemoryScope, sessions};
 use crate::progress::ClaimRecording as _;
 use crate::state::tests::{report, row};
@@ -77,6 +77,8 @@ struct Agents {
     revoked: bool,
     /// The [`label`] whose next tool run is refused capacity, once.
     busy: Mutex<Option<&'static str>>,
+    /// The live state of the last claim that reached them.
+    live: Mutex<Option<Arc<RunState<Progress>>>>,
 }
 
 impl Agents {
@@ -134,7 +136,8 @@ impl Agents {
 impl WyrdGatewayCaller for Agents {
     /// Record the request and, after [`ANSWER`], ask for one publication when
     /// it drafts and one read otherwise or, once it has the result, pass
-    /// naming the request's digest, and `answer` when it was told to cite.
+    /// naming the request's digest, and `answer` when it was told to cite. A
+    /// probe never judges: it always asks for another read.
     ///
     /// # Errors
     /// Never fails.
@@ -148,7 +151,7 @@ impl WyrdGatewayCaller for Agents {
     ) -> Result<ProviderResponse, ProviderError> {
         let request = serde_json::to_string(call.request).expect("a request serializes");
         let digest = Sha256Hex::digest(request.as_bytes()).to_string();
-        let answered = request.contains(r#""role":"tool""#);
+        let answered = request.contains(r#""role":"tool""#) && !request.contains("Probe ");
         let citations = if request.contains("Cite ") {
             json!([{ "slot": "answer", "locator": null, "quote": "a" }])
         } else {
@@ -233,8 +236,8 @@ impl AgentToolset for ClaimTools {
     }
 }
 
-/// `tool` of one attempt: `publish` stores a File and publishes it, any other
-/// returns its arguments.
+/// `tool` of one attempt: `publish` stores a File and publishes it, charging
+/// each ten bytes more than the last; any other returns its arguments.
 struct ClaimTool {
     /// The built-in it is.
     tool: BuiltinTool,
@@ -316,12 +319,12 @@ impl AgentTool for ClaimTool {
                 publication: &publication,
                 call_id,
                 arguments: &Sha256Hex::digest(args.to_string().as_bytes()),
-                retained_bytes: object.size_bytes,
+                retained_bytes: 10 * (upload as u64 + 1),
                 objects: &[object],
             },
             PublicationBudget {
-                max_count: 1,
-                max_bytes: 1024,
+                max_count: 2,
+                max_bytes: 30,
             },
         );
         assert_eq!(accepted, PublicationAcceptance::Accepted);
@@ -595,8 +598,8 @@ impl ClaimHost for MemoryClaim<'_> {
     /// worker's provider and tools and holding its compute until they end.
     ///
     /// # Panics
-    /// Panics outside a Tokio runtime with time enabled, or when the
-    /// evidence is not accepted.
+    /// Panics outside a Tokio runtime with time enabled, when the live state
+    /// is poisoned, or when the evidence is not accepted.
     async fn execute(
         &self,
         spec: &Arc<VerifierSpec>,
@@ -606,6 +609,7 @@ impl ClaimHost for MemoryClaim<'_> {
         defer_unlanded_traces: bool,
     ) -> EngineOutcome {
         let _compute = self.worker.compute.acquire().await.expect("compute");
+        *self.worker.agents.live.lock().expect("live state") = Some(Arc::clone(state));
         let mut input = state.admission().inputs.clone();
         if let Some(evidence) = self.worker.ci {
             let ci = SlotName::new("ci").expect("slot");
@@ -710,7 +714,8 @@ fn equals(id: &str, path: &str, expected: Value) -> Value {
 /// A Verifier that schedules in every way a restart must reproduce: a fanout
 /// of two equal items and another, one after the other; a speculative step
 /// admitted and one discarded by the same guard; a step that guard skips; an
-/// approval; a step that answers `null`; and an Agent check citing the input.
+/// approval; a step that answers `null`; and an Agent check that is given only
+/// the last step's output and cites the input it was derived from.
 /// Its budget fits exactly the invocations it makes, so one counted twice
 /// leaves none for the check.
 fn scheduled() -> Value {
@@ -742,13 +747,14 @@ fn scheduled() -> Value {
             { "id": "empty", "statement": "It is null.",
               "check": { "kind": "assert", "path": "steps.nothing.output", "operator": "is_null" } },
             { "id": "cited", "statement": "It is cited.",
-              "check": agent("Cite {{answer}}.", json!({ "answer": "inputs.answer" })) }
+              "check": agent("Cite for {{last}}.", json!({ "last": "steps.last.output" })) }
         ]
     })
 }
 
 /// A Verifier that stops at an approval and at a deferred input, each holding
-/// another step.
+/// another step, and whose last check cites `answer`, which of all it is given
+/// only the output of `review` derives from.
 fn suspended() -> Value {
     json!({
         "inputs": {
@@ -763,24 +769,50 @@ fn suspended() -> Value {
             { "id": "publish", "action": agent("Publish {{inspected}}, {{signed}}.", json!({
                 "inspected": "steps.inspect.output", "signed": "steps.sign-off.output.status" })) }
         ],
-        "requirements": [equals("published", "steps.publish.output.outcome", json!("passed"))]
+        "requirements": [
+            equals("published", "steps.publish.output.outcome", json!("passed")),
+            { "id": "cited", "statement": "It is cited.",
+              "check": agent("Cite for {{reviewed}}, {{published}}.", json!({
+                  "reviewed": "steps.review.output", "published": "steps.publish.output" })) }
+        ]
     })
 }
 
-/// A Verifier whose first step publishes a File, waits for approval and then
-/// reads through a tool again.
+/// A Verifier whose first two steps each publish a File, that then waits for
+/// approval and reads through a tool again.
 fn publishing() -> Value {
     json!({
         "inputs": { "answer": { "type": "json" } },
         "steps": [
             { "id": "draft", "action": agent(
                 "Draft {{answer}}.", json!({ "answer": "inputs.answer" })) },
-            { "id": "sign-off", "depends_on": ["draft"],
+            { "id": "append", "action": agent(
+                "Draft on {{drafted}}.", json!({ "drafted": "steps.draft.output" })) },
+            { "id": "sign-off", "depends_on": ["append"],
               "action": { "kind": "approval", "message": "Publish?" } },
             { "id": "announce", "action": agent("Announce {{drafted}}, {{signed}}.", json!({
-                "drafted": "steps.draft.output", "signed": "steps.sign-off.output.status" })) }
+                "drafted": "steps.append.output", "signed": "steps.sign-off.output.status" })) }
         ],
         "requirements": [equals("announced", "steps.announce.output.outcome", json!("passed"))]
+    })
+}
+
+/// A Verifier whose step `probe` asks for tools without end, beside `next` and
+/// then `last` once `sign-off` is approved, with Agent budget for three.
+fn probing(retries: u32) -> Value {
+    json!({
+        "inputs": { "answer": { "type": "json" } },
+        "limits": { "max_agent_invocations": 3 },
+        "steps": [
+            { "id": "probe", "retries": retries, "action": agent(
+                "Probe {{answer}}.", json!({ "answer": "inputs.answer" })) },
+            { "id": "sign-off", "action": { "kind": "approval", "message": "Publish?" } },
+            { "id": "next", "action": agent(
+                "Go on {{signed}}.", json!({ "signed": "steps.sign-off.output.status" })) },
+            { "id": "last", "action": agent(
+                "Finish {{next}}.", json!({ "next": "steps.next.output" })) }
+        ],
+        "requirements": [equals("went-on", "steps.next.output.outcome", json!("passed"))]
     })
 }
 
@@ -1022,12 +1054,15 @@ struct Crashed {
     advances: Vec<Selection>,
     /// What reached the provider and the tool.
     agents: Arc<Agents>,
+    /// What the dead worker's last claim held in memory, never encoded;
+    /// `None` when it died before its graph ran.
+    live: Option<ExecutionState>,
 }
 
 impl Crashed {
-    /// Run one execution of `cards` on `agents`, with `sign-off` decided once `approved`,
-    /// over `recording` and `queue` until `reached`, then stop its worker at
-    /// once and drop all live state.
+    /// Run one execution of `cards` on `agents`, with `sign-off` decided once
+    /// `approved`, over `recording` and `queue` until `reached`, then stop its
+    /// worker at once, keep a copy of its live state and drop the original.
     ///
     /// # Panics
     /// Panics when `reached` never holds or the execution ended.
@@ -1050,6 +1085,7 @@ impl Crashed {
         assert!(running.await.expect_err("aborted").is_cancelled());
         let row = queue.executions.lock().expect("queue").queued[0].clone();
         assert!(row.token.is_some(), "the dead worker's lease is still held");
+        let live = agents.live.lock().expect("live state").take();
         Self {
             key,
             input,
@@ -1057,6 +1093,7 @@ impl Crashed {
             frames: recording.history.frames.lock().expect("frames").clone(),
             advances: queue.advances(),
             agents,
+            live: live.map(|state| state.snapshot()),
         }
     }
 
@@ -1351,7 +1388,7 @@ async fn interrupted(
         let spent = earlier.rfind(|record| !record.released);
         let next = spent.map_or(1, |record| record.producer.attempt + 1);
         // A check's attempt is not told to its tools.
-        assert!(attempt == 0 || attempt >= next, "{case}: {asked} {attempt}");
+        assert!(attempt == 0 || attempt == next, "{case}: {asked} {attempt}");
     }
     let clean = held
         .invocations
@@ -1387,7 +1424,7 @@ async fn interrupted(
             assert_eq!(then, now, "{case}");
         }
         assert_eq!(then.producer, now.producer, "{case}");
-        assert!(now.tool_calls_spent >= then.tool_calls_spent, "{case}");
+        assert_eq!(now.tool_calls_spent, then.tool_calls_spent, "{case}");
     }
     assert!(finally.controls.starts_with(&held.controls), "{case}");
     if clean {
@@ -1395,6 +1432,90 @@ async fn interrupted(
         assert_eq!(finally.controls, whole.controls, "{case}");
     }
     held
+}
+
+/// An attempt cut off after two of its three tool calls leaves its successor
+/// exactly what was left. With a retry, that is the second attempt, one tool
+/// call and a refusal of the next, and of the three Agent invocations one for
+/// `next` and none for `last`. Without one, the step fails unasked and `last`
+/// gets the invocation it did not make.
+///
+/// # Panics
+/// Panics when a retry is skipped or added, a tool call is given back or
+/// taken, or the Agent budget forgets or repeats the interrupted attempt.
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_attempt_leaves_exactly_what_it_did_not_spend() {
+    for retries in [1, 0] {
+        let case = &format!("retries: {retries}");
+        let cards = registered(probing(retries));
+        let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
+        let agents: Arc<Agents> = Arc::default();
+        let asked = Arc::clone(&agents);
+        // Its third request is still unanswered, a second after its spend.
+        let crashed = Crashed::when(&cards, agents, false, recording, queue, |_, _| {
+            asked.requests().len() == 3
+        })
+        .await;
+        assert_eq!(crashed.agents.calls(), [("probe".to_owned(), 1)], "{case}");
+        assert_eq!(crashed.agents.reads(), 2, "{case}");
+        let (recording, queue) = crashed.restarted();
+        let selected = |pointer| {
+            let history = recording.history.inspect(crashed.key, pointer);
+            history.expect("the selected history reads").state
+        };
+        let probe = |attempt, spent| {
+            let step = TaskId::new("probe").expect("task id");
+            (Producer::plain(&step, attempt), spent, false)
+        };
+        let held = selected(crashed.selected()).invocations;
+        assert_eq!(held.iter().filter(|it| it.settlement.is_some()).count(), 0);
+        let probes = |invocations: &[InvocationRecord]| {
+            let mut spent = spent(invocations);
+            spent.retain(|spent| spent.0.step_id.as_str() == "probe");
+            spent
+        };
+        assert_eq!(probes(&held), [probe(1, 2)], "{case}");
+
+        let after = Arc::new(Agents::default());
+        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+        let worker = MemoryWorker::new(&recording, &cards, &after, true);
+        complete(&engine, &worker).await;
+
+        let mut calls = after.calls();
+        calls.sort();
+        let requests = after.requests();
+        let probed = requests.iter().filter(|it| it.contains("Probe ")).count();
+        let finally = selected(advanced(&queue.advances(), crashed.selected()));
+        let outcome = &recording.results.accepted()[0].outcome;
+        let step = |id: &str| {
+            let step = outcome.steps.iter().find(|step| step.id.as_str() == id);
+            let step = step.expect("a step");
+            let reason = step.reason.clone().unwrap_or_default();
+            (step.status, step.attempts, reason)
+        };
+        let called = |step: &str, attempt| (step.to_owned(), attempt);
+        assert_eq!(step("next").0, StepStatus::Succeeded, "{case}");
+        let (status, attempts, reason) = step("probe");
+        let last = step("last");
+        assert_eq!(status, StepStatus::Failed, "{case}");
+        // `next`, and `last` when it runs, read once and ask twice.
+        assert_eq!((after.reads(), requests.len()), (2, 4), "{case}");
+        if retries == 1 {
+            assert_eq!(calls, [called("next", 1), called("probe", 2)], "{case}");
+            assert_eq!((attempts, probed), (2, 2), "{case}");
+            let refused = "WYRD_VERIFICATION_422_TOOL_BUDGET_EXCEEDED";
+            assert!(reason.starts_with(refused), "{case}: {reason}");
+            assert_eq!(probes(&finally.invocations), [probe(1, 2), probe(2, 3)]);
+            assert_eq!((last.0, last.1), (StepStatus::Failed, 0), "{case}");
+            assert!(last.2.contains("max_agent_invocations"), "{}", last.2);
+        } else {
+            assert_eq!(calls, [called("last", 1), called("next", 1)], "{case}");
+            assert_eq!((attempts, probed), (1, 0), "{case}");
+            assert!(reason.contains("interrupted"), "{case}: {reason}");
+            assert_eq!(probes(&finally.invocations), [probe(1, 2)], "{case}");
+            assert_eq!(last.0, StepStatus::Succeeded, "{case}");
+        }
+    }
 }
 
 /// Inspection and recovery of one stored history agree: a read that fails,
@@ -1716,7 +1837,8 @@ async fn an_exhausted_claim_waits_for_its_history() {
 /// fresh worker only for what arrived. Until something does, another claim
 /// changes nothing; the evidence ends exactly its own wait and keeps its
 /// identity; and the approval keeps the one issued when it was first reached.
-/// No step is asked twice.
+/// No step is asked twice, and what the first worker's step was derived from
+/// can still be cited in the last.
 ///
 /// # Panics
 /// Panics when a wait returns or is lost, an identity changes, or a step is
@@ -1731,11 +1853,16 @@ async fn a_suspended_execution_wakes_only_for_what_arrived() {
     let mut stored = (recording, queue);
     let mut before: Option<ExecutionState> = None;
     for (case, evidence, approved, called) in [
-        ("first", None, false, Some("review")),
-        ("nothing arrived", None, false, None),
-        ("the evidence arrived", Some(ci), false, Some("inspect")),
-        ("nothing else arrived", Some(ci), false, None),
-        ("the approval arrived", Some(ci), true, Some("publish")),
+        ("first", None, false, &[("review", 1)][..]),
+        ("nothing arrived", None, false, &[]),
+        ("the evidence arrived", Some(ci), false, &[("inspect", 1)]),
+        ("nothing else arrived", Some(ci), false, &[]),
+        (
+            "the approval arrived",
+            Some(ci),
+            true,
+            &[("publish", 1), ("cited", 0)],
+        ),
     ] {
         let row = stored.1.executions.lock().expect("queue").queued[0].clone();
         let frames = stored.0.history.frames.lock().expect("frames").clone();
@@ -1750,8 +1877,8 @@ async fn a_suspended_execution_wakes_only_for_what_arrived() {
         run_until(&engine, &worker, case, || !queue.settled().is_empty()).await;
 
         let calls: Vec<_> = called
-            .map(|step| (step.to_owned(), 1))
-            .into_iter()
+            .iter()
+            .map(|(asked, attempt)| ((*asked).to_owned(), *attempt))
             .collect();
         assert_eq!(agents.calls(), calls, "{case}");
         let advances = queue.advances();
@@ -1771,7 +1898,7 @@ async fn a_suspended_execution_wakes_only_for_what_arrived() {
             (waits, waits),
             "{case}"
         );
-        if called.is_none() {
+        if called.is_empty() {
             assert_eq!(Some(&state), before.as_ref(), "{case}");
             assert_eq!(advances, [], "{case}");
         }
@@ -1789,22 +1916,42 @@ async fn a_suspended_execution_wakes_only_for_what_arrived() {
     let signed = signed.and_then(|step| step.output.as_ref());
     let signed = signed.expect("a receipt");
     assert_eq!(signed["approval_id"], approval);
+    // `review` settled four workers ago; only its restored sources reach
+    // `answer`.
+    let cited = &outcome.requirements[1].result;
+    let slots: Vec<_> = cited.citations.iter().map(|it| it.slot.as_str()).collect();
+    assert_eq!(slots, ["answer"], "{:?}", cited.rejected_citations);
 }
 
-/// A File a dead worker published is its execution's for good: the fresh
-/// worker stores nothing and does not ask for the draft again, and the
-/// receipt keeps its producer, order, call, charge and exact File. When the
+/// The Files a dead worker published are its execution's for good: the fresh
+/// worker stores nothing and does not ask for a draft again, and each receipt
+/// keeps the producer, order, call, charge and exact File it had in memory. When the
 /// source of its tools was revoked meanwhile, the next step's call is refused
-/// before anything upstream is asked and the receipt is still untouched.
+/// before anything upstream is asked and the receipts are still untouched.
 ///
 /// # Panics
-/// Panics when the draft is repeated, a File is stored again, the receipt
+/// Panics when a draft is repeated, a File is stored again, a receipt
 /// changes, or a revoked source is reached.
 #[tokio::test(start_paused = true)]
 async fn a_publication_outlives_its_worker_and_its_source() {
     let cards = registered(publishing());
     let crashed = Crashed::parking(&cards).await;
-    assert_eq!(crashed.agents.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(crashed.agents.writes.load(Ordering::SeqCst), 2);
+    let live = crashed.live.as_ref().expect("live state");
+    let original = &live.publications;
+    assert_eq!(original.len(), 2);
+    assert!(original[0].sequence < original[1].sequence);
+    for (accepted, (step, upload, charge)) in original
+        .iter()
+        .zip([("draft", "upload-0", 10), ("append", "upload-1", 20)])
+    {
+        let producer = Producer::plain(&TaskId::new(step).expect("task id"), 1);
+        let (publication, object) = report(producer, upload);
+        assert_eq!(accepted.publication, publication, "{step}");
+        assert_eq!(accepted.objects, [object], "{step}");
+        assert_eq!(accepted.retained_bytes, charge, "{step}");
+        assert_eq!(accepted.call_id, "call", "{step}");
+    }
     for revoked in [false, true] {
         let case = &format!("revoked: {revoked}");
         let (recording, queue) = crashed.restarted();
@@ -1813,16 +1960,7 @@ async fn a_publication_outlives_its_worker_and_its_source() {
             history.expect("the selected history reads").state
         };
         let held = selected(crashed.selected()).publications;
-        let [kept] = &held[..] else {
-            panic!("{case}: one publication: {held:?}");
-        };
-        let draft = Producer::plain(&TaskId::new("draft").expect("task id"), 1);
-        let (publication, object) = report(draft, "upload-0");
-        assert_eq!(
-            (&kept.publication, &kept.objects),
-            (&publication, &vec![object]),
-            "{case}"
-        );
+        assert_eq!(held, *original, "{case}");
 
         let after = Arc::new(Agents {
             revoked,
@@ -1839,8 +1977,8 @@ async fn a_publication_outlives_its_worker_and_its_source() {
         let upstream = (after.requests().len(), after.reads());
         assert_eq!(upstream, if revoked { (0, 0) } else { (2, 1) }, "{case}");
         let finally = selected(advanced(&queue.advances(), crashed.selected()));
-        assert_eq!(finally.publications, held, "{case}");
-        let announced = &recording.results.accepted()[0].outcome.steps[2];
+        assert_eq!(finally.publications, *original, "{case}");
+        let announced = &recording.results.accepted()[0].outcome.steps[3];
         assert_eq!(announced.status == StepStatus::Failed, revoked, "{case}");
     }
 }
@@ -1929,8 +2067,9 @@ async fn a_selected_decision_is_delivered_exactly_as_it_was_made() {
 }
 
 /// An execution that ended without an outcome ends the same way in the claim
-/// after its worker died: the same status and sanitized error, although its
-/// provider would now answer, and no judgment.
+/// after its worker died: the status, sanitized error and time the dead
+/// worker held in memory, although its provider would now answer, and no
+/// judgment.
 ///
 /// # Panics
 /// Panics when the failure changes, a result is recorded, or anything runs.
@@ -1938,7 +2077,7 @@ async fn a_selected_decision_is_delivered_exactly_as_it_was_made() {
 async fn a_selected_failure_never_becomes_a_judgment() {
     let mut spec = dependent();
     spec["limits"]["timeout_seconds"] = json!(5);
-    let cards = registered(spec);
+    let (cards, began) = (registered(spec), chrono::Utc::now());
     let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
     queue.fail_next(usize::MAX);
     let agents = Arc::new(Agents {
@@ -1949,19 +2088,26 @@ async fn a_selected_failure_never_becomes_a_judgment() {
         queue.offers() > 0
     })
     .await;
-    let (recording, queue) = crashed.restarted();
-    let state = recording.history.inspect(crashed.key, crashed.selected());
-    let state = state.expect("the selected history reads").state;
-    let failure = state.failure.expect("a selected failure");
-    assert_eq!(state.terminal, None);
-    assert_eq!(failure.status, VerificationExecutionStatus::TimedOut);
+    // The value the dead worker held, which no decoder has seen.
+    let live = crashed.live.as_ref().expect("live state");
+    let original = live.failure.clone().expect("a failure");
+    assert_eq!(original.status, VerificationExecutionStatus::TimedOut);
+    let deadline = "the Verifier exceeded its execution deadline";
+    assert_eq!(original.error.code, EXECUTION_TIMED_OUT);
+    assert_eq!(original.error.message, deadline);
+    assert!((began..=chrono::Utc::now()).contains(&original.ended_at));
 
+    let (recording, queue) = crashed.restarted();
     let after = Arc::new(Agents::default());
     let engine = VerificationEngine::new((), recording.clone(), queue.clone());
     let worker = MemoryWorker::new(&recording, &cards, &after, true);
     run_until(&engine, &worker, "the end", || !queue.settled().is_empty()).await;
     after.assert_idle("failed");
-    let ended = ClaimSettlement::Terminate(failure.status, failure.error);
+    let inspected = recording.history.inspect(crashed.key, crashed.selected());
+    let inspected = inspected.expect("the selected history reads").state;
+    assert_eq!(inspected.failure.as_ref(), Some(&original));
+    assert_eq!(inspected.terminal, None);
+    let ended = ClaimSettlement::Terminate(original.status, original.error);
     assert_eq!(queue.settled(), [ended]);
     assert_eq!(recording.results.offered().len(), 0);
     assert_eq!(queue.advances(), []);

@@ -34,11 +34,12 @@ use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_server_foundation::registry_db_error;
 use wyrd_server_registry::cards::authorize_card_objects;
 use wyrd_spec::destination::{
-    DELIVERY_PAGE_MAX, DeliveryTarget, DestinationDelivery, DestinationDeliveryDetail,
-    DestinationTestRecord, DestinationTestResult, LATEST_DELIVERIES_MAX, LatestDeliveriesRequest,
-    LatestDeliveriesResponse, SearchDeliveriesRequest, SearchDeliveriesResponse,
-    SearchDestinationReferencesRequest, SearchDestinationReferencesResponse,
-    SearchDestinationTestsRequest, SearchDestinationTestsResponse,
+    DELIVERY_PAGE_MAX, DeliveryReason, DeliveryTarget, DestinationDelivery,
+    DestinationDeliveryDetail, DestinationTestRecord, DestinationTestResult, LATEST_DELIVERIES_MAX,
+    LatestDeliveriesRequest, LatestDeliveriesResponse, SearchDeliveriesRequest,
+    SearchDeliveriesResponse, SearchDestinationReferencesRequest,
+    SearchDestinationReferencesResponse, SearchDestinationTestsRequest,
+    SearchDestinationTestsResponse,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardUid, DestinationId, OperatorDispatchId};
@@ -685,7 +686,7 @@ fn delivery(row: &RowMap) -> Result<DestinationDelivery, WyrdError> {
         attempt: u32::try_from(req_u64(row, "attempt")?)
             .map_err(|_| projection_error("attempt", "an attempt number", row.get("attempt")))?,
         outcome: parsed(row, "outcome", "a delivery outcome")?,
-        reason: opt_str(row, "reason")?,
+        reason: opt_str(row, "reason")?.map(DeliveryReason::from),
         next_attempt_at: opt_ts(row, "next_attempt_at")?,
         occurred_at: req_ts(row, "occurred_at")?,
     })
@@ -707,7 +708,7 @@ fn test(row: &RowMap) -> Result<DestinationTestRecord, WyrdError> {
             test_id: parsed(row, "test_id", "a test ID")?,
             provider: parsed(row, "provider", "a provider")?,
             outcome: parsed(row, "outcome", "a test outcome")?,
-            reason: opt_str(row, "reason")?,
+            reason: opt_str(row, "reason")?.map(DeliveryReason::from),
             tested_at: req_ts(row, "tested_at")?,
         },
     })

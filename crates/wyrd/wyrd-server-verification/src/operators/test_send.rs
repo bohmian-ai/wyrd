@@ -23,7 +23,8 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Action, Permission};
 use wyrd_spec::card::operator::{NotifyChannel, OperatorAction};
 use wyrd_spec::destination::{
-    DestinationTestOutcome, DestinationTestRequest, DestinationTestResult,
+    DeliveryFailureReason, DeliveryReason, DestinationTestOutcome, DestinationTestRequest,
+    DestinationTestResult,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{DestinationId, DestinationTestId};
@@ -32,9 +33,7 @@ use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_U
 use wyrd_sql::queries::destinations::{StoredDestination, get_destination};
 use wyrd_sql::queries::operator_connections::find_connection_views;
 
-use super::{
-    ATTEMPT_TIMED_OUT, Attempt, CONNECTION_UNAVAILABLE, CredentialOpener, DESTINATION_UNREACHABLE,
-};
+use super::{Attempt, CredentialOpener};
 use crate::domain_state::VerificationState;
 
 /// The whole message of every test send.
@@ -141,7 +140,7 @@ impl TestSend {
                 "connection" => Cell::text(Some(connection.as_str())),
                 "routing" => Cell::text(Some(routing.as_str())),
                 "outcome" => Cell::text(Some(<&str>::from(result.outcome))),
-                "reason" => Cell::text(result.reason.as_deref()),
+                "reason" => Cell::text(result.reason.as_ref().map(DeliveryReason::as_str)),
                 "tested_at" => Cell::Micros(Some(result.tested_at.timestamp_micros())),
                 // Shared dimensions and the workload, subject, and run columns.
                 _ => Cell::text(None::<&str>),
@@ -226,7 +225,7 @@ impl<'a> DestinationTester<'a> {
                 |_| {
                     (
                         DestinationTestOutcome::Unknown,
-                        Some(ATTEMPT_TIMED_OUT.to_owned()),
+                        Some(DeliveryFailureReason::AttemptTimedOut),
                     )
                 },
                 outcome,
@@ -235,7 +234,7 @@ impl<'a> DestinationTester<'a> {
                 test_id: test.test_id,
                 provider: test.channel.connection().0,
                 outcome,
-                reason,
+                reason: reason.map(DeliveryReason::Known),
                 tested_at: Utc::now(),
             };
             match test.row(&result) {
@@ -399,7 +398,9 @@ impl<'a> DestinationTester<'a> {
         let details = serde_json::json!({ "provider": provider, "connection": connection });
         match opener.open(tenant, &action).await {
             Ok(Some((secret, _))) => Ok(secret),
-            Err(Attempt::Terminal(error)) if error.code == CONNECTION_UNAVAILABLE => {
+            Err(Attempt::Terminal(error))
+                if error.reason == DeliveryFailureReason::ConnectionUnavailable =>
+            {
                 Err(WyrdError::SpecOperatorConnectionUnavailable {
                     message: error.message,
                     details,
@@ -435,18 +436,21 @@ impl<'a> DestinationTester<'a> {
 
 /// What `attempt` proves about a test, with the stable reason when it did not
 /// succeed. A send that got no answer is `unknown`, never `failed`.
-fn outcome(attempt: Attempt) -> (DestinationTestOutcome, Option<String>) {
+fn outcome(attempt: Attempt) -> (DestinationTestOutcome, Option<DeliveryFailureReason>) {
     match attempt {
         Attempt::Delivered => (DestinationTestOutcome::Accepted, None),
         Attempt::Terminal(error) | Attempt::Retry { error, .. } => {
-            let unanswered =
-                [ATTEMPT_TIMED_OUT, DESTINATION_UNREACHABLE].contains(&error.code.as_str());
+            let unanswered = [
+                DeliveryFailureReason::AttemptTimedOut,
+                DeliveryFailureReason::DestinationUnreachable,
+            ]
+            .contains(&error.reason);
             let outcome = if unanswered {
                 DestinationTestOutcome::Unknown
             } else {
                 DestinationTestOutcome::Failed
             };
-            (outcome, Some(error.code))
+            (outcome, Some(error.reason))
         }
         Attempt::Release => (DestinationTestOutcome::Unknown, None),
     }
@@ -461,7 +465,7 @@ mod tests {
     use wyrd_auth_oidc::{AddressPolicy, ScreenedHttp};
     use wyrd_spec::auth::SecretBearer;
 
-    use super::super::{DESTINATION_REJECTED, OperatorDelivery, ProviderEndpoints};
+    use super::super::{OperatorDelivery, ProviderEndpoints};
     use super::*;
 
     /// A full window refuses only its own workspace, says when it ends, and
@@ -521,7 +525,7 @@ mod tests {
             send(AddressPolicy::BlockInternal).await,
             (
                 DestinationTestOutcome::Failed,
-                Some(DESTINATION_REJECTED.to_owned())
+                Some(DeliveryFailureReason::DestinationRejected)
             )
         );
         assert_eq!(mock.received_requests().await.expect("recorded").len(), 0);

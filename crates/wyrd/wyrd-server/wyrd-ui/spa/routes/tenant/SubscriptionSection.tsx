@@ -28,7 +28,7 @@ import type {
   SubscriptionTerm,
 } from '@spa/generated/contracts';
 import { fmtHorizon } from '@spa/lib/expiration';
-import { fmtExact, fmtInstant, fmtMoney, fmtNumber } from '@spa/lib/format';
+import { exactUnits, fmtExact, fmtInstant, fmtMoney, fmtNumber } from '@spa/lib/format';
 import { deleteScheduledSubscription, postBillingPortal, postSubscription } from '@spa/lib/http';
 import { problemGuidance, shownProblem } from '@spa/lib/problems';
 import { isUnpaid, owesPayment, queryKeys, subscriptionQueryOptions } from '@spa/lib/queries';
@@ -141,6 +141,7 @@ export function SubscriptionSection({ session, returned = false }: { readonly se
       status={status}
       offer={offer}
       busy={busy}
+      requoting={query.isFetching}
       onClose={() => choose(null)}
       onAccept={(acknowledged) =>
         change.mutate({
@@ -326,7 +327,7 @@ function Recovery({
 /** What of the period's price is paid, and what the rest waits for. */
 function paidText({ base_amount: owed, paid_amount: paid, plan }: SubscriptionTerm, renewed: CycleInvoice | null | undefined): string {
   const { currency } = plan.pricing;
-  if (Number(paid) >= Number(owed)) return fmtExact(paid, currency);
+  if (exactUnits(paid) >= exactUnits(owed)) return fmtExact(paid, currency);
   const waits = renewed ? 'see the latest invoice' : 'the renewal is invoiced a day after it starts';
   return `${Number(paid) === 0 ? 'Not yet' : fmtExact(paid, currency)}, ${waits}`;
 }
@@ -374,7 +375,7 @@ function Summary({ status }: { readonly status: SubscriptionStatus }) {
         of={room == null ? undefined : `${fmtCapacity(room)} limit`}
         share={stored == null || room == null ? undefined : Number(stored) / Number(room)}
       >
-        {room == null ? 'No limit' : stored != null && Number(stored) <= Number(room) && `${fmtCapacity(Number(room) - Number(stored))} available`}
+        {room == null ? 'No limit' : stored != null && BigInt(stored) <= BigInt(room) && `${fmtCapacity(BigInt(room) - BigInt(stored))} available`}
       </Figure>
       <Figure label="Members" value={fmtNumber(held)}>
         {seats ? `${fmtNumber(seats)} allowed` : 'No limit'}
@@ -509,12 +510,15 @@ function Preview({
   status,
   offer,
   busy,
+  requoting,
   onClose,
   onAccept,
 }: {
   readonly status: SubscriptionStatus;
   readonly offer: SubscriptionOffer;
   readonly busy: boolean;
+  /** Whether a newer quote is being read, which may replace the one shown. */
+  readonly requoting: boolean;
   readonly onClose: () => void;
   readonly onAccept: (acknowledged: boolean) => void;
 }) {
@@ -564,8 +568,8 @@ function Preview({
           <span className="text-[18px] font-semibold">{fmtExact(offer.amount_due, currency)}</span> <span className="text-[13px] text-[var(--muted)]">before tax</span>
         </span>
       </p>
-      <Button type="button" variant="primary" disabled={busy || (Boolean(shorter) && !acknowledged)} onClick={() => onAccept(acknowledged)}>
-        {busy ? 'Sending…' : DECIDED[change]}
+      <Button type="button" variant="primary" disabled={busy || requoting || (Boolean(shorter) && !acknowledged)} onClick={() => onAccept(acknowledged)}>
+        {busy ? 'Sending…' : requoting ? 'Updating price…' : DECIDED[change]}
       </Button>
     </Panel>
   );

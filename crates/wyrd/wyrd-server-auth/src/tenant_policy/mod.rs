@@ -627,31 +627,49 @@ impl TenantPolicies {
         tenant: DataTenantId,
         resources: &[BudgetedResource],
     ) -> Result<(), WyrdError> {
+        self.decide(operator, tenant, resources).await?
+    }
+
+    /// Decides [`Self::admit`], keeping the policy's answer apart from having
+    /// none, for background work that settles a refusal but retries an outage.
+    ///
+    /// The inner error is any refusal [`Self::admit`] documents: the policy was
+    /// read and rejects this work.
+    ///
+    /// # Errors
+    /// Returns the retryable `ServiceUnavailable` when there is no operator
+    /// pool or the cold read fails, so nothing was decided.
+    pub async fn decide(
+        &self,
+        operator: Option<&OperatorPool>,
+        tenant: DataTenantId,
+        resources: &[BudgetedResource],
+    ) -> Result<Result<(), WyrdError>, WyrdError> {
         let operator =
             operator.ok_or_else(|| unavailable("no operator pool reads tenant policy"))?;
         let Some(budgets) = self.budgets(operator, tenant).await? else {
-            return Ok(());
+            return Ok(Ok(()));
         };
         if budgets.deleting {
-            return Err(WyrdError::WorkspaceDeleting {
+            return Ok(Err(WyrdError::WorkspaceDeleting {
                 message: "the workspace is being deleted and accepts no new work".to_owned(),
                 details: json!({}),
-            });
+            }));
         }
         if let Some(stage) = budgets
             .delinquency
             .filter(|stage| *stage >= DelinquencyStage::Restricted)
         {
-            return Err(unpaid(stage));
+            return Ok(Err(unpaid(stage)));
         }
         if budgets.over_seat_limit {
-            return Err(WyrdError::MemberLimitReached {
+            return Ok(Err(WyrdError::MemberLimitReached {
                 message: "the workspace has more members than its plan allows, so changes and new \
                           work are refused; an administrator can revoke members' access or \
                           change the plan"
                     .to_owned(),
                 details: json!({ "limit": "member_limit" }),
-            });
+            }));
         }
         let now = Utc::now();
         let violations: Vec<_> = resources
@@ -659,12 +677,12 @@ impl TenantPolicies {
             .flat_map(|resource| budgets.violations(*resource, now))
             .collect();
         if violations.is_empty() {
-            return Ok(());
+            return Ok(Ok(()));
         }
-        Err(WyrdError::ResourceBudgetExceeded {
+        Ok(Err(WyrdError::ResourceBudgetExceeded {
             message: "an exhausted tenant resource budget rejects new work".to_owned(),
             details: json!({ "violations": violations }),
-        })
+        }))
     }
 
     /// Admits any request of `principal`, reads and cleanup included, against its
@@ -1156,6 +1174,7 @@ mod tests {
     use wyrd_spec::DataTenantId;
     use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction};
     use wyrd_spec::ids::TenantPolicyRevisionId;
+    use wyrd_spec::subscription::DelinquencyStage;
     use wyrd_spec::tenant_policy::{
         IngressBudget, IngressUsage, StorageCapacityBudget, TenantPolicySnapshotV1,
         TenantResourcePolicyV1,
@@ -1487,6 +1506,86 @@ mod tests {
         );
     }
 
+    /// Every refusal the policy makes is a decision, never the error that says
+    /// nothing was decided, so background work settles it instead of retrying.
+    ///
+    /// # Panics
+    /// Panics when a refusal is reported as an unavailable policy or admitted.
+    #[tokio::test]
+    async fn every_policy_refusal_is_a_decision() {
+        let unreachable = wyrd_sql::OperatorPool::from(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://wyrd@127.0.0.1:1/wyrd")
+                .expect("a lazy pool builds"),
+        );
+        let cache = TenantPolicies::default();
+        cache.listening(true);
+        let within = || {
+            budgets(
+                TenantResourcePolicyV1::default(),
+                TenantResourcePolicyV1::default(),
+                None,
+            )
+        };
+        let exhausted = StorageCapacityBudget {
+            bytes: NonZeroU64::new(1).expect("non-zero"),
+            on_exhaustion: BudgetExhaustionAction::Reject,
+        };
+        let mut over_capacity = budgets(
+            TenantResourcePolicyV1 {
+                object_storage: Some(exhausted),
+                ..TenantResourcePolicyV1::default()
+            },
+            TenantResourcePolicyV1::default(),
+            Some((0, 1)),
+        );
+        // `decide` reads the real clock, and an old measurement refuses nothing.
+        if let Some(storage) = over_capacity
+            .snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.storage.as_mut())
+        {
+            storage.measured_at = Utc::now();
+        }
+        for (entry, code) in [
+            (within(), None),
+            (
+                TenantBudgets {
+                    deleting: true,
+                    ..within()
+                },
+                Some("WYRD_AUTH_403_WORKSPACE_DELETING"),
+            ),
+            (
+                TenantBudgets {
+                    delinquency: Some(DelinquencyStage::Restricted),
+                    ..within()
+                },
+                Some("WYRD_AUTH_402_SUBSCRIPTION_UNPAID"),
+            ),
+            (
+                TenantBudgets {
+                    over_seat_limit: true,
+                    ..within()
+                },
+                Some("WYRD_AUTH_409_MEMBER_LIMIT_REACHED"),
+            ),
+            (over_capacity, Some("WYRD_USAGE_429_BUDGET_EXCEEDED")),
+        ] {
+            let tenant = DataTenantId::new_v7();
+            cache.keep(tenant, &cache.begin_fill(), Arc::new(entry), true);
+            let decision = cache
+                .decide(
+                    Some(&unreachable),
+                    tenant,
+                    &[BudgetedResource::ObjectStorage],
+                )
+                .await
+                .expect("a cached policy decides");
+            assert_eq!(decision.err().map(|refusal| refusal.code()), code);
+        }
+    }
+
     /// A cold lookup that cannot read the policy store is the retryable
     /// unavailable error, never an unbudgeted admission, and caches nothing;
     /// a replica without an operator pool refuses the same way.
@@ -1509,9 +1608,9 @@ mod tests {
         let resources = [BudgetedResource::ObjectStorage];
 
         let refused = cache
-            .admit(Some(&unreachable), tenant, &resources)
+            .decide(Some(&unreachable), tenant, &resources)
             .await
-            .expect_err("an unknown configuration is not admitted");
+            .expect_err("an unknown configuration is not a decision");
         assert!(
             matches!(refused, WyrdError::ServiceUnavailable { .. }),
             "{refused:?}"

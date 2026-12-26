@@ -25,7 +25,7 @@ use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::card::operator::NotifyChannel;
-use wyrd_spec::destination::MessageSource;
+use wyrd_spec::destination::{DeliveryFailureReason, MessageSource};
 use wyrd_spec::ids::{CardUid, DestinationId, ExecutionId, IdError, OperatorDispatchId};
 use wyrd_spec::verification::VerificationError;
 
@@ -248,8 +248,9 @@ pub struct ExhaustedDispatch {
     pub failure_context: Value,
     /// Attempts charged when it failed; zero when none started.
     pub attempts: i32,
-    /// `attempts_exhausted` or `deadline_exceeded`.
-    pub reason: String,
+    /// [`DeliveryFailureReason::AttemptsExhausted`] or
+    /// [`DeliveryFailureReason::DeadlineExceeded`].
+    pub reason: DeliveryFailureReason,
 }
 
 impl OperatorDispatchQueue {
@@ -299,7 +300,10 @@ impl OperatorDispatchQueue {
                     destination: row.target.into_frozen()?,
                     failure_context: row.failure_context.0,
                     attempts: row.attempts,
-                    reason: row.reason,
+                    reason: row
+                        .reason
+                        .parse()
+                        .map_err(|error| SqlxError::Decode(Box::new(error)))?,
                 })
             })
             .collect()

@@ -20,6 +20,7 @@ use wyrd_spec::auth::{Attribution, WorkloadFamily, WorkloadKind};
 use wyrd_spec::card::operator::{DriftCounts, MAX_SUMMARY_CHARS, OperatorFailureContext};
 use wyrd_spec::card::trigger::TriggerDuration;
 use wyrd_spec::card::verifier::{OWNER_OCCURRENCE_KEY, SourceText};
+use wyrd_spec::destination::DeliveryFailureReason;
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::ids::{
     BindingId, CardUid, ExecutionId, GroupId, RepositoryId, SlotName, VerificationResultId,
@@ -2986,9 +2987,9 @@ async fn expired_dispatch_deadline_fails_without_a_claim() {
     assert_eq!(
         failed
             .iter()
-            .map(|dispatch| (dispatch.attempts, dispatch.reason.as_str()))
+            .map(|dispatch| (dispatch.attempts, dispatch.reason))
             .collect::<Vec<_>>(),
-        [(0, "deadline_exceeded"); 2]
+        [(0, DeliveryFailureReason::DeadlineExceeded); 2]
     );
     assert!(
         expired

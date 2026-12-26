@@ -843,27 +843,20 @@ impl VerificationScheduler {
     /// Admits `tenant`'s new scheduled work against its Bifrost ingress
     /// budget, whose results every scheduled run writes.
     ///
-    /// Returns `Some(None)` to admit, `Some(Some(refusal))` when an exhausted
-    /// explicit `reject` budget, the plan's seat limit or an unpaid subscription
-    /// refuses the tenant's new work this pass, and
-    /// `None` when the policy cannot be read, which leaves the work due.
+    /// Returns `Some(None)` to admit, `Some(Some(refusal))` when the tenant's
+    /// policy refuses its new work this pass, and `None` when the policy cannot
+    /// be read, which leaves the work due.
     async fn admit(&self, tenant: DataTenantId) -> Option<Option<WyrdError>> {
         match self
             .policies
-            .admit(
+            .decide(
                 Some(&self.operator),
                 tenant,
                 &[BudgetedResource::BifrostIngress],
             )
             .await
         {
-            Ok(()) => Some(None),
-            Err(
-                error @ (WyrdError::ResourceBudgetExceeded { .. }
-                | WyrdError::MemberLimitReached { .. }
-                | WyrdError::WorkspaceDeleting { .. }
-                | WyrdError::SubscriptionUnpaid { .. }),
-            ) => Some(Some(error)),
+            Ok(decision) => Some(decision.err()),
             Err(error) => {
                 tracing::warn!(%tenant, %error, "tenant policy unavailable; scheduled work stays due");
                 None

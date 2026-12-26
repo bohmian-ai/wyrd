@@ -170,6 +170,8 @@ test('an amount somebody set is shown with every digit', () => {
 
 test('money keeps the digits of a small amount and only cents of a large one', () => {
   expect([fmtMoney('566.7711', 'USD'), fmtMoney('0.003', 'USD'), fmtMoney('0', 'USD')]).toEqual(['$566.77', '$0.003', '$0.00']);
+  // Only nothing reads as nothing, and a large amount passes through no float.
+  expect([fmtMoney('0.0000001', 'USD'), fmtMoney('9007199254740993.01', 'USD')]).toEqual(['$0.0000001', '$9,007,199,254,740,993.01']);
 });
 
 test('each usage window ends at the close of its current bucket', () => {

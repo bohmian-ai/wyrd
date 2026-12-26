@@ -1,7 +1,7 @@
 ---
 id: TASK-001
 kind: implementation
-status: ready
+status: review
 spec: SPEC-verification-replay
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-009]
@@ -62,6 +62,16 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    records action starts and charges synthetic tool spend. Those counters
    alone cannot detect duplicate requests. A fabricated claim or a
    test-side replay decision cannot establish this.
+
+   **Evidence.** `worker::a_restart_resumes_a_dependent_graph_from_stored_values_alone`
+   runs the production `Dispatcher` and `review → sign-off → publish →
+   announce` graph with an answer of 1, kills the worker after `review` is
+   selected and proves its live state is gone. An older valid prefix and a
+   sibling alone each defer `execution_state_unavailable` with no request,
+   tool run, append, selection, attempt or result. Then only `publish` runs
+   and `announce` has zero attempts. Provider requests (4), tool runs (2),
+   spend and outcome over both workers equal an uninterrupted run, counted
+   at the provider and tool themselves.
 2. **REQ-002, 003 — Recording.** Follow [RunState](../../../../crates/vala/vala-verify/src/state.rs#L348)
    through actual incremental writes. Activation requires acknowledged
    input. Verify revision zero and multi-frame candidates against independent
@@ -70,6 +80,18 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    rejection of changed scope, root, predecessor or content. Stall a write,
    observe a single frozen batch, continued independent work and coalescing.
    Required selection precedes retry, defer and park. Retain approval wakeups.
+
+   **Evidence.** `chain::revisions_match_independent_vectors` compares
+   digests, frame splits and frame IDs of three revisions, one of them
+   multi-frame, with constants computed by a separate Python program.
+   `chain::every_bound_field_changes_the_identity` covers scope, root,
+   predecessor and content. `engine::only_a_wholly_durable_input_is_selected`
+   covers activation. `progress::every_change_reads_back_as_the_live_state`
+   makes every kind of change, approvals and both endings included, apart
+   and coalesced, and reads back the live state.
+   `progress::a_held_batch_coalesces_and_never_repeats_old_facts` covers the
+   stalled write, and `claim::no_ending_outruns_the_required_revision` the
+   retry, defer and park order. No stored frame holds the lease token.
 3. **REQ-004, 006 — Ownership.** Interrupt before acknowledgement, between
    acknowledgement and selection, and after selection. Require every frame
    acknowledged and the exact running, unexpired owner and predecessor for
@@ -79,6 +101,15 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    healthy peer. After takeover a former owner observing its successor
    stops. Count one logical advance and no selected effect twice. A stored
    loser cannot become a predecessor. Unselected calls may repeat.
+
+   **Evidence.** `worker::any_interruption_resumes_the_selected_pair` kills
+   the worker at each of its five selections: before acknowledgement, before
+   selection and after it. `progress::a_lost_reply_is_reconciled_into_one_advance`
+   drops append and selection replies apart and together, comparing bytes
+   and IDs. `progress::a_takeover_inherits_or_fences_the_advance` runs both
+   orders beside a healthy peer and leaves the loser stored but unfollowed.
+   `progress::divergence_and_refusal_stop_the_writer` and
+   `progress::acknowledgement_alone_is_not_progress` cover the rest.
 4. **REQ-005, 009 — Reader.** Exercise the shared history decoder at
    revision zero and multiple depths. Verify backwards to the exact input,
    fold once after clean completion and compare inspection with recovery.
@@ -91,6 +122,15 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    final and expired claims, retained evidence, cancellation and isolation
    of healthy chains. Require the original chain after corruption. Discard
    partial buffers. Preserve the [hosted exhausted-claim behavior](../../../../crates/vala/vala-verify/src/claim.rs#L498).
+
+   **Evidence.** `reader::every_depth_reads_its_exact_state` and
+   `reader::a_defect_refuses_only_its_own_history` cover depth zero to two,
+   reordering, duplicates, siblings, and 15 defects beside a healthy chain.
+   `worker::an_unusable_history_defers_until_its_bytes_return` drives missing
+   input, missing middle, failure after the final frame, pressure, newer
+   format and conflicting copy through the worker on final and expired
+   claims, with zero effects, then recovers from the original bytes.
+   `worker::an_exhausted_claim_waits_for_its_history` covers exhaustion.
 5. **REQ-001 — Integration.** Inspect the resolved normal and isolated
    evaluation/history dependency graphs and actual worker call path.
    Preserve build isolation, static dispatch and boundary costs. Check
@@ -98,3 +138,37 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    compatibility with `batched_checkpoints_recover_exactly_the_accepted_batch`
    and `direct_execution_judges_inline_without_enqueueing` for shared paths. Confirm this merged worker
    result before extending coverage.
+
+   **Evidence.** Candidate `25780ebee`. The four Vala crates' tests, the
+   lints of the two changed ones and the journeys ran on it. The `wyrd-spec` and
+   `wyrd-server-verification` checks, `check:deps` and
+   `check:workspace-hack` ran on `51a394dbb`, which differs only in the
+   history reader's frame length check and its test.
+   `dev:test -- <crate> 'all()'`: `vala-verify-history` 9, `vala-verify` 62,
+   `vala-verify-eval` 100, `vala-verify-agent` 20, `wyrd-spec`
+   `verification::` 72, all passed. `wyrd-server-verification` 161 passed
+   under `with-test-postgres.sh`; without it the 26 `pg_*` cases stop on the
+   unset database variable. `dev:journey -- server_verification` ran and
+   passed `pg_durable_verifier_work::batched_checkpoints_recover_exactly_the_accepted_batch`
+   and `pg_direct_execution::direct_execution_judges_inline_without_enqueueing`.
+   `dev:lint` on those six crates, `clippy --all-targets -D warnings` on all
+   but eval and agent, `fmt`, `check:deps` and `check:workspace-hack` are
+   clean. Normal `cargo tree` for eval and history holds no Arrow,
+   DataFusion, Parquet, `vala-drift`, server, SQL or Skald runtime crate;
+   history gains `wyrd-runtime` for its byte ledger.
+
+   Inspected: hosted recording resolves statically to whole checkpoints, so
+   its read, write, reservation and wait order are unchanged and it captures
+   nothing. The only hosted edit renames its state read. Direct execution
+   builds no `RunState`. No lock spans an await. No HTTP, SQL or Bifrost
+   read, migration or registration is added.
+
+   Ten deliberate breakages each failed a named test: acknowledgement
+   taken as selection, a partial acknowledgement accepted, ownership
+   ignored after a lost reply, divergence retried, a failed read folded, a
+   release not captured, an older prefix folded, a sibling followed, and the
+   digest or frame length check removed.
+
+   The journey build needed one unrelated repair, committed separately:
+   `Bindings.tsx` and `bindings.ts` are one path on macOS, so the console
+   did not build there. `ui:check` steps pass (200 tests).

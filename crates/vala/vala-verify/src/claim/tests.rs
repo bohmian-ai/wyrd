@@ -129,12 +129,12 @@ impl ClaimHost for MemoryHost {
     ///
     /// # Errors
     /// Returns the configured [`StateError`].
-    async fn newest_revision(
+    fn newest_revision(
         &self,
         _system: PrincipalId,
-    ) -> Result<Option<(i64, Value)>, StateError> {
+    ) -> impl Future<Output = Result<Option<(i64, Value)>, StateError>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.newest.clone()
+        std::future::ready(self.newest.clone())
     }
 
     /// Behave as configured, then return the outcome.
@@ -183,27 +183,28 @@ impl ClaimHost for MemoryHost {
     ///
     /// # Errors
     /// Returns the configured [`ReadFailure`].
-    async fn decisions(
+    fn decisions(
         &self,
         _system: PrincipalId,
         recorded: &[RecordedApproval],
-    ) -> Result<Decisions, ReadFailure> {
-        let decided = self.decided.clone()?;
-        Ok(recorded
-            .iter()
-            .filter(|recorded| Some(&recorded.occurrence.step) == decided.as_ref())
-            .map(|recorded| {
-                let occurrence = &recorded.occurrence;
-                (
+    ) -> impl Future<Output = Result<Decisions, ReadFailure>> {
+        std::future::ready(self.decided.clone().map(|decided| {
+            recorded
+                .iter()
+                .filter(|recorded| Some(&recorded.occurrence.step) == decided.as_ref())
+                .map(|recorded| {
+                    let occurrence = &recorded.occurrence;
                     (
-                        occurrence.step.clone(),
-                        occurrence.item,
-                        occurrence.iteration,
-                    ),
-                    receipt(recorded.approval_id),
-                )
-            })
-            .collect())
+                        (
+                            occurrence.step.clone(),
+                            occurrence.item,
+                            occurrence.iteration,
+                        ),
+                        receipt(recorded.approval_id),
+                    )
+                })
+                .collect()
+        }))
     }
 
     /// The selection itself, completing by its result identity, after losing
@@ -368,9 +369,9 @@ fn refused(cards: Option<(CardRef, CardRef)>) -> ClaimTarget<'static, ()> {
 ///
 /// # Panics
 /// Panics when it does not encode.
-fn stored(state: &ExecutionState) -> Result<Option<(i64, Value)>, StateError> {
+fn stored(state: &ExecutionState) -> (i64, Value) {
     let value = vala_verify_history::encode(state).expect("the state encodes");
-    Ok(Some((1, value)))
+    (1, value)
 }
 
 /// The state and ending of a claim that held its state.
@@ -417,7 +418,7 @@ async fn only_a_reclaim_reads_the_state_it_restores() {
     progress.waiting = BTreeSet::from([slot("ci")]);
     progress.identity = Some(identity());
     for (newest, expected) in [
-        (stored(&progress), progress.waiting.clone()),
+        (Ok(Some(stored(&progress))), progress.waiting.clone()),
         (Ok(None), BTreeSet::new()),
     ] {
         let host = MemoryHost {
@@ -530,7 +531,7 @@ async fn a_recorded_decision_precedes_refusal_exhaustion_and_expiry() {
             }
             claim
         };
-        let host = MemoryHost::idle(stored(&decided));
+        let host = MemoryHost::idle(Ok(Some(stored(&decided))));
         let (_, ending) = held(claim().decide(&host, &HostWork::default()).await);
         assert_eq!(failed(ending), recorded, "{code}");
         host.assert_untouched(code);
@@ -590,7 +591,7 @@ async fn a_missing_principal_or_identity_errors_unrecorded() {
 
     let mut identified = ExecutionState::fresh();
     identified.identity = Some(identity());
-    let host = MemoryHost::idle(stored(&identified));
+    let host = MemoryHost::idle(Ok(Some(stored(&identified))));
     let claim = Claim {
         target: refused(None),
         ..reclaim()
@@ -822,7 +823,7 @@ async fn a_park_continues_at_once_only_for_its_own_decision() {
         let mut claim = reclaim();
         claim.facts.remaining = remaining;
         let host = MemoryHost {
-            newest: stored(&settled),
+            newest: Ok(Some(stored(&settled))),
             decided: decided.clone(),
             ..MemoryHost::new(EngineOutcome::Parked(
                 BTreeSet::from([slot("ci")]),

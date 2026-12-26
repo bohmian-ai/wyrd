@@ -270,7 +270,8 @@ impl<'a> Publications<'a> {
     ///
     /// # Errors
     /// Returns a `publication_name` refusal when another call already holds
-    /// the name in this attempt, a `publication_count` or `publication_bytes`
+    /// the name in this attempt or this call was accepted with other File
+    /// `objects`, a `publication_count` or `publication_bytes`
     /// refusal when the execution's budget cannot hold it, and an invocation
     /// failure when the writer lost the state, its lease, or its deadline.
     ///
@@ -358,7 +359,7 @@ fn answer(call: &PublishCall, held: PublicationAcceptance) -> Result<Publication
         PublicationAcceptance::Conflict => Err(tool_error(&WyrdError::Validation {
             message: format!(
                 "the name {} is already published in this attempt, or this call already \
-                 published another name or value; publish under another name in a new call",
+                 published another name, value, or File; publish under another name in a new call",
                 call.name.as_str()
             ),
             details: serde_json::json!({

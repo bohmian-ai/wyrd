@@ -17,8 +17,7 @@ use skald_runtime::{MockProvider, Provider, ProviderRegistry};
 use skald_spec::MediaFormat;
 use skald_spec::ProviderName;
 use tokio_util::sync::CancellationToken;
-use vala_verify::PublishCall;
-use vala_verify::{Decision, StateError, StateRow};
+use vala_verify::{Decision, PublishCall, StateError, StateRow};
 use vala_verify_agent::{AgentExecutor, EvidenceMedia};
 use vala_verify_eval::{
     ActionExecutor, BlockClock, BlockError, CallInput, CallValue, CheckExecutor, Checkpoints,
@@ -26,12 +25,10 @@ use vala_verify_eval::{
 };
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
-use wyrd_server_auth::Caller;
-use wyrd_server_auth::SystemReadAuthority;
+use wyrd_server_auth::{Caller, SystemReadAuthority};
 use wyrd_server_bifrost::AuthorizedQueryRunner;
-use wyrd_server_outbox::Checkpoint;
-use wyrd_server_outbox::GatewayCallContext;
 use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeSink, ScribeWrite};
+use wyrd_server_outbox::{Checkpoint, GatewayCallContext};
 use wyrd_server_registry::storage::inventory::ObjectInventory;
 use wyrd_server_verification::VerificationRuntime;
 use wyrd_server_verification::hosted::HostedLimits;
@@ -3859,3 +3856,5 @@ async fn concurrent_settlements_release_their_hosted_dependent() {
         .await
         .expect("test server shuts down");
 }
+
+mod file_identity;

@@ -302,11 +302,11 @@ impl ClaimHost for MemoryClaim<'_> {
     ///
     /// # Panics
     /// Panics when the storage is poisoned.
-    async fn newest_revision(
+    fn newest_revision(
         &self,
         _system: PrincipalId,
-    ) -> Result<Option<(i64, Value)>, StateError> {
-        Ok(self.worker.recording.checkpoints.accepted().pop())
+    ) -> impl Future<Output = Result<Option<(i64, Value)>, StateError>> {
+        std::future::ready(Ok(self.worker.recording.checkpoints.accepted().pop()))
     }
 
     /// Run the production graph over the stored input, restored from `state`.
@@ -347,12 +347,12 @@ impl ClaimHost for MemoryClaim<'_> {
     ///
     /// # Panics
     /// As [`Self::decided`].
-    async fn decisions(
+    fn decisions(
         &self,
         _system: PrincipalId,
         _recorded: &[RecordedApproval],
-    ) -> Result<Decisions, ReadFailure> {
-        Ok(self.decided())
+    ) -> impl Future<Output = Result<Decisions, ReadFailure>> {
+        std::future::ready(Ok(self.decided()))
     }
 
     /// The selection itself, completing by its result identity.

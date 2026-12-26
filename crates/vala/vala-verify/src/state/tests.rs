@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use chrono::DateTime;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use vala_verify_agent::SessionState as _;
@@ -14,9 +15,10 @@ use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PrincipalId, Sha256Hex};
 use wyrd_spec::ids::{CardUid, EvidenceId, ExecutionId, SlotName};
+use wyrd_spec::storage::StoredObjectRef;
 use wyrd_spec::verification::execution::{
     ExecutedOutcome, InputWait, InvocationSettlement, Producer, Publication, PublicationContent,
-    PublicationKind, StepResult, StepStatus,
+    PublicationFile, PublicationKind, PublicationManifest, StepResult, StepStatus,
 };
 use wyrd_spec::verification::state::{
     ApprovalOccurrence, ControlRecord, ExecutionIdentity, ExecutionState,
@@ -728,6 +730,109 @@ async fn a_call_keeps_its_original_publication() {
         kept,
         [(1, "a".to_owned(), json!(1)), (2, "a".to_owned(), json!(3)),]
     );
+}
+
+/// Proves a call accepted with one File keeps exactly that File, live and in
+/// a state restored from its accepted revision: another upload of the same
+/// bytes, equal in digest, length, and media type, conflicts and changes no
+/// accepted descriptor or revision, while the original descriptor and a
+/// lookup that proposes no File still answer the original receipt.
+///
+/// # Panics
+/// Panics when the substitute replays, the accepted publication or revision
+/// changes, or the original call loses its receipt.
+#[tokio::test]
+async fn a_call_keeps_its_original_file() {
+    let bytes = b"# Kept\n";
+    let sha256 = Sha256Hex::digest(bytes);
+    let size_bytes = bytes.len() as u64;
+    let original = StoredObjectRef {
+        storage_path: "tenant/evidence/sha256/kept/upload-a".to_owned(),
+        size_bytes,
+        sha256: "digest-of-kept".to_owned(),
+        content_type: Some("text/markdown".to_owned()),
+        sse_marker: None,
+        created_at: DateTime::UNIX_EPOCH,
+    };
+    let substitute = StoredObjectRef {
+        storage_path: "tenant/evidence/sha256/kept/upload-b".to_owned(),
+        ..original.clone()
+    };
+    let publication = Publication {
+        name: PublicationName::new("report").expect("name"),
+        producer: Producer::plain(&task("draft"), 1),
+        content: PublicationContent::File {
+            manifest: PublicationManifest {
+                files: vec![PublicationFile {
+                    path: "report.md".to_owned(),
+                    sha256,
+                    size_bytes,
+                }],
+                directories: Vec::new(),
+            },
+        },
+    };
+    let arguments = Sha256Hex::digest(b"report");
+    let call = |objects| PublicationCall {
+        publication: &publication,
+        call_id: "p1",
+        arguments: &arguments,
+        objects,
+        retained_bytes: size_bytes,
+    };
+    let budget = PublicationBudget {
+        max_count: 16,
+        max_bytes: 1024,
+    };
+    let replayed = PublicationAcceptance::Replayed(PublicationKind::File);
+    let (original, substitute) = ([original], [substitute]);
+
+    let (live, storage) = writer(fresh(), CancellationToken::new());
+    storage
+        .release
+        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    assert_eq!(
+        live.accept_publication(call(&original), budget),
+        PublicationAcceptance::Accepted
+    );
+    settled(&live).await.expect("the publication is accepted");
+    let accepted = vala_verify_history::restore(storage.accepted().pop()).expect("it restores");
+    let (restored, restored_storage) = writer(accepted, CancellationToken::new());
+    restored_storage
+        .release
+        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+
+    for (label, state, storage) in [
+        ("live", &live, &storage),
+        ("restored", &restored, &restored_storage),
+    ] {
+        let kept = state.snapshot().publications;
+        let revisions = storage.offered().len();
+        assert_eq!(kept.len(), 1, "{label}");
+        assert_eq!(kept[0].objects, original, "{label}");
+        assert_eq!(
+            state.accept_publication(call(&substitute), budget),
+            PublicationAcceptance::Conflict,
+            "{label}: a same-digest substitute is another File"
+        );
+        assert_eq!(
+            state.accept_publication(call(&original), budget),
+            replayed,
+            "{label}: the original File replays"
+        );
+        assert_eq!(
+            state.publication_receipt(call(&[])),
+            Some(replayed),
+            "{label}: a lookup proposes no File"
+        );
+        settled(state).await.expect("nothing is pending");
+        assert_eq!(state.snapshot().publications, kept, "{label}");
+        assert_eq!(
+            storage.offered().len(),
+            revisions,
+            "{label}: no revision is written"
+        );
+    }
 }
 
 /// Waits until `memory` holds `bytes`.

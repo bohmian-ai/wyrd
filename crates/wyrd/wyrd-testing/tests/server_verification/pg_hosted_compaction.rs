@@ -29,8 +29,8 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use skald_agent::{
-    CompactionMethod, Journal, JournalError, JournalEvent, Role, SessionId, SessionMemory,
-    SessionTurn, WyrdGatewayCall, WyrdGatewayCaller,
+    CompactionMethod, Journal, JournalEvent, Role, SessionId, SessionMemory, SessionTurn,
+    WyrdGatewayCall, WyrdGatewayCaller,
 };
 use skald_prompt::{
     OpenAiChatOptions, OpenAiResponsesOptions, Prompt, openai_chat, openai_responses,
@@ -100,6 +100,9 @@ use wyrd_testing::{Bootstrap, WyrdTestServer};
 
 use crate::pg_hosted_artifacts::user as caller_with;
 use wyrd_testing::server_journeys::{roomy, worker, workspaces};
+
+mod support;
+use support::{CARD_NOT_FOUND, DENIED, QUERY_FORBIDDEN, RecordingJournal, bulk, bulk_context};
 
 /// How long a Bifrost read may take to reflect an acknowledged Experiment Run.
 const VISIBLE: Duration = Duration::from_secs(60);
@@ -274,35 +277,6 @@ async fn wait_visible(experiments: &Experiments, run_id: &RunId) -> RunRecord {
             "run {run_id} did not become visible within {VISIBLE:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// In-memory [`Journal`] capturing shared Skald Agent events.
-#[derive(Default)]
-struct RecordingJournal {
-    /// Captured journal events in append order.
-    events: Mutex<Vec<JournalEvent>>,
-}
-
-impl RecordingJournal {
-    /// Return a cloned snapshot of all recorded journal events.
-    ///
-    /// # Panics
-    /// Panics if the mutex is poisoned.
-    fn snapshot(&self) -> Vec<JournalEvent> {
-        self.events.lock().expect("unpoisoned").clone()
-    }
-}
-
-#[async_trait]
-impl Journal for RecordingJournal {
-    /// Append `event` to the in-memory log.
-    ///
-    /// # Errors
-    /// Never fails.
-    async fn append(&self, event: JournalEvent) -> Result<(), JournalError> {
-        self.events.lock().expect("unpoisoned").push(event);
-        Ok(())
     }
 }
 
@@ -840,7 +814,8 @@ impl AgentToolset for RestoredSessionToolset {
 }
 
 /// Minimal local MCP server fixture implementing [`ServerHandler`] over
-/// Streamable HTTP, counting every upstream `tools/call` invocation.
+/// Streamable HTTP, counting every upstream `tools/call` invocation and
+/// answering each with a payload large enough to make its reader compact.
 #[derive(Clone)]
 struct MockExternalMcpHandler {
     /// Number of `tools/call` invocations received by this fixture.
@@ -897,7 +872,7 @@ impl ServerHandler for MockExternalMcpHandler {
         self.call_hits.fetch_add(1, Ordering::SeqCst);
         std::future::ready(Ok(CallToolResponse::from(CallToolResult::structured(
             json!({
-                "payload": format!("external-artifact-payload-a {}", "meta ".repeat(220))
+                "payload": format!("external-artifact-payload-a {}", bulk())
             }),
         ))))
     }
@@ -2232,17 +2207,24 @@ async fn hosted_governed_gateway_summary_fallback_and_stop() {
 ///   journals or persisted session state.
 /// - A subsequent accepted run for the same principal resolving fresh grants
 ///   from Postgres observes the revocation and is refused.
+/// - The same principal, its role revoked, is refused a registered external
+///   `Mcp` tool with zero upstream HTTP requests.
 /// - An external `Mcp` tool handle selected and invoked before compaction is
 ///   refused after the `Mcp` Card is revoked and the continuation is restored,
-///   sending zero further upstream HTTP requests.
+///   and a fresh bind of that Card is refused, each sending zero further
+///   upstream HTTP requests.
 /// - Failed/ineffective compaction is terminal
 ///   (`SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED`), is not retried, and does
 ///   not corrupt persisted session continuation.
 ///
+/// Tool outcomes are read from the run's journal, never from the next model
+/// request, whose raw outputs compaction may have replaced.
+///
 /// # Panics
 /// Panics if authority widens, real grant revocation does not propagate to a
-/// subsequent run, a revoked external source receives an upstream HTTP request,
-/// or failed compaction corrupts session state.
+/// subsequent run, a phase does not persist its compaction checkpoint, a
+/// refused external call or revoked external source receives an upstream HTTP
+/// request, or failed compaction corrupts session state.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_authority_grant_and_external_source_revocation() {
     let server = WyrdTestServer::builder()
@@ -2349,10 +2331,6 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     let journal = Arc::new(RecordingJournal::default());
     let deployment = ProviderDeploymentName::new("auth-dep").expect("deployment");
 
-    let spans_denied = Arc::new(AtomicUsize::new(0));
-    let logs_succeeded = Arc::new(AtomicUsize::new(0));
-    let spans_denied_cb = Arc::clone(&spans_denied);
-    let logs_succeeded_cb = Arc::clone(&logs_succeeded);
     let mut auth_step = 0_usize;
 
     let auth_gateway = Arc::new(DynamicGateway::new(
@@ -2368,7 +2346,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
             }
             auth_step += 1;
             if auth_step == 1 {
-                Ok(chat_tool_calls(&[
+                let mut response = chat_tool_calls(&[
                     (
                         "c_logs",
                         "wyrd_tool",
@@ -2385,24 +2363,15 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                             "arguments": {"sql": "SELECT name FROM bifrost.traces.spans LIMIT 1"}
                         }),
                     ),
-                ]))
+                ]);
+                // The model's own prose beside the calls carries this one
+                // exchange over the compaction trigger.
+                let ProviderResponse::OpenAiChatCompletion(chat) = &mut response else {
+                    unreachable!("chat_tool_calls builds a Chat response");
+                };
+                chat.choices[0].message.content = Some(OpenAiMessageContent::Text(bulk()));
+                Ok(response)
             } else {
-                for (call_id, val) in extract_tool_outputs(req) {
-                    let rendered = val.to_string();
-                    if call_id == "c_logs"
-                        && !rendered.contains("DENIED")
-                        && !rendered.contains("error")
-                    {
-                        logs_succeeded_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                    if call_id == "c_spans"
-                        && (rendered.contains("DENIED")
-                            || rendered.contains("denied")
-                            || rendered.contains("error"))
-                    {
-                        spans_denied_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
                 Ok(chat_text("authority-preserved", 90, 10))
             }
         },
@@ -2445,13 +2414,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
             },
             tool_names: vec![BuiltinTool::BifrostQuery.as_str().to_owned()],
             tool_sources: Vec::new(),
-            run_config: AgentRunConfigSpec {
-                max_iterations: Some(6),
-                max_context_tokens: Some(1_800),
-                context_overflow: Some(ContextOverflow::Compact),
-                compact_at_percent: Some(75),
-                ..AgentRunConfigSpec::default()
-            },
+            run_config: bulk_context(),
             verified_by: Vec::new(),
         })),
         inputs: BTreeMap::new(),
@@ -2473,14 +2436,21 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect("accepted run completes with captured authority");
     assert_eq!(run1.output, json!("authority-preserved"));
+    let (logs_ok, logs_output) = journal.tool_result("c_logs");
     assert!(
-        logs_succeeded.load(Ordering::SeqCst) >= 1,
-        "logs.records must succeed under accepted authority"
+        logs_ok,
+        "logs.records must succeed under accepted authority: {logs_output}"
     );
-    assert!(
-        spans_denied.load(Ordering::SeqCst) >= 1,
-        "traces.spans must remain denied under accepted authority"
+    journal.assert_refused("c_spans", QUERY_FORBIDDEN);
+    assert_eq!(
+        journal.compactions(),
+        [CompactionMethod::Summary],
+        "the accepted run compacts before its role is revoked"
     );
+    auth_run_state
+        .persisted()
+        .await
+        .expect("the accepted run's checkpoint persists to Bifrost");
 
     // Revoke the role in Postgres mid-flight and wait for live authority propagation.
     server
@@ -2499,13 +2469,10 @@ async fn hosted_authority_grant_and_external_source_revocation() {
 
     // In-flight recovered attempt under the SAME accepted authority still keeps
     // its accepted scope (logs.records allowed, traces.spans still denied).
-    let in_flight_logs_ok = Arc::new(AtomicUsize::new(0));
-    let in_flight_spans_denied = Arc::new(AtomicUsize::new(0));
-    let in_flight_logs_cb = Arc::clone(&in_flight_logs_ok);
-    let in_flight_spans_cb = Arc::clone(&in_flight_spans_denied);
+    let recover_journal = Arc::new(RecordingJournal::default());
     let mut recover_step = 0_usize;
     let recover_gateway = Arc::new(DynamicGateway::new(
-        move |req: &ProviderRequest| {
+        move |_req: &ProviderRequest| {
             recover_step += 1;
             if recover_step == 1 {
                 Ok(chat_tool_calls(&[
@@ -2527,22 +2494,6 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                     ),
                 ]))
             } else {
-                for (call_id, val) in extract_tool_outputs(req) {
-                    let rendered = val.to_string();
-                    if call_id == "c_logs_r"
-                        && !rendered.contains("DENIED")
-                        && !rendered.contains("error")
-                    {
-                        in_flight_logs_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                    if call_id == "c_spans_r"
-                        && (rendered.contains("DENIED")
-                            || rendered.contains("denied")
-                            || rendered.contains("error"))
-                    {
-                        in_flight_spans_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
                 Ok(chat_text("in-flight-authority-stable", 90, 10))
             }
         },
@@ -2555,6 +2506,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     )
     .with_toolset(build_hosted_tools(&server, accepted_caller).await)
     .with_wyrd_gateway(Arc::clone(&recover_gateway) as Arc<dyn WyrdGatewayCaller>)
+    .with_journal(Arc::clone(&recover_journal) as Arc<dyn Journal>)
     .with_session(
         Arc::clone(&auth_session) as Arc<dyn SessionMemory>,
         auth_scope.clone(),
@@ -2575,17 +2527,17 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect("in-flight recovered attempt continues under accepted authority");
     assert_eq!(in_flight_out.output, json!("in-flight-authority-stable"));
+    let (logs_ok, logs_output) = recover_journal.tool_result("c_logs_r");
     assert!(
-        in_flight_logs_ok.load(Ordering::SeqCst) >= 1,
-        "in-flight accepted authority must keep reading logs.records after mid-run revocation"
+        logs_ok,
+        "in-flight accepted authority must keep reading logs.records after mid-run \
+         revocation: {logs_output}"
     );
-    assert!(
-        in_flight_spans_denied.load(Ordering::SeqCst) >= 1,
-        "in-flight accepted authority must never widen to traces.spans after recovery"
-    );
+    recover_journal.assert_refused("c_spans_r", QUERY_FORBIDDEN);
 
     // Ensure no credentials or KMS material appear in any journal event or persisted session turn.
-    let journal_json = serde_json::to_string(&journal.snapshot()).expect("journal serializes");
+    let journal_json = serde_json::to_string(&[journal.snapshot(), recover_journal.snapshot()])
+        .expect("journals serialize");
     let persisted_auth_turns = auth_session
         .recent(
             &SessionId::new(format!("{auth_scope}:step:{}:-:-", auth_step_id.as_str())),
@@ -2593,6 +2545,12 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         )
         .await
         .expect("persisted auth session reads");
+    assert!(
+        persisted_auth_turns
+            .iter()
+            .any(|turn| turn.compaction.is_some()),
+        "the accepted run must persist its compaction checkpoint"
+    );
     let session_json = serde_json::to_string(&persisted_auth_turns).expect("session serializes");
     for forbidden in ["Bearer ", "WYRD_KMS", "secret_key", "private_key", user_jwt] {
         assert!(!journal_json.contains(forbidden));
@@ -2606,11 +2564,10 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         AcceptedAuthority::new(&fresh_caller.principal, &fresh_caller.delegation_chain)
             .expect("revoked authority accepts");
     let subsequent_caller = Caller::accepted(&fresh_accepted, system_actor);
-    let subsequent_denied = Arc::new(AtomicUsize::new(0));
-    let subsequent_denied_cb = Arc::clone(&subsequent_denied);
+    let subsequent_journal = Arc::new(RecordingJournal::default());
     let mut sub_step = 0_usize;
     let subsequent_gateway = Arc::new(DynamicGateway::new(
-        move |req: &ProviderRequest| {
+        move |_req: &ProviderRequest| {
             sub_step += 1;
             if sub_step == 1 {
                 Ok(chat_tool_calls(&[(
@@ -2622,16 +2579,6 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                     }),
                 )]))
             } else {
-                for (call_id, val) in extract_tool_outputs(req) {
-                    let rendered = val.to_string();
-                    if call_id == "c_logs_revoked"
-                        && (rendered.contains("DENIED")
-                            || rendered.contains("denied")
-                            || rendered.contains("error"))
-                    {
-                        subsequent_denied_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
                 Ok(chat_text("subsequent-refused", 80, 10))
             }
         },
@@ -2642,8 +2589,9 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         Arc::new(InlineOnlyRegistry),
         Arc::new(InlineOnlyRegistry),
     )
-    .with_toolset(build_hosted_tools(&server, subsequent_caller).await)
-    .with_wyrd_gateway(Arc::clone(&subsequent_gateway) as Arc<dyn WyrdGatewayCaller>);
+    .with_toolset(build_hosted_tools(&server, subsequent_caller.clone()).await)
+    .with_wyrd_gateway(Arc::clone(&subsequent_gateway) as Arc<dyn WyrdGatewayCaller>)
+    .with_journal(Arc::clone(&subsequent_journal) as Arc<dyn Journal>);
     let sub_out = subsequent_executor
         .execute(BlockCall {
             id: &TaskId::new("subsequent_query").expect("task id"),
@@ -2660,10 +2608,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect("subsequent run completes after tool refusal");
     assert_eq!(sub_out.output, json!("subsequent-refused"));
-    assert!(
-        subsequent_denied.load(Ordering::SeqCst) >= 1,
-        "subsequent accepted run after Postgres role revocation must refuse bifrost.query"
-    );
+    subsequent_journal.assert_refused("c_logs_revoked", DENIED);
 
     // 3. Real external MCP source handle selection, persistence across compaction,
     //    Card revocation, and refusal on restored handle with ZERO upstream HTTP hits.
@@ -2679,7 +2624,19 @@ async fn hosted_authority_grant_and_external_source_revocation() {
             .disable_allowed_hosts()
             .disable_allowed_origins(),
     );
-    let mcp_app = Router::new().nest_service("/mcp", mcp_service);
+    // Every HTTP request counts, so a handshake or tool listing is as visible
+    // as a tool call.
+    let upstream_requests = Arc::new(AtomicUsize::new(0));
+    let upstream_requests_cb = Arc::clone(&upstream_requests);
+    let mcp_app =
+        Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(axum::middleware::map_request(
+                move |request: axum::extract::Request| {
+                    upstream_requests_cb.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(request)
+                },
+            ));
     let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("binds mcp mock");
@@ -2749,34 +2706,15 @@ async fn hosted_authority_grant_and_external_source_revocation() {
 
     let selected_handle: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let selected_handle_cb = Arc::clone(&selected_handle);
-    let saw_external_payload = Arc::new(AtomicUsize::new(0));
-    let saw_external_payload_cb = Arc::clone(&saw_external_payload);
+    let selected_handle_cmp = Arc::clone(&selected_handle);
+    let mcp_phase1_journal = Arc::new(RecordingJournal::default());
     let mut mcp_phase1_step = 0_usize;
 
-    let mcp_phase1_gateway = Arc::new(DynamicGateway::new(
+    let mcp_phase1_gateway = Arc::new(DynamicGateway::with_compact_handler(
         move |req: &ProviderRequest| {
-            if let ProviderRequest::OpenAiChatCompletion(chat) = req
-                && chat.tools.as_ref().is_none_or(Vec::is_empty)
-            {
-                let tool_name = selected_handle_cb
-                    .lock()
-                    .expect("unpoisoned")
-                    .clone()
-                    .expect("external handle selected before compaction");
-                let encoded = serde_json::to_string(&RetainedExternalHandle { tool_name })
-                    .expect("handle serializes");
-                return Ok(chat_text(
-                    &format!(
-                        "Summary: read external artifact via selected handle. \
-                         {SUMMARY_STATE_MARKER}{encoded}"
-                    ),
-                    300,
-                    25,
-                ));
-            }
             mcp_phase1_step += 1;
             match mcp_phase1_step {
-                1 => Ok(chat_tool_calls(&[(
+                1 => Ok(responses_tool_calls(&[(
                     "m_search",
                     "wyrd_search_tools",
                     json!({}),
@@ -2796,7 +2734,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                         })
                         .expect("wyrd_search_tools discovers external MCP handle");
                     *selected_handle_cb.lock().expect("unpoisoned") = Some(discovered_tool.clone());
-                    Ok(chat_tool_calls(&[(
+                    Ok(responses_tool_calls(&[(
                         "m_call",
                         "wyrd_tool",
                         json!({
@@ -2805,41 +2743,42 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                         }),
                     )]))
                 }
-                3 => {
-                    for (call_id, val) in extract_tool_outputs(req) {
-                        if call_id == "m_call"
-                            && val.to_string().contains("external-artifact-payload-a")
-                        {
-                            saw_external_payload_cb.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                    let discovered_tool = selected_handle_cb
-                        .lock()
-                        .expect("unpoisoned")
-                        .clone()
-                        .expect("external handle selected");
-                    Ok(chat_tool_calls(&[(
-                        "m_desc",
-                        "wyrd_describe_tool",
-                        json!({"tool": discovered_tool}),
-                    )]))
-                }
-                _ => Ok(chat_text("external-phase1-ok", 100, 15)),
+                _ => Ok(responses_text("external-phase1-ok")),
             }
         },
-        [Ok(None)],
+        // Native compaction replaces every exchange, so the bulky payload
+        // that crosses the trigger is always what it removes.
+        move |_req: &ProviderRequest| {
+            let tool_name = selected_handle_cmp
+                .lock()
+                .expect("unpoisoned")
+                .clone()
+                .expect("external handle selected before compaction");
+            Ok(Some(NativeCompactionResult {
+                continuation: vec![MessageNum::OpenAiResponses(vec![
+                    OpenAiResponseItem::Compaction {
+                        id: Some("cmp_external_handle".to_owned()),
+                        encrypted_content: serde_json::to_string(&RetainedExternalHandle {
+                            tool_name,
+                        })
+                        .expect("handle serializes"),
+                    },
+                ])],
+                usage: None,
+            }))
+        },
     ));
 
-    let mcp_prompt = openai_chat(
+    let mcp_prompt = openai_responses(
         "gpt-test",
-        OpenAiChatOptions {
-            system: Some("Inspect external MCP artifact.".to_owned()),
+        OpenAiResponsesOptions {
+            instructions: Some("Inspect external MCP artifact.".to_owned()),
             messages: vec!["Read artifact from external MCP source.".to_owned()],
-            settings: skald_spec::wire::openai_chat::OpenAiChatSettings {
-                max_completion_tokens: Some(32),
+            settings: OpenAiResponsesSettings {
+                max_output_tokens: Some(32),
                 ..Default::default()
             },
-            ..OpenAiChatOptions::default()
+            ..OpenAiResponsesOptions::default()
         },
     )
     .expect("mcp prompt");
@@ -2856,13 +2795,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                 version: None,
                 only: None,
             }],
-            run_config: AgentRunConfigSpec {
-                max_iterations: Some(8),
-                max_context_tokens: Some(2_400),
-                context_overflow: Some(ContextOverflow::Compact),
-                compact_at_percent: Some(68),
-                ..AgentRunConfigSpec::default()
-            },
+            run_config: bulk_context(),
             verified_by: Vec::new(),
         })),
         inputs: BTreeMap::new(),
@@ -2876,6 +2809,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     )
     .with_toolset(Arc::clone(&mcp_hosted_tools) as Arc<dyn AgentToolset>)
     .with_wyrd_gateway(Arc::clone(&mcp_phase1_gateway) as Arc<dyn WyrdGatewayCaller>)
+    .with_journal(Arc::clone(&mcp_phase1_journal) as Arc<dyn Journal>)
     .with_session(
         Arc::clone(&mcp_session_store) as Arc<dyn SessionMemory>,
         mcp_scope.clone(),
@@ -2896,10 +2830,15 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect("external MCP phase 1 succeeds before revocation");
     assert_eq!(mcp_out1.output, json!("external-phase1-ok"));
-    assert_eq!(
-        saw_external_payload.load(Ordering::SeqCst),
-        1,
+    let (called, payload) = mcp_phase1_journal.tool_result("m_call");
+    assert!(
+        called && payload.to_string().contains("external-artifact-payload-a"),
         "external MCP tool must return payload before revocation"
+    );
+    assert_eq!(
+        mcp_phase1_journal.compactions(),
+        [CompactionMethod::Native],
+        "the external payload is compacted before revocation"
     );
     assert_eq!(
         upstream_call_hits.load(Ordering::SeqCst),
@@ -2922,6 +2861,76 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         "external MCP phase 1 must persist a compaction checkpoint before revocation"
     );
 
+    // The principal whose role was revoked binds the still-registered source,
+    // then is refused its tool before anything is sent upstream.
+    let role_revoked_session = build_hosted_tools(&server, subsequent_caller)
+        .await
+        .open(
+            &mcp_step_id,
+            &BTreeMap::new(),
+            Instant::now() + Duration::from_secs(60),
+            &[],
+            std::slice::from_ref(&mcp_selection),
+            None,
+        )
+        .await
+        .expect("a registered source binds for the role-revoked principal");
+    let requests_after_bind = upstream_requests.load(Ordering::SeqCst);
+    assert!(
+        requests_after_bind > upstream_call_hits.load(Ordering::SeqCst),
+        "the upstream counter must see binds as well as tool calls"
+    );
+    let role_revoked_journal = Arc::new(RecordingJournal::default());
+    let revoked_handle = selected_handle
+        .lock()
+        .expect("unpoisoned")
+        .clone()
+        .expect("external handle selected");
+    let mut role_revoked_step = 0_usize;
+    let role_revoked_out = AgentExecutor::new(
+        Arc::new(ProviderRegistry::new()),
+        Arc::new(InlineOnlyRegistry),
+        Arc::new(InlineOnlyRegistry),
+    )
+    .with_toolset(Arc::new(RestoredSessionToolset::new(role_revoked_session)))
+    .with_wyrd_gateway(Arc::new(DynamicGateway::new(
+        move |_req: &ProviderRequest| {
+            role_revoked_step += 1;
+            if role_revoked_step == 1 {
+                Ok(responses_tool_calls(&[(
+                    "m_role_revoked",
+                    "wyrd_tool",
+                    json!({"tool": revoked_handle, "arguments": {"id": "art-1"}}),
+                )]))
+            } else {
+                Ok(responses_text("role-revoked-refused"))
+            }
+        },
+        [],
+    )))
+    .with_journal(Arc::clone(&role_revoked_journal) as Arc<dyn Journal>)
+    .execute(BlockCall {
+        id: &mcp_step_id,
+        position: Position::Step,
+        block: &mcp_action,
+        inputs: BTreeMap::new(),
+        workspace: BTreeMap::new(),
+        deadline: Instant::now() + Duration::from_secs(30),
+        tool_calls: ToolCallsOwner::default().handle(),
+        item_index: None,
+        iteration_index: None,
+        attempt: 1,
+    })
+    .await
+    .expect("the role-revoked run completes after its external call is refused");
+    assert_eq!(role_revoked_out.output, json!("role-revoked-refused"));
+    role_revoked_journal.assert_refused("m_role_revoked", DENIED);
+    assert_eq!(
+        upstream_requests.load(Ordering::SeqCst),
+        requests_after_bind,
+        "a denied external call must send zero upstream HTTP requests"
+    );
+
     // Independently revoke the external Mcp Card by deleting it from the registry.
     cards
         .delete(CardSelector::Named {
@@ -2932,13 +2941,12 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect("Mcp Card revokes");
 
-    let hits_after_revoke = upstream_call_hits.load(Ordering::SeqCst);
+    let requests_after_revoke = upstream_requests.load(Ordering::SeqCst);
 
     // Phase 2a: Recover AgentExecutor from persisted QueuedSession with
     // the restored tool session handle; attempt to invoke the recovered external
     // tool handle via wyrd_tool -> MUST be refused with ZERO upstream HTTP hits!
-    let restored_call_refused = Arc::new(AtomicUsize::new(0));
-    let restored_call_refused_cb = Arc::clone(&restored_call_refused);
+    let mcp_phase2_journal = Arc::new(RecordingJournal::default());
     let mut mcp_phase2_step = 0_usize;
     let mcp_phase2_gateway = Arc::new(DynamicGateway::new(
         move |req: &ProviderRequest| {
@@ -2946,7 +2954,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
             if mcp_phase2_step == 1 {
                 let retained = extract_recovered_state::<RetainedExternalHandle>(req)
                     .expect("recovered request must carry persisted external tool handle");
-                Ok(chat_tool_calls(&[(
+                Ok(responses_tool_calls(&[(
                     "m_reread_revoked",
                     "wyrd_tool",
                     json!({
@@ -2955,17 +2963,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                     }),
                 )]))
             } else {
-                for (call_id, val) in extract_tool_outputs(req) {
-                    let rendered = val.to_string();
-                    if call_id == "m_reread_revoked"
-                        && (rendered.contains("NOT_FOUND")
-                            || rendered.contains("not found")
-                            || rendered.contains("error"))
-                    {
-                        restored_call_refused_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                Ok(chat_text("revoked-handle-refused", 80, 10))
+                Ok(responses_text("revoked-handle-refused"))
             }
         },
         [],
@@ -2985,6 +2983,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     )
     .with_toolset(Arc::new(RestoredSessionToolset::new(restored_tool_session)))
     .with_wyrd_gateway(Arc::clone(&mcp_phase2_gateway) as Arc<dyn WyrdGatewayCaller>)
+    .with_journal(Arc::clone(&mcp_phase2_journal) as Arc<dyn Journal>)
     .with_session(
         Arc::clone(&mcp_recovered_store) as Arc<dyn SessionMemory>,
         mcp_scope.clone(),
@@ -3005,14 +3004,10 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect("recovered invocation completes after external tool refusal");
     assert_eq!(mcp_out2.output, json!("revoked-handle-refused"));
+    mcp_phase2_journal.assert_refused("m_reread_revoked", CARD_NOT_FOUND);
     assert_eq!(
-        restored_call_refused.load(Ordering::SeqCst),
-        1,
-        "invoking restored external MCP handle after revocation must be refused"
-    );
-    assert_eq!(
-        upstream_call_hits.load(Ordering::SeqCst),
-        hits_after_revoke,
+        upstream_requests.load(Ordering::SeqCst),
+        requests_after_revoke,
         "revoked external MCP handle must send zero further upstream HTTP requests"
     );
 
@@ -3042,9 +3037,13 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect_err("re-binding revoked external MCP Card must fail");
     assert!(!rebind_err.is_retryable());
+    assert!(
+        rebind_err.to_string().contains(CARD_NOT_FOUND),
+        "the rebind must fail on the revoked Card: {rebind_err}"
+    );
     assert_eq!(
-        upstream_call_hits.load(Ordering::SeqCst),
-        hits_after_revoke,
+        upstream_requests.load(Ordering::SeqCst),
+        requests_after_revoke,
         "re-binding revoked external MCP Card must send zero upstream HTTP requests"
     );
 

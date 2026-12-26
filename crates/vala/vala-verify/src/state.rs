@@ -188,7 +188,8 @@ pub enum PublicationAcceptance {
     /// accepted kind is its receipt.
     Replayed(PublicationKind),
     /// Another call, or the same call with other arguments, holds the name
-    /// in this attempt, or the same call already published another name.
+    /// in this attempt, or the same call already published another name or
+    /// was accepted with other File descriptors.
     Conflict,
     /// Accepting it would cross a cumulative ceiling; nothing changed.
     OverBudget(PublicationLimit),
@@ -686,24 +687,29 @@ impl<W: VerificationRecording + 'static> RunState<W> {
     }
 
     /// The receipt `call` already holds in the live state, when it holds
-    /// one, without changing the state; [`PublicationAcceptance::StaleLease`]
-    /// once the writer broke or lost its lease, so a replay is never the
-    /// first success of a cancelled, expired, or reclaimed run.
+    /// one, without changing the state. This lookup proposes no File: it
+    /// ignores [`PublicationCall::objects`], so a retry finds its receipt
+    /// before it touches scratch or storage. It answers
+    /// [`PublicationAcceptance::StaleLease`] once the writer broke or lost
+    /// its lease, so a replay is never the first success of a cancelled,
+    /// expired, or reclaimed run.
     #[must_use]
     pub fn publication_receipt(&self, call: PublicationCall<'_>) -> Option<PublicationAcceptance> {
         let held = self.writer.lock();
         if !self.writer.current(&held) {
             return Some(PublicationAcceptance::StaleLease);
         }
-        receipt(&held.state, call)
+        receipt(&held.state, call, None)
     }
 
     /// Accept `call`'s publication into the live state, once, within
-    /// `budget`: the same call with the same name and arguments replays,
-    /// another holder of the name in the attempt, or the same call under
-    /// another name or arguments, conflicts, and a publication over a
-    /// cumulative ceiling is refused. A writer that broke or lost its lease
-    /// answers [`PublicationAcceptance::StaleLease`] and changes nothing.
+    /// `budget`: the same call with the same name, arguments, and exact File
+    /// descriptors replays; another holder of the name in the attempt, or
+    /// the same call under another name, arguments, or descriptors, conflicts
+    /// and leaves the accepted publication unchanged, even when a substitute
+    /// File holds the same bytes; and a publication over a cumulative ceiling
+    /// is refused. A writer that broke or lost its lease answers
+    /// [`PublicationAcceptance::StaleLease`] and changes nothing.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime when the change must start the
@@ -718,7 +724,7 @@ impl<W: VerificationRecording + 'static> RunState<W> {
         if !self.writer.current(&held) {
             return PublicationAcceptance::StaleLease;
         }
-        if let Some(found) = receipt(&held.state, call) {
+        if let Some(found) = receipt(&held.state, call, Some(call.objects)) {
             return found;
         }
         let publications = &held.state.publications;
@@ -845,7 +851,15 @@ fn record_approval(
 /// the same call, name, and arguments, a conflict for any other holder of
 /// the name in the producer attempt or for the same call under another name
 /// or arguments, or `None` while both the name and the call are free.
-fn receipt(state: &ExecutionState, call: PublicationCall<'_>) -> Option<PublicationAcceptance> {
+///
+/// `proposed` is the File descriptors an acceptance supplies, which must
+/// equal the accepted ones exactly, their upload paths included; a lookup
+/// that supplies none passes `None`.
+fn receipt(
+    state: &ExecutionState,
+    call: PublicationCall<'_>,
+    proposed: Option<&[StoredObjectRef]>,
+) -> Option<PublicationAcceptance> {
     let wanted = call.publication;
     state
         .publications
@@ -858,6 +872,7 @@ fn receipt(state: &ExecutionState, call: PublicationCall<'_>) -> Option<Publicat
             if accepted.call_id == call.call_id
                 && accepted.publication.name == wanted.name
                 && accepted.arguments == *call.arguments
+                && proposed.is_none_or(|objects| accepted.objects == objects)
             {
                 PublicationAcceptance::Replayed(accepted.publication.content.kind())
             } else {

@@ -731,22 +731,22 @@ impl VerificationQueue for MemoryQueue {
     ///
     /// # Panics
     /// Panics when the queue is poisoned.
-    async fn settle(
+    fn settle(
         lease: &mut MemoryLease,
         settlement: &ClaimSettlement<VerificationResultId>,
-    ) -> Result<Settled, &'static str> {
+    ) -> impl Future<Output = Result<Settled, &'static str>> {
         let mut executions = lease.executions.lock().expect("queue");
         executions.offers += 1;
         if executions.failures > 0 {
             executions.failures -= 1;
-            return Err("the queue is unavailable");
+            return std::future::ready(Err("the queue is unavailable"));
         }
         let Some(held) = executions
             .queued
             .iter()
             .position(|queued| queued.held_by(lease.token))
         else {
-            return Ok(Settled::Stale);
+            return std::future::ready(Ok(Settled::Stale));
         };
         let attempts = executions.queued[held].attempts;
         let (settled, spent) = match settlement {
@@ -768,7 +768,7 @@ impl VerificationQueue for MemoryQueue {
             executions.queued.remove(held);
         }
         executions.settled.push(settlement.clone());
-        Ok(settled)
+        std::future::ready(Ok(settled))
     }
 
     /// Run each claim on its own task until `stop`, then drain.

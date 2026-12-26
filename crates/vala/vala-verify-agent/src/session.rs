@@ -196,7 +196,7 @@ mod tests {
         }
         for limit in [1, 50] {
             let replayed = memory.recent(&session, limit).await.expect("read");
-            assert_eq!(replayed, [checkpoint.clone()], "limit {limit}");
+            assert_eq!(replayed, std::slice::from_ref(&checkpoint), "limit {limit}");
         }
         assert_eq!(memory.recent(&session, 0).await.expect("read"), []);
     }

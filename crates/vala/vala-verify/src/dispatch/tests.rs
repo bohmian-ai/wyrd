@@ -290,12 +290,12 @@ impl ExecutionScope for MemoryScope {
     ///
     /// # Errors
     /// Never fails.
-    async fn extract_pull_request(
+    fn extract_pull_request(
         &self,
         source: &&'static str,
-    ) -> Result<ActionOutput, BlockError> {
+    ) -> impl Future<Output = Result<ActionOutput, BlockError>> {
         self.asked.acquisitions.fetch_add(1, Ordering::SeqCst);
-        Ok(output(json!({ "pull_request": source })))
+        std::future::ready(Ok(output(json!({ "pull_request": source }))))
     }
 
     /// Count the extraction and return the evidence itself.
@@ -305,9 +305,12 @@ impl ExecutionScope for MemoryScope {
     ///
     /// # Panics
     /// Panics when the evidence does not serialize.
-    async fn extract(&self, evidence: &InputDeclaration) -> Result<ActionOutput, BlockError> {
+    fn extract(
+        &self,
+        evidence: &InputDeclaration,
+    ) -> impl Future<Output = Result<ActionOutput, BlockError>> {
         self.asked.extracts.fetch_add(1, Ordering::SeqCst);
-        Ok(output(json!({ "evidence": evidence })))
+        std::future::ready(Ok(output(json!({ "evidence": evidence }))))
     }
 
     /// Count the run, wait while held, and give the scope's answer; in an
@@ -373,13 +376,13 @@ impl PublicationHost<MemoryRecording> for MemoryScope {
     /// # Panics
     /// Panics outside a Tokio runtime when the change must start the
     /// background flush.
-    async fn publish_path(
+    fn publish_path(
         &self,
         run: &RunState<MemoryRecording>,
         call: &PublishCall,
         path: &str,
-    ) -> Result<PublicationKind, PublicationAcceptance> {
-        self.publish_json(run, call, json!({ "path": path }))
+    ) -> impl Future<Output = Result<PublicationKind, PublicationAcceptance>> {
+        std::future::ready(self.publish_json(run, call, json!({ "path": path })))
     }
 
     /// Accept `value` into `run`.

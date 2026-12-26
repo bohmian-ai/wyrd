@@ -51,9 +51,9 @@ pub(super) struct Claim {
 }
 
 impl Claim {
-    /// A claim of `tenant`'s execution `row` resuming `accepted`, whose
-    /// model answers with `replies`.
-    fn new(
+    /// A shared scope holding a claim of `tenant`'s execution `row` resuming
+    /// `accepted`, whose model answers with `replies`.
+    fn shared_scope(
         tenant: DataTenantId,
         row: StateRow,
         accepted: (i64, ExecutionState),
@@ -230,7 +230,7 @@ async fn a_resumed_agent_keeps_its_compaction_attempt_and_remaining_calls() {
 
     let summary = json!({"role": "assistant", "content": "FINDING-A was read."});
     let replies = [read(&"superseded ".repeat(1000)), summary, read("trailing")];
-    let first = Claim::new(tenant, row.clone(), fresh(), replies);
+    let first = Claim::shared_scope(tenant, row.clone(), fresh(), replies);
     let interrupted = first.claim.as_ref().expect("a claim");
     tokio::time::timeout(Duration::from_secs(20), async {
         tokio::select! {
@@ -248,7 +248,7 @@ async fn a_resumed_agent_keeps_its_compaction_attempt_and_remaining_calls() {
     drop(first);
 
     let accepted = vala_verify_history::restore(stored).expect("the revision restores");
-    let next = Claim::new(tenant, row, accepted, [read("third"), read("fourth")]);
+    let next = Claim::shared_scope(tenant, row, accepted, [read("third"), read("fourth")]);
     let judged = run(&next, spec, "x").await;
     let resumed = next.claim.as_ref().expect("a claim");
     let requests = resumed.requests.lock().expect("requests").clone();

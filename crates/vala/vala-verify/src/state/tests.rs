@@ -28,10 +28,11 @@ use wyrd_spec::verification::{
 };
 
 use super::{
-    ClaimRecording, Decision, PublicationAcceptance, PublicationBudget, PublicationCall, RunState,
-    StateError, StateRow, approval_id,
+    ClaimRecording, Decision, PublicationAcceptance, PublicationBudget, PublicationCall,
+    PublicationLimit, RunState, StateError, StateRow, approval_id,
 };
 use crate::engine::tests::{MemoryCheckpoints, MemoryRecording, reference};
+use crate::progress::tests::Admitted;
 
 /// The state of an execution no revision was accepted for.
 pub(crate) fn fresh() -> (i64, ExecutionState) {
@@ -147,7 +148,7 @@ async fn pending<F: Future + Unpin>(future: &mut F) -> bool {
 ///
 /// # Panics
 /// Panics when it does not settle within ten seconds.
-async fn settled(state: &RunState<MemoryRecording>) -> Result<(), StateError> {
+async fn settled<W: ClaimRecording>(state: &RunState<W>) -> Result<(), StateError> {
     tokio::time::timeout(Duration::from_secs(10), state.persisted())
         .await
         .expect("persistence settles")
@@ -658,11 +659,46 @@ pub(crate) fn publish<W: ClaimRecording>(
     )
 }
 
+/// The publication `report` of one Markdown File by `producer`, and the
+/// descriptor the object store gave its bytes as `upload`. Every upload holds
+/// the same bytes.
+///
+/// # Panics
+/// Panics when the static name is invalid.
+pub(crate) fn report(producer: Producer, upload: &str) -> (Publication, StoredObjectRef) {
+    let bytes = b"# Kept\n";
+    let size_bytes = bytes.len() as u64;
+    let publication = Publication {
+        name: PublicationName::new("report").expect("name"),
+        producer,
+        content: PublicationContent::File {
+            manifest: PublicationManifest {
+                files: vec![PublicationFile {
+                    path: "report.md".to_owned(),
+                    sha256: Sha256Hex::digest(bytes),
+                    size_bytes,
+                }],
+                directories: Vec::new(),
+            },
+        },
+    };
+    let object = StoredObjectRef {
+        storage_path: format!("tenant/evidence/sha256/kept/{upload}"),
+        size_bytes,
+        sha256: "digest-of-kept".to_owned(),
+        content_type: Some("text/markdown".to_owned()),
+        sse_marker: None,
+        created_at: DateTime::UNIX_EPOCH,
+    };
+    (publication, object)
+}
+
 /// Proves one provider call keeps the one name and arguments it was
 /// accepted with, live and in a state restored from its accepted
-/// revision: its identical replay answers the original receipt, the same
-/// call under another name or with another value conflicts, another call
-/// cannot take the name, a fresh attempt may, and nothing else is kept.
+/// revision or from its selected history: its identical replay answers the
+/// original receipt, the same call under another name or with another value
+/// conflicts, another call cannot take the name, a fresh attempt may, and
+/// nothing else is kept.
 ///
 /// # Panics
 /// Panics when a call acquires a second name or value, or a fresh
@@ -689,6 +725,29 @@ async fn a_call_keeps_its_original_publication() {
     storage
         .release
         .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    keeps_its_publication("a revision", &restored);
+
+    let admitted = Admitted::new();
+    let (live, _lease) = admitted.claim();
+    assert_eq!(
+        publish(&live, draft, "p1", "a", json!(1)),
+        PublicationAcceptance::Accepted
+    );
+    settled(&live).await.expect("the publication is selected");
+    drop(live);
+    admitted.queue.expire();
+    let (restored, _lease) = admitted.claim();
+    keeps_its_publication("the selected history", &restored);
+}
+
+/// Assert `restored`, which holds only JSON 1 published as `a` by call `p1` of
+/// `draft`'s first attempt, keeps exactly that and lets only a fresh attempt
+/// publish the name again.
+///
+/// # Panics
+/// As [`a_call_keeps_its_original_publication`].
+fn keeps_its_publication<W: ClaimRecording>(from: &str, restored: &RunState<W>) {
+    let draft = ("draft", 1);
     for (call, name, value, expected) in [
         (
             "p1",
@@ -701,15 +760,15 @@ async fn a_call_keeps_its_original_publication() {
         ("p2", "a", 1, PublicationAcceptance::Conflict),
     ] {
         assert_eq!(
-            publish(&restored, draft, call, name, json!(value)),
+            publish(restored, draft, call, name, json!(value)),
             expected,
-            "{call} {name} {value}"
+            "{from}: {call} {name} {value}"
         );
     }
     assert_eq!(
-        publish(&restored, ("draft", 2), "p1", "a", json!(3)),
+        publish(restored, ("draft", 2), "p1", "a", json!(3)),
         PublicationAcceptance::Accepted,
-        "a fresh attempt may reuse the name and call ID"
+        "{from}: a fresh attempt may reuse the name and call ID"
     );
     let kept: Vec<(u32, String, Value)> = restored
         .snapshot()
@@ -728,111 +787,185 @@ async fn a_call_keeps_its_original_publication() {
         .collect();
     assert_eq!(
         kept,
-        [(1, "a".to_owned(), json!(1)), (2, "a".to_owned(), json!(3)),]
+        [(1, "a".to_owned(), json!(1)), (2, "a".to_owned(), json!(3)),],
+        "{from}"
     );
 }
 
 /// Proves a call accepted with one File keeps exactly that File, live and in
-/// a state restored from its accepted revision: another upload of the same
-/// bytes, equal in digest, length, and media type, conflicts and changes no
-/// accepted descriptor or revision, while the original descriptor and a
-/// lookup that proposes no File still answer the original receipt.
+/// a state restored from its accepted revision or its selected history:
+/// another upload of the same bytes, equal in digest, length, and media type,
+/// conflicts and changes no accepted descriptor or revision, while the
+/// original descriptor and a lookup that proposes no File still answer the
+/// original receipt.
 ///
 /// # Panics
 /// Panics when the substitute replays, the accepted publication or revision
 /// changes, or the original call loses its receipt.
 #[tokio::test]
 async fn a_call_keeps_its_original_file() {
-    let bytes = b"# Kept\n";
-    let sha256 = Sha256Hex::digest(bytes);
-    let size_bytes = bytes.len() as u64;
-    let original = StoredObjectRef {
-        storage_path: "tenant/evidence/sha256/kept/upload-a".to_owned(),
-        size_bytes,
-        sha256: "digest-of-kept".to_owned(),
-        content_type: Some("text/markdown".to_owned()),
-        sse_marker: None,
-        created_at: DateTime::UNIX_EPOCH,
-    };
-    let substitute = StoredObjectRef {
-        storage_path: "tenant/evidence/sha256/kept/upload-b".to_owned(),
-        ..original.clone()
-    };
-    let publication = Publication {
-        name: PublicationName::new("report").expect("name"),
-        producer: Producer::plain(&task("draft"), 1),
-        content: PublicationContent::File {
-            manifest: PublicationManifest {
-                files: vec![PublicationFile {
-                    path: "report.md".to_owned(),
-                    sha256,
-                    size_bytes,
-                }],
-                directories: Vec::new(),
-            },
-        },
-    };
-    let arguments = Sha256Hex::digest(b"report");
-    let call = |objects| PublicationCall {
-        publication: &publication,
-        call_id: "p1",
-        arguments: &arguments,
-        objects,
-        retained_bytes: size_bytes,
-    };
-    let budget = PublicationBudget {
-        max_count: 16,
-        max_bytes: 1024,
-    };
-    let replayed = PublicationAcceptance::Replayed(PublicationKind::File);
-    let (original, substitute) = ([original], [substitute]);
-
+    let (original, substitute) = ("upload-a", "upload-b");
     let (live, storage) = writer(fresh(), CancellationToken::new());
     storage
         .release
         .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
     assert_eq!(
-        live.accept_publication(call(&original), budget),
+        publish_report(&live, Producer::plain(&task("draft"), 1), original, 7, 1024),
         PublicationAcceptance::Accepted
     );
     settled(&live).await.expect("the publication is accepted");
     let accepted = vala_verify_history::restore(storage.accepted().pop()).expect("it restores");
-    let (restored, restored_storage) = writer(accepted, CancellationToken::new());
-    restored_storage
-        .release
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    let written = || storage.offered().len();
+    keeps_its_file("live", &live, (original, substitute), written).await;
+    let (restored, storage) = writer(accepted, CancellationToken::new());
+    let written = || storage.offered().len();
+    keeps_its_file("a revision", &restored, (original, substitute), written).await;
 
-    for (label, state, storage) in [
-        ("live", &live, &storage),
-        ("restored", &restored, &restored_storage),
-    ] {
-        let kept = state.snapshot().publications;
-        let revisions = storage.offered().len();
-        assert_eq!(kept.len(), 1, "{label}");
-        assert_eq!(kept[0].objects, original, "{label}");
+    let admitted = Admitted::new();
+    let (live, _lease) = admitted.claim();
+    assert_eq!(
+        publish_report(&live, Producer::plain(&task("draft"), 1), original, 7, 1024),
+        PublicationAcceptance::Accepted
+    );
+    settled(&live).await.expect("the publication is selected");
+    drop(live);
+    admitted.queue.expire();
+    let (restored, _lease) = admitted.claim();
+    let written = || admitted.recording.history.appends.offered().len();
+    let uploads = (original, substitute);
+    keeps_its_file("the selected history", &restored, uploads, written).await;
+}
+
+/// A fresh claim holds the publications the last one accepted, in their order
+/// and each with its own producer, exact File and charge, and lets the
+/// execution retain only what they left of its byte budget.
+///
+/// # Panics
+/// Panics when a receipt differs from the live one, or the restored charges
+/// allow more or less than the remaining bytes.
+#[tokio::test]
+async fn a_restored_execution_keeps_its_receipts_and_their_charges() {
+    const MAX_BYTES: u64 = 200;
+    let item = |item| Producer {
+        item_index: Some(item),
+        ..Producer::plain(&task("each"), 1)
+    };
+    let accepted = [
+        (item(1), "upload-a", 100),
+        (item(0), "upload-b", 20),
+        (Producer::plain(&task("draft"), 2), "upload-c", 3),
+    ];
+    let admitted = Admitted::new();
+    let (live, _lease) = admitted.claim();
+    for (producer, upload, charge) in accepted.clone() {
+        let answer = publish_report(&live, producer, upload, charge, MAX_BYTES);
+        assert_eq!(answer, PublicationAcceptance::Accepted, "{upload}");
+    }
+    settled(&live).await.expect("the receipts are selected");
+    let original = live.snapshot().publications;
+    drop(live);
+    admitted.queue.expire();
+
+    let (restored, _lease) = admitted.claim();
+    let kept = restored.snapshot().publications;
+    assert_eq!(kept, original);
+    assert_eq!(kept.len(), accepted.len());
+    assert!(kept.is_sorted_by(|one, next| one.sequence < next.sequence));
+    for (kept, (producer, upload, charge)) in kept.iter().zip(accepted.clone()) {
+        let (publication, object) = report(producer, upload);
+        assert_eq!(kept.publication, publication, "{upload}");
+        assert_eq!(kept.objects, [object], "{upload}");
+        assert_eq!(kept.retained_bytes, charge, "{upload}");
+    }
+    let next = || Producer::plain(&task("next"), 1);
+    let offer = |charge| publish_report(&restored, next(), "upload-d", charge, MAX_BYTES);
+    let over = PublicationAcceptance::OverBudget(PublicationLimit::Bytes);
+    assert_eq!(offer(78), over, "77 bytes are left");
+    for (producer, upload, charge) in accepted {
         assert_eq!(
-            state.accept_publication(call(&substitute), budget),
-            PublicationAcceptance::Conflict,
-            "{label}: a same-digest substitute is another File"
-        );
-        assert_eq!(
-            state.accept_publication(call(&original), budget),
-            replayed,
-            "{label}: the original File replays"
-        );
-        assert_eq!(
-            state.publication_receipt(call(&[])),
-            Some(replayed),
-            "{label}: a lookup proposes no File"
-        );
-        settled(state).await.expect("nothing is pending");
-        assert_eq!(state.snapshot().publications, kept, "{label}");
-        assert_eq!(
-            storage.offered().len(),
-            revisions,
-            "{label}: no revision is written"
+            publish_report(&restored, producer, upload, charge, MAX_BYTES),
+            PublicationAcceptance::Replayed(PublicationKind::File),
+            "{upload}: a replay charges nothing"
         );
     }
+    assert_eq!(offer(77), PublicationAcceptance::Accepted);
+}
+
+/// Accept the [`report`] stored as `upload` for call `file` of `producer` into
+/// `state`, retaining `charge` of at most `max_bytes`.
+pub(crate) fn publish_report<W: ClaimRecording>(
+    state: &RunState<W>,
+    producer: Producer,
+    upload: &str,
+    charge: u64,
+    max_bytes: u64,
+) -> PublicationAcceptance {
+    let (publication, object) = report(producer, upload);
+    state.accept_publication(
+        PublicationCall {
+            publication: &publication,
+            call_id: "file",
+            arguments: &Sha256Hex::digest(b"report"),
+            retained_bytes: charge,
+            objects: &[object],
+        },
+        PublicationBudget {
+            max_count: 16,
+            max_bytes,
+        },
+    )
+}
+
+/// Assert `state`, holding only the [`report`] stored as `original`, answers
+/// its receipt to that File and to a lookup, refuses the same bytes stored as
+/// `substitute`, and changes nothing, `written` counting its revisions.
+///
+/// # Panics
+/// As [`a_call_keeps_its_original_file`].
+async fn keeps_its_file<W: ClaimRecording>(
+    label: &str,
+    state: &RunState<W>,
+    (original, substitute): (&str, &str),
+    written: impl Fn() -> usize,
+) {
+    let replayed = PublicationAcceptance::Replayed(PublicationKind::File);
+    let (publication, object) = report(Producer::plain(&task("draft"), 1), original);
+    let kept = state.snapshot().publications;
+    let revisions = written();
+    assert_eq!(kept.len(), 1, "{label}");
+    assert_eq!(kept[0].publication, publication, "{label}");
+    assert_eq!(kept[0].objects, [object], "{label}");
+    assert_eq!(
+        publish_report(
+            state,
+            Producer::plain(&task("draft"), 1),
+            substitute,
+            7,
+            1024
+        ),
+        PublicationAcceptance::Conflict,
+        "{label}: a same-digest substitute is another File"
+    );
+    assert_eq!(
+        publish_report(state, Producer::plain(&task("draft"), 1), original, 7, 1024),
+        replayed,
+        "{label}: the original File replays"
+    );
+    let lookup = PublicationCall {
+        publication: &publication,
+        call_id: "file",
+        arguments: &Sha256Hex::digest(b"report"),
+        objects: &[],
+        retained_bytes: 0,
+    };
+    assert_eq!(
+        state.publication_receipt(lookup),
+        Some(replayed),
+        "{label}: a lookup proposes no File"
+    );
+    settled(state).await.expect("nothing is pending");
+    assert_eq!(state.snapshot().publications, kept, "{label}");
+    assert_eq!(written(), revisions, "{label}: a revision was written");
 }
 
 /// Waits until `memory` holds `bytes`.

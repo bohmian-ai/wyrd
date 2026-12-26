@@ -135,15 +135,13 @@ pub(crate) fn completion(message: &Value) -> ProviderResponse {
     .expect("a chat completion")
 }
 
-/// A tool session holding only [`Echo`], which counts its runs in `reads`.
+/// A tool session holding only `tool`, for [`MAX_CALLS`] requests.
 ///
 /// # Panics
 /// Panics when the tool does not register.
-pub(crate) fn echo(reads: &Arc<AtomicUsize>) -> ToolSession {
+pub(crate) fn session(tool: Arc<dyn AgentTool>) -> ToolSession {
     let registry = ToolRegistry::new();
-    registry
-        .register(Arc::new(Echo(Arc::clone(reads))))
-        .expect("one tool registers");
+    registry.register(tool).expect("one tool registers");
     let limits = ToolLimits {
         max_result_bytes: 1 << 16,
         max_argument_bytes: 1 << 16,
@@ -172,7 +170,7 @@ impl AgentToolset for Claim {
     ) -> Result<ToolSession, BlockError> {
         let attempt = producer.expect("a step attempt").attempt;
         self.attempts.lock().expect("attempts").push(attempt);
-        Ok(echo(&self.reads))
+        Ok(session(Arc::new(Echo(Arc::clone(&self.reads)))))
     }
 }
 
@@ -213,7 +211,12 @@ impl AgentTool for Echo {
 
 /// An assistant message calling `fs.read` on `text`.
 pub(crate) fn read(text: &str) -> Value {
-    let arguments = json!({"tool": "fs.read", "arguments": {"text": text}}).to_string();
+    request(BuiltinTool::FsRead, text)
+}
+
+/// An assistant message calling `tool` on `text`.
+pub(crate) fn request(tool: BuiltinTool, text: &str) -> Value {
+    let arguments = json!({"tool": tool.as_str(), "arguments": {"text": text}}).to_string();
     json!({"role": "assistant", "tool_calls": [{"id": "call", "type": "function",
         "function": {"name": "wyrd_tool", "arguments": arguments}}]})
 }

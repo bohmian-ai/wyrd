@@ -585,4 +585,4 @@ impl<W: HistoryRecording, L: HistoryLease> ClaimRecording for SelectedProgress<W
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

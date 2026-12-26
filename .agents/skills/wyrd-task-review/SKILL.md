@@ -1,59 +1,43 @@
 ---
 name: wyrd-task-review
-description: Check proposed Wyrd tasks for readiness or independently verify a completed task candidate and report material findings.
+description: Review proposed Wyrd tasks for readiness or independently verify a pinned slice or repair against its outcome and authority.
 ---
 
 # Wyrd Task Review
 
-Review one slice independently against the approved contract, actual callers
-and evidence. Apply [review and remediation](../../../changes/spec-driven-development.md#review-and-remediation).
-An assigned reviewer stays read-only and returns to the caller without
-delegating. The caller records the verdict.
+Read `AGENTS.md` and apply [review and remediation](../../../changes/spec-driven-development.md#review-and-remediation).
+Stay read-only. Return to the caller without delegating.
 
-## Choose the review
+## Readiness when requested
 
-- **Requested readiness review.** Check proposed tasks together against the
-  [task contract](../../../changes/spec-driven-development.md#task-contract).
-  Verify dependency outputs required by each task, safe intermediate states
-  and available proof. Trace the longest chain and check proposed
-  parallel work against shared writes. Flag avoidable merge waits,
-  repeated setup or proof and changes too broad to review safely.
-  State the impact on the affected tasks. Return the workflow’s
-  readiness result and stop. No candidate needed.
-- **First candidate.** One independent reviewer checks the slice. Bring in
-  a specialist only for a specific risk.
-- **Fix.** Verify the finding, changed behavior and affected consumers.
-  Reuse earlier conclusions where their evidence still holds.
+Check the proposed tasks together against the [task contract](../../../changes/spec-driven-development.md#task-contract).
+Trace the first useful result and the longest dependency chain. Challenge
+unnecessary machinery, unsafe intermediate states, hidden shared writes,
+avoidable handoffs and duplicate proof. State the consequence for each
+affected task. Return the readiness result without requiring a candidate.
 
-## Pin the candidate
+## Candidate or repair
 
-Read `AGENTS.md`, applicable authority, the approved scope, task, review
-history and verification results. For direct work use its explicit contract.
-Identify the base and commit or exact working diff, including untracked
-files. Review a stable candidate. Check relevant changes on `main` and
-compare fixes with the previous candidate.
+Pin the base, revision or exact working diff including untracked changes.
+Check the approved scope or bounded instruction, current authority, relevant
+changes on main, evidence and earlier findings.
 
-## Check the slice
+First ask what caller behavior requires the new machinery. Compare it with
+the [existing owner](../../../changes/spec-driven-development.md#reuse-evidence-and-task-conflicts).
+If several failures come from duplicating ownership, report the common
+cause and affected behavior. Distinguish a concrete violation from a
+preference for another design.
 
-1. Trace assigned obligations and preserved guarantees through the actual
-   diff to consumers. Check that predecessors landed and the slice works
-   without later PRs. Inspect the shared owner, affected transitions,
-   failure paths and newly introduced machinery.
-2. Compare each claim with the real trigger, independent expected result,
-   assertion or artifact, command, revision and outcome. Check relevant
-   fixtures, selectors and probes for lost coverage. Follow
-   [assertion review](../../../AGENTS.md#testing) and
-   [verification scope](../../../TESTING.md#which-lane-do-i-run).
-   Request a missing run alone when the existing test is sufficient.
-3. At affected boundaries check tenant isolation, durable state, concurrency,
-   recovery and real journey behavior. For hot paths list every added or
-   moved wait on PostgreSQL, Scribe, object storage or Vault and cite its
-   sanctioned basis. Verify the diagnosis explains the observed failure.
+Trace the real input to each affected consumer. Check required refusals,
+side effects and relevant isolation, concurrency and recovery guarantees.
+For hot paths identify each added or moved wait and cite its authority.
+Compare claims with the observed artifact or [assertions](../../../AGENTS.md#testing),
+fixtures, selectors, environment and outcome. Could a broken result pass?
 
-## Return the verdict
+For a repair, compare with the previous candidate. Verify the cause and
+affected sibling paths. Reuse conclusions that still hold. Request only
+[missing or invalidated proof](../../../TESTING.md#which-lane-do-i-run).
 
-Apply the [shared findings rules](../../../changes/spec-driven-development.md#review-and-remediation).
-Report the pinned subject, revision, covered obligations, proof, limits and
-confirmed findings. The caller [records the result](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
-before handoff. Keep CI and human approval status distinct from local PASS.
-A task verdict alone never closes the change.
+Return the pinned subject, verdict, supported findings, proof and limits.
+The caller [records the verdict](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff).
+Local PASS leaves CI, human approval and integrated acceptance distinct.

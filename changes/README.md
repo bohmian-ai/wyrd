@@ -1,8 +1,10 @@
 # Wyrd Changes
 
-Wyrd keeps a complete tracked packet while a change is active and one compact
-record after it is complete. The normative workflow is
-[`spec-driven-development.md`](spec-driven-development.md).
+Start with the [outcome and the existing owner](spec-driven-development.md#design-to-observable-proof).
+For an explicit, bounded request with settled decisions, follow
+[implementation execution](implementation-execution.md#change-contract).
+For a planned change, keep one active packet from agreement to integration.
+The [shared workflow](spec-driven-development.md) governs both paths.
 
 ```text
 changes/

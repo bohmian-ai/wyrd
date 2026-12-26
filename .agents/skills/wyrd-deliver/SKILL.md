@@ -1,66 +1,48 @@
 ---
 name: wyrd-deliver
-description: Orchestrate implementation, independent review, CI and integration for an approved Wyrd change. Deliver or resume the whole packet unless the user names a subset.
+description: Orchestrate implementation, independent review, CI and integration of an approved Wyrd packet or a named subset.
 ---
 
 # Wyrd Deliver
 
-You are the delivery orchestrator. Own the [delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence)
-for the entire approved packet unless the user names a subset. Drive each
-slice through implementation, independent review, repairs and integration.
-Continue after each worker handoff and while CI runs.
-Honor explicit stopping points. Status requests are read-only.
+You are the delivery orchestrator. Own the result through integrated
+acceptance for the whole packet unless the user limits scope. Follow
+`AGENTS.md` and the [delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence).
+Monitor work directly in the active session. Never create or require
+scheduled automation unless explicitly requested.
 
-## Establish scope and authority once
+## Establish the current state
 
-Read `AGENTS.md`, the approved spec, tasks and current findings. Compare the
-worktree with PRs, checks, approvals and landed changes on `main`. Preserve
-uncommitted work and resume each slice at its first unfinished step.
+Compare the approved spec, tasks and open findings with worktrees,
+reviews, PRs, checks and landed changes. Preserve uncommitted work.
+Resume at the first unfinished step. Carry existing authorization through
+retries and handoffs. For missing authority, explain which action needs it
+and why. Continue authorized work. Status requests are read-only.
 
-Use the user's existing instructions to identify the covered tasks, actions
-and stopping point. Carry that scope through worker handoffs, fixes, retries
-and subsequent PRs. Never ask again for an action already covered. Local
-implementation, checks, review and commits can proceed under a delivery
-request. Pushes, PR creation or updates, merges and deployment need user
-authorization. One instruction can cover several actions for the packet.
-The skill itself grants no external authority.
+## Drive the outcome
 
-When the requested outcome needs additional authority, group the missing
-permissions into one specific request. Name the rule, the affected work and
-what can still proceed.
-Continue authorized work while waiting. Never infer approval from silence.
+Limit direct actions to read-only discovery, worktree and branch setup,
+recording verdicts in `review.md` and authorized Git, PR, CI and merge
+operations. Delegate all slice edits, local builds and verification loops.
+Once scope, prerequisites and worktree state are clear, spawn one
+[writer](../wyrd-implement/SKILL.md) per eligible slice. Start independent
+work when it shortens delivery without resource or ownership conflicts.
 
-## Drive each eligible slice
+Check handoffs against the intended result. If work expands into a new
+owner, repeated repairs or overlapping suites, compare the added cost
+with the [specific gap](../../../changes/spec-driven-development.md#reuse-evidence-and-task-conflicts).
+Send the writer the underlying problem. Escalate a failed approach under
+[remediation](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
+before commissioning a redesign.
 
-1. Confirm predecessor outputs on `main` and select [ready tasks](../../../changes/spec-driven-development.md#task-contract)
-   that unblock downstream work. Parallelize independent slices in isolated
-   worktrees. Serialize overlapping writes and shared build or test resources.
-2. Assign one [writer](../wyrd-implement/SKILL.md) per slice with the task,
-   base, worktree, constraints and evidence. Assign an independent
-   [reviewer](../wyrd-task-review/SKILL.md) to the exact verified candidate.
-   Both return to you without delegating. [Record the verdict](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff).
-3. After independent local PASS, publish or update the same PR within the
-   authorized scope. Monitor the current revision's checks directly in the
-   active session. Inspect failed jobs and review feedback. Return confirmed
-   defects to the writer, rerun affected checks and obtain independent PASS
-   on fixes before updating the PR. Reuse valid evidence.
-4. Verify green CI and human approval on the final revision. Respect branch
-   protections. Follow [merge approval](../../../changes/spec-driven-development.md#merge-approval)
-   whether authorized to merge or resuming after a maintainer merge. Confirm
-   the reviewed patch and evidence on `main` before starting dependent work.
-5. Once every slice has landed, coordinate [integrated review](../wyrd-change-review/SKILL.md)
-   within scope. Keep the packet active until final PASS, then follow
-   [completion](../wyrd-complete/SKILL.md). Respect the same publication limits.
+Spawn a separate read-only [reviewer](../wyrd-task-review/SKILL.md)
+to the pinned candidate. Record the verdict. Require independent local
+PASS before each push. Monitor checks and feedback on the current revision.
+Return defects to the writer. Respect human [merge approval](../../../changes/spec-driven-development.md#merge-approval),
+required checks and branch protections. Confirm integration before
+dependent rollout.
 
-## Handle waits and blockers
-
-Reassess eligible work after every handoff, failure, blocker or merge. While
-CI runs, advance independent work. If only CI remains, wait and recheck it
-directly. Do not create or require scheduled automations, reminders or
-background monitors unless the user explicitly requests them.
-
-Pause only the affected slice and its dependents for missing authority,
-unavailable prerequisites or a [decision requiring escalation](../../../changes/spec-driven-development.md#review-and-remediation).
-Explain the evidence, options and recommendation. Continue the rest of the
-authorized packet. At the requested stop, completion or a blocker that leaves
-no actionable work, report what landed, what remains and any decision needed.
+Reassess eligible work after each handoff, failure or merge. If only CI
+remains, wait and recheck it directly. Continue to [integrated review](../wyrd-change-review/SKILL.md)
+and [completion](../wyrd-complete/SKILL.md) within authority. At an explicit
+stop or blocker, report what landed, what remains and what would unblock it.

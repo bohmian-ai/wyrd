@@ -1601,13 +1601,13 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                 "python (macos-15 / py3.13)",
             ),
             (
-                "scoped-bifrost-oracle",
-                ["crates/vala/bifrost-oracle/src/lib.rs"],
+                "scoped-bifrost-scribe-test",
+                ["crates/wyrd/wyrd-testing/tests/bifrost/scribe/write_read.rs"],
                 lambda p: (
                     assert_route_expectations(
                         p,
-                        exact_names={"ci (bifrost)", "docs"},
-                        lane_checks={"ci (bifrost)": ["verify:bifrost"], "docs": ["docs:check"]},
+                        exact_names={"ci (bifrost)"},
+                        lane_checks={"ci (bifrost)": ["verify:bifrost"]},
                         target_checks={"ci (bifrost)": ["--test server_transport"]},
                         feature_checks={
                             "ci (bifrost)": [
@@ -1620,6 +1620,45 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                     )
                 ),
                 "ci (bifrost)",
+            ),
+            (
+                "scoped-bifrost-oracle",
+                ["crates/vala/bifrost-oracle/src/lib.rs"],
+                lambda p: (
+                    assert_route_expectations(
+                        p,
+                        required_names={
+                            "ci (checks)",
+                            "ci (rust:families)",
+                            "ci (rust:gateway)",
+                            "ci (rust:journeys)",
+                            "ci (storage)",
+                            "ci (python)",
+                            "ci (typescript)",
+                            "ci (verify:bifrost)",
+                            "docs",
+                            "image (ubuntu-24.04)",
+                            "image (ubuntu-24.04-arm)",
+                            "rocky bundle (amd64)",
+                            "image (rocky-9-amd64)",
+                            *py_scoped_names,
+                        },
+                        lane_checks={
+                            "ci (verify:bifrost)": ["verify:bifrost"],
+                            "docs": ["docs:check"],
+                        },
+                        target_checks={"ci (verify:bifrost)": ["--test server_transport"]},
+                        feature_checks={
+                            "ci (verify:bifrost)": [
+                                "bifrost-oracle/test-support",
+                                "bifrost-oracle/bench-support",
+                                "wyrd-server/test-support",
+                            ]
+                        },
+                        filter_checks={"ci (verify:bifrost)": [origin_filter]},
+                    )
+                ),
+                "ci (verify:bifrost)",
             ),
             (
                 "scoped-vala-and-storage-families",

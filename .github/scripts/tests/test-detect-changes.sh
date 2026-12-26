@@ -12,6 +12,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DETECT="$SCRIPT_DIR/../detect-changes.sh"
 WORKFLOWS="$SCRIPT_DIR/../../workflows"
 
+CACHED_METADATA="$(mktemp)"
+trap 'rm -f "$CACHED_METADATA"' EXIT
+cargo metadata --no-deps --format-version 1 --locked > "$CACHED_METADATA"
+
 PASS=0
 FAIL=0
 
@@ -78,7 +82,7 @@ check_selection() {
   files="$(mktemp)"
   outputs="$(mktemp)"
   printf '%s\n' "$@" > "$files"
-  run_detect_clean "WYRD_CHANGED_FILES=$files" "GITHUB_OUTPUT=$outputs" > /dev/null
+  run_detect_clean "WYRD_CARGO_METADATA=$CACHED_METADATA" "WYRD_CHANGED_FILES=$files" "GITHUB_OUTPUT=$outputs" > /dev/null
   # shellcheck disable=SC2086
   result="$(expect "$outputs" $want)"
   rm -f "$files" "$outputs"
@@ -96,8 +100,8 @@ check_selection "leaf crate omits unrelated families" \
 check_selection "shared crate includes transitive consumers" \
   "full_gate=false rust_packages~wyrd-skald-runtime rust_packages~wyrd-skald-agent rust_packages~wyrd rust_packages~wyrd-server ci_lanes~test:skald ci_lanes~test:wyrd ci_lanes~test:vala" \
   "crates/skald/skald-cache/src/lib.rs"
-check_selection "dev-dependency consumers are tested but not propagated" \
-  "full_gate=false rust_packages~wyrd-cli rust_packages~wyrd-mcp rust_packages!wyrd-server rust_packages!wyrd-sdk-ts" \
+check_selection "dev-dependency consumers are tested but not propagated and CLI dev edge skips images" \
+  "full_gate=false rust_packages~wyrd-cli rust_packages~wyrd-mcp rust_packages!wyrd-server rust_packages!wyrd-sdk-ts package_server=false package_server_debian=false package_server_rocky=false" \
   "crates/wyrd/wyrd-testing/src/lib.rs"
 check_selection "rename inside one crate keeps its closure" \
   "full_gate=false changed_packages=wyrd rust_packages=wyrd ci_lanes~test:wyrd" \
@@ -180,12 +184,19 @@ check_selection "client storage selects storage" "storage=true" \
 check_selection "Rust-only leaf skips SDK platforms and unrelated journeys" \
   "rust_client=false typescript=false python=false identity=false storage=false ci_lanes!py:test:integration" \
   "crates/wyrd/wyrd/src/lib.rs"
-check_selection "Bifrost-only runs the capability gate" \
-  "bifrost_only=true full_gate=false ci_lanes=" \
+check_selection "self-contained Scribe write_read test runs the focused Bifrost gate alone" \
+  "bifrost_only=true full_gate=false ci_lanes=verify:bifrost package_server=false" \
+  "crates/wyrd/wyrd-testing/tests/bifrost/scribe/write_read.rs"
+check_selection "shipped Bifrost Forge crate keeps verify:bifrost and adds uncovered downstream consumers and images" \
+  "bifrost_only=false full_gate=false package_server=true package_server_debian=true package_server_rocky=true ci_lanes~verify:bifrost ci_lanes!test:bifrost:gate ci_lanes~test:wyrd ci_lanes~test:vala" \
   "crates/vala/bifrost-forge/src/forge/worker.rs"
-check_selection "Bifrost cross-crate change stays Bifrost-only" "bifrost_only=true full_gate=false" \
+check_selection "shipped Bifrost cross-crate change keeps verify:bifrost and downstream consumers without duplicating test:bifrost:gate" \
+  "bifrost_only=false full_gate=false package_server=true ci_lanes~verify:bifrost ci_lanes!test:bifrost:gate ci_lanes~test:wyrd ci_lanes~test:vala" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/wyrd/wyrd-server-bifrost/src/oracle/peer_service.rs"
+check_selection "shipped wyrd-server-outbox keeps verify:bifrost and adds uncovered downstream consumers and images" \
+  "bifrost_only=false full_gate=false docs=true package_server=true package_server_debian=true package_server_rocky=true ci_lanes~verify:bifrost ci_lanes!test:bifrost:gate ci_lanes~test:wyrd ci_lanes~test:gateway:gate" \
+  "crates/wyrd/wyrd-server-outbox/src/lib.rs"
 check_selection "Bifrost error catalog adds codegen and the wire contract's tests to the Bifrost gate" \
   "bifrost_only=false full_gate=false rust_packages~wyrd-spec ci_lanes~verify:bifrost ci_lanes!test:bifrost:gate ci_lanes~codegen:check ci_lanes~test:wyrd" \
   "crates/wyrd-spec/src/vala/error.rs"
@@ -270,12 +281,15 @@ check_selection "crate error source regenerates the error reference" "full_gate=
   "crates/shared/wyrd-client/src/error.rs"
 check_selection "SDK error source regenerates the error reference" "full_gate=false docs=true" \
   "sdks/wyrd-sdk-python/src/lib.rs"
-check_selection "Rust test source leaves the docs alone" "full_gate=false docs=false" \
+check_selection "reviewed Rust test source leaves the docs alone" "full_gate=false docs=false" \
+  "crates/wyrd/wyrd-testing/tests/server_registry/pg_analytics.rs"
+check_selection "unclassified Rust test source fails closed to the full gate" "full_gate=true docs=false" \
   "crates/shared/wyrd-client/tests/integration/transport/http.rs"
 check_selection "Rust SDK change selects its story journeys" \
   "full_gate=false ci_lanes~test:rust-sdk:journey ci_lanes~test:gateway:gate" \
   "sdks/wyrd-sdk-rust/src/lib.rs"
-check_selection "identity fixture selects the identity journey" "full_gate=false identity=true" \
+check_selection "identity fixture selects all identity environments including container images" \
+  "full_gate=false identity=true package_server=true package_server_debian=true package_server_rocky=true ci_lanes~test:identity:journey ci_lanes~test:identity:ui ci_lanes~test:board:ui" \
   "tests/fixtures/identity/dex-config.yaml"
 
 # describe_jobs: reads a ci_jobs matrix on stdin and prints one line per job:
@@ -297,7 +311,7 @@ jobs_for() {
   files="$(mktemp)"
   outputs="$(mktemp)"
   printf '%s\n' "$@" > "$files"
-  run_detect_clean "WYRD_CHANGED_FILES=$files" "GITHUB_OUTPUT=$outputs" > /dev/null
+  run_detect_clean "WYRD_CARGO_METADATA=$CACHED_METADATA" "WYRD_CHANGED_FILES=$files" "GITHUB_OUTPUT=$outputs" > /dev/null
   grep -m1 '^ci_jobs=' "$outputs" | cut -d= -f2- | describe_jobs
   rm -f "$files" "$outputs"
 }
@@ -317,16 +331,16 @@ expect_jobs "planning-only change runs no ci job" "" "$(jobs_for changes/active/
 
 expect_jobs "Bifrost-only change runs the Bifrost gate, which saves the test cache" \
   "bifrost: verify:bifrost (cache test, saves cache)" \
-  "$(jobs_for crates/vala/bifrost-forge/src/forge/worker.rs)"
+  "$(jobs_for crates/wyrd/wyrd-testing/tests/bifrost/scribe/write_read.rs)"
 
 expect_jobs "Rust-only leaf runs hosted check and family shards only" \
   "checks: check check:deps (cache clippy, saves cache)
 rust:families: test:wyrd (cache test, saves cache)" \
   "$(jobs_for crates/wyrd/wyrd/src/lib.rs)"
 
-expect_jobs "identity fixture runs both protocol and SPA identity journeys on ubuntu-24.04" \
+expect_jobs "identity fixture runs protocol, SPA identity, and board journeys on ubuntu-24.04" \
   "checks: check check:deps (cache clippy, saves cache)
-rust:journeys: test:identity:journey test:identity:ui (cache test, saves cache)" \
+rust:journeys: test:identity:journey test:identity:ui test:board:ui (cache test, saves cache)" \
   "$(jobs_for tests/fixtures/identity/dex-config.yaml)"
 
 expect_jobs "TypeScript SDK change runs its lanes on napi cache and protocol identity journey on test cache" \

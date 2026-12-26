@@ -909,6 +909,12 @@ def validate_declarations(
         for shard in tasks["gate"].get("depends", ()):
             if shard not in tasks:
                 errors.append(f"unresolved gate shard '{shard}' in mise.toml")
+            else:
+                for member in tasks[shard].get("depends", ()):
+                    if member not in tasks:
+                        errors.append(
+                            f"unresolved gate shard member lane '{member}' referenced by '{shard}' in mise.toml"
+                        )
 
     lints_wf = workflows.get("lints-test.yml")
     if not isinstance(lints_wf, Mapping) or "jobs" not in lints_wf:

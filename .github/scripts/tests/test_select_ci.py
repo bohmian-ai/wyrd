@@ -250,13 +250,21 @@ def test_declaration_validation_and_mutation_proofs(repo: LoadedRepo) -> None:
     )
     assert any("bench" in e and "server_registry" in e for e in errs), errs
 
-    # Mutation (d): unresolved mise lane fails naming the lane.
+    # Mutation (d): unresolved mise lane (direct selector lane or gate shard member)
+    # fails naming the lane.
     bad_tasks = dict(repo.tasks)
     bad_tasks.pop("test:board:ui")
     errs = select_ci.validate_declarations(
         repo.metadata, bad_tasks, repo.workflows, repo.root
     )
     assert any("test:board:ui" in e for e in errs), errs
+
+    bad_member_tasks = dict(repo.tasks)
+    bad_member_tasks.pop("py:test:testing")
+    errs = select_ci.validate_declarations(
+        repo.metadata, bad_member_tasks, repo.workflows, repo.root
+    )
+    assert any("py:test:testing" in e and "gate:python" in e for e in errs), errs
 
     # Mutation (e): unresolved workflow consumer (missing role, undeclared output, or
     # unemitted `steps.filter.outputs.<name>` mapping) fails naming it.
@@ -431,6 +439,15 @@ def test_named_test_only_and_shared_fixture_routes(repo: LoadedRepo) -> None:
         assert "WYRD_UI_BOARD_SUITE=providers" not in board_filters, (
             f"test:board:ui must not set WYRD_UI_BOARD_SUITE=providers: {board_filters}"
         )
+        board_run = str(tasks_map["test:board:ui"].get("run", ""))
+        board_env = tasks_map["test:board:ui"].get("env", {}) or {}
+        assert board_env.get("WYRD_UI_BOARD_SUITE") != "providers", board_env
+        assert any(
+            "cargo nextest run" in line
+            and "test(=identity_ui_e2e::board_ui_journey)" in line
+            and "WYRD_UI_BOARD_SUITE=providers" not in line
+            for line in board_run.splitlines()
+        ), f"test:board:ui must run board_ui_journey on the default suite: {board_run}"
 
         _, _, identity_ui_filters = select_ci.extract_lane_selection(
             ["test:identity:ui"],
@@ -447,6 +464,26 @@ def test_named_test_only_and_shared_fixture_routes(repo: LoadedRepo) -> None:
         for case_name in ("production_ui_journey", "onboarding_ui_journey", "usage_ui_journey"):
             assert any(case_name in f for f in identity_ui_filters), (case_name, identity_ui_filters)
 
+        # Verify `WYRD_UI_BOARD_SUITE=providers` is attached specifically to the
+        # `board_ui_journey` invocation inside `test:identity:ui:suite`, not merely
+        # present elsewhere in the lane.
+        assert "test:identity:ui:inner" in str(tasks_map["test:identity:ui"].get("run", ""))
+        assert "test:identity:ui:suite" in str(tasks_map["test:identity:ui:inner"].get("run", ""))
+        suite_run = str(tasks_map["test:identity:ui:suite"].get("run", ""))
+        assert any(
+            "WYRD_UI_BOARD_SUITE=providers" in line
+            and "cargo nextest run" in line
+            and "test(=identity_ui_e2e::board_ui_journey)" in line
+            for line in suite_run.splitlines()
+        ), f"test:identity:ui:suite must attach WYRD_UI_BOARD_SUITE=providers to board_ui_journey: {suite_run}"
+        assert any(
+            "cargo nextest run" in line
+            and "production_ui_journey" in line
+            and "onboarding_ui_journey" in line
+            and "usage_ui_journey" in line
+            for line in suite_run.splitlines()
+        ), f"test:identity:ui:suite must run production/onboarding/usage journeys: {suite_run}"
+
     assert_distinct_board_suites(repo.tasks)
     # Removing the default board command from test:board:ui must fail the independent suite check.
     mutated_tasks = copy.deepcopy(repo.tasks)
@@ -456,6 +493,24 @@ def test_named_test_only_and_shared_fixture_routes(repo: LoadedRepo) -> None:
         raise AssertionError("removing default board command from test:board:ui must fail")
     except AssertionError as err:
         assert "board_ui_journey" in str(err), err
+
+    # Moving WYRD_UI_BOARD_SUITE=providers onto the neighboring identity command must fail.
+    mutated_suite = copy.deepcopy(repo.tasks)
+    orig_suite_run = str(mutated_suite["test:identity:ui:suite"]["run"])
+    moved_lines: list[str] = []
+    for line in orig_suite_run.splitlines():
+        if "production_ui_journey" in line:
+            moved_lines.append("WYRD_UI_BOARD_SUITE=providers " + line)
+        elif "board_ui_journey" in line:
+            moved_lines.append(line.replace("WYRD_UI_BOARD_SUITE=providers ", ""))
+        else:
+            moved_lines.append(line)
+    mutated_suite["test:identity:ui:suite"]["run"] = "\n".join(moved_lines)
+    try:
+        assert_distinct_board_suites(mutated_suite)
+        raise AssertionError("moving WYRD_UI_BOARD_SUITE=providers off board_ui_journey must fail")
+    except AssertionError as err:
+        assert "WYRD_UI_BOARD_SUITE=providers" in str(err), err
 
     for img_name in ("image (ubuntu-24.04)", "image (ubuntu-24.04-arm)", "image (rocky-9-amd64)"):
         assert "test:identity:ui:container" in by_name[img_name].lanes

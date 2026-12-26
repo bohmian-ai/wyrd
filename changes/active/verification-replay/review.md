@@ -16,7 +16,7 @@ verdicts remain open.
 
 - **Revision:** `4b4a2ad64..2b0fd6c24` (code commit `aaf8b26d3`, branch `task/verification-replay/TASK-001`)
 - **Reviewer:** Codex `gpt-6.3-astra` (medium, read-only)
-- **Verdict:** **PASS** (after R1 `FIX_REQUIRED` at `f19d8ec56` and R2 repair verification at `2b0fd6c24`)
+- **Verdict:** **PASS** (after R1 `FIX_REQUIRED` at `f19d8ec56` and R2 repair verification at `2b0fd6c24`; merged in [PR #312](https://github.com/bohmian-ai/wyrd/pull/312) at `a0674798c`)
 - **Closed findings:**
   1. **Interrupted reads (`REQ-001, REQ-005`):** Recovery and inspection share `read_history`; both refuse interrupted streams (including after the final frame), release buffers, and agree on completion.
   2. **Stale conditional selection (`REQ-004`):** Delayed selections reach the in-memory queue's conditional update after takeover and separately after unreclaimed lease expiry, verifying refusal, unchanged pointer, healthy-peer progress, and continuation from the winning predecessor.

@@ -1,44 +1,30 @@
 ---
 name: wyrd-spec
-description: Turn finalized Wyrd design notes and supplements into a concise human-approved behavioral contract, preserving settled decisions without adding requirements or redesigning the solution.
+description: Record the agreed behavior of one Wyrd change for human approval, or revise its existing contract.
 ---
 
 # Wyrd Spec
 
-Record one human-approved contract for the whole change. Read `AGENTS.md`,
-the [specification contract](../../../changes/spec-driven-development.md#specification-contract)
-and the finalized design and relevant supplements. Check the owning authority
-and actual consumers for the affected boundary.
+Read `AGENTS.md`, the finalized design and relevant supplements. Check the
+owning authority and actual consumers. Reuse an approved spec that already
+covers the request. If only a roadmap exists or a material choice remains,
+return the precise gap to [design](../wyrd-design/SKILL.md).
 
-## Find the agreement
+Follow the [specification contract](../../../changes/spec-driven-development.md#specification-contract)
+in `changes/active/<slug>/spec.md`. Write for the
+[maintainer's decision](../../../changes/spec-driven-development.md#write-for-maintainer-approval).
+For each promise, identify what the caller relies on and how a broken
+result would be detected. Give bounds units and measurement boundaries.
+For structural outcomes, name the artifact and observable property.
 
-Reuse an approved spec covering the request. An additional task or PR within
-that contract needs no new spec. If only a roadmap exists or a material choice
-remains, return the precise gap to [design](../wyrd-design/SKILL.md).
-Preserve existing approved packets without recreating their design history.
+Check [scope discipline](../../../changes/spec-driven-development.md#scope-discipline).
+Keep guarantees with their current owners. For example, requiring a build
+to use current inputs leaves the tool's freshness algorithm alone unless
+the approved decision changes it. Omit speculative defenses and private
+recipes. Preserve explicit architectural, safety and proof constraints.
 
-## Write the draft
-
-Use `changes/active/<slug>/spec.md` and the workflow's revision metadata.
-Follow [scope discipline](../../../changes/spec-driven-development.md#scope-discipline)
-and [maintainer guidance](../../../changes/spec-driven-development.md#write-for-maintainer-approval).
-Link the design. State the outcome, scope, exclusions and material constraints.
-Describe each promise once with a stable ID. Include what must keep working
-between merges, the integrated result and any conditions for activation.
-
-For each promise, connect the real trigger and starting conditions to what
-the consumer observes, including relevant refusals and prohibited effects.
-Explain what proves the intended work ran and what would fail if it did not.
-For a bound, name the units, limit and measurement boundary. For a structural
-change, name the artifact and property to inspect. Leave scenarios, PRs and
-verification scheduling to planning.
-
-## Approval
-
-Complete the [independent comprehension pass](../../../changes/spec-driven-development.md#independent-comprehension-pass)
-before handoff. Return the path, revision, status, outcome, proof and decision
-requested. Disclose any review limitation.
-
-Only explicit human approval moves a draft to `approved`. A material revision
-requires renewed approval. Once approved, hand the same packet to
-[planning](../wyrd-plan/SKILL.md) within the user's requested scope.
+Complete the [independent comprehension pass](../../../changes/spec-driven-development.md#independent-comprehension-pass).
+Report path, revision, status, outcome, proof, limitations and the decision
+requested. Only explicit human approval moves a draft to `approved`.
+Hand the approved packet to [planning](../wyrd-plan/SKILL.md) only within
+the requested scope.

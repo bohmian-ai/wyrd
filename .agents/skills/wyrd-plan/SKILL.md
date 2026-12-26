@@ -1,49 +1,34 @@
 ---
 name: wyrd-plan
-description: Turn an approved Wyrd spec and finalized design into bounded tasks with observable acceptance criteria, without adding requirements.
+description: Plan or revise independently deliverable tasks for an approved Wyrd change, including focused verification and integration evidence.
 ---
 
 # Wyrd Plan
 
-Plan the entire approved change in its existing packet. Read `AGENTS.md`,
-the finalized design, approved spec revision, existing tasks and
-[task contract](../../../changes/spec-driven-development.md#task-contract).
-Check actual owners, callers, available tests, task runners and applicable
-authority. Reuse covered work and preserve existing evidence. Stop before
-writing tasks if the design is unresolved or the spec lacks human approval.
+Read `AGENTS.md`, the finalized design, approved revision and existing
+tasks. Confirm real owners, consumers, available tests and runner behavior.
+If approval or a material design decision is missing, identify it before
+writing tasks. Preserve active work and valid results.
 
-## Choose the PRs
+Apply the [task contract](../../../changes/spec-driven-development.md#task-contract)
+in `changes/active/<slug>/tasks/`. Plan the shortest safe path to the
+integrated result. Start with the first real consumer of the change.
+Keep coupled work together. Explain consequential splits, actual
+dependencies, conflicting writes and proof that requires integration.
 
-Start with a coherent result and its first real consumer. Apply the task
-contract to compare splitting with keeping related steps in one PR. Check
-each intermediate state against the design. Trace the longest chain
-across the whole plan. Combine unnecessary handoffs,
-name the landed output each consumer uses and identify shared writes
-that constrain parallel work. Respect explicit delivery constraints.
+Apply the [reuse rule](../../../changes/spec-driven-development.md#reuse-evidence-and-task-conflicts).
+Challenge any proposed subsystem or handoff that could disappear while
+the outcome stays intact. Correct task mechanics in place. Return material
+changes for renewed approval.
 
-Keep tasks under `changes/active/<slug>/tasks/`. Use the task contract's
-metadata and acceptance format. Map all approved obligations,
-including proof that depends on the integrated result. Correct task scope or
-mechanics here. Return a material contract change for renewed approval.
-
-## Plan the proof
-
-Write one ordered acceptance list per task. Follow the real input through
-its owner to the consumer. Identify the regression each scenario catches
-and the existing evidence or missing proof at that boundary. Check
-[test design](../../../TESTING.md#writing-a-test) and
-[verification scope](../../../TESTING.md#which-lane-do-i-run).
-Use a shared proof once and keep distinct triggers, failure cases and
-environments visible. Preserve required journeys. For documentation and
-structural outcomes, inspect the delivered artifact. Leave executable tests,
-private mechanics and run evidence to the writer.
-
-## Hand off
+Map the remaining gaps to one acceptance list per task. Distinguish focused
+local checks, reusable evidence and selected CI or integrated results.
+Apply [verification scope](../../../TESTING.md#which-lane-do-i-run).
+Justify broad local runs by the required gate or uncovered risk. Leave
+private implementation and execution scheduling to the writer.
 
 Complete the [independent comprehension pass](../../../changes/spec-driven-development.md#independent-comprehension-pass)
-on the spec and tasks together. Resolve coverage gaps, unnecessary work and
-duplicate checks. Report task paths, dependency order, proof and limitations.
-Return `TASKS_PROPOSED`, `PLAN_BLOCKED` or `SPEC_REVISION_REQUIRED`.
-
-Hand the packet and explicit limits to [delivery](../wyrd-deliver/SKILL.md)
-when authorized. A separate readiness review is optional.
+on spec and tasks together. Resolve gaps and remove redundant work.
+Report task paths, dependency order, evidence and limits with
+`TASKS_PROPOSED`, `PLAN_BLOCKED` or `SPEC_REVISION_REQUIRED`. Hand off to
+[delivery](../wyrd-deliver/SKILL.md) when authorized. Readiness review is optional.

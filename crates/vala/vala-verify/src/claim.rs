@@ -441,8 +441,9 @@ pub enum Requeue {
 
 impl Requeue {
     /// How `execution` continues when its state cannot be used: state that
-    /// cannot be read now, is in another format or is corrupt defers, and
-    /// state whose change was not accepted retries. Corruption is told apart
+    /// cannot be read now, is in another format, is corrupt or was admitted
+    /// for other Cards than the claim's target defers, and state whose change
+    /// was not accepted retries. Corruption and other Cards are told apart
     /// only in the diagnostic log. None of them starts fresh.
     #[must_use]
     fn unusable(execution: ExecutionId, error: &StateError) -> Self {
@@ -454,10 +455,12 @@ impl Requeue {
                 RUNTIME_BUSY,
                 "process memory pressure pauses new executions",
             )),
-            StateError::Unavailable(_) | StateError::Corrupt(_) => Self::Defer(failure(
-                STATE_UNAVAILABLE,
-                "the execution state cannot be read or written now",
-            )),
+            StateError::Unavailable(_) | StateError::Corrupt(_) | StateError::Mismatched => {
+                Self::Defer(failure(
+                    STATE_UNAVAILABLE,
+                    "the execution state cannot be read or written now",
+                ))
+            }
             StateError::Incompatible(_) => Self::Defer(failure(
                 STATE_INCOMPATIBLE,
                 "the execution state is in a format this worker does not run",
@@ -630,8 +633,9 @@ impl<T: Send + Sync> Claim<'_, T> {
     /// Decide how this claim ends through `host`.
     ///
     /// An execution without a SYSTEM principal errors with no state record.
-    /// The state is then recovered by its recording's protocol, and a
-    /// decision it already holds is the answer whether the target is refused,
+    /// The state is then recovered by its recording's protocol, which may
+    /// refuse a target its admission does not name, and a decision it already
+    /// holds is the answer whether the target is refused,
     /// the attempts are exhausted or the deadline has passed. Otherwise a
     /// refused target ends with its own error, an exhausted claim errors, an
     /// execution past its deadline times out without dispatching anything,
@@ -669,7 +673,13 @@ impl<T: Send + Sync> Claim<'_, T> {
             });
         };
         let recording = host.recording();
-        let accepted = match recording.recover(host, &facts, system).await {
+        let cards = match &target {
+            ClaimTarget::Ready {
+                verifier, subject, ..
+            } => Some((*verifier, *subject)),
+            ClaimTarget::Refused { .. } => None,
+        };
+        let accepted = match recording.recover(host, &facts, system, cards).await {
             Ok(accepted) => accepted,
             Err(error) => return ClaimEnd::Unrecovered(Requeue::unusable(execution, &error)),
         };

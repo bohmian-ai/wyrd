@@ -3,19 +3,22 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use vala_verify_history::{Frame, History, HistoryError, HistoryReader, Pointer};
+use vala_verify_history::{Frame, History, Pointer};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
 use wyrd_spec::verification::state::{ExecutionIdentity, TerminalSelection};
 
 use super::*;
+use crate::progress::read_history;
 use crate::{Append, HistoryFrames, HistoryLease, Observed, Selection, StateError};
 use vala_verify_eval::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CheckExecutor, CheckOutput,
@@ -381,6 +384,9 @@ pub(crate) struct MemoryHistory {
     pub(crate) hidden: Mutex<BTreeSet<uuid::Uuid>>,
     /// Whether a read fails after returning its last frame.
     pub(crate) interrupted: AtomicBool,
+    /// Held while a claim's read is answered; a test takes every permit to
+    /// leave reads waiting.
+    pub(crate) answering: Semaphore,
 }
 
 impl Default for MemoryHistory {
@@ -394,6 +400,7 @@ impl Default for MemoryHistory {
             frames: Mutex::default(),
             hidden: Mutex::default(),
             interrupted: AtomicBool::new(false),
+            answering: Semaphore::new(Semaphore::MAX_PERMITS),
         }
     }
 }
@@ -429,24 +436,24 @@ impl MemoryHistory {
             .collect();
     }
 
-    /// What an inspection of `key` at `selected` reads, through the decoder
+    /// What an inspection of `key` at `selected` reads, through the read
     /// recovery uses.
     ///
     /// # Errors
     /// Returns why the history cannot be used.
     ///
     /// # Panics
-    /// Panics when the storage is poisoned.
+    /// Panics when the storage is poisoned, or its read waits.
     pub(crate) fn inspect(
         &self,
         key: HistoryKey,
         selected: Pointer,
-    ) -> Result<History, HistoryError> {
-        let mut reader = HistoryReader::new(&self.ledger, [(key, selected)]);
-        for frame in self.read().frames {
-            reader.push(frame);
+    ) -> Result<History, StateError> {
+        let read = pin!(read_history(self.read(), &self.ledger, key, selected));
+        match read.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(history) => history,
+            Poll::Pending => panic!("stored frames are read at once"),
         }
-        reader.finish().pop().expect("one execution").1
     }
 
     /// Make the oldest staged input durable and acknowledge its frames.
@@ -706,7 +713,7 @@ fn one_slot(slots: &Arc<Semaphore>, owner: &str) -> Result<OwnedSemaphorePermit,
 const ATTEMPTS: u32 = 3;
 
 /// How long one claim or renewal holds an execution.
-const LEASE: Duration = Duration::from_secs(10);
+pub(crate) const LEASE: Duration = Duration::from_secs(10);
 
 /// One admitted execution that has not ended, exactly as the queue stores it.
 #[derive(Clone)]
@@ -730,6 +737,8 @@ struct Queued {
     /// The selected end of its history; `None` for an execution recorded in
     /// whole checkpoints.
     selected: Option<Pointer>,
+    /// Whether it was cancelled, which ends it for good.
+    cancelled: bool,
 }
 
 impl Queued {
@@ -750,6 +759,7 @@ impl Queued {
             token: None,
             expires: Instant::now(),
             selected,
+            cancelled: false,
         }
     }
 
@@ -768,6 +778,8 @@ pub(crate) enum Delivery {
     LostRequest,
     /// It is applied, and the caller never learns so.
     LostReply,
+    /// It reaches the queue only after this long, and is then answered.
+    Delayed(Duration),
     /// It never reaches the queue, and the caller waits for good.
     Stalls,
     /// It is applied, and the caller waits for good.
@@ -787,6 +799,8 @@ pub(crate) struct Executions {
     offers: usize,
     /// Every selection that was applied, in order.
     advances: Vec<Selection>,
+    /// Every selection that reached the queue and was not applied, in order.
+    refused: Vec<Selection>,
     /// What becomes of the next selections, in order; later ones are answered.
     deliveries: VecDeque<Delivery>,
     /// How many of the next observations of a row fail.
@@ -876,10 +890,9 @@ impl MemoryQueue {
         let token = uuid::Uuid::new_v4();
         let now = Instant::now();
         let mut executions = self.executions.lock().expect("queue");
-        let queued = executions
-            .queued
-            .iter_mut()
-            .find(|queued| queued.token.is_none() || queued.expires <= now)?;
+        let queued = executions.queued.iter_mut().find(|queued| {
+            !queued.cancelled && (queued.token.is_none() || queued.expires <= now)
+        })?;
         queued.token = Some(token);
         queued.expires = now + LEASE;
         queued.attempts += 1;
@@ -928,6 +941,14 @@ impl MemoryQueue {
         self.executions.lock().expect("queue").advances.clone()
     }
 
+    /// Every selection that reached the queue and was not applied, in order.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    pub(crate) fn refused(&self) -> Vec<Selection> {
+        self.executions.lock().expect("queue").refused.clone()
+    }
+
     /// The pair the row of `key` holds.
     ///
     /// # Panics
@@ -956,6 +977,17 @@ impl MemoryQueue {
     /// Panics when it has ended or the queue is poisoned.
     pub(crate) fn expire_one(&self, key: HistoryKey) {
         self.change(key, |queued| queued.token = None);
+    }
+
+    /// Cancel the execution `key`, taking its lease from any claim.
+    ///
+    /// # Panics
+    /// Panics when it has ended or the queue is poisoned.
+    fn cancel(&self, key: HistoryKey) {
+        self.change(key, |queued| {
+            queued.token = None;
+            queued.cancelled = true;
+        });
     }
 
     /// Make the row of `key` hold `selected`, which no writer of it did.
@@ -1169,9 +1201,15 @@ impl HistoryLease for MemoryLease {
     /// # Panics
     /// Panics when the queue is poisoned.
     async fn select(&self, selection: &Selection) -> Result<bool, &'static str> {
-        let (delivery, applied) = {
+        let delivery = {
             let mut executions = self.executions.lock().expect("queue");
-            let delivery = executions.deliveries.pop_front();
+            executions.deliveries.pop_front()
+        };
+        if let Some(Delivery::Delayed(transit)) = delivery {
+            tokio::time::sleep(transit).await;
+        }
+        let applied = {
+            let mut executions = self.executions.lock().expect("queue");
             let reached = !matches!(delivery, Some(Delivery::LostRequest | Delivery::Stalls));
             let key = selection.key();
             let applied = reached
@@ -1189,11 +1227,13 @@ impl HistoryLease for MemoryLease {
                     });
             if applied {
                 executions.advances.push(*selection);
+            } else if reached {
+                executions.refused.push(*selection);
             }
-            (delivery, applied)
+            applied
         };
         match delivery {
-            None | Some(Delivery::Answered) => Ok(applied),
+            None | Some(Delivery::Answered | Delivery::Delayed(_)) => Ok(applied),
             Some(Delivery::LostRequest | Delivery::LostReply) => Err("the connection was lost"),
             Some(Delivery::Stalls | Delivery::AppliedThenStalls) => std::future::pending().await,
         }

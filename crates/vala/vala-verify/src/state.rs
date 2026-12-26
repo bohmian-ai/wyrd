@@ -97,6 +97,11 @@ pub enum StateError {
     /// the original history is readable again.
     #[error("the execution state is corrupt: {0}")]
     Corrupt(String),
+    /// The verified history was admitted for another Verifier or subject than
+    /// the claim would run. Nothing runs until the claim names the admitted
+    /// ones.
+    #[error("the execution was admitted for another Verifier or subject than its claim names")]
+    Mismatched,
     /// A revision was refused, could not be staged, or its acceptance is
     /// unknown; this writer releases nothing more.
     #[error("the execution state no longer accepts this writer's changes")]

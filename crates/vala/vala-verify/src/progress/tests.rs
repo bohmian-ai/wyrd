@@ -20,8 +20,10 @@ use wyrd_spec::verification::{
     TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 
-use super::{HistoryQueue, Recovered, SelectedProgress};
-use crate::engine::tests::{Delivery, MemoryHistory, MemoryLease, MemoryQueue, MemoryRecording};
+use super::{HistoryQueue, Recovered, SelectedProgress, Selection};
+use crate::engine::tests::{
+    Delivery, LEASE, MemoryHistory, MemoryLease, MemoryQueue, MemoryRecording,
+};
 use crate::state::tests::{publish, row, succeeded};
 use crate::{PublicationAcceptance, RunState, StateError, VerificationQueue as _};
 
@@ -279,8 +281,9 @@ async fn until_delivered(queue: &MemoryQueue) {
 /// Whichever order a selection and a takeover commit in, the row advances
 /// once and only the new owner continues from it: the former owner stops,
 /// even when it observes its own successor, never appends again, and its
-/// unselected batch is nobody's predecessor. An execution beside it
-/// progresses throughout.
+/// unselected batch is nobody's predecessor. A selection that arrives after
+/// the takeover is refused although the row still holds its predecessor. An
+/// execution beside it progresses throughout.
 ///
 /// # Panics
 /// Panics when a former owner continues, a pair is selected twice, a loser is
@@ -289,7 +292,11 @@ async fn until_delivered(queue: &MemoryQueue) {
 async fn a_takeover_inherits_or_fences_the_advance() {
     for (case, delivery, inherited) in [
         ("selected, then taken over", Some(Delivery::LostReply), true),
-        ("taken over, then sent", Some(Delivery::LostRequest), false),
+        (
+            "taken over, then delivered",
+            Some(Delivery::Delayed(LEASE / 2)),
+            false,
+        ),
         ("taken over before the append was known", None, false),
     ] {
         let admitted = Admitted::new();
@@ -317,6 +324,20 @@ async fn a_takeover_inherits_or_fences_the_advance() {
 
         let stopped = persisted(&former).await;
         assert!(matches!(stopped, Err(StateError::Stale)), "{case}");
+        let arrived: Vec<_> = admitted
+            .queue
+            .refused()
+            .iter()
+            .map(Selection::previous)
+            .collect();
+        if matches!(delivery, Some(Delivery::Delayed(_))) {
+            assert_eq!(arrived, [input], "{case}: the queue never decided");
+        } else {
+            assert_eq!(arrived, [], "{case}");
+        }
+        if !inherited {
+            assert_eq!(admitted.selected(), input, "{case}: the pair moved");
+        }
         former
             .begin(&attempt("late"))
             .expect_err("a former owner changes nothing");
@@ -356,6 +377,52 @@ async fn a_takeover_inherits_or_fences_the_advance() {
             assert!(kept, "{case}: the loser is still stored");
         }
     }
+}
+
+/// A selection that arrives once its lease expired is refused although nobody
+/// took the execution over and the row still holds its predecessor. An
+/// execution beside it progresses meanwhile, and the next claim continues
+/// from that predecessor, never from the refused batch.
+///
+/// # Panics
+/// Panics when the expired lease selects, its owner continues, the peer
+/// waits, or the refused batch is followed.
+#[tokio::test(start_paused = true)]
+async fn an_expired_unreclaimed_lease_cannot_select() {
+    let admitted = Admitted::new();
+    let (expired, _lease) = admitted.claim();
+    let peer = Admitted::beside(admitted.recording.clone(), admitted.queue.clone());
+    let (beside, _peer_lease) = peer.claim();
+    let input = admitted.selected();
+    admitted.queue.deliver_next([Delivery::Delayed(LEASE)]);
+    expired.begin(&attempt("expired")).expect("it begins");
+    until_delivered(&admitted.queue).await;
+    beside.begin(&attempt("peer")).expect("the peer begins");
+    persisted(&beside).await.expect("the peer is not blocked");
+    peer.assert_holds(&beside, "beside a selection on its way");
+
+    let stopped = persisted(&expired).await;
+    assert!(matches!(stopped, Err(StateError::Stale)));
+    let refused = admitted.queue.refused();
+    let [late] = refused[..] else {
+        panic!("one late selection: {refused:?}");
+    };
+    assert_eq!((late.key(), late.previous()), (admitted.key, input));
+    assert_eq!(admitted.selected(), input, "the pair moved");
+
+    let (next, _held) = admitted.claim();
+    assert_eq!(next.snapshot().invocations, [], "a loser was followed");
+    next.begin(&attempt("next")).expect("it begins");
+    persisted(&next).await.expect("the next claim continues");
+    admitted.assert_holds(&next, "the next claim");
+    let advances = admitted.queue.advances();
+    let own: Vec<_> = advances
+        .iter()
+        .filter(|advance| advance.key() == admitted.key)
+        .collect();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].previous(), input);
+    assert_ne!(own[0].next(), late.next(), "a loser was selected");
 }
 
 /// A row that diverged under an owned lease, a row that is gone and a batch

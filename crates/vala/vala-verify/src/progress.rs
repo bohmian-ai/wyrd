@@ -22,12 +22,13 @@ use serde_json::Value;
 use uuid::Uuid;
 use vala_verify_eval::Retained;
 use vala_verify_history::{
-    Admission, Candidate, Chain, Fact, Facts, Frame, HistoryError, HistoryKey, HistoryReader,
-    Pointer,
+    Admission, Candidate, Chain, Fact, Facts, Frame, History, HistoryError, HistoryKey,
+    HistoryReader, Pointer,
 };
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
+use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::state::ExecutionState;
 
 use crate::state::{CheckpointRecord, StateError, StateRow};
@@ -90,7 +91,8 @@ pub trait ClaimRecording: Send + Sync + Sized + 'static {
     type Result: Send;
 
     /// The accepted progress of the execution `facts` claims, read from
-    /// `host` as `system`.
+    /// `host` as `system`. `cards` are the exact Verifier and subject the
+    /// claim would run, or `None` when its target cannot run.
     ///
     /// # Errors
     /// Returns the [`StateError`] that keeps the claim from resuming.
@@ -99,6 +101,7 @@ pub trait ClaimRecording: Send + Sync + Sized + 'static {
         host: &H,
         facts: &ClaimFacts<'_>,
         system: PrincipalId,
+        cards: Option<(&CardRef, &CardRef)>,
     ) -> impl Future<Output = Result<Recovered<Self>, StateError>> + Send;
 
     /// An empty capture for a new writer.
@@ -148,7 +151,7 @@ impl<W: VerificationRecording + 'static> ClaimRecording for W {
 
     /// The newest accepted checkpoint; fresh at revision 0 when no earlier
     /// claim leased the execution, which reads nothing, or when none was
-    /// accepted.
+    /// accepted. Checking the target's Cards is left to the host.
     ///
     /// # Errors
     /// Returns the host's own [`StateError`], and
@@ -158,6 +161,7 @@ impl<W: VerificationRecording + 'static> ClaimRecording for W {
         host: &H,
         facts: &ClaimFacts<'_>,
         system: PrincipalId,
+        _cards: Option<(&CardRef, &CardRef)>,
     ) -> Result<Recovered<Self>, StateError> {
         let newest = if facts.claimed_before {
             host.stored_state(system).await?
@@ -266,6 +270,30 @@ pub trait HistoryFrames: Send {
     /// # Errors
     /// Returns [`StateError::Unavailable`] when the read fails or ends early.
     fn next(&mut self) -> impl Future<Output = Result<Option<Frame<'static>>, StateError>> + Send;
+}
+
+/// The history of `key` that `selected` ends, read from `frames` and charged
+/// to `ledger`. Recovery and inspection both read through here, so neither
+/// folds anything unless the whole read succeeded.
+///
+/// # Errors
+/// Returns the read's own [`StateError`], which discards every frame it had
+/// returned, and the one each [`HistoryError`] maps to.
+pub(crate) async fn read_history(
+    mut frames: impl HistoryFrames,
+    ledger: &ByteLedger,
+    key: HistoryKey,
+    selected: Pointer,
+) -> Result<History, StateError> {
+    let mut reader = HistoryReader::new(ledger, [(key, selected)]);
+    while let Some(frame) = frames.next().await? {
+        reader.push(frame);
+    }
+    let missing = HistoryError::Missing {
+        revision: selected.revision,
+    };
+    let (_, history) = reader.finish().pop().ok_or(missing)?;
+    Ok(history?)
 }
 
 /// A queue whose rows carry the selected end of their execution's history.
@@ -465,32 +493,29 @@ impl<W: HistoryRecording, L: HistoryLease> ClaimRecording for SelectedProgress<W
     type Result = <W as VerificationRecording>::Result;
 
     /// The state the claim's pointer selects, read on every claim because
-    /// revision zero holds the input. Nothing is folded unless the read
-    /// completes.
+    /// revision zero holds the input. The admission it verifies must name the
+    /// target's exact Verifier and subject, so no other Card continues it.
     ///
     /// # Errors
-    /// Returns the host's own [`StateError`], and the one each
-    /// [`HistoryError`] maps to.
+    /// Returns the host's own [`StateError`], those of [`read_history`], and
+    /// [`StateError::Mismatched`] for another Verifier or subject.
     async fn recover<H: ClaimHost<Recording = Self>>(
         &self,
         host: &H,
         facts: &ClaimFacts<'_>,
         system: PrincipalId,
+        cards: Option<(&CardRef, &CardRef)>,
     ) -> Result<Recovered<Self>, StateError> {
         let key = HistoryKey {
             tenant: facts.tenant,
             execution: facts.execution_id,
         };
-        let mut frames = host.stored_state(system).await?;
-        let mut reader = HistoryReader::new(self.recording.ledger(), [(key, self.selected)]);
-        while let Some(frame) = frames.next().await? {
-            reader.push(frame);
+        let frames = host.stored_state(system).await?;
+        let history = read_history(frames, self.recording.ledger(), key, self.selected).await?;
+        let admitted = &history.admission.identity;
+        if cards.is_some_and(|cards| cards != (&admitted.verifier, &admitted.subject)) {
+            return Err(StateError::Mismatched);
         }
-        let missing = HistoryError::Missing {
-            revision: self.selected.revision,
-        };
-        let (_, history) = reader.finish().pop().ok_or(missing)?;
-        let history = history?;
         Ok(Recovered {
             position: history.chain,
             state: history.state,

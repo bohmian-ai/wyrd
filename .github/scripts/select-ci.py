@@ -18,12 +18,12 @@ workspace graph, selects the complete gate rather than a smaller plan.
 WYRD_CARGO_METADATA names a prepared `cargo metadata` document for self-tests.
 
 `ci_jobs` is the JSON matrix of the Linux `ci` job: one entry per parallel job,
-each running its space-separated `lanes` in order and restoring the Rust cache
-named by `cache`. The complete gate runs one job per `gate:*` shard listed in
-mise.toml, so every lane runs exactly once; a partial run groups its selected
-lanes into the same shards, so its jobs run in parallel as the gate's do. The
-RUNS_ON shards share one job, marked `runs_on`, on a RunsOn runner. `save`
-marks the first job of each cache, which refreshes it from main.
+each running its space-separated `lanes` in order on `ubuntu-24.04` and
+restoring the Rust cache named by `cache`. The complete gate runs one job per
+`gate:*` shard listed in mise.toml, so every lane runs exactly once; a partial
+run groups its selected lanes into the same shards, so its jobs run in parallel
+as the gate's do. `save` marks the first job of each cache, which refreshes it
+from main.
 """
 
 import ast
@@ -192,13 +192,8 @@ def read_families(workspace):
 
 
 # Gate shards whose builds differ from the shared Rust test graph keep their own
-# cache: Clippy's check-only artifacts.
-SHARD_CACHE = {"gate:checks": "clippy"}
-# Shards whose GitHub-hosted runner lost communication. They run in this order
-# in one RunsOn job, sharing one checkout and target directory and one cache of
-# the test and napi --target trees they build.
-RUNS_ON = ("gate:typescript", "gate:rust:journeys")
-RUNS_ON_CACHE = "journeys-typescript"
+# cache: Clippy's check-only artifacts and TypeScript's napi --target tree.
+SHARD_CACHE = {"gate:checks": "clippy", "gate:typescript": "napi"}
 
 
 def gate_shards(root):
@@ -211,31 +206,17 @@ def gate_shards(root):
 def plan_jobs(groups):
     """Return the ci matrix for (shard, name, lanes) groups in gate order.
 
-    Every group is its own job except the RUNS_ON groups, which merge into one
-    job after the others. The first job of each cache saves it.
+    Every group runs as its own parallel job on GitHub-hosted ubuntu-24.04. The
+    first job of each cache saves it.
     """
-    hosted = [group for group in groups if group[0] not in RUNS_ON]
-    runs_on = sorted(
-        (group for group in groups if group[0] in RUNS_ON),
-        key=lambda group: RUNS_ON.index(group[0]),
-    )
     jobs = [
         {
             "name": name,
             "lanes": " ".join(lanes),
             "cache": SHARD_CACHE.get(shard, "test"),
         }
-        for shard, name, lanes in hosted
+        for shard, name, lanes in groups
     ]
-    if runs_on:
-        jobs.append(
-            {
-                "name": "+".join(name for _, name, _ in runs_on),
-                "lanes": " ".join(lane for *_, lanes in runs_on for lane in lanes),
-                "cache": RUNS_ON_CACHE,
-                "runs_on": True,
-            }
-        )
     for cache in dict.fromkeys(job["cache"] for job in jobs):
         next(job for job in jobs if job["cache"] == cache)["save"] = True
     return jobs
@@ -1468,7 +1449,7 @@ def build_plan(
                 targets=targets,
                 features=features,
                 filters=filters,
-                environment="runs-on-8cpu-linux-x64" if job.get("runs_on") else "ubuntu-24.04",
+                environment="ubuntu-24.04",
                 needs=(),
             )
         )

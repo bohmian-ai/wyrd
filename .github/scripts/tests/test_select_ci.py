@@ -222,7 +222,8 @@ def test_declaration_validation_and_mutation_proofs(repo: LoadedRepo) -> None:
     )
     assert any("wyrd-testing::server_platform" in e and "root mismatch" in e for e in errs), errs
 
-    # Mutation (c): unavailable required feature fails naming feature and package.
+    # Mutation (c): unavailable required feature (explicit target + family/Bifrost runner)
+    # and undeclared Cargo target `required-features` each fail naming the feature.
     bad_meta_feat = copy.deepcopy(repo.metadata)
     wt_pkg3 = next(p for p in bad_meta_feat["packages"] if p["name"] == "wyrd-testing")
     wt_pkg3["features"].pop("storage-emulator")
@@ -230,6 +231,24 @@ def test_declaration_validation_and_mutation_proofs(repo: LoadedRepo) -> None:
         bad_meta_feat, repo.tasks, repo.workflows, repo.root
     )
     assert any("storage-emulator" in e and "wyrd-testing" in e for e in errs), errs
+
+    bad_meta_oracle_feat = copy.deepcopy(repo.metadata)
+    oracle_pkg = next(p for p in bad_meta_oracle_feat["packages"] if p["name"] == "bifrost-oracle")
+    oracle_pkg["features"].pop("test-support")
+    errs = select_ci.validate_declarations(
+        bad_meta_oracle_feat, repo.tasks, repo.workflows, repo.root
+    )
+    assert any("test-support" in e and "bifrost-oracle" in e for e in errs), errs
+
+    bad_meta_req_feat = copy.deepcopy(repo.metadata)
+    wt_pkg4 = next(p for p in bad_meta_req_feat["packages"] if p["name"] == "wyrd-testing")
+    for target in wt_pkg4["targets"]:
+        if target["name"] == "server_registry":
+            target["required-features"] = ["bench"]
+    errs = select_ci.validate_declarations(
+        bad_meta_req_feat, repo.tasks, repo.workflows, repo.root
+    )
+    assert any("bench" in e and "server_registry" in e for e in errs), errs
 
     # Mutation (d): unresolved mise lane fails naming the lane.
     bad_tasks = dict(repo.tasks)
@@ -239,7 +258,8 @@ def test_declaration_validation_and_mutation_proofs(repo: LoadedRepo) -> None:
     )
     assert any("test:board:ui" in e for e in errs), errs
 
-    # Mutation (e): unresolved workflow consumer (missing planned role or output) fails naming it.
+    # Mutation (e): unresolved workflow consumer (missing role, undeclared output, or
+    # unemitted `steps.filter.outputs.<name>` mapping) fails naming it.
     bad_wfs_role = copy.deepcopy(repo.workflows)
     bad_wfs_role["lints-test.yml"]["jobs"].pop("image-rocky")
     errs = select_ci.validate_declarations(
@@ -255,6 +275,15 @@ def test_declaration_validation_and_mutation_proofs(repo: LoadedRepo) -> None:
         repo.metadata, repo.tasks, bad_wfs_out, repo.root
     )
     assert any("phantom_flag" in e for e in errs), errs
+
+    bad_wfs_step_map = copy.deepcopy(repo.workflows)
+    bad_wfs_step_map["lints-test.yml"]["jobs"]["changes"]["outputs"]["rust_packages"] = (
+        "${{ steps.filter.outputs.phantom_flag }}"
+    )
+    errs = select_ci.validate_declarations(
+        repo.metadata, repo.tasks, bad_wfs_step_map, repo.root
+    )
+    assert any("phantom_flag" in e and "rust_packages" in e for e in errs), errs
 
 
 def test_shipped_consumers_resolve_before_bifrost_shortcuts_and_isolate_cli_dev_edges(
@@ -384,9 +413,50 @@ def test_named_test_only_and_shared_fixture_routes(repo: LoadedRepo) -> None:
     assert out["rust_packages"] == "wyrd-testing"
     journeys = by_name["ci (rust:journeys)"]
     assert set(journeys.lanes) == {"test:identity:ui", "test:board:ui"}
-    assert "WYRD_UI_BOARD_SUITE=providers" in journeys.filters
-    assert "test(=identity_ui_e2e::board_ui_journey)" in journeys.filters
-    assert any("production_ui_journey" in f for f in journeys.filters)
+
+    def assert_distinct_board_suites(tasks_map: Mapping[str, Any]) -> None:
+        _, _, board_filters = select_ci.extract_lane_selection(
+            ["test:board:ui"],
+            tasks=dict(tasks_map),
+            family_rules=repo.family_rules,
+            bifrost_inner_lanes=repo.bifrost_inner_lanes,
+            family_packages={},
+            effective_rust_packages=set(),
+            full_gate=False,
+            root=repo.root,
+        )
+        assert "test(=identity_ui_e2e::board_ui_journey)" in board_filters, (
+            f"test:board:ui missing default board_ui_journey: {board_filters}"
+        )
+        assert "WYRD_UI_BOARD_SUITE=providers" not in board_filters, (
+            f"test:board:ui must not set WYRD_UI_BOARD_SUITE=providers: {board_filters}"
+        )
+
+        _, _, identity_ui_filters = select_ci.extract_lane_selection(
+            ["test:identity:ui"],
+            tasks=dict(tasks_map),
+            family_rules=repo.family_rules,
+            bifrost_inner_lanes=repo.bifrost_inner_lanes,
+            family_packages={},
+            effective_rust_packages=set(),
+            full_gate=False,
+            root=repo.root,
+        )
+        assert "test(=identity_ui_e2e::board_ui_journey)" in identity_ui_filters, identity_ui_filters
+        assert "WYRD_UI_BOARD_SUITE=providers" in identity_ui_filters, identity_ui_filters
+        for case_name in ("production_ui_journey", "onboarding_ui_journey", "usage_ui_journey"):
+            assert any(case_name in f for f in identity_ui_filters), (case_name, identity_ui_filters)
+
+    assert_distinct_board_suites(repo.tasks)
+    # Removing the default board command from test:board:ui must fail the independent suite check.
+    mutated_tasks = copy.deepcopy(repo.tasks)
+    mutated_tasks["test:board:ui"]["run"] = "true"
+    try:
+        assert_distinct_board_suites(mutated_tasks)
+        raise AssertionError("removing default board command from test:board:ui must fail")
+    except AssertionError as err:
+        assert "board_ui_journey" in str(err), err
+
     for img_name in ("image (ubuntu-24.04)", "image (ubuntu-24.04-arm)", "image (rocky-9-amd64)"):
         assert "test:identity:ui:container" in by_name[img_name].lanes
         assert "test(=identity_ui_e2e::production_ui_container_journey)" in by_name[img_name].filters
@@ -576,6 +646,55 @@ def test_combinations_and_fail_closed_fallbacks(repo: LoadedRepo) -> None:
     for label, paths in fail_closed_cases:
         _, _, f_plan, _ = plan_for(repo, paths)
         assert_full_gate_with_sdks_and_images(f_plan, label)
+
+    # Unreviewed submodule under pg_router_smoke/ fails closed even when present on disk.
+    with tempfile.TemporaryDirectory() as tmp_root:
+        new_helper = (
+            Path(tmp_root)
+            / "crates/wyrd/wyrd-testing/tests/server_transport/pg_router_smoke/new_helper.rs"
+        )
+        new_helper.parent.mkdir(parents=True, exist_ok=True)
+        new_helper.write_text("// unreviewed helper\n", encoding="utf-8")
+        sel, _, helper_plan, _ = plan_for(
+            repo,
+            ["crates/wyrd/wyrd-testing/tests/server_transport/pg_router_smoke/new_helper.rs"],
+            root=tmp_root,
+        )
+        assert "unclassified test path" in sel.full_gate_reason, sel.full_gate_reason
+        assert_full_gate_with_sdks_and_images(helper_plan, "unreviewed pg_router_smoke/new_helper.rs")
+
+    # Removing wyrd-server-outbox from workspace metadata fails closed before BIFROST_ONLY matching.
+    no_outbox_meta = copy.deepcopy(repo.metadata)
+    outbox_ids = {p["id"] for p in no_outbox_meta["packages"] if p["name"] == "wyrd-server-outbox"}
+    no_outbox_meta["workspace_members"] = [
+        mid for mid in no_outbox_meta["workspace_members"] if mid not in outbox_ids
+    ]
+    sel, _, missing_outbox_plan, _ = plan_for(
+        repo,
+        ["crates/wyrd/wyrd-server-outbox/src/lib.rs"],
+        metadata=no_outbox_meta,
+    )
+    assert "not owned by a workspace package" in sel.full_gate_reason, sel.full_gate_reason
+    assert_full_gate_with_sdks_and_images(missing_outbox_plan, "wyrd-server-outbox absent from metadata")
+
+    # Overlapping workspace package ownership on an explicit test path (pg_analytics.rs) fails closed.
+    overlap_wt_meta = copy.deepcopy(repo.metadata)
+    overlap_wt_meta["workspace_members"].append("overlap-wyrd-testing")
+    overlap_wt_meta["packages"].append(
+        {
+            "id": "overlap-wyrd-testing",
+            "name": "wyrd-testing-shadow",
+            "manifest_path": f"{repo.root}/crates/wyrd/wyrd-testing/tests/Cargo.toml",
+            "dependencies": [],
+        }
+    )
+    sel, _, overlap_wt_plan, _ = plan_for(
+        repo,
+        ["crates/wyrd/wyrd-testing/tests/server_registry/pg_analytics.rs"],
+        metadata=overlap_wt_meta,
+    )
+    assert "ambiguous package ownership" in sel.full_gate_reason, sel.full_gate_reason
+    assert_full_gate_with_sdks_and_images(overlap_wt_plan, "overlapping ownership on pg_analytics.rs")
 
     # Deleted explicit test/fixture (absent on disk in root) fails closed to full gate.
     with tempfile.TemporaryDirectory() as empty_root:

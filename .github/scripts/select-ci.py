@@ -192,7 +192,6 @@ class ExplicitRouteRule:
     name: str
     kind: str  # "test" or "fixture"
     paths: tuple[str, ...]
-    path_pattern: re.Pattern[str] | None = None
     targets: tuple[CargoTargetRef, ...] = ()
     lanes: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
@@ -201,10 +200,8 @@ class ExplicitRouteRule:
     rust_checks: bool = False
 
     def matches(self, path: str) -> bool:
-        """Return whether `path` is explicitly covered by this reviewed rule."""
-        return path in self.paths or (
-            self.path_pattern is not None and self.path_pattern.match(path) is not None
-        )
+        """Return whether `path` is explicitly listed by this reviewed rule."""
+        return path in self.paths
 
 
 _WT = "crates/wyrd/wyrd-testing/tests"
@@ -273,11 +270,6 @@ EXPLICIT_ROUTE_RULES: tuple[ExplicitRouteRule, ...] = (
             f"{_WT}/server_transport/pg_router_smoke.rs",
             f"{_WT}/server_transport/pg_router_smoke/forge_passes.rs",
         ),
-        path_pattern=re.compile(
-            rf"^{_WT}/server_transport/"
-            r"(pg_bifrost_bulk_load_journeys|pg_grpc_ingest_smoke|pg_grpc_smoke"
-            r"|pg_merge_http_protected|pg_router_smoke)/.+\.rs$"
-        ),
         targets=(CargoTargetRef("wyrd-testing", "server_transport", f"{_WT}/server_transport/main.rs"),),
         lanes=("verify:bifrost",),
         bifrost_only=True,
@@ -332,6 +324,12 @@ DECLARED_PACKAGE_SETS: dict[str, set[str]] = {
     "EXAMPLE_PACKAGES": EXAMPLE_PACKAGES,
     "EXPLICIT_NAMED_PACKAGES": EXPLICIT_NAMED_PACKAGES,
 }
+DECLARED_PACKAGE_FEATURES: tuple[tuple[str, str], ...] = (
+    ("bifrost-oracle", "test-support"),
+    ("bifrost-oracle", "bench-support"),
+    ("wyrd-server", "test-support"),
+    ("wyrd-testing", "storage-emulator"),
+)
 DECLARED_MISE_LANES: tuple[str, ...] = (
     "check", "check:deps", "check:examples", "codegen:check", "docs:check", "ui:check",
     "verify:bifrost", "test:wyrd", "test:skald", "test:vala", "test:shared",
@@ -603,6 +601,19 @@ def select(
     other_rust_paths: list[str] = []
 
     for path in paths:
+        if UI.match(path):
+            pkg_dir, package = None, None
+        else:
+            try:
+                pkg_dir, package = resolved_workspace.owner_with_dir(path)
+            except AmbiguousOwnershipError as error:
+                sel.full_gate(str(error))
+                continue
+
+        if package is None and PACKAGE_TREES.match(path) and not UI.match(path):
+            sel.full_gate(f"{path} is not owned by a workspace package")
+            continue
+
         matched_rules = [rule for rule in EXPLICIT_ROUTE_RULES if rule.matches(path)]
         if len(matched_rules) > 1:
             names = ", ".join(rule.name for rule in matched_rules)
@@ -610,6 +621,13 @@ def select(
             continue
         if len(matched_rules) == 1:
             rule = matched_rules[0]
+            if package is not None and rule.targets:
+                declared_owners = {target_ref.package for target_ref in rule.targets}
+                if package not in declared_owners:
+                    sel.full_gate(
+                        f"explicit route '{rule.name}' for {path} does not match workspace owner {package}"
+                    )
+                    continue
             if not (Path(root) / path).is_file():
                 sel.full_gate(
                     f"deleted {rule.kind} input {path} cannot narrow without proven ownership"
@@ -631,15 +649,6 @@ def select(
                 other_rust_paths.append(path)
             continue
 
-        if UI.match(path):
-            pkg_dir, package = None, None
-        else:
-            try:
-                pkg_dir, package = resolved_workspace.owner_with_dir(path)
-            except AmbiguousOwnershipError as error:
-                sel.full_gate(str(error))
-                continue
-
         if package is not None:
             rel_in_pkg = path.removeprefix(pkg_dir or "")
             if rel_in_pkg.startswith("tests/") and not (
@@ -655,8 +664,6 @@ def select(
                 other_rust_paths.append(path)
         elif BIFROST_ONLY.match(path):
             bifrost_paths.append(path)
-        elif PACKAGE_TREES.match(path) and not UI.match(path):
-            sel.full_gate(f"{path} is not owned by a workspace package")
         elif not (
             GLOBAL.match(path)
             or UNVERIFIED.match(path)
@@ -831,6 +838,7 @@ def validate_declarations(
     *,
     package_sets: Mapping[str, set[str]] = DECLARED_PACKAGE_SETS,
     explicit_rules: Sequence[ExplicitRouteRule] = EXPLICIT_ROUTE_RULES,
+    declared_features: Sequence[tuple[str, str]] = DECLARED_PACKAGE_FEATURES,
     declared_lanes: Sequence[str] = DECLARED_MISE_LANES,
     output_keys: frozenset[str] = WORKFLOW_OUTPUT_KEYS,
     workflow_roles: Sequence[str] = WORKFLOW_ROLES,
@@ -847,6 +855,13 @@ def validate_declarations(
             if pkg_name not in packages:
                 errors.append(f"stale or unknown workspace package '{pkg_name}' in {set_name}")
 
+    for pkg_name, feat in declared_features:
+        pkg = packages.get(pkg_name)
+        if pkg is None:
+            errors.append(f"declared feature '{pkg_name}/{feat}' references unknown package '{pkg_name}'")
+        elif feat not in pkg.get("features", {}):
+            errors.append(f"declared required feature '{feat}' is unavailable on package '{pkg_name}'")
+
     for rule in explicit_rules:
         for rel_path in rule.paths:
             if not (repo_root / rel_path).is_file():
@@ -862,14 +877,23 @@ def validate_declarations(
             if pkg is None:
                 errors.append(f"explicit route '{rule.name}' target '{tref.target}' references unknown package '{tref.package}'")
                 continue
-            pkg_targets = {t["name"]: str(t["src_path"]).removeprefix(ws_root) for t in pkg.get("targets", ())}
-            if tref.target not in pkg_targets:
+            pkg_targets = {t["name"]: t for t in pkg.get("targets", ())}
+            target_meta = pkg_targets.get(tref.target)
+            if target_meta is None:
                 errors.append(f"explicit route '{rule.name}' references missing Cargo target '{tref.package}::{tref.target}'")
-            elif pkg_targets[tref.target] != tref.target_root:
-                errors.append(
-                    f"explicit route '{rule.name}' target '{tref.package}::{tref.target}' root mismatch: "
-                    f"declared '{tref.target_root}', metadata has '{pkg_targets[tref.target]}'"
-                )
+            else:
+                meta_root = str(target_meta["src_path"]).removeprefix(ws_root)
+                if meta_root != tref.target_root:
+                    errors.append(
+                        f"explicit route '{rule.name}' target '{tref.package}::{tref.target}' root mismatch: "
+                        f"declared '{tref.target_root}', metadata has '{meta_root}'"
+                    )
+                for meta_feat in target_meta.get("required-features", ()):
+                    if meta_feat not in tref.required_features:
+                        errors.append(
+                            f"explicit route '{rule.name}' target '{tref.package}::{tref.target}' "
+                            f"requires Cargo feature '{meta_feat}' not declared in selector"
+                        )
             if not (repo_root / tref.target_root).is_file():
                 errors.append(f"explicit route '{rule.name}' target root '{tref.target_root}' does not exist")
             for feat in tref.required_features:
@@ -895,9 +919,15 @@ def validate_declarations(
             if role not in jobs:
                 errors.append(f"workflow consumer 'lints-test.yml' is missing planned role job '{role}'")
         changes_outputs = jobs.get("changes", {}).get("outputs") or {}
-        for out_key in sorted(changes_outputs):
+        for out_key, out_expr in sorted(changes_outputs.items()):
             if out_key not in output_keys:
                 errors.append(f"workflow 'lints-test.yml' declares changes output '{out_key}' not emitted by select-ci.py")
+            for step_out in sorted(set(re.findall(r"steps\.filter\.outputs\.([A-Za-z0-9_]+)", str(out_expr)))):
+                if step_out not in output_keys:
+                    errors.append(
+                        f"workflow 'lints-test.yml' changes output '{out_key}' maps "
+                        f"steps.filter.outputs.{step_out} not emitted by select-ci.py"
+                    )
         for ref in sorted(set(re.findall(r"needs\.changes\.outputs\.([A-Za-z0-9_]+)", json.dumps(jobs)))):
             if ref not in changes_outputs:
                 errors.append(f"workflow 'lints-test.yml' references undeclared changes output '{ref}'")

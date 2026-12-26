@@ -72,6 +72,9 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    and `announce` has zero attempts. Provider requests (4), tool runs (2),
    spend and outcome over both workers equal an uninterrupted run, counted
    at the provider and tool themselves.
+   `worker::a_history_continues_only_for_the_cards_it_was_admitted_for`
+   changes the claim's Verifier and its subject apart. Each defers with zero
+   effects, advances and results, and the admitted Cards then continue.
 2. **REQ-002, 003 — Recording.** Follow [RunState](../../../../crates/vala/vala-verify/src/state.rs#L348)
    through actual incremental writes. Activation requires acknowledged
    input. Verify revision zero and multi-frame candidates against independent
@@ -108,6 +111,10 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    drops append and selection replies apart and together, comparing bytes
    and IDs. `progress::a_takeover_inherits_or_fences_the_advance` runs both
    orders beside a healthy peer and leaves the loser stored but unfollowed.
+   In the reclaim-first order the queue itself receives the stale selection
+   while its predecessor still matches, and refuses it.
+   `progress::an_expired_unreclaimed_lease_cannot_select` delivers one after
+   expiry without a takeover.
    `progress::divergence_and_refusal_stop_the_writer` and
    `progress::acknowledgement_alone_is_not_progress` cover the rest.
 4. **REQ-005, 009 — Reader.** Exercise the shared history decoder at
@@ -128,8 +135,15 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    reordering, duplicates, siblings, and 15 defects beside a healthy chain.
    `worker::an_unusable_history_defers_until_its_bytes_return` drives missing
    input, missing middle, failure after the final frame, pressure, newer
-   format and conflicting copy through the worker on final and expired
-   claims, with zero effects, then recovers from the original bytes.
+   format and conflicting copy through the worker, each on its own admitted
+   execution whose first deferral has time remaining, with zero effects. The
+   original bytes then continue it exactly while time remains and time it out
+   without a call afterwards.
+   `worker::inspection_and_recovery_refuse_the_same_interrupted_reads` fails
+   one read at every depth and after the final frame for both readers, finds
+   no memory kept, and compares their states once it succeeds.
+   `worker::cancellation_outlasts_an_unusable_history` cancels during the
+   deferral and during the read.
    `worker::an_exhausted_claim_waits_for_its_history` covers exhaustion.
 5. **REQ-001 — Integration.** Inspect the resolved normal and isolated
    evaluation/history dependency graphs and actual worker call path.
@@ -139,8 +153,12 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    and `direct_execution_judges_inline_without_enqueueing` for shared paths. Confirm this merged worker
    result before extending coverage.
 
-   **Evidence.** Candidate `25780ebee`. The four Vala crates' tests, the
-   lints of the two changed ones and the journeys ran on it. The `wyrd-spec` and
+   **Evidence.** Candidate `aaf8b26d3`, the review repair, changes only
+   `vala-verify`. On it `vala-verify` 66 and `vala-verify-history` 9 tests,
+   both crates' `dev:lint` and `clippy --all-targets -D warnings`, `fmt`,
+   `git diff --check` and the two journeys below passed. Every other result
+   here is from `25780ebee`, whose other crates it leaves unchanged, or
+   earlier: the `wyrd-spec` and
    `wyrd-server-verification` checks, `check:deps` and
    `check:workspace-hack` ran on `51a394dbb`, which differs only in the
    history reader's frame length check and its test.
@@ -159,7 +177,8 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
 
    Inspected: hosted recording resolves statically to whole checkpoints, so
    its read, write, reservation and wait order are unchanged and it captures
-   nothing. The only hosted edit renames its state read. Direct execution
+   nothing. It ignores the claim's Cards, which only selected progress checks
+   against its admission. The only hosted edit renames its state read. Direct execution
    builds no `RunState`. No lock spans an await. No HTTP, SQL or Bifrost
    read, migration or registration is added.
 
@@ -168,6 +187,14 @@ cases ran. CI supplies supported-platform coverage. No broad local gate.
    ignored after a lost reply, divergence retried, a failed read folded, a
    release not captured, an older prefix folded, a sibling followed, and the
    digest or frame length check removed.
+
+   The repair's breakages each failed a named test too: a failed read taken
+   as complete, inspection reading past the failure, the queue's lease, token
+   or expiry check removed at selection, a deferral spending an attempt, a
+   restarted deadline, a cancelled row claimed again, and the admitted
+   Verifier, subject or both unchecked. Work after a cancellation is stopped
+   by both the claim and the state writer; the cancellation test fails once
+   both guards are removed.
 
    The journey build needed one unrelated repair, committed separately:
    `Bindings.tsx` and `bindings.ts` are one path on macOS, so the console

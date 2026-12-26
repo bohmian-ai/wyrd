@@ -3346,11 +3346,16 @@ async fn console_private_responses() {
 
     // The edge refuses an oversized anonymous body before authentication or
     // any handler runs (a handler would have answered 401), and that refusal
-    // is private too.
+    // is private too. The declared length alone earns the refusal, so the body
+    // never sends a byte: writing one would race the server closing the
+    // connection it refused.
     let oversized = http
         .post(format!("{root}/cards"))
         .header("content-type", "application/json")
-        .body(vec![b' '; 2 * 1_048_576])
+        .header("content-length", 2 * 1_048_576)
+        .body(reqwest::Body::wrap_stream(tokio_stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >()))
         .send()
         .await
         .expect("oversized");

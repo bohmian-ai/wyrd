@@ -24,6 +24,9 @@ chmod +x "$work/bin/cargo"
 REAL_CARGO="$(command -v cargo)"
 export REAL_CARGO FAKE_CARGO_LOG="$work/nextest.log"
 unset WYRD_PUBLIC_URL
+# On CI the runner deletes test binaries from target/. These cases must never
+# touch the real one; the cleanup case below opts in with its own.
+unset GITHUB_ACTIONS
 
 failures=0
 
@@ -77,6 +80,24 @@ expect_args 'wyrd with wyrd-testing also runs the configured-origin case' \
   WYRD_PUBLIC_URL=https://console.example.test:8443 \
   nextest run --locked -p wyrd-testing --test server_transport --test-threads=1 \
   --run-ignored=only -E 'test(=pg_router_smoke::console_configured_origin)'
+
+# Only CI reclaims the finished test binaries, after the family passes.
+printf '#!/usr/bin/env bash\nprintf "1 /sbin/init\\n"\n' >"$work/bin/idle-ps"
+chmod +x "$work/bin/idle-ps"
+binary="$work/target/debug/deps/integration-0123456789abcdef"
+mkdir -p "${binary%/*}"
+install -m 755 /dev/null "$binary"
+export CARGO_TARGET_DIR="$work/target" WYRD_RUST_DISK_PS_BIN="$work/bin/idle-ps"
+run_family vala 'vala-sql'
+result=0
+[[ "$status" -eq 0 && -e "$binary" ]] || result=1
+check 'a local family run keeps its test binaries' "$result"
+export GITHUB_ACTIONS=true
+run_family vala 'vala-sql'
+result=0
+[[ "$status" -eq 0 && ! -e "$binary" ]] || result=1
+check 'a CI family run removes its test binaries' "$result"
+unset GITHUB_ACTIONS CARGO_TARGET_DIR WYRD_RUST_DISK_PS_BIN
 
 # A mixed change selects Oracle alongside another family's members.
 for member in wyrd:wyrd-spec skald:wyrd-skald-runtime shared:wyrd-client; do

@@ -4,11 +4,11 @@ Status: finalized
 
 **[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification.
 
-**[CI recovery](../../active/ci-recovery/design/notes.md) is the next change.** The [recovery specification](../../active/ci-recovery/spec.md) retains five requirements. The [revised tasks](../../active/ci-recovery/tasks/) are proposed. The first repair restores [locked startup](../../active/ci-recovery/design/notes.md#locked-startup) from the merged baseline. Subsequent recovery PRs use the same packet until normal PR and nightly verification are trustworthy.
+**[CI recovery](../../completed/2026/ci-recovery.md) closed on December 25, 2026 under a maintainer waiver.** **[CI selection](../../completed/2026/ci-selection.md) closed on December 26, 2026 under an explicit maintainer deferral for live hosted-runner qualification.** [Commands and compilation](#3-commands-and-compilation) is next.
 
 ## How to use this roadmap
 
-Start here to select work. The [shared design](design.md) explains the five stages. [SPEC-test-gate-runtime revision 2](requirements.md) remains the single source of approved runtime and coverage requirements. The [original research](research/notes.md) includes the inventory, audits and supporting evidence. The [20 proposed tasks](../../inactive/test-gate-runtime/README.md) are superseded.
+Start here to select work. The [shared design](design.md) explains the five stages. [SPEC-test-gate-runtime revision 3](requirements.md) remains the single source of approved runtime and coverage requirements. The [original research](research/notes.md) includes the inventory, audits and supporting evidence. The [20 proposed tasks](../../inactive/test-gate-runtime/README.md) are superseded.
 
 Each stage groups outcomes for one change. The rows describe scope and dependencies. Plan the PRs together when the stage’s spec is approved. Record landed evidence here. Finalizing this roadmap grants no implementation authority.
 
@@ -24,7 +24,18 @@ Land each independently verified repair as soon as its outcome is proven. Follow
 | Visible time and cost | From the first recovered runs, report phase times, retries, skips, last finish and runner-minutes in existing summaries. Fix required failures at their owners. | REQ-03, REQ-15 |
 | Nightly operational | After normal PR CI passes, obtain authorization to re-enable nightly and verify the full run and extra checks. Retire temporary diagnosis once the affected builds are proven. | REQ-02, REQ-03 and initiative |
 
-Close recovery with links to green normal PR and complete nightly runs showing restored coverage. The temporary exception expires here. Keep broad coverage until [selection checks](design.md#what-a-passing-check-means) establish that every required job still runs.
+### Landed evidence
+
+The [completion record](../../completed/2026/ci-recovery.md) holds the full record.
+
+- **Repairs.** PRs [#253](https://github.com/bohmian-ai/wyrd/pull/253), [#254](https://github.com/bohmian-ai/wyrd/pull/254), [#255](https://github.com/bohmian-ai/wyrd/pull/255), [#256](https://github.com/bohmian-ai/wyrd/pull/256), [#257](https://github.com/bohmian-ai/wyrd/pull/257), [#258](https://github.com/bohmian-ai/wyrd/pull/258), [#259](https://github.com/bohmian-ai/wyrd/pull/259), [#260](https://github.com/bohmian-ai/wyrd/pull/260) and [#276](https://github.com/bohmian-ai/wyrd/pull/276) are on `main`.
+- **Normal PR CI passed.** Full runs [51780746690](https://github.com/bohmian-ai/wyrd/actions/runs/51780746690) (tree of `b78fdb0316`) and [51716181998](https://github.com/bohmian-ai/wyrd/actions/runs/51716181998) (tree of `f671ec7e72`) each passed all 19 required jobs, including SDK platforms and images.
+- **Coverage is accounted for.** Of 12,777 baseline cases, 12,731 passed, 45 were renamed, moved or removed in review, and one skips because CI lacks the external example repositories. Another 27 cases passed. All 57 ordinary Oracle cases ran and passed.
+- **Nightly is active, with one job waived.** Run [51793275345](https://github.com/bohmian-ai/wyrd/actions/runs/51793275345) on `b78fdb0316` passed 8 of 9 jobs, including the isolated Postgres checks. `gate:rust:families` failed one test on attempt 1 and lost its runner on attempt 2. Attempt 3 was unfinished when recorded. The maintainer accepted the same shard's pass on the identical tree in run 51780746690 instead.
+- **Still open: `gate:rust:families` has not passed on `main`.** Push runs [51779539471](https://github.com/bohmian-ai/wyrd/actions/runs/51779539471) and [51793213857](https://github.com/bohmian-ai/wyrd/actions/runs/51793213857) also failed it. Six different tests failed once each across the three runs. Their owners must fix them. [Execution](#4-execution) owns splitting the shard.
+- **Cost baseline.** Full PR: 102m03s and 720.9 runner-minutes in one attempt, or 849.7 runner-minutes over two attempts. Nightly: 576.4 runner-minutes before attempt 3, final figure unknown. A documentation-only PR took 0m51s and 0.7 runner-minutes. No scoped product PR has been measured.
+
+The [temporary recovery exception](design.md#temporary-ci-recovery-policy) is closed and cannot excuse a red result in later stages. Keep broad coverage until [selection checks](design.md#what-a-passing-check-means) establish that every required job still runs.
 
 ## 2. Selection
 
@@ -34,6 +45,14 @@ Close recovery with links to green normal PR and complete nightly runs showing r
 | Trustworthy [`ci complete`](design.md#what-a-passing-check-means) | Reconcile planned and executed jobs, including partitions and partial reruns. Reject missing required work before narrowing coverage. | REQ-03, REQ-12, REQ-18 |
 | Stable product selection | [Resolve consumers](compiled-builds.md#keep-review-evidence-neutral) before shortcuts. Extend `check:ci-selection` to detect stale packages, targets and lanes. Verify registry, identity UI and outbox routes with and without delivery records. | REQ-12, REQ-16, REQ-17 |
 | Less dispatch overhead | Produce SDK matrices during detection and change the consumers together. Preserve all required combinations. | REQ-12 |
+
+### Selection landed evidence
+
+The [completion record](../../completed/2026/ci-selection.md) holds the full record.
+
+- **Landed on `main`.** PRs [#294](https://github.com/bohmian-ai/wyrd/pull/294), [#299](https://github.com/bohmian-ai/wyrd/pull/299) (free `ubuntu-24.04` runners, zero recurring RunsOn spend), [#302](https://github.com/bohmian-ai/wyrd/pull/302), [#303](https://github.com/bohmian-ai/wyrd/pull/303) and [#305](https://github.com/bohmian-ai/wyrd/pull/305) (`d6f42cc0fc`).
+- **Code and local contracts verified.** Independent Codex `gpt-6.3-astra` medium review passed every slice and the NUL-path follow-up with zero open code findings; `mise run check:ci-selection` passes in ~40–55s across normal, simulated PR CI, zero-ambient-Git-identity and shallow single-commit checkout environments.
+- **Deferred to Stages 3–4.** Live full-green `ci complete` reconciliation, qualifying scoped product PR proof, fork-PR `GITHUB_TOKEN` lookup and recovery `ci_cases.py compare` reconciliation remain deferred under an explicit maintainer exception until Stages 3–4 stabilize hosted `ubuntu-24.04` runners (`families`, `journeys`, `bifrost`).
 
 ## 3. Commands and compilation
 
@@ -54,7 +73,7 @@ Close recovery with links to green normal PR and complete nightly runs showing r
 | Rust SDK isolation | Pilot [four client-only cases](research/harness.md#first-rust-group). Preserve fresh tenants, retry isolation, cancellation and cleanup. | REQ-07, REQ-08, REQ-09 |
 | Python and TypeScript SDK reuse | Prove one compatible fixture group at a time with framework-owned state and independent outcomes. | REQ-10 |
 | Installed CLI journeys | Reuse Postgres across compatible Python invocations, then address TypeScript installation and shared recording windows. Preserve empty databases, migration and restart. | REQ-11 |
-| Shorter full runs | Remove repeated SDK and MCP executions. Balance Rust families across compatible workers after establishing coverage. Preserve the runner budget and conditional CLI exception. | REQ-12, REQ-14, REQ-18 |
+| Shorter full runs | Remove repeated SDK and MCP executions. Balance Rust families and split the combined TypeScript/Rust journey job off AWS RunsOn onto standard GitHub-hosted runners after establishing coverage, reserving RunsOn strictly for `--profile dist` LTO builds. | REQ-12, REQ-14, REQ-18 |
 | Coverage and cost reporting | Compare changes with recovered coverage and phase times. Report case changes, server starts, peak connections and slow lanes. Review the distinct failure protected by each expensive addition. | REQ-03, REQ-13, REQ-15 |
 | Demonstrated results | [Qualify warm local and full CI separately](design.md#release-and-verification) with complete coverage and three consecutive runs each. Report net reductions against the original inventory and any shortfall. | REQ-01, REQ-02, REQ-03, REQ-04 |
 

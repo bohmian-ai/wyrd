@@ -23,16 +23,13 @@ inputs:
       The shared Rust cache this job restores. Jobs that build the same graph
       share one: `test` (cargo test builds and the Python extension, which
       share third-party artifacts through workspace-hack), `clippy`
-      (check-only artifacts), `napi` (the TypeScript addons' --target tree),
-      and `journeys-typescript` (the RunsOn job's test and addon trees). The
-      backend follows the runner: GitHub's cache on hosted runners, RunsOn's S3
-      cache on RunsOn, so equal keys on the two never share entries.
+      (check-only artifacts), and `napi` (the TypeScript addons' --target tree).
     default: test
   save-cache:
     description: >-
       "true" saves the cache after a successful job. Pull requests restore
       main's cache and save in their own scope; main updates its shared cache.
-      One job per cache-key and backend saves.
+      One job per cache-key saves.
     default: "false"
 
 outputs:

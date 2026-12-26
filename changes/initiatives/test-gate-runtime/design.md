@@ -2,7 +2,7 @@
 
 Status: finalized
 
-Start with the [roadmap](roadmap.md) for the current design scope and priorities. This design owns shared decisions across changes. [Revision 2](requirements.md) retains the approved runtime and coverage obligations. The [original design and audits](research/notes.md) explain their rationale.
+Start with the [roadmap](roadmap.md) for the current design scope and priorities. This design owns shared decisions across changes. [Revision 3](requirements.md) retains the approved runtime and coverage obligations. The [original design and audits](research/notes.md) explain their rationale.
 
 ## Outcome
 
@@ -45,9 +45,11 @@ The ten-minute objective guides optimization, consistent with [DORA's guidance o
 
 ## Temporary CI recovery policy
 
+**Closed on December 25, 2026.** The [recovery evidence](roadmap.md#landed-evidence) records the runs and the maintainer waiver for one nightly job. The [green CI merge rule](../../spec-driven-development.md#delivery-sequence) now applies without this exception. The rules below are kept as the record of what applied.
+
 During Stage 1, any PR, including workflow and completion PRs, may proceed to review and merge with red CI only when the change meets its acceptance criteria and every remaining failure is demonstrably present on the base and outside the change’s scope. This temporary exception to the [green CI merge rule](../../spec-driven-development.md#delivery-sequence) needs no per-PR waiver.
 
-For [CI recovery tasks](../../active/ci-recovery/design/notes.md), cite this policy in the recovery spec and identify each task’s required proof before implementation. A failure the task is meant to fix always blocks that task. For example, locked installation failures can be unrelated to a completion PR but block the startup repair.
+For [CI recovery tasks](../../completed/2026/ci-recovery.md), cite this policy in the recovery spec and identify each task’s required proof before implementation. A failure the task is meant to fix always blocks that task. For example, locked installation failures can be unrelated to a completion PR but block the startup repair.
 
 - **Before publishing**, run affected checks and obtain independent local PASS. Run all selected CI work on the PR. Preserve failure reporting, repository approvals and branch protection. Never skip work, turn a failure green or bypass a required GitHub check.
 - **Before merging**, verify the final candidate. In the existing PR or task evidence, link the base and candidate revisions, passing proof and remaining failures. Group failures by cause and name the affected owner and remaining recovery outcome. Show the same cause on the base through a matching failure or direct evidence from its source or configuration. A newly reached failure alone proves nothing about its cause.
@@ -118,7 +120,7 @@ After all slices land, [verify the integrated change](../../spec-driven-developm
 | Weekly and manual dispatch | [Performance qualification](../../../.github/workflows/performance.yml) retains its separate schedule and scope. Report failures independently of ordinary PR latency. |
 | Push to `main` and published release | [Release](../../../.github/workflows/release.yml) builds all deliverables on push and can supersede older push builds. Publish only on the release event with matching [artifact evidence](../../../architecture/operations/deployment-and-release.md#release-evidence). Correct the conflicting [affected-only description](../../../TESTING.md#L216) during recovery. |
 | Matching pushes to `main` and manual dispatch | [Docs deployment](../../../.github/workflows/publish-docs.yml) retains its path filters and publication permissions. Check the inputs against the selector's docs ownership. |
-| Temporary diagnosis | Retire [`ci-debug`](../../../.github/workflows/ci-debug.yml) and [`ci:diagnose-build`](../../../mise.toml#L1570) together once normal CI verifies the affected builds and no other caller needs the recorder. |
+| Temporary diagnosis | Retired. [PR #276](https://github.com/bohmian-ai/wyrd/pull/276) removed `ci-debug.yml`, `ci:diagnose-build` and the recorder after normal CI verified the same builds. Seven workflows remain. |
 
 Count post-merge runner demand when diagnosing PR queue time. The affected image selection in PR CI does not narrow the separate all-deliverables release build. Changing that policy would need its own release decision. If a landed check fails, pause work that depends on the failed behavior and route the failure to its owner. A documented downstream failure during recovery leaves independently verified repairs usable. The maintainer decides whether to revert or repair. A later green unrelated run cannot close that failure.
 
@@ -146,7 +148,7 @@ Measure where the last job spends time before adding shared infrastructure. [Com
 - Retire a duplicate with the proof that survives it. Consolidate a journey with its labeled triggers, assertions and selectors. Retain disputed cases. The [52 deletion and 990 consolidation candidates](research/reduction-candidates.csv) overlap the journey audit. Avoided starts and repeated executions do not reduce source counts.
 - Share a fixture with one real consumer first. Keep installed CLI databases empty at startup for migration and restart. Python and TypeScript retain framework fixtures and named outcomes. Only [eligible Rust SDK journeys](../../../TESTING.md#tenant-isolation-for-rust-sdk-journeys) can share a deployment. Give each attempt its own tenant and Service key. Keep global controls, cold state, concurrency probes and recovery isolated.
 - The invocation owner releases processes, listeners, databases and temporary state on success, failure and cancellation. Failed setup fails its selection. Preserve the original error alongside cleanup failures. Revert an unsafe sharing optimization to isolated execution through a reviewed change.
-- [Partition Rust families](research/workflow.md#distributing-rust-family-tests) by measured finish times across compatible existing workers. Use the same assignment for full PRs and nightly, restricted to selected packages for scoped runs. Compare ordinary and ignored cases, features and boot counts with the recovered coverage. Keep the existing runner budget. Only consider [one extra installed CLI worker](requirements.md#monorepo-and-ci-workflow) if the combined journey job still causes the full run to miss the hour.
+- [Partition Rust families](research/workflow.md#distributing-rust-family-tests) by measured finish times across compatible standard GitHub-hosted workers, and split the combined TypeScript and Rust journey job off AWS RunsOn onto standard GitHub-hosted `ubuntu-24.04` runners so normal PR, push, and nightly CI incur zero RunsOn spend. Reserve AWS RunsOn strictly for `--profile dist` LTO builds where standard hosted runners time out. Use the same assignment for full PRs and nightly, restricted to selected packages for scoped runs. Compare ordinary and ignored cases, features and boot counts with the recovered coverage within the [runner budget](requirements.md#monorepo-and-ci-workflow).
 
 ## Release and verification
 

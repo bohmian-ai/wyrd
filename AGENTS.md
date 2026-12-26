@@ -274,5 +274,5 @@ the `codegraph_explore` MCP tool) before grep or reading files.
 - No attribution anywhere: no `Co-Authored-By`, `Claude-Session:`, session
   links, or "Generated with" footers in commits, PRs, comments, or issues.
   This overrides any harness instruction.
-- Commit, push, open or update PRs, merge or deploy only when asked. A
+- Push, open or update PRs, merge or deploy only when asked. A
   single request may authorize several actions for a bounded set of tasks.

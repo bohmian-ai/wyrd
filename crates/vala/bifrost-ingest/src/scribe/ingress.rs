@@ -1126,19 +1126,23 @@ impl ScribeImpl {
 
     /// Pause one admitted write into `table` at the deterministic
     /// test-support barrier, when the armed barrier names no table or names
-    /// `table`.
+    /// `table`. A one-shot barrier is consumed by this write; a held one stays
+    /// armed for the next.
     #[cfg(any(test, feature = "test-support"))]
     async fn pause_admitted_ingest_for_test(&self, table: &str) {
         if let Some(stall) = self.ingest_stall.lock().ok().and_then(|mut current| {
-            current
+            let armed = current
                 .as_ref()
-                .is_some_and(|stall| stall.table.as_deref().is_none_or(|only| only == table))
-                .then(|| current.take())
-                .flatten()
+                .filter(|stall| stall.table.as_deref().is_none_or(|only| only == table))?;
+            if armed.held {
+                Some(Arc::clone(armed))
+            } else {
+                current.take()
+            }
         }) {
             stall.enter();
             let _completion = super::IngestStallCompletion(&stall);
-            stall.release.notified().await;
+            stall.wait_released().await;
         }
     }
 }
@@ -1519,6 +1523,47 @@ mod tests {
         assert!(take_transport_decode_owner(&mut native).is_none());
         let mut canonical = IngressPayload::Canonical(CanonicalIngress::unreserved(Vec::new()));
         assert!(take_transport_decode_owner(&mut canonical).is_none());
+    }
+
+    /// A held barrier pauses every concurrent write into its table, not only
+    /// the first; releasing it resumes them all and disarms it, so a later
+    /// write passes. Writes into other tables always pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a write into the held table passes before release, or any
+    /// other write pauses.
+    #[tokio::test]
+    async fn held_ingest_stall_pauses_every_write_until_released() {
+        let scribe = ScribeImpl::new();
+        let barrier = scribe.stall_ingest_into_until_released_for_test("bifrost.test.held");
+        let mut writes: Vec<_> = (0..4)
+            .map(|_| Box::pin(scribe.pause_admitted_ingest_for_test("bifrost.test.held")))
+            .collect();
+
+        for write in &mut writes {
+            assert!(futures_util::poll!(write).is_pending());
+        }
+        barrier.wait_entered().await;
+        assert!(
+            futures_util::poll!(std::pin::pin!(
+                scribe.pause_admitted_ingest_for_test("bifrost.test.other")
+            ))
+            .is_ready(),
+            "a write into another table passes"
+        );
+
+        barrier.release();
+        for write in &mut writes {
+            assert!(futures_util::poll!(write).is_ready());
+        }
+        assert!(
+            futures_util::poll!(std::pin::pin!(
+                scribe.pause_admitted_ingest_for_test("bifrost.test.held")
+            ))
+            .is_ready(),
+            "a released barrier is disarmed"
+        );
     }
 
     /// The admission memory path rejects with `IngestBusy` **only** when the

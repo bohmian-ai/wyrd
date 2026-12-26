@@ -35,6 +35,14 @@ jobs:
       rust_packages: ${{ steps.filter.outputs.rust_packages }}
       ci_jobs: ${{ steps.filter.outputs.ci_jobs }}
       change_base: ${{ steps.filter.outputs.change_base }}
+      change_head: ${{ steps.filter.outputs.change_head }}
+      tested_sha: ${{ steps.filter.outputs.tested_sha }}
+      event_name: ${{ steps.filter.outputs.event_name }}
+      rust_client_matrix: ${{ steps.filter.outputs.rust_client_matrix }}
+      typescript_matrix: ${{ steps.filter.outputs.typescript_matrix }}
+      python_matrix: ${{ steps.filter.outputs.python_matrix }}
+      image_debian_matrix: ${{ steps.filter.outputs.image_debian_matrix }}
+      ci_plan: ${{ steps.filter.outputs.ci_plan }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -54,63 +62,40 @@ jobs:
         id: filter
         shell: bash
         env:
+          WYRD_EVENT_NAME: ${{ github.event_name }}
           WYRD_CHANGE_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           WYRD_CHANGE_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-        run: |
-          echo "change_base=${WYRD_CHANGE_BASE}" >> "$GITHUB_OUTPUT"
-          .github/scripts/detect-changes.sh
+          WYRD_MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
+          WYRD_PLAN_FILE: .dev/ci-plan/plan.json
+        run: .github/scripts/detect-changes.sh
 
-  # The full gate's shards already run every Linux lane, so a full-gate change
-  # runs the SDK platform jobs on macOS only; a selected change runs them on
-  # both. Pull requests add Python 3.14 on Linux.
-  matrix-plan:
-    name: matrix plan
-    needs: changes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 1
-    outputs:
-      os: ${{ steps.plan.outputs.os }}
-      python: ${{ steps.plan.outputs.python }}
-    steps:
-      - id: plan
-        shell: bash
-        run: |
-          if [[ "${{ needs.changes.outputs.full_gate }}" == "true" ]]; then
-            echo 'os=["macos-15"]' >> "$GITHUB_OUTPUT"
-            python='[{"os":"macos-15","python-version":"3.13"}'
-          else
-            echo 'os=["ubuntu-24.04","macos-15"]' >> "$GITHUB_OUTPUT"
-            python='[{"os":"ubuntu-24.04","python-version":"3.13"},{"os":"macos-15","python-version":"3.13"}'
-          fi
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            python+=',{"os":"ubuntu-24.04","python-version":"3.14"}'
-          fi
-          echo "python=$python]" >> "$GITHUB_OUTPUT"
-          cat "$GITHUB_OUTPUT"
+      - name: Upload CI plan evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-plan-attempt-${{ github.run_attempt }}
+          path: .dev/ci-plan/plan.json
+          include-hidden-files: true
+          retention-days: 7
 
   # select-ci.py plans the Linux jobs. Mixed, global, unclassified, and
   # unresolvable changes take the complete gate as one parallel job per
   # `gate:*` shard in mise.toml, so every lane runs exactly once. Any other
   # change runs format, lint, the boundary checks, and exactly the lanes
   # selected for its affected packages, in parallel jobs grouped as the gate
-  # shards group them. The selected TypeScript and Rust journey lanes run in
-  # that order in one RunsOn job (`runs_on`), whose cache lives in RunsOn's S3;
-  # every other job runs on a GitHub-hosted runner. Every job starts after
-  # selection, restores its cache, and builds whatever its lanes still need.
+  # shards group them. Every job runs on a GitHub-hosted ubuntu-24.04 runner,
+  # starts after selection, restores its cache, and builds whatever its lanes
+  # still need.
   ci:
     name: ci (${{ matrix.job.name }})
     needs: changes
     if: needs.changes.outputs.ci_jobs != '[]'
-    runs-on: ${{ matrix.job.runs_on && format('runs-on={0}/runner=8cpu-linux-x64/ram=16/volume=100gb/extras=s3-cache', github.run_id) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
         job: ${{ fromJSON(needs.changes.outputs.ci_jobs) }}
     steps:
-      - if: matrix.job.runs_on
-        uses: runs-on/action@v2
-
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -144,6 +129,7 @@ jobs:
           RUST_LOG: info,bifrost_oracle::oracle=debug,wyrd_server::http::router=debug
           WYRD_TEST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
           WYRD_CHANGE_BASE: ${{ needs.changes.outputs.change_base }}
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_LANES: ${{ matrix.job.lanes }}
           CI_JOB_NAME: ci (${{ matrix.job.name }})
           CI_JOB_ID: ${{ job.check_run_id }}
@@ -171,14 +157,14 @@ jobs:
 
   rust-client:
     name: rust client (${{ matrix.os }})
-    needs: [changes, matrix-plan]
-    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.rust_client == 'true'
+    needs: changes
+    if: needs.changes.outputs.rust_client_matrix != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.matrix-plan.outputs.os) }}
+        os: ${{ fromJSON(needs.changes.outputs.rust_client_matrix) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -188,6 +174,7 @@ jobs:
 
       - name: Run Rust client and SDK tests
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_JOB_NAME: rust client (${{ matrix.os }})
           CI_JOB_ID: ${{ job.check_run_id }}
         run: python3 .github/scripts/ci_report.py lanes test:wyrd-sdk test:wyrd-client
@@ -200,14 +187,14 @@ jobs:
 
   typescript:
     name: typescript (${{ matrix.os }})
-    needs: [changes, matrix-plan]
-    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.typescript == 'true'
+    needs: changes
+    if: needs.changes.outputs.typescript_matrix != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.matrix-plan.outputs.os) }}
+        os: ${{ fromJSON(needs.changes.outputs.typescript_matrix) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -218,6 +205,7 @@ jobs:
 
       - name: Run TypeScript SDK tests
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_JOB_NAME: typescript (${{ matrix.os }})
           CI_JOB_ID: ${{ job.check_run_id }}
         run: python3 .github/scripts/ci_report.py lanes ts:typecheck ts:test:unit
@@ -230,14 +218,14 @@ jobs:
 
   python:
     name: python (${{ matrix.os }} / py${{ matrix.python-version }})
-    needs: [changes, matrix-plan]
-    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.python == 'true'
+    needs: changes
+    if: needs.changes.outputs.python_matrix != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.matrix-plan.outputs.python) }}
+        include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -261,15 +249,18 @@ jobs:
 
       - name: Python format and lint
         run: |
+          .github/scripts/verify-checkout.sh "$WYRD_TESTED_SHA"
           mise run py:format:check
           mise run py:lints
           mise run py:typecheck
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           UV_PYTHON: ${{ matrix.python-version }}
 
       - name: Python tests
         run: python3 .github/scripts/ci_report.py lanes py:test:unit
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_JOB_NAME: python (${{ matrix.os }} / py${{ matrix.python-version }})
           CI_JOB_ID: ${{ job.check_run_id }}
           UV_PYTHON: ${{ matrix.python-version }}
@@ -278,6 +269,7 @@ jobs:
         if: matrix.python-version == '3.13'
         run: python3 .github/scripts/ci_report.py lanes py:test:tensorflow
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_JOB_NAME: python (${{ matrix.os }} / py${{ matrix.python-version }})
           CI_JOB_ID: ${{ job.check_run_id }}
           UV_PYTHON: ${{ matrix.python-version }}
@@ -315,6 +307,7 @@ jobs:
 
       - name: Check docs (includes docs:a11y)
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_JOB_NAME: docs
           CI_JOB_ID: ${{ job.check_run_id }}
         run: python3 .github/scripts/ci_report.py lanes docs:check
@@ -342,6 +335,7 @@ jobs:
 
       - name: Typecheck and test the SPA
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_JOB_NAME: ui
           CI_JOB_ID: ${{ job.check_run_id }}
           CI_ENVIRONMENT: ui
@@ -362,13 +356,13 @@ jobs:
   image:
     name: image (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server_debian == 'true'
+    if: needs.changes.outputs.image_debian_matrix != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: ${{ fromJSON(needs.changes.outputs.image_debian_matrix) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -383,10 +377,12 @@ jobs:
 
       - name: Build official image and run startup and container identity journeys
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_JOB_NAME: image (${{ matrix.os }})
           CI_JOB_ID: ${{ job.check_run_id }}
           CI_ENVIRONMENT: image (${{ matrix.os }})
         run: |
+          .github/scripts/verify-checkout.sh "$WYRD_TESTED_SHA"
           image_id="$(scripts/build.sh image debian wyrd:ci)"
           echo "Built official image: $image_id"
           WYRD_STARTUP_IMAGE_ID="$image_id" python3 .github/scripts/ci_report.py lanes \
@@ -430,7 +426,10 @@ jobs:
           key: ci-rocky-bundle
 
       - name: Build Rocky server bundle
+        env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
         run: |
+          .github/scripts/verify-checkout.sh "$WYRD_TESTED_SHA"
           scripts/build.sh bundle
           tar -czf wyrd-server-rocky.tar.gz -C release .
 
@@ -465,10 +464,12 @@ jobs:
 
       - name: Build official Rocky image and run startup and container identity journeys
         env:
+          WYRD_TESTED_SHA: ${{ needs.changes.outputs.tested_sha }}
           CI_JOB_NAME: image (rocky-9-amd64)
           CI_JOB_ID: ${{ job.check_run_id }}
           CI_ENVIRONMENT: image (rocky-9-amd64)
         run: |
+          .github/scripts/verify-checkout.sh "$WYRD_TESTED_SHA"
           mkdir -p release
           tar -xzf ./artifacts/wyrd-server-rocky.tar.gz -C release
           revision="$(git rev-parse HEAD)"
@@ -486,34 +487,46 @@ jobs:
 
   ci-complete:
     name: ci complete
-    needs: [changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, build-rocky-bundle, image-rocky]
+    needs: [changes, ci, rust-client, typescript, python, docs, ui, image, build-rocky-bundle, image-rocky]
     # Not always(): a superseded run must stop here, or the next push's run
     # waits for this job before the concurrency group lets it start.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # Only this job lists the run's jobs, for the timing report.
+    # Only this job lists the run's jobs, for required-job reconciliation and the timing report.
     permissions:
       contents: read
       actions: read
     steps:
       - uses: actions/checkout@v7
 
+      - name: Download CI plan evidence
+        if: needs.changes.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ci-plan-attempt-*
+          path: .dev/ci-plans
+
       - name: Verify required jobs
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_PLAN: ${{ needs.changes.outputs.ci_plan }}
+          CI_PLANS_DIR: .dev/ci-plans
+          WYRD_EVENT_NAME: ${{ github.event_name }}
+          WYRD_VERIFY_CHECKOUT: "1"
         run: >-
           .github/scripts/verify-required-jobs.sh
-          "${{ needs.changes.result }}"
-          "${{ needs.matrix-plan.result }}"
-          "${{ needs.ci.result }}"
-          "${{ needs.rust-client.result }}"
-          "${{ needs.typescript.result }}"
-          "${{ needs.python.result }}"
-          "${{ needs.docs.result }}"
-          "${{ needs.ui.result }}"
-          "${{ needs.image.result }}"
-          "${{ needs.build-rocky-bundle.result }}"
-          "${{ needs.image-rocky.result }}"
+          "changes=${{ needs.changes.result }}"
+          "ci=${{ needs.ci.result }}"
+          "rust-client=${{ needs.rust-client.result }}"
+          "typescript=${{ needs.typescript.result }}"
+          "python=${{ needs.python.result }}"
+          "docs=${{ needs.docs.result }}"
+          "ui=${{ needs.ui.result }}"
+          "image=${{ needs.image.result }}"
+          "build-rocky-bundle=${{ needs.build-rocky-bundle.result }}"
+          "image-rocky=${{ needs.image-rocky.result }}"
 
       # This job is still running here, so the report is marked partial. It
       # never changes the required result above.

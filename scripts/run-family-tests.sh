@@ -64,3 +64,9 @@ if [[ " ${cargo_args[*]} " == *" wyrd-testing "* ]]; then
     -p wyrd-testing --test server_transport --test-threads=1 --run-ignored=only \
     -E 'test(=pg_router_smoke::console_configured_origin)'
 fi
+
+# The families share one hosted runner whose disk cannot hold every family's
+# test binaries, and no later family reuses a finished one.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  python3 "$(dirname "${BASH_SOURCE[0]}")/rust-disk.py" clean-test-binaries
+fi

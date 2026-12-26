@@ -212,23 +212,68 @@ how reviewed same-method references are qualified and promoted.
 
 ### What CI selects
 
-`.github/scripts/select-ci.py` plans the `ci` jobs. It maps each changed file to its workspace package
-and expands it to that package's consumers via `cargo metadata`. A pull request
-runs `check`, the boundary checks, and the owning lanes of the affected
-packages. Those lanes cover the family lanes, filtered by `WYRD_TEST_PACKAGES`,
-along with codegen, the SDK platform jobs, and the Python, TypeScript,
-Bifrost, gateway, identity, and storage journeys that consume them. The selector writes
-every reason to the job summary. Any global, mixed, or unknown change, or a
-package it cannot place, takes `gate`, run as one job per `gate:*` shard, and
-the SDK platform jobs then run on macOS only because the shards cover Linux.
-Every pull request that selects the Python jobs adds Python 3.14 on Ubuntu, a
-job pushes to `main` do not run.
-`mise run check:ci-selection` pins every route, along with the cloud triggers,
-the publishers' artifact checks, and the docs deploy paths.
+On pull requests, `.github/scripts/detect-changes.sh` verifies that checkout
+`HEAD` equals the event merge SHA and has exact ordered parents `(base, reviewed
+head)` before diffing `base..merge` (`--no-renames`) and invoking
+`.github/scripts/select-ci.py`; every downstream job verifies its checkout
+against that candidate SHA. Comparing `base` to the verified merge excludes
+unrelated trunk edits while keeping merge-specific edits and both paths of
+renames (including moves into or out of `changes/`). Pushes to `main` compare
+`before..head` (listing the full tree on a zero base). `.github/scripts/select-ci.py`
+produces the single effective `ci_plan` and direct Linux, SDK, and Debian image
+matrices for the candidate and event (retiring `matrix-plan`), and uploads
+`ci-plan-attempt-<N>` for reconciliation. It applies positive ownership first
+before excluding neutral inputs: delivery records under `changes/` (`.md`,
+`.csv`, `.json`, `.jsonl`, `.txt`, `.yaml`, `.yml`), ordinary root prose,
+ordinary `architecture/` markdown, `.agents/skills/*/SKILL.md`, unowned skill
+reference prose, and `.agents/skills/*/agents/openai.yaml` add no product jobs
+and never perturb product routes, while docs-site inputs,
+`architecture/bifrost-design.md`, and the five Bifrost advice references keep
+their positive owners and unknown files in those directories fail closed. It
+maps shipped files to their workspace package and expands normal and build
+dependencies transitively (plus direct dev-dependency consumers for tests only)
+via locked `cargo metadata`.
+Server image packaging (`image`, `build-rocky-bundle`, `image-rocky`) follows
+shipped `wyrd-server`/`wyrd-cli` dependencies and explicit packaging or
+image-test inputs, so a direct CLI dev-dependency edge tests `wyrd-cli` without
+triggering image builds. Bifrost-owned paths always resolve consumers before
+shortcuts: `verify:bifrost` runs alone only when it covers every resolved
+obligation (such as self-contained Bifrost tests or Bifrost design/advice
+references); shipped Bifrost libraries such as `wyrd-server-outbox` keep
+`verify:bifrost` (without duplicating `test:bifrost:gate`) alongside every
+uncovered downstream consumer, SDK check, and Debian/Rocky image job.
 
-A green pull request proves the lanes, SDK platforms, and image builds selected
-for its diff, and nothing else. A skipped job counts as unselected, not as
-passed. These checks belong to other events:
+Explicitly reviewed test-only files (`pg_analytics.rs`, `identity_ui_e2e.rs`,
+`storage_e2e.rs`, `startup_image_journey.rs`, `bifrost/scribe/write_read.rs`,
+and the five moved Bifrost `server_transport` smoke modules) and explicit shared
+fixtures (`tests/fixtures/identity/{keycloak-realm,keycloak-realm-2}.json`,
+`dex-config.yaml`, `scripts/identity/with-identity-providers.sh`,
+`docs/src/content/docs/operate/connect-github.mdx`, and
+`pre_tenant_mount_operations.txt`) route directly to their declared targets and
+consuming environments. Unclassified Rust `tests/` files, unknown files under
+`tests/`, `docker-compose.yml`, unresolved deletions, ambiguous package
+ownership, global inputs, mixed Bifrost and other Rust edits, or unreadable
+metadata fail closed to `gate` with all SDK and image jobs, run as one job per
+`gate:*` shard (with SDK platform jobs on macOS only because the shards cover
+Linux). Every pull request that selects the Python jobs adds Python 3.14 on
+Ubuntu, a job pushes to `main` do not run. The selector writes the candidate
+SHAs, changed paths, reasons, and planned jobs to the job summary.
+`mise run check:ci-selection` validates the selector's declared package sets,
+Cargo targets, required features, mise lanes, and workflow consumers against
+locked `cargo metadata`, `mise.toml`, and workflow YAML, and pins every route,
+candidate verification, required-job reconciliation, cloud triggers, publisher
+artifact checks, and docs deploy paths.
+
+`ci complete` runs `.github/scripts/verify-required-jobs.sh` (the only job with
+`actions: read`) to require successful detection, a valid plan, successful
+dependency results for every selected role, and complete paginated Actions job
+records for every planned job and matrix child—accepting carried successes on
+partial reruns only when retained plan evidence binds them to the same run,
+verified candidate, and unchanged effective selection. An unavailable or
+incomplete listing blocks success as an infrastructure failure, while the run
+timing summary stays best effort. A green pull request proves the lanes, SDK
+platforms, and image builds selected for its diff, and nothing else; only
+unselected jobs may skip. These checks belong to other events:
 
 | Event | Workflow | What it covers |
 |---|---|---|
@@ -264,18 +309,15 @@ python3 .github/scripts/ci_cases.py compare <expected.json> <dir> [<environment>
 It exits 1 unless every required lane exited 0 and every expected case passed. No
 workflow runs the comparison.
 
-The selected `gate:typescript` and `gate:rust:journeys` lanes run in that
-order in one job on a RunsOn 8 CPU / 16 GiB x86_64 runner; every other job,
-including the image and SDK platform jobs, runs on GitHub-hosted runners. A
-complete gate is therefore seven parallel `ci` jobs, and nightly runs the same
-seven plus the isolated Postgres checks. Every job starts after selection with
-no warm-up job, restores one Rust cache (`test`, `clippy`, `napi`, a
-per-architecture `image-*`, or the RunsOn job's `journeys-typescript`), and lets
-Cargo build whatever is still missing. GitHub-hosted jobs use GitHub's cache
-and the RunsOn job uses RunsOn's S3 cache; equal keys on the two never share
-entries. One selected job per cache and backend saves it after success. Pull
-requests restore main's cache and save in their own scope; main updates the
-shared cache for future pull requests. CI
+Every `ci` shard job, including `gate:typescript` and `gate:rust:journeys`, runs
+on a GitHub-hosted `ubuntu-24.04` runner alongside the hosted image and SDK
+platform jobs. A complete gate is therefore eight parallel `ci` jobs, and
+nightly runs the same eight plus the isolated Postgres checks. Every job starts
+after selection with no warm-up job, restores one Rust cache (`test`, `clippy`,
+`napi`, or a per-architecture `image-*`), and lets Cargo build whatever is still
+missing. One selected job per cache saves it after success. Pull requests
+restore main's cache and save in their own scope; main updates the shared cache
+for future pull requests. CI
 sets no linker: Rust links with rustc's platform default, except the arm64
 image build, which `scripts/build.sh` links with lld.
 

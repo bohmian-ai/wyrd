@@ -1,6 +1,6 @@
 # Bifrost native search engine
 
-[Revision 3](../spec.md) defines the contract for this engine. See
+[Revision 4](../spec.md) defines the contract for this engine. See
 [design notes](notes.md) for the component boundaries and the
 [implementation plan](../plan.md) for delivery order.
 
@@ -451,13 +451,12 @@ Missing measurements or a failed terminal status invalidate the comparison.
 - [Bulk ingest](../../../../architecture/bifrost-design.md#table-versions-and-publication)
   already produces sorted parts whose ranges can overlap. A newer matching
   row can occur in another part or a live capture. File order cannot justify
-  early termination. Both existing [editions](../../../../crates/vala/vala-bifrost-redux/src/vortex/edition.rs)
-  are immutable. Introduce a new immutable edition containing the text
-  layout only for tables opting into that layout, using `WYRD_2026_12_1`
-  pending confirmation it is unused on the integrated branch. Keep read support for both
-  existing editions. Enable readers on every writer, worker and maintenance
-  node before publishing new files. A reader missing the required edition
-  refuses it. A known older file without postings remains searchable.
+  early termination. Follow the
+  [Vortex write editions](../../../../architecture/bifrost-design.md#vortex-write-editions)
+  for text postings, shared histories and identifier lookups. Keep both
+  older editions readable and verify reader rollout before publication.
+  An older readable file without postings remains searchable by exact
+  evaluation.
 - [Direct Scribe claims](../../../../crates/vala/vala-bifrost-redux/src/scribe/parquet_writer.rs)
   publish exactly one object. Rolling a file whenever index memory fills
   violates that rule. Prefer a bounded optional index with an explicit
@@ -496,10 +495,10 @@ the [OLAP contract](../../bifrost-vortex-nextgen-olap/spec.md) and keep
 qualification in its own workstream.
 
 - Decide eligibility per field and plan before entering a worker loop.
-  With no search policy, retain the same file encoding, scheduling,
+  With no search policy, retain the same column encodings, scheduling,
   specialization and cache admission. No index footer, per-tile branch,
-  allocation or reserved search memory on that path. Scope any extension
-  edition to opted-in layouts, subject to an explicit authority change.
+  allocation or reserved search memory on that path. The shared writer
+  uses the same current edition whether or not a field enables an index.
 - Map posting IDs and trace occurrences to existing file-local selection
   coordinates. A 128-posting block may span multiple 8,192-row granules.
   Translate by row ID, preserving 65,536-row segment boundaries, validity

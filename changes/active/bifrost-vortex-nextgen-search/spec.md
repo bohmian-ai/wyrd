@@ -1,6 +1,6 @@
 ---
 id: SPEC-bifrost-vortex-search-engine
-revision: 3
+revision: 4
 status: approved
 ---
 
@@ -29,12 +29,22 @@ Keep Artifact extraction, OCR and citation authority separate. Exclude
 persistent cross-file sharing, vector retrieval and discovery cursors.
 Unsupported sources fail explicitly.
 
-Revision 3 allows earlier
-component work and adds workload requirements. Retain the
-[engine design](design/engine.md), [analyzer](design/tokenization.md) and
-[workload evidence](design/workloads.md). Use the [combined sequence](design/notes.md#delivery-order)
-for dependencies. The original engine examples apply to ordinary text.
-REQ-017 specializes the scoring population and result identity for spans.
+**Revision 4** allows isolated storage and search components
+before OLAP completes and production integration after functional review.
+A user with the trace and span IDs can open the recorded history
+without a ranked query.
+Deliver lossless storage separately from ranked span discovery. Share
+physical operations across compatible fields while keeping document
+identity and authorization with each consumer. Preserve the indexing
+budget and measure the cost of reuse separately. Deferring timing can
+expose a regression later and require rework.
+
+The [finalized design](design/notes.md), [engine](design/engine.md),
+[analyzer](design/tokenization.md) and [workloads](design/workloads.md)
+explain the approach. [Retrieval research](research/agent-trace-content.md#human-and-agent-access-patterns)
+motivates separate projections. Agent content specializes ordinary text
+scoring under REQ-017. The [approval boundary](#approval-boundary) still
+applies to production integration.
 
 ## Search behavior and acceptance
 
@@ -202,7 +212,11 @@ match itself exceeds 512 scalars, show its first 512. Excerpt limits never
 change matching or scoring. Distinct records with identical text remain separate.
 Use a stable logical key for ties or literal ordering when available,
 otherwise matched field and original value bytes. Indistinguishable hits
-without keys are interchangeable. Never expose a hidden key.
+without keys are interchangeable. If even those ordering values tie,
+[repeatable cutoff membership](design/engine.md#agreed-distributed-ranking)
+requires a unique logical key. Verify membership against the tied set
+and preserve each returned record’s own fields and locations. Never
+expose a hidden key or use physical row order as durable identity.
 
 Default to 20 hits total. Reject a limit below the source count. Take one
 hit per nonempty source per round, recycling unused capacity. Honor shared
@@ -252,25 +266,35 @@ across mixed definitions and prove no automatic backfill began.
 
 ### REQ-009 — Complete optional indexes in immutable files
 
-Use `WYRD_2026_12_1` for the indexed layout, subject to confirming the
-ID is unused on the integrated baseline. Keep `WYRD_2026_11_0` and
-`WYRD_2026_12_0` frozen and readable. Preserve the unindexed writer path.
-Enable readers fleet-wide before publishing the new edition. A reader
-lacking a required edition refuses the file.
-An older readable file lacking postings uses exact evaluation.
+Use one shared writer and one current write edition for Scribe, bulk
+ingestion and Forge. Freeze text postings, shared histories and exact
+identifier lookups together in `WYRD_2026_12_1`, subject to the
+[edition check and reader rollout](../../../architecture/bifrost-design.md#vortex-write-editions).
+Until cutover, write only `WYRD_2026_12_0`. After cutover, encode every
+new file in `WYRD_2026_12_1`. The pinned schema and layout policy select
+optional encodings. Disabling or declining one leaves the edition unchanged.
+
+Retain `WYRD_2026_11_0` and `WYRD_2026_12_0` for backward reads only
+after cutover. Refuse files requiring an unsupported edition. Evaluate
+uncovered values exactly across all readable editions.
 
 The shared native writer builds the index after final row ordering. Store
 field and analyzer identity, coverage, row coordinates, term lookup and
 compressed matching IDs with separately readable frequencies, exact lengths
-and positions. Keep the canonical data independently readable in the same
-object. Charge construction and finalization before allocation. If optional
-index admission fails, discard that field's index before emitting any of
+and positions. Keep the original logical values readable from the same object
+without the search index. Both readers must reconstruct shared Variant
+values before returning them. Charge construction and finalization before
+allocation. If optional index admission fails, discard that field's index before emitting any of
 its bytes and finish the canonical data. Preserve one object per direct
 Scribe claim. Corruption, required data loss and actual I/O failures propagate
 as errors. Never publish partial postings as complete.
 
 **Observe.** Inspect actual OTLP, bulk and Forge outputs, including reordered
-rows, nulls and deletes. Force exhaustion during construction and finalization.
+rows, nulls and deletes. Verify the same current write edition on an
+ordinary table, an indexed table and a file where optional admission
+fails. Check that only enabled and admitted layouts appear. Read old
+and new files together before and after Forge rewrites. Force exhaustion
+during construction and finalization.
 Check the reservation order, exact field fallback, claim count, original
 values, released scratch and absence of orphan index output. Read both old
 editions, refuse an unsupported edition and corrupt a posting range. The
@@ -330,8 +354,12 @@ cannot establish completion.
 **Observe.** During a multi-file rewrite, cancel after one publication,
 change the target version in a separate run, interrupt acknowledgment of a
 commit and force an uncovered output. In separate runs revoke authority
-and expire the lease immediately before publication. Each must prevent
-the pending commit while preserving prior progress. Check snapshot contents, lineage,
+and expire the lease immediately before publication. A failed precommit
+check must prevent that publication. For a lost acknowledgment, reconcile the
+snapshot and task state first. Keep an already committed replacement
+exactly once. Retry uncommitted work only while authorized and fenced.
+Cancellation retains committed progress and stops new work.
+Check snapshot contents, lineage,
 remaining work, task state and released leases. Verify no duplicate, lost or
 resurrected rows, no stale commit, no false completion and no rollback of
 published progress.
@@ -377,10 +405,14 @@ Fully covered exact term and phrase counts and eligible grouped counts decode
 zero original bodies. Use positions for phrases. Covered ranked retrieval
 reads logical payloads only for winners when selection and ordering are
 decidable from the index. Account separately for physical overfetch and
-original-value tie resolution. Fields without search policy add no search
-bytes, reservations or inner-loop work to ordinary OLAP.
+original-value tie resolution. Resolve eligibility before the worker loop.
+Fields without search policy add no search bytes, reservations or inner-loop
+work to ordinary OLAP. Preserve ordinary column encodings,
+scheduling and cache admission without extra sections or footer tags.
 
-**Observe.** Require positive term, position and grouping work on matching
+**Observe.** Compare disabled output layouts and reservation and scan
+activity with the matched OLAP control. Require positive term, position
+and grouping work on matching
 queries, winner reads on a cold ranked query and no search work on structured
 OLAP. Force an exact scan on the same capture. It must return the same
 answers, decode bodies and fail the indexed-path activation check. An
@@ -426,11 +458,14 @@ and operational permissions unchanged.
 ### REQ-015 — Wait and durability boundaries
 
 Keep the [append acknowledgment](../../../architecture/bifrost-design.md#durability-and-visibility)
-at WAL fsync and batch fence commit. No indexing or reindex wait there.
+at WAL fsync and batch fence commit. No history coding, indexing or reindex wait there.
 [Oracle](../../../architecture/bifrost-design.md#query-oracle) may fetch
 index and winner ranges through its existing file path under one pinned
-view and deadline. Use existing live capture and peer exchanges. A warm
-query with healthy listeners issues zero catalog statements. Keep existing
+view and deadline. Reuse [bounded immutable range reads](../../../architecture/bifrost-design.md#admission-and-memory)
+including the existing first-range object check. Add no cache-hit probe,
+per-hit lookup or process-wide prompt cache. Use existing live capture
+and peer exchanges. A warm query with healthy listeners issues zero
+catalog statements. Keep existing
 coalesced read-through on invalidation. Maintenance controls may await
 Forge's durable acceptance, progress reads and cancellation settlement
 through its existing coordination owner. No handler-side SQL writes, new
@@ -444,13 +479,18 @@ query, a per-hit catalog call or acknowledgment delayed by index completion.
 
 ### Approval boundary
 
-Before production integration, reconcile the indexed edition, field policy,
-public and peer contracts and reader rollout with the integrated baseline
-and [publication authority](../../../architecture/bifrost-design.md#table-versions-and-publication).
-If the proposed ID is taken, return the replacement for approval.
+Follow the [Vortex write editions](../../../architecture/bifrost-design.md#vortex-write-editions)
+and [Variant recovery rules](../../../architecture/bifrost-design.md#variant-shredding).
+Before production integration, confirm edition availability, nested field
+policy, physical recovery in both readers, wait boundaries, public and
+peer contracts and fleet rollout against the integrated baseline and
+[publication authority](../../../architecture/bifrost-design.md#table-versions-and-publication).
+If the edition ID is taken, return the replacement for approval.
 Keep [Forge scheduling](../../../architecture/bifrost-design.md#scheduling-admission-and-fences)
 and [managed publication](../../../architecture/bifrost-design.md#managed-compaction-and-publication)
-as owners. The initial schema is unshipped. No deployed data upgrade is in scope.
+as owners. REQ-010 assumes the initial Forge schema is unshipped.
+If it has shipped, stop for specification revision. Never edit an applied
+migration. No deployed data upgrade is in scope.
 
 **Calibration only.** On the fixed 100M slice, investigate median warm
 ranked top-100 latency of at most 25 ms for selective queries and 100 ms
@@ -461,32 +501,52 @@ approval before making any of these acceptance limits. REQ-014 remains
 unchanged. A row visible to Oracle is immediately searchable regardless
 of publication or index coverage.
 
-## Additions in revision 3
+## Delivery and workload acceptance
 
 ### REQ-016 — Independent components and integration
 
-After revision approval, planning and independent review of failing tests,
-allow the shared text batch evaluator, in-memory posting builder and reader,
-agent part extraction, reversible local history coding and their batch
-composition before OLAP completion. Allow independent workload mapping.
-Keep production integration behind qualified OLAP plus integrated verdict
-and citation verification. Require the [OLAP phase 5 exit](../bifrost-vortex-nextgen-olap/tasks/TASK-005-phase-5.md)
-and repeat the [final REQ-009 checks](../bifrost-vortex-nextgen-olap/spec.md)
-on the merged base. Record the base revisions and require all 43 results
-and all five final bounds. On that same base, rerun the existing verdict
-and citation journeys. A native decision must produce the expected verdict
-and inspectable evidence from one invocation. An authorized mounted PDF
-must resolve its original page through one extraction across runs and
-restart. A restricted mount must exclude unselected evidence and citations.
-A skipped journey leaves integration blocked.
+**Before OLAP completion.** After specification approval, planning and
+independent acceptance review, retain the completed batch components
+and allow workload mapping, real encoded byte round trips and pure
+reductions on supplied inputs. Begin with the history codec. Text and
+identifier codecs and reductions may proceed alongside it. Use the
+same component readers and writers that production will call, supplied
+ordered rows, authorized populations, buffers and finite grants.
 
-Gated integration includes registration, public surfaces,
-persistent formats, shared writer changes, Oracle execution, caches, resource
-owners, peer exchange and Forge. Do not enable unused work on existing paths.
+**Functional handoff (G).** Require reviewed [OLAP retirement evidence](../bifrost-vortex-nextgen-olap/tasks/TASK-005-phase-5.md).
+Pin the accepted replay manifest from the integrated OLAP revision.
+Require identical assertions before and after legacy removal across the
+[13 replay families](design/notes.md#functional-olap-handoff), including cold planning,
+warm rebinding, workers and followers, cancellation, resource limits,
+old editions and fallback. Record the common OLAP, verdict and citation
+revisions and resolved Vortex pin. Require all 43 correct ClickBench
+answers on that exact merged base from valid existing evidence or
+untimed correctness checks. Missing answers keep G open during the hold.
+
+On the same base, verify the expected native verdict and inspectable
+evidence from one invocation. An authorized mounted PDF must resolve
+its original page through one extraction across runs and restart.
+A restricted mount must exclude unselected evidence and citations.
+A skipped journey, incomplete replay or unresolved integration boundary
+keeps G open. The timed comparison and five final OLAP bounds move to
+qualification under REQ-023. This handoff changes no OLAP exit criterion.
+
+**After G.** Only then may search register editions, publish files, wire
+the shared writer or Forge, change Oracle execution, resource owners,
+caches or peer exchange, or expose public surfaces. Integrate Oracle
+predicates and file support together or in parallel. Require their parity
+before distributed ranking and typed discovery. Once shared file support
+and reader rollout are ready, integrate history storage and trace lookup
+independently of ranking. Verify OTLP and bulk span detail through the SDK
+before and after Forge without invoking discovery. Log workload execution
+needs the query map and shared discovery. Span discovery needs that same
+engine, integrated storage and local span matching. Linked retrieval is
+required for combined agent qualification, not for content matching.
 
 **Early acceptance boundaries.** These checks precede the integrated
 journeys and cannot discharge them. No early component reads a catalog,
 opens a file for production data or creates a private scheduler.
+Do not use a temporary format, mock execution engine or alternate publisher.
 
 - **E1** accepts a batch, field selection, bound operands, supplied field
   statistics when scoring, and caller-owned work limits. Build and consume
@@ -511,6 +571,21 @@ opens a file for production data or creates a private scheduler.
   cases have no text requirement. This cannot demonstrate full SQL execution,
   dataset-wide correctness or performance.
 
+- **Encoded components.** Discard all builder state and reopen the bytes.
+  Check history reconstruction and resource refusal under REQ-018. Compare
+  text posting selections with exact evaluation across nulls, reordered
+  rows, gaps, block boundaries and short tails. Distinguish missing coverage
+  from corruption. Combine both codecs to verify occurrence expansion.
+  On supplied visible rows compare trace, direct incoming link and
+  conversation lookup with exact selection, including duplicates, indirect
+  links and hour boundaries.
+- **Reductions.** Supply complete inputs separately from the batch matcher.
+  Compare split and unsplit field statistics and winners with exhaustive
+  results. Include collisions, a late winner, skewed sources, repeated
+  content, role filters, ties, empty groups and positive evidence of more
+  hits. Verify excerpts and allocation under REQ-007. Only Oracle may
+  establish the authorized population and completeness in production.
+
 **Observe.** At the production component boundary feed real log and custom
 column batches through exact matching and posting evaluation. Require identical
 positions, answers and scores on known inputs, including nulls and duplicates.
@@ -529,7 +604,12 @@ Add the spans table as an explicit discovery source. Select captured input
 and output messages by default and index them by default when captured.
 System instructions, tool arguments, tool
 results and retrieved documents require explicit selection and opt-in for
-indexing. A typed tool result inside input history remains a tool result.
+indexing. A caller with `bifrost_table:write` opts in through the
+[version-checked table layout edit](../../../architecture/bifrost-design.md#public-surface)
+subject to managed-table restrictions. This selects eligible content
+within the owner’s fixed mapping. It cannot change the mapping or schema.
+Refuse unauthorized or stale edits without changing coverage. A typed
+tool result inside input history remains a tool result.
 Capture and authorization never follow from indexing. Unindexed authorized
 selections use exact evaluation. Keep typed model, operation, conversation,
 agent and tool identifiers on equality paths. Use existing promotions
@@ -568,7 +648,7 @@ tool result. On fresh covered files require actual input and output posting
 reads, conversation and trace lookups, reverse-link lookups and dictionary
 equality work on matching queries. A nested tool result must be absent
 from default results and postings. Explicit selection finds it by exact
-evaluation. Only after index opt-in and publication may the same request
+evaluation. Only after an authorized layout edit and publication may the same request
 use its postings. It stays outside the default selection. Force a scan to
 prove the activation checks fail even when answers agree.
 Require zero scoring for filter-only work and positive
@@ -601,7 +681,13 @@ Release all optional reservations on fallback, error or cancellation.
 A required canonical write or read that cannot fit fails through the
 existing resource error path. Never persist a second full residual
 copy of a shared history. Use REQ-009 for optional postings and failures.
-Rebuild references and coverage on rewrite. Corruption fails the read.
+Keep the reverse lookup compact. Map matching prefix nodes to intervals
+of ordered history endpoints, including internal endpoints and retries.
+Merge overlapping intervals for membership while retaining each distinct
+occurrence for role, ordinal and scoring. Do not store a list of every
+descendant span per repeated part. Rebuild references and coverage from
+surviving rows on rewrite. Omit unreachable parts from replacement files.
+Corruption fails the read.
 
 **Observe.** Ingest A, AB, ABC, ABD, BD, a retry and repeated positions.
 Open each span through the SDK before and after compaction. Require exact
@@ -612,7 +698,11 @@ part IDs per call fails even if the part bytes are interned. Repeat this
 check on A1 output and on the integrated writer. Inspect writer output
 and actual indexed token counts while increasing repetitions at fixed
 unique content in one region. Occurrence counts grow while indexed text
-work stays fixed. Force a collision, a region split and admission refusal.
+work stays fixed. Inspect node, endpoint and posting counts for a common
+first turn and a rare late hit. Compare overlapping matches with the
+original occurrence walk. Delete a branch and verify surviving shared
+parts, absent dead content in the replacement and no stale matches.
+Force a collision, a region split and admission refusal.
 Exercise exact fit, one byte short, zero optional grant and an oversized single history.
 Observe the peak charged bytes against the grant and the retry count.
 Verify independent file reads, released reservations and no lost history.
@@ -632,6 +722,12 @@ request. No catalog routing lookup. Preserve these four projections.
 | Hosted verification | Only the target trace in existing order, retaining the 10,001-row overflow probe |
 | SDK timeline | Target plus every span of directly inbound-linking traces, ordered by start time, trace ID and span ID, keeping the first copy per trace/span pair |
 
+Keep conversation equality independent of trace ownership and incoming
+links. Do not invent missing conversation IDs. Project typed dimensions
+before gathering evidence. Batch required node and part ranges within
+the grant rather than issuing a storage request per ancestor. Preserve
+complete records for timeline and verification consumers.
+
 **Observe.** Through the actual UI queries, hosted verification and SDK,
 cross an hour boundary with an inbound link, an indirect link, a duplicate
 and a foreign tenant. Check exact membership, ordering, overflow behavior
@@ -639,6 +735,15 @@ and terminal errors. Require positive binary lookups on covered files,
 zero logical prompt decodes for metadata, positive decode on cold detail
 and full timeline delivery. Remove coverage on a matching file and require
 a real exact scan with identical output. A lost worker fails the request.
+
+Compare a conversation crossing midnight with late arrivals and retries
+against exact membership on each cut. Distinguish its turns from the
+target trace and linked timeline. Through ordinary SQL group failures
+and usage using promoted columns without prompt decoding. Reconcile
+model totals when one call has three tool children by aggregating at
+call granularity before joining. Use recorded identifiers, never timing
+to infer a pairing. Inspect a small span adjacent to a large tool result.
+Report physical overfetch separately from logical decodes under REQ-024.
 
 ### REQ-020 — Log workload and leadership
 
@@ -721,7 +826,113 @@ warm p99 with matching results. Do not claim a cross-product win from an
 internal comparison. Reject skipped payloads, cloned sessions or absent
 measurements. Benchmark execution requires separate authorization.
 
-The maintainer approved revision 3 on 2026-12-14, including the early
-component work, integration prerequisites and workload limits. Calibration
-hypotheses remain separate. See the [master plan](plan.md) for progress.
-Approval does not authorize benchmark execution or certify implementation.
+## Warehouse reuse and qualification
+
+### REQ-022 — Bind storage to typed fields
+
+Resolve compatible operations once when constructing a writer or planning
+a scan from the [retained table definition](../../../architecture/bifrost-design.md#table-versions-and-publication).
+Bind by stable field ID and supported type. For nested Variant, retain
+the containing ID, explicit path and supported shape with its definition.
+Reject invalid or ambiguous bindings before publication. Use existing
+layout validation and expected-version checks. No second schema counter,
+universal file header or per-row dispatch.
+
+Share exact key lookup and row selection across trace, incoming link and
+conversation fields. Keep scalar and repeated key extraction distinct.
+Share lexical operations across ordinary text and eligible parts. The
+trace owner maps source attributes to canonical fields and selects history
+values. Storage and Oracle must not depend on particular OTel key spellings.
+Use each input's retained binding through reads and Forge rewrites.
+Changing a mapping cannot reinterpret old evidence, change tool
+classification or widen permissions.
+
+Keep built-in schemas creation-only. No user-editable managed mappings,
+legacy aliases, arbitrary new user indexes or automatic prefix encoding
+of other sequences. A change in grammar, meaning or authority needs
+separate review. Future Artifact passages can reuse typed operations.
+Original media placement and extraction remain outside this change.
+
+**Observe.** Supply two owner-defined mappings for the same supported
+message shape under different attribute names. Exercise both through the
+same codec and combined reads before and after rewrite. Compare original
+spelling, hits, roles, restrictions and scores. Include missing keys,
+a restricted tool result and the custom field rename from REQ-008.
+Check rejected bindings leave the definition unchanged. Inspect the
+resolved scan and writer for dependencies on source-specific keys.
+
+### REQ-023 — Milestone checks and final qualification
+
+Defer all mini benchmarks, full runs and profiles while concurrent
+`wyrd-vortex` ClickBench work needs the host. Continue functional checks,
+wait audits, review and local implementation checkpoints. Benchmark runs
+require explicit authorization after the hold. Preserve the merged control
+before enabling search and the first equivalent indexed log checkpoint
+before generalizing its log storage or scan path. This control already
+uses the common matcher and supports custom-field parity. Pin the
+working indexed log path before extending its physical operations to
+other shapes. Hold log features and coverage fixed. A batch-only build
+or a build with fewer postings cannot serve as this control.
+Use clean pinned revisions without maintaining parallel engines. Record
+host, build, resources, dependencies, inputs, ordering, durability and
+coverage for matched comparisons.
+
+**Milestones.** Test, commit and review a candidate before timing it.
+At the first integrated Oracle scan and shared writer milestone, compare
+one verified 15-file ClickBench run with the matched OLAP control.
+For later shared changes repeat only for a specific regression risk
+ClickBench exercises that could change the next decision. Combine adjacent
+work when separate checks would not change that decision. Skip ClickBench
+for isolated components and enabled-only features. Use a focused matched
+check only if it resolves a specific risk. Do not replay a backlog of
+short runs when the hold ends.
+
+**Observe.** Record the risk and decision, compare with the last accepted
+equivalent run or measure the pinned control first. Check answers, per-query
+deltas, load through durable publication and total bytes. Preserve failures.
+After a regression, fix, retest, commit, re-review and repeat the affected
+comparison against the same control. Retain the original baseline to expose
+cumulative drift. Run the full verified unprofiled workload before separate
+deep profiling on that revision. Re-review fixes and repeat affected full
+comparisons. A short run cannot establish qualification or rank.
+
+| Comparison | Required evidence |
+|---|---|
+| Merged OLAP control and search-disabled candidate | Repeat all 43 answers and all five [final OLAP bounds](../bifrost-vortex-nextgen-olap/spec.md) on the merged control. Preserve those results and limits on the candidate. No increase in durable load time or storage-root bytes. REQ-014's diagnostic trigger grants no regression allowance. |
+| Generalized search and equally indexed log-specific checkpoint | With identical indexed features and coverage, require no increase in write time through publication or durable table bytes including indexes and metadata, and no throughput loss. |
+| Indexed and unindexed logs | Apply REQ-014 separately on 100M rows. The full 1B run under REQ-020 reports load and storage independently. |
+
+Do not move work outside the measurement window or hide debt. Missing
+controls or inconclusive timing leave qualification open.
+
+### REQ-024 — Comparative agent storage and retrieval
+
+Alongside REQ-021's internal controls, create a reproducible comparison
+against independent systems. Before timing, agree on participants and
+freeze adapters, scoring, hardware and completeness checks. Match the
+capture, durability, retrieval semantics, sustainable ingest and terminal
+client delivery. Rank settled bytes and end-to-end retrieval latency
+separately. Target first in each. Claim combined leadership only when
+both win against the declared field.
+
+**Observe.** Reconcile the requested evidence before comparing latency.
+Report each REQ-021 workload by concurrency and cache state. For Bifrost
+distinguish file discovery, matching, statistics exchange, reconstruction
+and delivery. Record files probed, range requests, bytes fetched and
+decompressed, histories decoded, candidates scored and response bytes.
+Compare covered, mixed and forced-exact retrieval on the same authorized
+capture. Attribute storage to dictionaries, references, postings, residual
+data, metadata and retained copies. These observations explain results
+without imposing new latency thresholds. A summary replacing full evidence
+or a missing comparable run cannot establish leadership.
+
+## Revision record
+
+The maintainer approved revision 4 on 2026-12-17. It supersedes revision 3,
+approved on 2026-12-14. Revision 4 separates component work from production
+integration, defines one current write edition and adds schema reuse,
+selective retrieval and comparative performance obligations.
+
+The [existing plan](plan.md) records prior progress. Revision 4 is ready
+for planning. Approval does not authorize benchmark execution or certify
+performance.

@@ -259,3 +259,79 @@ for initial writes and any initial indexing. Unique messages, rolling
 windows and alternate representations change the result. If a late call
 alone needs all 100 parts, one local read region can become ten remote
 regions when each group of ten new parts lives in a different object.
+
+## Human and agent access patterns
+
+Research update, 2026-12-17. The sources below identify recurring workflows.
+They do not establish the share of Wyrd traffic each represents. The CHI
+study observes developers. Product documentation describes supported access
+and vendor examples. Use these as test cases, not latency targets.
+
+| Investigation | Evidence | What to read in Bifrost |
+|---|---|---|
+| Which operation regressed after a change? | [MLflow issue detection](https://docs.databricks.com/aws/en/mlflow3/genai/tracing/observe-with-traces/analyze-traces) groups recurring problems using traces, timing, errors and assessment evidence. [Phoenix MCP](https://arize.com/blog/phoenix-mcp-sql-code-mode/) demonstrates an agent computing aggregates inside the database. | Filter a time range and group by recorded dimensions using existing SQL. Return counts, latency distributions and representative IDs. Correlate available evaluation evidence by its existing identity. Never replicate verdicts into each message. |
+| Where did this long interaction go wrong? | [Epperson et al., CHI 2025](https://www.microsoft.com/en-us/research/publication/interactive-debugging-and-steering-of-multi-agent-ai-systems/) found error localization in long conversations difficult in five formative interviews and studied debugging with 14 participants. [Langfuse sessions](https://langfuse.com/docs/observability/features/sessions) illustrate one interaction spanning multiple traces. | Read an ordered conversation or trace outline using IDs, parentage, times, status and names. Fetch the implicated model call and tool result. A conversation, a trace and a directly linked timeline have different membership rules. |
+| Which tool calls failed or consumed the most tokens? | [Langfuse's agent instructions](https://github.com/langfuse/skills/blob/main/skills/langfuse/references/cli.md) favor observation queries with selective fields. Its [API](https://langfuse.com/docs/api-and-data-platform/features/public-api) separates usage from inputs and outputs. [MLflow CLI](https://mlflow.org/docs/latest/api_reference/cli.html) supports metadata-only search and field extraction. | Aggregate usage on model calls and failures on tool calls at their own granularity. Use recorded call IDs where available. One model call with three tool children must not triple the reported model tokens after a join. Do not infer a pairing from time proximity. |
+| Did the agent see this instruction and where did it appear? | [LangSmith](https://www.langchain.com/blog/introducing-smithdb) treats run filtering, full-text search, trace trees and individual runs as distinct workloads. [Braintrust](https://www.braintrust.dev/articles/llm-trace-storage) describes large payloads and complete execution retrieval. | Find a matching authorized part, show the winning excerpt and ordinals, then fetch the recorded span when requested. A content match does not identify the first authoring turn. Full timeline and verifier consumers still require complete evidence. |
+
+### Implications for the physical layout
+
+**Keep the common projections cheap.** [Trace projection](../../../../crates/vala/vala-bifrost-redux/src/tables/traces/projection.rs#L68)
+already promotes operation, provider, request model, conversation and token
+counts alongside span identity, parent, timing and status. Use those columns
+before reading Variant. Keep agent and tool names on dictionary equality
+where available, with exact extraction otherwise. Trace lookup finds
+owning rows, reverse lookup finds linking rows and conversation lookup
+finds recorded turns across traces. Missing conversation IDs stay missing.
+Do not assume every tool dimension is promoted. Test with actual SQL
+projections before considering more columns, indexes or a summary table.
+
+**Keep evidence addressable.** A selected endpoint should locate compact
+node and part ranges. Batch and coalesce gathers within the existing
+read budget. An outline should avoid content, an excerpt should fetch
+only necessary winning parts when scoring permits, and a full record
+should reconstruct all required fields. Check both bytes fetched and
+bytes decompressed. A zero prompt-decode count can conceal an entire
+large tool response fetched with an adjacent tiny span. Prefer existing
+Vortex range reads. Try smaller independently compressed blocks only if
+overfetch warrants their extra metadata and weaker compression.
+
+**Avoid expanding the prefix tree in the reverse index.** For a chain of
+100 calls with one new part each, logical histories expose 5,050 positions.
+A naive part-to-every-descendant list would store 5,050 memberships even
+when only 100 parts exist. Start with the [subtree interval proposal](#proposed-encoding-and-read-paths).
+Store each message's part occurrence at its node and each history's row at
+its endpoint. A matching node selects a range of endpoints. Include internal
+endpoints and multiple retries at the same endpoint. Merge overlapping
+ranges only for membership. Retain distinct occurrence coordinates for
+role, ordinal and scoring. Intersect with authorized visible rows before
+statistics or results. Keep the [lazy A1 walk](../../../../crates/vala/vala-bifrost-redux/src/vortex/variant/history/occurrences.rs)
+as a reference for parity. This approach reduces repeated membership
+storage, not the number of records owed to a full-history consumer.
+
+**Treat local sharing as a storage optimization only.** Repeated system
+instructions can occur in both authorized and restricted positions.
+Neither a shared text ID nor a prefix implies identical field access,
+redaction, retention or index eligibility. Rebuild references from surviving
+rows during rewrite. Never carry deleted text into the new object solely
+because a dead dictionary entry existed. Old snapshot retirement remains
+with the current lifecycle. The [hourly model](#frequency-in-exgentic)
+already captures 99.38% of modeled repeatable bytes within sessions.
+Actual region fragmentation is unknown. Measure it before pursuing
+cross-file dictionaries or changing sort order.
+
+### Evidence before freezing the layout
+
+Extend existing cases with the following observations. The [agreed design](../design/notes.md#agent-retrieval-and-storage-decisions)
+uses these observations to explain performance. Existing benchmark gates remain unchanged.
+
+| Case | Functional proof before timing | Later diagnostic on the same inputs |
+|---|---|---|
+| Metadata → failing tool → exact detail | Reconcile per-call counts and token sums with raw spans. Confirm no logical prompt decoding for promoted-only queries. Open a tiny span adjacent to large tool output. | Report compressed bytes fetched, bytes decompressed, result bytes and range requests per projection. |
+| Conversation crosses midnight with retries and late arrivals | Compare conversation equality, trace ownership and one-hop timeline separately. Include a duplicate link and an inaccessible lookalike. Verify ordering against exact evaluation on each cut. | Break out files probed and bytes read by retention window. |
+| Branching, repeated and divergent histories | Compare all occurrences and hits against A1/A2. Inspect node, endpoint and posting counts as depth and retry counts grow. Verify a rare late hit and a common first-turn hit. | Report dictionary, reference, posting and residual bytes separately, plus peak admitted memory and cold range reads. |
+| Rewritten and partly deleted histories | Read before and after Forge. Verify shared surviving parts, removal of unreachable content in the replacement, revoked selection, uncovered fallback and no stale matches. | Compare actual region reuse and retained bytes to ordinary Variant and flat references. |
+
+Keep broad discovery and bounded excerpts on the existing public paths.
+A new session API, transcript materialization, automatic issue clustering
+and replay execution would require separate outcomes and approval.

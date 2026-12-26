@@ -1,6 +1,6 @@
 # Bifrost log search and agent telemetry
 
-Use [revision 3](../spec.md) for acceptance criteria and the
+Use [revision 4](../spec.md) for acceptance criteria and the
 [implementation plan](../plan.md) for dependencies and progress.
 
 ## Goal and context

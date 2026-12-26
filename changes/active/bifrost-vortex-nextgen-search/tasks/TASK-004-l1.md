@@ -3,7 +3,7 @@ id: TASK-004
 kind: implementation
 status: ready
 spec: SPEC-bifrost-vortex-search-engine
-spec_revision: 3
+spec_revision: 4
 requirements: [REQ-003, REQ-016, REQ-020]
 depends_on: []
 ---
@@ -16,6 +16,13 @@ SQL. Mapping is independent. Closing the lexical checks requires
 and [workload evidence](../design/workloads.md#searchbench-success-criteria).
 
 ## Current status
+
+[Revision 4 source](../plan.md#source-and-acceptance). The case 1
+contract, test, digest, selectors and pinned upstream bytes are unchanged
+from revision 3. Preserve its original acceptance and do not extend it
+to case 2. On `d1799b41a` the exact case 1 selection below reproduced
+the intended missing-map failure at line 237 and two passing controls.
+No timings or SDK extension are needed.
 
 The task status applies to case 1 only. Case 2 is proposed.
 
@@ -137,9 +144,11 @@ Keep this adapter in tests. Production SQL binding belongs to L2.
    isolated copies. Preserve the original source and comparator. Verify
    affected Python with the SDK environment's Ruff format check and lint.
 2. **Verify labels on actual text (003/016/020).** **Held for E1 and
-   the case 1 artifact.** Before this scope starts, the acceptance author
-   must use those exact outputs and pin the batch test source, assertion
-   sites and focused nextest selector here. The in-crate test in
+   the case 1 artifact.** Use the actual map and pin its
+   digest before independent review of this case. The mapped E1 consumer
+   is a new test-only capability, TDD `NOT_APPLICABLE`. The implementer
+   records the test source, assertions and focused nextest selector here
+   after acceptance. Follow the [component lane](../plan.md#component-lane). The in-crate test in
    `vortex/text` must bind the actual manifest operands, not replay
    reconstructed expressions. Exercise both exact and posting evaluation
    against the independent positive and near-miss labels for every lexical

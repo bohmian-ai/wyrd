@@ -1,0 +1,26 @@
+# TASK-007 acceptance · invariant review
+
+**ACCEPTANCE_FIX_REQUIRED** for the proposed proof. Revision 4, cases 1–4, shared lifetime, cancellation and reduction. Verified WORKING_TREE at 6ddd2ebe11b4d2eb7cb64b5d89ac989768ea649a, binary diff fa373e89138eca34caf498464606373e6bb6cd162cf695cab4e3e1e0b5d3be0c, untracked manifest 67fd8352741b36d0046c8883cfca998b7bb8d980a55a06392a4efa9394729161 excluding this review directory. Task SHA-256 61f713aae1cd80c56bad56c24260744b9ec2ec82d5d037e08cb84c4a2a8d0070. Rust paths below are relative to the Redux Vortex directory.
+
+| Case | Owner and downstream observation | Assessment |
+|---|---|---|
+| 1 | Ordinary batches → new accumulator → FieldStats → eval.rs lines 798 and 993 → 009. Existing text/stats.rs lines 28–93 copies supplied keys and performs unmetered binary search. | Filter bypass, scored positive control, changed population and split parity distinguish the new path. Reservations must survive finalization. |
+| 2 | HistoryRegion::occurrences → shared SlotTable → distinct counts before role selection → A2 rank → 012. | Forced unequal collisions, resize, cumulative byte observations and cancellation after hashing are well targeted. See INV-1. |
+| 3 | Borrowed Answer and Candidates::iter → field prefixes → group allocation → replay for 012. | A deeper hit has K+1 distinct predecessors within its field even after cross-field collapse. Replay recovers secondary fields. The late failure and extra witness controls protect completeness. See INV-2. |
+| 4 | RankKey::beats (variant/history/search.rs lines 1488–1499), selected exact replay and isolated excerpt walk → evidence for 012. | Whole/merged parity, scalar reference and logical 22/23 boundary are sound. Seed near-limit work **after** entry inside the operation since text/work.rs line 815 resets all dimensions. See INV-1 for live output. |
+
+## INV-1 · Evidence gap in combined admission and retained charges
+
+REQ-006, 012 and 016, architecture/bifrost-design.md lines 1597–1614 and TASK-007 lines 64–89 require one finite grant, admission before growth and charges while storage survives. Case 2 and controls at lines 293–300 refuse a table growth and check balances. Case 4 lines 275–278 explicitly keeps memory ample while testing logical bytes. Neither distinguishes independent full grants or premature release from correct shared admission.
+
+HistoryWork::new owns private greedy pools (variant/history/work.rs lines 47–89), with grant_for_test only under cfg(test) at 367–371. TextWork::new accepts its own pool and ceiling (text/work.rs lines 482–533). HistoryRegion::occurrences borrows work and lends escape storage while the accumulator grows (variant/history/occurrences.rs lines 121–143 and work.rs lines 278–292). Giving each owner the same numeric ceiling allows simultaneous allocations above it with clean final balances. Likewise moving a vector out of its charged buffer can release its reservation before its last use (text/work.rs lines 250–252). A2's loan test in search_acceptance.rs lines 645–669 exercises existing Candidates only.
+
+Require a production binding that bounds simultaneous history scratch and text allocations under the caller grant. Exercise escaped content with retained prior statistics where each claim fits alone but their overlap cannot fit. Observe refusal before growth, typed failure, release to caller baseline and success with sufficient room. Observe live finalized statistics and selected result storage against the grant before and after dropping them, preserving caller input charges. Leave the binding mechanism open. No Oracle work is required.
+
+## INV-2 · Evidence gap in reducer interruption
+
+REQ-012 and 016 and TASK-007 lines 70–80, 158–163 and 301–307 require cumulative checks through the bounded fold and replay. Counting total visits and checking cancellation somewhere during reduction permits a fold that polls once at the end of a large partition or only on unique inserts. A duplicate-heavy partition can run past 1,024 candidate visits. A single keyless tie with a long common prefix can run past 64 KiB. Both can still fail on a later check. The collision test exercises the statistics table and the scalar test bypasses ranking. Neither reaches the reducer comparator. TextWork::advance relies on callers respecting room (text/work.rs lines 775–806). Its reported units alone cannot detect skipped work.
+
+Specify actual maximum intervals through exit in the reducer control. Interrupt after a successful check in a partition exceeding 1,024 visits including duplicates, cover replay visits independently of the one-time row debit, and interrupt inside a keyless equal-prefix comparison exceeding 64 KiB counting both sides. Require the first applicable bound, no later gathering or partial success, and the existing successful neighbors and targeted mutations. These observations distinguish delayed checks even if the final error matches.
+
+All four composite operations are absent at the pin. TDD NOT_APPLICABLE. Reviewed existing source and preserved proof by inspection. No baseline test delta, new runtime claims, benchmarks or production edits. The two prerequisite repository gates remain implementation prerequisites.

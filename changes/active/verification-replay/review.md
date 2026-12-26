@@ -11,3 +11,15 @@ that cancellation or revocation suppresses late success.
 
 This assessment covers the plan only. Delivery readiness and implementation
 verdicts remain open.
+
+## TASK-001
+
+- **Revision:** `4b4a2ad64..2b0fd6c24` (code commit `aaf8b26d3`, branch `task/verification-replay/TASK-001`)
+- **Reviewer:** Codex `gpt-6.3-astra` (medium, read-only)
+- **Verdict:** **PASS** (after R1 `FIX_REQUIRED` at `f19d8ec56` and R2 repair verification at `2b0fd6c24`)
+- **Closed findings:**
+  1. **Interrupted reads (`REQ-001, REQ-005`):** Recovery and inspection share `read_history`; both refuse interrupted streams (including after the final frame), release buffers, and agree on completion.
+  2. **Stale conditional selection (`REQ-004`):** Delayed selections reach the in-memory queue's conditional update after takeover and separately after unreclaimed lease expiry, verifying refusal, unchanged pointer, healthy-peer progress, and continuation from the winning predecessor.
+  3. **Fault-matrix deadline & cancellation (`REQ-005`):** All six faults run on fresh admissions with positive remaining time, verifying recovery before expiry, timeout without dispatch after expiry, and cancellation during outstanding reads and deferrals.
+  4. **Admitted identity (`REQ-003, REQ-006`):** Selected recovery checks runnable Verifier and subject references against verified admission before `RunState` construction, deferring mismatches as `execution_state_unavailable` while preserving hosted checkpoint compatibility.
+- **Advisory carried forward:** Memory accounting in `vala-verify-history` (allocated capacity & peak live bytes) carries into TASK-003. Separate macOS UI rename commit `2d7f3abc6` retained.

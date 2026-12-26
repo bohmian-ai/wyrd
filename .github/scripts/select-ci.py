@@ -50,8 +50,16 @@ from ci_plan import WORKFLOW_ROLES, CandidateRef, CiPlan, PlannedJob, SelectionS
 GLOBAL = re.compile(
     r"^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|mise\.toml|docker-compose\.yml|\.github/)"
 )
-# Paths that select no verification of their own.
-UNVERIFIED = re.compile(r"^(changes/|architecture/|\.agents/skills/wyrd-advise/references/|[^/]+\.md$)")
+# Paths with no product consumer that add no verification jobs once positive
+# ownership rules have been checked.
+NEUTRAL = re.compile(
+    r"^(changes/.+\.(md|csv|json|jsonl|txt|ya?ml)$"
+    r"|[^/]+\.md$"
+    r"|architecture/.+\.md$"
+    r"|\.agents/skills/[^/]+/SKILL\.md$"
+    r"|\.agents/skills/[^/]+/references/.+\.md$"
+    r"|\.agents/skills/[^/]+/agents/openai\.yaml$)"
+)
 # The docs diagram test reads the wyrd-spec contract bundle, and the error
 # reference is generated from every `#[wyrd_error]` under crate and SDK `src/`
 # trees (docs/scripts/generate_api_docs.py), so those sources are docs inputs
@@ -94,23 +102,31 @@ TYPESCRIPT = re.compile(
 # Non-package inputs of the environment-owning journeys; package changes reach
 # them through the closure.
 STORAGE = re.compile(r"^crates/wyrd/wyrd-storage/docker/")
+BIFROST_DOC_INPUTS: tuple[str, ...] = (
+    "architecture/bifrost-design.md",
+    ".agents/skills/wyrd-advise/references/olap-serving.md",
+    ".agents/skills/wyrd-advise/references/iceberg.md",
+    ".agents/skills/wyrd-advise/references/datafusion.md",
+    ".agents/skills/wyrd-advise/references/arrow-analytical-interop.md",
+    ".agents/skills/wyrd-advise/references/analytical-operations-reliability.md",
+)
 # Shipped and documentation inputs owned by the Bifrost capability gate.
 # Workspace consumers are resolved before deciding whether verify:bifrost alone
 # covers every obligation; Bifrost plus other Rust takes the complete gate.
 BIFROST_ONLY = re.compile(
-    r"^(architecture/bifrost-design\.md"
-    r"|\.agents/skills/wyrd-advise/references/(olap-serving|iceberg|datafusion|arrow-analytical-interop|analytical-operations-reliability)\.md"
+    r"^(architecture/bifrost-design\.md$"
+    r"|\.agents/skills/wyrd-advise/references/(olap-serving|iceberg|datafusion|arrow-analytical-interop|analytical-operations-reliability)\.md$"
     r"|crates/vala/bifrost-(storage|ingest|forge|execution|oracle)/(?!tests/)"
     r"|crates/shared/wyrd-client/src/bifrost/"
     r"|crates/vala/vala-sql/src/(queries|row_types)/(forge|oracle|file_list|maintenance|scribe)"
     r"|crates/wyrd/wyrd-testing/src/bifrost/"
     r"|crates/wyrd/wyrd-server-(outbox|bifrost)/(?!tests/)"
     r"|crates/wyrd/wyrd-server-analytics/src/(bifrost|query)/"
-    r"|crates/wyrd/wyrd-server/src/grpc/(query|scribe_tail)\.rs"
+    r"|crates/wyrd/wyrd-server/src/grpc/(query|scribe_tail)\.rs$"
     r"|crates/wyrd/wyrd-mcp/src/bifrost/"
-    r"|crates/wyrd-spec/src/vala/(api|assignment_authority|error|ids|managed_columns)\.rs"
-    r"|sdks/wyrd-sdk-python/(python/wyrd/bifrost/|tests/typecheck/bifrost_contracts\.py|tests/integration/(bifrost/|test_query_bifrost\.py))"
-    r"|sdks/wyrd-sdk-ts/wyrd/(tests/unit/bifrost-query\.test\.ts|tests/integration/query-bifrost\.test\.ts))"
+    r"|crates/wyrd-spec/src/vala/(api|assignment_authority|error|ids|managed_columns)\.rs$"
+    r"|sdks/wyrd-sdk-python/(python/wyrd/bifrost/|tests/typecheck/bifrost_contracts\.py$|tests/integration/(bifrost/|test_query_bifrost\.py$))"
+    r"|sdks/wyrd-sdk-ts/wyrd/(tests/unit/bifrost-query\.test\.ts$|tests/integration/query-bifrost\.test\.ts$))"
 )
 # Trees whose every file must be owned by a workspace package.
 PACKAGE_TREES = re.compile(
@@ -562,6 +578,24 @@ class Selection:
             self.notes.append(f"full gate: {reason}")
 
 
+def _has_positive_non_package_owner(path: str) -> bool:
+    """Return whether a non-package path has a positive CI owner."""
+    return bool(
+        GLOBAL.match(path)
+        or DOCS.match(path)
+        or UI.match(path)
+        or CODEGEN_SCRIPTS.match(path)
+        or BUNDLE_SCRIPTS.match(path)
+        or IMAGE_DEBIAN.match(path)
+        or IMAGE_ROCKY.match(path)
+        or IMAGE_SHARED.match(path)
+        or PYTHON.match(path)
+        or TYPESCRIPT.match(path)
+        or STORAGE.match(path)
+        or BIFROST_ONLY.match(path)
+    )
+
+
 def select(
     paths: list[str],
     root: str,
@@ -599,6 +633,7 @@ def select(
     direct_rust_packages: set[str] = set()
     bifrost_paths: list[str] = []
     other_rust_paths: list[str] = []
+    product_paths: list[str] = []
 
     for path in paths:
         if UI.match(path):
@@ -608,18 +643,22 @@ def select(
                 pkg_dir, package = resolved_workspace.owner_with_dir(path)
             except AmbiguousOwnershipError as error:
                 sel.full_gate(str(error))
+                product_paths.append(path)
                 continue
 
         if package is None and PACKAGE_TREES.match(path) and not UI.match(path):
             sel.full_gate(f"{path} is not owned by a workspace package")
+            product_paths.append(path)
             continue
 
         matched_rules = [rule for rule in EXPLICIT_ROUTE_RULES if rule.matches(path)]
         if len(matched_rules) > 1:
             names = ", ".join(rule.name for rule in matched_rules)
             sel.full_gate(f"ambiguous explicit route for {path}: {names}")
+            product_paths.append(path)
             continue
         if len(matched_rules) == 1:
+            product_paths.append(path)
             rule = matched_rules[0]
             if package is not None and rule.targets:
                 declared_owners = {target_ref.package for target_ref in rule.targets}
@@ -650,6 +689,7 @@ def select(
             continue
 
         if package is not None:
+            product_paths.append(path)
             rel_in_pkg = path.removeprefix(pkg_dir or "")
             if rel_in_pkg.startswith("tests/") and not (
                 PYTHON.match(path) or TYPESCRIPT.match(path)
@@ -662,22 +702,14 @@ def select(
                 bifrost_paths.append(path)
             else:
                 other_rust_paths.append(path)
-        elif BIFROST_ONLY.match(path):
-            bifrost_paths.append(path)
-        elif not (
-            GLOBAL.match(path)
-            or UNVERIFIED.match(path)
-            or DOCS.match(path)
-            or UI.match(path)
-            or CODEGEN_SCRIPTS.match(path)
-            or BUNDLE_SCRIPTS.match(path)
-            or IMAGE_DEBIAN.match(path)
-            or IMAGE_ROCKY.match(path)
-            or IMAGE_SHARED.match(path)
-            or PYTHON.match(path)
-            or TYPESCRIPT.match(path)
-            or STORAGE.match(path)
-        ):
+        elif _has_positive_non_package_owner(path):
+            product_paths.append(path)
+            if BIFROST_ONLY.match(path):
+                bifrost_paths.append(path)
+        elif NEUTRAL.match(path):
+            sel.notes.append(f"neutral: {path}")
+        else:
+            product_paths.append(path)
             sel.full_gate(f"unclassified path {path}")
 
     if bifrost_paths and other_rust_paths:
@@ -685,7 +717,7 @@ def select(
             f"mixed Bifrost ({bifrost_paths[0]}) and other Rust ({other_rust_paths[0]})"
         )
 
-    for path in paths:
+    for path in product_paths:
         if DOCS.match(path):
             sel.flag("docs", f"docs input {path}")
         if UI.match(path):
@@ -752,8 +784,8 @@ def select(
         elif package not in LANGUAGE_PACKAGES:
             sel.full_gate(f"{package} has no owning test lane")
 
-    python = [p for p in paths if PYTHON.match(p)]
-    typescript = [p for p in paths if TYPESCRIPT.match(p)]
+    python = [p for p in product_paths if PYTHON.match(p)]
+    typescript = [p for p in product_paths if TYPESCRIPT.match(p)]
     if "wyrd-sdk-python" in affected or python:
         why = (
             "wyrd-sdk-python is affected"
@@ -838,6 +870,8 @@ def validate_declarations(
     *,
     package_sets: Mapping[str, set[str]] = DECLARED_PACKAGE_SETS,
     explicit_rules: Sequence[ExplicitRouteRule] = EXPLICIT_ROUTE_RULES,
+    bifrost_doc_inputs: Sequence[str] = BIFROST_DOC_INPUTS,
+    bifrost_only_pattern: re.Pattern[str] = BIFROST_ONLY,
     declared_features: Sequence[tuple[str, str]] = DECLARED_PACKAGE_FEATURES,
     declared_lanes: Sequence[str] = DECLARED_MISE_LANES,
     output_keys: frozenset[str] = WORKFLOW_OUTPUT_KEYS,
@@ -849,6 +883,12 @@ def validate_declarations(
     ws_root = str(metadata["workspace_root"]).rstrip("/") + "/"
     members = set(metadata["workspace_members"])
     packages = {pkg["name"]: pkg for pkg in metadata["packages"] if pkg["id"] in members}
+
+    for rel_path in bifrost_doc_inputs:
+        if not (repo_root / rel_path).is_file():
+            errors.append(f"owned Bifrost doc input '{rel_path}' does not exist")
+        if not bifrost_only_pattern.match(rel_path):
+            errors.append(f"owned Bifrost doc input '{rel_path}' is not matched by BIFROST_ONLY")
 
     for set_name, pkg_names in package_sets.items():
         for pkg_name in sorted(pkg_names):

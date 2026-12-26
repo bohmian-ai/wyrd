@@ -214,13 +214,25 @@ how reviewed same-method references are qualified and promoted.
 
 On pull requests, `.github/scripts/detect-changes.sh` verifies that checkout
 `HEAD` equals the event merge SHA and has exact ordered parents `(base, reviewed
-head)` before invoking `.github/scripts/select-ci.py`; every downstream job
-verifies its checkout against that candidate SHA. `.github/scripts/select-ci.py`
+head)` before diffing `base..merge` (`--no-renames`) and invoking
+`.github/scripts/select-ci.py`; every downstream job verifies its checkout
+against that candidate SHA. Comparing `base` to the verified merge excludes
+unrelated trunk edits while keeping merge-specific edits and both paths of
+renames (including moves into or out of `changes/`). Pushes to `main` compare
+`before..head` (listing the full tree on a zero base). `.github/scripts/select-ci.py`
 produces the single effective `ci_plan` and direct Linux, SDK, and Debian image
 matrices for the candidate and event (retiring `matrix-plan`), and uploads
-`ci-plan-attempt-<N>` for reconciliation. It maps shipped files to their
-workspace package and expands normal and build dependencies transitively (plus
-direct dev-dependency consumers for tests only) via locked `cargo metadata`.
+`ci-plan-attempt-<N>` for reconciliation. It applies positive ownership first
+before excluding neutral inputs: delivery records under `changes/` (`.md`,
+`.csv`, `.json`, `.jsonl`, `.txt`, `.yaml`, `.yml`), ordinary root prose,
+ordinary `architecture/` markdown, `.agents/skills/*/SKILL.md`, unowned skill
+reference prose, and `.agents/skills/*/agents/openai.yaml` add no product jobs
+and never perturb product routes, while docs-site inputs,
+`architecture/bifrost-design.md`, and the five Bifrost advice references keep
+their positive owners and unknown files in those directories fail closed. It
+maps shipped files to their workspace package and expands normal and build
+dependencies transitively (plus direct dev-dependency consumers for tests only)
+via locked `cargo metadata`.
 Server image packaging (`image`, `build-rocky-bundle`, `image-rocky`) follows
 shipped `wyrd-server`/`wyrd-cli` dependencies and explicit packaging or
 image-test inputs, so a direct CLI dev-dependency edge tests `wyrd-cli` without

@@ -1,7 +1,7 @@
 ---
 id: TASK-003
 kind: implementation
-status: proposed
+status: review
 spec: SPEC-ci-selection
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-003, REQ-005]
@@ -71,6 +71,27 @@ selection.
    cross-checked against Git when those commits exist locally, so shallow
    single-commit nightly checkouts stay green. Keep all changed paths visible
    in `$GITHUB_STEP_SUMMARY`.
+   - *Evidence (`29ff968a1b` + working tree):* Replaced `UNVERIFIED` in
+     `.github/scripts/select-ci.py` with positive-ownership-first classification
+     (`_has_positive_non_package_owner()` + workspace/explicit rules checked
+     first) followed by explicit `NEUTRAL` (`changes/.+\.(md|csv|json|jsonl|txt|ya?ml)$`,
+     `[^/]+\.md$`, `architecture/.+\.md$`, `\.agents/skills/[^/]+/SKILL\.md$`,
+     `\.agents/skills/[^/]+/references/.+\.md$`,
+     `\.agents/skills/[^/]+/agents/openai\.yaml$`), anchored exact file patterns
+     in `BIFROST_ONLY`, and validated `BIFROST_DOC_INPUTS` in
+     `validate_declarations()`. Verified in
+     `test_select_ci.py::test_positive_ownership_before_neutral_exclusion_and_historical_prs`:
+     all 5 independently pinned Bifrost advice references plus
+     `architecture/bifrost-design.md` select `verify:bifrost` alone and with
+     neutral records (`bifrost_only=true`, `ci (bifrost)`), retain both
+     `ci (verify:bifrost)` and `docs` alongside `docs/src/index.mdx`, fail closed
+     when mixed with unrelated Rust, and fail validation + routing on mutation
+     removal from `BIFROST_ONLY`; pinned `#290` (`78cce543a`, 8 files →
+     `ci (bifrost)`) and `#291` (`17a1551a5`, 4 files → `accounted_empty=true`,
+     0 jobs) cross-check against `git diff --no-renames --name-only <sha>^1 <sha>`
+     when history exists locally and pass in a genuine shallow single-commit
+     clone; CLI summary check confirms all changed paths (including neutral
+     paths) appear in `$GITHUB_STEP_SUMMARY`.
 2. **REQ-003, REQ-005 — Parameterized neutral-record invariance.**
    Run one parameterized invariance test over every named REQ-003 route and
    declared shared fixture from [TASK-002](TASK-002-consumer-selection.md)
@@ -84,6 +105,21 @@ selection.
    features, filters and environments) independently of SHA and report text.
    Confirm unknown files under `.agents/skills/`, `skills/`, `architecture/`
    or `changes/` fail closed to the full gate with all SDKs and images.
+   - *Evidence (`29ff968a1b` + working tree):* Verified in
+     `test_select_ci.py::test_parameterized_neutral_record_invariance_and_unknown_directory_fail_closed`:
+     all 15 parameterized route entries (covering every named REQ-003 route, all
+     6 moved `server_transport` smoke files, and all 3 declared shared fixtures)
+     produce byte-identical effective obligations (`jobs` full `effective_spec()`,
+     `full_gate`, `bifrost_only`, `accounted_empty`, `changed_packages`,
+     `rust_packages`, `lanes`, `targets`, `features`, `filters`, and workflow
+     `matrices`) across distinct candidate SHAs when perturbed with 20 neutral
+     additions, non-existent deleted paths, rename pairs, prose, skill
+     instructions, unowned references, and agent metadata; all 12 unknown files
+     under `changes/`, `architecture/`, `.agents/skills/`, and `skills/`
+     (including `changes/unknown.sh`, `architecture/unknown.sh`,
+     `architecture/bifrost-design.md.sh`, `.agents/skills/wyrd-advise/unknown.sh`,
+     `.agents/skills/wyrd-advise/references/unknown.py`, and `skills/unknown.md`)
+     fail closed to the full 17-job PR gate with all SDKs and images.
 3. **REQ-001, REQ-002, REQ-003, REQ-005 — Verified `base..merge` PR diff activation.**
    Switch [detect-changes.sh](../../../../.github/scripts/detect-changes.sh)
    from `"$resolved_base" "$resolved_head"` to `"$resolved_base" "$checkout_head"`
@@ -98,9 +134,42 @@ selection.
    evidence-only push still checks the cumulative product diff, and push
    `before..head`, zero-base inventory, independent PR concurrency, nightly
    `--gate` and shallow single-commit checkouts remain intact.
+   - *Evidence (`29ff968a1b` + working tree):* Switched `.github/scripts/detect-changes.sh`
+     PR diff to `git diff --no-renames --name-only "$resolved_base" "$checkout_head"`.
+     Extended Scenario 5 in `.github/scripts/tests/test-detect-changes.sh`
+     (105/105 passed) with real Git history proving: (1) `identity_ui_e2e.rs` +
+     `changes/active/example/review.md` merged onto trunk with an unrelated
+     `Cargo.lock` edit excludes `Cargo.lock` (`full_gate=false`) while retaining
+     `ci (checks)`, `ci (rust:families)`, `ci (rust:journeys)` (both
+     `test:board:ui` and `test:identity:ui` with `WYRD_UI_BOARD_SUITE=providers`),
+     Debian amd64/arm64, and Rocky bundle + image; (2) a merge-only edit to
+     `docs/src/index.mdx` is retained without pulling in trunk-only `Cargo.lock`;
+     (3) pure `git mv` into `changes/` and out of `changes/` report both old and
+     new paths (`--no-renames`) and retain `docs` obligations; (4) a later
+     evidence-only push (`changes/active/example/evidence.md`) merged onto newer
+     trunk preserves the exact cumulative `identity_ui_e2e.rs` plan; and
+     (5) push `before..head`, zero-base inventory, PR concurrency, nightly
+     `--gate`, `verify-checkout.sh` ownership checks, and all 8 ordered-parent
+     candidate mismatch rejections remain intact.
 4. **REQ-005 — Verification and documentation handoff.**
    Pass `mise run check:ci-selection` in normal, simulated PR CI and shallow
    single-commit checkout environments. Update
    [What CI selects](../../../../TESTING.md#what-ci-selects) for `base..merge`
    and positive-first neutral exclusion. Record PR CI results cleanly for
    handoff to integrated change acceptance (`$wyrd-change-review`).
+   - *Evidence (`29ff968a1b` + working tree):* Updated `TESTING.md`
+     `#what-ci-selects` for verified `base..merge` PR diffing and
+     positive-ownership-first neutral exclusion. Verified on final tree:
+     - `mise exec -- git diff --check`: exit 0
+     - `mise run check:ci-selection` (normal shell): exit 0, 56.6s
+       (`test_select_ci.py` 6/6, `test-detect-changes.sh` 105/105,
+       `test-family-runner.sh` 14/14, `test-rust-disk.py` PASS,
+       `test-verify-required-jobs.sh` 18/18, `test_ci_report.py` 18/18,
+       `test_ci_cases.py` 15/15)
+     - `GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git rev-parse HEAD)" GITHUB_RUN_ID=99999 GITHUB_RUN_ATTEMPT=1 mise run check:ci-selection`: exit 0, 46.0s
+     - Genuine shallow single-commit checkout (`git clone --depth 1 --no-local`,
+       verified `git rev-list --count HEAD == 1` and absent `78cce543a^1` /
+       `17a1551a5^1`): `mise run check:ci-selection` exit 0, 51.4s
+     - **Open pre-merge / live CI gate:** Live PR CI execution on the published
+       PR and integrated change acceptance (`$wyrd-change-review` including
+       scoped/full workflow comparison and recovery `ci_cases.py` reconciliation).

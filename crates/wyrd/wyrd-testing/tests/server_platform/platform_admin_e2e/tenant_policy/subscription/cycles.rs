@@ -600,6 +600,32 @@ async fn a_backdated_quote_paid_late_keeps_the_excess_before_it_starts() {
     assert!(about(usage.remaining_bytes, 73 * GIB / 2), "{usage:?}");
 }
 
+/// An upgrade the authority took a payment for after its deadline is refused,
+/// because it would cover usage from before that payment: the workspace keeps
+/// its terms, and the change waits for the authority to correct its record.
+///
+/// # Panics
+/// Panics when the late payment is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_paid_after_its_deadline_is_never_applied() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let admin = user(&srv, "late-payer", &["admin"]).await;
+    let quoted = subscribe(&srv, &simulator, &admin, "individual").await;
+    let operation = started(change(&srv, &admin, &quoted, "team").await);
+    let before = status(&srv, &admin).await;
+    let pending = before.pending.as_ref().expect("reserved");
+    let deadline = pending.quote.expires_at.expect("an upgrade expires");
+
+    simulator.set_now(deadline + TimeDelta::seconds(1));
+    simulator.confirm(operation);
+    let base = srv.base_url().expect("bound");
+    let answered = simulator.notify(base, operation).await.expect("answers");
+    assert_eq!(answered, StatusCode::SERVICE_UNAVAILABLE);
+    let after = status(&srv, &admin).await;
+    assert_eq!((after.term, after.pending), (before.term, before.pending));
+}
+
 /// An upgrade's price holds only as long as its quote. Left unpaid past that, it
 /// can never be paid: the page takes nothing, the authority refuses the
 /// operation, and the workspace, still on its plan, must accept a new quote,
@@ -828,7 +854,8 @@ async fn a_reversed_shortfall_is_credited_to_the_invoice_that_added_it() {
     );
     let second = second.invoice.expect("issued").invoice_id;
 
-    simulator.set_now(paid_at);
+    let pending = status(&srv, &admin).await.pending.expect("reserved");
+    simulator.set_now(pending.quote.quoted_at);
     simulator.confirm(upgrade);
     simulator.set_now(Utc::now().trunc_subsecs(6));
     let credited =

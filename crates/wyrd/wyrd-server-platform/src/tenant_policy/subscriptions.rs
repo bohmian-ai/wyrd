@@ -196,15 +196,17 @@ impl Subscriptions {
     }
 
     /// Calls the authority about one operation and returns its canonical
-    /// record, checked against the terms Wyrd pinned.
+    /// record, checked against the terms Wyrd pinned. An upgrade paid after its
+    /// deadline, where it starts, would cover usage from before the payment, so
+    /// that record breaks the terms too.
     ///
     /// `submit` carries the terms to charge; without it the record is read.
     /// Callers hold no open transaction.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the authority cannot be reached,
-    /// refuses the call, or answers with a record that is not this
-    /// operation's, which is never applied.
+    /// refuses the call, or answers with a record that breaks this
+    /// operation's terms, which is never applied.
     async fn canonical(
         &self,
         row: &SubscriptionOperationRow,
@@ -212,11 +214,16 @@ impl Subscriptions {
     ) -> Result<AuthorityOperation, WyrdError> {
         let path = format!("/v1/subscription-operations/{}", row.operation_id);
         let record: AuthorityOperation = self.call(&path, submit).await?;
-        if record.operation_id.as_uuid() != row.operation_id
+        let terms = row.quoted();
+        let late = terms.change == SubscriptionChange::Upgrade
+            && matches!(record.outcome, AuthorityOutcome::Confirmed { confirmed_at }
+                if terms.expires_at.is_some_and(|deadline| confirmed_at > deadline));
+        if late
+            || record.operation_id.as_uuid() != row.operation_id
             || record.tenant_id.as_uuid() != row.data_tenant_id
             || record.catalog_revision != row.catalog_revision
             || record.plan != row.plan.0
-            || record.amount_due != row.quoted().amount_due
+            || record.amount_due != terms.amount_due
         {
             tracing::error!(
                 operation_id = %row.operation_id,

@@ -7,9 +7,7 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_dev_fixtures::statements::StatementCapture;
-    use wyrd_spec::subscription::{
-        CycleDelinquency, DelinquencyStage, SubscriptionChange, SubscriptionPlan, SubscriptionQuote,
-    };
+    use wyrd_spec::subscription::{CycleDelinquency, DelinquencyStage, SubscriptionPlan};
     use wyrd_sql::queries::subscriptions::{
         Decision, Payment, Quote, Reservation, Settlement, close, confirm, cycles, delinquent,
         invoiced, operation, reserve, schedule, start_quote, status, undo,
@@ -337,69 +335,6 @@ mod pg_tests {
         assert_eq!(now_free.anchor_at, paid.ends_at, "its own anniversary");
         assert_eq!(now_free.latest().expect("terms").plan, free);
         assert_eq!(now_free.scheduled, None);
-    }
-
-    /// An upgrade starts at its quote's deadline however early it was paid. One
-    /// the authority wrongly took later starts at that payment instead, still in
-    /// the cycle it was priced for, and so never covers usage from before it.
-    ///
-    /// # Panics
-    /// Panics when the fixture fails or an upgrade starts at another instant.
-    #[tokio::test]
-    async fn an_upgrade_starts_at_its_deadline_and_never_before_its_payment() {
-        let fixture = PgFixture::start().await.expect("fixture starts");
-        let tenant = fixture.data_tenant_id();
-        let operator = fixture.operator_pool();
-        let (individual, team) = (plan("individual", "15"), plan("team", "49"));
-        let anchor = (Utc::now() - TimeDelta::days(10)).trunc_subsecs(6);
-        let deadline = anchor + TimeDelta::days(5);
-        let settlement = Settlement {
-            provider_reference: "p1",
-            version: 1,
-        };
-        let hour = TimeDelta::hours(1);
-        // The payment, and the start it buys; `None` for the cycle's last instant.
-        for (paid_at, starts) in [
-            (deadline - hour, Some(deadline)),
-            (deadline + hour, Some(deadline + hour)),
-            (deadline + TimeDelta::days(60), None),
-        ] {
-            // Rolled back each time, so every payment meets the same cycle.
-            let mut conn = operator.begin_platform_audited().await.expect("operator");
-            let upgrade = SubscriptionQuote {
-                change: SubscriptionChange::Upgrade,
-                expires_at: Some(deadline),
-                ..start_quote(&team, anchor)
-            };
-            let first = (&individual, start_quote(&individual, anchor), anchor);
-            for (plan, terms, paid_at) in [first, (&team, upgrade, paid_at)] {
-                let policy = tenant_policy(&mut conn, tenant).await.expect("reads");
-                let quote = Quote {
-                    request_id: Uuid::now_v7(),
-                    principal: Uuid::now_v7(),
-                    expected_revision: policy.expect("policy exists").revision,
-                    catalog_revision: "r1",
-                    plan_name: &plan.name,
-                    quoted_at: anchor,
-                };
-                let Reservation::Pending(reserved) =
-                    reserve(&mut conn, tenant, quote, |_| Decision::Pay(plan, terms))
-                        .await
-                        .expect("reserves")
-                else {
-                    panic!("the quote is reserved");
-                };
-                let id = reserved.operation_id;
-                let paid = confirm(&mut conn, tenant, id, settlement, &payment(paid_at)).await;
-                assert!(paid.expect("confirms"));
-            }
-            let found = cycles(&mut conn, tenant, anchor).await.expect("cycles");
-            let cycle = found.last().expect("the paid cycle");
-            let last = cycle.ends_at - TimeDelta::microseconds(1);
-            let upgraded = cycle.latest().expect("terms");
-            assert_eq!(upgraded.plan, team);
-            assert_eq!(upgraded.effective_at, starts.unwrap_or(last), "{paid_at}");
-        }
     }
 
     /// A closed workspace's new subscription ends its unpaid renewal when it was

@@ -33,16 +33,30 @@ its owner to the consumer. Identify the regression each scenario catches
 and the existing evidence or missing proof at that boundary. Check
 [test design](../../../TESTING.md#writing-a-test) and
 [verification scope](../../../TESTING.md#which-lane-do-i-run).
-Use a shared proof once and keep distinct triggers, failure cases and
-environments visible. Preserve required journeys. For documentation and
-structural outcomes, inspect the delivered artifact. Leave executable tests,
-private mechanics and run evidence to the writer.
+Distinguish the smallest local checks needed before handoff from evidence
+supplied by selected CI jobs or integrated verification. Test shared
+behavior once at its owner and cover each caller's distinct risk at the
+cheapest tier that can catch it. For documentation and structural changes,
+inspect the delivered artifact.
+
+For CI, build or fixture changes, test selection, setup and failure handling
+directly. Use a focused real consumer to verify changed wiring or artifacts.
+Changing a shared prerequisite alone does not justify running every
+downstream journey locally. For each broad local lane, name the mandatory
+gate or the specific failure a narrower check would miss.
+
+Reuse equivalent passing evidence across tasks and reviews. Count cases
+actually covered by an aggregate once. After repairs, run only missing
+or invalidated checks. Preserve required journeys, negative cases, distinct
+environments and all mandatory gates. Leave implementation and execution
+scheduling to the writer.
 
 ## Hand off
 
 Complete the [independent comprehension pass](../../../changes/spec-driven-development.md#independent-comprehension-pass)
-on the spec and tasks together. Resolve coverage gaps, unnecessary work and
-duplicate checks. Report task paths, dependency order, proof and limitations.
+on the spec and tasks together. Ask which local runs can be narrowed or
+covered by existing evidence. Resolve gaps and remove redundant runs.
+Report task paths, dependency order, proof and limitations.
 Return `TASKS_PROPOSED`, `PLAN_BLOCKED` or `SPEC_REVISION_REQUIRED`.
 
 Hand the packet and explicit limits to [delivery](../wyrd-deliver/SKILL.md)

@@ -9,6 +9,7 @@ mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::Permission;
+    use wyrd_sql::TenantConn;
     use wyrd_sql::queries::auth::{SubjectColumns, insert_local_user, insert_verified_contact};
     use wyrd_sql::queries::platform::provisioning::set_tenant_suspended;
     use wyrd_sql::queries::platform::tenant_resolver::tenant_admits_credentials;
@@ -32,6 +33,41 @@ mod pg_tests {
             $conn.commit().await.expect("commits");
             outcome
         }};
+    }
+
+    /// Keeps `tenant`'s latest decision and starts its removal, as one pass does.
+    ///
+    /// # Panics
+    /// Panics when it has no deletion or a statement fails.
+    async fn begin(fixture: &PgFixture, tenant: DataTenantId) -> RemovalStart {
+        let revision = read(fixture, tenant).await.0.revision;
+        deletions::journaled(fixture.operator_pool(), tenant, revision)
+            .await
+            .expect("records");
+        decide!(fixture, |c| deletions::start_removal(
+            &mut c, tenant, revision
+        ))
+    }
+
+    /// Whether any session of the database waits for a lock, asked in `conn`'s
+    /// transaction.
+    ///
+    /// # Panics
+    /// Panics when a read fails.
+    async fn somebody_waits(conn: &mut TenantConn<'_>) -> bool {
+        // The activity view is otherwise frozen for a transaction.
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("snapshot clears");
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND cardinality(pg_blocking_pids(pid)) > 0)",
+        )
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("activity reads")
     }
 
     /// Runs one fixture statement over `tenant` as the operator.
@@ -233,7 +269,7 @@ mod pg_tests {
             &mut c, tenant, hold, by, "dispute"
         )));
         request_named(&fixture, tenant, Some(WINDOW)).await;
-        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        let start = begin(&fixture, tenant).await;
         assert_eq!(start, RemovalStart::NotDue, "recovery is still open");
 
         end_recovery(&fixture, tenant).await;
@@ -249,7 +285,7 @@ mod pg_tests {
                             (statement_timestamp() - interval '10 days')) AS cycles (at)",
         )
         .await;
-        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        let start = begin(&fixture, tenant).await;
         assert_eq!(
             start,
             RemovalStart::Blocked(vec!["hold".into(), "subscription".into(), "payment".into()])
@@ -271,7 +307,7 @@ mod pg_tests {
               WHERE data_tenant_id = $1",
         )
         .await;
-        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        let start = begin(&fixture, tenant).await;
         assert!(matches!(start, RemovalStart::Started(_)), "{start:?}");
         assert!(
             !decide!(fixture, |c| deletions::place_hold(
@@ -400,7 +436,7 @@ mod pg_tests {
             ))
             .is_none()
         );
-        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        let start = begin(&fixture, tenant).await;
         assert_eq!(start, RemovalStart::NotDue, "accepted writes land first");
         assert!(!decide!(fixture, |c| deletions::finish_removal(
             &mut c, tenant, None
@@ -415,7 +451,7 @@ mod pg_tests {
         let another = "UPDATE wyrd.subscription_cycles SET due_at = statement_timestamp()
             WHERE data_tenant_id = $1 AND delinquency IS NULL";
         run(&fixture, tenant, another).await;
-        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        let start = begin(&fixture, tenant).await;
         assert_eq!(start, RemovalStart::Blocked(vec!["payment".into()]));
         run(&fixture, tenant, settled).await;
         for (reason, cleared) in [
@@ -435,7 +471,7 @@ mod pg_tests {
             ),
         ] {
             run(&fixture, tenant, reason).await;
-            let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+            let start = begin(&fixture, tenant).await;
             let RemovalStart::Withdrawn(row) = start else {
                 panic!("the workspace paid: {start:?}");
             };
@@ -445,7 +481,7 @@ mod pg_tests {
             request_named(&fixture, tenant, None).await;
             run(&fixture, tenant, accepted).await;
         }
-        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        let start = begin(&fixture, tenant).await;
         assert!(matches!(start, RemovalStart::Started(_)), "{start:?}");
         assert_eq!(admission(&fixture, tenant).await.0, "deleting");
 
@@ -573,10 +609,7 @@ mod pg_tests {
         assert_eq!(known.expect("a decision").holds, released.holds);
         end_recovery(&older, tenant).await;
         assert!(
-            matches!(
-                decide!(older, |c| deletions::start_removal(&mut c, tenant)),
-                RemovalStart::Started(_)
-            ),
+            matches!(begin(&older, tenant).await, RemovalStart::Started(_)),
             "nothing holds it any longer"
         );
 
@@ -605,6 +638,103 @@ mod pg_tests {
             Reapplied::Nothing,
             "a database from before the workspace has nothing to fence"
         );
+    }
+
+    /// A hold placed while an approved erasure starts never deadlocks with it,
+    /// whether the erasure would remove a suspended workspace or be withdrawn
+    /// from one that paid. The hold wins, and the start that waited for it does
+    /// nothing on the decision it was claimed for, even once the new one is kept.
+    /// Nor does a start on the new decision before it is kept.
+    /// The next start sees both the hold and the payment.
+    ///
+    /// # Panics
+    /// Panics when either transaction fails or the erasure acts on the old
+    /// decision.
+    #[tokio::test]
+    async fn a_hold_and_a_starting_erasure_take_turns() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let operator = fixture.operator_pool();
+        for (slug, status, paid) in [("removed", "suspended", false), ("paid", "active", true)] {
+            let tenant = populated(&fixture, slug).await;
+            sqlx::query("UPDATE platform.tenants SET status = $2 WHERE data_tenant_id = $1")
+                .bind(tenant.as_uuid())
+                .bind(status)
+                .execute(operator.pool())
+                .await
+                .expect("status set");
+            run(
+                &fixture,
+                tenant,
+                "INSERT INTO wyrd.subscription_cycles
+                        (data_tenant_id, starts_at, ends_at, anchor_at, segments, delinquency)
+                 SELECT $1, at, at + interval '30 days', at,
+                        '[{\"plan\": {\"pricing\": {\"base_fee\": \"15\"}}}]',
+                        '{\"stage\": \"review\", \"ended\": null}'
+                   FROM (SELECT statement_timestamp() - interval '130 days' AS at) cycle",
+            )
+            .await;
+            request_named(&fixture, tenant, None).await;
+            run(
+                &fixture,
+                tenant,
+                "UPDATE platform.workspace_deletions
+                    SET requested_at = requested_at - interval '1 hour'
+                  WHERE data_tenant_id = $1",
+            )
+            .await;
+            if paid {
+                run(
+                    &fixture,
+                    tenant,
+                    "UPDATE wyrd.subscription_cycles
+                        SET delinquency = jsonb_set(delinquency, '{ended}', '{}')
+                      WHERE data_tenant_id = $1",
+                )
+                .await;
+            }
+            let claimed = read(&fixture, tenant).await.0.revision;
+
+            // The hold has taken its first lock, and not yet the deletion's.
+            let mut holding = operator.begin_platform_audited().await.expect("operator");
+            sqlx::query(
+                "SELECT 1 FROM platform.tenants WHERE data_tenant_id = $1 FOR NO KEY UPDATE",
+            )
+            .bind(tenant.as_uuid())
+            .execute(&mut **holding.transaction())
+            .await
+            .expect("locks");
+            let hold = Uuid::now_v7();
+            let (start, ()) = tokio::join!(begin(&fixture, tenant), async {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !somebody_waits(&mut holding).await {
+                    assert!(std::time::Instant::now() < deadline, "nothing waits");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let placed = deletions::place_hold(&mut holding, tenant, hold, hold, "dispute");
+                assert!(placed.await.expect("places"));
+                holding.commit().await.expect("commits");
+            });
+            assert_eq!(start, RemovalStart::NotDue, "{slug}");
+
+            let revision = read(&fixture, tenant).await.0.revision;
+            let unkept = decide!(fixture, |c| deletions::start_removal(
+                &mut c, tenant, revision
+            ));
+            assert_eq!(unkept, RemovalStart::NotDue, "{slug}");
+            deletions::journaled(operator, tenant, revision)
+                .await
+                .expect("records");
+            let stale = decide!(fixture, |c| deletions::start_removal(
+                &mut c, tenant, claimed
+            ));
+            assert_eq!(stale, RemovalStart::NotDue, "{slug}");
+            let next = begin(&fixture, tenant).await;
+            if paid {
+                assert!(matches!(next, RemovalStart::Withdrawn(_)), "{next:?}");
+            } else {
+                assert_eq!(next, RemovalStart::Blocked(vec!["hold".into()]));
+            }
+        }
     }
 
     /// A hold being released while the workspace's first deletion is requested
@@ -655,20 +785,7 @@ mod pg_tests {
                 // The release commits once the request waits for it, or went by.
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 while !requested.get() {
-                    // The activity view is otherwise frozen for a transaction.
-                    sqlx::query("SELECT pg_stat_clear_snapshot()")
-                        .execute(&mut **release.transaction())
-                        .await
-                        .expect("snapshot clears");
-                    let waiting: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                          WHERE datname = current_database()
-                            AND cardinality(pg_blocking_pids(pid)) > 0)",
-                    )
-                    .fetch_one(&mut **release.transaction())
-                    .await
-                    .expect("activity reads");
-                    if waiting {
+                    if somebody_waits(&mut release).await {
                         break;
                     }
                     assert!(std::time::Instant::now() < deadline, "the request hangs");
@@ -692,7 +809,7 @@ mod pg_tests {
         assert_eq!(held.expect("holds read"), [], "the release was lost");
         end_recovery(&older, tenant).await;
         assert!(matches!(
-            decide!(older, |c| deletions::start_removal(&mut c, tenant)),
+            begin(&older, tenant).await,
             RemovalStart::Started(_)
         ));
     }

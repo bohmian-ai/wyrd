@@ -1423,6 +1423,97 @@ async fn only_a_recorded_decision_is_confirmed_and_survives_a_restore() {
     serving.shutdown().await.expect("server stops");
 }
 
+/// A hold released while a removal is about to start, when the journal cannot
+/// take the release, removes nothing: a restore could bring the hold back after
+/// its data was gone. Once the journal is back, the release is recorded and the
+/// removal goes on.
+///
+/// # Panics
+/// Panics when data goes before the release is recorded, or stays after it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrecorded_release_lets_nothing_be_removed() {
+    let journal = tempfile::tempdir().expect("journal directory");
+    let srv = journaling(journal.path())
+        .start_bound()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let id = srv.data_tenant_id();
+    let subject = populate(&srv, id, FIXTURE).await;
+    let hold = format!("/platform/tenants/{id}/holds/{}", Uuid::now_v7());
+    let dispute = Some(json!({ "reason": "payment dispute" }));
+    let request = platform_request(Method::PUT, &hold, &session, dispute);
+    let placed = srv.oneshot(request).await.expect("route responds");
+    assert_eq!(placed.status(), StatusCode::NO_CONTENT);
+    schedule(&srv, &subject).await;
+    end_recovery(&srv, id).await;
+
+    // Stops the pass after it checked the journal and before it reads the holds.
+    let pool = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    let mut paused = pool.begin().await.expect("transaction opens");
+    sqlx::query("SELECT 1 FROM wyrd.tenant_policies WHERE data_tenant_id = $1 FOR UPDATE")
+        .bind(id.as_uuid())
+        .execute(&mut *paused)
+        .await
+        .expect("the policy locks");
+    run(
+        &srv,
+        id,
+        "UPDATE platform.workspace_deletions
+            SET next_attempt_at = statement_timestamp() WHERE data_tenant_id = $1",
+    )
+    .await;
+    let state = srv.state().platform_state();
+    let released = async {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND query LIKE '%wyrd.tenant_policies%FOR UPDATE%'
+                    AND cardinality(pg_blocking_pids(pid)) > 0)",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("activity reads");
+            if waiting {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no pass waits");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        break_journal(journal.path());
+        let (status, body) = platform(&srv, &session, Method::DELETE, &hold, None).await;
+        assert_eq!(
+            (status, &body["details"]["reason"]),
+            (StatusCode::SERVICE_UNAVAILABLE, &json!("not_recorded")),
+            "{body}"
+        );
+        paused.commit().await.expect("the pass goes on");
+    };
+    let (pass, ()) = tokio::join!(state.deletions.pass(state), released);
+    pass.expect("the pass runs");
+    let (row, _) = wyrd_sql::queries::workspace_deletions::deletion(&srv.operator_pool(), id)
+        .await
+        .expect("the deletion reads")
+        .expect("a deletion exists");
+    assert_eq!(row.removing_at, None, "nothing irreversible began");
+    let tables = tables_with_rows(&srv, id).await;
+    assert!(
+        tables
+            .iter()
+            .any(|table| table == "wyrd.auth_role_bindings"),
+        "{tables:?}"
+    );
+
+    mend(journal.path());
+    passed(&srv, &session, id, |seen| {
+        seen["deletion"]["removing_at"] != Value::Null
+    })
+    .await;
+    srv.shutdown().await.expect("server stops");
+}
+
 /// A checkout opened before a deletion and paid only after the deletion was
 /// undone buys its period and does not renew. A plan the administrator then
 /// chooses does.

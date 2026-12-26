@@ -457,7 +457,7 @@ impl WorkspaceDeletions {
                     .begin_platform_audited()
                     .await
                     .map_err(unavailable)?;
-                let start = deletions::start_removal(&mut conn, tenant)
+                let start = deletions::start_removal(&mut conn, tenant, claimed.revision)
                     .await
                     .map_err(unavailable)?;
                 if matches!(start, RemovalStart::Started(_)) {

@@ -794,7 +794,8 @@ pub enum RemovalStart {
     /// The workspace paid, so the operator's approval no longer holds. It is out
     /// of deletion again; a review still in force keeps it shut.
     Withdrawn(Box<WorkspaceDeletionRow>),
-    /// It is not due, or was undone.
+    /// It is not due, was undone, or was decided anew since it was claimed; the
+    /// new decision is due on its own.
     NotDue,
 }
 
@@ -803,30 +804,38 @@ pub enum RemovalStart {
 /// removes more before it commits, so a deletion is `removing` only once data
 /// is gone; interrupted before, it is `pending` and is checked again.
 ///
+/// `claimed` is the revision the caller claimed and kept outside the database.
+/// Any other one, or one not kept yet, is not acted on: a restore could
+/// otherwise lose the decision that let the data go, such as a released hold.
+///
 /// Holds, the subscription and outstanding payment are read under the
 /// deletion's lock, which a hold, an undo and another replica also take, so
 /// exactly one of them wins. An approval the workspace paid away is withdrawn
 /// rather than left waiting, and a new one is needed to erase it. Free cycles
-/// stop being renewed. A deletion
-/// without a recovery window waits until writes accepted before the fence have
-/// reached their tables, which Scribe seals within ten minutes.
+/// stop being renewed. A deletion without a recovery window waits until writes
+/// accepted before the fence have reached their tables, which Scribe seals
+/// within ten minutes.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement.
 pub async fn start_removal(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
+    claimed: i64,
 ) -> Result<RemovalStart, Error> {
     // Keeps a payment from settling between the check and the commit.
     lock_billing(conn, tenant).await?;
+    lock_workspace(conn, tenant).await?;
     let due: Option<DeletionOrigin> = sqlx::query_scalar(
         "SELECT origin FROM platform.workspace_deletions
           WHERE data_tenant_id = $1 AND state = 'pending'
+            AND revision = $2 AND journaled_revision = $2
             AND COALESCE(recover_until, requested_at + interval '15 minutes')
                 <= statement_timestamp()
             FOR UPDATE",
     )
     .bind(tenant.as_uuid())
+    .bind(claimed)
     .fetch_optional(&mut **conn.transaction())
     .await?;
     let Some(origin) = due else {

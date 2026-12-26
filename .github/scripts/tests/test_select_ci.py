@@ -1147,6 +1147,109 @@ def test_parameterized_neutral_record_invariance_and_unknown_directory_fail_clos
         assert_full_gate_with_sdks_and_images(bad_plan, bad_path)
 
 
+def test_exact_path_preservation_and_control_character_fail_closed(repo: LoadedRepo) -> None:
+    """Exact Git paths (trailing spaces, whitespace-only, UTF-8, control chars, non-UTF-8) stay sound."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+
+        # NUL-delimited reading preserves trailing spaces, whitespace-only names, UTF-8,
+        # embedded newlines, and non-UTF-8 bytes verbatim.
+        nul_file = tmp_path / "changed.nul"
+        nul_file.write_bytes(
+            b"changes/active/x/review.md \0"
+            b"   \0"
+            + "changes/active/café/review.md".encode("utf-8")
+            + b"\0"
+            b"changes/active/x/review.md\n\0"
+            b"evil\nfull_gate=false\0"
+            b"changes/active/\xff/review.md\0"
+        )
+        parsed_nul = select_ci.read_changed_paths(str(nul_file), nul_delimited=True)
+        assert parsed_nul == [
+            "changes/active/x/review.md ",
+            "   ",
+            "changes/active/café/review.md",
+            "changes/active/x/review.md\n",
+            "evil\nfull_gate=false",
+            b"changes/active/\xff/review.md".decode("utf-8", errors="surrogateescape"),
+        ], parsed_nul
+
+        # Newline-delimited fixtures preserve trailing spaces and whitespace-only lines
+        # while dropping only truly empty lines.
+        nl_file = tmp_path / "changed.txt"
+        nl_file.write_bytes(b"changes/active/x/review.md \n   \n\nchanges/active/caf\xc3\xa9/review.md\r\n")
+        parsed_nl = select_ci.read_changed_paths(str(nl_file), nul_delimited=False)
+        assert parsed_nl == [
+            "changes/active/x/review.md ",
+            "   ",
+            "changes/active/café/review.md",
+        ], parsed_nl
+
+        # Empty file yields empty list.
+        empty_file = tmp_path / "empty"
+        empty_file.write_bytes(b"")
+        assert select_ci.read_changed_paths(str(empty_file), nul_delimited=True) == []
+        assert select_ci.read_changed_paths(str(empty_file), nul_delimited=False) == []
+
+        # Exact UTF-8 neutral record stays neutral (accounted empty).
+        _, _, utf8_plan, utf8_matrices = plan_for(repo, ["changes/active/café/review.md"])
+        assert utf8_plan.full_gate is False
+        assert utf8_plan.accounted_empty is True
+        assert utf8_plan.jobs == ()
+        assert all(v == [] for v in utf8_matrices.values())
+
+        # Trailing space, whitespace-only, embedded newline, and non-UTF-8 bytes each fail closed.
+        for label, bad_path in (
+            ("trailing space on neutral extension", "changes/active/x/review.md "),
+            ("whitespace-only filename", "   "),
+            ("trailing newline on neutral extension", "changes/active/x/review.md\n"),
+            ("embedded newline output-injection attempt", "evil\nfull_gate=false"),
+            ("non-UTF-8 path bytes", b"changes/active/\xff/review.md".decode("utf-8", errors="surrogateescape")),
+        ):
+            _, _, bad_plan, _ = plan_for(repo, [bad_path])
+            assert_full_gate_with_sdks_and_images(bad_plan, label)
+
+        # CLI end-to-end with --null ensures newline filename cannot inject GITHUB_OUTPUT lines.
+        inject_nul = tmp_path / "inject.nul"
+        inject_nul.write_bytes(b"evil\nfull_gate=false\0")
+        out_file = tmp_path / "gh_output.txt"
+        sum_file = tmp_path / "gh_summary.md"
+        meta_file = tmp_path / "meta.json"
+        meta_file.write_text(json.dumps(repo.metadata), encoding="utf-8")
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GITHUB_", "WYRD_"))
+        }
+        env.update(
+            {
+                "WYRD_CARGO_METADATA": str(meta_file),
+                "WYRD_EVENT_NAME": "pull_request",
+                "WYRD_CHANGE_BASE": CANDIDATE["base_sha"],
+                "WYRD_CHANGE_HEAD": CANDIDATE["head_sha"],
+                "WYRD_TESTED_SHA": CANDIDATE["tested_sha"],
+                "GITHUB_OUTPUT": str(out_file),
+                "GITHUB_STEP_SUMMARY": str(sum_file),
+                "GITHUB_RUN_ID": "404",
+                "GITHUB_RUN_ATTEMPT": "1",
+            }
+        )
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "select-ci.py"), "--null", str(inject_nul)],
+            cwd=repo.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out_lines = out_file.read_text(encoding="utf-8").splitlines()
+        assert "any=true" in out_lines, out_lines
+        assert "full_gate=true" in out_lines, out_lines
+        assert "full_gate=false" not in out_lines, out_lines
+        assert any(line.startswith("full_gate_reason=") and "\\n" in line for line in out_lines), out_lines
+
+
 if __name__ == "__main__":
     loaded = load_repo()
     tests: dict[str, Callable[[LoadedRepo], None]] = {

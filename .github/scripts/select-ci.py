@@ -636,6 +636,11 @@ def select(
     product_paths: list[str] = []
 
     for path in paths:
+        if not path or _has_unsafe_path_chars(path):
+            sel.full_gate(f"unsafe changed path {_display_path(path)}")
+            product_paths.append(path)
+            continue
+
         if UI.match(path):
             pkg_dir, package = None, None
         else:
@@ -2096,11 +2101,68 @@ def build_plan(
     return plan, matrices
 
 
+def _has_unsafe_path_chars(path: str) -> bool:
+    """Return True if `path` contains ASCII control characters or surrogate-escaped non-UTF-8 bytes."""
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or 0xDC80 <= ord(ch) <= 0xDCFF
+        for ch in path
+    )
+
+
+def _display_path(path: str) -> str:
+    """Format a changed path safely for single-line logs, reasons, and summaries."""
+    if not _has_unsafe_path_chars(path):
+        return path
+    parts: list[str] = []
+    for ch in path:
+        code = ord(ch)
+        if ch == "\n":
+            parts.append("\\n")
+        elif ch == "\r":
+            parts.append("\\r")
+        elif ch == "\t":
+            parts.append("\\t")
+        elif code < 32 or code == 127:
+            parts.append(f"\\x{code:02x}")
+        elif 0xDC80 <= code <= 0xDCFF:
+            parts.append(f"\\x{code - 0xDC00:02x}")
+        else:
+            parts.append(ch)
+    return "".join(parts)
+
+
+def _sanitize_output_value(value: str) -> str:
+    """Ensure a GitHub Actions single-line output value contains no CR/LF or surrogate bytes."""
+    return _display_path(str(value))
+
+
+def read_changed_paths(changed_file: str, *, nul_delimited: bool = False) -> list[str]:
+    """Read exact changed paths without stripping spaces or dropping whitespace-only filenames."""
+    raw = Path(changed_file).read_bytes()
+    if not raw:
+        return []
+    if nul_delimited:
+        entries = raw.split(b"\0")
+        if raw.endswith(b"\0"):
+            entries = entries[:-1]
+        return [entry.decode("utf-8", errors="surrogateescape") for entry in entries]
+    paths: list[str] = []
+    for line in raw.split(b"\n"):
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        if line == b"":
+            continue
+        paths.append(line.decode("utf-8", errors="surrogateescape"))
+    return paths
+
+
 def write_outputs(result):
     with open(
         os.environ.get("GITHUB_OUTPUT", "/dev/stdout"), "a", encoding="utf-8"
     ) as out:
-        out.writelines(f"{name}={value}\n" for name, value in result.items())
+        out.writelines(
+            f"{name}={_sanitize_output_value(value)}\n" for name, value in result.items()
+        )
 
 
 def main():
@@ -2110,11 +2172,15 @@ def main():
         capture_output=True,
         text=True,
     ).stdout.strip()
-    if sys.argv[1] == "--gate":
+    args = sys.argv[1:]
+    if args and args[0] == "--gate":
         write_outputs({"ci_jobs": json.dumps(gate_jobs(root), separators=(",", ":"))})
         return
-    with open(sys.argv[1], encoding="utf-8") as changed_files:
-        paths = [line.strip() for line in changed_files if line.strip()]
+    nul_delimited = False
+    if args and args[0] == "--null":
+        nul_delimited = True
+        args = args[1:]
+    paths = read_changed_paths(args[0], nul_delimited=nul_delimited)
     sel, outputs = select(paths, root)
 
     full_gate = bool(sel.full_gate_reason)
@@ -2194,17 +2260,21 @@ def main():
         f"- plan_attempt: {plan_attempt}",
         "",
         "Changed files:",
-        *(f"- {p}" for p in paths),
+        *(f"- {_display_path(p)}" for p in paths),
         "",
         "Selection:",
-        *(f"- {note}" for note in sel.notes),
+        *(f"- {_display_path(note)}" for note in sel.notes),
         "",
         f"Planned jobs ({len(plan.jobs)}, accounted_empty={str(plan.accounted_empty).lower()}, "
         f"digest={plan.plan_digest[:12]}):",
         *plan_lines,
         "",
         "Outputs:",
-        *(f"- {name}={value}" for name, value in result.items() if name != "ci_plan"),
+        *(
+            f"- {name}={_sanitize_output_value(value)}"
+            for name, value in result.items()
+            if name != "ci_plan"
+        ),
     ]
     print("\n".join(report))
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

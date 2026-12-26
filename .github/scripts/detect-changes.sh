@@ -30,6 +30,7 @@ trap cleanup EXIT
 
 # WYRD_CHANGED_FILES names a prepared file list so the self-tests can classify
 # fixed scenarios without constructing commits.
+select_args=()
 if [[ -n "${WYRD_CHANGED_FILES:-}" ]]; then
   changed_files="$WYRD_CHANGED_FILES"
   change_base="$base"
@@ -80,7 +81,9 @@ else
     tested_sha="$checkout_head"
     # Compare base to the verified merge commit so unrelated trunk edits are
     # excluded while merge-specific edits and both sides of renames remain.
-    git diff --no-renames --name-only "$resolved_base" "$checkout_head" > "$changed_files"
+    # -z emits exact, unquoted NUL-delimited paths (preserving UTF-8 and spaces).
+    git diff -z --no-renames --name-only "$resolved_base" "$checkout_head" > "$changed_files"
+    select_args=(--null)
   else
     if [[ -z "$event_name" ]]; then
       event_name="push"
@@ -90,13 +93,15 @@ else
     tested_sha="$resolved_head"
     if [[ "$base" =~ ^0+$ ]]; then
       change_base="$base"
-      git ls-tree -r --name-only "$resolved_head" > "$changed_files"
+      git ls-tree -r -z --name-only "$resolved_head" > "$changed_files"
+      select_args=(--null)
     else
       resolved_base="$(resolve_commit "base" "$base")"
       change_base="$resolved_base"
       # --no-renames lists both sides of a rename so the old path's owner is
-      # selected too.
-      git diff --no-renames --name-only "$resolved_base" "$resolved_head" > "$changed_files"
+      # selected too; -z preserves exact unquoted paths.
+      git diff -z --no-renames --name-only "$resolved_base" "$resolved_head" > "$changed_files"
+      select_args=(--null)
     fi
   fi
 fi
@@ -106,4 +111,4 @@ export WYRD_CHANGE_BASE="$change_base"
 export WYRD_CHANGE_HEAD="$change_head"
 export WYRD_TESTED_SHA="$tested_sha"
 
-python3 "$(dirname "${BASH_SOURCE[0]}")/select-ci.py" "$changed_files"
+python3 "$(dirname "${BASH_SOURCE[0]}")/select-ci.py" "${select_args[@]}" "$changed_files"

@@ -36,3 +36,37 @@ checks.
 1. **AC 1 (`REQ-005`, `REQ-002`):** Live fork-PR `GITHUB_TOKEN` (`actions: read`) lookup proof via an authorized normal fork PR workflow before relying on lookup enforcement (repository history has 0 fork PRs across 169 PRs).
 2. **AC 6 (`REQ-002`, `REQ-005`):** Live PR #294 CI run on the final revision comparing expanded job identities, candidate metadata, retained `ci-plan-attempt-*` artifacts, and final `ci complete` verdict to GitHub Actions records before merge and before starting `TASK-002`.
 3. **Merge requirements:** Green required checks and human approval on the final committed PR revision.
+
+## TASK-002 — Correct downstream consumer selection and explicit test routing
+
+- **Status:** `PASS` (Local — Codex `gpt-6.3-astra` medium, Round 4)
+- **Reviewed revision:** `1ef48b4047..651b78328c` (implementation `ac4ee178d0..651b78328c`, branch `feat/ci-selection-task-002`)
+
+### Covered obligations
+
+`REQ-003` (resolve shipped downstream consumers via `Workspace.closure()` before Bifrost shortcuts, isolate CLI dev-edge packaging to `shipped`, explicit reviewed ownership for named test-only and shared-fixture routes, combinations, fail-closed fallback on unclassified/ambiguous/deleted/unreadable inputs) and local `REQ-005` (bounded selector declaration validation against locked `cargo metadata`, `mise.toml`, and workflows; retired `wyrd-auth-check` removed from both identity sets; fast single-load in-process tests; `TESTING.md` updated; PR `base..head` diff preserved for `TASK-003`).
+
+### Verification evidence (`651b78328c`)
+
+- `mise exec -- git diff --check`: exit 0
+- `mise run check:ci-selection` (both normal shell and simulated PR CI environment `GITHUB_EVENT_NAME=pull_request`, 1m12s combined / ~36s each): exit 0
+  - `.github/scripts/tests/test_select_ci.py`: 4/4 passed (~3.1s)
+  - `.github/scripts/tests/test-detect-changes.sh`: 105 passed, 0 failed
+  - `scripts/test-family-runner.sh`: 14/14 passed
+  - `scripts/test-rust-disk.py`: PASS
+  - `.github/scripts/tests/test-verify-required-jobs.sh`: CLI usage + 18 passed
+  - `.github/scripts/tests/test_ci_report.py`: 18 passed
+  - `.github/scripts/tests/test_ci_cases.py`: 15 passed
+- `mise exec -- cargo nextest run --locked -p wyrd-testing --test server_platform -E 'test(/^identity_ui_e2e::launcher_tests::/)'`: PASS
+
+### Resolved findings (Codex `gpt-6.3-astra` medium Rounds 1 → 4)
+
+1. **Workspace ownership order (`select-ci.py`):** resolved `Workspace.owner_with_dir()` and checked unowned `PACKAGE_TREES` paths before `EXPLICIT_ROUTE_RULES` and `BIFROST_ONLY`, with regressions for overlapping package ownership on `pg_analytics.rs` and missing `wyrd-server-outbox` metadata.
+2. **Exact reviewed `server_transport` smoke paths (`select-ci.py`):** replaced recursive `path_pattern` regex with the six exact reviewed files verified on disk, with regression proving an unreviewed `pg_router_smoke/new_helper.rs` fails closed to full gate.
+3. **Declaration validation completeness (`select-ci.py`, `test_select_ci.py`):** validated Cargo target `required-features`, declared crate features (`bifrost-oracle/test-support`, etc.), gate shard member lanes (`py:test:testing`, etc.), and `lints-test.yml` `steps.filter.outputs.*` bindings with negative mutation proofs.
+4. **Independent default vs provider board suite assertions (`test_select_ci.py`):** verified `test:board:ui` (default suite, rejecting provider exports anywhere in the command body) and `test:identity:ui:suite` (`WYRD_UI_BOARD_SUITE=providers` bound directly to `board_ui_journey`), using `try/except/else` mutation proofs verified against bypassed assertions.
+
+### Open pre-merge / live CI gates (distinct from local `PASS`)
+
+1. Live PR CI run and platform execution evidence (Postgres, browser, storage emulator, Debian amd64/arm64 and Rocky bundle/image) on the published PR.
+2. Integrated scoped/full workflow comparison and recovery `ci_cases.py` reconciliation occur in `$wyrd-change-review` after `TASK-003` lands.

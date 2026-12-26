@@ -10782,7 +10782,49 @@ dependencies = [
 name = "vala-verify"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "vala-verify-agent",
+ "vala-verify-eval",
+ "vala-verify-history",
+ "workspace-hack",
+ "wyrd-runtime",
+ "wyrd-spec",
+]
+
+[[package]]
+name = "vala-verify-agent"
+version = "0.4.2"
+dependencies = [
+ "async-trait",
+ "metrics",
+ "serde",
+ "serde_json",
+ "tokio",
+ "vala-verify-eval",
+ "workspace-hack",
+ "wyrd-benchmark",
+ "wyrd-skald-agent",
+ "wyrd-skald-prompt",
+ "wyrd-skald-providers",
+ "wyrd-skald-runtime",
+ "wyrd-skald-spec",
+ "wyrd-skald-tool",
+ "wyrd-spec",
+]
+
+[[package]]
+name = "vala-verify-eval"
+version = "0.4.2"
+dependencies = [
  "async-trait",
  "chrono",
  "jsonpath-rust",
@@ -10797,16 +10839,15 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "vala-drift",
- "workspace-hack",
- "wyrd-benchmark",
  "wyrd-runtime",
- "wyrd-skald-agent",
- "wyrd-skald-prompt",
- "wyrd-skald-providers",
- "wyrd-skald-runtime",
- "wyrd-skald-spec",
- "wyrd-skald-tool",
+ "wyrd-spec",
+]
+
+[[package]]
+name = "vala-verify-history"
+version = "0.4.2"
+dependencies = [
+ "serde_json",
  "wyrd-spec",
 ]
 
@@ -13330,7 +13371,7 @@ dependencies = [
  "toml",
  "tracing",
  "vala-sql",
- "vala-verify",
+ "vala-verify-eval",
  "workspace-hack",
  "wyrd-auth-oidc",
  "wyrd-kms",
@@ -13419,7 +13460,7 @@ dependencies = [
  "utoipa",
  "utoipa-axum",
  "uuid",
- "vala-verify",
+ "vala-verify-eval",
  "workspace-hack",
  "wyrd-auth",
  "wyrd-auth-oidc",
@@ -13715,6 +13756,9 @@ dependencies = [
  "uuid",
  "vala-drift",
  "vala-verify",
+ "vala-verify-agent",
+ "vala-verify-eval",
+ "vala-verify-history",
  "wiremock",
  "workspace-hack",
  "wyrd-auth",
@@ -14080,6 +14124,8 @@ dependencies = [
  "uuid",
  "vala-sql",
  "vala-verify",
+ "vala-verify-agent",
+ "vala-verify-eval",
  "wiremock",
  "workspace-hack",
  "wyrd-auth",

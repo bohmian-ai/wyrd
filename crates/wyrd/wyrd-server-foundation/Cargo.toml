@@ -18,7 +18,7 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 vala-sql = { workspace = true }
-vala-verify = { workspace = true }
+vala-verify-eval = { workspace = true }
 wyrd-auth-oidc = { workspace = true }
 wyrd-kms = { workspace = true }
 wyrd-spec = { workspace = true }

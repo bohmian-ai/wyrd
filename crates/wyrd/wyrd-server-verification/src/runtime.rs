@@ -17,17 +17,22 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::{Id, JoinSet};
 use tokio_util::sync::CancellationToken;
+use vala_verify::SubmissionReservation;
+use wyrd_runtime::resources::WorkloadManager;
+use wyrd_spec::DataTenantId;
+use wyrd_spec::error::WyrdError;
 use wyrd_sql::queries::verifier_executions::VerifierExecutionQueue;
 
 use crate::domain_state::VerificationState;
 #[cfg(any(test, feature = "test-support"))]
 use wyrd_server_auth::operators::OperatorSecrets;
 use wyrd_server_foundation::EngineWorker;
-use wyrd_server_outbox::ScribeOutbox;
+use wyrd_server_outbox::{ResultRow, ScribeOutbox};
 
 use crate::cache::VerifierCardCache;
+use crate::control::service::{HostedEngine, ScribeRecording};
 use crate::hosted::blocks::HostedBlocks;
-use crate::submissions::{SubmissionOutbox, SubmissionSink};
+use crate::submissions::{Queued, QueuedInput, SubmissionOutbox, SubmissionQueue, SubmissionSink};
 
 use crate::authority::BackgroundAuthority;
 use crate::drift::DriftEngine;
@@ -44,15 +49,27 @@ use crate::runner::EngineScript;
 use crate::runner::VerifierRunner;
 use crate::scheduler::VerificationScheduler;
 
+/// Capacity for one queued execution: its queue slot and its input's Scribe
+/// slot, released when dropped unused.
+pub(crate) type SubmissionCapacity = SubmissionReservation<ScribeRecording, SubmissionQueue>;
+
+/// The one engine this process composed.
+enum Engine {
+    /// Runs Verifiers on hosted blocks, and submits queued work.
+    Hosting(HostedEngine),
+    /// Submits queued work for the processes that run Verifiers.
+    QueueOnly(HostedEngine<()>),
+}
+
 /// The process's verification capabilities shared by request handlers and
-/// the runtime: hosted Verifier blocks, the acknowledged-submission queue
-/// writer with its resolved-target cache, Operator connection keys, and
-/// runtime liveness.
+/// the runtime: the one verification engine, over the hosted Verifier blocks
+/// where this process runs them, the acknowledged-submission queue writer
+/// with its resolved-target cache, and runtime liveness.
 pub struct Verification {
     /// Liveness of the composed runtime capabilities, read by readiness.
     pub health: Arc<VerificationHealth>,
-    /// Hosted Verifier blocks; `None` where this process runs no Verifier.
-    blocks: Option<Arc<HostedBlocks>>,
+    /// The process's one verification engine.
+    engine: Engine,
     /// Queue writer of submissions whose inputs Scribe acknowledged; its
     /// sink owns the resolved verification target cache.
     submissions: Arc<SubmissionOutbox>,
@@ -66,8 +83,9 @@ pub struct Verification {
 }
 
 impl Verification {
-    /// Capabilities over `postgres`, recording admission-time cancellations
-    /// on `scribe`, hosting `blocks`, closing queued executions
+    /// Capabilities over `postgres`, recording direct executions and
+    /// admission-time cancellations on `scribe`, encoding records on
+    /// `workloads`' CPU lanes, hosting `blocks`, closing queued executions
     /// `execution_timeout` after admission, and notifying through `delivery`.
     ///
     /// # Panics
@@ -77,14 +95,23 @@ impl Verification {
     pub fn new(
         postgres: wyrd_sql::WyrdPostgres,
         scribe: Arc<ScribeOutbox>,
+        workloads: WorkloadManager,
         blocks: Option<HostedBlocks>,
         execution_timeout: Duration,
         delivery: OperatorDelivery,
     ) -> Self {
+        let recording = ScribeRecording::new(Arc::clone(&scribe), workloads);
+        let submissions = SubmissionSink::outbox(postgres, scribe);
+        let queue = SubmissionQueue::new(Arc::clone(&submissions));
         Self {
             health: Arc::default(),
-            blocks: blocks.map(Arc::new),
-            submissions: SubmissionSink::outbox(postgres, scribe),
+            engine: match blocks {
+                Some(blocks) => {
+                    Engine::Hosting(HostedEngine::new(Arc::new(blocks), recording, queue))
+                }
+                None => Engine::QueueOnly(HostedEngine::new((), recording, queue)),
+            },
+            submissions,
             execution_timeout,
             delivery,
             test_sends: TestSendLimit::default(),
@@ -103,10 +130,67 @@ impl Verification {
         &self.test_sends
     }
 
+    /// The process's verification engine, when this process runs Verifiers.
+    #[must_use]
+    pub(crate) const fn engine(&self) -> Option<&HostedEngine> {
+        match &self.engine {
+            Engine::Hosting(engine) => Some(engine),
+            Engine::QueueOnly(_) => None,
+        }
+    }
+
+    /// Reserve everything one queued execution needs, before its producer
+    /// claims or stages anything.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationStagingFull`], holding nothing, when
+    /// the submission or Scribe outbox has no reservable slot.
+    pub(crate) fn reserve_submission(&self) -> Result<SubmissionCapacity, WyrdError> {
+        match &self.engine {
+            Engine::Hosting(engine) => engine.reserve_submission(),
+            Engine::QueueOnly(engine) => engine.reserve_submission(),
+        }
+    }
+
+    /// Stage `tenant`'s input `row` and admit `queued` once Scribe
+    /// acknowledges that row: the one way any origin queues an execution.
+    ///
+    /// A lost row drops `queued`, releasing its producer's claim and closing
+    /// its reply.
+    pub(crate) fn submit(
+        &self,
+        capacity: SubmissionCapacity,
+        tenant: DataTenantId,
+        row: ResultRow,
+        queued: Queued,
+    ) {
+        let input = QueuedInput::new(row, &queued);
+        match &self.engine {
+            Engine::Hosting(engine) => engine.submit(capacity, tenant, input, queued),
+            Engine::QueueOnly(engine) => engine.submit(capacity, tenant, input, queued),
+        }
+    }
+
+    /// Run queued executions with `runner` on the process's one engine until
+    /// `stop` is cancelled and every claim has ended.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime with time enabled, and under
+    /// `test-support` when a test armed a runner crash.
+    async fn run_worker(&self, runner: &Arc<VerifierRunner>, stop: CancellationToken) {
+        match &self.engine {
+            Engine::Hosting(engine) => engine.run_worker(runner, stop).await,
+            Engine::QueueOnly(engine) => engine.run_worker(runner, stop).await,
+        }
+    }
+
     /// The hosted Verifier blocks, when this process runs Verifiers.
     #[must_use]
     pub const fn blocks(&self) -> Option<&Arc<HostedBlocks>> {
-        self.blocks.as_ref()
+        match self.engine() {
+            Some(engine) => Some(engine.resources()),
+            None => None,
+        }
     }
 
     /// The acknowledged-submission queue writer.
@@ -135,7 +219,7 @@ impl Verification {
         postgres: &wyrd_sql::WyrdPostgres,
         shutdown: CancellationToken,
     ) -> Option<EngineWorker> {
-        self.blocks.as_ref()?;
+        self.engine()?;
         let postgres = postgres.clone();
         let targets = self.verifier_cards();
         Some((
@@ -148,7 +232,7 @@ impl Verification {
     /// see [`HostedBlocks::shutdown`]. Returns whether everything settled,
     /// trivially when no blocks are hosted.
     pub async fn close_hosted(&self, deadline: tokio::time::Instant) -> bool {
-        match &self.blocks {
+        match self.blocks() {
             Some(blocks) => blocks.shutdown(deadline).await,
             None => true,
         }
@@ -283,8 +367,8 @@ impl CapabilityCrash {
 enum Capability {
     /// The binding scheduler.
     Scheduler(Arc<VerificationScheduler>),
-    /// The Verifier runner.
-    Runner(Arc<VerifierRunner>),
+    /// The Verifier runner, on the engine that runs it.
+    Runner(Arc<Verification>, Arc<VerifierRunner>),
     /// The Drift baseline fitter.
     Fitter(Arc<BaselineFitter>),
     /// The Operator delivery worker.
@@ -296,18 +380,24 @@ impl Capability {
     const fn slot(&self) -> RuntimeCapability {
         match self {
             Self::Scheduler(_) => RuntimeCapability::Scheduler,
-            Self::Runner(_) => RuntimeCapability::Runner,
+            Self::Runner(..) => RuntimeCapability::Runner,
             Self::Fitter(_) => RuntimeCapability::Fitter,
             Self::OperatorWorker(_) => RuntimeCapability::OperatorWorker,
         }
     }
 
     /// Spawn this capability's task into `tasks`, returning its task ID.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime.
     fn spawn(&self, tasks: &mut JoinSet<()>, stop: &CancellationToken) -> Id {
         let stop = stop.clone();
         let handle = match self {
             Self::Scheduler(scheduler) => tasks.spawn(Arc::clone(scheduler).run(stop)),
-            Self::Runner(runner) => tasks.spawn(Arc::clone(runner).run(stop)),
+            Self::Runner(verification, runner) => {
+                let (verification, runner) = (Arc::clone(verification), Arc::clone(runner));
+                tasks.spawn(async move { verification.run_worker(&runner, stop).await })
+            }
             Self::Fitter(fitter) => tasks.spawn(Arc::clone(fitter).run(stop)),
             Self::OperatorWorker(worker) => tasks.spawn(Arc::clone(worker).run(stop)),
         };
@@ -597,7 +687,10 @@ impl VerificationRuntimeBuilder<'_> {
                 Some(crash) => runner.with_crash(crash),
                 None => runner,
             };
-            capabilities.push(Capability::Runner(Arc::new(runner)));
+            capabilities.push(Capability::Runner(
+                Arc::clone(&self.state.verification),
+                Arc::new(runner),
+            ));
         } else {
             tracing::warn!("Verifier runner not composed: no hosted blocks or no reachable Scribe");
         }

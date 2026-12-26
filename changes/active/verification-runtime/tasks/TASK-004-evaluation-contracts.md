@@ -1,7 +1,7 @@
 ---
 id: TASK-004
 kind: implementation
-status: proposed
+status: done
 spec: SPEC-verification-runtime
 spec_revision: 1
 requirements: [REQ-001, REQ-004, REQ-006, REQ-007, REQ-009, REQ-010]
@@ -36,13 +36,35 @@ The walk stays in lifecycle until Drift no longer requires Arrow there.
    prior tool spend, and retained work keeps its attempt. Preserve the
    [fanout charge](../../../../crates/vala/vala-verify/src/blocks/engine/tests.rs#L5872)
    through cancellation and drain. Direct calls need no checkpoint store.
+
+   Evidence, working tree on `625cfd22b`: `a_refused_begin_dispatches_nothing`
+   is new. `transitions_complete_while_persistence_is_held` begins and settles
+   in memory while Scribe holds the revision, and only `persisted()` waits.
+   Existing graph cases cover recovery, independent work, deferred tool spend
+   and the fanout charge, and `no_step_verifier_judges_inputs_and_traces` has
+   no store. `state::` passed 13. Five `pg_durable_verifier_work` journeys passed.
 2. **REQ-001, REQ-006, REQ-007** Move existing assertion, operator and
    [citation cases](../../../../crates/vala/vala-verify/src/blocks/engine/tests.rs#L2388).
    Check actual values and reasons for matches, failures and missing
    selections. Distinguish an accepted quote, rejected location and
    transient read error. Reuse [metadata coverage](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_hosted_artifacts.rs#L739)
    only if resolution changes.
+
+   Evidence, same tree: `dev:test -- vala-verify-eval 'all()'` passed 34.
+   `comparisons_report_their_actual_value_and_reason` and
+   `citations_are_accepted_rejected_or_unreadable` are new. `pg_hosted_artifacts`
+   and `pg_hosted_files` passed 29, metadata resolution included.
 3. **REQ-009, REQ-010** Register evaluation with its Hakari exclusion.
    Run moved cases in isolation. Compile hosted blocks and [GitHub extraction](../../../../crates/wyrd/wyrd-server-github/src/extraction.rs#L21)
    against the same typed errors. Check that provider media and tool
    registries stay out of the isolated graph.
+
+   Evidence, same tree: the `normal,build,dev` tree reaches only
+   `wyrd-skald-spec` from Skald and no prohibited package.
+   `check:workspace-hack`, `check:deps`, all-target Clippy on the five touched
+   packages and `lint:workspace:governance` (base `HEAD`) passed.
+   Provider media is `EvidenceMedia` in `vala-verify`.
+   Open, outside this task: 21 cases use Agent-check fields `wyrd-spec` rejects
+   (`citation_precision`, `allow_uncited_inconclusive`) or `gpt-test` images,
+   and `hosted_authority_grant_and_external_source_revocation` exceeds its
+   fixed token budgets.

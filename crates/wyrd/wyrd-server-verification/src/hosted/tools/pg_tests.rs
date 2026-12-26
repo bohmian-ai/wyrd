@@ -14,8 +14,10 @@ use wyrd_spec::verification::TaskId;
 use super::super::workspace::{ScratchRoot, Staged};
 use super::*;
 
+use crate::control::service::ScribeRecording;
 use crate::domain_state::test_support::{test_caller as caller, test_state as state, test_tenant};
-use crate::state::{StateRow, stand_in_identity};
+use crate::state::stand_in_identity;
+use vala_verify::{RunState, StateRow};
 
 /// Process resources with room for every test here.
 fn roomy() -> wyrd_runtime::resources::ProcessResources {
@@ -332,11 +334,17 @@ fn retries_keep_their_actions_spent_time() {
 ///
 /// # Panics
 /// Panics when a `UUIDv7` is not a Card UID.
-fn execution(state: &VerificationState, caller: &Caller, verifier: &CardUid) -> Arc<RunState> {
+fn execution(
+    state: &VerificationState,
+    caller: &Caller,
+    verifier: &CardUid,
+) -> Arc<HostedRunState> {
     let subject = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("uid");
-    Arc::new(RunState::at(
-        state.resources.workloads().clone(),
-        Arc::clone(state.bifrost.scribe_outbox()),
+    Arc::new(RunState::new(
+        ScribeRecording::new(
+            Arc::clone(state.bifrost.scribe_outbox()),
+            state.resources.workloads().clone(),
+        ),
         test_tenant(),
         StateRow {
             execution_id: wyrd_spec::ids::ExecutionId::new_v7(),
@@ -351,10 +359,9 @@ fn execution(state: &VerificationState, caller: &Caller, verifier: &CardUid) -> 
                 caller.principal.id,
             ),
         },
+        (0, wyrd_spec::verification::state::ExecutionState::fresh()),
         Instant::now() + Duration::from_secs(30),
         tokio_util::sync::CancellationToken::new(),
-        wyrd_spec::verification::state::ExecutionState::fresh(),
-        0,
     ))
 }
 
@@ -387,7 +394,9 @@ fn file_publications_decide_their_file_permission() {
             let run = execution(&recorded, &caller, &verifier);
             Invocation {
                 state: recorded.clone(),
-                publisher: Some((run, producer.clone())),
+                publisher: Some(
+                    Publisher::bind(Some(&run), Some(&producer)).expect("a step of an execution"),
+                ),
                 ..invocation(caller, limits).await
             }
         };
@@ -1115,7 +1124,7 @@ fn with_judge<T>(
 ) -> T {
     use crate::hosted::blocks::{Execution, HostedBlocks};
     use crate::telemetry::ExecutionMode;
-    use vala_verify::blocks::{BlockClock, DriftChecks};
+    use vala_verify_eval::{BlockClock, DriftChecks};
     use wyrd_server_outbox::GatewayCallContext;
     use wyrd_spec::auth::CardPermissionScope;
     use wyrd_spec::card::verifier::VerifierSpec;
@@ -1185,7 +1194,7 @@ fn with_judge<T>(
                 routes: &BTreeMap::new(),
                 subject: GatewayCallContext::default(),
                 defer_unlanded_traces: false,
-                drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
+                drift: DriftChecks::default(),
                 clock: BlockClock::default(),
                 envelopes: Envelopes::default(),
                 execution: None,

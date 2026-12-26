@@ -21,10 +21,10 @@ use skald_spec::wire::openai_chat::{
 use skald_spec::{ProviderName, ProviderResponse};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use vala_verify::blocks::{
-    ActionExecutor, AgentCardResolver, AgentExecutor, BlockCall, BlockClock, BlockError, CallInput,
-    CallValue, CheckExecutor, DriftChecks, EngineError, EvidenceReader, Position,
-    PromptCardResolver, ToolCallsOwner,
+use vala_verify_agent::{AgentCardResolver, AgentExecutor, EvidenceMedia, PromptCardResolver};
+use vala_verify_eval::{
+    ActionExecutor, BlockCall, BlockClock, BlockError, CallInput, CallValue, CheckExecutor,
+    DriftChecks, EngineError, EvidenceReader, Position, ToolCallsOwner,
 };
 use wyrd_client::cards::Cards;
 use wyrd_loader::{build_declaration_input, load};
@@ -48,21 +48,19 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope, PrincipalId, Sha256Hex};
 use wyrd_spec::card::agent::{AgentRunConfigSpec, AgentSpec, BuiltinTool, ExecutionRoute};
 use wyrd_spec::card::verifier::{
-    Action, AgentCall, Check, CodeCall, CodeCheck, CodeRuntime, CodeSource, VerifierSpec,
+    Action, AgentCall, Check, CodeCall, CodeRuntime, CodeSource, VerifierSpec,
 };
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::{CardName, CardUid, SlotName};
 use wyrd_spec::reference::{CardRef, InlineableRef, Ref};
-use wyrd_spec::verification::TaskId;
-use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::{
     CallProvenance, Citation, InputDeclaration, InvocationSettlement, Locator,
 };
+use wyrd_spec::verification::{TaskId, VerificationVerdict};
 use wyrd_testing::logs::LogCapture;
+use wyrd_testing::server_journeys::{roomy, worker, workspaces};
 use wyrd_testing::verification::VerificationFixture;
 use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
-
-use wyrd_testing::server_journeys::{roomy, worker, workspaces};
 
 /// The registered Artifact's text evidence.
 const NOTES: &[u8] = b"alpha\nbeta\n";
@@ -434,8 +432,7 @@ async fn artifact_evidence_and_code_reach_every_consumer() {
         .await
         .expect("pool starts"),
     );
-    let id = TaskId::new("bump").expect("task id");
-    let action = Action::Code(CodeCall {
+    let call = CodeCall {
         runtime: CodeRuntime::Python,
         source: CodeSource::Artifact {
             card: Ref::Ref(registered.card.clone()),
@@ -443,37 +440,25 @@ async fn artifact_evidence_and_code_reach_every_consumer() {
         },
         entrypoint: "main".to_owned(),
         inputs: BTreeMap::new(),
-    });
-    let output = ActionExecutor::execute(
-        &CodeExecutor::new(sandbox, Arc::clone(&evidence)),
-        BlockCall {
-            id: &id,
-            position: Position::Step,
-            block: &action,
-            inputs: BTreeMap::from([(
-                "x".to_owned(),
-                CallInput {
-                    value: CallValue::Json(json!(1).into()),
-                    sources: BTreeSet::new(),
-                },
-            )]),
-            workspace: BTreeMap::new(),
-            deadline: Instant::now() + Duration::from_secs(30),
-            attempt: 1,
-            item_index: None,
-            iteration_index: None,
-            tool_calls: ToolCallsOwner::default().handle(),
+    };
+    let inputs = BTreeMap::from([(
+        "x".to_owned(),
+        CallInput {
+            value: CallValue::Json(json!(1).into()),
+            sources: BTreeSet::new(),
         },
-    )
-    .await
-    .expect("the Artifact code runs");
-    assert_eq!(output.output, json!(2));
+    )]);
+    let (answer, provenance) = CodeExecutor::new(sandbox, Arc::clone(&evidence))
+        .run(&call, &inputs, Instant::now() + Duration::from_secs(30))
+        .await
+        .expect("the Artifact code runs");
+    assert_eq!(answer, json!(2));
     assert_eq!(
-        output.provenance,
-        Some(CallProvenance::Code {
+        provenance,
+        CallProvenance::Code {
             sha256: Sha256Hex::digest(CHECK),
             runtime: CodeRuntime::Python,
-        })
+        }
     );
 }
 
@@ -1151,7 +1136,7 @@ async fn recovered_authority_bounds_every_agent_tool() {
         Arc::new(NoRegistry),
     )
     .with_toolset(Arc::new(tools))
-    .with_evidence(Arc::clone(&evidence) as Arc<dyn EvidenceReader>);
+    .with_evidence(Arc::clone(&evidence) as Arc<dyn EvidenceMedia>);
 
     let declared = reviewer(&["bifrost.query", "code.run", "fs.read"]);
     let id = TaskId::new("review").expect("task id");
@@ -1475,66 +1460,21 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
         Err(BlockError::Busy { .. }) => {}
         other => panic!("{consumer} must be refused busy, got {other:?}"),
     };
-    let id = TaskId::new("bump").expect("task id");
     let call = CodeCall {
         runtime: CodeRuntime::Python,
         source: CodeSource::Inline("def main(x):\n    return x + 1".to_owned()),
         entrypoint: "main".to_owned(),
         inputs: BTreeMap::new(),
     };
-    let one = || {
-        BTreeMap::from([(
-            "x".to_owned(),
-            CallInput {
-                value: CallValue::Json(json!(1).into()),
-                sources: BTreeSet::new(),
-            },
-        )])
-    };
+    let one = BTreeMap::from([(
+        "x".to_owned(),
+        CallInput {
+            value: CallValue::Json(json!(1).into()),
+            sources: BTreeSet::new(),
+        },
+    )]);
     let code = CodeExecutor::new(Arc::clone(&sandbox), Arc::clone(&evidence));
-    let action = Action::Code(call.clone());
-    let act = || {
-        ActionExecutor::execute(
-            &code,
-            BlockCall {
-                id: &id,
-                position: Position::Step,
-                block: &action,
-                inputs: one(),
-                workspace: BTreeMap::new(),
-                deadline: far,
-                attempt: 1,
-                item_index: None,
-                iteration_index: None,
-                tool_calls: ToolCallsOwner::default().handle(),
-            },
-        )
-    };
-    busy(act().await.map(drop), "a code action");
-    let check = Check::Code(CodeCheck {
-        call,
-        response_format: None,
-    });
-    busy(
-        CheckExecutor::execute(
-            &code,
-            BlockCall {
-                id: &id,
-                position: Position::VerifierCheck,
-                block: &check,
-                inputs: one(),
-                workspace: BTreeMap::new(),
-                deadline: far,
-                attempt: 1,
-                item_index: None,
-                iteration_index: None,
-                tool_calls: ToolCallsOwner::default().handle(),
-            },
-        )
-        .await
-        .map(drop),
-        "a code check",
-    );
+    busy(code.run(&call, &one, far).await.map(drop), "a code block");
 
     let mock = Arc::new(MockProvider::new(ProviderName::OpenAi));
     mock.push_response(answer(None, &[("code.run", json!({"source": "1"}))]));
@@ -1557,7 +1497,8 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
         Arc::clone(&sandbox),
         limits,
     )))
-    .with_evidence(Arc::clone(&evidence) as Arc<dyn EvidenceReader>);
+    .with_evidence(Arc::clone(&evidence) as Arc<dyn EvidenceMedia>);
+    let id = TaskId::new("bump").expect("task id");
     let step_recording = async |tools: &[&str], calls: &ToolCallsOwner| {
         let action = Action::Agent(reviewer(tools));
         let output = ActionExecutor::execute(
@@ -1596,8 +1537,11 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
 
     drop(taken);
     drop(held);
-    let ran = act().await.expect("capacity returns once released");
-    assert_eq!(ran.output, json!(2));
+    let (ran, _) = code
+        .run(&call, &one, far)
+        .await
+        .expect("capacity returns once released");
+    assert_eq!(ran, json!(2));
 
     step(&["code.run"])
         .await
@@ -1712,7 +1656,7 @@ async fn artifacts_open_refused_capacity_sends_no_image() {
             Arc::clone(&sandbox),
             limits,
         )))
-        .with_evidence(evidence as Arc<dyn EvidenceReader>);
+        .with_evidence(evidence as Arc<dyn EvidenceMedia>);
         let id = TaskId::new("open").expect("task id");
         let action = Action::Agent(reviewer(&["artifacts.open"]));
         let calls = ToolCallsOwner::default();
@@ -1978,7 +1922,7 @@ async fn artifact_evidence_is_admitted_against_its_slot_and_the_combined_limit()
                         routes: &routes,
                         subject: GatewayCallContext::default(),
                         defer_unlanded_traces: false,
-                        drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
+                        drift: DriftChecks::default(),
                         clock: BlockClock::default(),
                         execution: None,
                         mode: ExecutionMode::Direct,
@@ -2522,7 +2466,7 @@ impl CodeAgent {
             Arc::clone(&sandbox),
             limits,
         )))
-        .with_evidence(evidence as Arc<dyn EvidenceReader>);
+        .with_evidence(evidence as Arc<dyn EvidenceMedia>);
         Self {
             executor,
             model,
@@ -3640,7 +3584,7 @@ async fn download_as(
         ),
         limits,
     )))
-    .with_evidence(evidence as Arc<dyn EvidenceReader>);
+    .with_evidence(evidence as Arc<dyn EvidenceMedia>);
     let id = TaskId::new("download").expect("task id");
     let action = Action::Agent(reviewer(&["code.run", "artifacts.download"]));
     let calls = ToolCallsOwner::default();

@@ -87,7 +87,7 @@ pub const VERIFICATION_SUBMIT_SECONDS: &str = "wyrd_verification_submit_seconds"
 /// Scheduler occurrences processed, by `outcome`.
 pub const VERIFICATION_SCHEDULE_TICKS_TOTAL: &str = "wyrd_verification_schedule_ticks_total";
 /// One Verifier block attempt inside the engine.
-pub const VERIFICATION_BLOCK_DURATION_SECONDS: &str = vala_verify::blocks::BLOCK_DURATION_SECONDS;
+pub const VERIFICATION_BLOCK_DURATION_SECONDS: &str = vala_verify_eval::BLOCK_DURATION_SECONDS;
 /// One verification queue or group-scheduling SQL operation.
 pub const VERIFICATION_STORE_DURATION_SECONDS: &str =
     wyrd_sql::queries::verifier_executions::VERIFICATION_STORE_DURATION_SECONDS;

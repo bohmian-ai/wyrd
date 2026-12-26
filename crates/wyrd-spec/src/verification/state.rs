@@ -329,16 +329,31 @@ impl ExecutionState {
     /// earlier turns for `session_id` are pruned before appending so retained
     /// state stays bounded from the latest checkpoint onward.
     pub fn record_agent_session_turn(&mut self, session_id: &str, turn: Value) {
-        let is_checkpoint = turn.get("compaction").is_some_and(|value| !value.is_null());
         let turns = self
             .agent_sessions
             .entry(session_id.to_owned())
             .or_default();
-        if is_checkpoint {
+        if is_checkpoint(&turn) {
             turns.clear();
         }
         turns.push(turn);
     }
+
+    /// The latest compaction checkpoint turn recorded for `session_id`,
+    /// whatever turns were recorded after it.
+    #[must_use]
+    pub fn agent_session_checkpoint(&self, session_id: &str) -> Option<&Value> {
+        self.agent_sessions
+            .get(session_id)?
+            .iter()
+            .rev()
+            .find(|turn| is_checkpoint(turn))
+    }
+}
+
+/// Whether a serialized Agent session `turn` carries a compaction checkpoint.
+fn is_checkpoint(turn: &Value) -> bool {
+    turn.get("compaction").is_some_and(|value| !value.is_null())
 }
 
 #[cfg(test)]

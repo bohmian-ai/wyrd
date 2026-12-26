@@ -26,6 +26,14 @@ name = "vala-verify"
 publish = true
 
 [[package]]
+name = "vala-verify-agent"
+publish = true
+
+[[package]]
+name = "vala-verify-eval"
+publish = true
+
+[[package]]
 name = "wyrd-ai"
 publish = true
 

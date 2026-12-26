@@ -482,6 +482,109 @@ async fn a_pending_approval_is_decided_once_and_resumes_the_same_execution() {
     assert_eq!(deployment.decide_audits(scoped).await, ["allowed"]);
 }
 
+/// A decision accepted while independent work still runs resumes the same
+/// execution as soon as that work ends.
+///
+/// The `signoff` occurrence is reached while an independent Python `measure`
+/// step is held at the sandbox's admission gate. Approving it then finds the
+/// execution running, so the decision wakes nothing. Once `measure` is
+/// released the execution parks, reads the decision and passes well before
+/// its one-minute recheck, as the same execution and occurrence, having spent
+/// one attempt.
+///
+/// # Panics
+/// Panics when the occurrence is not decidable while `measure` runs, or the
+/// execution waits for the recheck, spends another attempt or ends otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_made_while_independent_work_runs_resumes_at_once() {
+    let deployment = Deployment::launch(|builder| {
+        builder
+            .with_verification_runtime_for_test()
+            .with_verification_runtime_limits_for_test(limits(Duration::from_mins(5)))
+    })
+    .await;
+    let measured = r#"apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: signoff
+  version: 1.0.0
+spec:
+  description: A person signs off beside a measurement.
+  steps:
+    - id: signoff
+      action: {kind: approval, message: Ship this change?}
+    - id: measure
+      action:
+        kind: code
+        entrypoint: measure
+        source:
+          inline: |
+            def measure():
+                return {"measured": True}
+  requirements:
+    - id: measured
+      statement: The change was measured
+      check: {kind: assert, path: steps.measure.output.measured, operator: equals, expected: true}
+    - id: approved
+      statement: A person approved the change
+      check: {kind: assert, path: steps.signoff.output.status, operator: equals, expected: approved}
+"#;
+    deployment
+        .declare_files(
+            &[("signoff.yaml", measured.to_owned())],
+            POLICY,
+            "signoff-measured",
+        )
+        .await;
+    let held = deployment
+        .server
+        .state()
+        .verification
+        .blocks()
+        .expect("blocks are hosted")
+        .sandbox()
+        .hold_admission_for_test();
+    let execution = deployment.open(1, H1).await;
+    deployment
+        .server
+        .wait_for_hosted_waiters(1, Duration::from_secs(30))
+        .await
+        .expect("the measure step waits at the admission gate");
+    let served = deployment
+        .until_approval(execution, "signoff", "pending")
+        .await;
+    let approval = occurrence(&served)["approval_id"]
+        .as_str()
+        .expect("approval id")
+        .to_owned();
+    let (approver, jwt) = deployment
+        .user("approval-early", &["approver", "viewer"])
+        .await;
+    let (status, receipt) = deployment
+        .decide(&jwt, execution, &approval, &json!({"decision": "approved"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(
+        deployment.status(execution).await["status"],
+        "running",
+        "the decision finds the execution running"
+    );
+
+    drop(held);
+    let served = tokio::time::timeout(
+        Duration::from_secs(45),
+        deployment.until(execution, "completed"),
+    )
+    .await
+    .expect("the decision resumes the execution before its recheck");
+    assert_eq!(served["result"]["outcome"]["verdict"], "passed", "{served}");
+    let decided = occurrence(&served);
+    assert_eq!(decided["approval_id"], approval.as_str());
+    assert_eq!(decided["status"], "approved");
+    assert_eq!(decided["actor_id"], approver.to_string());
+    assert_eq!(deployment.spent(execution).await.0, 1);
+}
+
 /// An approval expires with its execution and can no longer be decided.
 ///
 /// A superseded head's execution is cancelled while its approval is

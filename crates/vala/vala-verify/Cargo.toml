@@ -6,44 +6,33 @@ license = { workspace = true }
 rust-version = { workspace = true }
 repository = { workspace = true }
 authors = { workspace = true }
-description = "The Verifier engine: building-block steps, requirement checks, operator runtime, and the decide rule over the wyrd-spec verification contract."
+description = "The Verifier engine: the process handle, its host contracts, and the dispatcher that routes one execution's blocks."
 
 [lib]
 path = "src/lib.rs"
 
 [dependencies]
-arrow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
-jsonpath-rust = { workspace = true }
-jsonschema = { workspace = true }
-metrics = { workspace = true }
-regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-skald-agent = { workspace = true }
-skald-prompt = { workspace = true }
-skald-providers = { workspace = true }
-skald-runtime = { workspace = true }
-skald-spec = { workspace = true }
-skald-tool = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true, features = ["v7"] }
-vala-drift = { workspace = true }
-wyrd-benchmark = { workspace = true }
+uuid = { workspace = true }
+vala-verify-agent = { workspace = true }
+vala-verify-eval = { workspace = true }
+vala-verify-history = { workspace = true }
 wyrd-runtime = { workspace = true }
 wyrd-spec = { workspace = true }
 
 [dev-dependencies]
-metrics-exporter-prometheus = { workspace = true }
-# The Agent phase test installs the benchmark recorder.
-wyrd-benchmark = { workspace = true, features = ["bench"] }
 workspace-hack.workspace = true
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros", "test-util"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [lints]
 workspace = true

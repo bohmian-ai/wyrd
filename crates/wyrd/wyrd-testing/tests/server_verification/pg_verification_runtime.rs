@@ -28,12 +28,11 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use vala_verify::EngineOutcome;
 use wyrd_runtime::{Permission, PermissionSet};
 use wyrd_server_outbox::scribe_outbox::ScribeWrite;
 use wyrd_server_verification::authority::BackgroundAuthority;
-use wyrd_server_verification::drift::DRIFT_INVALID;
-use wyrd_server_verification::drift::DriftEngine;
-use wyrd_server_verification::engines::EngineOutcome;
+use wyrd_server_verification::drift::{DRIFT_INVALID, DriftEngine};
 use wyrd_server_verification::fault::{PublicationFault, SentBatch};
 use wyrd_server_verification::fitter::{BaselineFitter, FitGate};
 use wyrd_server_verification::groups::GroupPoller;
@@ -50,15 +49,13 @@ use wyrd_spec::card::verifier::{Check, DriftBaselineState, OWNER_OCCURRENCE_KEY}
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, FeatureName, GroupId, SlotName};
 use wyrd_spec::vala::ids::TraceId;
-use wyrd_spec::verification::TaskId;
-use wyrd_spec::verification::execution::InputDeclaration;
 use wyrd_spec::verification::execution::{
-    ExecutedOutcome, ExecutedRequirement, RequirementDetail, RequirementOutcome, RequirementResult,
+    ExecutedOutcome, ExecutedRequirement, InputDeclaration, RequirementDetail, RequirementOutcome,
+    RequirementResult,
 };
-use wyrd_spec::verification::state::ExecutionState;
 use wyrd_spec::verification::{
-    DriftReport, DriftVerdict, FeatureDriftReport, GroupEndSettings, GroupSource,
-    VerificationError, VerificationVerdict,
+    DriftReport, DriftVerdict, FeatureDriftReport, GroupEndSettings, GroupSource, TaskId,
+    VerificationError, VerificationExecutionStatus, VerificationVerdict, state::ExecutionState,
 };
 use wyrd_sql::queries::drift_baselines::DriftBaselineQueue;
 use wyrd_sql::queries::verification::{
@@ -66,7 +63,7 @@ use wyrd_sql::queries::verification::{
     project_bindings, record_machine_authentication,
 };
 use wyrd_sql::queries::verifier_executions::{
-    GroupActivity, ScheduleOutcome, ScheduleTick, TerminalStatus, VerifierExecutionQueue,
+    GroupActivity, ScheduleOutcome, ScheduleTick, VerifierExecutionQueue,
 };
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
@@ -81,7 +78,7 @@ mod sent_batches;
 ///
 /// A due binding's occurrence is claimed only 30 seconds after its window
 /// ends, so a scheduled-execution wait must outlast that claim delay.
-const WAIT: Duration = Duration::from_mins(1);
+pub(crate) const WAIT: Duration = Duration::from_mins(1);
 
 /// Summary table every completed result ends with.
 const RESULTS: &str = "bifrost.verification.results";
@@ -93,17 +90,17 @@ const OUTPUTS: &str = "bifrost.verification.execution_outputs";
 const EVENTS: &str = "bifrost.verification.execution_events";
 
 /// One bound server, one seeded tenant, and the controls a runtime is built with.
-struct Harness {
+pub(crate) struct Harness {
     /// The production bound server whose Scribe receives results.
     server: WyrdTestServer,
     /// Seeded verification state of the fixture tenant.
-    seed: VerificationFixture,
+    pub(crate) seed: VerificationFixture,
     /// Active Service Card the executions verify.
     subject: CardUid,
     /// Active Custom Drift Verifier Card the executions run.
     verifier: CardUid,
     /// Superuser pool for execution-state assertions and fault injection.
-    assertion: PgPool,
+    pub(crate) assertion: PgPool,
     /// Faults and the submitted-batch record every runtime writes through.
     fault: PublicationFault,
 }
@@ -114,7 +111,7 @@ impl Harness {
     ///
     /// # Panics
     /// Panics when the server, seeding, or the audit floor read fails.
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         Self::start_with(true).await
     }
 
@@ -147,7 +144,7 @@ impl Harness {
 
     /// Runtime bounds fast enough for tests: short polls and backoff, and a
     /// one-minute lease a test can expire in the database.
-    fn limits() -> RuntimeLimits {
+    pub(crate) fn limits() -> RuntimeLimits {
         RuntimeLimits {
             lease: Duration::from_mins(1),
             execution_timeout: Duration::from_secs(20),
@@ -180,7 +177,7 @@ impl Harness {
 
     /// Spawn a full runtime with `script` and no crash; returns its stop
     /// token and task.
-    fn spawn(&self, limits: &RuntimeLimits, script: &EngineScript) -> RunningRuntime {
+    pub(crate) fn spawn(&self, limits: &RuntimeLimits, script: &EngineScript) -> RunningRuntime {
         RunningRuntime::spawn(self.runtime(limits, script, &CapabilityCrash::default()))
     }
 
@@ -192,7 +189,7 @@ impl Harness {
     ///
     /// # Panics
     /// Panics when the queue does not accept the submission.
-    async fn submit(&self) -> ExecutionId {
+    pub(crate) async fn submit(&self) -> ExecutionId {
         self.seed
             .submit(&self.verifier, &self.subject, BTreeMap::new())
             .await
@@ -358,7 +355,7 @@ impl Harness {
     ///
     /// # Panics
     /// Panics when `done` never holds within [`WAIT`].
-    async fn wait_execution(
+    pub(crate) async fn wait_execution(
         &self,
         execution: ExecutionId,
         done: impl Fn(&ExecutionRow) -> bool,
@@ -547,7 +544,7 @@ impl Harness {
     ///
     /// # Panics
     /// Panics when no backend blocks on `key` within [`WAIT`].
-    async fn wait_advisory_waiter(&self, key: i64) -> i32 {
+    pub(crate) async fn wait_advisory_waiter(&self, key: i64) -> i32 {
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
             let pid: Option<i32> = sqlx::query_scalar(
@@ -571,16 +568,16 @@ impl Harness {
         }
     }
 
-    /// The stored lease of `execution`: `(lease_token, lease_expires_at)`.
+    /// The stored lease of `run`: `(lease_token, lease_expires_at)`.
     ///
     /// # Panics
     /// Panics when the execution cannot be read.
-    async fn lease(&self, execution: ExecutionId) -> (Option<Uuid>, Option<DateTime<Utc>>) {
+    pub(crate) async fn lease(&self, run: ExecutionId) -> (Option<Uuid>, Option<DateTime<Utc>>) {
         sqlx::query_as(
             "SELECT lease_token, lease_expires_at FROM wyrd.verifier_executions \
              WHERE execution_id = $1",
         )
-        .bind(execution.as_uuid())
+        .bind(run.as_uuid())
         .fetch_one(&self.assertion)
         .await
         .expect("execution lease reads")
@@ -593,7 +590,7 @@ impl Harness {
     ///
     /// # Panics
     /// Panics when the log or its trigger cannot be installed.
-    async fn log_commits(&self) {
+    pub(crate) async fn log_commits(&self) {
         for statement in [
             "CREATE TABLE public.queue_commits (seq bigserial PRIMARY KEY, \
              execution_id uuid NOT NULL, status text NOT NULL)",
@@ -630,7 +627,7 @@ impl Harness {
     ///
     /// # Panics
     /// Panics when the state cannot be read or none was accepted.
-    async fn state(&self, execution: ExecutionId) -> ExecutionState {
+    pub(crate) async fn state(&self, execution: ExecutionId) -> ExecutionState {
         self.seed
             .execution_state(self.server.state(), execution)
             .await
@@ -668,7 +665,7 @@ impl Harness {
     ///
     /// # Panics
     /// Panics when the outbox does not settle or a retained read fails.
-    async fn retained_result(&self, result_id: &str) -> (usize, Vec<String>) {
+    pub(crate) async fn retained_result(&self, result_id: &str) -> (usize, Vec<String>) {
         self.durable_rows().await;
         let read = async |sql: String| {
             self.server
@@ -696,7 +693,7 @@ impl Harness {
 }
 
 /// A spawned runtime and the token that stops it.
-struct RunningRuntime {
+pub(crate) struct RunningRuntime {
     /// Cancels the runtime.
     stop: CancellationToken,
     /// The supervised runtime task.
@@ -715,7 +712,7 @@ impl RunningRuntime {
     ///
     /// # Panics
     /// Panics when the runtime panics or does not return within [`WAIT`].
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.stop.cancel();
         tokio::time::timeout(WAIT, self.task)
             .await
@@ -758,7 +755,7 @@ async fn seed_tenant(
 ///
 /// # Panics
 /// Panics when `done` never holds within [`WAIT`].
-async fn wait_execution_in(
+pub(crate) async fn wait_execution_in(
     seed: &VerificationFixture,
     execution: ExecutionId,
     done: impl Fn(&ExecutionRow) -> bool,
@@ -781,7 +778,7 @@ async fn wait_execution_in(
 ///
 /// # Panics
 /// Panics when `ready` never holds within [`WAIT`].
-async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+pub(crate) async fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let deadline = tokio::time::Instant::now() + WAIT;
     while !ready() {
         assert!(
@@ -837,7 +834,7 @@ fn drift_outcome(
 ///
 /// # Panics
 /// Panics when a static feature name is invalid.
-fn drifting_report() -> vala_verify::blocks::Retained<ExecutedOutcome> {
+fn drifting_report() -> vala_verify_eval::Retained<ExecutedOutcome> {
     let features = [
         ("latency", 3.0, DriftVerdict::Drift),
         ("tokens", 0.1, DriftVerdict::NoDrift),
@@ -873,7 +870,7 @@ fn drifting_report() -> vala_verify::blocks::Retained<ExecutedOutcome> {
 ///
 /// # Panics
 /// Panics when the static drift check is invalid.
-fn unscored_report() -> vala_verify::blocks::Retained<ExecutedOutcome> {
+pub(crate) fn unscored_report() -> vala_verify_eval::Retained<ExecutedOutcome> {
     drift_outcome(
         VerificationVerdict::Inconclusive,
         RequirementOutcome::Inconclusive,
@@ -895,7 +892,7 @@ fn drift_requirement() -> TaskId {
 }
 
 /// Whether `row` has reached `status`.
-fn status(status: &'static str) -> impl Fn(&ExecutionRow) -> bool {
+pub(crate) fn status(status: &'static str) -> impl Fn(&ExecutionRow) -> bool {
     move |row| row.status == status
 }
 
@@ -981,7 +978,7 @@ async fn attempts_record_queue_wait_phases_terminal_latency_and_one_trace() {
     }));
     script.push(EngineOutcome::Completed(drifting_report()));
     script.push(EngineOutcome::Terminal(
-        TerminalStatus::Cancelled,
+        VerificationExecutionStatus::Cancelled,
         VerificationError {
             code: "cancelled".to_owned(),
             message: "the engine was cancelled".to_owned(),
@@ -1824,7 +1821,7 @@ async fn cancellation_and_deadline_settle_without_a_verdict() {
     let harness = Harness::start().await;
     let script = EngineScript::default();
     script.push(EngineOutcome::Terminal(
-        TerminalStatus::Cancelled,
+        VerificationExecutionStatus::Cancelled,
         VerificationError {
             code: "cancelled".to_owned(),
             message: "the engine was cancelled".to_owned(),
@@ -2383,18 +2380,16 @@ async fn redelivers_the_selected_result(final_attempt: bool) {
     assert_eq!(winner.entered(), 0, "the reclaim runs no engine");
     let summaries = sent_to(&harness.fault, RESULTS).await;
     assert_eq!(summaries.len(), 2, "both attempts delivered the summary");
-    let (first, again) = (sent_result_id(&summaries[0]), sent_result_id(&summaries[1]));
     assert_eq!(
-        first, again,
-        "the reclaim re-delivers the selected identity"
+        summaries[0], summaries[1],
+        "the reclaim re-delivers the selected identity, times and detail"
     );
+    let first = sent_result_id(&summaries[0]);
     assert_eq!(row.result_id.map(|id| id.to_string()), Some(first.clone()));
     let outputs = sent_to(&harness.fault, OUTPUTS).await;
-    assert_eq!(
-        outputs.iter().map(sent_result_id).collect::<Vec<_>>(),
-        [first.clone(), first],
-        "each delivery wrote the output under the selected identity"
-    );
+    assert_eq!(outputs.len(), 2, "both attempts delivered the output");
+    assert_eq!(outputs[0], outputs[1], "the output is identical");
+    assert_eq!(sent_result_id(&outputs[0]), first);
 
     harness.durable_rows().await;
     let reader = harness
@@ -2957,7 +2952,10 @@ async fn terminal_failures_use_one_acknowledged_settlement() {
     };
     let cases = [
         (
-            EngineOutcome::Terminal(TerminalStatus::Errored, error("engine_refused")),
+            EngineOutcome::Terminal(
+                VerificationExecutionStatus::Errored,
+                error("engine_refused"),
+            ),
             ("errored", "engine_refused"),
             false,
         ),
@@ -3052,7 +3050,7 @@ async fn terminal_failure_reclaims_without_reentering_the_engine() {
     let failing = EngineScript::default();
     failing.hold();
     failing.push(EngineOutcome::Terminal(
-        TerminalStatus::Errored,
+        VerificationExecutionStatus::Errored,
         VerificationError {
             code: "engine_refused".to_owned(),
             message: "the engine refused the input".to_owned(),

@@ -11,7 +11,7 @@ use std::time::Duration;
 use monty_pool::{MountSpec, MountSpecMode};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
-use vala_verify::blocks::BlockError;
+use vala_verify_eval::BlockError;
 use wyrd_runtime::resources::{ByteLedger, PressureState, ProcessResources};
 use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::hosted::sandbox::{CodeRun, Sandbox};

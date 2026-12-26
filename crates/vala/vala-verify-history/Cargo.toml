@@ -1,0 +1,20 @@
+[package]
+name = "vala-verify-history"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "Conversion between a Verifier execution's recoverable state and its stored checkpoint value."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+wyrd-spec = { workspace = true }
+
+[lints]
+workspace = true

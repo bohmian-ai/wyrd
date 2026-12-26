@@ -9,6 +9,7 @@
 //! - `fit_spc_baseline` / `score_spc` - Shewhart X-bar/S control charts over fixed rational subgroups.
 //! - `score_custom` - User-defined scalar drift against an author-supplied baseline value.
 //! - `fit_baseline` / `score` - Method-dispatching helpers that read a `DriftSpec`.
+//! - `WindowScores` - Scores of one Verifier execution's drift requirements as wire reports.
 //!
 //! ## Error model
 //!
@@ -23,6 +24,7 @@ pub(crate) mod feature;
 pub mod psi;
 pub mod report;
 pub mod spc;
+mod window;
 
 pub use baseline::{FITTED_FORMAT, FittedBaseline, fit_baseline, fit_baseline_until, score_drift};
 pub use custom::{score_custom, score_custom_mean};
@@ -36,6 +38,7 @@ pub use spc::{
     ChartLimits, FittedSpcFeature, MIN_BASELINE_SUBGROUPS, SpcBaseline, SpcChartEvidence,
     SpcEvidence, SpcScorer, fit_spc_baseline, score_spc,
 };
+pub use window::WindowScores;
 
 #[cfg(test)]
 mod smoke {

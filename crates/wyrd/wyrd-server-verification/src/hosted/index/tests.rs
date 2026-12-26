@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use vala_verify::blocks::BlockError;
+use vala_verify_eval::BlockError;
 use wyrd_dev_fixtures::object_reads::{ObjectReadProbe, PutFault, ReadStall};
 use wyrd_extract::{EXTRACT_VERSION, ExtractError, ExtractLimits, Extraction};
 use wyrd_runtime::resources::ByteLedger;

@@ -1,52 +1,13 @@
-//! The typed outcome of one queued Verifier execution.
-//!
-//! [`VerifierRunner`](super::runner::VerifierRunner) runs every claimed
-//! execution through the one building-block engine and maps its result to an
-//! [`EngineOutcome`]; the runner turns every outcome into exactly one fenced
-//! lifecycle transition. The helpers here derive the bounded Operator failure
-//! context from a completed [`ExecutedOutcome`].
-
-use std::collections::BTreeSet;
+//! The bounded Operator failure context derived from a completed
+//! [`ExecutedOutcome`].
 
 use wyrd_spec::card::operator::DriftCounts;
-use wyrd_spec::ids::SlotName;
+use wyrd_spec::verification::DriftVerdict;
 use wyrd_spec::verification::execution::{
     CallProvenance, ExecutedOutcome, RequirementDetail, RequirementOutcome, StepStatus,
 };
-use wyrd_spec::verification::state::ApprovalOccurrence;
-use wyrd_spec::verification::{DriftVerdict, VerificationError};
-use wyrd_sql::queries::verifier_executions::TerminalStatus;
 
 use wyrd_server_github::extraction::PULL_REQUEST_EXTRACT_VERSION;
-
-/// The typed result of one engine execution.
-///
-/// The runner maps each variant to exactly one transition: `Completed`
-/// stages the result and completes, `Retry` reschedules the same execution
-/// and input within its attempt budget, `Deferred` requeues after one poll
-/// interval without charging an attempt, `Parked` persists the waiting
-/// state and requeues the same execution without charging an attempt, and
-/// `Terminal` settles without a verdict.
-#[derive(Debug, PartialEq)]
-pub enum EngineOutcome {
-    /// The engine produced a verdict and its breakdown.
-    Completed(vala_verify::blocks::Retained<ExecutedOutcome>),
-    /// A transient failure; the same execution and frozen input may be
-    /// attempted again.
-    Retry(VerificationError),
-    /// Bifrost refused an input read, or the process refused a hosted block
-    /// a Python worker or workspace, at admission. That is backpressure from
-    /// shared capacity, not a failure of this execution, so it waits one poll
-    /// interval and tries again without spending an attempt.
-    Deferred(VerificationError),
-    /// Every runnable step settled and the rest read deferred inputs not yet
-    /// published or wait on undecided approval occurrences, both named here.
-    /// The execution releases its compute and waits for the publication or
-    /// decision, or its deadline.
-    Parked(BTreeSet<SlotName>, Vec<ApprovalOccurrence>),
-    /// A terminal failure that carries no verdict.
-    Terminal(TerminalStatus, VerificationError),
-}
 
 /// The bounded human-readable summary frozen into each Operator failure
 /// context.

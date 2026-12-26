@@ -20,8 +20,8 @@
 //! A workspace streams each download to disk, retaining a charged copy
 //! for citation checks only when memory permits.
 //! The reader is also the Agent
-//! executor's [`EvidenceReader`] and the `extract` action's
-//! [`ActionExecutor`]. Bound to an execution's state, it also reads the
+//! executor's [`EvidenceReader`] and runs `extract` actions
+//! ([`TenantEvidence::extract`]). Bound to an execution's state, it also reads the
 //! publications that execution's steps accepted, which workspaces stage the
 //! same way through `steps.<id>.publications` references.
 
@@ -35,14 +35,12 @@ use base64::Engine as _;
 use futures_util::{TryFutureExt as _, TryStreamExt as _};
 use sha2::Digest as _;
 use skald_spec::{MediaFormat, MediaRef, MediaSource};
-use vala_verify::blocks::{
-    ActionExecutor, ActionOutput, BlockCall, BlockError, CallValue, EngineError, EvidenceReader,
-    Retained,
-};
+use vala_verify_agent::EvidenceMedia;
+use vala_verify_eval::{ActionOutput, BlockError, EngineError, EvidenceReader, Retained};
 use wyrd_extract::{EXTRACT_VERSION, Extraction, Image, Units, locates, quoted};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, Workload};
 use wyrd_spec::auth::{CardPermissionScope, Sha256Hex};
-use wyrd_spec::card::verifier::{Action, InputSlot};
+use wyrd_spec::card::verifier::InputSlot;
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::{CardUid, SlotName};
 use wyrd_spec::reference::{CardRef, CardRefIdentity};
@@ -62,7 +60,7 @@ use super::registry::refusal;
 use super::workspace::Staging;
 use super::{HostedLimits, extract_refused};
 use crate::domain_state::VerificationState;
-use crate::state::RunState;
+use crate::state::HostedRunState;
 use wyrd_server_auth::Caller;
 use wyrd_server_registry::cards::service::require_object;
 use wyrd_server_registry::cards::{authorize_card_ref, get_card_objects_by_ref_for};
@@ -103,7 +101,7 @@ pub struct TenantEvidence {
     limits: HostedLimits,
     /// The execution state whose accepted publications are readable; `None`
     /// for a reader bound to no execution.
-    execution: Option<Arc<RunState>>,
+    execution: Option<Arc<HostedRunState>>,
     /// The process memory ledger every read is charged to before it runs.
     memory: ByteLedger,
     /// The process Citation Index, which workspaces and citation validation
@@ -235,7 +233,7 @@ impl TenantEvidence {
 
     /// This reader, bound to read the publications `execution` accepted.
     #[must_use]
-    pub fn with_execution(mut self, execution: Arc<RunState>) -> Self {
+    pub fn with_execution(mut self, execution: Arc<HostedRunState>) -> Self {
         self.execution = Some(execution);
         self
     }
@@ -1033,6 +1031,68 @@ pub(super) struct StoredFile {
 }
 
 #[async_trait]
+impl EvidenceMedia for TenantEvidence {
+    /// Read `evidence` as inline provider-native media, returned with the
+    /// process memory charge for its encoding, which the Agent call holds
+    /// while its provider request carries the media. The encoding is charged
+    /// before the bytes are encoded, beside the read bytes, whose charge
+    /// returns once they are dropped. The encoding is CPU work, so it runs
+    /// on a blocking worker holding a CPU lane as the enclosing operation's
+    /// work, admitted like any new verification work.
+    ///
+    /// # Errors
+    /// Returns [`Self::read`]'s errors, [`BlockError::Terminal`] for a
+    /// format with no native media kind, and [`BlockError::Busy`] when
+    /// process memory cannot hold the read bytes and their encoding now,
+    /// and [`BlockError::Retryable`] when the encoding's worker stops.
+    async fn media(
+        &self,
+        evidence: &InputDeclaration,
+    ) -> Result<(MediaRef, Box<dyn std::any::Any + Send + Sync>), BlockError> {
+        let (Loaded { bytes, mut charge }, format) = self.read(evidence).await?;
+        let kind = format.native_kind().ok_or_else(|| BlockError::Terminal {
+            reason: format!(
+                "{format} is not provider-native media; read it through a step workspace"
+            ),
+        })?;
+        let encoded = u64::try_from(base64::encoded_len(bytes.len(), true).unwrap_or(usize::MAX))
+            .unwrap_or(u64::MAX);
+        charge.try_grow(encoded).map_err(|_| BlockError::Busy {
+            reason: "process memory cannot hold the encoded evidence media now".to_owned(),
+        })?;
+        let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let workloads = self.state.resources.workloads();
+        let context = workloads
+            .admit(Workload::Verification, Some(self.tenant()), None)
+            .await
+            .context();
+        let lanes = workloads.lanes().clone();
+        // The worker owns the bytes and their charge together, so a
+        // cancelled call leaves both charged until the worker finishes; the
+        // raw bytes drop there as soon as they encode.
+        let (data, charge) = tokio::task::spawn_blocking(move || {
+            let data = lanes.run_blocking(context, || {
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            });
+            charge.shrink(read);
+            (data, charge)
+        })
+        .await
+        .map_err(|error| BlockError::Retryable {
+            reason: format!("the evidence media encoding stopped: {error}"),
+        })?;
+        let media = MediaRef {
+            kind,
+            source: MediaSource::Base64 {
+                mime_type: format.mime().to_owned(),
+                data,
+            },
+        };
+        Ok((media, Box::new(charge)))
+    }
+}
+
+#[async_trait]
 impl EvidenceReader for TenantEvidence {
     /// The inventory paths of exact Artifact `card` that `path` selects, in
     /// path order, under the caller's audited `card:read`.
@@ -1158,65 +1218,6 @@ impl EvidenceReader for TenantEvidence {
         lock(&self.consumed).clone()
     }
 
-    /// Read `evidence` as inline provider-native media, returned with the
-    /// process memory charge for its encoding, which the Agent call holds
-    /// while its provider request carries the media. The encoding is charged
-    /// before the bytes are encoded, beside the read bytes, whose charge
-    /// returns once they are dropped. The encoding is CPU work, so it runs
-    /// on a blocking worker holding a CPU lane as the enclosing operation's
-    /// work, admitted like any new verification work.
-    ///
-    /// # Errors
-    /// Returns [`Self::read`]'s errors, [`BlockError::Terminal`] for a
-    /// format with no native media kind, and [`BlockError::Busy`] when
-    /// process memory cannot hold the read bytes and their encoding now,
-    /// and [`BlockError::Retryable`] when the encoding's worker stops.
-    async fn media(
-        &self,
-        evidence: &InputDeclaration,
-    ) -> Result<(MediaRef, Box<dyn std::any::Any + Send + Sync>), BlockError> {
-        let (Loaded { bytes, mut charge }, format) = self.read(evidence).await?;
-        let kind = format.native_kind().ok_or_else(|| BlockError::Terminal {
-            reason: format!(
-                "{format} is not provider-native media; read it through a step workspace"
-            ),
-        })?;
-        let encoded = u64::try_from(base64::encoded_len(bytes.len(), true).unwrap_or(usize::MAX))
-            .unwrap_or(u64::MAX);
-        charge.try_grow(encoded).map_err(|_| BlockError::Busy {
-            reason: "process memory cannot hold the encoded evidence media now".to_owned(),
-        })?;
-        let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let workloads = self.state.resources.workloads();
-        let context = workloads
-            .admit(Workload::Verification, Some(self.tenant()), None)
-            .await
-            .context();
-        let lanes = workloads.lanes().clone();
-        // The worker owns the bytes and their charge together, so a
-        // cancelled call leaves both charged until the worker finishes; the
-        // raw bytes drop there as soon as they encode.
-        let (data, charge) = tokio::task::spawn_blocking(move || {
-            let data = lanes.run_blocking(context, || {
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            });
-            charge.shrink(read);
-            (data, charge)
-        })
-        .await
-        .map_err(|error| BlockError::Retryable {
-            reason: format!("the evidence media encoding stopped: {error}"),
-        })?;
-        let media = MediaRef {
-            kind,
-            source: MediaSource::Base64 {
-                mime_type: format.mime().to_owned(),
-                data,
-            },
-        };
-        Ok((media, Box::new(charge)))
-    }
-
     /// Classify each citation against its slot's pinned evidence: rejected
     /// when the slot is not pinned, when its locator names no location in
     /// the slot's extraction, or when its quote does not occur exactly once
@@ -1278,26 +1279,16 @@ impl EvidenceReader for TenantEvidence {
     }
 }
 
-#[async_trait]
-impl ActionExecutor for TenantEvidence {
-    /// Run an `extract` action: read its `from` evidence and extract it on
-    /// the blocking pool into the locked output shape.
+impl TenantEvidence {
+    /// Read `evidence` and extract it on the blocking pool into the locked
+    /// `extract` output shape.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] for a non-extract action or a `from`
-    /// that is not evidence, [`Self::read`]'s errors, extraction refusals,
+    /// Returns [`Self::read`]'s errors, extraction refusals,
     /// [`BlockError::Busy`] when the extracted output cannot grow, and
     /// [`BlockError::Retryable`] when the blocking task fails.
-    async fn execute(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
-        let Action::Extract { .. } = call.block else {
-            return Err(terminal("the extract executor runs only extract actions"));
-        };
-        let Some(CallValue::Evidence(declaration)) =
-            call.inputs.get("from").map(|input| &input.value)
-        else {
-            return Err(terminal("extract reads only media evidence"));
-        };
-        let (loaded, format) = self.read(declaration).await?;
+    pub async fn extract(&self, evidence: &InputDeclaration) -> Result<ActionOutput, BlockError> {
+        let (loaded, format) = self.read(evidence).await?;
         let limits = self.limits.extract();
         tokio::task::spawn_blocking(move || loaded.action(format, &limits))
             .await
@@ -1498,7 +1489,7 @@ mod pg_tests {
     use super::*;
     use crate::domain_state::test_support::{test_caller, test_state};
     use crate::hosted::workspace::Workspaces;
-    use vala_verify::blocks::CallInput;
+    use vala_verify_eval::{CallInput, CallValue};
     use wyrd_runtime::resources::ProcessResources;
     use wyrd_spec::storage::{ObjectDetail, UploadId};
 

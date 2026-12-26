@@ -4,6 +4,7 @@
 //! concrete provider clients. Clients serialize native `skald-spec` request
 //! variants directly and decode native response variants.
 
+pub mod accounting;
 pub mod auth;
 pub mod clients;
 pub mod endpoint;
@@ -15,6 +16,7 @@ pub mod stream;
 pub mod trait_;
 pub mod transport;
 
+pub use accounting::{calculate_request_context_usage, calculate_request_input_tokens};
 pub use clients::{
     AnthropicClient, GoogleClient, JevClient, MediaAnswer, OpenAiBatchRoute, OpenAiClient,
     OpenAiMediaRoute, OpenAiRoute, ProviderByteStream, RequestBody, UploadContent, UploadFile,

@@ -28,9 +28,11 @@ use vala_verify_history::{
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
+use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::state::ExecutionState;
 
+use crate::account::{HistoryAccount, Need, Reserved};
 use crate::state::{CheckpointRecord, StateError, StateRow};
 use crate::{ClaimFacts, ClaimHost, VerificationQueue, VerificationRecording};
 
@@ -41,20 +43,96 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// The changes a live state made since its last frozen revision, as its
 /// protocol needs them.
+///
+/// A protocol whose record is limited refuses what does not fit; the live
+/// state then stays as it was. The defaults are those of one that is not.
 pub trait Captured: Send + 'static {
-    /// Keep `fact`, which the live state just applied.
-    fn capture(&mut self, fact: &Fact<'_>);
+    /// Everything captured since the last frozen revision.
+    type Batch: Send;
+
+    /// Whether what an execution records is limited.
+    const LIMITED: bool = false;
+
+    /// Keep `fact`, which the live state applies next, and return whether it
+    /// fits.
+    fn capture(&mut self, _fact: &Fact<'_>) -> bool {
+        true
+    }
+
+    /// Keep the terminal decision `fact` and return whether it fits.
+    fn close(&mut self, _fact: &Fact<'_>) -> bool {
+        true
+    }
+
+    /// Account for what an outcome repeats of `spec`, which is about to run.
+    fn declare(&mut self, _spec: &VerifierSpec) {}
+
+    /// Keep room for `need`, whose attempt is already recorded as `sequence`
+    /// if there is one.
+    fn reserve(&mut self, _need: &Need, _sequence: Option<i64>) -> Reserved {
+        Reserved::Room(0)
+    }
+
+    /// Give back what the room `id` did not use.
+    fn release(&mut self, _id: u64) {}
+
+    /// Whether something did not fit, so only a failure can still be
+    /// recorded.
+    fn exhausted(&self) -> bool {
+        false
+    }
+
+    /// Take the batch the next revision freezes.
+    fn take(&mut self) -> Self::Batch;
 }
 
+/// Nothing: a whole checkpoint is copied from the state itself.
 impl Captured for () {
-    /// Keep nothing: a whole checkpoint is copied from the state itself.
-    fn capture(&mut self, _fact: &Fact<'_>) {}
+    type Batch = ();
+
+    /// Nothing to take.
+    fn take(&mut self) {}
 }
 
-impl Captured for Facts {
-    /// Encode the fact into the next batch.
-    fn capture(&mut self, fact: &Fact<'_>) {
-        Self::capture(self, fact);
+/// New facts within a history's limits.
+impl Captured for HistoryAccount {
+    type Batch = Facts;
+
+    const LIMITED: bool = true;
+
+    /// Encode the fact into the next batch, if it fits.
+    fn capture(&mut self, fact: &Fact<'_>) -> bool {
+        Self::capture(self, fact)
+    }
+
+    /// Encode the decision into the next batch, if it fits.
+    fn close(&mut self, fact: &Fact<'_>) -> bool {
+        Self::close(self, fact)
+    }
+
+    /// Owe the outcome's copy of the declarations.
+    fn declare(&mut self, spec: &VerifierSpec) {
+        Self::declare(self, spec);
+    }
+
+    /// The account's own answer.
+    fn reserve(&mut self, need: &Need, sequence: Option<i64>) -> Reserved {
+        Self::reserve(self, need, sequence)
+    }
+
+    /// Release the room.
+    fn release(&mut self, id: u64) {
+        Self::release(self, id);
+    }
+
+    /// The account's own answer.
+    fn exhausted(&self) -> bool {
+        Self::exhausted(self)
+    }
+
+    /// The pending facts, which the account counts as recorded.
+    fn take(&mut self) -> Facts {
+        self.freeze()
     }
 }
 
@@ -104,8 +182,9 @@ pub trait ClaimRecording: Send + Sync + Sized + 'static {
         cards: Option<(&CardRef, &CardRef)>,
     ) -> impl Future<Output = Result<Recovered<Self>, StateError>> + Send;
 
-    /// An empty capture for a new writer.
-    fn captured(&self) -> Self::Captured;
+    /// The capture of a new writer that resumes `state`, accepted at
+    /// `position`.
+    fn captured(&self, position: &Self::Position, state: &ExecutionState) -> Self::Captured;
 
     /// Wait for capacity for one revision.
     fn reserve(&self) -> impl Future<Output = Self::Reservation> + Send;
@@ -117,7 +196,7 @@ pub trait ClaimRecording: Send + Sync + Sized + 'static {
         tenant: DataTenantId,
         row: &Arc<StateRow>,
         position: Self::Position,
-        captured: Self::Captured,
+        captured: <Self::Captured as Captured>::Batch,
         state: impl FnOnce() -> Retained<ExecutionState>,
     ) -> Self::Frozen;
 
@@ -178,7 +257,7 @@ impl<W: VerificationRecording + 'static> ClaimRecording for W {
     }
 
     /// Nothing to capture.
-    fn captured(&self) {}
+    fn captured(&self, _position: &i64, _state: &ExecutionState) {}
 
     /// The host's own capacity.
     fn reserve(&self) -> impl Future<Output = Self::Reservation> + Send {
@@ -487,7 +566,7 @@ impl<W: HistoryRecording, L: HistoryLease> ClaimRecording for SelectedProgress<W
     type Stored = W::Frames;
     type Origin = Admission;
     type Position = Chain;
-    type Captured = Facts;
+    type Captured = HistoryAccount;
     type Reservation = W::CheckpointReservation;
     type Frozen = (Chain, Facts);
     type Result = <W as VerificationRecording>::Result;
@@ -524,9 +603,10 @@ impl<W: HistoryRecording, L: HistoryLease> ClaimRecording for SelectedProgress<W
         })
     }
 
-    /// No facts, charged to the recording's ledger.
-    fn captured(&self) -> Facts {
-        Facts::new(self.recording.ledger())
+    /// No pending facts beside everything the selected history holds,
+    /// charging later ones to the recording's ledger.
+    fn captured(&self, position: &Chain, state: &ExecutionState) -> HistoryAccount {
+        HistoryAccount::new(self.recording.ledger(), position.extent(), state)
     }
 
     /// The host's own capacity.

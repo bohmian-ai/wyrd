@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 use wyrd_spec::verification::execution::ToolCallRecord;
 
+use crate::checkpoints::Room;
+
 /// The caller-owned tool-call records, request allowance, and host-work
 /// settlement of one logical invocation: a step action across its retries,
 /// or one check.
@@ -31,13 +33,29 @@ use wyrd_spec::verification::execution::ToolCallRecord;
 /// discards a speculative step or reaches its deadline, the host work still
 /// owed moves to the [`HostWork`] it was [adopted by](Self::adopted_by), so
 /// the run's owner can settle it before it records what follows.
-#[derive(Debug)]
 pub struct ToolCallsOwner {
     /// The state its handles share.
     calls: ToolCalls,
     /// Where settlements still owed go when the owner is dropped; `None`
     /// drops them with it.
     orphans: Option<HostWork>,
+    /// What the running attempt may still record; kept until its host work
+    /// has ended.
+    room: Option<Room>,
+}
+
+impl fmt::Debug for ToolCallsOwner {
+    /// The calls and whether room is held for them.
+    ///
+    /// # Errors
+    /// Returns the formatter's error when writing to it fails.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ToolCallsOwner")
+            .field("calls", &self.calls)
+            .field("room", &self.room.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ToolCallsOwner {
@@ -48,6 +66,7 @@ impl Default for ToolCallsOwner {
                 inner: Arc::default(),
             },
             orphans: None,
+            room: None,
         }
     }
 }
@@ -55,11 +74,20 @@ impl Default for ToolCallsOwner {
 impl Drop for ToolCallsOwner {
     /// Hands every settlement whose host work has not ended, including one
     /// a dropped [`Self::settle`] was awaiting, to the adopting
-    /// [`HostWork`].
+    /// [`HostWork`], with the room that work may still use.
     fn drop(&mut self) {
-        if let Some(orphans) = &self.orphans {
-            let owed = std::mem::take(&mut *self.calls.inner.settlements());
-            orphans.pending().extend(owed);
+        let Some(orphans) = &self.orphans else {
+            return;
+        };
+        let owed = std::mem::take(&mut *self.calls.inner.settlements());
+        match self.room.take() {
+            Some(room) if !owed.is_empty() => orphans.adopt(async move {
+                for owed in &owed {
+                    owed.settle().await;
+                }
+                drop(room);
+            }),
+            _ => orphans.pending().extend(owed),
         }
     }
 }
@@ -265,6 +293,17 @@ impl ToolCallsOwner {
     pub fn adopted_by(mut self, work: &HostWork) -> Self {
         self.orphans = Some(work.clone());
         self
+    }
+
+    /// Keep `room` for what the next attempt records, releasing the last
+    /// attempt's.
+    pub(crate) fn hold(&mut self, room: Option<Room>) {
+        self.room = room;
+    }
+
+    /// Whether the running attempt has room for its settlement.
+    pub(crate) const fn has_room(&self) -> bool {
+        self.room.is_some()
     }
 
     /// Report the invocation's spent count to `recorder` after each request
@@ -515,6 +554,28 @@ mod tests {
         settling.await.expect("settled");
         assert!(ended.load(Ordering::SeqCst), "settlement follows the work");
         assert_eq!(format!("{work:?}"), "HostWork { pending: 0 }");
+    }
+
+    /// The room of a dropped invocation is kept until the work that may still
+    /// use it ends, and given back then.
+    ///
+    /// # Panics
+    /// Panics when the room is given back early or kept afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_room_is_kept_until_its_work_ends() {
+        let (release, ended) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
+        let work = HostWork::default();
+        let mut owner = ToolCallsOwner::default().adopted_by(&work);
+        let room = Arc::new(());
+        owner.hold(Some(Box::new(Arc::clone(&room))));
+        owner.handle().defer(held(&release, &ended));
+        drop(owner);
+        assert!(pending(work.settle()).await, "the work goes on");
+        assert_eq!(Arc::strong_count(&room), 2, "its room was given away");
+        release.notify_one();
+        work.settle().await;
+        assert!(ended.load(Ordering::SeqCst));
+        assert_eq!(Arc::strong_count(&room), 1, "its room is kept");
     }
 
     /// Waiters parked behind another's poll take the settlement over when

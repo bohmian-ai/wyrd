@@ -71,6 +71,9 @@ pub const STATE_INCOMPATIBLE: &str = "execution_state_incompatible";
 /// Stable error code when the tenant has no active `UUIDv7` SYSTEM principal
 /// to execute and attribute the result as.
 pub const SYSTEM_PRINCIPAL_MISSING: &str = "system_principal_missing";
+/// Stable error code when an execution recorded all its history can hold, so
+/// it cannot continue.
+pub const EXECUTION_EXHAUSTED: &str = "execution_history_exhausted";
 /// Stable error code when the lease of an execution's final attempt expired
 /// before it recorded a decision.
 const LEASE_EXPIRED: &str = "lease_expired";
@@ -745,6 +748,9 @@ impl<T: Send + Sync> Claim<'_, T> {
 /// the attempt out, but only once the host work those blocks started, left to
 /// `work`, has settled, so no outcome is accepted while it still runs.
 ///
+/// An execution whose history can hold nothing more fails here, whatever its
+/// engine returned.
+///
 /// `last_attempt` is the one attempt-limit decision: it ends a retryable
 /// failure, and tells the engine to judge an unlanded trace, not defer it.
 ///
@@ -764,6 +770,7 @@ async fn compute<H: ClaimHost>(
     last_attempt: bool,
 ) -> Result<Ending, StateError> {
     let started_at = Utc::now();
+    state.declare(spec);
     let outcome = if state.deadline() <= Instant::now() {
         EngineOutcome::timed_out()
     } else {
@@ -775,7 +782,15 @@ async fn compute<H: ClaimHost>(
         .await
         .unwrap_or_else(|_| EngineOutcome::timed_out());
         work.settle().await;
-        outcome
+        // Whatever stopped the engine, an execution that can record nothing
+        // more would only stop there again.
+        match outcome {
+            EngineOutcome::Terminal(..) => outcome,
+            _ if state.exhausted() => {
+                EngineOutcome::Terminal(VerificationExecutionStatus::Errored, exhausted())
+            }
+            outcome => outcome,
+        }
     };
     let decision = match outcome {
         EngineOutcome::Completed(mut outcome) => {
@@ -795,8 +810,12 @@ async fn compute<H: ClaimHost>(
         EngineOutcome::Retry(error) => return Ok(Ending::Undecided(Requeue::Retry(error))),
         EngineOutcome::Deferred(error) => return Ok(Ending::Undecided(Requeue::Defer(error))),
         EngineOutcome::Parked(waiting, approvals) => {
-            let recheck = park(host, system, state, waiting, approvals).await?;
-            return Ok(Ending::Undecided(Requeue::Park(recheck)));
+            match park(host, system, state, waiting, approvals).await {
+                Err(_) if state.exhausted() => {
+                    state.fail(VerificationExecutionStatus::Errored, &exhausted())?
+                }
+                recheck => return Ok(Ending::Undecided(Requeue::Park(recheck?))),
+            }
         }
     };
     Ok(Ending::Decided(decision))
@@ -846,6 +865,14 @@ async fn park<H: ClaimHost>(
             .saturating_duration_since(Instant::now())
             .min(PARK_RECHECK)
     })
+}
+
+/// The failure of an execution that recorded all its history can hold.
+pub(crate) fn exhausted() -> VerificationError {
+    failure(
+        EXECUTION_EXHAUSTED,
+        "the execution exceeds what one execution can record",
+    )
 }
 
 /// An execution failure with a stable `code` and public `message`.

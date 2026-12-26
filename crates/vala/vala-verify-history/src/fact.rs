@@ -20,6 +20,8 @@ use wyrd_spec::verification::state::{
     RecordedApproval, TerminalFailure, TerminalSelection,
 };
 
+use crate::Extent;
+
 /// The pinned input of one execution: the only content of revision zero.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,7 +222,7 @@ pub struct Facts {
     count: u32,
     /// Each fact as its big-endian `u64` length and its JSON.
     payload: Vec<u8>,
-    /// The payload's bytes.
+    /// The payload's allocation.
     memory: ByteCharge,
     /// Why a fact could not be encoded; the facts are then incomplete.
     failed: Option<serde_json::Error>,
@@ -238,20 +240,39 @@ impl Facts {
         }
     }
 
-    /// Append `fact`.
-    ///
-    /// The change it describes has already happened, so its bytes are charged
-    /// even past the ledger's limit. One that does not encode keeps every
-    /// fact captured here from becoming a candidate.
-    pub fn capture(&mut self, fact: &Fact<'_>) {
+    /// Append `fact` if `allowed`, given what it added and its JSON bytes,
+    /// agrees; otherwise hold exactly the facts from before. Returns whether
+    /// it was kept. Its bytes are charged even past the ledger's limit, and
+    /// one that does not encode keeps every fact captured here from becoming
+    /// a candidate.
+    pub fn capture_if(
+        &mut self,
+        fact: &Fact<'_>,
+        allowed: impl FnOnce(Extent, u64) -> bool,
+    ) -> bool {
+        let (count, length, before) = (self.count, self.payload.len(), self.extent());
         self.append(fact);
+        let encoded = (self.payload.len() - length).saturating_sub(8) as u64;
+        let kept = allowed(self.extent().less(before), encoded);
+        if !kept {
+            self.payload.truncate(length);
+            self.payload.shrink_to_fit();
+            self.count = count;
+            let released = self.memory.bytes() - self.payload.capacity() as u64;
+            self.memory.shrink(released);
+        }
+        kept
     }
 
     /// Append the encoding of `item`.
     pub(crate) fn append(&mut self, item: &impl Serialize) {
         let start = self.payload.len();
         self.payload.extend_from_slice(&[0; 8]);
-        if let Err(error) = serde_json::to_writer(&mut self.payload, item) {
+        let encoded = serde_json::to_writer(&mut self.payload, item);
+        let allocated = self.payload.capacity() as u64;
+        self.memory
+            .grow_infallible(allocated.saturating_sub(self.memory.bytes()));
+        if let Err(error) = encoded {
             self.payload.truncate(start);
             self.failed.get_or_insert(error);
             return;
@@ -259,7 +280,15 @@ impl Facts {
         let length = (self.payload.len() - start - 8) as u64;
         self.payload[start..start + 8].copy_from_slice(&length.to_be_bytes());
         self.count = self.count.saturating_add(1);
-        self.memory.grow_infallible(length + 8);
+    }
+
+    /// What the facts take as one revision; nothing while there are none.
+    #[must_use]
+    pub fn extent(&self) -> Extent {
+        if self.count == 0 {
+            return Extent { bytes: 0, facts: 0 };
+        }
+        Extent::revision(self.payload.len(), self.count)
     }
 
     /// The count, encoded payload and charge.
@@ -274,26 +303,35 @@ impl Facts {
     }
 }
 
-/// The encoded items of `payload`, which must hold exactly `count`.
+/// Hand each encoded item of `payload`, which must hold exactly `count`, to
+/// `take` in order.
 ///
 /// # Errors
-/// Returns the reason when a length or the count does not match.
-fn items(payload: &[u8], count: u32) -> Result<Vec<&[u8]>, &'static str> {
-    let mut items = Vec::new();
+/// Returns the reason when a length or the count does not match, and the
+/// first one `take` returns.
+fn items<'a>(
+    payload: &'a [u8],
+    count: u32,
+    mut take: impl FnMut(&'a [u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let mut rest = payload;
-    while let Some((length, after)) = rest.split_first_chunk::<8>() {
+    for _ in 0..count {
+        let (length, after) = rest
+            .split_first_chunk::<8>()
+            .ok_or("the fact count does not match")?;
         let length = usize::try_from(u64::from_be_bytes(*length))
             .map_err(|_| "a fact exceeds this platform")?;
         let (item, after) = after
             .split_at_checked(length)
             .ok_or("a fact is cut short")?;
-        items.push(item);
+        take(item)?;
         rest = after;
     }
-    if !rest.is_empty() || u32::try_from(items.len()) != Ok(count) {
-        return Err("the fact count does not match");
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err("the fact count does not match".to_owned())
     }
-    Ok(items)
 }
 
 /// The pinned input revision zero's `payload` holds.
@@ -301,10 +339,14 @@ fn items(payload: &[u8], count: u32) -> Result<Vec<&[u8]>, &'static str> {
 /// # Errors
 /// Returns why it is not exactly one [`Admission`].
 pub(crate) fn admission(payload: &[u8], count: u32) -> Result<Admission, String> {
-    match items(payload, count)?[..] {
-        [input] => serde_json::from_slice(input).map_err(|error| error.to_string()),
-        _ => Err("revision zero is not one input".to_owned()),
+    let mut admission = None;
+    if count == 1 {
+        items(payload, count, |input| {
+            admission = Some(serde_json::from_slice(input).map_err(|error| error.to_string())?);
+            Ok(())
+        })?;
     }
+    admission.ok_or_else(|| "revision zero is not one input".to_owned())
 }
 
 /// Fold the `count` facts of `payload` into `state`, in order.
@@ -312,10 +354,10 @@ pub(crate) fn admission(payload: &[u8], count: u32) -> Result<Admission, String>
 /// # Errors
 /// Returns why a fact does not decode or cannot follow those before it.
 pub(crate) fn fold(state: &mut ExecutionState, payload: &[u8], count: u32) -> Result<(), String> {
-    for item in items(payload, count)? {
+    items(payload, count, |item| {
         serde_json::from_slice::<Fact<'_>>(item)
             .map_err(|error| error.to_string())?
             .apply(state)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }

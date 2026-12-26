@@ -265,7 +265,7 @@ impl VerificationGraph {
                             // A cancelled block's started host work settles
                             // before its disposition is recorded.
                             engine.host_work.settle().await;
-                            engine.control(&control)?;
+                            engine.control(&control).await?;
                             Ok(Arc::new(Done::Step(Box::new(decided))))
                         }),
                     );
@@ -312,9 +312,6 @@ impl VerificationGraph {
             let done = settled(done, &mut tasks).await?;
             match (node, done.as_ref()) {
                 (Node::Step(index), Done::Awaiting(occurrences)) => {
-                    for occurrence in occurrences {
-                        self.reached(occurrence)?;
-                    }
                     awaiting.insert(index, occurrences.clone());
                 }
                 _ => ledger.insert(node.id(spec).clone(), done),

@@ -28,19 +28,23 @@
 //! - [`ClaimRecording`] - how a claim persists and recovers its state: whole
 //!   checkpoints, or [`SelectedProgress`], the incremental history the queue
 //!   selects one revision of at a time.
+//! - [`HistoryAccount`] - what such a history holds and has promised, within
+//!   its limits.
 //! - [`Dispatcher`] - one execution's block routing over the host's
 //!   operations, and [`Publisher`], its tools' publication routing.
 
+mod account;
 mod claim;
 mod dispatch;
 mod engine;
 mod progress;
 mod state;
 
+pub use account::{HistoryAccount, Need, Reserved};
 pub use claim::{
     CAPABILITY_UNAVAILABLE, Claim, ClaimFacts, ClaimHost, ClaimTarget, EVIDENCE_UNAVAILABLE,
-    EXECUTION_INTERRUPTED, EXECUTION_TIMED_OUT, EngineOutcome, INPUT_INVALID, RESULT_INVALID,
-    RUNTIME_BUSY, ReadFailure, Requeue, STATE_INCOMPATIBLE, STATE_UNAVAILABLE,
+    EXECUTION_EXHAUSTED, EXECUTION_INTERRUPTED, EXECUTION_TIMED_OUT, EngineOutcome, INPUT_INVALID,
+    RESULT_INVALID, RUNTIME_BUSY, ReadFailure, Requeue, STATE_INCOMPATIBLE, STATE_UNAVAILABLE,
     SYSTEM_PRINCIPAL_MISSING, VERIFIER_INVALID,
 };
 pub use dispatch::{

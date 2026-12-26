@@ -20,13 +20,14 @@ use vala_verify_agent::{
 };
 use vala_verify_eval::{
     ActionExecutor, ActionOutput, BlockCall, BlockClock, BlockError, CallInput, CallValue,
-    DriftChecks, EvidenceReader, Position, ToolCallsOwner, TraceSource, TraceUnavailable,
+    DriftChecks, EffectBound, EvidenceReader, Position, ToolCallsOwner, TraceSource,
+    TraceUnavailable,
 };
 use wyrd_runtime::resources::{ProcessResources, Workload};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::agent::{AgentSpec, BuiltinTool, McpSelection};
-use wyrd_spec::card::verifier::{Action, CodeCall, CodeSource, VerifierSpec};
+use wyrd_spec::card::verifier::{Action, Check, CodeCall, CodeSource, VerifierSpec};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::trace::SpanRecord;
@@ -97,15 +98,23 @@ pub(crate) struct MemoryScope {
     claim: Option<Arc<sessions::Claim>>,
     /// Set for a scope another module's host supplies the Agents of.
     supply: Option<Supply>,
+    /// The most that scope's blocks record, by id.
+    bound: Option<Bound>,
 }
 
+/// The most the block of an id records, when it has a maximum.
+type Bound = Box<dyn Fn(&TaskId) -> Option<EffectBound> + Send + Sync>;
+
 impl MemoryScope {
-    /// A scope whose Agents reach what `supply` makes of its own resources.
+    /// A scope whose Agents reach what `supply` makes of its own resources,
+    /// each block recording at most its `bound`.
     pub(crate) fn supplied(
+        bound: impl Fn(&TaskId) -> Option<EffectBound> + Send + Sync + 'static,
         supply: impl Fn(AgentResources) -> AgentResources + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             supply: Some(Box::new(supply)),
+            bound: Some(Box::new(bound)),
             ..Self::default()
         })
     }
@@ -263,6 +272,16 @@ impl WyrdGatewayCaller for MemoryAgent {
 
 impl ExecutionScope for MemoryScope {
     type PullRequest = &'static str;
+
+    /// What the scope was given for the block.
+    fn action_bound(&self, call: &BlockCall<'_, Action>) -> Option<EffectBound> {
+        self.bound.as_ref()?(call.id)
+    }
+
+    /// As [`Self::action_bound`].
+    fn check_bound(&self, call: &BlockCall<'_, Check>) -> Option<EffectBound> {
+        self.bound.as_ref()?(call.id)
+    }
 
     /// [`NoEvidence`].
     fn evidence(&self) -> Arc<dyn EvidenceReader> {

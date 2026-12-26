@@ -14,7 +14,7 @@ use super::scope::StepDone;
 use super::{Instance, VerificationGraph};
 use crate::block::Retained;
 use crate::calls::ToolCallsOwner;
-use crate::checkpoints::Checkpoints;
+use crate::checkpoints::{Checkpoints, Growth, Room};
 use crate::error::EngineError;
 
 /// One queued execution's invocation record and what it already holds.
@@ -220,6 +220,18 @@ impl VerificationGraph {
             .sum()
     }
 
+    /// Wait for room to record `growth`; a run without checkpoints records
+    /// nothing and always has it.
+    ///
+    /// # Errors
+    /// Returns the store's refusal.
+    pub(super) async fn room(&self, growth: Growth<'_>) -> Result<Room, EngineError> {
+        match &self.checkpoints {
+            Some(checkpointed) => checkpointed.store.admit(growth).await,
+            None => Ok(Box::new(())),
+        }
+    }
+
     /// Record that the attempt `producer` starts, before it is dispatched.
     ///
     /// # Errors
@@ -275,18 +287,20 @@ impl VerificationGraph {
     }
 
     /// Record the scheduling decision `control`, before anything depends on
-    /// it.
+    /// it, once there is room for it.
     ///
     /// # Errors
-    /// Returns [`EngineError::Checkpoint`] when the decision cannot commit.
-    pub(super) fn control(&self, control: &ControlRecord) -> Result<(), EngineError> {
-        match &self.checkpoints {
-            Some(checkpointed) => checkpointed
-                .store
-                .control(control)
-                .map_err(EngineError::Checkpoint),
-            None => Ok(()),
-        }
+    /// Returns [`EngineError::Checkpoint`] when the decision cannot commit,
+    /// and [`Self::room`]'s refusal.
+    pub(super) async fn control(&self, control: &ControlRecord) -> Result<(), EngineError> {
+        let Some(checkpointed) = &self.checkpoints else {
+            return Ok(());
+        };
+        let _room = self.room(Growth::Control(control)).await?;
+        checkpointed
+            .store
+            .control(control)
+            .map_err(EngineError::Checkpoint)
     }
 
     /// Record `waits`, the complete snapshot of tasks held for deferred
@@ -304,18 +318,27 @@ impl VerificationGraph {
         }
     }
 
-    /// Record that the approval `occurrence` was reached, so a queued host
-    /// offers it for a decision while independent work continues.
+    /// Record that the approval `occurrences` were reached, once there is
+    /// room for them, so a queued host offers them for a decision while
+    /// independent work continues.
     ///
     /// # Errors
-    /// Returns [`EngineError::Checkpoint`] when the host cannot record it.
-    pub(super) fn reached(&self, occurrence: &ApprovalOccurrence) -> Result<(), EngineError> {
-        match &self.checkpoints {
-            Some(checkpointed) => checkpointed
+    /// Returns [`EngineError::Checkpoint`] when the host cannot record one,
+    /// and [`Self::room`]'s refusal.
+    pub(super) async fn reached(
+        &self,
+        occurrences: &[ApprovalOccurrence],
+    ) -> Result<(), EngineError> {
+        let Some(checkpointed) = &self.checkpoints else {
+            return Ok(());
+        };
+        let _room = self.room(Growth::Approvals(occurrences)).await?;
+        for occurrence in occurrences {
+            checkpointed
                 .store
                 .reached(occurrence)
-                .map_err(EngineError::Checkpoint),
-            None => Ok(()),
+                .map_err(EngineError::Checkpoint)?;
         }
+        Ok(())
     }
 }

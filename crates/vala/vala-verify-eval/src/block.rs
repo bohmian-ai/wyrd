@@ -369,9 +369,44 @@ pub struct CheckOutput {
     pub consumed: BTreeSet<SlotName>,
 }
 
+/// The most one attempt of an effect may record, which whoever runs it
+/// enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectBound {
+    /// JSON bytes of everything it returns: output or judgment, reason,
+    /// provenance, citations and tool-call records.
+    pub result_bytes: u64,
+    /// Tool requests it may spend.
+    pub tool_calls: u32,
+    /// Session turns and publications it may record.
+    pub records: u32,
+    /// JSON bytes of each of them, with its identity. A File counts as its
+    /// descriptor, never its content.
+    pub record_bytes: u64,
+}
+
+impl EffectBound {
+    /// An effect that only returns at most `result_bytes`.
+    #[must_use]
+    pub const fn returning(result_bytes: u64) -> Self {
+        Self {
+            result_bytes,
+            tool_calls: 0,
+            records: 0,
+            record_bytes: 0,
+        }
+    }
+}
+
 /// Runs data-producing step actions.
 #[async_trait]
 pub trait ActionExecutor: Send + Sync {
+    /// The most `call` may record, or `None` when nothing enforces a maximum;
+    /// an execution whose record is limited then never runs it.
+    fn bound(&self, _call: &BlockCall<'_, Action>) -> Option<EffectBound> {
+        None
+    }
+
     /// Run one action attempt.
     ///
     /// # Errors
@@ -387,6 +422,11 @@ pub trait ActionExecutor: Send + Sync {
 /// Runs verdict-producing requirement checks.
 #[async_trait]
 pub trait CheckExecutor: Send + Sync {
+    /// As [`ActionExecutor::bound`].
+    fn bound(&self, _call: &BlockCall<'_, Check>) -> Option<EffectBound> {
+        None
+    }
+
     /// Run one check.
     ///
     /// # Errors

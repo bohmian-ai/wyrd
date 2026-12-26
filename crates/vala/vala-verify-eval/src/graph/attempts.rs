@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::card::verifier::{Action, Check, Step};
@@ -12,14 +13,16 @@ use wyrd_spec::ids::SlotName;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
 use wyrd_spec::verification::execution::{
-    ProducerInvocation, Speculation, StepResult, StepStatus, ToolCallRecord,
+    InvocationSettlement, ProducerInvocation, Speculation, StepResult, StepStatus, ToolCallRecord,
 };
 
-use super::binding::Bindings;
+use super::binding::{Bindings, pull_request_source};
 use super::progress::{instance_key, producer};
 use super::scope::{Missing, Settled, StepDone, attempt_records};
 use super::{Instance, VerificationGraph};
-use crate::block::{ActionOutput, BlockCall, Position, Retained};
+use crate::block::{ActionOutput, BlockCall, EffectBound, Position, Retained};
+use crate::calls::ToolCallsOwner;
+use crate::checkpoints::Growth;
 use crate::error::{BlockError, EngineError};
 
 /// Step or requirement reason when the run's `max_agent_invocations` budget
@@ -260,8 +263,6 @@ pub(super) fn unrun(step: &Step, gap: Missing, speculation: Speculation) -> Step
 
 /// The final attempt of one step action.
 pub(super) struct Attempted {
-    /// Tool spend to preserve if the checkpoint copy is refused.
-    pub(super) spent: u32,
     /// Attempts made, retries included.
     pub(super) attempts: u32,
     /// Wall time across every attempt.
@@ -424,6 +425,47 @@ impl VerificationGraph {
             .insert(instance_key(producer), attempt);
     }
 
+    /// What the attempt `producer` of `step`, dispatched as `call`, may
+    /// record: its bounded effect beside what earlier attempts' `tool_calls`
+    /// already add to the settlement. An approval returns its decided receipt.
+    fn action_growth<'a>(
+        &self,
+        step: &Step,
+        bindings: &Bindings,
+        producer: &'a Producer,
+        call: &BlockCall<'_, Action>,
+        tool_calls: &ToolCallsOwner,
+    ) -> Growth<'a> {
+        let mut sources = bindings.sources();
+        sources.insert(pull_request_source());
+        let instance = (producer.item_index, producer.iteration_index);
+        let bound = if matches!(step.action, Action::Approval { .. }) {
+            self.decisions
+                .get(&(step.id.clone(), instance.0, instance.1))
+                .and_then(|receipt| serde_json::to_vec(receipt).ok())
+                .map(|receipt| EffectBound::returning(receipt.len() as u64))
+        } else {
+            self.actions.bound(call)
+        };
+        Growth::Effect {
+            producer,
+            settlement: InvocationSettlement::Action {
+                result: Box::new(StepResult {
+                    id: step.id.clone(),
+                    status: StepStatus::Succeeded,
+                    output: Some(Value::Null),
+                    attempts: producer.attempt,
+                    duration_ms: u64::MAX,
+                    reason: Some(BUDGET_SPENT.to_owned()),
+                    provenance: None,
+                    tool_calls: tool_calls.settled(),
+                }),
+                sources,
+            },
+            bound,
+        }
+    }
+
     /// Run one step's action, retrying retryable failures and per-attempt
     /// timeouts within its retry budget.
     ///
@@ -443,14 +485,16 @@ impl VerificationGraph {
     /// attempts earlier runs recorded, so an invocation whose interrupted
     /// attempts already spent its retries fails without dispatching again.
     /// An Agent action finding the run's invocation budget spent fails
-    /// without dispatching, with reason [`BUDGET_SPENT`].
+    /// without dispatching, with reason [`BUDGET_SPENT`]. Each attempt first
+    /// waits, spending nothing, for room to record all it may produce, which
+    /// `tool_calls` keeps until the caller committed the result.
     ///
     /// # Errors
     /// Returns [`EngineError::Busy`] as soon as an attempt is refused process
     /// capacity and [`EngineError::DefinitionUnavailable`] as soon as its
     /// exact definition is unavailable, either without spending the step's
     /// retries or settling the step, and [`EngineError::Checkpoint`] when an
-    /// attempt cannot be recorded.
+    /// attempt cannot be recorded, as when there can be no room for it.
     #[tracing::instrument(
         name = "verification.block",
         level = "debug",
@@ -463,11 +507,11 @@ impl VerificationGraph {
         bindings: &Bindings,
         deadline: Instant,
         instance: Instance,
+        tool_calls: &mut ToolCallsOwner,
     ) -> Result<Attempted, EngineError> {
         let mut attempts = self.recorded(&step.id, instance);
         if attempts > step.retries {
             return Ok(Attempted {
-                spent: 0,
                 attempts,
                 duration: Duration::ZERO,
                 result: Err(ATTEMPTS_INTERRUPTED.to_owned()),
@@ -477,11 +521,27 @@ impl VerificationGraph {
         let _permits = self.admit().await;
         let started = Instant::now();
         let agent = matches!(step.action, Action::Agent(_));
-        let tool_calls = self.resumed_tool_calls(&step.id, instance);
         loop {
+            let producer = producer(&step.id, instance, attempts + 1);
+            let mut call = BlockCall {
+                id: &step.id,
+                position: Position::Step,
+                block: &step.action,
+                inputs: bindings.inputs.clone(),
+                workspace: bindings.workspace.clone(),
+                deadline,
+                attempt: attempts + 1,
+                item_index: instance.0,
+                iteration_index: instance.1,
+                tool_calls: tool_calls.handle(),
+            };
+            tool_calls.hold(None);
+            if self.checkpoints.is_some() {
+                let growth = self.action_growth(step, bindings, &producer, &call, tool_calls);
+                tool_calls.hold(Some(self.room(growth).await?));
+            }
             if agent && !self.spend() {
                 return Ok(Attempted {
-                    spent: tool_calls.spent(),
                     attempts,
                     duration: started.elapsed(),
                     result: Err(BUDGET_SPENT.to_owned()),
@@ -489,26 +549,14 @@ impl VerificationGraph {
                 });
             }
             attempts += 1;
-            let producer = producer(&step.id, instance, attempts);
             self.note_step(&producer, attempts);
             self.begin(&producer)?;
-            self.record_spend(&tool_calls, &producer);
+            self.record_spend(tool_calls, &producer);
             let timeout = step
                 .timeout_seconds
                 .map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds)))
                 .filter(|at| *at < deadline);
-            let call = BlockCall {
-                id: &step.id,
-                position: Position::Step,
-                block: &step.action,
-                inputs: bindings.inputs.clone(),
-                workspace: bindings.workspace.clone(),
-                deadline: timeout.unwrap_or(deadline),
-                attempt: attempts,
-                item_index: instance.0,
-                iteration_index: instance.1,
-                tool_calls: tool_calls.handle(),
-            };
+            call.deadline = timeout.unwrap_or(deadline);
             let timer = BlockTimer::start(&self.clock, "action", action_kind(&step.action));
             let result = if matches!(step.action, Action::Approval { .. }) {
                 self.decided(&step.id, instance)
@@ -542,7 +590,6 @@ impl VerificationGraph {
                 }
                 result => {
                     return Ok(Attempted {
-                        spent: tool_calls.spent(),
                         attempts,
                         duration: started.elapsed(),
                         result: result.map_err(|error| reason(&error)),

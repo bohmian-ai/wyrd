@@ -42,6 +42,7 @@ use wyrd_spec::verification::execution::{
 };
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
+use crate::account::possible;
 use crate::claim::Requeue;
 use crate::progress::{HistoryQueue, HistoryRecording};
 use crate::state::CheckpointRecord;
@@ -689,7 +690,7 @@ impl<R, W: VerificationRecording, Q: VerificationQueue> VerificationEngine<R, W,
 }
 
 impl<R, W: HistoryRecording, Q: HistoryQueue> VerificationEngine<R, W, Q> {
-    /// Stage `input` as revision zero of the execution `key`'s history and
+    /// Stage `input` for `spec` as revision zero of the execution `key`'s history and
     /// activate `admission` with exactly that revision selected, once every
     /// frame of it is acknowledged.
     ///
@@ -699,21 +700,28 @@ impl<R, W: HistoryRecording, Q: HistoryQueue> VerificationEngine<R, W, Q> {
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationInputTooLarge`] when the input cannot
-    /// be recorded, holding nothing.
+    /// be recorded, or leaves no room for what `spec` records at the least,
+    /// holding nothing.
     pub fn submit_history(
         &self,
         reservation: SubmissionReservation<W, Q>,
         key: HistoryKey,
+        spec: &VerifierSpec,
         input: &Admission,
         admission: Q::Admission,
     ) -> Result<(), WyrdError> {
         let SubmissionReservation { queue, input: slot } = reservation;
-        let candidate = Candidate::input(key, input, self.recording.ledger()).map_err(|error| {
-            WyrdError::VerificationInputTooLarge {
-                message: "the verification input cannot be recorded".to_owned(),
-                details: serde_json::json!({ "reason": error.to_string() }),
-            }
-        })?;
+        let too_large = |reason: String| WyrdError::VerificationInputTooLarge {
+            message: "the verification input cannot be recorded".to_owned(),
+            details: serde_json::json!({ "reason": reason }),
+        };
+        let candidate = Candidate::input(key, input, self.recording.ledger())
+            .map_err(|error| too_large(error.to_string()))?;
+        if !possible(spec, input, candidate.chain().extent()) {
+            return Err(too_large(
+                "the Verifier over this input exceeds what one execution can record".to_owned(),
+            ));
+        }
         let selected = candidate.pointer();
         let mut unacknowledged: BTreeSet<_> = candidate.frames().map(|frame| frame.id()).collect();
         let mut activation = Some((queue, admission));

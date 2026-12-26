@@ -1,6 +1,7 @@
 //! The engine's worker over the in-memory queue: real submissions, claims,
 //! renewals and graph runs, restarted from stored values alone.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use tokio::task::JoinSet;
@@ -8,7 +9,9 @@ use vala_verify_agent::{
     AgentResources, AgentTool, AgentToolset, ProviderError, ProviderResponse, ToolError,
     ToolSession, WyrdGatewayCall, WyrdGatewayCaller,
 };
-use vala_verify_eval::{BlockClock, CallInput, Checkpoints, Decisions, DriftChecks, HostWork};
+use vala_verify_eval::{
+    BlockClock, CallInput, Checkpoints, Decisions, DriftChecks, EffectBound, HostWork,
+};
 use wyrd_spec::auth::{Attribution, PrincipalId, Sha256Hex};
 use wyrd_spec::card::agent::{BuiltinTool, McpSelection};
 use wyrd_spec::ids::{EvidenceId, SlotName};
@@ -20,11 +23,13 @@ use wyrd_spec::verification::state::{
     ApprovalOccurrence, ControlRecord, ExecutionState, InvocationRecord, RecordedApproval,
 };
 
-use vala_verify_history::Facts;
+use vala_verify_history::{Chain, Extent, FRAME_BYTES, Fact, Facts};
 use wyrd_runtime::resources::ByteCharge;
 
 use super::*;
-use crate::claim::{EXECUTION_TIMED_OUT, RUNTIME_BUSY, STATE_INCOMPATIBLE, STATE_UNAVAILABLE};
+use crate::claim::{
+    EXECUTION_EXHAUSTED, EXECUTION_TIMED_OUT, RUNTIME_BUSY, STATE_INCOMPATIBLE, STATE_UNAVAILABLE,
+};
 use crate::dispatch::tests::{MemoryScope, sessions};
 use crate::progress::ClaimRecording as _;
 use crate::state::tests::{report, row};
@@ -44,6 +49,15 @@ const DRAIN: Duration = Duration::from_secs(45);
 /// How long the provider takes to answer, in which earlier progress is
 /// selected.
 const ANSWER: Duration = Duration::from_secs(1);
+
+/// The most any attempt here records unless its test says otherwise: its
+/// verdict, one tool run, and the turns and Files around them.
+const BOUND: EffectBound = EffectBound {
+    result_bytes: 16 * 1024,
+    tool_calls: 4,
+    records: 16,
+    record_bytes: 8 * 1024,
+};
 
 /// What the queue is told about every execution here; its input is in its
 /// history.
@@ -77,6 +91,11 @@ struct Agents {
     revoked: bool,
     /// The [`label`] whose next tool run is refused capacity, once.
     busy: Mutex<Option<&'static str>>,
+    /// Steps whose attempts may record something other than [`BOUND`];
+    /// `None` for one without a maximum.
+    bounds: HashMap<&'static str, Option<EffectBound>>,
+    /// The start of every prompt the provider only answers once permitted.
+    held: Option<(&'static str, Semaphore)>,
     /// The live state of the last claim that reached them.
     live: Mutex<Option<Arc<RunState<Progress>>>>,
 }
@@ -165,6 +184,11 @@ impl WyrdGatewayCaller for Agents {
         self.requests.lock().expect("requests").push(request);
         if self.stall {
             std::future::pending::<()>().await;
+        }
+        if let Some((prompt, release)) = &self.held
+            && self.requests().last().is_some_and(|it| it.contains(prompt))
+        {
+            release.acquire().await.expect("a release").forget();
         }
         tokio::time::sleep(ANSWER).await;
         let verdict = json!({ "outcome": "passed", "reason": digest, "citations": citations });
@@ -622,7 +646,9 @@ impl ClaimHost for MemoryClaim<'_> {
             );
         }
         let (agents, live) = (Arc::clone(&self.worker.agents), Arc::clone(state));
-        let scope = MemoryScope::supplied(move |resources| AgentResources {
+        let bounds = self.worker.agents.bounds.clone();
+        let bound = move |id: &TaskId| bounds.get(id.as_str()).copied().unwrap_or(Some(BOUND));
+        let scope = MemoryScope::supplied(bound, move |resources| AgentResources {
             toolset: Arc::new(ClaimTools {
                 agents: Arc::clone(&agents),
                 run: Arc::clone(&live),
@@ -878,7 +904,7 @@ fn submit(engine: &WorkerEngine, cards: &Cards) -> HistoryKey {
     };
     let reservation = engine.reserve_submission().expect("capacity");
     engine
-        .submit_history(reservation, key, &input, QUEUED)
+        .submit_history(reservation, key, &cards.spec, &input, QUEUED)
         .expect("the input is staged");
     engine.recording.history.acknowledge();
     key
@@ -2285,4 +2311,278 @@ async fn an_expired_unreclaimed_lease_cannot_renew_or_settle() {
         MemoryQueue::settle(&mut fresh, &ClaimSettlement::Release).await,
         Ok(Settled::Released)
     );
+}
+
+/// A Verifier of two independent steps that each might record much, and one
+/// that records little.
+fn competing() -> Value {
+    json!({
+        "inputs": { "answer": { "type": "json" } },
+        "steps": [
+            { "id": "wide", "action": agent(
+                "Weigh {{answer}}.", json!({ "answer": "inputs.answer" })) },
+            { "id": "broad", "action": agent(
+                "Weigh again {{answer}}.", json!({ "answer": "inputs.answer" })) },
+            { "id": "narrow", "action": agent(
+                "Glance {{answer}}.", json!({ "answer": "inputs.answer" })) }
+        ],
+        "requirements": [
+            equals("weighed", "steps.wide.output.outcome", json!("passed")),
+            equals("again", "steps.broad.output.outcome", json!("passed"))
+        ]
+    })
+}
+
+/// While one step that might record much is open, another that fits alone but
+/// not beside it, by bytes or by facts, reaches nothing, however long the
+/// first takes; a small one goes on beside it. Once the first settled with
+/// less than it might have, the other runs, and the execution completes
+/// having asked every step once. Cancelled instead, it ends without the other
+/// ever starting. Either way no memory is kept.
+///
+/// # Panics
+/// Panics when the waiting step reaches a tool or the provider, small work
+/// waits, unused room is lost, or memory is kept.
+#[tokio::test(start_paused = true)]
+async fn steps_that_do_not_fit_together_run_apart() {
+    let bytes = EffectBound::returning(Extent::LIMIT.bytes / 3);
+    let facts = EffectBound {
+        records: 30_000,
+        ..EffectBound::returning(0)
+    };
+    for (bound, cancelled) in [(bytes, false), (facts, false), (bytes, true)] {
+        let case = format!("{bound:?}, cancelled: {cancelled}");
+        let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
+        let agents = Arc::new(Agents {
+            bounds: [("wide", Some(bound)), ("broad", Some(bound))].into(),
+            held: Some(("Weigh ", Semaphore::new(0))),
+            ..Agents::default()
+        });
+        let cards = registered(competing());
+        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+        let key = submit(&engine, &cards);
+        let worker = MemoryWorker::new(&recording, &cards, &agents, true);
+        let stop = CancellationToken::new();
+        let called = || {
+            let mut calls = agents.calls();
+            calls.retain(|(step, _)| step != "narrow");
+            calls
+        };
+        let watched = async {
+            until("the small step's end", || agents.reads() == 1).await;
+            tokio::time::sleep(LEASE).await;
+            assert_eq!(called().len(), 1, "{case}: both were started");
+            assert_eq!(agents.calls().len(), 2, "{case}");
+            assert_eq!(agents.requests().len(), 3, "{case}");
+            if cancelled {
+                queue.cancel(key);
+                tokio::time::sleep(LEASE).await;
+            } else {
+                let (_, release) = agents.held.as_ref().expect("a hold");
+                release.add_permits(Semaphore::MAX_PERMITS);
+                until("the completion", || !queue.settled().is_empty()).await;
+            }
+            stop.cancel();
+        };
+        tokio::join!(engine.run_worker(&worker, stop.clone()), watched);
+
+        if cancelled {
+            assert_eq!(called().len(), 1, "{case}: it started after all");
+            assert_eq!(queue.settled(), [], "{case}");
+        } else {
+            let mut calls = called();
+            calls.sort();
+            let once = |step: &str| (step.to_owned(), 1);
+            assert_eq!(calls, [once("broad"), once("wide")], "{case}");
+            assert_eq!(agents.requests().len(), 6, "{case}: a step ran twice");
+            assert_eq!(outcome(&recording)["verdict"], "passed", "{case}");
+        }
+        agents.live.lock().expect("live state").take();
+        assert_eq!(recording.history.ledger.used(), 0, "{case}: memory is kept");
+    }
+}
+
+/// An execution whose next step has no maximum, or whose history already
+/// holds the most bytes or facts ordinary work may, reaches nothing and ends
+/// with one stable failure, which fits what was kept for it. A worker that
+/// died before delivering that failure is followed by one that reads the full
+/// history and delivers the same.
+///
+/// # Panics
+/// Panics when a step runs, the failure is lost or changes, or the execution
+/// stays unfinished.
+#[tokio::test(start_paused = true)]
+async fn an_execution_that_cannot_go_on_ends_with_a_failure() {
+    let ordinary = Extent::ORDINARY;
+    for (case, bound, fills) in [
+        ("no maximum", None, None),
+        (
+            "no bytes left",
+            Some(BOUND),
+            Some(Extent {
+                facts: 0,
+                ..ordinary
+            }),
+        ),
+        (
+            "no facts left",
+            Some(BOUND),
+            Some(Extent {
+                bytes: 0,
+                ..ordinary
+            }),
+        ),
+    ] {
+        let cards = registered(dependent());
+        let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
+        queue.fail_next(usize::MAX);
+        let agents = Arc::new(Agents {
+            bounds: [("review", bound)].into(),
+            ..Agents::default()
+        });
+        let filled = |queue: &MemoryQueue, key| {
+            let history = &recording.history;
+            let input = history.inspect(key, queue.selected(key)).expect("it reads");
+            let full = fills.map(|fills| full(input.chain, fills));
+            let Some((full, chain)) = full else {
+                return;
+            };
+            history.frames.lock().expect("frames").extend(full);
+            let end = chain.selected();
+            queue.executions.lock().expect("queue").queued[0].selected = Some(end);
+        };
+        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+        let key = submit(&engine, &cards);
+        filled(&queue, key);
+        let start = queue.selected(key);
+        let worker = MemoryWorker::new(&recording, &cards, &agents, true);
+        run_until(&engine, &worker, case, || queue.offers() > 0).await;
+        agents.assert_idle(case);
+        let end = advanced(&queue.advances(), start);
+        let history = recording.history.inspect(key, end).expect("it reads");
+        let used = history.chain.extent();
+        assert!(used.fits(Extent::LIMIT), "{case}: {used:?}");
+        assert_eq!(used.fits(ordinary), fills.is_none(), "{case}: {used:?}");
+        let failure = history.state.failure.expect("a selected failure");
+        assert_eq!(failure.error.code, EXECUTION_EXHAUSTED, "{case}");
+        assert_eq!(history.state.invocations, [], "{case}");
+
+        let fresh = MemoryQueue::default();
+        let row = queue.executions.lock().expect("queue").queued[0].clone();
+        fresh.executions.lock().expect("queue").queued = vec![row];
+        let frames = recording.history.frames.lock().expect("frames").clone();
+        let recording = answering(frames);
+        let after = Arc::new(Agents::default());
+        let engine = VerificationEngine::new((), recording.clone(), fresh.clone());
+        let worker = MemoryWorker::new(&recording, &cards, &after, true);
+        run_until(&engine, &worker, case, || !fresh.settled().is_empty()).await;
+        after.assert_idle(case);
+        let ended = ClaimSettlement::Terminate(failure.status, failure.error);
+        assert_eq!(fresh.settled(), [ended], "{case}");
+        assert_eq!(fresh.advances(), [], "{case}: it was decided twice");
+    }
+}
+
+/// The frames of the revision after `chain` that takes its history to exactly
+/// the bytes or the facts of `fills`, whichever is not zero, and their chain.
+///
+/// # Panics
+/// Panics when no revision does.
+fn full(chain: Chain, fills: Extent) -> (Vec<Frame<'static>>, Chain) {
+    let ledger = ByteLedger::new(u64::MAX);
+    let turn = |length: usize| Fact::Turn {
+        session: Cow::Borrowed("s"),
+        turn: Cow::Owned(json!("x".repeat(length))),
+    };
+    let left = fills.less(chain.extent());
+    let mut facts = Facts::new(&ledger);
+    if left.facts == 0 {
+        let empty = Extent::encoded(&turn(0)).expect("it encodes");
+        let (prefix, frame) = (8, FRAME_BYTES as u64);
+        let header = Extent::fact(0).bytes - prefix;
+        let headers = left.bytes.div_ceil(frame + header) * header;
+        let length = usize::try_from(left.bytes - headers - prefix - empty).expect("addressable");
+        assert!(facts.capture_if(&turn(length), |added, _| added.bytes == left.bytes));
+    }
+    for _ in 0..left.facts {
+        assert!(facts.capture_if(&turn(0), |_, _| true));
+    }
+    let next = chain.next(facts).expect("it fits the whole limit");
+    (next.frames().map(Frame::into_owned).collect(), next.chain())
+}
+
+/// Without memory for what its next step may record, an execution defers: no
+/// step starts, no attempt is spent and nothing is recorded. With memory
+/// again it completes.
+///
+/// # Panics
+/// Panics when pressure starts a step, spends an attempt, records progress or
+/// ends the execution.
+#[tokio::test(start_paused = true)]
+async fn memory_pressure_only_defers() {
+    let cards = registered(dependent());
+    let restarted = (answering(Vec::new()), MemoryQueue::default());
+    let (recording, queue) = &restarted;
+    let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+    submit(&engine, &cards);
+    let ledger = &recording.history.ledger;
+    let elsewhere = ledger.try_charge(ledger.available() - (1 << 16));
+    let elsewhere = elsewhere.expect("free memory");
+    deferred("no memory", RUNTIME_BUSY, &cards, &restarted).await;
+    drop(elsewhere);
+    queue.executions.lock().expect("queue").settled.clear();
+    let agents = Arc::new(Agents::default());
+    complete(
+        &engine,
+        &MemoryWorker::new(recording, &cards, &agents, true),
+    )
+    .await;
+    assert_eq!(outcome(recording)["verdict"], "passed");
+}
+
+/// More unselected batches and repeated copies than a whole history may hold
+/// change nothing about a restart: it takes the same next step once, with the
+/// same requests, and needs no more memory than among a few of them but the
+/// frame in hand.
+///
+/// # Panics
+/// Panics when a loser is followed, a step differs or repeats, or memory
+/// grows with what was not selected.
+#[tokio::test(start_paused = true)]
+async fn losers_change_neither_the_next_step_nor_its_memory() {
+    let cards = registered(dependent());
+    let whole = uninterrupted(&cards, Arc::default()).await;
+    let crashed = Crashed::parking(&cards).await;
+    let mut peaks = Vec::new();
+    for (case, losers) in [("clean", 0), ("a few", 1), ("beyond the limit", 60)] {
+        let restarted = crashed.restarted();
+        let history = &restarted.0.history;
+        let elsewhere = ByteLedger::new(u64::MAX);
+        let mut noise = Vec::new();
+        for revision in crashed.advances.iter().map(Selection::previous) {
+            let chain = history.inspect(crashed.key, revision).expect("it reads");
+            for loser in 0..losers {
+                let mut facts = Facts::new(&elsewhere);
+                let turn = Fact::Turn {
+                    session: Cow::Borrowed("lost"),
+                    turn: Cow::Owned(json!([loser, "x".repeat(300_000)])),
+                };
+                assert!(facts.capture_if(&turn, |_, _| true));
+                let loser = chain.chain.next(facts).expect("it fits");
+                noise.extend(loser.frames().map(Frame::into_owned));
+            }
+        }
+        for _ in 0..losers {
+            noise.extend(crashed.frames.iter().cloned());
+        }
+        let bytes = noise.iter().map(|frame| frame.bytes.len()).sum::<usize>();
+        if losers == 60 {
+            assert!(bytes as u64 > Extent::LIMIT.bytes, "{bytes}");
+        }
+        history.frames.lock().expect("frames").extend(noise);
+        resumed(case, &cards, &whole, &crashed, &restarted).await;
+        peaks.push(history.ledger.peak());
+    }
+    assert_eq!(peaks[1], peaks[2], "losers accumulate");
+    assert!(peaks[2] <= peaks[0] + FRAME_BYTES as u64, "{peaks:?}");
 }

@@ -10,8 +10,8 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vala_verify_agent::SessionState as _;
-use vala_verify_eval::Checkpoints as _;
-use vala_verify_history::{Admission, Candidate, FRAME_BYTES, Frame, HistoryKey, Pointer};
+use vala_verify_eval::{Checkpoints as _, EffectBound, EngineError, Growth};
+use vala_verify_history::{Admission, Candidate, Extent, FRAME_BYTES, Frame, HistoryKey, Pointer};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{EvidenceId, ExecutionId, SlotName};
 use wyrd_spec::verification::execution::{
@@ -738,4 +738,53 @@ async fn a_held_batch_coalesces_and_never_repeats_old_facts() {
         held < 2 * FRAME_BYTES as u64,
         "stored batches stay charged: {held}"
     );
+}
+
+/// While one admitted attempt may fill the history, another waits: it goes on
+/// once the first gives its room back, and ends with the writer, still
+/// unadmitted, when the execution is taken over. Every byte charged for
+/// either is returned with the claim.
+///
+/// # Panics
+/// Panics when both are admitted, a waiter is never woken, a former owner
+/// admits anything, or memory is kept.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_attempt_goes_on_or_ends_with_its_writer() {
+    let admitted = Admitted::new();
+    let (state, lease) = admitted.claim();
+    let attempts = [attempt("first"), attempt("second"), attempt("third")];
+    let admit = |at: usize| {
+        state.admit(Growth::Effect {
+            producer: &attempts[at],
+            settlement: succeeded("any", 1),
+            bound: Some(EffectBound::returning(Extent::LIMIT.bytes / 3)),
+        })
+    };
+    let waits = Duration::from_secs(5);
+    let first = admit(0).await.expect("it fits alone");
+    let mut second = admit(1);
+    let waiting = tokio::time::timeout(waits, &mut second).await;
+    assert!(waiting.is_err(), "two attempts share one room");
+    drop(first);
+    let held = second.await.expect("the first's room is free");
+
+    let mut third = admit(2);
+    let waiting = tokio::time::timeout(waits, &mut third).await;
+    assert!(waiting.is_err(), "two attempts share one room");
+    admitted.queue.expire();
+    let (next, _held) = admitted.claim();
+    state.begin(&attempts[1]).expect("it does not know yet");
+    let refused = tokio::time::timeout(waits, third).await;
+    let refused = refused.expect("the writer's end wakes it");
+    assert!(matches!(refused, Err(EngineError::Checkpoint(_))));
+    assert!(matches!(admit(0).await, Err(EngineError::Checkpoint(_))));
+    assert_eq!(
+        next.snapshot().invocations,
+        [],
+        "a former owner recorded it"
+    );
+    drop((held, next, lease));
+    drop(state);
+    quiet().await;
+    assert_eq!(admitted.history().ledger.used(), 0, "memory is kept");
 }

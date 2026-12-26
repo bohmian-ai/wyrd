@@ -28,7 +28,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::ExecutionId;
 
-use crate::{Admission, Facts};
+use crate::{Admission, Extent, Facts};
 
 /// The history format this release writes and reads.
 pub const HISTORY_FORMAT: u32 = 1;
@@ -179,7 +179,9 @@ pub struct Candidate {
     frames: u32,
     /// Its encoded facts.
     payload: Vec<u8>,
-    /// The payload's bytes, returned when the candidate is dropped.
+    /// What the history takes with this revision as its end.
+    extent: Extent,
+    /// The payload's allocation, returned when the candidate is dropped.
     _memory: ByteCharge,
 }
 
@@ -195,21 +197,27 @@ impl Candidate {
     ) -> Result<Self, CandidateError> {
         let mut facts = Facts::new(ledger);
         facts.append(admission);
-        Self::new(key, 0, None, facts)
+        Self::new(key, 0, None, facts, Extent::default())
     }
 
-    /// The `facts` as `revision` of `key` behind `parent`.
+    /// The `facts` as `revision` of `key` behind `parent`, whose history
+    /// takes `before`.
     ///
     /// # Errors
     /// Returns [`CandidateError::Encode`] when a fact did not encode, and
-    /// [`CandidateError::TooLarge`] past the frames one can have.
+    /// [`CandidateError::TooLarge`] past [`Extent::LIMIT`].
     pub(crate) fn new(
         key: HistoryKey,
         revision: i64,
         parent: Option<Parent>,
         facts: Facts,
+        before: Extent,
     ) -> Result<Self, CandidateError> {
         let (facts, payload, memory) = facts.into_parts()?;
+        let extent = before.plus(Extent::revision(payload.len(), facts));
+        if !extent.fits(Extent::LIMIT) {
+            return Err(CandidateError::TooLarge);
+        }
         let mut header = Header {
             key,
             format: HISTORY_FORMAT,
@@ -225,6 +233,7 @@ impl Candidate {
             header,
             frames: frame_count(payload.len()).ok_or(CandidateError::TooLarge)?,
             payload,
+            extent,
             _memory: memory,
         })
     }
@@ -247,6 +256,7 @@ impl Candidate {
                 .parent
                 .map_or(selected.digest, |parent| parent.input),
             selected,
+            extent: self.extent,
         }
     }
 
@@ -286,6 +296,8 @@ pub struct Chain {
     pub(crate) input: Sha256Hex,
     /// The selected revision.
     pub(crate) selected: Pointer,
+    /// What every revision up to it takes.
+    pub(crate) extent: Extent,
 }
 
 impl Chain {
@@ -299,6 +311,12 @@ impl Chain {
     #[must_use]
     pub const fn selected(&self) -> Pointer {
         self.selected
+    }
+
+    /// What the history takes, the admitted input included.
+    #[must_use]
+    pub const fn extent(&self) -> Extent {
+        self.extent
     }
 
     /// `facts` as the one revision that can follow the selected one.
@@ -316,7 +334,7 @@ impl Chain {
             predecessor: self.selected.digest,
             input: self.input,
         };
-        Candidate::new(self.key, revision, Some(parent), facts)
+        Candidate::new(self.key, revision, Some(parent), facts, self.extent)
     }
 }
 

@@ -25,6 +25,7 @@ use super::readiness::{settled, withheld};
 use super::scope::{Cause, Done, Frame, Iteration, Ledger, Missing, Scope, Settled, StepDone};
 use super::tasks::{Prepared, Tasks};
 use crate::block::{BoundJson, CallInput, CallValue, Retained};
+use crate::checkpoints::Growth;
 use crate::error::EngineError;
 
 /// One member of a step: a fanout item, or the step's only member.
@@ -229,7 +230,7 @@ impl VerificationGraph {
                 Some(control) => {
                     let engine = self;
                     Ok(Prepared::Run(Box::pin(async move {
-                        engine.control(&control)?;
+                        engine.control(&control).await?;
                         Ok(done)
                     })))
                 }
@@ -379,7 +380,7 @@ impl VerificationGraph {
         let ledger = Arc::new(ledger.clone());
         Ok(Prepared::Run(Box::pin(async move {
             for control in record.iter().chain(&freeze) {
-                engine.control(control)?;
+                engine.control(control).await?;
             }
             let started = Instant::now();
             let fanout = spec.steps[index].foreach.is_some();
@@ -394,6 +395,7 @@ impl VerificationGraph {
                 }
             }
             if !awaiting.is_empty() {
+                engine.reached(&awaiting).await?;
                 return Ok(Arc::new(Done::Awaiting(awaiting)));
             }
             let mut done = aggregate(&spec.steps[index], settled, fanout, started.elapsed())?;
@@ -533,9 +535,11 @@ impl VerificationGraph {
                                 message: message.clone(),
                             }));
                         }
-                        let attempted = self.attempt(step, &bindings, deadline, instance).await?;
+                        let mut tool_calls = self.resumed_tool_calls(&step.id, instance);
+                        let attempted = self
+                            .attempt(step, &bindings, deadline, instance, &mut tool_calls)
+                            .await?;
                         let attempts = attempted.attempts;
-                        let spent = attempted.spent;
                         let mut reached = bindings.sources();
                         if extracts_pull_request(step) {
                             reached.insert(pull_request_source());
@@ -549,7 +553,7 @@ impl VerificationGraph {
                                 Ok(record) => record,
                                 Err(error) => {
                                     self.note_step(&producer, attempts - 1);
-                                    self.forget(&producer, spent)?;
+                                    self.forget(&producer, tool_calls.spent())?;
                                     return Err(error);
                                 }
                             };
@@ -557,6 +561,12 @@ impl VerificationGraph {
                                 result: Box::new(reported.value),
                                 sources: sources(&own.state),
                             };
+                            // An invocation whose interrupted attempts spent its
+                            // retries settles without having dispatched.
+                            if !tool_calls.has_room() {
+                                let growth = Growth::Settlement(&producer, &settled);
+                                tool_calls.hold(Some(self.room(growth).await?));
+                            }
                             self.commit(
                                 &producer,
                                 Retained {

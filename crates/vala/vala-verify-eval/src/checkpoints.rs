@@ -1,9 +1,38 @@
 //! The invocation record a queued execution keeps while its graph runs.
 
+use async_trait::async_trait;
 use wyrd_spec::verification::execution::{InputWait, InvocationSettlement, Producer};
 use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord};
 
-use crate::block::Retained;
+use crate::block::{EffectBound, Retained};
+use crate::error::EngineError;
+
+/// Room a [`Checkpoints`] store keeps free until this is dropped.
+pub type Room = Box<dyn Send + Sync>;
+
+/// What a block is about to record.
+#[derive(Debug)]
+pub enum Growth<'a> {
+    /// The start of an attempt the engine runs itself.
+    Attempt(&'a Producer),
+    /// Everything one attempt of an action or check an executor runs may
+    /// record, from its start to its settlement.
+    Effect {
+        /// The attempt.
+        producer: &'a Producer,
+        /// Its settlement as if the effect returned nothing, with every field
+        /// the engine writes at its longest.
+        settlement: InvocationSettlement,
+        /// What the executor may add; `None` when it guarantees no maximum.
+        bound: Option<EffectBound>,
+    },
+    /// Exactly this settlement of an attempt already recorded.
+    Settlement(&'a Producer, &'a InvocationSettlement),
+    /// This scheduling decision.
+    Control(&'a ControlRecord),
+    /// These approval occurrences.
+    Approvals(&'a [ApprovalOccurrence]),
+}
 
 /// The durable record of one queued execution's block invocations.
 ///
@@ -15,7 +44,21 @@ use crate::block::Retained;
 /// Every call updates the host's memory and returns: none waits for storage.
 /// The host persists the recorded state in the background and waits for it
 /// only where it flushes explicitly, outside this contract.
+#[async_trait]
 pub trait Checkpoints: Send + Sync {
+    /// Wait until there is room to record `growth` beside everything recorded
+    /// and every [`Room`] still held, and keep it free until the returned
+    /// room is dropped. The engine starts nothing it has no room to record.
+    ///
+    /// A store without limits has room for everything.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Busy`] when the process has no memory for it
+    /// now, and [`EngineError::Checkpoint`] when it can never be recorded.
+    async fn admit(&self, _growth: Growth<'_>) -> Result<Room, EngineError> {
+        Ok(Box::new(()))
+    }
+
     /// Record that the invocation attempt `producer` starts: a block, its
     /// item and iteration, and its one-based attempt.
     ///

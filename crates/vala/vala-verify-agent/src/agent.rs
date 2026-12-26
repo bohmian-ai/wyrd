@@ -995,15 +995,24 @@ fn block_session_id<B>(scope: &str, block: &BlockCall<'_, B>) -> SessionId {
         Position::StepCheck { step } => Cow::Owned(format!("step_check:{}", step.as_str())),
         Position::VerifierCheck => Cow::Borrowed("verifier_check"),
     };
-    let item = block
-        .item_index
-        .map_or_else(|| "-".to_owned(), |index| index.to_string());
-    let iteration = block
-        .iteration_index
-        .map_or_else(|| "-".to_owned(), |index| index.to_string());
-    SessionId::new(format!(
-        "{scope}:{kind}:{}:{item}:{iteration}",
-        block.id.as_str()
+    let invocation = invocation(block.id, block.item_index, block.iteration_index);
+    SessionId::new(format!("{scope}:{kind}{invocation}"))
+}
+
+/// How a session id ends: the block, item and iteration it continues.
+fn invocation(block: &TaskId, item: Option<u32>, iteration: Option<u32>) -> String {
+    let index = |at: Option<u32>| at.map_or_else(|| "-".to_owned(), |at| at.to_string());
+    format!(":{}:{}:{}", block.as_str(), index(item), index(iteration))
+}
+
+/// Whether `session_id` is the session every attempt of `producer`'s
+/// invocation continues.
+#[must_use]
+pub fn session_belongs(session_id: &str, producer: &Producer) -> bool {
+    session_id.ends_with(&invocation(
+        &producer.step_id,
+        producer.item_index,
+        producer.iteration_index,
     ))
 }
 

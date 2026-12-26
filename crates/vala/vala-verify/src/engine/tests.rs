@@ -11,7 +11,7 @@ use std::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use vala_verify_history::{Frame, History, Pointer};
+use vala_verify_history::{Extent, Frame, History, Pointer};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
@@ -1647,7 +1647,7 @@ fn only_a_wholly_durable_input_is_selected() {
         };
         let capacity = engine.reserve_submission().expect("capacity is free");
         engine
-            .submit_history(capacity, key, &input, "history")
+            .submit_history(capacity, key, &target.spec, &input, "history")
             .expect("the input is staged");
         let history = &engine.recording.history;
         let mut staged = history.staged.lock().expect("staged").remove(0);
@@ -1668,6 +1668,71 @@ fn only_a_wholly_durable_input_is_selected() {
         assert_eq!(engine.queue.runnable(), [(key.tenant, "history")]);
         assert_eq!(engine.queue.selected(key), staged.frames[0].header.pointer);
         assert_eq!(engine.queue.selected(key).revision, 0);
+    }
+}
+
+/// A Verifier that cannot complete over its input within what an execution
+/// records is refused before anything is staged: its input alone leaves too
+/// little, or its fanout certainly makes more invocations than fit. Work that
+/// might never run is not held against it.
+///
+/// # Panics
+/// Panics when impossible work is staged, possible work is refused, or a
+/// refusal keeps capacity.
+#[test]
+fn work_that_can_never_fit_is_refused() {
+    let engine = hosted(MemoryResources::new(answer_is_one()));
+    let target = engine.resources.target.clone().expect("a target");
+    let input = |length: usize| Admission {
+        identity: ExecutionIdentity {
+            verifier: target.verifier.clone(),
+            subject: target.subject.clone(),
+            deployment_environment: None,
+            group_id: None,
+            owner_card_uid: None,
+        },
+        inputs: serde_json::from_value(json!({
+            "answer": { "kind": "json", "value": "x".repeat(length) },
+        }))
+        .expect("the input decodes"),
+    };
+    let fanout = |count: u32, more: Value| {
+        let mut step = json!({
+            "id": "each", "foreach": { "count": count },
+            "action": { "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." } }
+        });
+        let fields = step.as_object_mut().expect("a step");
+        fields.extend(more.as_object().expect("fields").clone());
+        let spec = json!({
+            "inputs": { "answer": { "type": "json" } }, "steps": [step], "requirements": []
+        });
+        serde_json::from_value::<VerifierSpec>(spec).expect("a spec")
+    };
+    let when = json!({
+        "when": { "path": "inputs.answer", "operator": "equals", "expected": "x" }
+    });
+    let ordinary = usize::try_from(Extent::ORDINARY.bytes).expect("addressable");
+    for (case, spec, length, fits) in [
+        ("a small input", &*target.spec, 1, true),
+        ("a filling input", &*target.spec, ordinary, false),
+        ("a fanout that fits", &fanout(24_000, json!({})), 1, true),
+        ("a fanout too wide", &fanout(25_000, json!({})), 1, false),
+        ("one that may be skipped", &fanout(25_000, when), 1, true),
+    ] {
+        let key = HistoryKey {
+            tenant: DataTenantId::new_v7(),
+            execution: ExecutionId::new_v7(),
+        };
+        let capacity = engine.reserve_submission().expect("capacity is free");
+        let submitted = engine.submit_history(capacity, key, spec, &input(length), "history");
+        let staged = || engine.recording.history.staged.lock().expect("staged");
+        assert_eq!(submitted.is_ok(), fits, "{case}: {submitted:?}");
+        assert_eq!(staged().len(), usize::from(fits), "{case}");
+        if let Err(refusal) = submitted {
+            assert_eq!(refusal.code(), "WYRD_VERIFICATION_413_INPUT_TOO_LARGE");
+        }
+        staged().clear();
+        assert_free(&engine, 2, 2, case);
     }
 }
 

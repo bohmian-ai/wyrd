@@ -29,10 +29,10 @@ mod trace;
 pub use assertion::{Compared, capture_actual, evaluate_item_mode, evaluate_single};
 pub use block::{
     ActionExecutor, ActionOutput, BlockCall, BoundJson, CallInput, CallValue, CheckExecutor,
-    CheckOutput, Position, Retained,
+    CheckOutput, EffectBound, Position, Retained,
 };
 pub use calls::{HostWork, Recorder, Settlement, ToolCalls, ToolCallsOwner};
-pub use checkpoints::Checkpoints;
+pub use checkpoints::{Checkpoints, Growth, Room};
 pub use citation::{
     EvidenceReader, EvidenceReferences, citation_reasons, classify_citations, resolve_references,
 };

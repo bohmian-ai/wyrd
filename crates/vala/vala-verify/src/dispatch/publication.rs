@@ -8,6 +8,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::verification::PublicationName;
 use wyrd_spec::verification::execution::{Producer, PublicationKind};
 
+use crate::progress::ClaimRecording;
 use crate::state::RunState;
 
 /// One call asking to publish, as its producer attempt makes it.
@@ -58,7 +59,7 @@ impl PublicationSource {
 /// Both operations authorize, bound and store the content the host's own
 /// way, then accept it into the `run` they are given, which holds the
 /// execution's receipts and budget.
-pub trait PublicationHost<W> {
+pub trait PublicationHost<W: ClaimRecording> {
     /// The refusal the publishing caller reads.
     type Error;
 
@@ -97,14 +98,14 @@ pub trait PublicationHost<W> {
 ///
 /// It fixes the execution whose receipts and budget a call meets and the
 /// attempt a publication is attributed to, so no caller chooses either.
-pub struct Publisher<W> {
+pub struct Publisher<W: ClaimRecording> {
     /// The execution's live state.
     run: Arc<RunState<W>>,
     /// The publishing attempt.
     producer: Producer,
 }
 
-impl<W> Publisher<W> {
+impl<W: ClaimRecording> Publisher<W> {
     /// The publisher of attempt `producer` of the execution `run`.
     ///
     /// # Errors

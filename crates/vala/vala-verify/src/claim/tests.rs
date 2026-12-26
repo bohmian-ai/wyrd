@@ -6,14 +6,14 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 use vala_verify_eval::{Checkpoints as _, ExecError, ToolCallsOwner};
 use wyrd_spec::ids::{ApprovalId, VerificationResultId};
 use wyrd_spec::verification::execution::{
     ApprovalReceipt, ApprovalStatus, InputDeclaration, Producer,
 };
-use wyrd_spec::verification::state::TerminalFailure;
+use wyrd_spec::verification::state::{ExecutionState, TerminalFailure};
 use wyrd_spec::verification::{TaskId, VerificationVerdict};
 
 use super::*;
@@ -129,7 +129,7 @@ impl ClaimHost for MemoryHost {
     ///
     /// # Errors
     /// Returns the configured [`StateError`].
-    fn newest_revision(
+    fn stored_state(
         &self,
         _system: PrincipalId,
     ) -> impl Future<Output = Result<Option<(i64, Value)>, StateError>> {

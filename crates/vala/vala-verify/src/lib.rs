@@ -22,15 +22,19 @@
 //!
 //! - [`VerificationEngine`] - the process engine, its queued worker and its
 //!   host contracts.
-//! - [`RunState`] - one claim's live state and its background snapshots.
+//! - [`RunState`] - one claim's live state and its background persistence.
 //! - [`Claim`] - one claim's operation over its [`ClaimHost`], ending in one
 //!   [`ClaimSettlement`], and the one classification of its failures.
+//! - [`ClaimRecording`] - how a claim persists and recovers its state: whole
+//!   checkpoints, or [`SelectedProgress`], the incremental history the queue
+//!   selects one revision of at a time.
 //! - [`Dispatcher`] - one execution's block routing over the host's
 //!   operations, and [`Publisher`], its tools' publication routing.
 
 mod claim;
 mod dispatch;
 mod engine;
+mod progress;
 mod state;
 
 pub use claim::{
@@ -46,6 +50,10 @@ pub use dispatch::{
 pub use engine::{
     ClaimSettlement, DirectError, DirectRecord, DirectTarget, ExecutionResources, Settled,
     SubmissionReservation, VerificationEngine, VerificationQueue, VerificationRecording,
+};
+pub use progress::{
+    Append, Captured, ClaimRecording, HistoryFrames, HistoryLease, HistoryQueue, HistoryRecording,
+    Observed, Recovered, SelectedProgress, Selection,
 };
 pub use state::{
     CheckpointRecord, Decision, PublicationAcceptance, PublicationBudget, PublicationCall,

@@ -1,19 +1,25 @@
 //! The process engine over an in-memory host: real graph runs, stored
 //! records, acknowledged queue admission and bounded capacity, with no server.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use vala_verify_history::{Frame, History, Pointer};
+use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
-use wyrd_spec::verification::state::TerminalSelection;
+use wyrd_spec::verification::state::{ExecutionIdentity, TerminalSelection};
 
 use super::*;
+use crate::progress::read_history;
+use crate::{Append, HistoryFrames, HistoryLease, Observed, Selection, StateError};
 use vala_verify_eval::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CheckExecutor, CheckOutput,
     InMemoryTraceSource,
@@ -349,6 +355,142 @@ impl<T: Clone> MemoryWrites<T> {
     }
 }
 
+/// One staged revision zero, holding its record slot until every frame is
+/// acknowledged or the submission is lost.
+pub(crate) struct StagedHistory {
+    /// The frames storage was given.
+    pub(crate) frames: Vec<Frame<'static>>,
+    /// Told each frame's identity once it is durable.
+    pub(crate) acknowledged: Box<dyn FnMut(uuid::Uuid) + Send>,
+    /// The input's record slot.
+    _slot: OwnedSemaphorePermit,
+}
+
+/// Stored histories. Storage keeps every durable copy it is given and judges
+/// none of them.
+pub(crate) struct MemoryHistory {
+    /// The process ledger.
+    pub(crate) ledger: ByteLedger,
+    /// Staged inputs not yet durable, oldest first.
+    pub(crate) staged: Mutex<Vec<StagedHistory>>,
+    /// Every attempt to append a revision, durable once accepted.
+    pub(crate) appends: MemoryWrites<Vec<Frame<'static>>>,
+    /// How many of the next durable appends lose the acknowledgement of
+    /// their last frame.
+    pub(crate) lost_replies: AtomicUsize,
+    /// Every durable frame, in the order it became so.
+    pub(crate) frames: Mutex<Vec<Frame<'static>>>,
+    /// Durable frames a read does not return yet.
+    pub(crate) hidden: Mutex<BTreeSet<uuid::Uuid>>,
+    /// Whether a read fails after returning its last frame.
+    pub(crate) interrupted: AtomicBool,
+    /// Held while a claim's read is answered; a test takes every permit to
+    /// leave reads waiting.
+    pub(crate) answering: Semaphore,
+}
+
+impl Default for MemoryHistory {
+    /// Empty storage without a memory limit.
+    fn default() -> Self {
+        Self {
+            ledger: ByteLedger::new(u64::MAX),
+            staged: Mutex::default(),
+            appends: MemoryWrites::default(),
+            lost_replies: AtomicUsize::new(0),
+            frames: Mutex::default(),
+            hidden: Mutex::default(),
+            interrupted: AtomicBool::new(false),
+            answering: Semaphore::new(Semaphore::MAX_PERMITS),
+        }
+    }
+}
+
+impl MemoryHistory {
+    /// Every visible frame by descending revision, each revision's frames
+    /// from the last to the first, whatever execution or candidate it is of.
+    ///
+    /// # Panics
+    /// Panics when the storage is poisoned.
+    pub(crate) fn read(&self) -> MemoryFrames {
+        let hidden = self.hidden.lock().expect("hidden frames");
+        let mut frames = self.frames.lock().expect("frames").clone();
+        frames.retain(|frame| !hidden.contains(&frame.id()));
+        frames
+            .sort_by_key(|frame| std::cmp::Reverse((frame.header.pointer.revision, frame.ordinal)));
+        MemoryFrames {
+            frames: frames.into(),
+            interrupted: self.interrupted.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Hide every durable frame `hides` picks, and show every other.
+    ///
+    /// # Panics
+    /// Panics when the storage is poisoned.
+    pub(crate) fn hide(&self, hides: impl Fn(&Frame<'static>) -> bool) {
+        let frames = self.frames.lock().expect("frames");
+        *self.hidden.lock().expect("hidden frames") = frames
+            .iter()
+            .filter(|frame| hides(frame))
+            .map(Frame::id)
+            .collect();
+    }
+
+    /// What an inspection of `key` at `selected` reads, through the read
+    /// recovery uses.
+    ///
+    /// # Errors
+    /// Returns why the history cannot be used.
+    ///
+    /// # Panics
+    /// Panics when the storage is poisoned, or its read waits.
+    pub(crate) fn inspect(
+        &self,
+        key: HistoryKey,
+        selected: Pointer,
+    ) -> Result<History, StateError> {
+        let read = pin!(read_history(self.read(), &self.ledger, key, selected));
+        match read.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(history) => history,
+            Poll::Pending => panic!("stored frames are read at once"),
+        }
+    }
+
+    /// Make the oldest staged input durable and acknowledge its frames.
+    ///
+    /// # Panics
+    /// Panics when none is staged or the storage is poisoned.
+    pub(crate) fn acknowledge(&self) {
+        let mut staged = self.staged.lock().expect("staged inputs").remove(0);
+        for frame in staged.frames {
+            let id = frame.id();
+            self.frames.lock().expect("frames").push(frame);
+            (staged.acknowledged)(id);
+        }
+    }
+}
+
+/// One read of stored frames.
+pub(crate) struct MemoryFrames {
+    /// What it has yet to return.
+    frames: VecDeque<Frame<'static>>,
+    /// Whether it fails once it returned everything.
+    interrupted: bool,
+}
+
+impl HistoryFrames for MemoryFrames {
+    /// The next frame, or the interruption after the last one.
+    ///
+    /// # Errors
+    /// Returns [`StateError::Unavailable`] at the end of an interrupted read.
+    fn next(&mut self) -> impl Future<Output = Result<Option<Frame<'static>>, StateError>> {
+        std::future::ready(match self.frames.pop_front() {
+            None if self.interrupted => Err(StateError::Unavailable("interrupted".to_owned())),
+            next => Ok(next),
+        })
+    }
+}
+
 /// In-memory recording holding [`SLOTS`] records at most; clones share it.
 #[derive(Clone)]
 pub(crate) struct MemoryRecording {
@@ -362,6 +504,8 @@ pub(crate) struct MemoryRecording {
     pub(crate) checkpoints: Arc<MemoryCheckpoints>,
     /// Stored results of claimed executions.
     pub(crate) results: Arc<MemoryWrites<TerminalSelection>>,
+    /// Stored incremental histories.
+    pub(crate) history: Arc<MemoryHistory>,
 }
 
 impl MemoryRecording {
@@ -398,6 +542,7 @@ impl Default for MemoryRecording {
             staged: Arc::default(),
             checkpoints: Arc::default(),
             results: Arc::default(),
+            history: Arc::default(),
         }
     }
 }
@@ -500,6 +645,57 @@ impl VerificationRecording for MemoryRecording {
     }
 }
 
+impl HistoryRecording for MemoryRecording {
+    type Frames = MemoryFrames;
+
+    /// The storage's ledger.
+    fn ledger(&self) -> &ByteLedger {
+        &self.history.ledger
+    }
+
+    /// Hold `input` until the test acknowledges or loses it.
+    ///
+    /// # Panics
+    /// Panics when the storage is poisoned.
+    fn stage_history(
+        &self,
+        slot: OwnedSemaphorePermit,
+        input: Candidate,
+        acknowledged: impl FnMut(uuid::Uuid) + Send + 'static,
+    ) {
+        let mut staged = self.history.staged.lock().expect("staged inputs");
+        staged.push(StagedHistory {
+            frames: input.frames().map(Frame::into_owned).collect(),
+            acknowledged: Box::new(acknowledged),
+            _slot: slot,
+        });
+    }
+
+    /// Keep another copy of every frame once the test releases it, and
+    /// acknowledge them unless the reply is lost.
+    ///
+    /// # Panics
+    /// Panics when the storage is poisoned.
+    async fn append(&self, _slot: &OwnedSemaphorePermit, candidate: &Candidate) -> Append {
+        let history = &self.history;
+        let frames: Vec<_> = candidate.frames().map(Frame::into_owned).collect();
+        if !history.appends.write(frames.clone()).await {
+            return Append::Refused;
+        }
+        let mut acknowledged: Vec<_> = frames.iter().map(Frame::id).collect();
+        history.frames.lock().expect("frames").extend(frames);
+        let lost = history
+            .lost_replies
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        if lost.is_ok() {
+            acknowledged.pop();
+        }
+        Append::Acknowledged(acknowledged)
+    }
+}
+
 /// Take one permit of `slots`, naming `owner` in the refusal.
 ///
 /// # Errors
@@ -517,7 +713,7 @@ fn one_slot(slots: &Arc<Semaphore>, owner: &str) -> Result<OwnedSemaphorePermit,
 const ATTEMPTS: u32 = 3;
 
 /// How long one claim or renewal holds an execution.
-const LEASE: Duration = Duration::from_secs(10);
+pub(crate) const LEASE: Duration = Duration::from_secs(10);
 
 /// One admitted execution that has not ended, exactly as the queue stores it.
 #[derive(Clone)]
@@ -538,13 +734,56 @@ struct Queued {
     token: Option<uuid::Uuid>,
     /// When the held lease expires unless renewed.
     expires: Instant,
+    /// The selected end of its history; `None` for an execution recorded in
+    /// whole checkpoints.
+    selected: Option<Pointer>,
+    /// Whether it was cancelled, which ends it for good.
+    cancelled: bool,
 }
 
 impl Queued {
+    /// The runnable execution `execution_id`, admitted now.
+    fn new(
+        execution_id: ExecutionId,
+        tenant: DataTenantId,
+        admission: &'static str,
+        selected: Option<Pointer>,
+    ) -> Self {
+        Self {
+            execution_id,
+            tenant,
+            admission,
+            admitted: Instant::now(),
+            attempts: 0,
+            leased: false,
+            token: None,
+            expires: Instant::now(),
+            selected,
+            cancelled: false,
+        }
+    }
+
     /// Whether `token` holds this execution under an unexpired lease.
     fn held_by(&self, token: uuid::Uuid) -> bool {
         self.token == Some(token) && self.expires > Instant::now()
     }
+}
+
+/// What becomes of one selection sent to the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// It is applied when it may be, and answered.
+    Answered,
+    /// It never reaches the queue, and the caller learns nothing.
+    LostRequest,
+    /// It is applied, and the caller never learns so.
+    LostReply,
+    /// It reaches the queue only after this long, and is then answered.
+    Delayed(Duration),
+    /// It never reaches the queue, and the caller waits for good.
+    Stalls,
+    /// It is applied, and the caller waits for good.
+    AppliedThenStalls,
 }
 
 /// Every admitted execution, and what settled the claimed ones.
@@ -558,6 +797,14 @@ pub(crate) struct Executions {
     failures: usize,
     /// Settlements offered, failed ones included.
     offers: usize,
+    /// Every selection that was applied, in order.
+    advances: Vec<Selection>,
+    /// Every selection that reached the queue and was not applied, in order.
+    refused: Vec<Selection>,
+    /// What becomes of the next selections, in order; later ones are answered.
+    deliveries: VecDeque<Delivery>,
+    /// How many of the next observations of a row fail.
+    unobservable: usize,
 }
 
 /// In-memory queue holding [`SLOTS`] unadmitted executions at most; clones
@@ -571,11 +818,21 @@ pub(crate) struct MemoryQueue {
 }
 
 /// One claimed in-memory execution under the token that claimed it.
+#[derive(Clone)]
 pub(crate) struct MemoryLease {
     /// The queue's executions.
     executions: Arc<Mutex<Executions>>,
     /// The claim's token.
     token: uuid::Uuid,
+    /// The claimed execution.
+    execution_id: ExecutionId,
+}
+
+impl MemoryLease {
+    /// The claim's secret.
+    pub(crate) const fn token(&self) -> uuid::Uuid {
+        self.token
+    }
 }
 
 impl Default for MemoryQueue {
@@ -633,10 +890,9 @@ impl MemoryQueue {
         let token = uuid::Uuid::new_v4();
         let now = Instant::now();
         let mut executions = self.executions.lock().expect("queue");
-        let queued = executions
-            .queued
-            .iter_mut()
-            .find(|queued| queued.token.is_none() || queued.expires <= now)?;
+        let queued = executions.queued.iter_mut().find(|queued| {
+            !queued.cancelled && (queued.token.is_none() || queued.expires <= now)
+        })?;
         queued.token = Some(token);
         queued.expires = now + LEASE;
         queued.attempts += 1;
@@ -645,6 +901,7 @@ impl MemoryQueue {
         let lease = MemoryLease {
             executions: Arc::clone(&self.executions),
             token,
+            execution_id: claimed.execution_id,
         };
         Some((lease, claimed))
     }
@@ -674,6 +931,112 @@ impl MemoryQueue {
         for queued in &mut self.executions.lock().expect("queue").queued {
             queued.token = None;
         }
+    }
+
+    /// Every selection that was applied, in order.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    pub(crate) fn advances(&self) -> Vec<Selection> {
+        self.executions.lock().expect("queue").advances.clone()
+    }
+
+    /// Every selection that reached the queue and was not applied, in order.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    pub(crate) fn refused(&self) -> Vec<Selection> {
+        self.executions.lock().expect("queue").refused.clone()
+    }
+
+    /// The pair the row of `key` holds.
+    ///
+    /// # Panics
+    /// Panics when it holds none or the queue is poisoned.
+    pub(crate) fn selected(&self, key: HistoryKey) -> Pointer {
+        let executions = self.executions.lock().expect("queue");
+        let row = executions
+            .queued
+            .iter()
+            .find(|queued| queued.execution_id == key.execution);
+        row.and_then(|queued| queued.selected)
+            .expect("a selected revision")
+    }
+
+    /// Fail the next `count` observations of a row.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    pub(crate) fn unobservable(&self, count: usize) {
+        self.executions.lock().expect("queue").unobservable = count;
+    }
+
+    /// Expire the lease of `key`, so it is runnable again.
+    ///
+    /// # Panics
+    /// Panics when it has ended or the queue is poisoned.
+    pub(crate) fn expire_one(&self, key: HistoryKey) {
+        self.change(key, |queued| queued.token = None);
+    }
+
+    /// Cancel the execution `key`, taking its lease from any claim.
+    ///
+    /// # Panics
+    /// Panics when it has ended or the queue is poisoned.
+    fn cancel(&self, key: HistoryKey) {
+        self.change(key, |queued| {
+            queued.token = None;
+            queued.cancelled = true;
+        });
+    }
+
+    /// Make the row of `key` hold `selected`, which no writer of it did.
+    ///
+    /// # Panics
+    /// Panics when it has ended or the queue is poisoned.
+    pub(crate) fn replace_selected(&self, key: HistoryKey, selected: Pointer) {
+        self.change(key, |queued| queued.selected = Some(selected));
+    }
+
+    /// Apply `change` to the row of `key`.
+    ///
+    /// # Panics
+    /// Panics when it has ended or the queue is poisoned.
+    fn change(&self, key: HistoryKey, change: impl FnOnce(&mut Queued)) {
+        let mut executions = self.executions.lock().expect("queue");
+        let row = executions
+            .queued
+            .iter_mut()
+            .find(|queued| queued.execution_id == key.execution);
+        change(row.expect("a queued execution"));
+    }
+
+    /// Remove the row of `key`.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    pub(crate) fn remove(&self, key: HistoryKey) {
+        let mut executions = self.executions.lock().expect("queue");
+        executions
+            .queued
+            .retain(|queued| queued.execution_id != key.execution);
+    }
+
+    /// Let `deliveries` become of the next selections.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    pub(crate) fn deliver_next(&self, deliveries: impl IntoIterator<Item = Delivery>) {
+        let mut executions = self.executions.lock().expect("queue");
+        executions.deliveries.extend(deliveries);
+    }
+
+    /// Whether every arranged [`Delivery`] was used.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    pub(crate) fn delivered(&self) -> bool {
+        self.executions.lock().expect("queue").deliveries.is_empty()
     }
 
     /// Fail the next `count` settlements.
@@ -730,16 +1093,8 @@ impl VerificationQueue for MemoryQueue {
         tenant: DataTenantId,
         admission: &'static str,
     ) {
-        executions.lock().expect("queue").queued.push(Queued {
-            execution_id: ExecutionId::new_v7(),
-            tenant,
-            admission,
-            admitted: Instant::now(),
-            attempts: 0,
-            leased: false,
-            token: None,
-            expires: Instant::now(),
-        });
+        let queued = Queued::new(ExecutionId::new_v7(), tenant, admission, None);
+        executions.lock().expect("queue").queued.push(queued);
     }
 
     /// End or requeue the execution `lease`'s token still holds unexpired,
@@ -815,6 +1170,98 @@ impl VerificationQueue for MemoryQueue {
     /// As [`Self::settle`].
     async fn release(late: Self::Late<'_>) -> Result<Settled, &'static str> {
         Self::settle(late, &ClaimSettlement::Release).await
+    }
+}
+
+impl HistoryQueue for MemoryQueue {
+    /// Make the execution `key` runnable from `input` and free its slot.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    fn activate(
+        (_slot, executions): Self::Reservation,
+        key: HistoryKey,
+        input: Pointer,
+        admission: &'static str,
+    ) {
+        let queued = Queued::new(key.execution, key.tenant, admission, Some(input));
+        executions.lock().expect("queue").queued.push(queued);
+    }
+}
+
+impl HistoryLease for MemoryLease {
+    type Error = &'static str;
+
+    /// Apply `selection` to the row this lease holds unexpired when the row
+    /// holds exactly the previous pair, unless its [`Delivery`] differs.
+    ///
+    /// # Errors
+    /// Returns a failure when the request or its reply was lost.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    async fn select(&self, selection: &Selection) -> Result<bool, &'static str> {
+        let delivery = {
+            let mut executions = self.executions.lock().expect("queue");
+            executions.deliveries.pop_front()
+        };
+        if let Some(Delivery::Delayed(transit)) = delivery {
+            tokio::time::sleep(transit).await;
+        }
+        let applied = {
+            let mut executions = self.executions.lock().expect("queue");
+            let reached = !matches!(delivery, Some(Delivery::LostRequest | Delivery::Stalls));
+            let key = selection.key();
+            let applied = reached
+                && executions
+                    .queued
+                    .iter_mut()
+                    .find(|queued| {
+                        queued.held_by(self.token)
+                            && (queued.tenant, queued.execution_id) == (key.tenant, key.execution)
+                            && queued.selected == Some(selection.previous())
+                    })
+                    .is_some_and(|queued| {
+                        queued.selected = Some(selection.next());
+                        true
+                    });
+            if applied {
+                executions.advances.push(*selection);
+            } else if reached {
+                executions.refused.push(*selection);
+            }
+            applied
+        };
+        match delivery {
+            None | Some(Delivery::Answered | Delivery::Delayed(_)) => Ok(applied),
+            Some(Delivery::LostRequest | Delivery::LostReply) => Err("the connection was lost"),
+            Some(Delivery::Stalls | Delivery::AppliedThenStalls) => std::future::pending().await,
+        }
+    }
+
+    /// The claimed execution's row, whoever holds it now.
+    ///
+    /// # Errors
+    /// Returns a failure while arranged ones remain.
+    ///
+    /// # Panics
+    /// Panics when the queue is poisoned.
+    fn observe(&self) -> impl Future<Output = Result<Option<Observed>, &'static str>> {
+        let mut executions = self.executions.lock().expect("queue");
+        if executions.unobservable > 0 {
+            executions.unobservable -= 1;
+            return std::future::ready(Err("the queue is unavailable"));
+        }
+        let row = executions
+            .queued
+            .iter()
+            .find(|queued| queued.execution_id == self.execution_id);
+        std::future::ready(Ok(row.and_then(|queued| {
+            Some(Observed {
+                owned: queued.held_by(self.token),
+                selected: queued.selected?,
+            })
+        })))
     }
 }
 
@@ -1166,6 +1613,62 @@ fn only_its_own_durable_input_makes_work_runnable() {
     drop(engine.recording.take("held"));
     assert_eq!(runnable(), [(second, "acknowledged")], "lost input");
     assert_free(&engine, 2, 2, "a lost input releases its capacity");
+}
+
+/// An execution recorded as a history becomes runnable only once every frame
+/// of its input is acknowledged, exactly once, with exactly that input
+/// selected; an input lost with one frame outstanding activates nothing and
+/// releases its capacity.
+///
+/// # Panics
+/// Panics when a partly durable input is runnable, another pair is selected,
+/// or capacity is lost.
+#[test]
+fn only_a_wholly_durable_input_is_selected() {
+    let engine = hosted(MemoryResources::new(answer_is_one()));
+    let target = engine.resources.target.clone().expect("a target");
+    let input = Admission {
+        identity: ExecutionIdentity {
+            verifier: target.verifier,
+            subject: target.subject,
+            deployment_environment: None,
+            group_id: None,
+            owner_card_uid: None,
+        },
+        inputs: serde_json::from_value(json!({
+            "answer": { "kind": "json", "value": "x".repeat(600_000) },
+        }))
+        .expect("the input decodes"),
+    };
+    for lost in [true, false] {
+        let key = HistoryKey {
+            tenant: DataTenantId::new_v7(),
+            execution: ExecutionId::new_v7(),
+        };
+        let capacity = engine.reserve_submission().expect("capacity is free");
+        engine
+            .submit_history(capacity, key, &input, "history")
+            .expect("the input is staged");
+        let history = &engine.recording.history;
+        let mut staged = history.staged.lock().expect("staged").remove(0);
+        let [first, second, last] = [0, 1, 2].map(|at: usize| staged.frames[at].id());
+        for frame in [last, first, first] {
+            (staged.acknowledged)(frame);
+        }
+        assert_eq!(engine.queue.runnable(), [], "a frame is not durable");
+        if lost {
+            drop(staged);
+            assert_eq!(engine.queue.runnable(), [], "a lost input");
+            assert_free(&engine, 2, 2, "a lost input releases its capacity");
+            continue;
+        }
+        for frame in [second, second] {
+            (staged.acknowledged)(frame);
+        }
+        assert_eq!(engine.queue.runnable(), [(key.tenant, "history")]);
+        assert_eq!(engine.queue.selected(key), staged.frames[0].header.pointer);
+        assert_eq!(engine.queue.selected(key).revision, 0);
+    }
 }
 
 /// A submission is reserved whole or not at all, before anything is staged:

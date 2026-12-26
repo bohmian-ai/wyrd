@@ -4,20 +4,28 @@
 use std::collections::HashMap;
 
 use tokio::task::JoinSet;
-use vala_verify_eval::{CallValue, Checkpoints, Decisions, HostWork};
-use wyrd_spec::auth::{Attribution, PrincipalId};
-use wyrd_spec::ids::SlotName;
-use wyrd_spec::verification::TaskId;
-use wyrd_spec::verification::execution::{
-    ApprovalReceipt, ApprovalStatus, InputDeclaration, StepStatus,
+use vala_verify_agent::{
+    AgentResources, AgentToolset, ProviderError, ProviderResponse, ToolSession, WyrdGatewayCall,
+    WyrdGatewayCaller,
 };
-use wyrd_spec::verification::state::{ApprovalOccurrence, RecordedApproval};
+use vala_verify_eval::{BlockClock, CallInput, Checkpoints, Decisions, DriftChecks, HostWork};
+use wyrd_spec::auth::{Attribution, PrincipalId, Sha256Hex};
+use wyrd_spec::card::agent::{BuiltinTool, McpSelection};
+use wyrd_spec::verification::TaskId;
+use wyrd_spec::verification::execution::{ApprovalReceipt, ApprovalStatus, Producer, StepStatus};
+use wyrd_spec::verification::state::{ApprovalOccurrence, InvocationRecord, RecordedApproval};
+
+use vala_verify_history::Facts;
+use wyrd_runtime::resources::ByteCharge;
 
 use super::*;
+use crate::claim::{RUNTIME_BUSY, STATE_INCOMPATIBLE, STATE_UNAVAILABLE};
+use crate::dispatch::tests::{MemoryScope, sessions};
+use crate::progress::ClaimRecording as _;
 use crate::state::tests::row;
 use crate::{
-    Claim, ClaimFacts, ClaimHost, ClaimTarget, EngineOutcome, ReadFailure, RunState, StateError,
-    StateRow, approval_id,
+    Claim, ClaimFacts, ClaimHost, ClaimTarget, Dispatcher, EngineOutcome, ReadFailure, RunState,
+    SelectedProgress, StateError, StateRow, approval_id,
 };
 
 /// Idle wait between empty claim rounds.
@@ -27,65 +35,124 @@ const POLL: Duration = Duration::from_secs(1);
 /// [`LEASE`].
 const DRAIN: Duration = Duration::from_secs(45);
 
-/// Tool calls each Agent call may make; it makes one.
-const TOOL_CALLS: u32 = 5;
+/// How long the provider takes to answer, in which earlier progress is
+/// selected.
+const ANSWER: Duration = Duration::from_secs(1);
 
-/// The input every execution here is submitted with, and its admission.
-const INPUT: &str = r#"{ "answer": { "kind": "json", "value": 1 } }"#;
+/// What the queue is told about every execution here; its input is in its
+/// history.
+const QUEUED: &str = "dependent";
+
+/// How a claim here records and recovers its execution.
+pub(crate) type Progress = SelectedProgress<MemoryRecording, MemoryLease>;
 
 /// The engine over an in-memory queue whose process judges nothing directly.
 type WorkerEngine = VerificationEngine<(), MemoryRecording, MemoryQueue>;
 
-/// Hosted Agents that spend one tool call, record that they were called, and
-/// answer with what they read.
+/// The provider and tool every Agent step reaches, counting what arrives.
+///
+/// Each step reads once through its tool and then judges. Every answer names
+/// a digest of the request it answers, so any difference in what a step was
+/// asked shows in all later work.
 #[derive(Default)]
 struct Agents {
-    /// The step and attempt of every call, in call order.
+    /// The step and attempt of every tool session opened, in order.
     calls: Mutex<Vec<(String, u32)>>,
-    /// Whether a call never finishes.
+    /// Every request the provider received, serialized, in order.
+    requests: Mutex<Vec<String>>,
+    /// Tool runs that reached the resource.
+    reads: Arc<AtomicUsize>,
+    /// Whether the provider never answers.
     stall: bool,
 }
 
 impl Agents {
-    /// Every call so far, in order.
+    /// Every step attempt so far, in order.
     ///
     /// # Panics
     /// Panics when the record is poisoned.
     fn calls(&self) -> Vec<(String, u32)> {
         self.calls.lock().expect("calls").clone()
     }
+
+    /// Every provider request so far, in order.
+    ///
+    /// # Panics
+    /// Panics when the record is poisoned.
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().expect("requests").clone()
+    }
+
+    /// Tool runs so far.
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    /// Assert nothing reached the provider or the tool.
+    ///
+    /// # Panics
+    /// Panics when anything did.
+    fn assert_idle(&self, case: &str) {
+        assert_eq!(self.calls(), [], "{case}: a step started");
+        assert_eq!(self.requests(), [""; 0], "{case}: the provider was called");
+        assert_eq!(self.reads(), 0, "{case}: a tool ran");
+    }
 }
 
 #[async_trait]
-impl ActionExecutor for Agents {
-    /// The step's own ID and every JSON value it read.
+impl WyrdGatewayCaller for Agents {
+    /// Record the request and, after [`ANSWER`], ask for one read or, once it has its result,
+    /// pass naming the request's digest.
     ///
     /// # Errors
     /// Never fails.
     ///
     /// # Panics
-    /// Panics when the record is poisoned.
-    async fn execute(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
-        self.calls
-            .lock()
-            .expect("calls")
-            .push((call.id.as_str().to_owned(), call.attempt));
-        call.tool_calls.spend(TOOL_CALLS);
+    /// Panics when the record is poisoned or the request does not serialize.
+    async fn call(
+        &self,
+        call: WyrdGatewayCall<'_>,
+        _cancellation: &CancellationToken,
+    ) -> Result<ProviderResponse, ProviderError> {
+        let request = serde_json::to_string(call.request).expect("a request serializes");
+        let digest = Sha256Hex::digest(request.as_bytes()).to_string();
+        let answered = request.contains(r#""role":"tool""#);
+        self.requests.lock().expect("requests").push(request);
         if self.stall {
             std::future::pending::<()>().await;
         }
-        let read: BTreeMap<_, _> = call
-            .inputs
-            .iter()
-            .filter_map(|(name, input)| match &input.value {
-                CallValue::Json(value) => Some((name, &**value)),
-                _ => None,
-            })
-            .collect();
-        Ok(ActionOutput {
-            output: json!({ "by": call.id, "read": read }).into(),
-            provenance: None,
-        })
+        tokio::time::sleep(ANSWER).await;
+        let verdict = json!({ "outcome": "passed", "reason": digest, "citations": [] });
+        Ok(sessions::completion(&if answered {
+            json!({ "role": "assistant", "content": verdict.to_string() })
+        } else {
+            sessions::read(&digest)
+        }))
+    }
+}
+
+#[async_trait]
+impl AgentToolset for Agents {
+    /// Record the attempt and open a session of the counted tool.
+    ///
+    /// # Errors
+    /// Never fails.
+    ///
+    /// # Panics
+    /// Panics when no attempt is named or the record is poisoned.
+    async fn open(
+        &self,
+        id: &TaskId,
+        _workspace: &BTreeMap<String, CallInput>,
+        _deadline: Instant,
+        _tools: &[BuiltinTool],
+        _sources: &[McpSelection],
+        producer: Option<&Producer>,
+    ) -> Result<ToolSession, BlockError> {
+        let attempt = producer.expect("a step attempt").attempt;
+        let mut calls = self.calls.lock().expect("calls");
+        calls.push((id.as_str().to_owned(), attempt));
+        Ok(sessions::echo(&self.reads))
     }
 }
 
@@ -189,13 +256,51 @@ impl MemoryWorker {
         }
     }
 
+    /// What a claim taken now froze about `queued`.
+    fn facts(&self, queued: &Queued) -> ClaimFacts<'_> {
+        let (cards, claimed_at) = (&self.cards, Instant::now());
+        let age = claimed_at - queued.admitted;
+        let attempts = |count: u32| i32::try_from(count).unwrap_or(i32::MAX);
+        ClaimFacts {
+            tenant: queued.tenant,
+            execution_id: queued.execution_id,
+            verifier_uid: &cards.verifier_uid,
+            card_uid: &cards.card_uid,
+            owner_card_uid: None,
+            run_id: None,
+            group_id: None,
+            deployment_environment: None,
+            subject: cards.attribution.sub_principal_id,
+            attempt: attempts(queued.attempts),
+            max_attempts: attempts(ATTEMPTS),
+            exhausted: queued.attempts > ATTEMPTS,
+            claimed_before: queued.leased,
+            claimed_at,
+            age,
+            remaining: TIMEOUT.saturating_sub(age),
+        }
+    }
+
+    /// The host of the claim that took `queued` under `lease`.
+    ///
+    /// # Panics
+    /// Panics when the execution has no history.
+    fn host(&self, lease: &MemoryLease, queued: &Queued) -> MemoryClaim<'_> {
+        MemoryClaim {
+            worker: self,
+            execution_id: queued.execution_id,
+            lease: lease.clone(),
+            selected: queued.selected.expect("a recorded history"),
+        }
+    }
+
     /// Drive the claimed `queued` through [`Claim::run`] while `lease` is
     /// held for renewal. A settlement that never commits leaves the
     /// execution to its lease's expiry.
     ///
     /// # Panics
-    /// Panics outside a Tokio runtime with time enabled, or when the held
-    /// leases are poisoned.
+    /// Panics outside a Tokio runtime with time enabled, when the held leases
+    /// are poisoned, or the execution has no history.
     async fn process(
         self: Arc<Self>,
         mut lease: MemoryLease,
@@ -208,28 +313,9 @@ impl MemoryWorker {
             .lock()
             .expect("held leases")
             .insert(lease.token, lost.clone());
-        let (cards, claimed_at) = (&self.cards, Instant::now());
-        let age = claimed_at - queued.admitted;
-        let attempts = |count: u32| i32::try_from(count).unwrap_or(i32::MAX);
+        let cards = &self.cards;
         let claim = Claim {
-            facts: ClaimFacts {
-                tenant: queued.tenant,
-                execution_id: queued.execution_id,
-                verifier_uid: &cards.verifier_uid,
-                card_uid: &cards.card_uid,
-                owner_card_uid: None,
-                run_id: None,
-                group_id: None,
-                deployment_environment: None,
-                subject: cards.attribution.sub_principal_id,
-                attempt: attempts(queued.attempts),
-                max_attempts: attempts(ATTEMPTS),
-                exhausted: queued.attempts > ATTEMPTS,
-                claimed_before: queued.leased,
-                claimed_at,
-                age,
-                remaining: TIMEOUT.saturating_sub(age),
-            },
+            facts: self.facts(&queued),
             system: Some(cards.attribution.act_principal_id),
             target: ClaimTarget::Ready {
                 target: &self.spec,
@@ -241,11 +327,7 @@ impl MemoryWorker {
             stop,
             abandon,
         };
-        let host = MemoryClaim {
-            worker: &self,
-            execution_id: queued.execution_id,
-            input: queued.admission,
-        };
+        let host = self.host(&lease, &queued);
         if let Err(error) = claim.run(&host, &mut lease).await {
             tracing::warn!(error, "the settlement failed; the lease will expire");
         }
@@ -259,8 +341,10 @@ struct MemoryClaim<'a> {
     worker: &'a MemoryWorker,
     /// The claimed execution.
     execution_id: ExecutionId,
-    /// Its stored input.
-    input: &'static str,
+    /// The claim's access to its row.
+    lease: MemoryLease,
+    /// The end of the history the claim was taken with.
+    selected: Pointer,
 }
 
 impl MemoryClaim<'_> {
@@ -287,53 +371,59 @@ impl MemoryClaim<'_> {
 
 impl ClaimHost for MemoryClaim<'_> {
     type Target = Arc<VerifierSpec>;
-    type Recording = MemoryRecording;
+    type Recording = Progress;
     type Queue = MemoryQueue;
 
-    /// The worker's storage.
-    fn recording(&self) -> MemoryRecording {
-        self.worker.recording.clone()
+    /// The worker's storage, advanced under this claim's lease.
+    fn recording(&self) -> Progress {
+        let recording = self.worker.recording.clone();
+        SelectedProgress::new(recording, self.lease.clone(), self.selected)
     }
 
-    /// The newest accepted revision, exactly as stored.
+    /// Every frame storage shows, once it answers.
     ///
     /// # Errors
     /// Never fails.
     ///
     /// # Panics
     /// Panics when the storage is poisoned.
-    fn newest_revision(
-        &self,
-        _system: PrincipalId,
-    ) -> impl Future<Output = Result<Option<(i64, Value)>, StateError>> {
-        std::future::ready(Ok(self.worker.recording.checkpoints.accepted().pop()))
+    async fn stored_state(&self, _system: PrincipalId) -> Result<MemoryFrames, StateError> {
+        let history = &self.worker.recording.history;
+        let _answer = history.answering.acquire().await.expect("reads stay open");
+        Ok(history.read())
     }
 
-    /// Run the production graph over the stored input, restored from `state`.
+    /// Run the production dispatcher and graph over the input `state` was
+    /// recovered with, reaching the worker's provider and tool.
     ///
     /// # Panics
-    /// Panics outside a Tokio runtime with time enabled, or when the stored
-    /// input does not decode.
+    /// Panics outside a Tokio runtime with time enabled.
     async fn execute(
         &self,
         spec: &Arc<VerifierSpec>,
         _system: PrincipalId,
-        state: &Arc<RunState<MemoryRecording>>,
+        state: &Arc<RunState<Progress>>,
         work: &HostWork,
-        _defer_unlanded_traces: bool,
+        defer_unlanded_traces: bool,
     ) -> EngineOutcome {
-        let input: BTreeMap<SlotName, InputDeclaration> =
-            serde_json::from_str(self.input).expect("the stored input decodes");
-        let graph = VerificationGraph::new(
-            Arc::clone(&self.worker.agents) as Arc<dyn ActionExecutor>,
-            Arc::new(Undelegated),
-            Arc::new(InMemoryTraceSource::default()),
-            NonZeroUsize::MIN,
+        let (agents, live) = (Arc::clone(&self.worker.agents), Arc::clone(state));
+        let scope = MemoryScope::supplied(move |resources| AgentResources {
+            toolset: Arc::clone(&agents) as Arc<dyn AgentToolset>,
+            gateway: Arc::clone(&agents) as Arc<dyn WyrdGatewayCaller>,
+            session: Some(live.agent_session()),
+            ..resources
+        });
+        let graph = Dispatcher::graph(
+            scope,
+            DriftChecks::default(),
+            BlockClock::default(),
+            defer_unlanded_traces,
         );
         let graph = state
             .restore(graph, Arc::clone(state) as Arc<dyn Checkpoints>)
             .with_approvals(self.decided())
             .with_host_work(work.clone());
+        let input = state.admission().inputs.clone();
         match graph.run(Arc::clone(spec), input, state.deadline()).await {
             Ok(outcome) => EngineOutcome::Completed(outcome),
             Err(error) => EngineOutcome::classify(self.execution_id, error),
@@ -381,14 +471,15 @@ fn sign_off() -> ApprovalOccurrence {
 /// A Verifier whose steps each depend on the one before, with three Agent
 /// steps and Agent budget for two.
 fn dependent() -> Value {
-    let agent = |inputs: Value| {
+    let agent = |prompt: &str, inputs: Value| {
         json!({
             "kind": "agent",
             "agent": {
                 "execution_route": { "kind": "wyrd_gateway", "deployment": "openai" },
+                "tool_names": ["fs.read"],
                 "prompt": {
                     "provider": "openai", "model": "gpt-4o", "response_format": "verdict",
-                    "messages": [{ "role": "user", "content": "Judge." }]
+                    "messages": [{ "role": "user", "content": prompt }]
                 }
             },
             "inputs": inputs,
@@ -398,44 +489,62 @@ fn dependent() -> Value {
         "inputs": { "answer": { "type": "json" } },
         "limits": { "max_agent_invocations": 2 },
         "steps": [
-            { "id": "review", "action": agent(json!({ "answer": "inputs.answer" })) },
+            { "id": "review", "action": agent(
+                "Review {{answer}}.", json!({ "answer": "inputs.answer" })) },
             { "id": "sign-off", "depends_on": ["review"],
               "action": { "kind": "approval", "message": "Publish?" } },
-            { "id": "publish", "action": agent(json!({
+            { "id": "publish", "action": agent("Publish {{review}}, {{signed}}.", json!({
                 "review": "steps.review.output", "signed": "steps.sign-off.output.status" })) },
-            { "id": "announce", "action": agent(json!({ "published": "steps.publish.output" })) }
+            { "id": "announce", "action": agent(
+                "Announce {{published}}.", json!({ "published": "steps.publish.output" })) }
         ],
         "requirements": [{
             "id": "published", "statement": "The review was published.",
-            "check": { "kind": "assert", "path": "steps.publish.output.read.review.by",
-                       "operator": "equals", "expected": "review" }
+            "check": { "kind": "assert", "path": "steps.publish.output.outcome",
+                       "operator": "equals", "expected": "passed" }
         }]
     })
 }
 
-/// Recording that answers every write at once, already holding `checkpoints`.
-fn answering(checkpoints: Vec<(i64, Value)>) -> MemoryRecording {
+/// Recording that answers every write at once, already holding `frames`.
+fn answering(frames: Vec<Frame<'static>>) -> MemoryRecording {
     let recording = MemoryRecording {
-        checkpoints: Arc::new(MemoryWrites {
-            accepted: Mutex::new(checkpoints),
-            ..MemoryWrites::default()
+        history: Arc::new(MemoryHistory {
+            frames: Mutex::new(frames),
+            ..MemoryHistory::default()
         }),
         ..MemoryRecording::default()
     };
-    for release in [&recording.checkpoints.release, &recording.results.release] {
+    for release in [
+        &recording.history.appends.release,
+        &recording.results.release,
+    ] {
         release.add_permits(Semaphore::MAX_PERMITS);
     }
     recording
 }
 
-/// Submit one execution to `engine` and make its input durable.
+/// Submit one execution of [`dependent`] over `answer = 1` to `engine` as
+/// `cards`, make its input durable, and return its identity.
 ///
 /// # Panics
-/// Panics when the engine has no capacity for it.
-fn submit(engine: &WorkerEngine) {
+/// Panics when the engine has no capacity for it or the static input does
+/// not decode.
+fn submit(engine: &WorkerEngine, cards: &StateRow) -> HistoryKey {
+    let key = HistoryKey {
+        tenant: DataTenantId::new_v7(),
+        execution: ExecutionId::new_v7(),
+    };
+    let input = Admission {
+        identity: cards.identity.clone(),
+        inputs: serde_json::from_value(answer(1)).expect("the input decodes"),
+    };
     let reservation = engine.reserve_submission().expect("capacity");
-    engine.submit(reservation, DataTenantId::new_v7(), INPUT, INPUT);
-    engine.recording.acknowledge(INPUT);
+    engine
+        .submit_history(reservation, key, &input, QUEUED)
+        .expect("the input is staged");
+    engine.recording.history.acknowledge();
+    key
 }
 
 /// Wait until `reached` holds.
@@ -491,14 +600,18 @@ fn outcome(recording: &MemoryRecording) -> Value {
     outcome
 }
 
-/// Every invocation `recording`'s newest revision counts against the
-/// budgets: its step, attempt and tool calls spent, in dispatch order.
+/// Every invocation the history `selected` ends counts against the budgets:
+/// its step, attempt and tool calls spent, in dispatch order.
 ///
 /// # Panics
-/// Panics when nothing is stored or it does not decode.
-fn spent(recording: &MemoryRecording) -> Vec<(String, u32, u32)> {
-    let newest = recording.checkpoints.accepted().pop();
-    let (_, state) = vala_verify_history::restore(newest).expect("the revision decodes");
+/// Panics when that history cannot be read.
+fn spent(
+    recording: &MemoryRecording,
+    key: HistoryKey,
+    selected: Pointer,
+) -> Vec<(String, u32, u32)> {
+    let history = recording.history.inspect(key, selected);
+    let state = history.expect("the selected history reads").state;
     state
         .invocations
         .iter()
@@ -513,92 +626,712 @@ fn spent(recording: &MemoryRecording) -> Vec<(String, u32, u32)> {
         .collect()
 }
 
-/// A worker that dies after a step settled, before its claim did, is
-/// replaced by a fresh one holding only the stored queue row and checkpoint
-/// values. The fresh worker claims the same execution under its own token,
-/// never repeats the settled step, dispatches the same next step as an
-/// uninterrupted worker, runs out of the same Agent budget at the same step,
-/// and records the same ordered outcome.
+/// The last of `advances`, once every one of them followed the one before it
+/// by one revision, from `start`.
 ///
 /// # Panics
-/// Panics when live state survives the first worker, a settled step runs
-/// again, a budget is replenished, or the outcome differs.
-#[tokio::test(start_paused = true)]
-async fn a_restart_resumes_a_dependent_graph_from_stored_values_alone() {
-    let cards = row();
-    let whole = (answering(Vec::new()), Arc::new(Agents::default()));
-    let engine = VerificationEngine::new((), whole.0.clone(), MemoryQueue::default());
-    submit(&engine);
-    let worker = MemoryWorker::new(&whole.0, &cards, &whole.1, true);
-    complete(&engine, &worker).await;
+/// Panics when one did not, or there is none.
+fn advanced(advances: &[Selection], start: Pointer) -> Pointer {
+    let last = advances.iter().fold(start, |held, advance| {
+        assert_eq!(
+            advance.previous(),
+            held,
+            "a selection skipped its predecessor"
+        );
+        assert_eq!(advance.next().revision, held.revision + 1);
+        advance.next()
+    });
+    assert_ne!(last, start, "nothing was selected");
+    last
+}
 
-    let before = Arc::new(Agents::default());
-    let (rows, checkpoints) = {
-        let recording = answering(Vec::new());
-        let queue = MemoryQueue::default();
-        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
-        submit(&engine);
-        queue.fail_next(usize::MAX);
-        let worker = MemoryWorker::new(&recording, &cards, &before, false);
-        let stored = Arc::downgrade(&recording.checkpoints);
-        let running =
-            tokio::spawn(async move { engine.run_worker(&worker, CancellationToken::new()).await });
-        until("the park that never commits", || queue.offers() > 0).await;
-        running.abort();
-        assert!(running.await.expect_err("aborted").is_cancelled());
-        let rows = queue.executions.lock().expect("queue").queued.clone();
-        let checkpoints = recording.checkpoints.accepted();
-        assert_eq!(spent(&recording), [("review".to_owned(), 1, 1)]);
-        drop(recording);
-        until("the end of all live state", || stored.strong_count() == 0).await;
-        (rows, checkpoints)
-    };
-    let (_, parked) = vala_verify_history::restore(checkpoints.last().cloned()).expect("decodes");
-    assert!(parked.invocations[0].settlement.is_some());
-    assert!(parked.terminal.is_none() && parked.failure.is_none());
-    let [crashed] = &rows[..] else {
-        panic!("one execution stays queued");
-    };
-    let (execution_id, abandoned) = (crashed.execution_id, crashed.token);
-    assert!(abandoned.is_some(), "the dead worker's lease is still held");
+/// One execution run to its end by one worker.
+struct Whole {
+    /// What reached the provider and the tool.
+    agents: Arc<Agents>,
+    /// The recorded outcome.
+    outcome: Value,
+    /// What every invocation spent.
+    spent: Vec<(String, u32, u32)>,
+    /// Selections it took.
+    selections: usize,
+}
 
-    let (recording, after) = (answering(checkpoints), Arc::new(Agents::default()));
+/// Run one approved execution of `cards` without interruption.
+///
+/// # Panics
+/// Panics when it does not complete.
+async fn uninterrupted(cards: &StateRow) -> Whole {
+    let (recording, agents) = (answering(Vec::new()), Arc::new(Agents::default()));
     let queue = MemoryQueue::default();
-    queue.executions.lock().expect("queue").queued = rows;
-    let engine = VerificationEngine::new((), recording.clone(), queue);
+    let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+    let key = submit(&engine, cards);
+    let input = queue.selected(key);
     complete(
         &engine,
-        &MemoryWorker::new(&recording, &cards, &after, true),
+        &MemoryWorker::new(&recording, cards, &agents, true),
     )
     .await;
+    let last = advanced(&queue.advances(), input);
+    Whole {
+        agents,
+        outcome: outcome(&recording),
+        spent: spent(&recording, key, last),
+        selections: queue.advances().len(),
+    }
+}
 
-    assert_eq!(before.calls(), [("review".to_owned(), 1)]);
-    assert_eq!(after.calls(), [("publish".to_owned(), 1)]);
-    assert_eq!([before.calls(), after.calls()].concat(), whole.1.calls());
-    assert_eq!(spent(&recording), spent(&whole.0));
-    let resumed = outcome(&recording);
-    assert_eq!(resumed, outcome(&whole.0));
-    let selected = &recording.results.accepted()[0].outcome;
-    let announce = &selected.steps[3];
+/// What outlives a worker that stopped at once: rows, bytes and what it had
+/// already asked of the world.
+struct Crashed {
+    /// The execution.
+    key: HistoryKey,
+    /// The pinned input's revision.
+    input: Pointer,
+    /// Its queue row, still leased to the dead worker.
+    row: Queued,
+    /// Every durable frame.
+    frames: Vec<Frame<'static>>,
+    /// Every selection the dead worker made.
+    advances: Vec<Selection>,
+    /// What reached the provider and the tool.
+    agents: Arc<Agents>,
+}
+
+impl Crashed {
+    /// Run one execution of `cards`, with `sign-off` decided once `approved`,
+    /// over `recording` and `queue` until `reached`, then stop its worker at
+    /// once and drop all live state.
+    ///
+    /// # Panics
+    /// Panics when `reached` never holds or the execution ended.
+    async fn when(
+        cards: &StateRow,
+        approved: bool,
+        recording: MemoryRecording,
+        queue: MemoryQueue,
+        reached: impl Fn(&MemoryRecording, &MemoryQueue) -> bool,
+    ) -> Self {
+        let agents = Arc::new(Agents::default());
+        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+        let key = submit(&engine, cards);
+        let input = queue.selected(key);
+        let worker = MemoryWorker::new(&recording, cards, &agents, approved);
+        let running =
+            tokio::spawn(async move { engine.run_worker(&worker, CancellationToken::new()).await });
+        until("the interruption", || reached(&recording, &queue)).await;
+        running.abort();
+        assert!(running.await.expect_err("aborted").is_cancelled());
+        let row = queue.executions.lock().expect("queue").queued[0].clone();
+        assert!(row.token.is_some(), "the dead worker's lease is still held");
+        Self {
+            key,
+            input,
+            row,
+            frames: recording.history.frames.lock().expect("frames").clone(),
+            advances: queue.advances(),
+            agents,
+        }
+    }
+
+    /// As [`Self::when`] an unapproved execution offered its park, which
+    /// never commits.
+    ///
+    /// # Panics
+    /// As [`Self::when`], or when live state outlives the worker.
+    async fn parking(cards: &StateRow) -> Self {
+        let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
+        queue.fail_next(usize::MAX);
+        let stored = Arc::downgrade(&recording.history);
+        let crashed = Self::when(cards, false, recording, queue, |_, queue| {
+            queue.offers() > 0
+        });
+        let crashed = crashed.await;
+        until("the end of all live state", || stored.strong_count() == 0).await;
+        crashed
+    }
+
+    /// The pair the dead worker's row holds.
+    ///
+    /// # Panics
+    /// Panics when it holds none.
+    fn selected(&self) -> Pointer {
+        self.row.selected.expect("a selected revision")
+    }
+
+    /// Fresh storage and a fresh queue holding exactly the surviving bytes
+    /// and row.
+    ///
+    /// # Panics
+    /// Panics when the fresh queue is poisoned.
+    fn restarted(&self) -> (MemoryRecording, MemoryQueue) {
+        let queue = MemoryQueue::default();
+        queue.executions.lock().expect("queue").queued = vec![self.row.clone()];
+        (answering(self.frames.clone()), queue)
+    }
+}
+
+/// Run a fresh worker of `cards` over `crashed`'s restored storage to the end
+/// and assert it continued from the selected answer of `review`: only
+/// `publish` ran and `announce` had no attempt left, and over both workers
+/// requests, tool runs, spend and outcome are exactly `whole`'s.
+///
+/// # Panics
+/// Panics when it does not complete, or anything differs.
+async fn resumed(
+    case: &str,
+    cards: &StateRow,
+    whole: &Whole,
+    crashed: &Crashed,
+    (recording, queue): &(MemoryRecording, MemoryQueue),
+) {
+    queue.executions.lock().expect("queue").settled.clear();
+    let after = Arc::new(Agents::default());
+    let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+    complete(&engine, &MemoryWorker::new(recording, cards, &after, true)).await;
+
+    assert_eq!(after.calls(), [("publish".to_owned(), 1)], "{case}");
+    let both = |of: fn(&Agents) -> Vec<String>| [of(&crashed.agents), of(&after)].concat();
+    assert_eq!(both(Agents::requests), whole.agents.requests(), "{case}");
+    assert_eq!((crashed.agents.reads(), after.reads()), (1, 1), "{case}");
+    let last = advanced(&queue.advances(), crashed.selected());
+    assert_eq!(spent(recording, crashed.key, last), whole.spent, "{case}");
+    assert_eq!(outcome(recording), whole.outcome, "{case}");
+    let announce = &recording.results.accepted()[0].outcome.steps[3];
     assert_eq!(
         (announce.status, announce.attempts),
         (StepStatus::Failed, 0),
-        "the two spent invocations leave no Agent budget"
+        "{case}: the two spent invocations leave no Agent budget"
     );
-    assert_eq!(resumed["verdict"], "passed");
-    let signed = selected.steps[1].output.as_ref().expect("a receipt");
+}
+
+/// Run a fresh worker of `cards` until `queue` settled a claim, and assert it
+/// deferred with `code`, reached no effect and left the row as it was but for
+/// the lease.
+///
+/// # Panics
+/// Panics when the claim ended otherwise, an effect ran, or progress, spend,
+/// or the deadline changed.
+async fn deferred(
+    case: &str,
+    code: &str,
+    cards: &StateRow,
+    (recording, queue): &(MemoryRecording, MemoryQueue),
+) {
+    let row = || queue.executions.lock().expect("queue").queued[0].clone();
+    let (before, settled) = (row(), queue.settled().len());
+    let agents = Arc::new(Agents::default());
+    let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+    let worker = MemoryWorker::new(recording, cards, &agents, true);
+    let stop = CancellationToken::new();
+    let ended = async {
+        until(case, || queue.settled().len() > settled).await;
+        stop.cancel();
+    };
+    tokio::join!(engine.run_worker(&worker, stop.clone()), ended);
+
+    agents.assert_idle(case);
+    for settlement in &queue.settled()[settled..] {
+        let ClaimSettlement::Requeue(Requeue::Defer(error)) = settlement else {
+            panic!("{case}: {settlement:?}");
+        };
+        assert_eq!(error.code, code, "{case}");
+    }
+    assert_eq!(recording.history.appends.offered().len(), 0, "{case}");
+    assert_eq!(recording.results.offered().len(), 0, "{case}");
+    assert_eq!(queue.advances(), [], "{case}");
+    let after = row();
+    assert_eq!(
+        after.attempts, before.attempts,
+        "{case}: an attempt was spent"
+    );
+    assert_eq!(after.selected, before.selected, "{case}");
+    assert_eq!(after.admitted, before.admitted, "{case}");
+}
+
+/// A worker that dies after the queue selected the answer of `review`, before
+/// its claim settled, is replaced by a fresh one holding only the stored row
+/// and bytes.
+///
+/// While the selected end is not visible, whether storage shows only an older
+/// valid prefix or another acknowledged revision in its place, the fresh
+/// worker defers: nothing reaches the provider or the tool, and no spend,
+/// attempt, progress or result is recorded. Once it is visible, with the
+/// approval granted and time left, the first and only calls are `publish`'s.
+/// Provider requests, tool runs, spend and outcome across both workers are
+/// exactly an uninterrupted worker's.
+///
+/// # Panics
+/// Panics when live state survives the first worker, a selected answer is
+/// asked for again, a budget is replenished, or the outcome differs.
+#[tokio::test(start_paused = true)]
+async fn a_restart_resumes_a_dependent_graph_from_stored_values_alone() {
+    let cards = row();
+    let whole = uninterrupted(&cards).await;
+    let crashed = Crashed::parking(&cards).await;
+    let (key, selected) = (crashed.key, crashed.selected());
+    assert_eq!(crashed.agents.calls(), [("review".to_owned(), 1)]);
+    assert_eq!(advanced(&crashed.advances, crashed.input), selected);
+    let restarted = crashed.restarted();
+    let recording = &restarted.0;
+    let history = &recording.history;
+
+    let answered = |pointer: Pointer| {
+        let state = history.inspect(key, pointer).expect("it reads").state;
+        state
+            .invocations
+            .iter()
+            .any(|record| record.settlement.is_some())
+    };
+    let answer = crashed
+        .advances
+        .iter()
+        .find(|advance| answered(advance.next()));
+    let answer = answer.expect("the answer was selected");
+    let before = crashed.advances.last().expect("a selection").previous();
+    let chain = history.inspect(key, before).expect("it reads").chain;
+    let sibling = chain.next(Facts::new(&history.ledger)).expect("it fits");
+    let selected_frame = |frame: &Frame<'_>| frame.header.pointer == selected;
+
+    history.hide(|frame| frame.header.pointer.revision >= answer.next().revision);
+    assert!(answer.previous().revision > 1, "the prefix holds work");
+    assert!(
+        history.inspect(key, answer.previous()).is_ok(),
+        "the prefix is valid"
+    );
+    deferred("an older prefix", STATE_UNAVAILABLE, &cards, &restarted).await;
+    let sibling: Vec<_> = sibling.frames().map(Frame::into_owned).collect();
+    assert_eq!(sibling[0].header.pointer.revision, selected.revision);
+    history.frames.lock().expect("frames").extend(sibling);
+    history.hide(selected_frame);
+    deferred("only a sibling", STATE_UNAVAILABLE, &cards, &restarted).await;
+
+    history.hide(|_| false);
+    resumed("visible again", &cards, &whole, &crashed, &restarted).await;
+    assert_eq!(whole.agents.requests().len(), 4, "two per Agent step");
+    assert_eq!(whole.agents.reads(), 2);
+    assert_eq!(whole.outcome["verdict"], "passed");
+    let outcome = &recording.results.accepted()[0].outcome;
+    let signed = outcome.steps[1].output.as_ref().expect("a receipt");
     assert_eq!(
         signed["approval_id"],
-        json!(approval_id(execution_id, &sign_off())),
+        json!(approval_id(key.execution, &sign_off())),
         "the fresh claim keeps the execution's identity"
     );
-    let revisions = recording.checkpoints.accepted();
+}
+
+/// A worker may die at any selection of an execution: before its batch is
+/// acknowledged, after that but before it is selected, or right after. The
+/// fresh worker resumes exactly the pair the row holds. It never asks again
+/// for an answer that pair holds, may repeat one it does not, keeps what was
+/// spent, and settles once. From a pair that holds no unanswered attempt it
+/// asks exactly what an uninterrupted worker still would.
+///
+/// # Panics
+/// Panics when progress settles before it is selected, a selected answer is
+/// asked for again, spend is lost, or an unselected batch is continued.
+#[tokio::test(start_paused = true)]
+async fn any_interruption_resumes_the_selected_pair() {
+    let cards = row();
+    let whole = uninterrupted(&cards).await;
+    assert!(whole.selections > 4, "{} selections", whole.selections);
+    let mut halfway = 0;
+    for cut in 1..=whole.selections {
+        for (point, delivery) in [
+            ("unacknowledged", None),
+            ("unselected", Some(Delivery::Stalls)),
+            ("selected", Some(Delivery::AppliedThenStalls)),
+        ] {
+            let case = format!("{point} at {cut}");
+            let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
+            let answered = std::iter::repeat_n(Delivery::Answered, cut - 1);
+            if delivery.is_none() {
+                let release = &recording.history.appends.release;
+                release.forget_permits(Semaphore::MAX_PERMITS);
+                release.add_permits(cut - 1);
+            }
+            queue.deliver_next(answered.chain(delivery));
+            let crashed = Crashed::when(&cards, true, recording, queue, |recording, queue| {
+                assert_eq!(queue.offers(), 0, "{case}: an ending outran its progress");
+                recording.history.appends.offered().len() == cut && queue.delivered()
+            })
+            .await;
+            let selections = cut - usize::from(point != "selected");
+            assert_eq!(crashed.advances.len(), selections, "{case}");
+            if selections > 0 {
+                let last = advanced(&crashed.advances, crashed.input);
+                assert_eq!(last, crashed.selected(), "{case}");
+            }
+
+            let restarted = crashed.restarted();
+            let (recording, queue) = &restarted;
+            let selected = crashed.selected();
+            let held = recording.history.inspect(crashed.key, selected);
+            let held = held.expect("the selected history reads").state;
+            let after = Arc::new(Agents::default());
+            let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+            complete(&engine, &MemoryWorker::new(recording, &cards, &after, true)).await;
+
+            let settled = |record: &&InvocationRecord| record.settlement.is_some();
+            let answered = held.invocations.iter().any(|record| settled(&record));
+            halfway += usize::from(answered && held.terminal.is_none());
+            for record in held.invocations.iter().filter(settled) {
+                let step = record.producer.step_id.as_str();
+                let asked = after.calls();
+                assert!(
+                    asked.iter().all(|(called, _)| called != step),
+                    "{case}: {asked:?}"
+                );
+            }
+            if held.invocations.iter().all(|record| settled(&record)) {
+                let agents = ["review", "publish"];
+                let answers = 2 * held
+                    .invocations
+                    .iter()
+                    .filter(|record| agents.contains(&record.producer.step_id.as_str()))
+                    .count();
+                let remaining = &whole.agents.requests()[answers..];
+                assert_eq!(after.requests(), remaining, "{case}");
+                assert_eq!(outcome(recording), whole.outcome, "{case}");
+            }
+            if held.terminal.is_some() {
+                after.assert_idle(&case);
+                assert_eq!(queue.advances(), [], "{case}: a decision was made twice");
+                continue;
+            }
+            let last = advanced(&queue.advances(), selected);
+            let finally = recording.history.inspect(crashed.key, last);
+            let finally = finally.expect("the final history reads").state;
+            assert!(
+                finally.invocations.len() >= held.invocations.len(),
+                "{case}"
+            );
+            for (then, now) in held.invocations.iter().zip(&finally.invocations) {
+                assert_eq!(then.producer, now.producer, "{case}");
+                assert!(now.tool_calls_spent >= then.tool_calls_spent, "{case}");
+            }
+        }
+    }
+    assert!(halfway > 0, "no pair held an answer and unfinished work");
+}
+
+/// Inspection and recovery of one stored history agree: a read that fails,
+/// wherever it does and even after its last frame, gives neither a history
+/// nor keeps any of its bytes, and once it succeeds both hold the same state.
+///
+/// # Panics
+/// Panics when either uses an interrupted read, keeps memory for it, or reads
+/// another history than the other.
+#[tokio::test(start_paused = true)]
+async fn inspection_and_recovery_refuse_the_same_interrupted_reads() {
+    let cards = row();
+    let crashed = Crashed::parking(&cards).await;
+    let (key, selected) = (crashed.key, crashed.selected());
+    let (recording, queue) = crashed.restarted();
+    let history = &recording.history;
+    tokio::time::advance(LEASE).await;
+    let (lease, queued) = queue.try_claim().expect("the lease expired");
+    let worker = MemoryWorker::new(&recording, &cards, &Arc::default(), true);
+    let host = worker.host(&lease, &queued);
+    let identity = &cards.identity;
+    let recover = async || {
+        let facts = worker.facts(&queued);
+        let system = cards.attribution.act_principal_id;
+        let cards = Some((&identity.verifier, &identity.subject));
+        host.recording().recover(&host, &facts, system, cards).await
+    };
+
+    history.interrupted.store(true, Ordering::SeqCst);
+    for oldest in 0..=selected.revision + 1 {
+        history.hide(|frame| frame.header.pointer.revision < oldest);
+        let inspected = history.inspect(key, selected).map(|_| ());
+        let recovered = recover().await.map(|_| ());
+        for (reader, read) in [("inspection", inspected), ("recovery", recovered)] {
+            assert!(
+                matches!(&read, Err(StateError::Unavailable(why)) if why == "interrupted"),
+                "{reader} interrupted at {oldest}: {read:?}"
+            );
+        }
+        assert_eq!(history.ledger.used(), 0, "a partial read is kept");
+    }
+
+    history.interrupted.store(false, Ordering::SeqCst);
+    history.hide(|_| false);
+    let inspected = history.inspect(key, selected).expect("it reads");
+    let recovered = recover().await.expect("it recovers");
+    assert_eq!(recovered.state, inspected.state);
+    assert_eq!(recovered.origin, inspected.admission);
+    assert_eq!(recovered.position.selected(), selected);
+    assert_eq!(inspected.chain.selected(), selected);
+}
+
+/// What a test does to the stored history that `selected` ends before a claim
+/// reads it, returning the memory it takes from the process.
+type Fault = fn(history: &MemoryHistory, selected: Pointer) -> Option<ByteCharge>;
+
+/// Every way a selected history can be unusable, and the code it defers with.
+///
+/// # Panics
+/// A fault panics when the storage is poisoned or the selected frame is
+/// absent.
+fn faults() -> [(&'static str, &'static str, Fault); 6] {
+    /// A changed copy of the frame `selected` ends in.
+    fn changed(
+        frames: &[Frame<'static>],
+        selected: Pointer,
+        change: impl FnOnce(&mut Frame<'static>),
+    ) -> Frame<'static> {
+        let mut own = frames.iter();
+        let own = own.rfind(|frame| frame.header.pointer == selected);
+        let mut frame = own.expect("the selected frame").clone();
+        change(&mut frame);
+        frame
+    }
+    [
+        ("no input", STATE_UNAVAILABLE, |history, _| {
+            history.hide(|frame| frame.header.parent.is_none());
+            None
+        }),
+        (
+            "no middle revision",
+            STATE_UNAVAILABLE,
+            |history, selected| {
+                history.hide(|frame| frame.header.pointer.revision == selected.revision - 1);
+                None
+            },
+        ),
+        (
+            "a read that fails after its last frame",
+            STATE_UNAVAILABLE,
+            |history, _| {
+                history.interrupted.store(true, Ordering::SeqCst);
+                None
+            },
+        ),
+        (
+            "a conflicting copy",
+            STATE_UNAVAILABLE,
+            |history, selected| {
+                let mut frames = history.frames.lock().expect("frames");
+                let conflicting = changed(&frames, selected, |frame| frame.bytes.to_mut()[9] ^= 1);
+                frames.push(conflicting);
+                None
+            },
+        ),
+        ("a newer format", STATE_INCOMPATIBLE, |history, selected| {
+            let mut frames = history.frames.lock().expect("frames");
+            let newer = changed(&frames, selected, |frame| frame.header.format += 1);
+            frames.retain(|frame| frame.header.pointer != selected);
+            frames.push(newer);
+            None
+        }),
+        ("memory pressure", RUNTIME_BUSY, |history, _| {
+            Some(history.ledger.charge_infallible(u64::MAX - 64))
+        }),
+    ]
+}
+
+/// A selected history that cannot be verified lets nothing run: it defers
+/// under the code its cause has, on the final attempt, with time left and
+/// past the deadline alike. Restoring the original bytes while time remains
+/// lets the same claim path continue from the selected answer; restoring them
+/// later times the execution out without a call. A healthy execution beside
+/// it completes.
+///
+/// # Panics
+/// Panics when an unusable history has an effect, spends an attempt, extends
+/// the deadline, blocks its peer, or does not recover.
+#[tokio::test(start_paused = true)]
+async fn an_unusable_history_defers_until_its_bytes_return() {
+    let cards = row();
+    let whole = uninterrupted(&cards).await;
+    for (case, code, fault) in faults() {
+        for expires in [false, true] {
+            let case = &format!("{case}, expires: {expires}");
+            let crashed = Crashed::parking(&cards).await;
+            let mut restarted = crashed.restarted();
+            restarted.1.executions.lock().expect("queue").queued[0].attempts = ATTEMPTS - 1;
+            let pressure = fault(&restarted.0.history, crashed.selected());
+            deferred(case, code, &cards, &restarted).await;
+            assert!(
+                crashed.row.admitted.elapsed() < TIMEOUT,
+                "{case}: no time remained at the first deferral"
+            );
+            if expires {
+                tokio::time::advance(TIMEOUT).await;
+                deferred(case, code, &cards, &restarted).await;
+            }
+
+            // Nothing but the original bytes returns.
+            drop(pressure);
+            restarted.0 = answering(crashed.frames.clone());
+            if !expires {
+                resumed(case, &cards, &whole, &crashed, &restarted).await;
+                continue;
+            }
+            let (recording, queue) = &restarted;
+            queue.executions.lock().expect("queue").settled.clear();
+            let agents = Arc::new(Agents::default());
+            let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+            let worker = MemoryWorker::new(recording, &cards, &agents, true);
+            let stop = CancellationToken::new();
+            let ended = async {
+                until(case, || !queue.settled().is_empty()).await;
+                stop.cancel();
+            };
+            tokio::join!(engine.run_worker(&worker, stop.clone()), ended);
+            agents.assert_idle(case);
+            assert_eq!(recording.results.offered().len(), 0, "{case}");
+            let settled = queue.settled();
+            let [ClaimSettlement::Terminate(status, _)] = &settled[..] else {
+                panic!("{case}: {settled:?}");
+            };
+            assert_eq!(*status, VerificationExecutionStatus::TimedOut, "{case}");
+        }
+    }
+
+    let crashed = Crashed::parking(&cards).await;
+    let selected = crashed.selected();
+    let (recording, queue) = crashed.restarted();
+    recording
+        .history
+        .hide(|frame| frame.header.pointer == selected);
+    let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+    submit(&engine, &cards);
+    let agents = Arc::new(Agents::default());
+    let worker = MemoryWorker::new(&recording, &cards, &agents, true);
+    let stop = CancellationToken::new();
+    let ended = async {
+        until("the healthy peer", || {
+            !recording.results.accepted().is_empty()
+        })
+        .await;
+        stop.cancel();
+    };
+    tokio::join!(engine.run_worker(&worker, stop.clone()), ended);
+    assert_eq!(recording.results.accepted().len(), 1);
+    let steps = ["review", "publish"].map(|step| (step.to_owned(), 1));
+    assert_eq!(agents.calls(), steps, "only the healthy peer ran");
+}
+
+/// An execution cancelled while its selected history is unusable stays
+/// cancelled, whether its claim is offering the deferral or still reading:
+/// once every original byte is back, nothing dispatches, judges, advances or
+/// settles it.
+///
+/// # Panics
+/// Panics when the cancelled execution runs, changes or settles.
+#[tokio::test(start_paused = true)]
+async fn cancellation_outlasts_an_unusable_history() {
+    let cards = row();
+    for reading in [false, true] {
+        let case = if reading { "reading" } else { "deferring" };
+        let crashed = Crashed::parking(&cards).await;
+        let (recording, queue) = crashed.restarted();
+        let history = &recording.history;
+        if reading {
+            history.answering.forget_permits(Semaphore::MAX_PERMITS);
+        } else {
+            history.hide(|frame| frame.header.parent.is_none());
+            queue.fail_next(usize::MAX);
+        }
+        let agents = Arc::new(Agents::default());
+        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+        let worker = MemoryWorker::new(&recording, &cards, &agents, true);
+        let stop = CancellationToken::new();
+        let cancelled = async {
+            until(case, || {
+                !worker.held.lock().expect("held leases").is_empty()
+            })
+            .await;
+            tokio::time::sleep(POLL).await;
+            assert_eq!(queue.offers() > 0, !reading, "{case}");
+            queue.cancel(crashed.key);
+            // The renewal finds the lease gone before the bytes return.
+            tokio::time::sleep(LEASE).await;
+            queue.fail_next(0);
+            history.hide(|_| false);
+            if reading {
+                history.answering.add_permits(Semaphore::MAX_PERMITS);
+            }
+            tokio::time::sleep(LEASE * 2).await;
+            stop.cancel();
+        };
+        tokio::join!(engine.run_worker(&worker, stop.clone()), cancelled);
+
+        assert!(crashed.row.admitted.elapsed() < TIMEOUT, "{case}: expired");
+        agents.assert_idle(case);
+        assert_eq!(history.appends.offered().len(), 0, "{case}");
+        assert_eq!(recording.results.offered().len(), 0, "{case}");
+        assert_eq!(queue.advances(), [], "{case}");
+        assert_eq!(queue.settled(), [], "{case}");
+        let kept = queue.executions.lock().expect("queue").queued[0].clone();
+        assert!(kept.cancelled, "{case}");
+        assert_eq!(kept.selected, crashed.row.selected, "{case}");
+    }
+}
+
+/// A verified history continues only for the Verifier and subject it was
+/// admitted for. A claim of the same execution that would run either other
+/// Card defers with nothing dispatched, recorded or decided, and one naming
+/// the admitted Cards then continues normally.
+///
+/// # Panics
+/// Panics when another Card runs, advances or ends the execution, or the
+/// admitted ones do not continue it.
+#[tokio::test(start_paused = true)]
+async fn a_history_continues_only_for_the_cards_it_was_admitted_for() {
+    let cards = row();
+    let whole = uninterrupted(&cards).await;
+    let crashed = Crashed::parking(&cards).await;
+    let restarted = crashed.restarted();
+    let mut verifier = cards.clone();
+    verifier.identity.verifier = reference("Verifier");
+    let mut subject = cards.clone();
+    subject.identity.subject = reference("Service");
+    for (case, other) in [("another Verifier", verifier), ("another subject", subject)] {
+        assert_ne!(other.identity, cards.identity, "{case}");
+        deferred(case, STATE_UNAVAILABLE, &other, &restarted).await;
+    }
+    resumed("the admitted Cards", &cards, &whole, &crashed, &restarted).await;
+}
+
+/// A claim of a spent execution whose history cannot be read keeps its lease
+/// rather than ending the execution falsely, and one that can read it ends it
+/// without a call.
+///
+/// # Panics
+/// Panics when the unreadable execution settles, or the readable one runs.
+#[tokio::test(start_paused = true)]
+async fn an_exhausted_claim_waits_for_its_history() {
+    let cards = row();
+    let crashed = Crashed::parking(&cards).await;
+    let (recording, queue) = crashed.restarted();
+    queue.executions.lock().expect("queue").queued[0].attempts = ATTEMPTS;
+    recording.history.interrupted.store(true, Ordering::SeqCst);
+    let agents = Arc::new(Agents::default());
+    let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+    let worker = MemoryWorker::new(&recording, &cards, &agents, true);
+    let stop = CancellationToken::new();
+    let ended = async {
+        tokio::time::sleep(LEASE * 3).await;
+        assert_eq!(queue.offers(), 0, "the unreadable execution settled");
+        recording.history.interrupted.store(false, Ordering::SeqCst);
+        until("the end", || !queue.settled().is_empty()).await;
+        stop.cancel();
+    };
+    tokio::join!(engine.run_worker(&worker, stop.clone()), ended);
+    agents.assert_idle("exhausted");
+    let settled = queue.settled();
     assert!(
-        revisions
-            .iter()
-            .map(|(revision, _)| *revision)
-            .eq(1..=i64::try_from(revisions.len()).expect("few")),
-        "the fresh writer continues after the accepted revision"
+        matches!(
+            settled[..],
+            [ClaimSettlement::Terminate(
+                VerificationExecutionStatus::Errored,
+                _
+            )]
+        ),
+        "{settled:?}"
     );
 }
 
@@ -617,8 +1350,9 @@ async fn a_draining_worker_renews_until_its_claims_end() {
         ..Agents::default()
     });
     let engine = VerificationEngine::new((), recording.clone(), queue.clone());
-    submit(&engine);
-    let worker = MemoryWorker::new(&recording, &row(), &agents, false);
+    let cards = row();
+    submit(&engine, &cards);
+    let worker = MemoryWorker::new(&recording, &cards, &agents, false);
     let stop = CancellationToken::new();
     let stopping = stop.clone();
     let running = tokio::spawn(async move { engine.run_worker(&worker, stopping).await });
@@ -655,8 +1389,9 @@ async fn a_claim_committed_after_stop_is_released_by_its_worker() {
     let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
     let agents = Arc::new(Agents::default());
     let engine = VerificationEngine::new((), recording.clone(), queue.clone());
-    submit(&engine);
-    let worker = MemoryWorker::new(&recording, &row(), &agents, true);
+    let cards = row();
+    submit(&engine, &cards);
+    let worker = MemoryWorker::new(&recording, &cards, &agents, true);
     let claimed = || queue.executions.lock().expect("queue").queued[0].leased;
     let stop = CancellationToken::new();
     let stopping = async {
@@ -682,7 +1417,7 @@ async fn a_claim_committed_after_stop_is_released_by_its_worker() {
 /// the execution.
 #[tokio::test(start_paused = true)]
 async fn an_expired_unreclaimed_lease_cannot_renew_or_settle() {
-    let queue = MemoryQueue::holding(INPUT);
+    let queue = MemoryQueue::holding(QUEUED);
     let mut expired = queue.claim();
     tokio::time::advance(LEASE).await;
 

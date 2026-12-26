@@ -1,4 +1,12 @@
-//! The stored checkpoint value of one Verifier execution.
+//! The stored forms of one Verifier execution's recoverable state.
+//!
+//! A host stores one of two. A checkpoint is whole and replaces the one
+//! before it. A history is incremental: revision zero is the admitted input,
+//! each later revision holds only the [`Fact`]s recorded since, and
+//! [`HistoryReader`] folds exactly the revisions a selected [`Pointer`]
+//! reaches. Recovery and inspection read either through this crate.
+//!
+//! ## Checkpoints
 //!
 //! A checkpoint's value is the complete [`ExecutionState`] at one revision.
 //! [`encode`] produces the value a host writes, and [`restore`] turns the
@@ -9,6 +17,17 @@
 
 use serde_json::Value;
 use wyrd_spec::verification::state::{ExecutionState, ExecutionStateError};
+
+mod chain;
+mod fact;
+mod reader;
+
+pub use chain::{
+    Candidate, CandidateError, Chain, FRAME_BYTES, Frame, HISTORY_FORMAT, Header, HistoryKey,
+    Parent, Pointer,
+};
+pub use fact::{Admission, Fact, Facts};
+pub use reader::{History, HistoryError, HistoryReader};
 
 /// The complete value a checkpoint of `state` stores.
 ///

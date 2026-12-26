@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use vala_verify_eval::{Decisions, EngineError, HostWork, Retained};
@@ -33,14 +32,14 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::verification::execution::ExecutedOutcome;
 use wyrd_spec::verification::state::{
-    ApprovalOccurrence, ExecutionIdentity, ExecutionState, RecordedApproval, TerminalSelection,
+    ApprovalOccurrence, ExecutionIdentity, RecordedApproval, TerminalSelection,
 };
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
 use crate::engine::tightened;
+use crate::progress::ClaimRecording;
 use crate::{
     ClaimSettlement, Decision, RunState, Settled, StateError, StateRow, VerificationQueue,
-    VerificationRecording,
 };
 
 /// Stable error code when an execution exceeded its deadline.
@@ -222,7 +221,7 @@ pub struct Claim<'a, T> {
 type Completion<H> = <<H as ClaimHost>::Queue as VerificationQueue>::Completion;
 
 /// The built result of `H`'s claims.
-type Recorded<H> = <<H as ClaimHost>::Recording as VerificationRecording>::Result;
+type Recorded<H> = <<H as ClaimHost>::Recording as ClaimRecording>::Result;
 
 /// One claim's authorized reads, engine and result encoding, supplied by its
 /// host.
@@ -231,7 +230,7 @@ pub trait ClaimHost: Send + Sync {
     type Target: Send + Sync;
 
     /// Where the claim's state revisions are recorded.
-    type Recording: VerificationRecording + 'static;
+    type Recording: ClaimRecording;
 
     /// The queue the claim was taken from.
     type Queue: VerificationQueue;
@@ -239,16 +238,18 @@ pub trait ClaimHost: Send + Sync {
     /// The recording this claim's state and result are written through.
     fn recording(&self) -> Self::Recording;
 
-    /// The newest accepted revision of the execution's state and its value,
-    /// read as `system`; `None` when none was accepted.
+    /// The execution's stored state, read as `system`. A recording of whole
+    /// checkpoints reads the newest accepted revision and its value, `None`
+    /// when none was accepted; one of selected progress reads the frames the
+    /// claim's revision and those before it may be made of.
     ///
     /// # Errors
     /// Returns [`StateError::Busy`] when the host does not admit the read
     /// now, and [`StateError::Unavailable`] when it fails.
-    fn newest_revision(
+    fn stored_state(
         &self,
         system: PrincipalId,
-    ) -> impl Future<Output = Result<Option<(i64, Value)>, StateError>> + Send;
+    ) -> impl Future<Output = Result<<Self::Recording as ClaimRecording>::Stored, StateError>> + Send;
 
     /// Run `target`'s engine over the execution's frozen input as `system`,
     /// resuming `state` and leaving to `work` the host work it does not
@@ -440,8 +441,10 @@ pub enum Requeue {
 
 impl Requeue {
     /// How `execution` continues when its state cannot be used: state that
-    /// cannot be read now or is in another format defers, and state whose
-    /// change was not accepted retries. None of them starts fresh.
+    /// cannot be read now, is in another format, is corrupt or was admitted
+    /// for other Cards than the claim's target defers, and state whose change
+    /// was not accepted retries. Corruption and other Cards are told apart
+    /// only in the diagnostic log. None of them starts fresh.
     #[must_use]
     fn unusable(execution: ExecutionId, error: &StateError) -> Self {
         if !matches!(error, StateError::Busy) {
@@ -452,10 +455,12 @@ impl Requeue {
                 RUNTIME_BUSY,
                 "process memory pressure pauses new executions",
             )),
-            StateError::Unavailable(_) => Self::Defer(failure(
-                STATE_UNAVAILABLE,
-                "the execution state cannot be read or written now",
-            )),
+            StateError::Unavailable(_) | StateError::Corrupt(_) | StateError::Mismatched => {
+                Self::Defer(failure(
+                    STATE_UNAVAILABLE,
+                    "the execution state cannot be read or written now",
+                ))
+            }
             StateError::Incompatible(_) => Self::Defer(failure(
                 STATE_INCOMPATIBLE,
                 "the execution state is in a format this worker does not run",
@@ -478,7 +483,7 @@ enum Ending {
 }
 
 /// How one claim ends.
-enum ClaimEnd<W> {
+enum ClaimEnd<W: ClaimRecording> {
     /// The claim holds this state. Its ending applies only once
     /// [`RunState::persisted`] accepts every change it depends on.
     Held(RunState<W>, Ending),
@@ -615,7 +620,7 @@ impl<T: Send + Sync> Claim<'_, T> {
             )));
         };
         drop(selected);
-        Some(if host.recording().record_result(tenant, result).await {
+        Some(if host.recording().deliver(tenant, result).await {
             ClaimSettlement::Complete(completion)
         } else {
             ClaimSettlement::Requeue(Requeue::Retry(failure(
@@ -628,8 +633,9 @@ impl<T: Send + Sync> Claim<'_, T> {
     /// Decide how this claim ends through `host`.
     ///
     /// An execution without a SYSTEM principal errors with no state record.
-    /// The state is then recovered, reading nothing on a first claim, and a
-    /// decision it already holds is the answer whether the target is refused,
+    /// The state is then recovered by its recording's protocol, which may
+    /// refuse a target its admission does not name, and a decision it already
+    /// holds is the answer whether the target is refused,
     /// the attempts are exhausted or the deadline has passed. Otherwise a
     /// refused target ends with its own error, an exhausted claim errors, an
     /// execution past its deadline times out without dispatching anything,
@@ -666,7 +672,14 @@ impl<T: Send + Sync> Claim<'_, T> {
                 }
             });
         };
-        let accepted = match recover(host, &facts, system).await {
+        let recording = host.recording();
+        let cards = match &target {
+            ClaimTarget::Ready {
+                verifier, subject, ..
+            } => Some((*verifier, *subject)),
+            ClaimTarget::Refused { .. } => None,
+        };
+        let accepted = match recording.recover(host, &facts, system, cards).await {
             Ok(accepted) => accepted,
             Err(error) => return ClaimEnd::Unrecovered(Requeue::unusable(execution, &error)),
         };
@@ -681,7 +694,7 @@ impl<T: Send + Sync> Claim<'_, T> {
                 facts.identity(verifier.clone(), subject.clone()),
             ),
             ClaimTarget::Refused { error, cards } => {
-                let held = accepted.1.identity.clone();
+                let held = accepted.state.identity.clone();
                 let Some(identity) = held
                     .or_else(|| cards.map(|(verifier, subject)| facts.identity(verifier, subject)))
                 else {
@@ -693,8 +706,8 @@ impl<T: Send + Sync> Claim<'_, T> {
         };
         let deadline = facts.deadline(runnable.as_ref().ok().map(|(_, spec)| *spec));
         let last_attempt = facts.attempt >= facts.max_attempts;
-        let state = RunState::new(
-            host.recording(),
+        let state = RunState::resume(
+            recording,
             facts.tenant,
             facts.row(system, identity),
             accepted,
@@ -723,26 +736,6 @@ impl<T: Send + Sync> Claim<'_, T> {
         .unwrap_or_else(|error| Ending::Undecided(Requeue::unusable(execution, &error)));
         ClaimEnd::Held(state, ending)
     }
-}
-
-/// The accepted revision and state of the claimed execution, read as
-/// `system`; fresh at revision 0 when no earlier claim leased it, which reads
-/// nothing, or when no revision was accepted.
-///
-/// # Errors
-/// Returns the host's own [`StateError`], and [`StateError::Incompatible`]
-/// for a revision in another format.
-async fn recover<H: ClaimHost>(
-    host: &H,
-    facts: &ClaimFacts<'_>,
-    system: PrincipalId,
-) -> Result<(i64, ExecutionState), StateError> {
-    let newest = if facts.claimed_before {
-        host.newest_revision(system).await?
-    } else {
-        None
-    };
-    Ok(vala_verify_history::restore(newest)?)
 }
 
 /// Run `target`'s engine until `state`'s deadline and decide what its outcome

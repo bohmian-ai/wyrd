@@ -323,6 +323,18 @@ impl ExecutionState {
         Ok(state)
     }
 
+    /// Supply deferred input `slot` from published `evidence`, which ends
+    /// every wait for it and drops a task left waiting for nothing, and
+    /// report whether anything changed.
+    pub fn supply(&mut self, slot: &SlotName, evidence: EvidenceId) -> bool {
+        let mut waited = self.waiting.remove(slot);
+        for wait in &mut self.input_waits {
+            waited |= wait.slots.remove(slot);
+        }
+        self.input_waits.retain(|wait| !wait.slots.is_empty());
+        self.evidence.insert(slot.clone(), evidence) != Some(evidence) || waited
+    }
+
     /// Record one serialized hosted Agent session turn for `session_id`.
     ///
     /// When `turn` carries a non-null `"compaction"` checkpoint, superseded

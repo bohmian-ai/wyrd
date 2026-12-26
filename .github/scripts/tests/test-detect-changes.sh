@@ -834,7 +834,7 @@ else
   fail "REQ-004 four-row SDK inventory and effective plan check failed"
 fi
 
-# --- Scenario 5: REQ-001 real Git candidate verification ---------------------
+# --- Scenario 5: REQ-001 real Git candidate verification and base..merge diff -
 
 # Keep the subshell outside conditionals so errexit covers every assertion.
 (
@@ -847,27 +847,76 @@ fi
   cd "$git_sandbox"
   git init -q -b main
   cp "$REPO_ROOT/mise.toml" mise.toml
+  mkdir -p crates/wyrd/wyrd-testing/tests/server_platform docs/src changes/active/example
   printf 'initial\n' > README.md
-  git add mise.toml README.md
+  printf 'lock-v1\n' > Cargo.lock
+  printf '// identity_ui_e2e v1\n' > crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs
+  printf '# guide v1\n' > docs/src/index.mdx
+  printf 'seeded delivery note\n' > changes/active/example/seeded-note.md
+  git add mise.toml README.md Cargo.lock \
+    crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs \
+    docs/src/index.mdx changes/active/example/seeded-note.md
   git -c user.name=Test -c user.email=test@example.com commit -q -m "base"
   base_sha="$(git rev-parse HEAD)"
 
+  # PR branch predating a trunk-only global change edits identity_ui_e2e.rs + a delivery record.
   git checkout -q -b feature
-  mkdir -p docs/src
-  printf '# guide\n' > docs/src/index.mdx
-  git add docs/src/index.mdx
-  git -c user.name=Test -c user.email=test@example.com commit -q -m "feature docs"
+  printf '// identity_ui_e2e v2\n' > crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs
+  printf '# review record\n' > changes/active/example/review.md
+  git add crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs changes/active/example/review.md
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "feature identity test and review record"
   head_sha="$(git rev-parse HEAD)"
 
+  # Trunk advances with an unrelated global input (Cargo.lock).
   git checkout -q main
-  printf 'trunk\n' > README.md
-  git add README.md
-  git -c user.name=Test -c user.email=test@example.com commit -q -m "trunk advance"
+  printf 'lock-v2\n' > Cargo.lock
+  git add Cargo.lock
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "trunk global Cargo.lock update"
   base2_sha="$(git rev-parse HEAD)"
 
   # Valid GitHub PR merge commit: parent 1 = base2_sha, parent 2 = head_sha
   git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$head_sha" -m "pr merge"
   merge_sha="$(git rev-parse HEAD)"
+
+  # Merge-only conflict resolution edit present only in merge_edit_sha, not head_sha.
+  git checkout -q -b merge-edit "$base2_sha"
+  git merge -q --no-ff --no-commit "$head_sha"
+  printf '# guide merge resolution\n' > docs/src/index.mdx
+  git add docs/src/index.mdx
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "pr merge with resolution edit"
+  merge_edit_sha="$(git rev-parse HEAD)"
+
+  # Pure rename (git mv) from a product file into changes/ (must retain old product owner).
+  git checkout -q -b mv-into-changes "$base2_sha"
+  git mv docs/src/index.mdx changes/active/example/moved-from-docs.md
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "move docs into changes"
+  mv_into_head="$(git rev-parse HEAD)"
+  git checkout -q -b mv-into-merge "$base2_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$mv_into_head" -m "merge move into changes"
+  mv_into_merge="$(git rev-parse HEAD)"
+
+  # Pure rename (git mv) from changes/ out into a product path (must retain both paths and new owner).
+  git checkout -q -b mv-out-of-changes "$base2_sha"
+  git mv changes/active/example/seeded-note.md docs/src/moved-out.mdx
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "move note out of changes into docs"
+  mv_out_head="$(git rev-parse HEAD)"
+  git checkout -q -b mv-out-merge "$base2_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$mv_out_head" -m "merge move out of changes"
+  mv_out_merge="$(git rev-parse HEAD)"
+
+  # Later evidence-only push to the PR branch merged onto a newer trunk with another Cargo.lock update.
+  git checkout -q feature
+  printf '# later evidence\n' > changes/active/example/evidence.md
+  git add changes/active/example/evidence.md
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "evidence-only push"
+  head2_sha="$(git rev-parse HEAD)"
+  git checkout -q -b trunk3 "$base2_sha"
+  printf 'lock-v3\n' > Cargo.lock
+  git add Cargo.lock
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "trunk global Cargo.lock update 2"
+  base3_sha="$(git rev-parse HEAD)"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$head2_sha" -m "pr merge after evidence push"
+  merge2_sha="$(git rev-parse HEAD)"
 
   # Swapped parent order merge: parent 1 = head_sha, parent 2 = base2_sha
   git checkout -q -b swapped "$head_sha"
@@ -884,9 +933,8 @@ fi
   git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$head_sha" "$side_sha" -m "octopus"
   octopus_sha="$(git rev-parse HEAD)"
 
-  # Checkout valid merge commit for positive test.
+  # 1. Verified base..merge excludes trunk-only Cargo.lock and retains identity_ui_e2e.rs obligations.
   git checkout -q "$merge_sha"
-
   out_ok="$git_sandbox/out_ok.txt"
   sum_ok="$git_sandbox/sum_ok.md"
   plan_ok="$git_sandbox/plan_ok.json"
@@ -904,12 +952,139 @@ fi
   grep -qx "change_head=$head_sha" "$out_ok"
   grep -qx "tested_sha=$merge_sha" "$out_ok"
   grep -qx "event_name=pull_request" "$out_ok"
-  grep -qx "docs=true" "$out_ok"
+  grep -qx "full_gate=false" "$out_ok"
   grep -q "$base2_sha" "$sum_ok"
   grep -q "$head_sha" "$sum_ok"
   grep -q "$merge_sha" "$sum_ok"
-  grep -q "docs/src/index.mdx" "$sum_ok"
+  grep -q "crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs" "$sum_ok"
+  grep -q "changes/active/example/review.md" "$sum_ok"
+  ! grep -q "Cargo.lock" "$sum_ok"
   grep -q "Planned jobs" "$sum_ok"
+
+  python3 - "$plan_ok" <<'PY'
+import json, sys
+plan = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert plan["full_gate"] is False and plan["bifrost_only"] is False
+by_name = {job["name"]: job for job in plan["jobs"]}
+expected_names = {
+    "ci (checks)",
+    "ci (rust:families)",
+    "ci (rust:journeys)",
+    "image (ubuntu-24.04)",
+    "image (ubuntu-24.04-arm)",
+    "rocky bundle (amd64)",
+    "image (rocky-9-amd64)",
+}
+assert set(by_name) == expected_names, sorted(by_name)
+assert set(by_name["ci (rust:journeys)"]["lanes"]) == {"test:board:ui", "test:identity:ui"}
+assert "WYRD_UI_BOARD_SUITE=providers" in by_name["ci (rust:journeys)"]["filters"]
+assert by_name["image (rocky-9-amd64)"]["needs"] == ["build-rocky-bundle"]
+PY
+
+  # 2. Merge-only conflict resolution edit is included without pulling in trunk-only Cargo.lock.
+  git checkout -q "$merge_edit_sha"
+  out_me="$git_sandbox/out_me.txt"
+  sum_me="$git_sandbox/sum_me.md"
+  plan_me="$git_sandbox/plan_me.json"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$head_sha" \
+    "WYRD_MERGE_SHA=$merge_edit_sha" \
+    "WYRD_PLAN_FILE=$plan_me" \
+    "GITHUB_OUTPUT=$out_me" \
+    "GITHUB_STEP_SUMMARY=$sum_me" > /dev/null
+  grep -qx "full_gate=false" "$out_me"
+  grep -qx "docs=true" "$out_me"
+  grep -q "docs/src/index.mdx" "$sum_me"
+  ! grep -q "Cargo.lock" "$sum_me"
+  python3 - "$plan_me" <<'PY'
+import json, sys
+plan = json.loads(open(sys.argv[1], encoding="utf-8").read())
+names = {job["name"] for job in plan["jobs"]}
+assert "docs" in names and "ci (rust:journeys)" in names and "image (rocky-9-amd64)" in names, sorted(names)
+PY
+
+  # 3a. Move from product path into changes/ retains both paths (--no-renames) and product jobs.
+  git checkout -q "$mv_into_merge"
+  out_mvi="$git_sandbox/out_mvi.txt"
+  sum_mvi="$git_sandbox/sum_mvi.md"
+  plan_mvi="$git_sandbox/plan_mvi.json"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$mv_into_head" \
+    "WYRD_MERGE_SHA=$mv_into_merge" \
+    "WYRD_PLAN_FILE=$plan_mvi" \
+    "GITHUB_OUTPUT=$out_mvi" \
+    "GITHUB_STEP_SUMMARY=$sum_mvi" > /dev/null
+  grep -qx "full_gate=false" "$out_mvi"
+  grep -qx "docs=true" "$out_mvi"
+  grep -q "docs/src/index.mdx" "$sum_mvi"
+  grep -q "changes/active/example/moved-from-docs.md" "$sum_mvi"
+  python3 - "$plan_mvi" <<'PY'
+import json, sys
+plan = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert [job["name"] for job in plan["jobs"]] == ["docs"], plan["jobs"]
+PY
+
+  # 3b. Move from changes/ out into product path retains both paths (--no-renames) and product jobs.
+  git checkout -q "$mv_out_merge"
+  out_mvo="$git_sandbox/out_mvo.txt"
+  sum_mvo="$git_sandbox/sum_mvo.md"
+  plan_mvo="$git_sandbox/plan_mvo.json"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$mv_out_head" \
+    "WYRD_MERGE_SHA=$mv_out_merge" \
+    "WYRD_PLAN_FILE=$plan_mvo" \
+    "GITHUB_OUTPUT=$out_mvo" \
+    "GITHUB_STEP_SUMMARY=$sum_mvo" > /dev/null
+  grep -qx "full_gate=false" "$out_mvo"
+  grep -qx "docs=true" "$out_mvo"
+  grep -q "changes/active/example/seeded-note.md" "$sum_mvo"
+  grep -q "docs/src/moved-out.mdx" "$sum_mvo"
+  python3 - "$plan_mvo" <<'PY'
+import json, sys
+plan = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert [job["name"] for job in plan["jobs"]] == ["docs"], plan["jobs"]
+PY
+
+  # 4. Later evidence-only push still checks the cumulative PR product diff identically.
+  git checkout -q "$merge2_sha"
+  out_ev="$git_sandbox/out_ev.txt"
+  sum_ev="$git_sandbox/sum_ev.md"
+  plan_ev="$git_sandbox/plan_ev.json"
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base3_sha" \
+    "WYRD_CHANGE_HEAD=$head2_sha" \
+    "WYRD_MERGE_SHA=$merge2_sha" \
+    "WYRD_PLAN_FILE=$plan_ev" \
+    "GITHUB_OUTPUT=$out_ev" \
+    "GITHUB_STEP_SUMMARY=$sum_ev" > /dev/null
+  grep -qx "full_gate=false" "$out_ev"
+  grep -q "crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs" "$sum_ev"
+  grep -q "changes/active/example/review.md" "$sum_ev"
+  grep -q "changes/active/example/evidence.md" "$sum_ev"
+  ! grep -q "Cargo.lock" "$sum_ev"
+  python3 - "$plan_ok" "$plan_ev" <<'PY'
+import json, sys
+p1 = json.loads(open(sys.argv[1], encoding="utf-8").read())
+p2 = json.loads(open(sys.argv[2], encoding="utf-8").read())
+assert p1["jobs"] == p2["jobs"], (p1["jobs"], p2["jobs"])
+assert p1["selection"] == p2["selection"], (p1["selection"], p2["selection"])
+assert p1["full_gate"] == p2["full_gate"] is False
+assert p1["bifrost_only"] == p2["bifrost_only"] is False
+PY
+
+  # Restore initial valid merge commit for ownership, push, and negative candidate checks.
+  git checkout -q "$merge_sha"
 
   # A container may run as a different owner from the runner's checkout.
   (
@@ -941,7 +1116,8 @@ fi
     "GITHUB_OUTPUT=$out_push" > /dev/null
   grep -qx "event_name=push" "$out_push"
   grep -qx "tested_sha=$head_sha" "$out_push"
-  grep -qx "docs=true" "$out_push"
+  grep -qx "full_gate=false" "$out_push"
+  grep -qx "package_server=true" "$out_push"
 
   # Negative PR candidate checks: every mismatch must exit non-zero with a diagnostic.
   expect_candidate_fail() {
@@ -973,7 +1149,7 @@ fi
   expect_candidate_fail "swapped parent order" "$base2_sha" "$head_sha" "$swapped_sha" "$swapped_sha"
   expect_candidate_fail "wrong parent value" "$base_sha" "$head_sha" "$merge_sha" "$merge_sha"
 )
-ok "real Git PR candidate verification, summary metadata, push range, and negative mismatches pass"
+ok "real Git PR base..merge diff, moves, evidence pushes, push range, and candidate mismatches pass"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

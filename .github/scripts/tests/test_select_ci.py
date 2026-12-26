@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -38,6 +41,36 @@ BASE_SHA = "1" * 40
 HEAD_SHA = "2" * 40
 MERGE_SHA = "3" * 40
 CANDIDATE = {"base_sha": BASE_SHA, "head_sha": HEAD_SHA, "tested_sha": MERGE_SHA}
+ALT_CANDIDATE = {"base_sha": "a" * 40, "head_sha": "b" * 40, "tested_sha": "c" * 40}
+
+# Independently pinned owned Bifrost advice references (never derived from select_ci constants).
+PINNED_BIFROST_ADVICE_REFERENCES: tuple[str, ...] = (
+    ".agents/skills/wyrd-advise/references/olap-serving.md",
+    ".agents/skills/wyrd-advise/references/iceberg.md",
+    ".agents/skills/wyrd-advise/references/datafusion.md",
+    ".agents/skills/wyrd-advise/references/arrow-analytical-interop.md",
+    ".agents/skills/wyrd-advise/references/analytical-operations-reliability.md",
+)
+
+# Pinned first-parent file sets of #290 (78cce543a) and #291 (17a1551a5).
+PR_290_COMMIT = "78cce543a"
+PR_290_PATHS: tuple[str, ...] = (
+    ".agents/skills/wyrd-deliver/SKILL.md",
+    ".agents/skills/wyrd-implement/SKILL.md",
+    ".agents/skills/wyrd-plan/SKILL.md",
+    ".agents/skills/wyrd-task-review/SKILL.md",
+    "architecture/bifrost-design.md",
+    "architecture/wyrd-design.md",
+    "architecture/wyrd-security-posture.md",
+    "changes/spec-driven-development.md",
+)
+PR_291_COMMIT = "17a1551a5"
+PR_291_PATHS: tuple[str, ...] = (
+    "changes/active/ci-recovery/review.md",
+    "changes/active/ci-recovery/tasks/TASK-009-nightly-and-recovery-exit.md",
+    "changes/initiatives/test-gate-runtime/design.md",
+    "changes/initiatives/test-gate-runtime/roadmap.md",
+)
 
 
 @dataclass(frozen=True)
@@ -87,6 +120,7 @@ def plan_for(
     event: str = "pull_request",
     root: str | None = None,
     metadata: dict[str, Any] | None = None,
+    candidate: dict[str, str] | None = None,
 ) -> tuple[Any, dict[str, str], Any, dict[str, list[Any]]]:
     """Run select(), ci_jobs()/gate_jobs(), and build_plan() in-process."""
     effective_root = repo.root if root is None else root
@@ -112,7 +146,7 @@ def plan_for(
         event=event,
         full_gate=full_gate,
         bifrost_only=bifrost_only,
-        candidate=CANDIDATE,
+        candidate=CANDIDATE if candidate is None else candidate,
         run_id=42,
         plan_attempt=1,
         tasks=repo.tasks,
@@ -121,6 +155,43 @@ def plan_for(
         workflow_commands=repo.workflow_commands,
     )
     return sel, outputs, plan, matrices
+
+
+def maybe_git_first_parent_diff(root: str, sha: str) -> tuple[str, ...] | None:
+    """Return first-parent changed paths when `sha` and `sha^1` exist locally."""
+    check = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{sha}^1^{{commit}}"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode != 0:
+        return None
+    diff = subprocess.run(
+        ["git", "diff", "--no-renames", "--name-only", f"{sha}^1", sha],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return tuple(line.strip() for line in diff.stdout.splitlines() if line.strip())
+
+
+def effective_obligations(plan: Any, matrices: Mapping[str, list[Any]]) -> dict[str, Any]:
+    """Return full effective CI obligations independent of SHAs and report text."""
+    return {
+        "full_gate": plan.full_gate,
+        "bifrost_only": plan.bifrost_only,
+        "accounted_empty": plan.accounted_empty,
+        "changed_packages": plan.selection.changed_packages,
+        "rust_packages": plan.selection.rust_packages,
+        "lanes": plan.selection.lanes,
+        "targets": plan.selection.targets,
+        "features": plan.selection.features,
+        "filters": plan.selection.filters,
+        "matrices": {key: list(val) for key, val in matrices.items()},
+        "jobs": [job.effective_spec() for job in plan.jobs],
+    }
 
 
 def independent_closure(
@@ -833,6 +904,244 @@ def test_combinations_and_fail_closed_fallbacks(repo: LoadedRepo) -> None:
             os.environ.pop("WYRD_CARGO_METADATA", None)
         else:
             os.environ["WYRD_CARGO_METADATA"] = old_override
+
+
+def test_positive_ownership_before_neutral_exclusion_and_historical_prs(
+    repo: LoadedRepo,
+) -> None:
+    # Verify all five independently pinned Bifrost advice references and
+    # architecture/bifrost-design.md retain verify:bifrost alone, with neutral
+    # records, and alongside other non-Rust product inputs like docs/src/index.mdx.
+    owned_bifrost_docs = ("architecture/bifrost-design.md", *PINNED_BIFROST_ADVICE_REFERENCES)
+    assert len(PINNED_BIFROST_ADVICE_REFERENCES) == 5
+    for doc_path in owned_bifrost_docs:
+        assert (Path(repo.root) / doc_path).is_file(), f"missing owned Bifrost doc {doc_path}"
+        _, _, alone_plan, alone_matrices = plan_for(repo, [doc_path])
+        assert alone_plan.full_gate is False and alone_plan.bifrost_only is True, doc_path
+        assert alone_plan.accounted_empty is False, doc_path
+        assert [j.name for j in alone_plan.jobs] == ["ci (bifrost)"], doc_path
+        assert alone_plan.jobs[0].lanes == ("verify:bifrost",), doc_path
+
+        # Adding neutral records preserves bifrost_only=True and identical obligations.
+        _, _, with_neutral_plan, with_neutral_matrices = plan_for(
+            repo,
+            [
+                doc_path,
+                "changes/active/example/review.md",
+                ".agents/skills/wyrd-implement/SKILL.md",
+                "README.md",
+            ],
+            candidate=ALT_CANDIDATE,
+        )
+        assert effective_obligations(with_neutral_plan, with_neutral_matrices) == effective_obligations(
+            alone_plan, alone_matrices
+        ), doc_path
+
+        # Combining with docs/src/index.mdx retains BOTH verify:bifrost AND docs.
+        _, _, with_docs_plan, _ = plan_for(repo, [doc_path, "docs/src/index.mdx"])
+        assert with_docs_plan.full_gate is False and with_docs_plan.bifrost_only is False, doc_path
+        by_name = {j.name: j for j in with_docs_plan.jobs}
+        assert set(by_name) == {"ci (checks)", "ci (verify:bifrost)", "docs"}, (doc_path, sorted(by_name))
+        assert by_name["ci (verify:bifrost)"].lanes == ("verify:bifrost",), doc_path
+        assert by_name["docs"].lanes == ("docs:check",), doc_path
+
+        # Mixing an owned Bifrost doc with unrelated Rust fails closed to the full gate.
+        _, _, mixed_plan, _ = plan_for(repo, [doc_path, "crates/wyrd/wyrd/src/lib.rs"])
+        assert_full_gate_with_sdks_and_images(mixed_plan, f"mixed {doc_path} + wyrd/src/lib.rs")
+
+    # Mutation proof: dropping any of the 5 advice references or bifrost-design.md
+    # from BIFROST_ONLY fails both validation and routing assertions.
+    original_pattern = select_ci.BIFROST_ONLY
+    for dropped_path in owned_bifrost_docs:
+        stripped = re.compile(rf"(?!{re.escape(dropped_path)}$){original_pattern.pattern}")
+        val_errs = select_ci.validate_declarations(
+            repo.metadata,
+            repo.tasks,
+            repo.workflows,
+            repo.root,
+            bifrost_only_pattern=stripped,
+        )
+        assert any(dropped_path in err for err in val_errs), (dropped_path, val_errs)
+        try:
+            select_ci.BIFROST_ONLY = stripped
+            _, _, dropped_plan, _ = plan_for(repo, [dropped_path])
+            assert dropped_plan.bifrost_only is False and dropped_plan.accounted_empty is True, (
+                f"expected removing {dropped_path} from BIFROST_ONLY to lose verify:bifrost"
+            )
+        finally:
+            select_ci.BIFROST_ONLY = original_pattern
+
+    # Cross-check #290 and #291 pinned fixtures against Git when full history is present;
+    # shallow single-commit checkouts still verify the pinned fixtures cleanly.
+    git_290 = maybe_git_first_parent_diff(repo.root, PR_290_COMMIT)
+    if git_290 is not None:
+        assert git_290 == PR_290_PATHS, f"#290 diff mismatch: {git_290}"
+    git_291 = maybe_git_first_parent_diff(repo.root, PR_291_COMMIT)
+    if git_291 is not None:
+        assert git_291 == PR_291_PATHS, f"#291 diff mismatch: {git_291}"
+
+    # #290 includes architecture/bifrost-design.md alongside neutral skill/arch/changes docs.
+    _, _, plan_290, _ = plan_for(repo, PR_290_PATHS)
+    assert plan_290.full_gate is False
+    assert plan_290.bifrost_only is True
+    assert plan_290.accounted_empty is False
+    assert [j.name for j in plan_290.jobs] == ["ci (bifrost)"]
+    assert plan_290.jobs[0].lanes == ("verify:bifrost",)
+
+    # #291 touches only delivery records -> explicit accounted_empty=True product plan.
+    _, _, plan_291, matrices_291 = plan_for(repo, PR_291_PATHS)
+    assert plan_291.full_gate is False
+    assert plan_291.bifrost_only is False
+    assert plan_291.accounted_empty is True
+    assert plan_291.jobs == ()
+    assert all(val == [] for val in matrices_291.values())
+
+    # Every explicitly approved neutral category alone produces an accounted empty plan.
+    neutral_only_cases: tuple[tuple[str, Sequence[str]], ...] = (
+        ("delivery records (all allowed extensions)", (
+            "changes/active/example/spec.md",
+            "changes/active/example/metrics.csv",
+            "changes/active/example/cases.json",
+            "changes/active/example/events.jsonl",
+            "changes/active/example/notes.txt",
+            "changes/active/example/meta.yaml",
+            "changes/active/example/meta.yml",
+        )),
+        ("ordinary root prose", ("README.md", "TESTING.md", "AGENTS.md")),
+        ("ordinary architecture notes", ("architecture/wyrd-design.md", "architecture/operations/runbooks.md")),
+        ("instruction-only skill edit", (".agents/skills/wyrd-implement/SKILL.md",)),
+        ("unowned skill reference prose", (
+            ".agents/skills/wyrd-advise/references/evaluation.md",
+            ".agents/skills/wyrd-ui/references/wyrd-working-map.md",
+        )),
+        ("skill agent metadata", (".agents/skills/wyrd-implement/agents/openai.yaml",)),
+    )
+    for label, paths in neutral_only_cases:
+        _, _, n_plan, n_matrices = plan_for(repo, paths)
+        assert n_plan.full_gate is False, label
+        assert n_plan.bifrost_only is False, label
+        assert n_plan.accounted_empty is True, label
+        assert n_plan.jobs == (), label
+        assert all(val == [] for val in n_matrices.values()), label
+
+    # Verify $GITHUB_STEP_SUMMARY keeps every changed path (including neutral ones) visible.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        meta_file = tmp_path / "metadata.json"
+        meta_file.write_text(json.dumps(repo.metadata), encoding="utf-8")
+        for label, paths, expect_token in (
+            ("#290", PR_290_PATHS, "ci (bifrost)"),
+            ("#291", PR_291_PATHS, "accounted_empty=true"),
+        ):
+            changed_file = tmp_path / f"{label}.changed"
+            out_file = tmp_path / f"{label}.out"
+            summary_file = tmp_path / f"{label}.summary"
+            changed_file.write_text("\n".join(paths) + "\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "WYRD_CARGO_METADATA": str(meta_file),
+                "WYRD_EVENT_NAME": "pull_request",
+                "WYRD_CHANGE_BASE": BASE_SHA,
+                "WYRD_CHANGE_HEAD": HEAD_SHA,
+                "WYRD_TESTED_SHA": MERGE_SHA,
+                "GITHUB_OUTPUT": str(out_file),
+                "GITHUB_STEP_SUMMARY": str(summary_file),
+                "GITHUB_RUN_ID": "42",
+                "GITHUB_RUN_ATTEMPT": "1",
+            }
+            subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "select-ci.py"), str(changed_file)],
+                cwd=repo.root,
+                env=env,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            summary_text = summary_file.read_text(encoding="utf-8")
+            for p in paths:
+                assert f"- {p}" in summary_text, f"{label} summary missing path {p}"
+            assert expect_token in summary_text, f"{label} summary missing {expect_token}"
+
+
+def test_parameterized_neutral_record_invariance_and_unknown_directory_fail_closed(
+    repo: LoadedRepo,
+) -> None:
+    # Neutral additions, deletions (absent from disk), renames (old + new paths),
+    # ordinary prose, skill instructions, unowned references, and agent metadata.
+    neutral_perturbations: tuple[str, ...] = (
+        "changes/active/ci-selection/review.md",
+        "changes/active/ci-selection/tasks/TASK-003-merge-diff-and-records.md",
+        "changes/completed/2026/ci-recovery.md",
+        "changes/active/example/evidence.json",
+        "changes/active/example/cases.jsonl",
+        "changes/active/example/metrics.csv",
+        "changes/active/example/notes.txt",
+        "changes/active/example/meta.yaml",
+        "changes/active/example/meta.yml",
+        # Deleted neutral paths absent on disk must remain neutral, never fail closed.
+        "changes/active/example/deleted-review.md",
+        "changes/completed/2025/deleted-completion.md",
+        "architecture/deleted-note.md",
+        ".agents/skills/deleted-skill/SKILL.md",
+        # Neutral rename pair (as emitted by --no-renames).
+        "changes/active/example/old-task-record.md",
+        "changes/completed/2026/renamed-completion-record.md",
+        # Ordinary root prose, architecture notes, skill instructions, refs, agent metadata.
+        "README.md",
+        "architecture/wyrd-design.md",
+        ".agents/skills/wyrd-deliver/SKILL.md",
+        ".agents/skills/wyrd-advise/references/evaluation.md",
+        ".agents/skills/wyrd-implement/agents/openai.yaml",
+    )
+    assert not (Path(repo.root) / "changes/active/example/deleted-review.md").exists()
+
+    named_routes: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("wyrd-server-outbox/src/lib.rs", ("crates/wyrd/wyrd-server-outbox/src/lib.rs",)),
+        ("scribe/write_read.rs", ("crates/wyrd/wyrd-testing/tests/bifrost/scribe/write_read.rs",)),
+        ("pg_analytics.rs", ("crates/wyrd/wyrd-testing/tests/server_registry/pg_analytics.rs",)),
+        ("identity_ui_e2e.rs", ("crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs",)),
+        ("storage_e2e.rs", ("crates/wyrd/wyrd-testing/tests/server_registry/storage_e2e.rs",)),
+        ("startup_image_journey.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/startup_image_journey.rs",)),
+        ("pg_router_smoke.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/pg_router_smoke.rs",)),
+        ("pg_bifrost_bulk_load_journeys.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/pg_bifrost_bulk_load_journeys.rs",)),
+        ("pg_grpc_ingest_smoke.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/pg_grpc_ingest_smoke.rs",)),
+        ("pg_grpc_smoke.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/pg_grpc_smoke.rs",)),
+        ("pg_merge_http_protected.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/pg_merge_http_protected.rs",)),
+        ("pg_router_smoke/forge_passes.rs", ("crates/wyrd/wyrd-testing/tests/server_transport/pg_router_smoke/forge_passes.rs",)),
+        ("keycloak-realm.json", ("tests/fixtures/identity/keycloak-realm.json",)),
+        ("connect-github.mdx", ("docs/src/content/docs/operate/connect-github.mdx",)),
+        ("pre_tenant_mount_operations.txt", ("crates/wyrd/wyrd-testing/tests/server_transport/pre_tenant_mount_operations.txt",)),
+    )
+
+    for label, route_paths in named_routes:
+        _, _, base_plan, base_matrices = plan_for(repo, route_paths, candidate=CANDIDATE)
+        _, _, perturbed_plan, perturbed_matrices = plan_for(
+            repo,
+            (*route_paths, *neutral_perturbations),
+            candidate=ALT_CANDIDATE,
+        )
+        assert effective_obligations(perturbed_plan, perturbed_matrices) == effective_obligations(
+            base_plan, base_matrices
+        ), f"neutral perturbations altered effective obligations for {label}"
+
+    # Unknown files under familiar neutral directories must fail closed to the full gate.
+    unknown_directory_paths: tuple[str, ...] = (
+        "changes/unknown.sh",
+        "changes/active/example/helper.py",
+        "changes/active/example/Makefile",
+        "architecture/unknown.sh",
+        "architecture/bifrost-design.md.sh",
+        ".agents/skills/wyrd-advise/unknown.sh",
+        ".agents/skills/wyrd-advise/references/unknown.py",
+        ".agents/skills/wyrd-advise/references/iceberg.md.sh",
+        ".agents/skills/wyrd-advise/agents/other.yaml",
+        ".agents/skills/nested/sub/SKILL.md",
+        "skills/unknown.md",
+        "skills/wyrd-implement/SKILL.md",
+    )
+    for bad_path in unknown_directory_paths:
+        sel, _, bad_plan, _ = plan_for(repo, [bad_path])
+        assert "unclassified path" in sel.full_gate_reason, (bad_path, sel.full_gate_reason)
+        assert_full_gate_with_sdks_and_images(bad_plan, bad_path)
 
 
 if __name__ == "__main__":

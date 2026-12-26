@@ -78,8 +78,9 @@ else
     change_base="$resolved_base"
     change_head="$resolved_head"
     tested_sha="$checkout_head"
-    # Compare base and head; merge-diff switching follows once reconciliation is active.
-    git diff --no-renames --name-only "$resolved_base" "$resolved_head" > "$changed_files"
+    # Compare base to the verified merge commit so unrelated trunk edits are
+    # excluded while merge-specific edits and both sides of renames remain.
+    git diff --no-renames --name-only "$resolved_base" "$checkout_head" > "$changed_files"
   else
     if [[ -z "$event_name" ]]; then
       event_name="push"

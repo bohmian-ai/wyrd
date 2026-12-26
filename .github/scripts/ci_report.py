@@ -56,6 +56,7 @@ PHASES: list[str] = [
     "checkout", "tools", "services", "compile+link", "tests", "undivided",
     "cleanup", "reporting", "other", "unattributed",
 ]  # fmt: skip
+CARRIED_CLOCK_SKEW_SECONDS = 5.0
 
 
 def text_field(raw: Mapping[str, object], key: str) -> str | None:
@@ -113,13 +114,17 @@ class StepRecord:
         return next((phase for phase, names in STEP_PHASES if re.match(names, self.name)), "other")
 
 
+class ActionsLookupError(RuntimeError):
+    """Raised when the Actions API listing is unavailable, malformed, or incomplete."""
+
+
 @dataclass(frozen=True)
 class JobRecord:
     """One job attempt; a None field was absent from the API record."""
 
     name: str
     html_url: str
-    run_attempt: int
+    run_attempt: int | None
     status: str | None
     conclusion: str | None
     runner_name: str | None
@@ -127,6 +132,9 @@ class JobRecord:
     started_at: str | None
     completed_at: str | None
     steps: tuple[StepRecord, ...]
+    id: int | None = None
+    run_id: int | None = None
+    head_sha: str | None = None
 
     @classmethod
     def from_api(cls, raw: Mapping[str, object]) -> JobRecord:
@@ -139,7 +147,7 @@ class JobRecord:
         return cls(
             name=text_field(raw, "name") or "",
             html_url=text_field(raw, "html_url") or "",
-            run_attempt=int_field(raw, "run_attempt") or 1,
+            run_attempt=int_field(raw, "run_attempt"),
             status=text_field(raw, "status"),
             conclusion=text_field(raw, "conclusion"),
             runner_name=text_field(raw, "runner_name"),
@@ -147,6 +155,9 @@ class JobRecord:
             started_at=text_field(raw, "started_at"),
             completed_at=text_field(raw, "completed_at"),
             steps=tuple(StepRecord.from_api(step) for step in steps),
+            id=int_field(raw, "id"),
+            run_id=int_field(raw, "run_id"),
+            head_sha=text_field(raw, "head_sha"),
         )
 
     def never_ran(self) -> bool:
@@ -198,7 +209,7 @@ class RunRecord:
     event: str
     html_url: str
     head_sha: str
-    run_attempt: int
+    run_attempt: int | None
     status: str | None
     conclusion: str | None
     created_at: str | None
@@ -216,7 +227,7 @@ class RunRecord:
             event=text_field(raw, "event") or "unknown",
             html_url=text_field(raw, "html_url") or "",
             head_sha=text_field(raw, "head_sha") or "unknown",
-            run_attempt=int_field(raw, "run_attempt") or 1,
+            run_attempt=int_field(raw, "run_attempt"),
             status=text_field(raw, "status"),
             conclusion=text_field(raw, "conclusion"),
             created_at=text_field(raw, "created_at"),
@@ -302,6 +313,16 @@ def lane_block(lanes: Sequence[LaneOutcome]) -> str:
 
 def run_lanes(names: Sequence[str]) -> int:
     """Run each lane with mise until one fails; return the exit status."""
+    if "WYRD_TESTED_SHA" in os.environ:
+        expected_sha = os.environ["WYRD_TESTED_SHA"].strip()
+        checker = Path(__file__).resolve().parent / "verify-checkout.sh"
+        check = subprocess.run(
+            ["bash", str(checker), expected_sha],
+            env={**os.environ, "WYRD_TESTED_SHA": expected_sha},
+            check=False,
+        )
+        if check.returncode != 0:
+            return check.returncode
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     lanes = [LaneOutcome(name) for name in names]
     recorders = [LaneRecorder(Path(".dev/ci-cases"), name) for name in names]
@@ -347,6 +368,79 @@ def run_lanes(names: Sequence[str]) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class ResolvedExecution:
+    """One job attempt linked to the earliest recorded attempt of its execution."""
+
+    job: JobRecord
+    origin: JobRecord
+
+    @property
+    def is_carried(self) -> bool:
+        """Whether this record is a carried copy of an earlier attempt's execution."""
+        return self.origin is not self.job
+
+
+def execution_identity(job: JobRecord) -> tuple[str, str, str] | None:
+    """Return the cross-attempt execution key `(name, started_at, completed_at)`.
+
+    GitHub lists an untouched carried job again in a later attempt with a new
+    id and `run_attempt` but identical `name`, `started_at`, and `completed_at`.
+    Returns None when any component is absent so unmatched records stay distinct.
+    """
+    if job.name and job.started_at and job.completed_at:
+        return (job.name, job.started_at, job.completed_at)
+    return None
+
+
+def resolve_execution_origins(jobs: Sequence[JobRecord]) -> list[ResolvedExecution]:
+    """Map every job attempt to the earliest recorded attempt of its execution.
+
+    Two records with the same non-empty `(name, started_at, completed_at)` belong
+    to one execution; the earliest attempt is the origin and later duplicates are
+    marked `is_carried=True`. Records missing any identity component cannot be
+    matched and remain their own origin.
+    """
+    origins: dict[tuple[str, str, str], JobRecord] = {}
+    resolved: list[ResolvedExecution] = []
+    for job in sorted(jobs, key=lambda item: item.run_attempt or 1):
+        key = execution_identity(job)
+        if key is None:
+            resolved.append(ResolvedExecution(job=job, origin=job))
+            continue
+        origin = origins.get(key)
+        if origin is None:
+            origins[key] = job
+            resolved.append(ResolvedExecution(job=job, origin=job))
+        else:
+            resolved.append(ResolvedExecution(job=job, origin=origin))
+    return resolved
+
+
+def is_orphaned_carried_copy(
+    entry: ResolvedExecution,
+    *,
+    skew_seconds: float = CARRIED_CLOCK_SKEW_SECONDS,
+) -> bool:
+    """Return True if an unmatched attempt>1 record appears to be a carried copy.
+
+    When a rerun lists an untouched job whose original attempt record was omitted,
+    GitHub retains the original `started_at` while assigning the rerun's later
+    `created_at`.
+    """
+    job = entry.job
+    if entry.is_carried or (job.run_attempt or 0) <= 1:
+        return False
+    if not job.started_at or not job.created_at:
+        return False
+    try:
+        started_dt = datetime.fromisoformat(job.started_at)
+        created_dt = datetime.fromisoformat(job.created_at)
+    except ValueError:
+        return False
+    return (created_dt - started_dt).total_seconds() > skew_seconds
+
+
 def executions(jobs: Sequence[JobRecord]) -> list[JobRecord]:
     """Drop the copies of untouched jobs that a partial rerun lists again.
 
@@ -354,16 +448,7 @@ def executions(jobs: Sequence[JobRecord]) -> list[JobRecord]:
     finish, so counting it would bill the same minutes twice. A job without a
     name, start, or finish cannot be matched to another, so it is always kept.
     """
-    seen: set[tuple[str | None, ...]] = set()
-    kept: list[JobRecord] = []
-    for job in sorted(jobs, key=lambda job: job.run_attempt):
-        key = (job.name, job.started_at, job.completed_at)
-        if all(key):
-            if key in seen:
-                continue
-            seen.add(key)
-        kept.append(job)
-    return kept
+    return [entry.job for entry in resolve_execution_origins(jobs) if not entry.is_carried]
 
 
 def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
@@ -371,6 +456,7 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
     jobs = executions(all_jobs)
     partial = run.status != "completed" or any(job.status != "completed" for job in jobs)
     kind = classify(run.name, run.event, {job.name: job.conclusion for job in jobs})
+    run_attempt = run.run_attempt or 1
 
     # ci complete needs every lints-test job and nightly requires all of its
     # own, so the last required finish is the last finish of any job that ran.
@@ -381,7 +467,7 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
         elapsed = f"unknown; {duration(latest)} to the latest finish so far"
     else:
         elapsed = duration(None if None in spans else latest)
-    if run.run_attempt > 1:
+    if run_attempt > 1:
         elapsed += " (includes the wait between attempts)"
 
     held = [job.occupied() for job in jobs]
@@ -399,7 +485,7 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
         f"## Run timing: {kind} ({'partial' if partial else 'complete'})",
         "",
         f"- Run [{run.id}]({run.html_url}) `{run.name}`, event `{run.event}`, "
-        f"attempts: {run.run_attempt}, result: {run.conclusion or 'pending'}",
+        f"attempts: {run_attempt}, result: {run.conclusion or 'pending'}",
         f"- Head SHA `{run.head_sha}`{merge_note}",
         f"- Elapsed, creation to last required finish: {elapsed}",
         f"- Occupied runner-minutes, all attempts, queue excluded: {minutes}",
@@ -426,23 +512,112 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
     columns = ["job", "attempt", "result", "occupied", "queue", *PHASES]
     lines += ["", "| " + " | ".join(columns) + " |", "| --- " * len(columns) + "|"]
     for job, span, split in zip(jobs, held, splits):
-        cells = [f"[{job.name or 'unknown'}]({job.html_url})", str(job.run_attempt), job.conclusion or job.status or "unknown"]
+        cells = [
+            f"[{job.name or 'unknown'}]({job.html_url})",
+            str(job.run_attempt or 1),
+            job.conclusion or job.status or "unknown",
+        ]
         cells.append("-" if job.never_ran() else duration(span))
         cells += [duration(split[phase]) if phase in split else "-" for phase in ["queue", *PHASES]]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
 
-def fetch(run_id: str) -> tuple[RunRecord, list[JobRecord]]:
+def parse_jobs_pages(pages: object) -> tuple[list[JobRecord], int]:
+    """Validate paginated Actions job pages and verify count completeness.
+
+    `pages` is a list of page objects as returned by `gh api --paginate --slurp`,
+    each carrying `total_count` and `jobs`. Raises ActionsLookupError if any page
+    is malformed, `total_count` is missing or invalid, or fewer jobs were
+    received than `total_count` requires.
+    """
+    if not isinstance(pages, list) or not pages:
+        raise ActionsLookupError("Actions job listing returned no pages")
+    jobs: list[JobRecord] = []
+    expected_counts: list[int] = []
+    for index, page in enumerate(pages, start=1):
+        if not isinstance(page, Mapping):
+            raise ActionsLookupError(f"Actions job listing page {index} is not an object")
+        try:
+            total = int_field(page, "total_count")
+        except ValueError as error:
+            raise ActionsLookupError(
+                f"Actions job listing page {index} has a malformed total_count: {error}"
+            ) from error
+        if total is None or total < 0:
+            raise ActionsLookupError(f"Actions job listing page {index} is missing a valid total_count")
+        raw_jobs = page.get("jobs")
+        if not isinstance(raw_jobs, list) or not all(isinstance(item, Mapping) for item in raw_jobs):
+            raise ActionsLookupError(f"Actions job listing page {index} has a malformed jobs list")
+        expected_counts.append(total)
+        for item in raw_jobs:
+            try:
+                jobs.append(JobRecord.from_api(item))
+            except ValueError as error:
+                raise ActionsLookupError(
+                    f"Actions job listing page {index} has a malformed job: {error}"
+                ) from error
+    expected_total = max(expected_counts)
+    if len(jobs) < expected_total:
+        raise ActionsLookupError(
+            f"Actions job listing is incomplete: received {len(jobs)} job(s), "
+            f"expected at least {expected_total} across {len(pages)} page(s)"
+        )
+    ids = [job.id for job in jobs if job.id is not None]
+    if len(ids) == len(jobs) and len(set(ids)) < expected_total:
+        raise ActionsLookupError(
+            f"Actions job listing is incomplete: received {len(set(ids))} distinct job id(s), "
+            f"expected at least {expected_total} across {len(pages)} page(s)"
+        )
+    return jobs, expected_total
+
+
+def fetch_run_and_jobs(run_id: str) -> tuple[RunRecord, list[JobRecord]]:
     """Read a run and every attempt of its jobs from the Actions API."""
+    try:
+        numeric_run_id = int(run_id)
+    except (TypeError, ValueError) as error:
+        raise ActionsLookupError(f"invalid run id {run_id!r}") from error
 
     def api(*args: str) -> str:
-        return subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+        try:
+            proc = subprocess.run(
+                ["gh", "api", *args],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as error:
+            raise ActionsLookupError(f"failed to invoke gh api: {error}") from error
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or error.stdout or "").strip()
+            raise ActionsLookupError(
+                f"gh api {' '.join(args)} failed (exit {error.returncode}): {detail}"
+            ) from error
+        return proc.stdout
 
-    path = f"repos/{{owner}}/{{repo}}/actions/runs/{int(run_id)}"
-    listing = api("--paginate", f"{path}/jobs?filter=all&per_page=100", "--jq", ".jobs[] | tojson")
-    jobs = [JobRecord.from_api(json.loads(line)) for line in listing.splitlines()]
-    return RunRecord.from_api(json.loads(api(path))), jobs
+    path = f"repos/{{owner}}/{{repo}}/actions/runs/{numeric_run_id}"
+    try:
+        raw_run = json.loads(api(path))
+        if not isinstance(raw_run, Mapping):
+            raise ActionsLookupError("Actions run record is not a JSON object")
+        run_record = RunRecord.from_api(raw_run)
+    except (json.JSONDecodeError, ValueError) as error:
+        raise ActionsLookupError(f"malformed Actions run record: {error}") from error
+
+    try:
+        raw_pages = json.loads(api("--paginate", "--slurp", f"{path}/jobs?filter=all&per_page=100"))
+    except json.JSONDecodeError as error:
+        raise ActionsLookupError(f"malformed Actions jobs listing JSON: {error}") from error
+
+    jobs, _ = parse_jobs_pages(raw_pages)
+    return run_record, jobs
+
+
+def fetch(run_id: str) -> tuple[RunRecord, list[JobRecord]]:
+    """Read a run and every attempt of its jobs from the Actions API."""
+    return fetch_run_and_jobs(run_id)
 
 
 def main() -> None:

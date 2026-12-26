@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Deliver"
-  short_description: "Deliver a Wyrd packet through reviewed PRs"
-  default_prompt: "Use $wyrd-deliver to resume all tasks in this packet unless I name a subset. Follow dependencies and stay within my authorization."
+  short_description: "Orchestrate delivery of an approved Wyrd packet"
+  default_prompt: "Use $wyrd-deliver to orchestrate this entire packet unless I name a subset. Assign writers and independent reviewers, monitor CI directly, and drive fixes and integration within my existing authorization."

@@ -478,6 +478,9 @@ fn main() {
     let source_paths = vec![
         ui_dir.join("spa"),
         ui_dir.join("brand"),
+        // Getting started bundles these example files.
+        manifest_dir.join("../../../examples/quickstarts"),
+        manifest_dir.join("../../../examples/setup-check"),
         ui_dir.join("package.json"),
         ui_dir.join("pnpm-lock.yaml"),
         ui_dir.join("vite.config.ts"),

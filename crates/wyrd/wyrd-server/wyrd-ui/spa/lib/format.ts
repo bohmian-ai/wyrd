@@ -23,11 +23,39 @@ export function fmtCost(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
+/**
+ * An amount in its own currency → "$566.77"; under one unit it keeps up to six
+ * places → "$0.003", and under a millionth every digit, so only zero reads "$0.00".
+ */
+export function fmtMoney(amount: string | number, currency: string): string {
+  const size = Math.abs(Number(amount));
+  if (size > 0 && size < 0.000_001) return fmtExact(String(amount), currency);
+  const places = size < 1 ? { maximumFractionDigits: 6 } : {};
+  // A decimal string is formatted without passing through a float.
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency, ...places }).format(amount as `${number}`);
+}
+
+/** A decimal amount in whole 10⁻²⁸ths, the finest the server holds, so two compare exactly. */
+export function exactUnits(amount: string): bigint {
+  const [whole, fraction = ''] = amount.split('.');
+  return BigInt(whole + fraction.padEnd(28, '0'));
+}
+
+/**
+ * An amount somebody set, with every digit they gave it → "$5,000.00",
+ * "$0.0000004"; without a currency → "2.40".
+ */
+export function fmtExact(amount: string, currency?: string): string {
+  const style = currency ? ({ style: 'currency', currency } as const) : { minimumFractionDigits: 2 };
+  // A decimal string is formatted without passing through a float.
+  return new Intl.NumberFormat('en-US', { ...style, maximumFractionDigits: 64 }).format(amount as `${number}`);
+}
+
 /** Numbers in a chart or stat: grouped, at most three fraction digits. */
 const NUMBER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
 
-/** A plotted or tabulated number → "12,400.5". */
-export function fmtNumber(value: number): string {
+/** A plotted or tabulated number → "12,400.5"; a `bigint` keeps every digit. */
+export function fmtNumber(value: number | bigint): string {
   return NUMBER.format(value);
 }
 
@@ -56,6 +84,19 @@ export function fmtAgo(ms: number, now = Date.now()): string {
   return `${Math.floor(minutes / (24 * 60))}d ago`;
 }
 
+/** A stored code as words → "Timed out". */
+export function fmtCode(code: string): string {
+  const words = code.replaceAll('_', ' ');
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
+
+/** A stable 32-bit FNV-1a hash of `text`. It spreads values; it protects nothing. */
+export function hashText(text: string): number {
+  let hash = 0x811c9dc5;
+  for (let at = 0; at < text.length; at += 1) hash = Math.imul(hash ^ text.charCodeAt(at), 0x01000193);
+  return hash >>> 0;
+}
+
 /** A long id shortened for a list cell, keeping both ends → "01a2f7c1…4be20". */
 export function fmtShortId(id: string): string {
   return id.length > 15 ? `${id.slice(0, 8)}…${id.slice(-5)}` : id;
@@ -67,9 +108,9 @@ export function fmtCardRef(ref: { kind: string; name: string; version: string; u
 }
 
 /** Stored bytes → "812 B" / "4.2 KiB" / "1.3 MiB". */
-export function fmtBytes(bytes: number): string {
+export function fmtBytes(bytes: number | bigint): string {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  let value = bytes;
+  let value = Number(bytes);
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) {
     value /= 1024;
@@ -191,4 +232,10 @@ export function diffLines(from: string | undefined, to: string | undefined): Dif
   same = same.concat(a.slice(endA));
   flushSame();
   return lines;
+}
+
+/** The first letters of a name's first two words. */
+export function initials(name: string): string {
+  const words = (name.split('@')[0] ?? '').split(/[\s._-]+/).filter(Boolean);
+  return words.slice(0, 2).map((word) => [...word][0]).join('').toUpperCase();
 }

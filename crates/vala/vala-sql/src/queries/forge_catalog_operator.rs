@@ -104,6 +104,7 @@ pub async fn list_expiration_candidates_for_operator(
         "WHERE t.status = 'active' \
            AND (p.fqn IS NOT NULL OR d.data_tenant_id IS NOT NULL \
                 OR o.fqn IS NOT NULL OR od.data_tenant_id IS NOT NULL \
+                OR tp.plan_resources #>> '{default_retention,amount}' IS NOT NULL \
                 OR t.fqn = ANY($1)) \
          ORDER BY t.data_tenant_id, t.fqn",
     ))

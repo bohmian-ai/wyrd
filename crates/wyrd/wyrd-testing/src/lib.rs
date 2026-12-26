@@ -1,6 +1,8 @@
 //! Shared Wyrd integration-test harness.
 
 pub mod bifrost;
+/// A loopback billing authority for hosted subscription journeys.
+pub mod billing;
 pub mod gateway_capture;
 pub mod gateway_harness;
 /// A loopback GitHub for GitHub App connection journeys.
@@ -9,6 +11,7 @@ pub mod human_login;
 pub mod interleaving;
 pub mod keys;
 pub mod listener_stall;
+pub mod lock_waits;
 pub mod oidc_fixture;
 pub mod principal;
 pub mod request_gate;
@@ -26,8 +29,9 @@ pub use oidc_fixture::{
 };
 pub use principal::Bootstrap;
 pub use server::{
-    OracleRuntimeInspection, WyrdTestServer, WyrdTestServerBuilder, WyrdTestServerError,
-    built_wyrd_server_bin, reserve_loopback_addr, server_postgres_from_fixture,
+    OracleRuntimeInspection, StoppedServer, WyrdTestServer, WyrdTestServerBuilder,
+    WyrdTestServerError, built_wyrd_server_bin, reserve_loopback_addr,
+    server_postgres_from_fixture,
 };
 pub use statements::StatementCapture;
 pub use time::ClockHandle;

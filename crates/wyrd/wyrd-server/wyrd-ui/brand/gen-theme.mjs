@@ -123,7 +123,7 @@ export function contrastFailures({ modes, tokens, pairs = [] }) {
 /**
  * The per-mode custom property lines, grouped by role family, then the mode's
  * native control rendering: the browser draws scrollbars and form controls in
- * the mode's scheme, with a muted thumb on a clear track.
+ * the mode's scheme, with a border-toned thumb on a clear track.
  */
 function tokenLines(tokens, mode) {
   const lines = [];
@@ -135,7 +135,7 @@ function tokenLines(tokens, mode) {
     }
     lines.push(`  ${name}: ${def[mode]};`);
   }
-  lines.push('', '  /* native controls */', `  color-scheme: ${mode};`, '  scrollbar-color: var(--muted) transparent;');
+  lines.push('', '  /* native controls */', `  color-scheme: ${mode};`, '  scrollbar-color: var(--border) transparent;');
   return lines;
 }
 

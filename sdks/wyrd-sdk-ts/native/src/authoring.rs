@@ -18,11 +18,11 @@ use napi::{Error, Result, Status};
 use napi_derive::napi;
 use serde_json::Value;
 use wyrd_client::verify::{
-    Action, Agent, AnthropicOptions, Artifact, ArtifactFile, Audit, Binding, CardDefinition,
-    CardRef, Check, CodeSource, Component, Data, DecisionQuestion, Experiment, FieldValue,
+    Action, Agent, AnthropicOptions, Artifact, ArtifactFile, Binding, CardDefinition, CardRef,
+    Check, CodeSource, Component, Data, DecisionQuestion, Experiment, FieldValue,
     GeminiDecisionsOptions, GeminiOptions, GoogleDecisionsInput, GoogleDecisionsQuestion,
     InputSlot, JevPromptOptions, JevQuestion, Mcp, Model, OpenAiChatOptions,
-    OpenAiResponsesOptions, Operator, Prompt, PromptBuilderError, Requirement, ResponseFormat,
+    OpenAiResponsesOptions, Prompt, PromptBuilderError, Reaction, Requirement, ResponseFormat,
     Service, Step, Table, Trigger, VerdictTransform, Verifier, anthropic, gemini, gemini_decisions,
     jev, openai_chat, openai_responses, vertex,
 };
@@ -69,18 +69,16 @@ enum Authored {
     Experiment(Experiment),
     /// An Mcp Card.
     Mcp(Mcp),
-    /// An Audit Card.
-    Audit(Audit),
-    /// A Trigger Card.
-    Trigger(Trigger),
-    /// An Operator Card.
-    Operator(Operator),
     /// A Service component.
     Component(Component),
     /// A Service table.
     Table(Table),
     /// A verification binding.
     Binding(Binding),
+    /// A binding's activation.
+    Trigger(Trigger),
+    /// A binding's reaction.
+    Reaction(Reaction),
     /// A Verifier step.
     Step(Step),
     /// A requirement.
@@ -178,10 +176,10 @@ macro_rules! families {
 }
 
 families!(
-    cards { Service, Agent, Verifier, Artifact, Model, Data, Experiment, Mcp, Audit, Trigger, Operator }
+    cards { Service, Agent, Verifier, Artifact, Model, Data, Experiment, Mcp }
     values {
-        Component, Table, Binding, Step, Requirement, InputSlot, Action, Check, CardRef,
-        ArtifactFile, CodeSource
+        Component, Table, Binding, Trigger, Reaction, Step, Requirement, InputSlot, Action, Check,
+        CardRef, ArtifactFile, CodeSource
     }
     boxed { Prompt }
 );
@@ -455,8 +453,8 @@ fn slot(field: &str, value: NativeValue) -> Result<InputSlot> {
 }
 
 /// A verification binding: a `Binding`, its canonical object, or a
-/// Verifier, `CardRef` or reference string bound with no trigger or
-/// Operators.
+/// Verifier, `CardRef` or reference string bound with no activation or
+/// reactions.
 ///
 /// # Errors
 /// As [`NativeValue::split`].
@@ -503,6 +501,8 @@ canonical!(
     requirement => Requirement,
     action => Action,
     check => Check,
+    trigger => Trigger,
+    reaction => Reaction,
 );
 
 /// The items of a list argument, each converted by `convert`.
@@ -676,24 +676,6 @@ fields! {
         list { scopes, add_scope: json }
         map { details, add_detail: json, labels, add_label: string, annotations, add_annotation: string }
     }
-    Audit {
-        one { description: json }
-        list {
-            subject_refs, add_subject_ref: field, policy_refs, add_policy_ref: field,
-            evidence_refs, add_evidence_ref: field,
-        }
-        map { details, add_detail: json, labels, add_label: string, annotations, add_annotation: string }
-    }
-    Trigger {
-        one { description: json, kind: json, cron: json, tz: json, after: json }
-        list {}
-        map { labels, add_label: string, annotations, add_annotation: string }
-    }
-    Operator {
-        one { description: json, action: json, budget: json }
-        list {}
-        map { labels, add_label: string, annotations, add_annotation: string }
-    }
     Component {
         one { source: json }
         list { verified_by, add_verified_by: binding, credential_refs, add_credential_ref: json }
@@ -701,9 +683,21 @@ fields! {
     }
     Table { one {} list {} map {} }
     Binding {
-        one { runs_on: field }
-        list { on_failure, add_on_failure: field, on_verdict_change, add_on_verdict_change: field }
+        one { runs_on: trigger }
+        list {
+            on_failure, add_on_failure: reaction,
+            on_verdict_change, add_on_verdict_change: reaction,
+        }
         map {}
+    }
+    Trigger { one { description: json, tz: json } list {} map {} }
+    Reaction {
+        one {
+            message: json, description: json, body: json, auth: json, timeout_seconds: json,
+            expect_status: json, budget: json,
+        }
+        list {}
+        map { headers, add_header: json }
     }
     Step {
         one { when: json, timeout_seconds: json, retries: json }
@@ -1048,9 +1042,6 @@ impl NativeAuthored {
             CardKind::Data => Authored::Data(Data::new(name, version)),
             CardKind::Experiment => Authored::Experiment(Experiment::new(name, version)),
             CardKind::Mcp => Authored::Mcp(Mcp::new(name, version)),
-            CardKind::Audit => Authored::Audit(Audit::new(name, version)),
-            CardKind::Trigger => Authored::Trigger(Trigger::new(name, version)),
-            CardKind::Operator => Authored::Operator(Operator::new(name, version)),
             other => {
                 return Err(invalid(format!(
                     "{} is not an authorable Card kind",
@@ -1155,6 +1146,38 @@ impl NativeAuthored {
         Ok(Self::of(Authored::Binding(Binding::new(
             verifier.clone().field()?,
         ))))
+    }
+
+    /// Run on each occurrence of the five-field `cron` expression, in UTC
+    /// unless `tz` is set.
+    #[napi(factory)]
+    pub fn trigger_schedule(cron: String) -> Self {
+        Self::of(Authored::Trigger(Trigger::schedule(cron)))
+    }
+
+    /// Run once per group, the duration `after` past its latest acknowledged
+    /// evidence.
+    #[napi(factory)]
+    pub fn trigger_group_end(after: String) -> Self {
+        Self::of(Authored::Trigger(Trigger::group_end(after)))
+    }
+
+    /// Run on each eligible pull request event of the owning Repository.
+    #[napi(factory)]
+    pub fn trigger_pull_request() -> Self {
+        Self::of(Authored::Trigger(Trigger::pull_request()))
+    }
+
+    /// Send through the workspace notification destination `name`.
+    #[napi(factory)]
+    pub fn reaction_destination(name: String) -> Self {
+        Self::of(Authored::Reaction(Reaction::destination(name)))
+    }
+
+    /// Send an HTTP request to `url` with `method`.
+    #[napi(factory)]
+    pub fn reaction_http(method: String, url: String) -> Self {
+        Self::of(Authored::Reaction(Reaction::http(method, url)))
     }
 
     /// The step `id` running `action`: an `Action` or its canonical object.

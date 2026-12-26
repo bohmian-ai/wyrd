@@ -14,6 +14,7 @@ pub mod analytics;
 pub mod api_version;
 pub mod auth;
 pub mod card;
+pub mod destination;
 pub mod discovery;
 pub mod envelope;
 pub mod error;
@@ -43,11 +44,13 @@ pub mod schema;
 pub mod security;
 pub mod short_link;
 pub mod storage;
+pub mod subscription;
 pub mod tenant_policy;
 pub mod trace;
 pub mod usage;
 pub mod vala;
 pub mod verification;
+pub mod workspace_deletion;
 
 pub use card::agent::{
     AgentCard, AgentRunConfigSpec, AgentSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT,

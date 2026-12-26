@@ -1,7 +1,7 @@
 //! Tenant resource policy: administration and the per-replica budget cache.
 //!
 //! Each tenant has one effective policy revision in PostgreSQL combining its
-//! own resource rules and the operator's protected rules
+//! own resource rules, the operator's protected rules and its plan's defaults
 //! ([`wyrd_sql::queries::tenant_policies`]). Live budget measurements live
 //! directly in `wyrd.tenant_ingress_budget_usage` (synced every 5s per pod by
 //! [`ingress_budget::IngressBudgetTracker`]) and `wyrd.tenant_storage_summary`
@@ -31,15 +31,16 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use wyrd_runtime::Flights;
+use wyrd_runtime::{Flights, Permission, Principal};
 use wyrd_server_foundation::{EngineWorker, ServerPostgres};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{TenantPolicyRevisionId, UsagePricingRevisionId};
+use wyrd_spec::subscription::DelinquencyStage;
 use wyrd_spec::tenant_policy::{
-    BudgetOrigin, BudgetedResource, IngressUsage, ResourceBudgetViolation, TenantPolicySnapshotV1,
-    TenantResourcePolicyV1, UsagePricingRevision,
+    BudgetOrigin, BudgetState, BudgetedResource, IngressUsage, ResourceBudgetStatus,
+    ResourceBudgetViolation, TenantPolicySnapshotV1, TenantResourcePolicyV1, UsagePricingRevision,
 };
 use wyrd_spec::usage::{USAGE_METER_VERSION, UsageStorage};
 use wyrd_sql::queries::tenant_policies::{
@@ -81,6 +82,31 @@ pub enum BudgetDecision {
     Rejected,
 }
 
+impl From<BudgetDecision> for BudgetState {
+    /// One configured budget's decision, which is never `Unbudgeted`.
+    fn from(decision: BudgetDecision) -> Self {
+        match decision {
+            BudgetDecision::Within => Self::Within,
+            BudgetDecision::Unbudgeted | BudgetDecision::NotMeasured => Self::NotMeasured,
+            BudgetDecision::ExhaustedReported => Self::ExhaustedReported,
+            BudgetDecision::Rejected => Self::Rejected,
+        }
+    }
+}
+
+/// What a request reads or does that a workspace waiting for an operator's
+/// review of its unpaid subscription may still allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewAccess {
+    /// Nothing; the request is refused.
+    None,
+    /// Reading the subscription, which says what happened.
+    ReadSubscription,
+    /// Reading or undoing the workspace's deletion, allowed only while one is in
+    /// force. Its recovery has its own deadline, which nonpayment never shortens.
+    RecoverDeletion,
+}
+
 /// One tenant's effective resource rules and the snapshot published for
 /// exactly that revision, as of `loaded_at`.
 #[derive(Debug)]
@@ -91,18 +117,46 @@ pub struct TenantBudgets {
     pub tenant: TenantResourcePolicyV1,
     /// The operator's protected rules.
     pub operator: TenantResourcePolicyV1,
+    /// The plan's default allowances, each in effect until an operator
+    /// budget on the same resource and period replaces it.
+    pub plan: TenantResourcePolicyV1,
     /// Measurement published for `revision`; absent until measured.
     pub snapshot: Option<TenantPolicySnapshotV1>,
+    /// The subscription's current cycle, which the plan's monthly ingress
+    /// allowance covers instead of the calendar month; absent without one.
+    pub cycle: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Whether the tenant has more members with access than its plan allows, which stops
+    /// new covered work until a member is removed or the plan changes.
+    pub over_seat_limit: bool,
+    /// Whether the workspace is being deleted, which stops all new work.
+    pub deleting: bool,
+    /// How far the subscription's unpaid renewal has gone; absent without one.
+    pub delinquency: Option<DelinquencyStage>,
     /// When this replica read the row.
     pub loaded_at: Instant,
 }
 
 impl TenantBudgets {
-    /// Decodes one stored policy-and-usage entry row.
+    /// Decodes one stored policy-and-usage entry row as a replica caches it:
+    /// a tenant without a budget carries no measurement.
     ///
     /// # Errors
     /// Returns the internal error when the stored revision is not a UUIDv7.
     fn from_row(row: TenantPolicyEntryRow) -> Result<Self, WyrdError> {
+        let has_budget = row.has_budget;
+        let mut budgets = Self::measured(row)?;
+        if !has_budget {
+            budgets.snapshot = None;
+        }
+        Ok(budgets)
+    }
+
+    /// Decodes one stored policy-and-usage entry row with every measurement
+    /// it holds, budgeted or not, for a reader that reports use.
+    ///
+    /// # Errors
+    /// Returns the internal error when the stored revision is not a UUIDv7.
+    pub fn measured(row: TenantPolicyEntryRow) -> Result<Self, WyrdError> {
         let revision =
             TenantPolicyRevisionId::new(row.revision).map_err(|error| WyrdError::Internal {
                 message: format!("stored tenant policy revision is invalid: {error}"),
@@ -136,37 +190,51 @@ impl TenantBudgets {
             measured_at,
             provisional: false,
         });
-        let snapshot = if row.has_budget
-            && (ingress_day.is_some() || ingress_month.is_some() || storage.is_some())
-        {
-            Some(TenantPolicySnapshotV1 {
-                policy_revision: revision,
-                meter_version: USAGE_METER_VERSION,
-                ingress_day,
-                ingress_month,
-                storage,
-            })
-        } else {
-            None
-        };
+        let cycle = row.cycle_starts_at.zip(row.cycle_ends_at);
+        let ingress_cycle = cycle
+            .zip(row.cycle_usage)
+            .map(|((from, to), usage)| IngressUsage {
+                from,
+                to,
+                bytes: usage.accepted_bytes.iter().sum(),
+                measured_at: usage.measured_at,
+                provisional: true,
+            });
+        let measured = ingress_day.is_some()
+            || ingress_month.is_some()
+            || ingress_cycle.is_some()
+            || storage.is_some();
+        let snapshot = measured.then_some(TenantPolicySnapshotV1 {
+            policy_revision: revision,
+            meter_version: USAGE_METER_VERSION,
+            ingress_day,
+            ingress_month,
+            ingress_cycle,
+            storage,
+        });
         Ok(Self {
             revision,
             tenant: row.resources.0,
             operator: row.operator_resources.0,
+            plan: row.plan_resources.0,
             snapshot,
+            cycle,
+            over_seat_limit: row.over_seat_limit,
+            deleting: row.deleting,
+            delinquency: row.delinquency.map(|stage| stage.0),
             loaded_at: Instant::now(),
         })
     }
 
-    /// Whether either source configures any budget; `false` is a Disabled
+    /// Whether any source configures any budget; `false` is a Disabled
     /// entry, which never refuses.
     pub fn has_budget(&self) -> bool {
-        [&self.tenant, &self.operator]
+        [&self.tenant, &self.operator, &self.plan]
             .iter()
             .any(|rules| rules.bifrost_ingress.is_some() || rules.object_storage.is_some())
     }
 
-    /// Decides new `resource` work at `now` against both sources' budgets.
+    /// Decides new `resource` work at `now` against every budget in effect.
     ///
     /// A measurement counts only inside its own period, so an exhausted
     /// prior period never refuses the next one; that budget is
@@ -174,25 +242,80 @@ impl TenantBudgets {
     /// publishes the new period.
     pub fn decide(&self, resource: BudgetedResource, now: DateTime<Utc>) -> BudgetDecision {
         self.budgets(resource, now)
+            .filter(|budget| budget.in_effect)
             .map(|budget| budget.decision)
             .max()
             .unwrap_or(BudgetDecision::Unbudgeted)
     }
 
     /// Every exhausted explicit `reject` budget on `resource` at `now`, from
-    /// either source; empty when new work is admitted.
+    /// any source; empty when new work is admitted.
     pub fn violations(
         &self,
         resource: BudgetedResource,
         now: DateTime<Utc>,
     ) -> Vec<ResourceBudgetViolation> {
         self.budgets(resource, now)
-            .filter(|budget| budget.decision == BudgetDecision::Rejected)
+            .filter(|budget| budget.in_effect && budget.decision == BudgetDecision::Rejected)
             .filter_map(|budget| budget.violation())
             .collect()
     }
 
-    /// Every budget on `resource` from both sources, each decided at `now`.
+    /// Every budget of every source at `now`, with the one limiting each
+    /// resource marked, for the operator's view.
+    ///
+    /// The limiting budget is the rejecting one with the least remaining
+    /// capacity, or the reporting one when none rejects. A tie names the
+    /// tenant's own, because raising the platform limit would not lift it.
+    pub fn statuses(&self, now: DateTime<Utc>) -> Vec<ResourceBudgetStatus> {
+        [
+            BudgetedResource::BifrostIngress,
+            BudgetedResource::ObjectStorage,
+        ]
+        .into_iter()
+        .flat_map(|resource| {
+            let budgets: Vec<Budget> = self.budgets(resource, now).collect();
+            let limiting = budgets
+                .iter()
+                .filter(|budget| budget.in_effect)
+                .min_by_key(|budget| {
+                    let used = budget.measured.as_ref().map_or(0, |measured| measured.used);
+                    (
+                        budget.action != BudgetExhaustionAction::Reject,
+                        budget.limit.saturating_sub(used),
+                    )
+                })
+                .map(|budget| budget.origin);
+            budgets.into_iter().map(move |budget| ResourceBudgetStatus {
+                resource,
+                origin: budget.origin,
+                period: budget.period,
+                limit_bytes: budget.limit,
+                on_exhaustion: budget.action,
+                in_effect: budget.in_effect,
+                limiting: limiting == Some(budget.origin),
+                state: budget.decision.into(),
+            })
+        })
+        .collect()
+    }
+
+    /// Whether an operator budget replaces the plan's on `resource`: both
+    /// set one and, for ingress, over the same period.
+    fn plan_overridden(&self, resource: BudgetedResource) -> bool {
+        match resource {
+            BudgetedResource::BifrostIngress => self
+                .operator
+                .bifrost_ingress
+                .as_ref()
+                .zip(self.plan.bifrost_ingress.as_ref())
+                .is_some_and(|(operator, plan)| operator.period == plan.period),
+            BudgetedResource::ObjectStorage => self.operator.object_storage.is_some(),
+        }
+    }
+
+    /// Every budget on `resource` from every source, each decided at `now`;
+    /// a plan default an operator budget replaces is not in effect.
     fn budgets(
         &self,
         resource: BudgetedResource,
@@ -201,16 +324,25 @@ impl TenantBudgets {
         [
             (BudgetOrigin::Tenant, &self.tenant),
             (BudgetOrigin::Operator, &self.operator),
+            (BudgetOrigin::Plan, &self.plan),
         ]
         .into_iter()
         .filter_map(move |(origin, rules)| {
-            let (measured, limit, action) = match resource {
+            let (measured, limit, action, period) = match resource {
                 BudgetedResource::BifrostIngress => {
                     let budget = rules.bifrost_ingress.as_ref()?;
+                    let in_cycle = origin == BudgetOrigin::Plan
+                        && budget.period == AccountingPeriod::CalendarMonthUtc
+                        && self.cycle.is_some();
                     (
-                        self.ingress(budget.period, now),
+                        if in_cycle {
+                            self.cycle_ingress(now)
+                        } else {
+                            self.ingress(budget.period, now)
+                        },
                         budget.bytes.get(),
                         budget.on_exhaustion,
+                        Some(budget.period),
                     )
                 }
                 BudgetedResource::ObjectStorage => {
@@ -224,7 +356,7 @@ impl TenantBudgets {
                             at: storage.measured_at,
                             period: None,
                         });
-                    (measured, budget.bytes.get(), budget.on_exhaustion)
+                    (measured, budget.bytes.get(), budget.on_exhaustion, None)
                 }
             };
             let ttl = match resource {
@@ -252,7 +384,10 @@ impl TenantBudgets {
             Some(Budget {
                 resource,
                 origin,
+                period,
                 limit,
+                action,
+                in_effect: origin != BudgetOrigin::Plan || !self.plan_overridden(resource),
                 measured,
                 decision,
             })
@@ -269,7 +404,17 @@ impl TenantBudgets {
         (slot.from <= now && now < slot.to).then_some(Measured {
             used: slot.bytes,
             at: slot.measured_at,
-            period: Some((period, slot.from, slot.to)),
+            period: Some((Some(period), slot.from, slot.to)),
+        })
+    }
+
+    /// Bytes measured in the subscription cycle containing `now`, if measured.
+    fn cycle_ingress(&self, now: DateTime<Utc>) -> Option<Measured> {
+        let slot = self.snapshot.as_ref()?.ingress_cycle.as_ref()?;
+        (slot.from <= now && now < slot.to).then_some(Measured {
+            used: slot.bytes,
+            at: slot.measured_at,
+            period: Some((None, slot.from, slot.to)),
         })
     }
 }
@@ -280,8 +425,9 @@ struct Measured {
     used: u64,
     /// When they were measured.
     at: DateTime<Utc>,
-    /// The ingress period and its bounds; `None` for object capacity.
-    period: Option<(AccountingPeriod, DateTime<Utc>, DateTime<Utc>)>,
+    /// The measured bounds, with the calendar period they are unless they are
+    /// a subscription cycle; `None` for object capacity.
+    period: Option<(Option<AccountingPeriod>, DateTime<Utc>, DateTime<Utc>)>,
 }
 
 /// One source's budget on one resource, decided.
@@ -290,8 +436,14 @@ struct Budget {
     resource: BudgetedResource,
     /// Source of the budget.
     origin: BudgetOrigin,
+    /// The ingress budget's period; `None` for object capacity.
+    period: Option<AccountingPeriod>,
     /// The budget's limit in bytes.
     limit: u64,
+    /// What admission does once it is exhausted.
+    action: BudgetExhaustionAction,
+    /// Whether admission applies it; an overridden plan default does not.
+    in_effect: bool,
     /// The use it was decided against; `None` until measured.
     measured: Option<Measured>,
     /// The decision.
@@ -305,7 +457,7 @@ impl Budget {
         let (period, period_from, period_to) = measured
             .period
             .map_or((None, None, None), |(period, from, to)| {
-                (Some(period), Some(from), Some(to))
+                (period, Some(from), Some(to))
             });
         Some(ResourceBudgetViolation {
             resource: self.resource,
@@ -317,6 +469,28 @@ impl Budget {
             period_from,
             period_to,
         })
+    }
+}
+
+/// The refusal of a workspace whose unpaid renewal reached `stage`.
+fn unpaid(stage: DelinquencyStage) -> WyrdError {
+    let message = match stage {
+        DelinquencyStage::Grace | DelinquencyStage::Restricted => {
+            "the workspace's payment is overdue, so new work is refused; reading, export and \
+             cleanup still work, and an administrator can resolve the payment"
+        }
+        DelinquencyStage::Closed => {
+            "the workspace's subscription closed unpaid; only administrators can still export \
+             data, clean up, pay, or start a new subscription"
+        }
+        DelinquencyStage::Review => {
+            "the workspace's recovery period ended and it awaits operator review; nothing was \
+             erased because of the unpaid balance"
+        }
+    };
+    WyrdError::SubscriptionUnpaid {
+        message: message.to_owned(),
+        details: json!({ "stage": stage }),
     }
 }
 
@@ -359,6 +533,9 @@ pub struct TenantPolicies {
     /// Per-pod in-memory Scribe ingress counter synced to
     /// `wyrd.tenant_ingress_budget_usage`.
     ingress_budget: Arc<ingress_budget::IngressBudgetTracker>,
+    /// Whether the deployment sells subscriptions; without one no workspace is
+    /// ever closed, so reads are admitted without looking.
+    sells_plans: bool,
 }
 
 impl Default for TenantPolicies {
@@ -373,11 +550,21 @@ impl Default for TenantPolicies {
             sessions: AtomicU64::new(0),
             live: watch::Sender::new(false),
             ingress_budget: Arc::new(ingress_budget::IngressBudgetTracker::new()),
+            sells_plans: false,
         }
     }
 }
 
 impl TenantPolicies {
+    /// An empty cache for a deployment that `sells_plans`, or does not.
+    #[must_use]
+    pub fn new(sells_plans: bool) -> Self {
+        Self {
+            sells_plans,
+            ..Self::default()
+        }
+    }
+
     /// Returns this pod's real-time Scribe ingress budget tracker.
     #[must_use]
     pub fn ingress_budget(&self) -> &Arc<ingress_budget::IngressBudgetTracker> {
@@ -434,9 +621,17 @@ impl TenantPolicies {
     /// exhausted budget admits; tracking is reported by the usage and policy
     /// reads, not here. A tenant with no policy row is unbudgeted.
     ///
+    /// A tenant over its plan's seats is refused whatever it uses, so an
+    /// ordinary write asks with no `resources`. Reads, cleanup, access
+    /// administration and plan changes never call this, so an administrator can
+    /// always recover. So is a tenant restricted for nonpayment, until it pays;
+    /// paying lifts only that, and every other limit still applies.
+    ///
     /// # Errors
-    /// Returns `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted
-    /// explicit `reject` budget on any of `resources`, and the retryable
+    /// Returns `WYRD_AUTH_403_WORKSPACE_DELETING` for a workspace being
+    /// deleted, `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` once an unpaid renewal's
+    /// grace period ended, `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` over the plan's seats,
+    /// `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted explicit `reject` budget on any of `resources`, and the retryable
     /// `ServiceUnavailable` when there is no operator pool or the cold read
     /// fails.
     pub async fn admit(
@@ -445,23 +640,105 @@ impl TenantPolicies {
         tenant: DataTenantId,
         resources: &[BudgetedResource],
     ) -> Result<(), WyrdError> {
+        self.decide(operator, tenant, resources).await?
+    }
+
+    /// Decides [`Self::admit`], keeping the policy's answer apart from having
+    /// none, for background work that settles a refusal but retries an outage.
+    ///
+    /// The inner error is any refusal [`Self::admit`] documents: the policy was
+    /// read and rejects this work.
+    ///
+    /// # Errors
+    /// Returns the retryable `ServiceUnavailable` when there is no operator
+    /// pool or the cold read fails, so nothing was decided.
+    pub async fn decide(
+        &self,
+        operator: Option<&OperatorPool>,
+        tenant: DataTenantId,
+        resources: &[BudgetedResource],
+    ) -> Result<Result<(), WyrdError>, WyrdError> {
         let operator =
             operator.ok_or_else(|| unavailable("no operator pool reads tenant policy"))?;
         let Some(budgets) = self.budgets(operator, tenant).await? else {
-            return Ok(());
+            return Ok(Ok(()));
         };
+        if budgets.deleting {
+            return Ok(Err(WyrdError::WorkspaceDeleting {
+                message: "the workspace is being deleted and accepts no new work".to_owned(),
+                details: json!({}),
+            }));
+        }
+        if let Some(stage) = budgets
+            .delinquency
+            .filter(|stage| *stage >= DelinquencyStage::Restricted)
+        {
+            return Ok(Err(unpaid(stage)));
+        }
+        if budgets.over_seat_limit {
+            return Ok(Err(WyrdError::MemberLimitReached {
+                message: "the workspace has more members than its plan allows, so changes and new \
+                          work are refused; an administrator can revoke members' access or \
+                          change the plan"
+                    .to_owned(),
+                details: json!({ "limit": "member_limit" }),
+            }));
+        }
         let now = Utc::now();
         let violations: Vec<_> = resources
             .iter()
             .flat_map(|resource| budgets.violations(*resource, now))
             .collect();
         if violations.is_empty() {
-            return Ok(());
+            return Ok(Ok(()));
         }
-        Err(WyrdError::ResourceBudgetExceeded {
+        Ok(Err(WyrdError::ResourceBudgetExceeded {
             message: "an exhausted tenant resource budget rejects new work".to_owned(),
             details: json!({ "violations": violations }),
-        })
+        }))
+    }
+
+    /// Admits any request of `principal`, reads and cleanup included, against its
+    /// workspace's unpaid subscription.
+    ///
+    /// Once that closed only administrators, who hold `policy:write`, get in;
+    /// once self-service recovery ended nobody does, except for what `needed`
+    /// says a workspace under review keeps. Answers from [`Self::budgets`], so a
+    /// cached tenant costs no SQL, and without looking on a deployment that sells
+    /// no plans.
+    ///
+    /// # Errors
+    /// Returns `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` for a refused request, and the
+    /// retryable `ServiceUnavailable` when there is no operator pool or the cold
+    /// read fails.
+    pub async fn admit_caller(
+        &self,
+        operator: Option<&OperatorPool>,
+        principal: &Principal,
+        needed: ReviewAccess,
+    ) -> Result<(), WyrdError> {
+        if !self.sells_plans {
+            return Ok(());
+        }
+        let operator =
+            operator.ok_or_else(|| unavailable("no operator pool reads tenant policy"))?;
+        let budgets = self.budgets(operator, principal.tenant_id).await?;
+        let stage = budgets.as_ref().and_then(|budgets| budgets.delinquency);
+        let admitted = match stage {
+            None | Some(DelinquencyStage::Grace | DelinquencyStage::Restricted) => return Ok(()),
+            Some(DelinquencyStage::Closed) => principal
+                .effective_permissions
+                .contains(&Permission::policy_write()),
+            Some(DelinquencyStage::Review) => match needed {
+                ReviewAccess::None => false,
+                ReviewAccess::ReadSubscription => true,
+                ReviewAccess::RecoverDeletion => budgets.is_some_and(|budgets| budgets.deleting),
+            },
+        };
+        match stage {
+            Some(stage) if !admitted => Err(unpaid(stage)),
+            _ => Ok(()),
+        }
     }
 
     /// The Gate's admission for new public Bifrost writes: [`Self::admit`]
@@ -552,7 +829,6 @@ impl TenantPolicies {
             bifrost_bytes: 0,
             stored_bytes: signed,
             measured_at: now,
-            reconciled_through: Some(now),
         };
         upsert_tenant_storage_summary(&operator, &summary)
             .await
@@ -914,13 +1190,14 @@ mod tests {
     use wyrd_spec::DataTenantId;
     use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction};
     use wyrd_spec::ids::TenantPolicyRevisionId;
+    use wyrd_spec::subscription::DelinquencyStage;
     use wyrd_spec::tenant_policy::{
         IngressBudget, IngressUsage, StorageCapacityBudget, TenantPolicySnapshotV1,
         TenantResourcePolicyV1,
     };
     use wyrd_spec::usage::UsageStorage;
 
-    use wyrd_spec::tenant_policy::BudgetedResource;
+    use wyrd_spec::tenant_policy::{BudgetOrigin, BudgetState, BudgetedResource};
 
     use super::{BudgetDecision, TenantBudgets, TenantPolicies};
 
@@ -960,6 +1237,7 @@ mod tests {
             revision,
             tenant,
             operator,
+            plan: TenantResourcePolicyV1::default(),
             snapshot: measured.map(|(ingress, standalone)| TenantPolicySnapshotV1 {
                 policy_revision: revision,
                 meter_version: 1,
@@ -971,6 +1249,7 @@ mod tests {
                     provisional: true,
                 }),
                 ingress_month: None,
+                ingress_cycle: None,
                 storage: Some(UsageStorage {
                     stored_bytes: standalone + BIFROST_BYTES,
                     standalone_bytes: standalone,
@@ -978,8 +1257,51 @@ mod tests {
                     provisional: true,
                 }),
             }),
+            cycle: None,
+            over_seat_limit: false,
+            deleting: false,
+            delinquency: None,
             loaded_at: Instant::now(),
         }
+    }
+
+    /// A plan's monthly allowance is measured over the subscription's own cycle,
+    /// which spans two calendar months, and never over the month; the
+    /// workspace's own monthly budget still is.
+    ///
+    /// # Panics
+    /// Panics when a budget is decided from the other's measurement.
+    #[test]
+    fn a_plan_allowance_is_measured_over_its_cycle() {
+        let monthly = |bytes| {
+            let mut rules = daily(bytes, BudgetExhaustionAction::Reject);
+            if let Some(budget) = &mut rules.bifrost_ingress {
+                budget.period = AccountingPeriod::CalendarMonthUtc;
+            }
+            rules
+        };
+        let usage = |from, to, bytes| IngressUsage {
+            from: hour(from),
+            to: hour(to),
+            bytes,
+            measured_at: hour(12),
+            provisional: true,
+        };
+        let mut budgets = budgets(
+            TenantResourcePolicyV1::default(),
+            TenantResourcePolicyV1::default(),
+            Some((0, 0)),
+        );
+        budgets.plan = monthly(100);
+        budgets.cycle = Some((hour(10), hour(700)));
+        let snapshot = budgets.snapshot.as_mut().expect("measured");
+        snapshot.ingress_month = Some(usage(0, 24, 100));
+        snapshot.ingress_cycle = Some(usage(10, 700, 99));
+        let decide =
+            |budgets: &TenantBudgets| budgets.decide(BudgetedResource::BifrostIngress, hour(12));
+        assert_eq!(decide(&budgets), BudgetDecision::Within);
+        budgets.tenant = monthly(100);
+        assert_eq!(decide(&budgets), BudgetDecision::Rejected);
     }
 
     /// A measurement answers only inside its own period: an exhausted day
@@ -1090,6 +1412,79 @@ mod tests {
         }
     }
 
+    /// An operator budget replaces the plan default for the same resource and
+    /// period only, a tighter tenant rule limits either way, and the named
+    /// limiting budget is the one that refuses.
+    ///
+    /// # Panics
+    /// Panics when another budget refuses or is named as limiting.
+    #[test]
+    fn an_operator_override_replaces_only_the_plan_default_it_names() {
+        let reject = |bytes| daily(bytes, BudgetExhaustionAction::Reject);
+        let none = TenantResourcePolicyV1::default;
+        let evaluate = |tenant, operator, plan| {
+            let mut budgets = budgets(tenant, operator, Some((50, 0)));
+            budgets.plan = plan;
+            let refused: Vec<_> = budgets
+                .violations(BudgetedResource::BifrostIngress, hour(12))
+                .into_iter()
+                .map(|violation| violation.origin)
+                .collect();
+            let limiting: Vec<_> = budgets
+                .statuses(hour(12))
+                .into_iter()
+                .filter(|status| status.limiting)
+                .map(|status| (status.origin, status.limit_bytes, status.state))
+                .collect();
+            (refused, limiting)
+        };
+
+        assert_eq!(
+            evaluate(none(), none(), reject(50)),
+            (
+                vec![BudgetOrigin::Plan],
+                vec![(BudgetOrigin::Plan, 50, BudgetState::Rejected)]
+            )
+        );
+        assert_eq!(
+            evaluate(none(), reject(80), reject(50)),
+            (
+                vec![],
+                vec![(BudgetOrigin::Operator, 80, BudgetState::Within)]
+            )
+        );
+        assert_eq!(
+            evaluate(reject(50), reject(80), reject(50)),
+            (
+                vec![BudgetOrigin::Tenant],
+                vec![(BudgetOrigin::Tenant, 50, BudgetState::Rejected)]
+            )
+        );
+        let mut monthly = reject(80);
+        monthly.bifrost_ingress.as_mut().expect("budget").period =
+            AccountingPeriod::CalendarMonthUtc;
+        assert_eq!(
+            evaluate(none(), monthly, reject(50)),
+            (
+                vec![BudgetOrigin::Plan],
+                vec![(BudgetOrigin::Plan, 50, BudgetState::Rejected)]
+            ),
+            "a monthly override leaves the plan's daily allowance in effect"
+        );
+        assert_eq!(
+            evaluate(
+                daily(10, BudgetExhaustionAction::AllowAndReport),
+                reject(80),
+                none()
+            ),
+            (
+                vec![],
+                vec![(BudgetOrigin::Operator, 80, BudgetState::Within)]
+            ),
+            "a budget that only reports never limits past one that rejects"
+        );
+    }
+
     /// A replica caches at most 4,096 tenants, evicting the least recently
     /// used one to admit another.
     ///
@@ -1127,6 +1522,86 @@ mod tests {
         );
     }
 
+    /// Every refusal the policy makes is a decision, never the error that says
+    /// nothing was decided, so background work settles it instead of retrying.
+    ///
+    /// # Panics
+    /// Panics when a refusal is reported as an unavailable policy or admitted.
+    #[tokio::test]
+    async fn every_policy_refusal_is_a_decision() {
+        let unreachable = wyrd_sql::OperatorPool::from(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://wyrd@127.0.0.1:1/wyrd")
+                .expect("a lazy pool builds"),
+        );
+        let cache = TenantPolicies::default();
+        cache.listening(true);
+        let within = || {
+            budgets(
+                TenantResourcePolicyV1::default(),
+                TenantResourcePolicyV1::default(),
+                None,
+            )
+        };
+        let exhausted = StorageCapacityBudget {
+            bytes: NonZeroU64::new(1).expect("non-zero"),
+            on_exhaustion: BudgetExhaustionAction::Reject,
+        };
+        let mut over_capacity = budgets(
+            TenantResourcePolicyV1 {
+                object_storage: Some(exhausted),
+                ..TenantResourcePolicyV1::default()
+            },
+            TenantResourcePolicyV1::default(),
+            Some((0, 1)),
+        );
+        // `decide` reads the real clock, and an old measurement refuses nothing.
+        if let Some(storage) = over_capacity
+            .snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.storage.as_mut())
+        {
+            storage.measured_at = Utc::now();
+        }
+        for (entry, code) in [
+            (within(), None),
+            (
+                TenantBudgets {
+                    deleting: true,
+                    ..within()
+                },
+                Some("WYRD_AUTH_403_WORKSPACE_DELETING"),
+            ),
+            (
+                TenantBudgets {
+                    delinquency: Some(DelinquencyStage::Restricted),
+                    ..within()
+                },
+                Some("WYRD_AUTH_402_SUBSCRIPTION_UNPAID"),
+            ),
+            (
+                TenantBudgets {
+                    over_seat_limit: true,
+                    ..within()
+                },
+                Some("WYRD_AUTH_409_MEMBER_LIMIT_REACHED"),
+            ),
+            (over_capacity, Some("WYRD_USAGE_429_BUDGET_EXCEEDED")),
+        ] {
+            let tenant = DataTenantId::new_v7();
+            cache.keep(tenant, &cache.begin_fill(), Arc::new(entry), true);
+            let decision = cache
+                .decide(
+                    Some(&unreachable),
+                    tenant,
+                    &[BudgetedResource::ObjectStorage],
+                )
+                .await
+                .expect("a cached policy decides");
+            assert_eq!(decision.err().map(|refusal| refusal.code()), code);
+        }
+    }
+
     /// A cold lookup that cannot read the policy store is the retryable
     /// unavailable error, never an unbudgeted admission, and caches nothing;
     /// a replica without an operator pool refuses the same way.
@@ -1149,9 +1624,9 @@ mod tests {
         let resources = [BudgetedResource::ObjectStorage];
 
         let refused = cache
-            .admit(Some(&unreachable), tenant, &resources)
+            .decide(Some(&unreachable), tenant, &resources)
             .await
-            .expect_err("an unknown configuration is not admitted");
+            .expect_err("an unknown configuration is not a decision");
         assert!(
             matches!(refused, WyrdError::ServiceUnavailable { .. }),
             "{refused:?}"

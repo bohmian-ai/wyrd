@@ -1,0 +1,13 @@
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: path-without-connection-check
+  version: 1.0.0
+spec:
+  description: A valid check, so only the reaction can be refused.
+  inputs:
+    ready: {type: json}
+  requirements:
+    - id: ready
+      statement: The endpoint reported ready
+      check: {kind: assert, path: inputs.ready, operator: equals, expected: true}

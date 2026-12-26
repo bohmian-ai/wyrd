@@ -24,6 +24,7 @@ use wyrd_server_foundation::{LimitsConfig, ServerSettings};
 use wyrd_server_gateway::Gateway;
 use wyrd_server_gateway::GatewayConfig;
 use wyrd_server_mcp::Mcp;
+use wyrd_server_registry::storage::coverage::StorageProducer;
 use wyrd_server_verification::Verification;
 use wyrd_sql::WyrdPostgres;
 use wyrd_storage::StorageHandle;
@@ -164,12 +165,23 @@ pub fn shell_owners(
         Arc::clone(bifrost.scribe_outbox()),
         None,
         wyrd_server_verification::RuntimeLimits::default().execution_timeout,
+        wyrd_server_verification::operators::OperatorDelivery::new(
+            wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
+            wyrd_server_verification::operators::ProviderEndpoints::default(),
+        ),
     ));
     let auth = AuthHandles::new(
         Arc::clone(&postgres),
         ServerAuth::default(),
         Arc::clone(bifrost.scribe_outbox()),
     );
+    let deletions = Arc::new(wyrd_server_platform::WorkspaceDeletions::new(
+        Arc::clone(&postgres),
+        Arc::clone(&storage),
+        None,
+        None,
+        None,
+    ));
     AppStateInner {
         settings: ServerSettings {
             deployment_profile: DeploymentProfile::Development,
@@ -183,6 +195,10 @@ pub fn shell_owners(
             operator_secrets.clone(),
             wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
             Vec::new(),
+        )),
+        storage_producer: Arc::new(StorageProducer::new(
+            Arc::clone(&storage),
+            Arc::clone(&postgres),
         )),
         postgres,
         storage,
@@ -210,6 +226,8 @@ pub fn shell_owners(
         verification,
         mcp: Arc::new(Mcp::default()),
         platform_telemetry: Arc::new(wyrd_server_platform::PlatformTelemetry::default()),
+        subscriptions: None,
+        deletions,
         github: None,
         health: Health::default(),
         shutdown_token: tokio_util::sync::CancellationToken::new(),

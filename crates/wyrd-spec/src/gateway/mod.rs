@@ -20,6 +20,7 @@ pub mod openai;
 mod policy;
 mod record;
 mod status;
+mod usage_view;
 
 use std::fmt;
 
@@ -58,6 +59,12 @@ pub use status::{
     GatewayCatalogState, GatewayDeploymentHealthView, GatewayModelPriceView,
     GatewayPriceCatalogStatus, GatewayPriceInForce, GatewayPriceSource, GatewayQuotaMeasure,
     GatewayQuotaScope, GatewayQuotaView, GatewayRecordingHealth, GatewayStatusView,
+};
+pub use usage_view::{
+    GATEWAY_USAGE_MODEL_PAGE, GatewayKnownCost, GatewayLatencyBucket, GatewayModelTokens,
+    GatewayModelUsage, GatewayOutcomeBucket, GatewayUsageCounts, GatewayUsageModelsRequest,
+    GatewayUsageModelsResponse, GatewayUsageSection, GatewayUsageSummaryRequest,
+    GatewayUsageSummaryResponse,
 };
 
 use crate::accounting::InvalidDecimal;
@@ -259,6 +266,18 @@ impl CurrencyCode {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Decimal places of the currency's smallest unit, which every charged
+    /// amount is a whole number of: 2 except where ISO 4217 says otherwise.
+    #[must_use]
+    pub fn minor_digits(&self) -> u8 {
+        match self.as_str() {
+            "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF"
+            | "UGX" | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+            "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
+            _ => 2,
+        }
     }
 }
 

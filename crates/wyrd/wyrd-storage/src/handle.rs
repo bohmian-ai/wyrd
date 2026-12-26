@@ -1,22 +1,25 @@
 //! Storage handle shared by server-tier crates.
 
-use crate::error::StorageError;
+use crate::error::{ConfigParseError, StorageError};
 use crate::local::LocalSigner;
 use crate::recorded::{
-    ObjectAcks, ObjectRecorder, ObjectScope, PendingObject, RecordedObjectStore,
+    ObjectAck, ObjectAcks, ObjectRecorder, ObjectScope, PendingObject, RecordedObjectStore,
 };
 use crate::settings::{BackendConfig, StorageSettings};
 use crate::signer::BackendSigner;
 use crate::telemetry::{ActiveOperation, StorageOperation};
 use crate::tenant_path::ValidatedPath;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures_util::stream::BoxStream;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use wyrd_spec::storage::{ObjectDetail, ObjectState, StorageBackendKind};
+use wyrd_spec::DataTenantId;
+use wyrd_spec::storage::{EffectTime, ObjectDetail, ObjectOrigin, ObjectState, StorageBackendKind};
 
 /// Error returned by [`StorageHandle::health_probe`].
 #[derive(Debug, thiserror::Error)]
@@ -180,7 +183,8 @@ impl StorageHandle {
         self.objects.recorder()
     }
 
-    /// Reserves the inventory fact of one mutation of `path` that bypasses
+    /// Reserves the inventory fact of one mutation that leaves `path` in
+    /// `state` and bypasses
     /// [`Self::put_object`] and [`Self::delete_object`], such as a verified
     /// upload completion; `None` for a path that is never recorded.
     ///
@@ -190,8 +194,9 @@ impl StorageHandle {
     pub fn reserve_fact(
         &self,
         path: &ValidatedPath,
+        state: ObjectState,
     ) -> Result<Option<PendingObject>, StorageError> {
-        self.objects.reserve(&path.location())
+        self.objects.reserve(&path.location(), state)
     }
 
     /// Return the configured backend kind.
@@ -427,7 +432,7 @@ impl StorageHandle {
         let mut acks = ObjectAcks::default();
         let active = self.start(StorageOperation::Put);
         let result = match &self.signer {
-            BackendSigner::Local(local) => match self.reserve_fact(path) {
+            BackendSigner::Local(local) => match self.reserve_fact(path, ObjectState::Completed) {
                 Ok(pending) => {
                     let written = local
                         .write_atomically(std::path::Path::new(&path.full), &bytes)
@@ -531,42 +536,105 @@ impl StorageHandle {
     #[tracing::instrument(skip(self), fields(backend = ?self.backend(), %tenant))]
     pub async fn list_tenant_standalone_usage(
         &self,
-        tenant: wyrd_spec::DataTenantId,
-    ) -> Result<
-        std::collections::BTreeMap<wyrd_spec::storage::ObjectOrigin, (u64, u64)>,
-        StorageError,
-    > {
+        tenant: DataTenantId,
+    ) -> Result<BTreeMap<ObjectOrigin, (u64, u64)>, StorageError> {
+        let mut by_origin = BTreeMap::<ObjectOrigin, (u64, u64)>::new();
+        self.each_standalone(tenant, |_, origin, size| {
+            let entry = by_origin.entry(origin).or_default();
+            entry.0 = entry.0.saturating_add(size);
+            entry.1 = entry.1.saturating_add(1);
+        })
+        .await?;
+        Ok(by_origin)
+    }
+
+    /// Lists every standalone object under `tenant`'s prefix with its origin
+    /// and size, keyed by storage path, under the classification of
+    /// [`Self::list_tenant_standalone_usage`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Backend`] when listing fails.
+    #[tracing::instrument(skip(self), fields(backend = ?self.backend(), %tenant))]
+    pub async fn list_tenant_standalone_objects(
+        &self,
+        tenant: DataTenantId,
+    ) -> Result<BTreeMap<String, (ObjectOrigin, u64)>, StorageError> {
+        let mut objects = BTreeMap::new();
+        self.each_standalone(tenant, |path, origin, size| {
+            objects.insert(path.to_string(), (origin, size));
+        })
+        .await?;
+        Ok(objects)
+    }
+
+    /// Calls `visit` with the path, origin, and size of each standalone
+    /// object of `tenant`, holding one listing page at a time.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Backend`] when listing fails.
+    async fn each_standalone(
+        &self,
+        tenant: DataTenantId,
+        mut visit: impl FnMut(&object_store::path::Path, ObjectOrigin, u64),
+    ) -> Result<(), StorageError> {
         let active = self.start(StorageOperation::List);
         let prefix = object_store::path::Path::from(tenant.to_string());
-        let mut by_origin: std::collections::BTreeMap<
-            wyrd_spec::storage::ObjectOrigin,
-            (u64, u64),
-        > = std::collections::BTreeMap::new();
-        let mut stream = self.objects.list(Some(&prefix));
-        while let Some(item) = futures_util::TryStreamExt::try_next(&mut stream)
+        let listed = self
+            .objects
+            .list(Some(&prefix))
+            .try_for_each(|item| {
+                if let Some(located) = ObjectScope::Standalone.locate(item.location.as_ref())
+                    && located.tenant == tenant
+                {
+                    visit(&item.location, located.origin, item.size);
+                }
+                std::future::ready(Ok(()))
+            })
             .await
             .map_err(|error| StorageError::Backend {
                 backend: self.backend(),
-                op: "list_tenant_standalone_usage",
-                message: format!("list_tenant_standalone_usage({tenant}): {error}"),
-            })?
-        {
-            if let Some(located) = ObjectScope::Standalone.locate(item.location.as_ref())
-                && located.tenant == tenant
-            {
-                let entry = by_origin.entry(located.origin).or_default();
-                entry.0 = entry.0.saturating_add(item.size);
-                entry.1 = entry.1.saturating_add(1);
-            }
-        }
-        active.finish(Ok(by_origin), 0)
+                op: "list_tenant_standalone",
+                message: format!("list_tenant_standalone({tenant}): {error}"),
+            });
+        active.finish(listed, 0)
+    }
+
+    /// Records that a complete listing found the object at `path` in `state`
+    /// at `observed_at`, although the inventory said otherwise.
+    ///
+    /// The fact names no Card and carries no digest, so it corrects stored
+    /// bytes without presenting the object to Card or File readers. Returns
+    /// its acknowledgement, `None` for an unrecorded path or recorder.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InventoryFull`] when no slot is free.
+    pub fn record_observed(
+        &self,
+        path: &str,
+        state: ObjectState,
+        size_bytes: u64,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<ObjectAck>, StorageError> {
+        let pending = self
+            .objects
+            .reserve(&object_store::path::Path::from(path), state)?;
+        Ok(pending.and_then(|pending| {
+            pending.unbound().confirm(
+                state,
+                size_bytes,
+                ObjectDetail {
+                    time: EffectTime::At(observed_at),
+                    ..ObjectDetail::default()
+                },
+            )
+        }))
     }
 
     /// Delete an object directly from the backend.
     ///
     /// Deleting an absent object succeeds, so a repeated delete is idempotent.
-    /// A managed path's deletion is recorded only when the backend confirms
-    /// it; an absent object the backend reports as such records nothing.
+    /// A managed path's deletion is recorded once the backend confirms it or
+    /// reports the object absent.
     ///
     /// # Errors
     /// Returns [`StorageError::InventoryFull`] before deleting when no
@@ -580,6 +648,96 @@ impl StorageHandle {
             Err(error) => Err(self.store_error(&error, "delete_object", path)),
         };
         active.finish(result, 0)
+    }
+
+    /// Deletes every object of `tenant`, standalone and Bifrost, except those
+    /// under `retained` Bifrost table prefixes such as `system/audit_log`, and
+    /// returns how many there were; `0` proves none is left.
+    ///
+    /// Nothing is recorded: the tenant's inventory is removed with it, and a
+    /// recorded deletion would write that inventory again. Repeating it is safe.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Backend`] when a listing or delete fails;
+    /// objects already deleted stay deleted.
+    #[tracing::instrument(skip(self), fields(backend = ?self.backend(), %tenant))]
+    pub async fn remove_tenant_objects(
+        &self,
+        tenant: DataTenantId,
+        retained: &[String],
+    ) -> Result<u64, StorageError> {
+        let active = self.start(StorageOperation::Delete);
+        let store = self.objects.unrecorded();
+        let warehouse = Path::from(format!("tenants/{tenant}"));
+        let kept: Vec<Path> = retained
+            .iter()
+            .map(|table| Path::from(format!("tenants/{tenant}/{table}")))
+            .collect();
+        let removed = async {
+            let mut removed = 0;
+            for prefix in [Path::from(tenant.to_string()), warehouse] {
+                let kept = kept.clone();
+                let doomed = store
+                    .list(Some(&prefix))
+                    .map_ok(|meta| meta.location)
+                    .try_filter(move |path| {
+                        std::future::ready(!kept.iter().any(|table| path.prefix_matches(table)))
+                    })
+                    .boxed();
+                let mut deleted = store.delete_stream(doomed);
+                while let Some(result) = deleted.next().await {
+                    match result {
+                        Ok(_) | Err(object_store::Error::NotFound { .. }) => removed += 1,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok(removed)
+        }
+        .await
+        .map_err(|error: object_store::Error| StorageError::Backend {
+            backend: self.backend(),
+            op: "remove_tenant_objects",
+            message: error.to_string(),
+        });
+        active.finish(removed, 0)
+    }
+
+    /// Opens the store at `url` with this handle's endpoint, region and tuning,
+    /// for data that must not share this store's fate.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] when `url` is not a storage URL, names this
+    /// handle's own store, or its store cannot be opened.
+    pub async fn beside(&self, url: &str) -> Result<Arc<Self>, StorageError> {
+        let (endpoint, region) = match &self.backend_config {
+            BackendConfig::Local { .. } => (None, None),
+            BackendConfig::S3(s3) => (s3.endpoint_url.clone(), s3.region.clone()),
+            BackendConfig::Gcs(gcs) => (gcs.endpoint_url.clone(), None),
+            BackendConfig::Azure(azure) => (azure.endpoint_url.clone(), None),
+        };
+        let endpoint = endpoint.filter(|_| !url.starts_with("file:"));
+        let backend = BackendConfig::from_url(url, endpoint, region)?;
+        let refused = |source| StorageError::ConfigParse {
+            var: "WYRD_DELETION_JOURNAL_URL",
+            source,
+        };
+        if backend
+            .overlaps(&self.backend_config)
+            .map_err(|error| refused(ConfigParseError::InvalidPath(error.to_string())))?
+        {
+            return Err(refused(ConfigParseError::InvalidUrl(
+                "must name a store apart from WYRD_STORAGE_URL".to_owned(),
+            )));
+        }
+        Self::from_settings(StorageSettings {
+            backend,
+            require_encryption: self.require_encryption,
+            presign_ttl: self.presign_ttl,
+            part_size_bytes: self.default_part_size_bytes,
+            multipart_threshold_bytes: self.multipart_threshold_bytes,
+        })
+        .await
     }
 
     /// Start one metered data-plane operation.

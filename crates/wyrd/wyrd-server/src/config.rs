@@ -30,6 +30,11 @@ use wyrd_server_bifrost::config::{
     BifrostRoles, BifrostRuntimeConfig, BifrostRuntimeRole, ForgeRuntimeConfig, binds_overlap,
 };
 
+mod billing;
+pub use billing::BillingConfig;
+mod deletion;
+pub use deletion::DeletionConfig;
+
 /// Transport-selection configuration.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -856,16 +861,7 @@ impl GithubConfig {
     /// secret is given both inline and as a file, and
     /// [`ConfigError::Invalid`] when a secret file is refused.
     fn apply_env(&mut self) -> Result<(), ConfigError> {
-        if let Some(val) = env_opt("WYRD_GITHUB_APP_ID")? {
-            self.app_id =
-                Some(
-                    val.parse()
-                        .map_err(|e: std::num::ParseIntError| ConfigError::BadEnvVar {
-                            key: "WYRD_GITHUB_APP_ID".to_owned(),
-                            message: e.to_string(),
-                        })?,
-                );
-        }
+        self.app_id = env_positive("WYRD_GITHUB_APP_ID")?.or(self.app_id);
         for (key, field) in [
             ("WYRD_GITHUB_APP_SLUG", &mut self.slug),
             ("WYRD_GITHUB_WEB_ORIGIN", &mut self.web_origin),
@@ -1022,6 +1018,12 @@ pub struct WyrdServerConfig {
     /// The deployment's optional GitHub App.
     #[serde(default)]
     pub github: GithubConfig,
+    /// The deployment's optional billing authority.
+    #[serde(default)]
+    pub billing: BillingConfig,
+    /// Where workspace deletions are recorded outside the database.
+    #[serde(default)]
+    pub deletion: DeletionConfig,
     /// Operator-registered external MCP servers and their network policy.
     #[serde(default)]
     pub mcp: McpConfig,
@@ -1949,8 +1951,10 @@ impl WyrdServerConfig {
 
         self.verification.resolve_limits()?;
 
-        // github (WYRD_GITHUB_*)
+        // github (WYRD_GITHUB_*), billing (WYRD_BILLING_*), deletion (WYRD_DELETION_*)
         self.github.apply_env()?;
+        self.billing.apply_env()?;
+        self.deletion.apply_env()?;
 
         // readiness.tick_ms
         if let Some(val) = env_opt("WYRD_READINESS_TICK_MS")? {
@@ -1994,12 +1998,12 @@ impl WyrdServerConfig {
     /// # Errors
     /// Returns [`ConfigError`] for any violated constraint.
     fn validate(&self) -> Result<(), ConfigError> {
-        self.gateway
-            .validate(self.deployment_profile.is_production())?;
-        self.github
-            .resolve(self.deployment_profile.is_production())?;
-        self.social
-            .resolve(self.deployment_profile.is_production())?;
+        let production = self.deployment_profile.is_production();
+        self.gateway.validate(production)?;
+        self.github.resolve(production)?;
+        self.billing.resolve(production)?;
+        self.deletion.validate()?;
+        self.social.resolve(production)?;
         self.http.trusted_ingress()?;
         self.http.public_origin()?;
         let serves_api = self.role.serves_api();

@@ -8,6 +8,7 @@ pub mod artifact;
 pub mod backend;
 pub mod download;
 pub mod ids;
+pub mod inventory;
 pub mod objects;
 pub mod protocol;
 pub mod upload;
@@ -16,7 +17,10 @@ pub use artifact::StoredObjectRef;
 pub use backend::{MetadataBackend, StorageBackendKind};
 pub use download::{DownloadInitRequest, DownloadInitResponse, DownloadPlan};
 pub use ids::{UploadId, UploadIdParseError};
-pub use objects::{ObjectDetail, ObjectFact, ObjectOrigin, ObjectState};
+pub use inventory::{
+    MAX_STORED_OBJECT_PAGE, StoredObject, StoredObjectKind, StoredObjectPage, StoredObjectQuery,
+};
+pub use objects::{EffectTime, ObjectDetail, ObjectFact, ObjectOrigin, ObjectState};
 pub use protocol::{WireProtocol, WireProtocolParseError};
 pub use upload::{
     AbortResponse, AzureBlockBlobComplete, CompletedPart, HeaderPair, IDEMPOTENCY_KEY_HEADER,

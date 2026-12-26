@@ -1,17 +1,16 @@
-//! Trigger Card spec: the closed activation that creates a Verifier execution.
+//! The closed activation that creates a Verifier execution, authored inline on
+//! a verification binding's `runs_on`.
 //!
 //! `schedule` runs a bound Verifier on cron boundaries; `group_end` runs a
 //! group Verifier once no new source evidence of a `group_id` group has been
-//! acknowledged for the Trigger's one [`TriggerDuration`], `after`;
+//! acknowledged for its one [`TriggerDuration`], `after`;
 //! `pull_request` runs a Repository's bound Verifier for each eligible pull
 //! request event.
 //!
-//! A Trigger declares *when* a bound Verifier runs. It never names the
-//! Verifier, an Operator, or a verdict threshold: the verification binding
-//! that references it supplies the Verifier and its failure reactions, and the
-//! Verifier's own implementation owns its thresholds. The activation is
-//! flattened into the spec body so that an inline `runs_on` mapping and a
-//! referenced Trigger Card's `spec` are byte-identical.
+//! An activation declares *when* a bound Verifier runs. It never names the
+//! Verifier, a reaction, or a verdict threshold: the containing binding
+//! supplies the Verifier and its reactions, and the Verifier's own
+//! implementation owns its thresholds.
 
 use std::fmt;
 use std::time::Duration;
@@ -68,7 +67,7 @@ pub enum TriggerActivation {
 ///
 /// The unit is `s`, `m`, `h`, or `d` (seconds, minutes, hours, or 24-hour
 /// days) and `n` is a positive integer without a leading zero. The authored
-/// text is kept verbatim so a Trigger spec reads back and digests exactly as
+/// text is kept verbatim so an activation reads back and digests exactly as
 /// written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(into = "String")]
@@ -92,7 +91,7 @@ impl TriggerDuration {
 
     /// Parse authored `<n><unit>` text.
     ///
-    /// Every write and read of a Trigger decodes through here, so a longer
+    /// Every write and read of an activation decodes through here, so a longer
     /// duration is refused before anything persists; an accepted duration is
     /// used exactly.
     ///
@@ -215,7 +214,6 @@ mod tests {
     //! spec can reach validation or persistence.
 
     use super::{TriggerActivation, TriggerDuration, TriggerSpec};
-    use crate::envelope::{CardKind, Spec};
 
     /// Decode the schedule activation and its optional description.
     ///
@@ -265,28 +263,6 @@ mod tests {
         }))
         .expect_err("a misspelled sibling key is refused");
         assert!(error.to_string().contains("threshhold"), "{error}");
-    }
-
-    /// Refuse the same unknown key when the activation arrives as a Trigger Card spec.
-    ///
-    /// Inline `runs_on` mappings and referenced Trigger Card bodies are the
-    /// same wire shape, so both authoring forms must refuse identically.
-    ///
-    /// # Panics
-    /// Panics when the unknown sibling key is accepted through the Trigger Card
-    /// spec form, or when the refusal does not name it.
-    #[test]
-    fn trigger_card_spec_rejects_unknown_fields() {
-        let error = Spec::from_kind_and_value(
-            &CardKind::Trigger,
-            serde_json::json!({
-                "kind": "schedule",
-                "cron": "0 * * * *",
-                "api_token": "sk-live-not-a-real-token",
-            }),
-        )
-        .expect_err("a Trigger Card spec refuses the same unknown key");
-        assert!(error.to_string().contains("api_token"), "{error}");
     }
 
     /// Decode a group-end activation with its one duration, read back

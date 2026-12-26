@@ -31,12 +31,15 @@ use wyrd_server_http::middleware::authenticate::{
     private_responses, require_authenticated, require_bifrost_authenticated,
     require_otlp_authenticated, require_tenant_authenticated, require_tenant_route,
 };
+use wyrd_server_http::middleware::seat_limit::require_seats;
 use wyrd_server_platform::{
     admin_router, auth_router, identity_router, operator_connections_router,
     permissions_catalog_router, platform_auth_router, platform_console_router,
-    platform_credentials_router, platform_identity_router, platform_login_router, platform_router,
-    platform_social_router, platform_stored_secrets_router, platform_telemetry_router,
-    platform_tenant_policy_router, principals_router, tenant_policy_router,
+    platform_credentials_router, platform_deletion_router, platform_identity_router,
+    platform_login_router, platform_reservations_router, platform_router, platform_social_router,
+    platform_stored_secrets_router, platform_telemetry_router, platform_tenant_policy_router,
+    principals_router, subscription_notice_router, subscription_router, tenant_policy_router,
+    workspace_deletion_router,
 };
 use wyrd_server_registry::{cards_router, experiments_router, storage_router};
 use wyrd_server_verification::verification_router;
@@ -72,12 +75,21 @@ pub fn build_router(state: AppState) -> Router {
     //
     // Both product groups are mounted under `/v1/tenants/{tenantKey}`, and
     // inside each group's authentication layer `require_tenant_route` refuses
-    // a key that is not the verified caller's own tenant before any handler.
+    // a key that is not the verified caller's own tenant before any handler,
+    // then `require_seats` refuses a normal write of a workspace over its
+    // plan's seats or unpaid, and a closed one's members.
     let auth = AuthHandles::from_ref(&state);
     let tenant_route = || middleware::from_fn_with_state(auth.clone(), require_tenant_route);
+    let seats = || {
+        middleware::from_fn_with_state(
+            (auth.clone(), Arc::clone(&state.tenant_policies)),
+            require_seats,
+        )
+    };
     let bifrost_group: OpenApiRouter<()> = OpenApiRouter::new()
         .merge(bifrost_router(state.analytics().clone()))
         .merge(query_router(state.analytics().clone()))
+        .layer(seats())
         .layer(tenant_route())
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -97,6 +109,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(admin_router(state.platform_state().clone()))
         .merge(identity_router(state.platform_state().clone()))
         .merge(tenant_policy_router(state.platform_state().clone()))
+        .merge(subscription_router(state.platform_state().clone()))
+        .merge(workspace_deletion_router(state.platform_state().clone()))
         .merge(storage_router(state.registry().clone()))
         .merge(cards_router(state.registry().clone()))
         .merge(experiments_router(state.registry().clone()))
@@ -108,6 +122,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(gateway_router(state.gateway_state().clone()))
         .merge(github_router(state.github_state().clone()))
         .merge(verification_router(state.verification_state().clone()))
+        .layer(seats())
         .layer(tenant_route())
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -118,6 +133,7 @@ pub fn build_router(state: AppState) -> Router {
     // authenticate the tenant caller exactly as the product routes do, and the
     // caller's verified tenant, not a path key, selects the connection.
     let github_setup_group: OpenApiRouter<()> = github_setup_router(state.github_state().clone())
+        .layer(seats())
         .layer(middleware::from_fn_with_state(
             auth.clone(),
             require_tenant_authenticated,
@@ -147,8 +163,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .collect();
     // GitHub's webhook authenticates by its delivery signature, verified by
-    // the handler before anything is read or routed. It and OTLP are protocol
-    // surfaces, so they stay outside the tenant mount.
+    // the handler before anything is read or routed; a configured billing
+    // authority's notices do the same. They and OTLP are protocol surfaces, so
+    // they stay outside the tenant mount.
     let v1_group: OpenApiRouter<()> = OpenApiRouter::new()
         .fallback(v1_not_found)
         .with_state(state.clone())
@@ -159,6 +176,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(github_setup_group)
         .merge(shared_access_group)
         .merge(github_webhook_router(state.github_state().clone()))
+        .merge(subscription_notice_router(state.platform_state().clone()))
         .merge(otlp_group);
 
     // One MCP endpoint on the one public listener. It sits inside the same
@@ -194,7 +212,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(platform_login_router(platform.clone()))
         .merge(platform_console_router(platform.clone()))
         .merge(platform_router(platform.clone()))
+        .merge(platform_reservations_router(platform.clone()))
         .merge(platform_tenant_policy_router(platform.clone()))
+        .merge(platform_deletion_router(platform.clone()))
         .merge(platform_identity_router(platform.clone()))
         .merge(platform_social_router(platform.clone()))
         .merge(platform_credentials_router(platform.clone()))

@@ -14,6 +14,7 @@ pub mod auth;
 pub mod cards;
 /// Code-review pipeline cache metadata: snapshot pointers, snapshot records and contexts.
 pub mod code_review_cache;
+pub mod destinations;
 pub mod drift_baselines;
 /// Experiment tracking Run registration in `wyrd.experiment_runs`.
 pub mod experiment_runs;
@@ -29,6 +30,8 @@ pub mod rum;
 /// Tenant-scoped investigation short links in `wyrd.short_links`.
 pub mod short_links;
 pub mod storage;
+/// Subscription changes reserved for and settled from a billing authority.
+pub mod subscriptions;
 /// Tenant resource policy revisions, refresh scheduling and pricing revisions.
 pub mod tenant_policies;
 pub mod verification;
@@ -36,3 +39,4 @@ pub mod verification;
 pub mod verification_feedback;
 pub mod verification_target;
 pub mod verifier_executions;
+pub mod workspace_deletions;

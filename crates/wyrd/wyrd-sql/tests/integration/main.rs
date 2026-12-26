@@ -27,8 +27,12 @@ mod pg_operator_connections;
 mod pg_platform_identity;
 mod pg_platform_social;
 mod pg_query_compile;
+/// Storage history proof: server watermarks, gaps, fenced publication and isolation.
+mod pg_storage_coverage;
 /// Cross-tenant stored-secret maintenance slots.
 mod pg_stored_secrets;
+/// Subscription operations: who settles one and what it grants.
+mod pg_subscriptions;
 /// Tenant resource policy lifecycle, refresh claims, member limit and pricing.
 mod pg_tenant_policies;
 mod pg_tenant_slug;
@@ -36,3 +40,5 @@ mod pg_verification_bindings;
 /// Per-author finding feedback revisions, paging and tenant isolation.
 mod pg_verification_feedback;
 mod pg_verifier_executions;
+/// Workspace deletion: recovery, holds, removal and reapplied decisions.
+mod pg_workspace_deletions;

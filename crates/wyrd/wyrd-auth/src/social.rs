@@ -893,11 +893,15 @@ impl BrowserSessions {
     ) -> Result<BegunBrowserLogin, WyrdError> {
         let invitation = invitation.map(code_hash).transpose()?;
         let postgres = self.connections.postgres();
-        let tenant = postgres
-            .resolve_tenant_slug(tenant_route_key)
-            .await
-            .map_err(store_error)?
-            .ok_or_else(login_unavailable)?;
+        // Only an enrollment may name a tenant still reserved for its first
+        // administrator.
+        let tenant = if invitation.is_some() {
+            postgres.resolve_enrollment_slug(tenant_route_key).await
+        } else {
+            postgres.resolve_tenant_slug(tenant_route_key).await
+        }
+        .map_err(store_error)?
+        .ok_or_else(login_unavailable)?;
         let row = social_provider(&social.operator, provider.as_str())
             .await
             .map_err(store_error)?
@@ -1079,7 +1083,7 @@ impl BrowserSessions {
             .map_err(store_error)?;
         let verified = self
             .issuer
-            .verify(&mut conn, user_id, TenantGrant::OidcLogin)
+            .verify_sign_in(&mut conn, user_id, TenantGrant::OidcLogin)
             .await?;
         let created = create_session(
             &mut conn,
@@ -2370,7 +2374,10 @@ impl BrowserSessions {
                 ));
             }
         };
-        let verified = self.issuer.verify(&mut conn, user_id, grant).await?;
+        let verified = self
+            .issuer
+            .verify_sign_in(&mut conn, user_id, grant)
+            .await?;
         let created = create_session(&mut conn, verified, authority).await?;
         conn.commit().await.map_err(store_error)?;
         self.stage_login(&created.session, request_id);

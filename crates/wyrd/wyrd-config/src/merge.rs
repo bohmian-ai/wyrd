@@ -323,7 +323,7 @@ mod merge_tests {
         cfg.defaults.labels.insert(lk("team"), lv("platform"));
         let mut ko = crate::KindOverride::default();
         ko.labels.insert(lk("team"), lv("governance"));
-        cfg.kind_overrides.insert(CardKind::Policy, ko);
+        cfg.kind_overrides.insert(CardKind::Prompt, ko);
 
         let mut meta = fresh_meta("card");
         apply_defaults(&mut meta, &CardKind::Model, &cfg);

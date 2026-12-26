@@ -141,6 +141,21 @@ impl VerificationState {
             .await
     }
 
+    /// Decide [`Self::admit`], with a definitive refusal as the inner error.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when policy cannot be read, so nothing was
+    /// decided and the work should be retried.
+    pub async fn decide(
+        &self,
+        tenant: DataTenantId,
+        resources: &[BudgetedResource],
+    ) -> Result<Result<(), WyrdError>, WyrdError> {
+        self.tenant_policies
+            .decide(self.postgres.operator_pool().as_ref(), tenant, resources)
+            .await
+    }
+
     /// Take back the inner owner graph of an unshared test state.
     ///
     /// # Panics
@@ -191,6 +206,7 @@ pub(crate) mod test_support {
 
     use super::{VerificationState, VerificationStateInner};
     use crate::external_mcp::ExternalMcp;
+    use crate::operators::{OperatorDelivery, ProviderEndpoints};
     use crate::runtime::{RuntimeLimits, Verification};
 
     /// Process-lifetime fixture database, catalog and storage shared by this
@@ -417,6 +433,10 @@ pub(crate) mod test_support {
             Arc::clone(bifrost.scribe_outbox()),
             None,
             RuntimeLimits::default().execution_timeout,
+            OperatorDelivery::new(
+                DeploymentProfile::Development.screened_http(),
+                ProviderEndpoints::default(),
+            ),
         ));
         let external_mcp = Arc::new(ExternalMcp::new(
             Arc::clone(&postgres),

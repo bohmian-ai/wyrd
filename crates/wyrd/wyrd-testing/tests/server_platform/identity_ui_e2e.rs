@@ -3,8 +3,9 @@
 //! Owns [`run_ui_vitest`], the single crate-visible Vitest invocation owner
 //! shared across browser journey tests, together with real-server fixtures for
 //! Account (`board_ui_journey`), onboarding (`onboarding_ui_journey`),
+//! the platform console (`platform_ui_journey`),
 //! multi-replica SSO (`production_ui_journey`), direct container identity
-//! (`production_ui_container_journey`), and direct Rust usage verification
+//! (`production_ui_container_journey`), and the Settings usage report
 //! (`usage_ui_journey`). Zero Node BFF or bundled NGINX is started.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,8 +16,20 @@ use std::time::Duration;
 
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
+use wyrd_auth_oidc::{ClientAuth, IssuerConfigResolver as _, TrustedIssuer};
+use wyrd_kms::{SecretContext, SecretPurpose, SecretScope};
+use wyrd_server_verification::operators::ProviderEndpoints;
+use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::AccountingPeriod;
+use wyrd_spec::subscription::DelinquencyStage;
+use wyrd_sql::queries::gateway::gateway_credential_secret;
+use wyrd_sql::queries::operator_connections::{get_connection, list_connections};
+use wyrd_testing::billing::BillingSimulator;
 use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
+
+use crate::platform_admin_e2e::tenant_policy::subscription::cycles::billed_workspace;
+use crate::platform_admin_e2e::tenant_policy::subscription::nonpayment::unpaid_workspace;
 
 /// Keycloak realm issuer the lane's compose service serves.
 fn keycloak_issuer() -> String {
@@ -50,8 +63,26 @@ const SWITCH_SECOND_TENANT: &str = "ui-switch-second";
 /// Switch tenant on the same Keycloak issuer and client as
 /// [`SWITCH_KEYCLOAK_TENANT`], for same-issuer cross-tenant refusal.
 const SWITCH_PEER_TENANT: &str = "ui-switch-peer";
+/// Tenant whose Active Keycloak connection is replaced by the second realm.
+const REPLACEMENT_TENANT: &str = "ui-replacement";
+/// Tenant holding a secret with every owner, changed only by [`SECRETS_CASE`].
+const SECRETS_TENANT: &str = "board-secrets";
+/// The Chromium case whose changes [`SecretsWorkspace::verify`] checks at rest.
+const SECRETS_CASE: &str =
+    "Each owner replaces or renews its own stored secret and keeps its settings";
+/// The Chromium case whose sends [`verify_notifications`] checks at the provider.
+const NOTIFICATIONS_CASE: &str =
+    "Notifications manages destinations and tests exactly the target it names";
+/// The Chromium case whose exact-grant sends [`verify_notifications`] checks.
+const NOTIFICATION_GRANTS_CASE: &str =
+    "Notifications tests need exactly their own grants, with or without reading destinations";
+/// The Chromium case whose retries `BoardDeliveries::verify_retry` checks.
+const DELIVERY_RETRY_CASE: &str =
+    "Deliveries retry the target they froze and stop at a disabled destination";
 /// The password of each board/account tenant's local User, `<service>-human`.
 const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
+/// The password of the usage workspace's local Users.
+const USAGE_PASSWORD: &str = "usage journey human password 2026";
 /// The client-address header trusted ingress supplies.
 const CLIENT_ADDRESS_HEADER: &str = "x-real-ip";
 
@@ -67,12 +98,24 @@ const ACCOUNT_CORE_CASES: &[&str] = &[
     "Invitations and direct admin reset codes enforce acceptance, revocation, single use, and no auto-login",
     "Account pages 51 active personal credentials across the 50-row boundary without rediscovery or unrelated counts",
     "Rust deep link, ambiguous cookies, foreign origin mutation, workspace switch, and sign-out enforce embedded host isolation",
+    "Data expiration sets and clears one table rule with one request each and rereads nothing",
+    "Secrets adds, replaces, renews and revokes a provider key without ever showing its value",
+    NOTIFICATIONS_CASE,
+    NOTIFICATION_GRANTS_CASE,
+    "Notifications reads one page however many destinations it holds",
+    "Settings security studies hold at 1280, 1440, and 390 in both themes",
+    "A viewer reads People on the next request after an administrator grants a scoped role",
+    "Service accounts are created with or without one scoped role and refresh their counts once",
+    "Role pickers reach roles past the first page of 50",
+    "Access studies hold at 1280, 1440, and 390 in both themes",
 ];
 
 /// Provider-dependent Account cases run under `test:identity:ui`.
 const ACCOUNT_PROVIDER_CASES: &[&str] = &[
     "Mail-backed verified signup, browser-bound discovery, recovery email, and mailed password reset work end-to-end",
     "Provider login verifies advertised order, mandatory SSO, real completion redirect, and sibling broadcast",
+    "Settings security reads fail, retry and recover one at a time",
+    SECRETS_CASE,
 ];
 
 /// Embedded SPA investigation workbench cases (`tests/board.integration.test.ts`).
@@ -111,6 +154,29 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Metrics lifecycle cross-tab logout and Back",
     "Investigation transport retries and cancellation",
     "Verify budgets independent support and probe sensitivity",
+    "Getting started published files and return",
+    "Getting started holds the approved study and works by keyboard",
+    "Registry exact Card links and version bindings",
+    "Registry edits one binding and keeps its sibling and prior version",
+    "Registry file previews and downloads",
+    "Registry Service charts and scoped Verify",
+    "Gateway overview frozen window and independent sections",
+    "Gateway controls independent drafts and principal budgets",
+    "Gateway controls two waves, exact amounts and newer edits",
+    "Gateway capture records exactly the chosen content of later calls",
+    "Gateway pages at every width and theme",
+    "Gateway deployments and negotiated prices",
+    "Repositories connect through GitHub to a declared Card",
+    "Reviews page the latest and a pinned set of Verifiers",
+    "Reviews open a pinned report and return to the latest",
+    "Reviews keep completed reports, feedback and Verify in agreement",
+    "Reviews open from Verify and an execution at the admitting set",
+    "Reviews deny a Repository outside the reader's scope",
+    "Reviews follow a newer review under another policy version",
+    "Deliveries page outcomes, keep tests apart and hide unreadable rows",
+    DELIVERY_RETRY_CASE,
+    "Settings Overview matches the pages that own its figures",
+    "Settings Overview reads once and refuses each section alone",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.
@@ -120,10 +186,16 @@ pub(crate) enum ActiveUiSuite {
     Account,
     /// Embedded investigation workbench journeys (`tests/board.integration.test.ts`).
     Board,
+    /// Recorded Run journeys (`tests/experiment.integration.test.ts`).
+    Experiment,
     /// Mailpit and Google/Turnstile onboarding journeys (`tests/onboarding.integration.test.ts`).
     Onboarding,
+    /// Platform console journeys (`tests/platform.integration.test.ts`).
+    Platform,
     /// Multi-replica Rust SSO and credential journeys (`tests/production-auth.integration.test.ts`).
     ProductionAuth,
+    /// Settings usage report journeys (`tests/usage.integration.test.ts`).
+    Usage,
 }
 
 impl ActiveUiSuite {
@@ -132,8 +204,11 @@ impl ActiveUiSuite {
         match self {
             Self::Account => "tests/account.integration.test.ts",
             Self::Board => "tests/board.integration.test.ts",
+            Self::Experiment => "tests/experiment.integration.test.ts",
             Self::Onboarding => "tests/onboarding.integration.test.ts",
+            Self::Platform => "tests/platform.integration.test.ts",
             Self::ProductionAuth => "tests/production-auth.integration.test.ts",
+            Self::Usage => "tests/usage.integration.test.ts",
         }
     }
 
@@ -141,8 +216,11 @@ impl ActiveUiSuite {
     pub(crate) const fn fixture_env(self) -> &'static str {
         match self {
             Self::Account | Self::Board => "WYRD_UI_BOARD",
+            Self::Experiment => "WYRD_UI_EXPERIMENT",
             Self::Onboarding => "WYRD_UI_ONBOARDING",
+            Self::Platform => "WYRD_UI_PLATFORM",
             Self::ProductionAuth => "WYRD_UI_JOURNEY",
+            Self::Usage => "WYRD_UI_USAGE",
         }
     }
 }
@@ -236,12 +314,19 @@ pub(crate) struct UiVitestRequest<'a> {
 ///
 /// # Panics
 /// Panics when no port can be bound.
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
+    free_addr().port()
+}
+
+/// An unused loopback address.
+///
+/// # Panics
+/// Panics when no port can be bound.
+pub(crate) fn free_addr() -> std::net::SocketAddr {
     TcpListener::bind("127.0.0.1:0")
         .expect("loopback port binds")
         .local_addr()
         .expect("bound port has an address")
-        .port()
 }
 
 /// The UI directory.
@@ -255,6 +340,29 @@ const PRODUCTION_AUTH_CASES: &[&str] = &[
     "OIDC-off credential UI",
     "production multi-provider tenant switch",
     "production SSO account settings",
+    "production provider replacement settings",
+    "production required company SSO settings",
+    "A failed policy reread holds back ending company sign-in until it recovers",
+];
+
+/// Active platform console Chromium cases in `tests/platform.integration.test.ts`.
+const PLATFORM_CASES: &[&str] = &[
+    "a platform operator signs in to the console and navigates it by route data",
+    "a password administrator confirms the pending change or keeps the draft",
+    "a platform SSO administrator confirms only as themselves and only while the change is pending",
+    "a platform session that ended hides the console, whatever finds out",
+    "Back restores a live platform console and never one whose session ended elsewhere",
+    "a platform read that keeps failing offers a retry",
+    "an operator hands over, replaces, mails and resends a first administrator's invitation",
+    "platform directories page, filter and administer from one bounded read",
+    "a platform operator raises a workspace's limit without resetting its use",
+    "a shared provider is offered only after its exact revision is tested and turned on",
+    "configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view",
+    "unconfigured telemetry: the page says so and reads nothing more",
+    "a refused telemetry status reads nothing further until access returns",
+    "a visible page refreshes metrics alone, never twice at once and never while hidden",
+    "an operational trace opens and returns with no customer data in any answer or view",
+    "platform pages fit the approved studies in both themes and at every width",
 ];
 
 /// Active onboarding Chromium cases in `tests/onboarding.integration.test.ts`.
@@ -271,6 +379,75 @@ const ONBOARDING_CASES: &[&str] = &[
     "a Google proof without a verified email confirms one by mail and creates the same attempt",
     "a configured challenge refuses a failed token, and the fresh token creates one workspace",
 ];
+
+/// Active usage Chromium cases that read a working deployment.
+const USAGE_AVAILABLE_CASES: &[&str] = &[
+    "available: a usage-only member reads, switches and exports exact usage for each month",
+    "available: a viewer without usage:read sees a refusal, never zero",
+    "available: bytes past 2^53 stay exact in the totals, the table and the export",
+    "available: an administrator of a deployment that sells nothing is offered nothing",
+];
+
+/// Active usage Chromium cases that free storage before it is measured again.
+const USAGE_CLEANUP_CASES: &[&str] = &[
+    "cleanup: a confirmed and an interrupted deletion free Files while capacity waits to be measured",
+    "cleanup: a usage-only member is refused the listing",
+];
+
+/// Active usage Chromium cases that follow the freed storage's measurement.
+const USAGE_MEASURED_CASES: &[&str] =
+    &["measured: capacity falls by the deleted Files once measured, and nothing is pending"];
+
+/// Active usage Chromium cases that read a deployment selling the fixture plans.
+const USAGE_HOSTED_CASES: &[&str] = &[
+    "hosted: an administrator buys, upgrades and cancels a plan through the simulated checkout",
+    "hosted: a renewed workspace over its seats sees what it paid, what it owes and what to do",
+    "hosted: a change another administrator started is shown without its payment",
+];
+
+/// The usage-suite Chromium case that schedules a deletion and undoes it.
+const DELETION_CASES: &[&str] =
+    &["deleting: an administrator verifies, schedules and undoes a workspace's deletion"];
+
+/// The usage-suite Chromium case that finds a deletion's recovery over.
+const DELETION_ENDED_CASES: &[&str] =
+    &["ended: nobody restores a workspace whose recovery is over"];
+
+/// Active usage Chromium cases over one unpaid renewal, each at its own stage.
+const USAGE_RECOVERY_CASES: &[&str] = &[
+    "recovery due: a failed renewal says what is owed by when, and an unavailable portal changes nothing",
+    "recovery restricted: coming back from the portal proves nothing and a confirmed payment restores access",
+    "recovery closed: an administrator still reads usage and can only start a new subscription",
+    "recovery review: an ended recovery offers nothing and says nothing was erased",
+];
+
+/// The platform operator's view of that workspace once it awaits review.
+const USAGE_REFERRAL_CASES: &[&str] =
+    &["recovery referral: the operator sees which workspace awaits review and since when"];
+
+/// Active usage Chromium cases that read a deployment without accounting.
+const USAGE_UNAVAILABLE_CASES: &[&str] =
+    &["unavailable: unreadable accounting is a problem, never zero"];
+
+/// Every case of the Identity family, which one `WYRD_UI_FILTER` selects from.
+fn identity_family() -> Vec<&'static str> {
+    [
+        PRODUCTION_AUTH_CASES,
+        ONBOARDING_CASES,
+        PLATFORM_CASES,
+        ACCOUNT_PROVIDER_CASES,
+        USAGE_AVAILABLE_CASES,
+        USAGE_CLEANUP_CASES,
+        USAGE_MEASURED_CASES,
+        USAGE_UNAVAILABLE_CASES,
+        USAGE_HOSTED_CASES,
+        DELETION_CASES,
+        DELETION_ENDED_CASES,
+        USAGE_RECOVERY_CASES,
+        USAGE_REFERRAL_CASES,
+    ]
+    .concat()
+}
 
 /// Resolve a family-scoped regex `filter` against the full `family_cases`
 /// inventory and return the exact subset of `suite_cases` that must pass in
@@ -925,11 +1102,20 @@ async fn production_ui_journey() {
         DEX_ALICE,
     )
     .await;
-    sso_tenant(
+    let peer_owner_key = sso_tenant(
         &srv,
         &server,
         &host,
         SWITCH_PEER_TENANT,
+        keycloak_connection(),
+        KEYCLOAK_ALICE,
+    )
+    .await;
+    let replacement_owner_key = sso_tenant(
+        &srv,
+        &server,
+        &host,
+        REPLACEMENT_TENANT,
         keycloak_connection(),
         KEYCLOAK_ALICE,
     )
@@ -950,6 +1136,9 @@ async fn production_ui_journey() {
             "second": SWITCH_SECOND_TENANT,
             "peer": SWITCH_PEER_TENANT,
         },
+        "peerOwnerKey": peer_owner_key,
+        "replacementTenant": REPLACEMENT_TENANT,
+        "replacementOwnerKey": replacement_owner_key,
         "users": {
             "admin": { "username": "alice", "password": "alice-password" },
             "reader": { "username": "bob", "password": "wyrd-test" },
@@ -959,10 +1148,7 @@ async fn production_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let mut identity_family = Vec::new();
-    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
-    identity_family.extend_from_slice(ONBOARDING_CASES);
-    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let identity_family = identity_family();
     let selected =
         resolve_family_selection(&identity_family, PRODUCTION_AUTH_CASES, filter.as_deref())
             .expect("production UI case selection is valid");
@@ -1023,18 +1209,162 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
         .to_owned()
 }
 
-/// Direct Rust Usage report journey preserving exact accounting, RBAC refusal,
-/// tenant isolation, and outage semantics until TASK-009 restores Chromium.
+/// Runs the `cases` of the usage suite that `WYRD_UI_FILTER` selects against
+/// `origin`, or none when it selects only another suite's. Returns whether any
+/// ran.
+///
+/// # Errors
+/// Returns the launcher's diagnostic when a selected case does not pass.
 ///
 /// # Panics
-/// Panics when seeding, accounting projection, or usage read assertions fail.
+/// Panics when the filter is invalid or matches no Identity case.
+async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<bool, String> {
+    run_usage_cases_as(origin, cases, None).await
+}
+
+/// [`run_usage_cases`], handing the browser `cookie`: an administrator's
+/// session of `ui-usage-other` that signed in too long ago to delete it.
+///
+/// # Errors
+/// As [`run_usage_cases`].
+///
+/// # Panics
+/// As [`run_usage_cases`].
+async fn run_usage_cases_as(
+    origin: &str,
+    cases: &[&str],
+    cookie: Option<&str>,
+) -> Result<bool, String> {
+    let filter = std::env::var("WYRD_UI_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let selected = resolve_family_selection(&identity_family(), cases, filter.as_deref())
+        .expect("usage UI case selection is valid");
+    if selected.is_empty() {
+        return Ok(false);
+    }
+    let member = |username: &str| json!({ "username": username, "password": USAGE_PASSWORD });
+    let exact = exact_case_filter(&selected);
+    run_ui_vitest(UiVitestRequest {
+        suite: ActiveUiSuite::Usage,
+        verify_origins: &[origin],
+        fixture: json!({
+            "origin": origin,
+            "tenant": "ui-usage",
+            "otherTenant": "ui-usage-other",
+            "reader": member("ui-usage-reader-human"),
+            "viewer": member("ui-usage-viewer-human"),
+            "admin": member("ui-usage-admin-human"),
+            "largeTenant": "ui-usage-large",
+            "largeReader": member("ui-usage-large-human"),
+            "storageTenant": "ui-usage-storage",
+            "storageAdmin": member("ui-usage-storage-human"),
+            "billedTenant": "test-tenant-1",
+            "staleCookie": cookie,
+            "operator": member("ui-usage-operator"),
+        }),
+        filter: Some(&exact),
+        required_cases: &selected,
+    })
+    .await
+    .map(|_| true)
+}
+
+/// Seeds the `ui-usage-storage` workspace: a member who may read usage and
+/// Cards and delete Files, one registered Prompt, and measured standalone
+/// Files of 1, 1 and 8 GiB.
+///
+/// # Panics
+/// Panics when seeding, storing or measuring fails.
+async fn seed_storage_tenant(srv: &WyrdTestServer, server: &str) {
+    use wyrd_spec::auth::Sha256Hex;
+    use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+
+    let slug = "ui-usage-storage";
+    let tenant = srv.seed_tenant(slug).await.expect("tenant seeds");
+    let admin = srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-storage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let key = admin.api_key().expect("admin key").expose_secret();
+    let token = access_token(server, key).await;
+    call(
+        server,
+        server.trim_start_matches("http://"),
+        &token,
+        reqwest::Method::PUT,
+        &format!("/v1/tenants/{slug}/access/roles/storage_cleaner"),
+        json!({ "operations": [
+            { "resource": "usage", "action": "read" },
+            { "resource": "cards", "action": "read" },
+            { "resource": "storage", "action": "delete" },
+        ] }),
+    )
+    .await;
+    post(
+        server,
+        &token,
+        &format!("/v1/tenants/{slug}/principals/users"),
+        json!({
+            "username": "ui-usage-storage-human",
+            "password": USAGE_PASSWORD,
+            "assignments": [{ "role": "storage_cleaner", "scope": "all" }],
+        }),
+    )
+    .await;
+    post(
+        server,
+        &token,
+        &format!("/v1/tenants/{slug}/cards"),
+        json!({ "submissions": [{
+            "apiVersion": "wyrd/v1", "kind": "Prompt",
+            "metadata": { "name": "storage-prompt", "version": "1.0.0" },
+            "spec": {
+                "provider": "openai", "model": "gpt-test",
+                "messages": [{ "role": "user", "content": "Answer." }]
+            },
+            "artifacts": []
+        }] }),
+    )
+    .await;
+    let root = srv.local_storage_root().expect("local storage");
+    for (content, gib) in [(b"first", 1), (b"other", 1), (b"large", 8_u64)] {
+        let size = gib * 1024 * 1024 * 1024;
+        let path = wyrd_storage::tenant_path::evidence(
+            tenant,
+            &Sha256Hex::digest(content),
+            &UploadId::from_uuid(uuid::Uuid::now_v7()),
+        );
+        let full = root.join(&path.full);
+        std::fs::create_dir_all(full.parent().expect("a parent")).expect("directory creates");
+        std::fs::File::create(&full)
+            .and_then(|file| file.set_len(size))
+            .expect("the sparse File writes");
+        srv.record_object_for_test(&path, ObjectState::Completed, size, ObjectDetail::default())
+            .await
+            .expect("the File records");
+    }
+}
+
+/// The usage report over HTTP and in Chromium: exact accounting of rows the
+/// SDK wrote, refusal without `usage:read`, tenant isolation, Files freed
+/// before and after capacity is measured again, and an outage that never reads
+/// as zero. A second deployment sells plans through the billing simulator, and
+/// charges its one purchase once.
+///
+/// # Panics
+/// Panics when seeding, accounting projection, a usage read, a purchase, or a
+/// browser case fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "exercises real Bifrost usage accounting against Postgres"]
 async fn usage_ui_journey() {
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
     use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
     use wyrd_client::{Bifrost, WyrdClient};
+    use wyrd_server_outbox::usage::ScribeUsageEmitter;
+    use wyrd_spec::usage::UsageSource;
 
     let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -1047,9 +1377,15 @@ async fn usage_ui_journey() {
         .expect("server starts");
     let server = srv.base_url().expect("bound server has a URL").to_owned();
     let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
-    srv.seed_tenant("ui-usage-other")
+    let other = srv
+        .seed_tenant("ui-usage-other")
         .await
         .expect("tenant seeds");
+    let other_admin = srv
+        .bootstrap_service_in_tenant(other, "ui-usage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let other_key = other_admin.api_key().expect("admin key").expose_secret();
     let admin_key = srv
         .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
         .await
@@ -1058,31 +1394,48 @@ async fn usage_ui_journey() {
         .expect("admin key")
         .expose_secret()
         .to_owned();
-    let token = access_token(&server, &admin_key).await;
     let host = http_addr.to_string();
-    call(
-        &server,
-        &host,
-        &token,
-        reqwest::Method::PUT,
-        "/v1/tenants/ui-usage/access/roles/usage_reader",
-        json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
-    )
-    .await;
-    let usage_password = "usage journey human password 2026";
-    for (username, role) in [
-        ("ui-usage-viewer-human", "viewer"),
-        ("ui-usage-reader-human", "usage_reader"),
+    let large = srv
+        .seed_tenant("ui-usage-large")
+        .await
+        .expect("tenant seeds");
+    let large_admin = srv
+        .bootstrap_service_in_tenant(large, "ui-usage-large-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let large_key = large_admin.api_key().expect("admin key").expose_secret();
+    let tokens = [
+        ("ui-usage", access_token(&server, &admin_key).await),
+        ("ui-usage-large", access_token(&server, large_key).await),
+        ("ui-usage-other", access_token(&server, other_key).await),
+    ];
+    for (key, token) in &tokens {
+        call(
+            &server,
+            &host,
+            token,
+            reqwest::Method::PUT,
+            &format!("/v1/tenants/{key}/access/roles/usage_reader"),
+            json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
+        )
+        .await;
+    }
+    for ((key, token), username, role) in [
+        (&tokens[0], "ui-usage-viewer-human", "viewer"),
+        (&tokens[0], "ui-usage-admin-human", "admin"),
+        (&tokens[0], "ui-usage-reader-human", "usage_reader"),
+        (&tokens[1], "ui-usage-large-human", "usage_reader"),
+        (&tokens[2], "ui-usage-admin-human", "admin"),
     ] {
         call(
             &server,
             &host,
-            &token,
+            token,
             reqwest::Method::POST,
-            "/v1/tenants/ui-usage/principals/users",
+            &format!("/v1/tenants/{key}/principals/users"),
             json!({
                 "username": username,
-                "password": usage_password,
+                "password": USAGE_PASSWORD,
                 "assignments": [{ "role": role, "scope": "all" }],
             }),
         )
@@ -1131,6 +1484,54 @@ async fn usage_ui_journey() {
             .expect("row inserts");
     }
     labels.shutdown().await.expect("writer drains");
+    let pricing = serde_json::from_value(json!({
+        "schema_version": "1",
+        "spec": {
+            "currency": "USD",
+            "base_fee": "12.5",
+            "bifrost_ingress": {
+                "included_bytes": 0,
+                "overage": { "amount": "0.25", "per_bytes": 1_073_741_824_u64 },
+            },
+            "object_storage": { "included_gib_month": "0", "overage_per_gib_month": "0.023" },
+        },
+    }))
+    .expect("the pricing decodes");
+    let operator = srv.operator_pool();
+    let mut conn = operator
+        .begin_platform_audited()
+        .await
+        .expect("an operator connection opens");
+    wyrd_sql::queries::tenant_policies::put_usage_pricing(&mut conn, tenant, &pricing)
+        .await
+        .expect("the operator schedules pricing");
+    conn.commit().await.expect("the pricing commits");
+    srv.backdate_usage_pricing_for_test(tenant, 1)
+        .await
+        .expect("the pricing takes effect");
+    // The first count a double rounds, beside a second source to sum with it.
+    let entry = |source, bytes| UsageEntry {
+        accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+        source,
+        bytes,
+        rows: 1,
+        objects: 0,
+    };
+    ScribeUsageEmitter::new(std::sync::Arc::clone(srv.state().bifrost.scribe_outbox()))
+        .emit(
+            large,
+            uuid::Uuid::now_v7(),
+            &UsageSummary {
+                meter_version: wyrd_spec::usage::USAGE_METER_VERSION,
+                entries: vec![
+                    entry(UsageSource::Traces, 2),
+                    entry(UsageSource::CustomData, 9_007_199_254_740_993),
+                ],
+            },
+        )
+        .await
+        .expect("large usage is recorded");
+    seed_storage_tenant(&srv, &server).await;
     srv.project_usage().await.expect("usage is recorded");
 
     let http = reqwest::Client::new();
@@ -1140,7 +1541,7 @@ async fn usage_ui_journey() {
         &origin,
         "ui-usage",
         "ui-usage-reader-human",
-        usage_password,
+        USAGE_PASSWORD,
     )
     .await
     .expect("usage_reader signs in");
@@ -1153,7 +1554,7 @@ async fn usage_ui_journey() {
         &origin,
         "ui-usage",
         "ui-usage-viewer-human",
-        usage_password,
+        USAGE_PASSWORD,
     )
     .await
     .expect("viewer signs in");
@@ -1214,6 +1615,11 @@ async fn usage_ui_journey() {
         .expect("cross-tenant usage reads");
     assert_eq!(cross.status(), reqwest::StatusCode::UNAUTHORIZED);
 
+    let available = run_usage_cases(&origin, USAGE_AVAILABLE_CASES).await;
+    let cleanup = run_usage_cases(&origin, USAGE_CLEANUP_CASES).await;
+    srv.project_usage().await.expect("storage is measured");
+    let measured = run_usage_cases(&origin, USAGE_MEASURED_CASES).await;
+
     // 4. Unreadable accounting surfaces unavailable problem (5xx), never zero.
     sqlx::query("DELETE FROM vala.usage_accounting")
         .execute(srv.operator_pool().pool())
@@ -1232,7 +1638,209 @@ async fn usage_ui_journey() {
         unavailable.status()
     );
 
+    let unavailable = run_usage_cases(&origin, USAGE_UNAVAILABLE_CASES).await;
+
     srv.shutdown().await.expect("server shuts down");
+    available.expect("usage UI journey passes");
+    cleanup.expect("storage cleanup UI journey passes");
+    measured.expect("measured storage UI journey passes");
+    unavailable.expect("unavailable usage UI journey passes");
+    hosted_usage_cases().await;
+}
+
+/// Run the hosted usage cases against a fresh deployment whose billing
+/// authority is a [`BillingSimulator`], then check what it charged.
+///
+/// # Panics
+/// Panics when seeding or a browser case fails, or when the purchase or
+/// the upgrade was not charged exactly once.
+async fn hosted_usage_cases() {
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let origin = format!("http://{http_addr}");
+    let simulator = BillingSimulator::start().expect("the billing simulator starts");
+    simulator.send_notices_to(Some(&origin));
+    let journal = tempfile::tempdir().expect("journal directory");
+    let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
+        .with_public_url_for_test(&origin)
+        .with_billing_for_test(&simulator)
+        .with_deletion_journal_for_test(journal.path(), 35)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let mut tenants = vec![srv.data_tenant_id()];
+    let slugs = [
+        "test-tenant-1",
+        "ui-usage",
+        "ui-usage-other",
+        "ui-usage-shared",
+    ];
+    for slug in &slugs[1..] {
+        tenants.push(srv.seed_tenant(slug).await.expect("tenant seeds"));
+    }
+    let mut tokens = Vec::new();
+    for (tenant, slug) in tenants.iter().copied().zip(slugs) {
+        let admin = srv
+            .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
+            .await
+            .expect("admin bootstraps");
+        let key = admin.api_key().expect("admin key").expose_secret();
+        tokens.push(access_token(&origin, key).await);
+        call(
+            &origin,
+            &http_addr.to_string(),
+            tokens.last().expect("just pushed"),
+            reqwest::Method::POST,
+            &format!("/v1/tenants/{slug}/principals/users"),
+            json!({
+                "username": "ui-usage-admin-human",
+                "password": USAGE_PASSWORD,
+                "assignments": [{ "role": "admin", "scope": "all" }],
+            }),
+        )
+        .await;
+    }
+    billed_workspace(&srv, &simulator, &tokens[0]).await;
+    // The service administrator, not the person who reads the page, starts it.
+    let route = "/v1/tenants/ui-usage-shared/tenant/subscription";
+    let shared = async |method, body| {
+        call(
+            &origin,
+            &http_addr.to_string(),
+            &tokens[3],
+            method,
+            route,
+            body,
+        )
+        .await
+    };
+    let quoted = shared(reqwest::Method::GET, Value::Null).await;
+    let started = json!({
+        "request_id": uuid::Uuid::now_v7(),
+        "plan": "team",
+        "catalog_revision": quoted["catalog_revision"],
+        "expected_revision": quoted["policy_revision"],
+        "quoted_at": quoted["quoted_at"],
+        "acknowledge_shorter_retention": true,
+    });
+    shared(reqwest::Method::POST, started).await;
+    let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
+    let charges = simulator.charges();
+    let deletion = deletion_cases(&srv, &origin, &tokens[2], tenants[2]).await;
+    let mut recovery = Vec::new();
+    for (case, stage) in USAGE_RECOVERY_CASES.iter().zip(DelinquencyStage::ALL) {
+        unpaid_workspace(&srv, &simulator, &tokens[0], stage).await;
+        simulator.set_outage(stage == DelinquencyStage::Grace);
+        recovery.push(run_usage_cases(&origin, &[*case]).await);
+        simulator.set_outage(false);
+    }
+    // The page signs in as an operator, who the deployment has to have first.
+    let operator = operator_token(&srv, &origin).await;
+    call(
+        &origin,
+        &http_addr.to_string(),
+        &operator,
+        reqwest::Method::POST,
+        "/platform/admins",
+        json!({ "name": "ui-usage-operator", "password": USAGE_PASSWORD }),
+    )
+    .await;
+    recovery.push(run_usage_cases(&origin, USAGE_REFERRAL_CASES).await);
+    srv.shutdown().await.expect("server shuts down");
+    deletion.expect("deletion UI journey passes");
+    if hosted.expect("hosted usage UI journey passes") {
+        let charged: Vec<_> = charges
+            .iter()
+            .filter(|charge| charge.tenant != tenants[0])
+            .map(|charge| (charge.tenant, charge.amount.as_str()))
+            .collect();
+        assert_eq!(
+            charged,
+            [(tenants[1], "15"), (tenants[1], "34")],
+            "a purchase and an upgrade are one charge each"
+        );
+    }
+    for case in recovery {
+        case.expect("payment recovery UI journey passes");
+    }
+}
+
+/// Run the deletion cases over `tenant`, whose administrators `token` belongs
+/// to: first from a session that signed in six minutes ago, then once the
+/// scheduled deletion's recovery is over and an operator's hold keeps its
+/// data.
+///
+/// # Errors
+/// Returns the launcher's diagnostic when a selected case does not pass.
+///
+/// # Panics
+/// Panics when seeding fails.
+async fn deletion_cases(
+    srv: &WyrdTestServer,
+    origin: &str,
+    token: &str,
+    tenant: wyrd_spec::DataTenantId,
+) -> Result<(), String> {
+    call(
+        origin,
+        origin.trim_start_matches("http://"),
+        token,
+        reqwest::Method::POST,
+        "/v1/tenants/ui-usage-other/principals/users",
+        json!({
+            "username": "ui-usage-viewer-human",
+            "password": USAGE_PASSWORD,
+            "assignments": [{ "role": "viewer", "scope": "all" }],
+        }),
+    )
+    .await;
+    let signed_in = post_password_login(
+        &reqwest::Client::new(),
+        origin,
+        origin,
+        "ui-usage-other",
+        "ui-usage-admin-human",
+        USAGE_PASSWORD,
+    )
+    .await
+    .expect("the administrator signs in");
+    let cookie = tenant_session_cookie(signed_in.headers(), "ui-usage-other")
+        .expect("the administrator's session cookie");
+    let pool = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    sqlx::query(
+        "UPDATE wyrd.auth_browser_sessions
+            SET created_at = created_at - interval '6 minutes',
+                expires_at = expires_at - interval '6 minutes'
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .expect("the session ages");
+    if !run_usage_cases_as(origin, DELETION_CASES, Some(&cookie)).await? {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO platform.workspace_holds
+             (data_tenant_id, hold_id, reason, placed_by, placed_at)
+         VALUES ($1, gen_random_uuid(), 'dispute', gen_random_uuid(), statement_timestamp())",
+    )
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .expect("the hold is placed");
+    sqlx::query(
+        "UPDATE platform.workspace_deletions SET recover_until = statement_timestamp()
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .expect("the recovery ends");
+    run_usage_cases(origin, DELETION_ENDED_CASES)
+        .await
+        .map(|_| ())
 }
 
 /// Seed a lightweight workspace, human user, and known personal credentials
@@ -1420,6 +2028,438 @@ async fn seed_account_tenant(
     })
 }
 
+/// The confidential Keycloak connection of [`SECRETS_TENANT`].
+fn confidential_connection() -> Value {
+    let mut connection = keycloak_connection();
+    connection["client_id"] = json!("wyrd-human-confidential");
+    connection["client_auth"] = json!("SecretPost");
+    connection["client_secret"] = json!("wyrd-human-confidential-secret");
+    connection
+}
+
+/// One stored secret as its owner opens it.
+#[derive(Debug, Clone, PartialEq)]
+struct StoredSecret {
+    /// The nonsecret settings a replacement must keep.
+    settings: Value,
+    /// The opened value.
+    value: Value,
+    /// The envelope bytes at rest.
+    envelope: Vec<u8>,
+}
+
+/// The nonsecret settings and opened client secret of `issuer`.
+///
+/// # Panics
+/// Panics when `issuer` authenticates without a client secret.
+fn issuer_parts(issuer: &TrustedIssuer) -> (Value, Value) {
+    let (method, secret) = match &issuer.client_auth {
+        ClientAuth::SecretPost(secret) => ("post", secret),
+        ClientAuth::SecretBasic(secret) => ("basic", secret),
+        other => panic!("a secret method, got {other:?}"),
+    };
+    let settings = json!({
+        "issuer": issuer.issuer.to_string(),
+        "client_id": issuer.client_id,
+        "audience": issuer.expected_audience,
+        "method": method,
+        "group_role_map": issuer.group_role_map,
+        "default_roles": issuer.default_roles,
+        "claims": format!("{:?}", issuer.claim_mapping),
+    });
+    (settings, json!(secret.expose_secret()))
+}
+
+/// [`SECRETS_TENANT`] with real records of every secret owner, and what each
+/// stored before the browser changed any of them.
+struct SecretsWorkspace {
+    /// The seeded tenant.
+    tenant: DataTenantId,
+    /// Every stored secret at seeding, by name.
+    before: BTreeMap<String, StoredSecret>,
+}
+
+impl SecretsWorkspace {
+    /// Seed two Gateway keys, four notification connections, two trusted
+    /// issuers, and an active confidential company connection with a staged
+    /// replacement at another issuer. Returns the workspace and the fixture
+    /// its browser cases read.
+    ///
+    /// # Panics
+    /// Panics when any owner refuses its record.
+    async fn seed(srv: &WyrdTestServer, server: &str, host: &str) -> (Self, Value) {
+        let mut fixture =
+            seed_account_tenant(srv, server, SECRETS_TENANT, "gamma", 1, false, false).await;
+        let tenant = fixture["dataTenantId"]
+            .as_str()
+            .expect("tenant id")
+            .parse()
+            .expect("valid tenant id");
+        let admin_key = fixture["adminKey"].as_str().expect("admin key").to_owned();
+        activate_connection(
+            server,
+            host,
+            SECRETS_TENANT,
+            &admin_key,
+            confidential_connection(),
+            KEYCLOAK_ALICE,
+        )
+        .await;
+
+        let gateway = |name: &str| {
+            json!({ "name": name, "provider": "openai",
+                "source": { "managed_secret": { "secret": format!("sk-seeded-{name}") } } })
+        };
+        let issuer = |issuer: String, secret: &str| {
+            json!({ "issuer": issuer, "expected_audience": "wyrd", "client_id": "workload-client",
+                "client_auth": "SecretPost", "client_secret": secret,
+                "claim_mapping": { "subject": "sub" }, "principal_kind": "workload" })
+        };
+        let replacement = json!({
+            "issuer": format!("{}-2", keycloak_issuer().trim_end_matches('/')),
+            "client_id": "wyrd-human-replacement", "client_auth": "SecretBasic",
+            "client_secret": "staged-seeded-secret",
+            "claim_mapping": { "subject": "sub", "email": "email" },
+            "group_role_map": { "staged-admins": ["admin"] },
+        });
+        let token = access_token(server, &admin_key).await;
+        for (method, path, body) in [
+            (
+                reqwest::Method::PUT,
+                "/admin/gateway/provider-credentials/gw-renewed",
+                gateway("gw-renewed"),
+            ),
+            (
+                reqwest::Method::PUT,
+                "/admin/gateway/provider-credentials/gw-replaced",
+                gateway("gw-replaced"),
+            ),
+            (
+                reqwest::Method::POST,
+                "/operator-connections",
+                json!({
+                "provider": "slack", "name": "ops-slack", "workspace_id": "T0001",
+                "bot_token": "xoxb-seeded-slack" }),
+            ),
+            (
+                reqwest::Method::POST,
+                "/operator-connections",
+                json!({
+                "provider": "pager_duty", "name": "ops-pager",
+                "integration_key": "seeded-pager-key" }),
+            ),
+            (
+                reqwest::Method::POST,
+                "/operator-connections",
+                json!({
+                "provider": "http", "name": "ops-header", "origin": "https://hooks.example.com",
+                "auth": { "scheme": "header", "name": "X-Api-Key", "value": "seeded-header-value" } }),
+            ),
+            (
+                reqwest::Method::POST,
+                "/operator-connections",
+                json!({
+                "provider": "http", "name": "ops-basic", "origin": "https://basic.example.com",
+                "auth": { "scheme": "basic", "username": "seeded-user", "password": "seeded-password" } }),
+            ),
+            (
+                reqwest::Method::POST,
+                "/admin/trusted-issuers",
+                issuer(keycloak_issuer(), "seeded-issuer-one"),
+            ),
+            (
+                reqwest::Method::POST,
+                "/admin/trusted-issuers",
+                issuer(dex_issuer(), "seeded-issuer-two"),
+            ),
+            (
+                reqwest::Method::PUT,
+                "/identity/oidc/candidate",
+                replacement.clone(),
+            ),
+        ] {
+            let path = format!("/v1/tenants/{SECRETS_TENANT}{path}");
+            call(server, host, &token, method, &path, body).await;
+        }
+
+        let before = Self::read(srv, tenant).await;
+        let mut seeded: Vec<&str> = vec!["staged-seeded-secret"];
+        for stored in before.values() {
+            match &stored.value {
+                Value::Object(parts) => seeded.extend(parts.values().filter_map(Value::as_str)),
+                value => seeded.extend(value.as_str()),
+            }
+        }
+        fixture["seededSecrets"] = json!(seeded);
+        fixture["replacements"] = Self::replacements();
+        fixture["active"] =
+            json!({ "issuer": keycloak_issuer(), "clientId": "wyrd-human-confidential" });
+        fixture["staged"] =
+            json!({ "issuer": replacement["issuer"], "clientId": replacement["client_id"] });
+        fixture["issuers"] = json!({ "replaced": keycloak_issuer(), "renewed": dex_issuer() });
+        (Self { tenant, before }, fixture)
+    }
+
+    /// The value the browser submits for each secret it replaces, by name.
+    fn replacements() -> Value {
+        json!({
+            "gw-replaced": "sk-browser-replacement",
+            "ops-slack": "xoxb-browser-replacement",
+            "ops-header": "browser-header-replacement",
+            "ops-basic": { "username": "browser-user", "password": "browser-password" },
+            "issuer": "browser-issuer-replacement",
+        })
+    }
+
+    /// Open every secret `tenant` stores through the owner that uses it.
+    ///
+    /// # Panics
+    /// Panics when a secret is missing or does not open.
+    async fn read(srv: &WyrdTestServer, tenant: DataTenantId) -> BTreeMap<String, StoredSecret> {
+        let state = srv.state();
+        let kms = state
+            .auth
+            .kms
+            .as_deref()
+            .expect("the server has a key service");
+        let mut stored = BTreeMap::new();
+        let mut conn = srv.tenant_conn_for(tenant).await.expect("tenant conn");
+
+        for name in ["gw-renewed", "gw-replaced"] {
+            let (provider, status, envelope) = gateway_credential_secret(&mut conn, name)
+                .await
+                .expect("credential reads")
+                .expect("credential exists");
+            let envelope = envelope.expect("a managed credential");
+            let opened = kms
+                .open(
+                    &SecretContext {
+                        scope: SecretScope::Tenant(tenant),
+                        purpose: SecretPurpose::GatewayProviderCredential,
+                        owner: name,
+                        authority: &[&provider],
+                        version: None,
+                    },
+                    &envelope,
+                )
+                .await
+                .expect("credential opens");
+            stored.insert(
+                name.to_owned(),
+                StoredSecret {
+                    settings: json!({ "provider": provider, "state": status }),
+                    value: json!(std::str::from_utf8(&opened).expect("a key is UTF-8")),
+                    envelope,
+                },
+            );
+        }
+
+        for view in list_connections(&mut conn, None, None)
+            .await
+            .expect("connections list")
+        {
+            let row = get_connection(&mut conn, view.connection_id)
+                .await
+                .expect("connection reads")
+                .expect("connection exists");
+            let opened = state
+                .operator_secrets
+                .open(tenant, &row)
+                .await
+                .expect("connection opens");
+            let mut value: Value = serde_json::from_slice(&opened).expect("secret is JSON");
+            let kind = value
+                .as_object_mut()
+                .and_then(|parts| parts.remove("kind"))
+                .expect("secret kind");
+            if kind == "token" {
+                value = value["value"].take();
+            }
+            stored.insert(
+                row.view.name.as_str().to_owned(),
+                StoredSecret {
+                    settings: json!({ "id": row.view.connection_id, "config": row.view.config, "status": row.view.status }),
+                    value,
+                    envelope: row.sealed.envelope,
+                },
+            );
+        }
+        conn.commit().await.expect("reads commit");
+
+        for issuer in state
+            .auth
+            .trusted_issuer_resolver
+            .as_ref()
+            .expect("issuer resolver")
+            .trusted_issuers(&tenant)
+            .await
+            .expect("issuers open")
+        {
+            let (settings, value) = issuer_parts(&issuer);
+            let url = issuer.issuer.to_string();
+            let envelope = srv
+                .trusted_issuer_secret_ciphertext(tenant, &url)
+                .await
+                .expect("issuer reads")
+                .expect("issuer stores a secret");
+            stored.insert(
+                url.trim_end_matches('/').to_owned(),
+                StoredSecret {
+                    settings,
+                    value,
+                    envelope,
+                },
+            );
+        }
+
+        let active = state
+            .auth
+            .human_connections
+            .as_ref()
+            .expect("human connections")
+            .active_connection(tenant)
+            .await
+            .expect("active connection opens")
+            .expect("a connection is active");
+        let (mut settings, value) = issuer_parts(&active.trusted);
+        settings["id"] = json!(active.binding.connection_id);
+        settings["revision"] = json!(active.binding.connection_revision);
+        let envelope = srv
+            .human_connection_secret_ciphertext(tenant, "Active")
+            .await
+            .expect("connection reads")
+            .expect("connection stores a secret");
+        stored.insert(
+            "company".to_owned(),
+            StoredSecret {
+                settings,
+                value,
+                envelope,
+            },
+        );
+        stored
+    }
+
+    /// Check what [`SECRETS_CASE`] left at rest: each replaced secret opens to
+    /// the submitted value, each renewed one to its old value in a new
+    /// envelope, and every owner kept its nonsecret settings.
+    ///
+    /// # Panics
+    /// Panics when any stored secret differs.
+    async fn verify(&self, srv: &WyrdTestServer) {
+        let after = Self::read(srv, self.tenant).await;
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            self.before.keys().collect::<Vec<_>>()
+        );
+        let issuer = |url: String| url.trim_end_matches('/').to_owned();
+        let mut replaced = Self::replacements();
+        let submitted = replaced["issuer"].take();
+        replaced[issuer(keycloak_issuer())] = submitted;
+        let renewed = [
+            "gw-renewed".to_owned(),
+            "ops-pager".to_owned(),
+            issuer(dex_issuer()),
+            "company".to_owned(),
+        ];
+        for (name, old) in &self.before {
+            let new = &after[name];
+            assert_eq!(new.settings, old.settings, "{name} keeps its settings");
+            assert_ne!(new.envelope, old.envelope, "{name} is sealed again");
+            if renewed.contains(name) {
+                assert_eq!(new.value, old.value, "{name} keeps its value");
+            } else {
+                assert_eq!(
+                    new.value, replaced[name],
+                    "{name} holds the submitted value"
+                );
+            }
+        }
+    }
+}
+
+/// A mock Slack at `/slack` and PagerDuty at `/pagerduty`.
+///
+/// Slack does not know the channel `C-REFUSED` and answers for `C-SLOW` only
+/// after a notification test has given up.
+async fn notification_provider() -> wiremock::MockServer {
+    use wiremock::matchers::{body_partial_json, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let provider = MockServer::start().await;
+    let refused = json!({ "ok": false, "error": "channel_not_found" });
+    let posted = ResponseTemplate::new(200).set_body_json(json!({ "ok": true }));
+    for (channel, reply) in [
+        (
+            "C-REFUSED",
+            ResponseTemplate::new(200).set_body_json(refused),
+        ),
+        ("C-SLOW", posted.clone().set_delay(Duration::from_secs(30))),
+    ] {
+        Mock::given(path("/slack"))
+            .and(body_partial_json(json!({ "channel": channel })))
+            .respond_with(reply)
+            .with_priority(1)
+            .mount(&provider)
+            .await;
+    }
+    for (route, reply) in [
+        ("/slack", posted),
+        ("/pagerduty", ResponseTemplate::new(202)),
+    ] {
+        Mock::given(path(route))
+            .respond_with(reply)
+            .mount(&provider)
+            .await;
+    }
+    provider
+}
+
+/// Require that `provider` received one request for each test the `selected`
+/// cases confirmed, in order, and none for a cancelled, refused, or
+/// unanswered-and-repeated one.
+///
+/// # Panics
+/// Panics when the received targets differ or a request body is not JSON.
+async fn verify_notifications(provider: &wiremock::MockServer, selected: &[&str]) {
+    let targets: Vec<String> = provider
+        .received_requests()
+        .await
+        .expect("the provider records requests")
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("JSON body");
+            body["channel"]
+                .as_str()
+                .or_else(|| body["payload"]["custom_details"]["wyrd_route"].as_str())
+                .expect("a channel or route")
+                .to_owned()
+        })
+        .collect();
+    let mut expected = Vec::new();
+    for (case, sent) in [
+        (
+            NOTIFICATIONS_CASE,
+            &[
+                "C-DRAFT",
+                "C-SAVED",
+                "C-REFUSED",
+                "C-SLOW",
+                "payments-primary",
+            ][..],
+        ),
+        (
+            NOTIFICATION_GRANTS_CASE,
+            &["C-EXACT", "C-NEW", "C-EDITED"][..],
+        ),
+    ] {
+        if selected.contains(&case) {
+            expected.extend_from_slice(sent);
+        }
+    }
+    assert_eq!(targets, expected);
+}
+
 /// Direct Rust-served Account, shell, and 003B Board-transfer Chromium journey.
 ///
 /// Runs `tests/account.integration.test.ts` directly against one bound
@@ -1488,6 +2528,13 @@ async fn board_ui_journey() {
 
     let google_mock = wiremock::MockServer::start().await;
     let github_mock = wiremock::MockServer::start().await;
+    let notification_mock = notification_provider().await;
+    let notification_url = |route: &str| {
+        format!("{}{route}", notification_mock.uri())
+            .parse()
+            .expect("notification provider URL")
+    };
+    let github_app = wyrd_testing::github::GithubAppMock::start().expect("GitHub App mock starts");
     let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let account_origin = format!("http://{http_addr}");
@@ -1499,13 +2546,21 @@ async fn board_ui_journey() {
     let srv = WyrdTestServerBuilder::default()
         .with_bind_addrs_for_test(http_addr, grpc_addr)
         .with_public_url_for_test(&account_origin)
+        .with_github_app_for_test(&github_app)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google_mock.uri()),
             github_url: Some(github_mock.uri()),
             github_api_url: Some(github_mock.uri()),
             ..Default::default()
         })
+        .with_provider_endpoints_for_test(ProviderEndpoints {
+            slack: notification_url("/slack"),
+            pager_duty: notification_url("/pagerduty"),
+        })
         .with_request_gate_for_test(gate)
+        // Gateway calls dispatch over HTTP, and only to local mocks: a case
+        // deploys its own provider, and no built-in adapter leaves this host.
+        .with_gateway_provider_root_for_test(google_mock.uri().parse().expect("mock url"))
         .start_bound()
         .await
         .expect("account server starts");
@@ -1524,6 +2579,7 @@ async fn board_ui_journey() {
         "tenants": tenants,
     });
 
+    let mut secrets = None;
     if let Some(ProviderEnv {
         mailpit: (smtp, api),
         oidc: (kc, dex),
@@ -1876,6 +2932,10 @@ async fn board_ui_journey() {
             "password": KEYCLOAK_ALICE.1,
             "expectedMethods": mandatory_methods,
         });
+        let (workspace, secrets_fixture) =
+            SecretsWorkspace::seed(&srv, &server, &account_host).await;
+        fixture["secretsTenant"] = secrets_fixture;
+        secrets = Some(workspace);
         fixture["providers"] = json!({
             "keycloakIssuer": kc,
             "dexIssuer": dex,
@@ -1910,8 +2970,7 @@ async fn board_ui_journey() {
     let mut family_cases = suite_cases.clone();
     family_cases.extend_from_slice(&board_cases);
     if matches!(selection, BoardSuiteSelection::Providers) {
-        family_cases.extend_from_slice(PRODUCTION_AUTH_CASES);
-        family_cases.extend_from_slice(ONBOARDING_CASES);
+        family_cases = identity_family();
     }
     let selected = resolve_family_selection(&family_cases, &suite_cases, user_filter.as_deref())
         .expect("Account UI case selection is valid");
@@ -1938,6 +2997,16 @@ async fn board_ui_journey() {
         })
         .await
     };
+    if result.is_ok() && selected.contains(&SECRETS_CASE) {
+        secrets
+            .as_ref()
+            .expect("the stored-secret workspace is seeded with its providers")
+            .verify(&srv)
+            .await;
+    }
+    if result.is_ok() {
+        verify_notifications(&notification_mock, &selected).await;
+    }
     let board_result = if result.is_err() || selected_board.is_empty() {
         Ok(UiVitestOutcome {
             passed: Vec::new(),
@@ -1958,6 +3027,56 @@ async fn board_ui_journey() {
             wyrd_testing::verification::VerificationFixture::provision(srv.state(), board_a_id)
                 .await
                 .expect("board-a verification fixture");
+        // A destination and a GitHub installation come from flows outside this
+        // suite, so the launcher seeds the ones the Registry journey declares
+        // against; the journey registers its own Cards.
+        let board_admin = access_token(
+            &server,
+            board_fixture["tenants"][0]["adminKey"]
+                .as_str()
+                .expect("board-a admin key"),
+        )
+        .await;
+        let connected = reqwest::Client::new()
+            .post(format!(
+                "{server}/v1/tenants/{}/operator-connections",
+                board_fixture["tenants"][0]["key"]
+                    .as_str()
+                    .expect("board-a key")
+            ))
+            .header("x-wyrd-access-token", format!("Bearer {board_admin}"))
+            .json(&json!({ "provider": "slack", "name": "board-slack",
+                           "workspace_id": "T0001", "bot_token": "xoxb-board-tests" }))
+            .send()
+            .await
+            .expect("connection create responds");
+        assert_eq!(connected.status(), reqwest::StatusCode::CREATED);
+        vf.destination(
+            "board-alerts",
+            &json!({ "kind": "slack", "connection": "board-slack",
+                     "channel_id": "C0001", "text": "verification failed" }),
+        )
+        .await
+        .expect("board destination stores");
+        let mut conn = srv
+            .tenant_conn_for(board_a_id)
+            .await
+            .expect("board-a tenant connection");
+        sqlx::query(
+            "INSERT INTO wyrd.github_installations
+                 (data_tenant_id, connection_id, revision, host, installation_id, repositories,
+                  connected_at)
+             VALUES ($1, $2, 1, $3, 101,
+                     '[{\"repository_id\":\"836214729\",\"full_name\":\"acme/board\"}]'::jsonb,
+                     statement_timestamp())",
+        )
+        .bind(board_a_id.as_uuid())
+        .bind(uuid::Uuid::now_v7())
+        .bind(github_app.host())
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("board-a GitHub installation stores");
+        conn.commit().await.expect("installation commits");
         let (board_subject, _) = vf
             .service("board-approval-svc")
             .await
@@ -2018,20 +3137,611 @@ async fn board_ui_journey() {
         });
         board_fixture["runnerEvidence"] = runner_evidence;
 
+        // The GitHub user and installation `board-b` connects in its journey.
+        github_app.add_installation(202, &[(5252, "beta/storefront"), (5353, "beta/payments")]);
+        github_app.add_user("beta-owner", &[202]);
+        github_app.sign_in("beta-owner");
+        github_app.install_target(202);
+        if selected_board
+            .iter()
+            .any(|case| case.starts_with("Settings Overview"))
+        {
+            // Accepted ingress is published in the background and storage is
+            // measured hourly; the journey reads what the seeds above cost.
+            board_fixture["ingress"] = record_board_ingress(&srv, board_a_id).await;
+            srv.project_usage().await.expect("usage is recorded");
+        }
+        let reviews = if selected_board
+            .iter()
+            .any(|case| case.starts_with("Reviews "))
+        {
+            let reviews = Box::pin(super::board_reviews::BoardReviews::start()).await;
+            board_fixture["reviews"] = reviews.fixture().clone();
+            Some(reviews)
+        } else {
+            None
+        };
+        let deliveries = if selected_board
+            .iter()
+            .any(|case| case.starts_with("Deliveries "))
+        {
+            let deliveries = Box::pin(super::board_deliveries::BoardDeliveries::start()).await;
+            board_fixture["deliveries"] = deliveries.fixture().clone();
+            Some(deliveries)
+        } else {
+            None
+        };
+        let mut origins = vec![account_origin.as_str()];
+        origins.extend(
+            deliveries
+                .as_ref()
+                .map(super::board_deliveries::BoardDeliveries::origin),
+        );
+        origins.extend(
+            reviews
+                .as_ref()
+                .map(super::board_reviews::BoardReviews::origin),
+        );
+
         let exact = exact_case_filter(&selected_board);
-        run_ui_vitest(UiVitestRequest {
+        let outcome = run_ui_vitest(UiVitestRequest {
             suite: ActiveUiSuite::Board,
-            verify_origins: &[&account_origin],
+            verify_origins: &origins,
             fixture: board_fixture,
             filter: Some(&exact),
             required_cases: &selected_board,
         })
-        .await
+        .await;
+        if let Some(reviews) = reviews {
+            reviews.shutdown().await;
+        }
+        if let Some(deliveries) = deliveries {
+            if outcome.is_ok() && selected_board.contains(&DELIVERY_RETRY_CASE) {
+                deliveries.verify_retry().await;
+            }
+            deliveries.shutdown().await;
+        }
+        outcome
     };
     gate_task.abort();
     srv.shutdown().await.expect("account server shuts down");
     result.expect("Account UI journey passes");
     board_result.expect("Board investigation UI journey passes");
+}
+
+/// Record a different, known amount of accepted ingress for each source of
+/// `tenant`, and return the bytes by source.
+///
+/// The amounts are whole GiB, so the few MiB other journeys write to the same
+/// tenant do not change the one decimal place the console shows.
+///
+/// # Panics
+/// Panics when the outbox does not take the usage.
+async fn record_board_ingress(srv: &WyrdTestServer, tenant: wyrd_spec::DataTenantId) -> Value {
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+
+    let entries: Vec<UsageEntry> = wyrd_spec::usage::UsageSource::ALL
+        .into_iter()
+        .zip(2_u64..)
+        .map(|(source, gib)| UsageEntry {
+            accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+            source,
+            bytes: gib << 30,
+            rows: 1,
+            objects: 0,
+        })
+        .collect();
+    let recorded = entries
+        .iter()
+        .map(|entry| {
+            let source = serde_json::to_value(entry.source).expect("a source encodes");
+            (
+                source.as_str().expect("a source is text").to_owned(),
+                json!(entry.bytes),
+            )
+        })
+        .collect();
+    wyrd_server_outbox::usage::ScribeUsageEmitter::new(std::sync::Arc::clone(
+        srv.state().bifrost.scribe_outbox(),
+    ))
+    .emit(
+        tenant,
+        uuid::Uuid::now_v7(),
+        &UsageSummary {
+            meter_version: wyrd_spec::usage::USAGE_METER_VERSION,
+            entries,
+        },
+    )
+    .await
+    .expect("board ingress is recorded");
+    Value::Object(recorded)
+}
+
+/// Serve `POST /age/{what}` on `listener`: move every live platform browser
+/// session's proof (`proof`) or whole lifetime (`session`) into the past, so a
+/// browser meets the server's real five-minute and expiry rules without
+/// waiting for them. `POST /telemetry/{what}` withdraws (`off`) or gives back
+/// (`on`) every platform grant's telemetry read, so a refusal is the server's
+/// own. `POST /quota/{tenant}` puts a tenant at its plan's 5 GiB monthly
+/// ingress as measured now. Loopback and test-only.
+fn serve_platform_clock(listener: tokio::net::TcpListener, operator: wyrd_sql::OperatorPool) {
+    async fn change(pool: sqlx::PgPool, statement: &'static str) -> axum::http::StatusCode {
+        let changed = sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("platform state changes");
+        assert!(
+            changed.rows_affected() > 0,
+            "a platform row exists to change"
+        );
+        axum::http::StatusCode::NO_CONTENT
+    }
+    let pool = operator.pool().clone();
+    let sessions = pool.clone();
+    let age = move |axum::extract::Path(what): axum::extract::Path<String>| {
+        let statement = match what.as_str() {
+            "proof" => {
+                "UPDATE platform.browser_sessions SET fresh_at = fresh_at - interval '6 minutes'"
+            }
+            "session" => {
+                "UPDATE platform.browser_sessions
+                    SET created_at = created_at - interval '9 hours',
+                        last_active_at = last_active_at - interval '9 hours',
+                        fresh_at = fresh_at - interval '9 hours',
+                        idle_expires_at = idle_expires_at - interval '9 hours',
+                        expires_at = expires_at - interval '9 hours'"
+            }
+            other => panic!("unknown platform clock step {other:?}"),
+        };
+        change(sessions, statement)
+    };
+    let telemetry = move |axum::extract::Path(what): axum::extract::Path<String>| {
+        let statement = match what.as_str() {
+            "off" => {
+                "UPDATE platform.principal_grants SET permissions =
+                    (SELECT COALESCE(jsonb_agg(held), '[]'::jsonb)
+                       FROM jsonb_array_elements(permissions) held
+                      WHERE held->>'resource' <> 'platform_telemetry')"
+            }
+            "on" => {
+                "UPDATE platform.principal_grants SET permissions = permissions ||
+                    '[{\"resource\": \"platform_telemetry\", \"action\": \"read\", \"scope\": \"all\"}]'::jsonb"
+            }
+            other => panic!("unknown telemetry grant step {other:?}"),
+        };
+        change(pool, statement)
+    };
+    let quota = move |axum::extract::Path(tenant): axum::extract::Path<DataTenantId>| async move {
+        hold_at_plan(&operator, tenant).await;
+        axum::http::StatusCode::NO_CONTENT
+    };
+    let app = axum::Router::new()
+        .route("/quota/{tenant}", axum::routing::post(quota))
+        .route("/age/{what}", axum::routing::post(age))
+        .route("/telemetry/{what}", axum::routing::post(telemetry));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+}
+
+/// Grants `tenant` a plan of 5 GiB monthly ingress and 1 GiB storage, and
+/// records 5 GiB of ingress this month, measured now.
+///
+/// # Panics
+/// Panics when a write fails.
+async fn hold_at_plan(operator: &wyrd_sql::OperatorPool, tenant: DataTenantId) {
+    use wyrd_sql::queries::tenant_policies::{
+        IngressBudgetWrite, ResourceWrite, operator_policy, sync_tenant_ingress_budget_usage,
+        write_resources,
+    };
+
+    const GIB: u64 = 1 << 30;
+    let now = chrono::Utc::now();
+    let [(day, _), (month, _)] = [
+        AccountingPeriod::CalendarDayUtc,
+        AccountingPeriod::CalendarMonthUtc,
+    ]
+    .map(|period| period.bounds(now).expect("period bounds"));
+    sync_tenant_ingress_budget_usage(
+        operator,
+        uuid::Uuid::now_v7(),
+        &[IngressBudgetWrite {
+            data_tenant_id: tenant.as_uuid(),
+            period_kind: "calendar_month_utc",
+            period_start: month,
+            bytes: i64::try_from(5 * GIB).expect("fits"),
+        }],
+        day,
+        month,
+    )
+    .await
+    .expect("the month's ingress is recorded");
+    let plan = serde_json::from_value(json!({
+        "bifrost_ingress": {
+            "period": "calendar_month_utc", "bytes": 5 * GIB, "on_exhaustion": "reject",
+        },
+        "object_storage": { "bytes": GIB, "on_exhaustion": "reject" },
+    }))
+    .expect("the plan decodes");
+    let mut conn = operator
+        .begin_platform_audited()
+        .await
+        .expect("an operator connection opens");
+    let current = operator_policy(&mut conn, tenant)
+        .await
+        .expect("the policy reads")
+        .expect("the tenant has a policy");
+    write_resources(
+        &mut conn,
+        tenant,
+        current.entry.revision,
+        ResourceWrite::Plan(&plan),
+    )
+    .await
+    .expect("the plan writes")
+    .expect("the revision is current");
+    conn.commit().await.expect("the plan commits");
+}
+
+/// The replicas [`fleet_backend`] answers for.
+const FLEET: [&str; 2] = ["replica-a", "replica-b"];
+
+/// The Prometheus matrix a registered panel query gets from [`FLEET`]: a
+/// slow wave at each step, for the replica the query selects or for both. An
+/// unsuccessful run's outcome names its replica, so a table shows whose
+/// series it holds.
+///
+/// # Panics
+/// Panics when the form is not a range query of a known metric.
+fn fleet_answer(form: &BTreeMap<String, String>) -> Value {
+    const GIB: f64 = 1_073_741_824.0;
+    let query = form["query"].as_str();
+    let [start, end, step] =
+        ["start", "end", "step"].map(|key| form[key].parse::<i64>().expect("whole seconds"));
+    let selected = query
+        .split_once("replica=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(replica, _)| replica);
+    let counted = query.contains("wyrd_verification_active_runs")
+        || query.contains("bifrost_forge_active_tasks");
+    let mut result = Vec::new();
+    let mut add = |labels: Value, size: f64, sway: f64| {
+        let phase = f64::from(u32::try_from(result.len()).expect("few series"));
+        let values: Vec<Value> = (start..=end)
+            .step_by(usize::try_from(step).expect("a positive step"))
+            .map(|at| {
+                let turn = f64::from(u32::try_from(at).expect("a current time")) / 2_400.0;
+                let value = size * (1.0 + sway * (turn + phase).sin());
+                // Runs and tasks are counted whole.
+                let value = if counted { value.round() } else { value };
+                json!([at, value.to_string()])
+            })
+            .collect();
+        result.push(json!({ "metric": labels, "values": values }));
+    };
+    let by_replica = query.contains("by (replica");
+    let replicas = FLEET
+        .iter()
+        .zip([1.0, 0.6])
+        .filter(|(replica, _)| selected.is_none_or(|selected| selected == **replica));
+    // A sum without a replica label covers the selected replicas alone.
+    let whole: f64 = replicas.clone().map(|(_, share)| share).sum();
+    // Series that keep one more label than the replica, by what they count.
+    let dimension: Option<(&str, &[(&str, f64)])> = if query.contains("bifrost_gate_requests_total")
+    {
+        query
+            .contains("operation")
+            .then_some(("operation", &[("write", 42.0), ("query", 13.0)]))
+    } else if query.contains("wyrd_gateway_requests_total") {
+        query
+            .contains("outcome")
+            .then_some(("outcome", &[("succeeded", 21.0), ("failed", 1.5)]))
+    } else {
+        None
+    };
+    if query.contains("bifrost_scribe_active_memtable_bytes") {
+        let peak = if query.contains("max_over_time") {
+            1.6
+        } else {
+            1.0
+        };
+        for (pool, held) in [
+            ("memtable", 1.4),
+            ("immutable_memtable", 0.6),
+            ("staging", 0.3),
+            ("resources", 2.1),
+        ] {
+            add(json!({ "pool": pool }), held * peak * whole * GIB, 0.1);
+        }
+    } else if query.contains("bifrost_gate_rejections_total") {
+        for (reason, count) in [("role_unavailable", 18.0), ("maintenance_failure", 4.0)] {
+            add(json!({ "reason": reason }), count * whole, 0.0);
+        }
+    } else if query.contains("wyrd_gateway_provider_failures_total") {
+        for (class, count) in [("upstream", 28.0), ("rejected", 11.0), ("credential", 3.0)] {
+            add(json!({ "class": class }), count * whole, 0.0);
+        }
+    } else if query.contains("wyrd_verification_run_failures_total") {
+        for (replica, share) in replicas {
+            add(
+                json!({ "outcome": format!("{replica}-errored") }),
+                20.0 * share,
+                0.0,
+            );
+        }
+    } else if query.contains("result=\"refused\"") {
+        add(json!({ "result": "refused" }), 0.4 * whole, 0.9);
+    } else if query.contains("wyrd_verification_run_attempts_total") {
+        add(json!({}), 3.0 * whole, 0.4);
+    } else if query.contains("bifrost_forge_active_tasks") {
+        add(json!({}), 2.0 * whole, 0.5);
+    } else if let (Some((key, parts)), false) = (dimension, by_replica) {
+        for (part, size) in parts {
+            add(json!({ key: part }), size * whole, 0.3);
+        }
+    } else {
+        for (replica, share) in replicas {
+            if let Some((key, parts)) = dimension {
+                for (part, size) in parts {
+                    add(json!({ "replica": replica, key: part }), size * share, 0.3);
+                }
+            } else if query.contains("histogram_quantile") {
+                for (quantile, seconds) in [("0.5", 0.08), ("0.95", 0.42)] {
+                    if query.contains(&format!("\"quantile\", \"{quantile}\"")) {
+                        add(
+                            json!({ "replica": replica, "quantile": quantile }),
+                            seconds * share,
+                            0.3,
+                        );
+                    }
+                }
+            } else {
+                let (size, sway) = if query.contains("(up{") {
+                    (1.0, 0.0)
+                } else if query.contains("kind=\"managed\"") {
+                    (12.0 * GIB, 0.0)
+                } else if query.contains("governed_used") {
+                    (7.0 * GIB * share, 0.15)
+                } else if query.contains("process_resident_memory_bytes") {
+                    (9.0 * GIB * share, 0.1)
+                } else if query.contains("process_cpu_seconds_total") {
+                    (3.2 * share, 0.3)
+                } else if query.contains("wyrd_verification_active_runs") {
+                    (10.0 * share, 0.4)
+                } else if query.contains("requests_total") {
+                    (55.0 * share, 0.3)
+                } else {
+                    panic!("no registered panel asks {query}")
+                };
+                add(json!({ "replica": replica, "role": "all" }), size, sway);
+            }
+        }
+        if query.contains("wyrd_verification_queue_depth") {
+            add(json!({ "status": "queued" }), 6.0, 0.6);
+        }
+    }
+    json!({ "status": "success", "data": { "resultType": "matrix", "result": result } })
+}
+
+/// Serve [`fleet_answer`] as a Prometheus HTTP API and return its base URL.
+///
+/// # Panics
+/// Panics when the loopback listener cannot bind.
+async fn fleet_backend() -> String {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("the metrics backend binds");
+    let address = listener.local_addr().expect("the backend has an address");
+    let app = axum::Router::new().route(
+        "/api/v1/query_range",
+        axum::routing::post(
+            |axum::extract::Form(form): axum::extract::Form<BTreeMap<String, String>>| async move {
+                axum::Json(fleet_answer(&form))
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{address}/")
+}
+
+/// Customer work on `srv` that its own diagnostics record the timing of: six
+/// SQL queries naming a customer value, and an exported application span
+/// carrying it. Returns every value the platform must never show.
+///
+/// # Panics
+/// Panics when the work is refused or the tenant does not hold its span.
+async fn seed_customer_work(srv: &WyrdTestServer) -> Vec<String> {
+    use wyrd_client::bifrost::BifrostOptions;
+    use wyrd_client::config::ClientConfig;
+    use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
+    use wyrd_client::{Bifrost, WyrdClient};
+
+    const TEXT: &str = "zqcustomerprompt5521";
+    const TRACE: &str = "c0570e4a11ce4c0dba5e5ca1ab1e0002";
+    const SPAN: &str = "c0570e4a11ce0002";
+    let server = srv.base_url().expect("bound server has a URL").to_owned();
+    let tenant = srv.data_tenant_id();
+    let key = srv
+        .bootstrap_service_in_tenant(tenant, "diagnostics-customer", &["admin"])
+        .await
+        .expect("the customer service bootstraps")
+        .api_key()
+        .expect("the service has a key")
+        .clone();
+    let token = access_token(&server, key.expose_secret()).await;
+    let started = chrono::Utc::now()
+        .timestamp_nanos_opt()
+        .expect("a current time");
+    reqwest::Client::new()
+        .post(format!("{server}/v1/traces"))
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .json(&json!({ "resourceSpans": [{
+            "resource": { "attributes": [
+                { "key": "service.name", "value": { "stringValue": "customer-app" } }
+            ] },
+            "scopeSpans": [{ "spans": [{
+                "traceId": TRACE,
+                "spanId": SPAN,
+                "name": TEXT,
+                "kind": 2,
+                "startTimeUnixNano": started.to_string(),
+                "endTimeUnixNano": (started + 90_000_000_000).to_string(),
+                "attributes": [{ "key": "prompt", "value": { "stringValue": TEXT } }]
+            }] }]
+        }] }))
+        .send()
+        .await
+        .expect("the trace route answers")
+        .error_for_status()
+        .expect("the customer span is accepted");
+    srv.settle_bifrost_outbox().await.expect("the span settles");
+    let held = srv
+        .retained_span_records(
+            tenant,
+            "name",
+            &format!("encode(trace_id, 'hex') = '{TRACE}'"),
+        )
+        .await
+        .expect("the tenant reads its spans");
+    assert_eq!(held, [[Some(TEXT.to_owned())]], "the tenant holds its span");
+
+    let client = WyrdClient::with_config(ClientConfig {
+        http: HttpConfig {
+            base_url: server,
+            ..HttpConfig::default()
+        },
+        grpc: GrpcConfig {
+            endpoint: srv.grpc_url().expect("bound server has a gRPC URL"),
+            ..GrpcConfig::default()
+        },
+        credential: Some(key.clone()),
+        ..ClientConfig::default()
+    })
+    .expect("the customer client builds");
+    let bifrost = Bifrost::connect_with(&client, BifrostOptions::default())
+        .await
+        .expect("the customer client connects");
+    for _ in 0..6 {
+        bifrost
+            .sql(
+                &format!("SELECT count(*) FROM bifrost.traces.spans WHERE name = '{TEXT}'"),
+                &[],
+            )
+            .await
+            .expect("the customer query answers");
+    }
+    srv.settle_bifrost_outbox()
+        .await
+        .expect("the diagnostics settle");
+    vec![
+        TEXT.to_owned(),
+        "customer-app".to_owned(),
+        TRACE.to_owned(),
+        SPAN.to_owned(),
+        token,
+        key.expose_secret().to_owned(),
+    ]
+}
+
+/// Embedded SPA platform console journey directly against one bound Rust
+/// server, with Mailpit as the relay and one loopback provider standing in for
+/// both the platform OIDC issuer and Google. That server collects no telemetry;
+/// a second replica of the same deployment keeps its own traces and reads fleet
+/// metrics from [`fleet_backend`].
+///
+/// # Panics
+/// Panics when provisioning, server binding, or Vitest execution fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Chromium and Mailpit; run through mise run test:identity:ui"]
+async fn platform_ui_journey() {
+    let smtp = std::env::var("WYRD_TEST_MAILPIT_SMTP")
+        .expect("WYRD_TEST_MAILPIT_SMTP is set by scripts/postgres/with-test-postgres.sh");
+    let mail_api = std::env::var("WYRD_TEST_MAILPIT_API").expect("WYRD_TEST_MAILPIT_API is set");
+    let (smtp_host, smtp_port) = smtp.rsplit_once(':').expect("Mailpit SMTP is host:port");
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let origin = format!("http://{http_addr}");
+    let google = format!("http://127.0.0.1:{}", free_port());
+    let simulator = BillingSimulator::start().expect("the billing simulator starts");
+    simulator.send_notices_to(Some(&origin));
+    simulator.set_tax(Some("8"));
+    let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
+        .with_public_url_for_test(&origin)
+        .with_billing_for_test(&simulator)
+        .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
+            google_issuer: Some(google.clone()),
+            ..Default::default()
+        })
+        .start_bound()
+        .await
+        .expect("server starts");
+    let clock = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("the platform clock binds");
+    let clock_url = format!(
+        "http://{}",
+        clock
+            .local_addr()
+            .expect("the platform clock has an address")
+    );
+    serve_platform_clock(clock, srv.operator_pool());
+    let operator = operator_token(&srv, &origin).await;
+    let observed_http = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let observed_grpc = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let observed_origin = format!("http://{observed_http}");
+    let observed = Box::pin(
+        srv.start_bound_replica(
+            WyrdTestServerBuilder::default()
+                .with_bind_addrs_for_test(observed_http, observed_grpc)
+                .with_public_url_for_test(&observed_origin)
+                .with_server_trace_self_collection_for_test()
+                .with_platform_metrics_for_test(&fleet_backend().await, None),
+        ),
+    )
+    .await
+    .expect("the observed replica starts");
+    let customer = seed_customer_work(&observed).await;
+    let fixture = json!({
+        "origin": origin,
+        "operator": operator,
+        "google": google,
+        "clock": clock_url,
+        "tenant": SSO_TENANT,
+        "observed": { "origin": observed_origin, "customer": customer },
+        "mail": {
+            "host": smtp_host,
+            "port": smtp_port.parse::<u16>().expect("Mailpit SMTP port"),
+            "api": mail_api,
+        },
+    });
+    let filter = std::env::var("WYRD_UI_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let identity_family = identity_family();
+    let selected = resolve_family_selection(&identity_family, PLATFORM_CASES, filter.as_deref())
+        .expect("platform UI case selection is valid");
+    let result = if selected.is_empty() {
+        Ok(UiVitestOutcome {
+            passed: Vec::new(),
+            failed: Vec::new(),
+            skipped: Vec::new(),
+        })
+    } else {
+        let exact = exact_case_filter(&selected);
+        run_ui_vitest(UiVitestRequest {
+            suite: ActiveUiSuite::Platform,
+            verify_origins: &[&origin, &observed_origin],
+            fixture,
+            filter: Some(&exact),
+            required_cases: &selected,
+        })
+        .await
+    };
+    observed
+        .shutdown()
+        .await
+        .expect("the observed replica shuts down");
+    srv.shutdown().await.expect("server shuts down");
+    result.expect("platform UI journey passes");
 }
 
 /// Embedded SPA onboarding journey directly against one bound Rust
@@ -2079,10 +3789,7 @@ async fn onboarding_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let mut identity_family = Vec::new();
-    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
-    identity_family.extend_from_slice(ONBOARDING_CASES);
-    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let identity_family = identity_family();
     let selected = resolve_family_selection(&identity_family, ONBOARDING_CASES, filter.as_deref())
         .expect("onboarding UI case selection is valid");
     let result = if selected.is_empty() {
@@ -2621,10 +4328,7 @@ mod launcher_tests {
 
     #[test]
     fn launcher_resolves_single_file_family_filters_and_rejects_unmatched_or_invalid() {
-        let mut family = Vec::new();
-        family.extend_from_slice(PRODUCTION_AUTH_CASES);
-        family.extend_from_slice(ONBOARDING_CASES);
-        family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+        let family = identity_family();
 
         // Unfiltered onboarding requires all 11 active cases.
         let all_onboarding =

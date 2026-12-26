@@ -47,13 +47,15 @@ pub use lifecycle::{
     record_card_reconciliation_failure, reschedule_card_reconciliation,
     schedule_card_reconciliation,
 };
+pub(crate) use list::push_visible_as;
 pub use list::{
     CardInventory, CardQuery, ListCursor, ListOrder, ListPage, ListPosition, MAX_LIST_LIMIT,
     card_inventory, check_uid_exists, find_card_by_spec_hash, query_cards,
 };
 pub use lookup::{
-    CardLookupRow, InboundSource, RelatedQuery, RepositoryListPage, RepositoryListQuery,
-    RepositoryListRow, list_repositories, lookup_cards, related_cards,
+    CardLookupRow, InboundSource, ObjectOwners, RelatedQuery, RepositoryListPage,
+    RepositoryListQuery, RepositoryListRow, list_repositories, lookup_cards, object_owners,
+    related_cards,
 };
 pub use relationships::{persist_outbound_relationships, recheck_active_card_refs};
 pub use repository::{

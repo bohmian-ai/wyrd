@@ -32,7 +32,7 @@ use crate::state::AnalyticsState;
 use wyrd_server_auth::Caller;
 #[cfg(any(test, feature = "test-support"))]
 use wyrd_server_bifrost::QueryStreamStall;
-use wyrd_server_bifrost::{arrow_decode_error, terminal_error};
+use wyrd_server_bifrost::{AuthorizedQueryRunner, arrow_decode_error, terminal_error};
 
 /// Wire name of the bounded read-only query tool on every agent surface.
 pub const QUERY: &str = "bifrost.query";
@@ -473,6 +473,38 @@ where
     fn finish(self, _terminal: &QueryTerminalFrame) -> Result<Self::Output, WyrdError> {
         Ok(())
     }
+}
+
+/// Run one server-constructed statement on an already-authorized `runner` and
+/// return each row keyed by column name, exactly as [`BoundedQuery::run_keyed`]
+/// does for a verified caller.
+///
+/// # Errors
+/// Returns every error of [`AuthorizedQueryRunner::run_with`], a
+/// duplicate-column error, and [`ValaError::QueryResultTooLarge`] past
+/// `max_rows` rows or the result byte ceiling.
+pub async fn run_keyed_authorized(
+    runner: &AuthorizedQueryRunner,
+    statement: super::Statement,
+    max_rows: usize,
+) -> Result<Vec<BTreeMap<String, JsonValue>>, WyrdError> {
+    let mut rows = KeyedResultBuilder::new(max_rows, MAX_BYTES_CEILING);
+    let request = BifrostQueryRequest {
+        sql: statement.sql,
+        params: statement.params,
+        deadline_ms: None,
+        profile: false,
+        row_limit: None,
+    };
+    runner
+        .run_with(request, |batch| {
+            if rows.columns.is_empty() {
+                rows.accept_schema(&batch.schema())?;
+            }
+            rows.accept_batch(&batch)
+        })
+        .await?;
+    Ok(rows.rows)
 }
 
 /// Request parameters bundled for [`BoundedQuery::execute_stream`].

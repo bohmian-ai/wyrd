@@ -28,36 +28,110 @@ use wyrd_server_auth::Caller;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeWrite};
+use wyrd_server_registry::cards::resolve::ReactionResources;
 use wyrd_server_registry::cards::service::declare_card;
+use wyrd_server_verification::engines::EngineOutcome;
 use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::hosted::publications::{Publications, PublishCall};
 use wyrd_server_verification::hosted::workspace::Workspace;
 use wyrd_server_verification::inputs::InputResolver;
 use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::runner::EngineScript;
 use wyrd_server_verification::state::{RunState, StateError, StateRow, approval_id};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::Attribution;
-use wyrd_spec::card::verifier::{OWNER_OCCURRENCE_KEY, VerifierSpec};
-use wyrd_spec::envelope::{Card, CardKind};
-use wyrd_spec::ids::{ApprovalId, BindingId, CardUid, ExecutionId, SlotName};
+use wyrd_spec::auth::{Attribution, PermissionScope};
+use wyrd_spec::card::drift::DriftMethod;
+use wyrd_spec::card::operator::{NotifyChannel, Reaction};
+use wyrd_spec::card::verifier::{Check, OWNER_OCCURRENCE_KEY, VerifierSpec};
+use wyrd_spec::envelope::{Card, CardKind, SpecHash};
+use wyrd_spec::ids::{
+    ApprovalId, BindingId, CardUid, DestinationName, ExecutionId, FeatureName, SlotName,
+};
 use wyrd_spec::registry::{DeclarationOperationId, DeclareCardRequest};
 use wyrd_spec::request_id::RequestId;
-use wyrd_spec::verification::execution::{InputDeclaration, Producer, VerificationRequest};
+use wyrd_spec::verification::execution::{
+    ExecutedOutcome, ExecutedRequirement, InputDeclaration, Producer, RequirementDetail,
+    RequirementOutcome, RequirementResult, VerificationRequest,
+};
 use wyrd_spec::verification::state::{ApprovalOccurrence, ExecutionIdentity, ExecutionState};
-use wyrd_spec::verification::{PublicationName, TaskId};
+use wyrd_spec::verification::{
+    DriftReport, DriftVerdict, FeatureDriftReport, PublicationName, TaskId, VerificationVerdict,
+};
 use wyrd_sql::queries::cards::{
     NewCardRow, NewDeclarationOperation, get_card_by_uid, insert_card_row,
     insert_declaration_operation,
 };
+use wyrd_sql::queries::destinations::{StoredDestination, find_destinations, insert_destination};
 use wyrd_sql::queries::drift_baselines::DriftBaselineQueue;
 use wyrd_sql::queries::verification::{
-    BindingActivation, FrozenTarget, NewBinding, project_bindings, record_machine_authentication,
+    BindingActivation, NewBinding, NewDestinationReference, project_bindings,
+    record_machine_authentication, reference_destinations,
 };
 use wyrd_sql::queries::verifier_executions::{
     ClaimedExecution, Submission, SubmissionOutcome, VerifierExecutionQueue,
 };
 use wyrd_sql::row_types::cards::CardStatus;
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
+
+/// A script whose next `runs` executions each return a failed outcome whose
+/// one drift requirement scored `latency` as drifted.
+///
+/// # Panics
+/// Panics when a static feature name, task id, or check is invalid.
+#[must_use]
+pub fn failing_script(runs: usize) -> EngineScript {
+    let feature = FeatureName::new("latency").expect("feature name");
+    let report = DriftReport {
+        method: DriftMethod::Custom,
+        features: [(
+            feature.clone(),
+            FeatureDriftReport {
+                feature,
+                score: Some(3.0),
+                threshold: Some(1.0),
+                verdict: DriftVerdict::Drift,
+                evidence: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        verdict: DriftVerdict::Drift,
+    };
+    let outcome = ExecutedOutcome {
+        verdict: VerificationVerdict::Failed,
+        requirements: vec![ExecutedRequirement {
+            result: RequirementResult {
+                id: TaskId::new("drift").expect("task id"),
+                step: None,
+                item_index: None,
+                iteration_index: None,
+                statement: "The window does not drift.".to_owned(),
+                outcome: RequirementOutcome::Failed,
+                reason: "latency drifted".to_owned(),
+                actual: None,
+                citations: Vec::new(),
+                rejected_citations: Vec::new(),
+                data: None,
+                detail: Some(RequirementDetail::Drift(report)),
+            },
+            check: serde_json::from_value::<Check>(serde_json::json!({
+                "kind": "drift", "on": "inputs.samples", "method": "Custom",
+                "signal": { "kind": "Metric", "name": "latency_ms" },
+                "condition": { "kind": "Above", "limit": 250.0 }
+            }))
+            .expect("drift check decodes"),
+            provenance: None,
+            tool_calls: Vec::new(),
+        }],
+        steps: Vec::new(),
+        evidence: BTreeMap::new(),
+    };
+    let script = EngineScript::default();
+    for _ in 0..runs {
+        script.push(EngineOutcome::Completed(outcome.clone().into()));
+    }
+    script
+}
 
 /// Failure seeding or reading verification state.
 #[derive(Debug, thiserror::Error)]
@@ -346,6 +420,7 @@ impl VerificationFixture {
             &caller,
             &Uuid::now_v7().to_string(),
             request,
+            ReactionResources::default(),
         )
         .await
         .map_err(|error| failed(error.to_string()))?;
@@ -434,27 +509,133 @@ impl VerificationFixture {
         Ok(verifier)
     }
 
-    /// Register one Operator Card named `name` with `spec` directly, skipping
-    /// registration's connection-authority check; runtime tests use it for
-    /// connection-less HTTP Operators.
+    /// Store the active notification destination `name` sending `channel`.
     ///
     /// # Errors
-    /// Returns [`VerificationFixtureError`] when `spec` is not an Operator
-    /// spec or a write fails.
-    pub async fn operator(
+    /// Returns [`VerificationFixtureError`] when `name` or `channel` is
+    /// malformed, `name` is taken, `channel` names a connection the tenant
+    /// does not have, or a write fails.
+    pub async fn destination(
         &self,
         name: &str,
-        spec: &Value,
-    ) -> Result<CardUid, VerificationFixtureError> {
-        let card = card("Operator", name, "1.0.0", spec)?;
+        channel: &Value,
+    ) -> Result<StoredDestination, VerificationFixtureError> {
+        let failed = |error: String| VerificationFixtureError::Card(format!("{name}: {error}"));
+        let destination = DestinationName::new(name).map_err(|error| failed(error.to_string()))?;
+        let channel: NotifyChannel =
+            serde_json::from_value(channel.clone()).map_err(|error| failed(error.to_string()))?;
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
-        let uid = self.insert(&mut conn, &card).await?;
+        let stored = insert_destination(
+            &mut conn,
+            &destination,
+            &channel,
+            Attribution::direct(self.actor.id),
+        )
+        .await?
+        .ok_or_else(|| failed("the destination exists".to_owned()))?;
         conn.commit().await?;
-        Ok(uid)
+        Ok(stored)
+    }
+
+    /// The runtime account of the Service family `name`, holding the
+    /// built-in `workload` role as a deployed Service's account does; seeded
+    /// on first use.
+    ///
+    /// # Errors
+    /// Returns [`VerificationFixtureError`] when `name` is malformed or a
+    /// write fails.
+    pub async fn runtime_account(
+        &self,
+        name: &str,
+    ) -> Result<PrincipalId, VerificationFixtureError> {
+        let failed = |error: String| VerificationFixtureError::Card(format!("{name}: {error}"));
+        let family =
+            wyrd_spec::ids::CardName::new(name).map_err(|error| failed(error.to_string()))?;
+        let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+        let account = crate::server::family_account(
+            &mut conn,
+            &CardKind::Service,
+            &family,
+            self.actor.id.as_uuid(),
+        )
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+        crate::server::bind_role(
+            &mut conn,
+            account,
+            crate::server::PrincipalTable::ServiceAccount,
+            "workload",
+            &PermissionScope::All,
+        )
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+        conn.commit().await?;
+        Ok(PrincipalId::new(account))
+    }
+
+    /// Register the Service `name` with a due daily binding of the Verifier
+    /// `drift@1.0.0`, whose UID is `verifier`, that sends `reactions` on
+    /// failure, and activate its runtime account; returns the Service.
+    ///
+    /// Skips registration's reaction checks, so a test can bind what a
+    /// declaration refuses.
+    ///
+    /// # Errors
+    /// Returns [`VerificationFixtureError`] when a reaction is malformed or
+    /// names no stored destination, or a write fails.
+    pub async fn reacting_service(
+        &self,
+        name: &str,
+        verifier: &CardUid,
+        reactions: &[Value],
+    ) -> Result<CardUid, VerificationFixtureError> {
+        let failed = |error: String| VerificationFixtureError::Card(format!("{name}: {error}"));
+        let (owner, _) = self
+            .service_with(
+                name,
+                &serde_json::json!({ "verified_by": [{
+                    "verifier": { "kind": "Verifier", "name": "drift", "version": "1.0.0" },
+                    "runs_on": { "kind": "schedule", "cron": "0 2 * * *" },
+                    "on_failure": reactions,
+                }] }),
+            )
+            .await?;
+        let mut digests = Vec::new();
+        let mut references = Vec::new();
+        let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+        for reaction in reactions {
+            let reaction: Reaction = serde_json::from_value(reaction.clone())
+                .map_err(|error| failed(error.to_string()))?;
+            let digest = SpecHash::of(&reaction)
+                .map_err(|error| failed(error.to_string()))?
+                .to_string();
+            if let Reaction::Destination(named) = &reaction {
+                let stored = find_destinations(&mut conn, &[named.destination.as_str()]).await?;
+                references.push(NewDestinationReference {
+                    reaction_digest: digest.clone(),
+                    destination_id: stored
+                        .first()
+                        .ok_or_else(|| failed(format!("no destination {}", named.destination)))?
+                        .destination_id,
+                    message: named.message.clone(),
+                });
+            }
+            digests.push(digest);
+        }
+        reference_destinations(&mut conn, &owner, &references).await?;
+        conn.commit().await?;
+        let binding = self
+            .bind_schedule(&owner, &owner, verifier, "0 2 * * *", digests)
+            .await?;
+        self.activate(self.runtime_account(name).await?, &owner)
+            .await?;
+        self.make_binding_due(binding).await?;
+        Ok(owner)
     }
 
     /// Project one scheduled binding of `verifier` owned by the Service
-    /// `owner` and verifying `subject`, dispatching `operators` on failure.
+    /// `owner` and verifying `subject`, sending the reactions of these digests
+    /// on failure.
     ///
     /// A `subject` equal to `owner` is an owner-level binding keyed by
     /// [`OWNER_OCCURRENCE_KEY`]; any other subject is a component binding keyed
@@ -470,7 +651,7 @@ impl VerificationFixture {
         subject: &CardUid,
         verifier: &CardUid,
         cron: &str,
-        operators: Vec<FrozenTarget>,
+        reactions: Vec<String>,
     ) -> Result<BindingId, VerificationFixtureError> {
         let occurrence = if subject == owner {
             OWNER_OCCURRENCE_KEY
@@ -486,8 +667,8 @@ impl VerificationFixture {
                 subject_occurrence_key: occurrence.to_owned(),
                 card_uid: subject.clone(),
                 verifier_card_uid: verifier.clone(),
-                trigger: FrozenTarget::Digest("sha256:trigger".to_owned()),
-                operators,
+                trigger_digest: "sha256:trigger".to_owned(),
+                reactions,
                 activation: BindingActivation::Schedule {
                     cron: cron.to_owned(),
                     tz: None,

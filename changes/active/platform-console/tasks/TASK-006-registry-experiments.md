@@ -1,14 +1,16 @@
 ---
 id: TASK-006
-kind: implementation
-status: proposed
+kind: delivery-group
+status: superseded
 spec: SPEC-platform-console
-spec_revision: 5
+spec_revision: 6
 requirements: [REG-2, REG-3, WF-1, Q-1, VIS-1, AC-3, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
-depends_on: [TASK-005]
+depends_on: [TASK-005D]
 ---
 
 # Inspect exact Card versions and compare Runs
+
+> Scope only. [Plan this group as ordered slices](../design/delivery-sequence.md#execution-target-after-approval) before implementation.
 
 Take 005’s ten-kind inventory and versioned bindings into 003B’s shell. Use 004’s authorized charts and evidence navigation. Follow the [Service chart](../design/product-reads.md#service-charts) and [Experiment](../design/product-reads.md#experiments) tables. Use existing SDK registrations and recorded Runs, without requiring GitHub setup.
 

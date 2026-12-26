@@ -1,4 +1,4 @@
-//! A scheduled drift check over submitted samples fails and its Operator
+//! A scheduled drift check over submitted samples fails and its reaction
 //! alerts the on-call hook on the origin its connection supplies; a passing
 //! window alerts no one. A second Service control-charts the same latency
 //! against its fitted SPC baseline.
@@ -6,7 +6,7 @@
 //! The story follows the full scheduled lifecycle: register the baseline and
 //! the Service, let the real fitter fit the baseline, `observe.submit` the
 //! samples, make the schedule due, read the retained result back, and
-//! receive the Operator's delivery exactly once.
+//! receive the reaction's delivery exactly once.
 
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ impl Watch {
     /// # Panics
     /// Panics when a setup step fails or the baseline does not fit in time.
     async fn start() -> Self {
-        Self::start_with("latency-watch.yaml", "latency-shift").await
+        Box::pin(Self::start_with("latency-watch.yaml", "latency-shift")).await
     }
 
     /// Start the story's `service` Card with [`Self::deploy`] and wait for the
@@ -160,7 +160,7 @@ impl Watch {
 /// A shifted window of submitted latencies is recorded without judging, then
 /// fails its scheduled `latency-shift` run against the fitted baseline; the
 /// retained result names the Service, the requirement, the window, the
-/// baseline, and the PSI statistics, and the path-only Operator POSTs once to
+/// baseline, and the PSI statistics, and the path-only reaction POSTs once to
 /// the connection's origin with its bearer token.
 ///
 /// # Panics
@@ -168,8 +168,8 @@ impl Watch {
 /// early, duplicated, or differs.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn failed_schedule_alerts_its_operator_on_the_connection_origin() {
-    let mut watch = Watch::start().await;
+async fn failed_schedule_alerts_on_the_connection_origin() {
+    let mut watch = Box::pin(Watch::start()).await;
     watch.submit(std::iter::repeat_n(99, 100)).await;
     assert!(
         watch.hooks.received.try_recv().is_err(),
@@ -243,7 +243,7 @@ async fn failed_schedule_alerts_its_operator_on_the_connection_origin() {
 }
 
 /// A window spread like the healthy baseline's 0 to 99 ms passes its
-/// scheduled run, and the failure Operator is never invoked. The execution's
+/// scheduled run, and the failure reaction is never invoked. The execution's
 /// input record is its frozen selection of the submitted observations, and
 /// its read-back result carries the drift report its output record holds.
 ///
@@ -261,7 +261,7 @@ async fn passing_window_alerts_no_one() {
         /// The recorded selector.
         inputs: Value,
     }
-    let mut watch = Watch::start().await;
+    let mut watch = Box::pin(Watch::start()).await;
     watch.submit((0..100).map(|row| (row * 37) % 100)).await;
 
     let result = watch.judge().await;
@@ -312,14 +312,14 @@ async fn passing_window_alerts_no_one() {
 }
 
 /// A due schedule with no submitted samples is inconclusive, never a pass,
-/// and the failure Operator is never invoked.
+/// and the failure reaction is never invoked.
 ///
 /// # Panics
 /// Panics when a step fails, the verdict differs, or an alert arrives.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn empty_window_is_inconclusive_and_alerts_no_one() {
-    let mut watch = Watch::start().await;
+    let mut watch = Box::pin(Watch::start()).await;
     // The Service runs and authenticates, so its binding is active, but
     // submits nothing.
     watch.submit(std::iter::empty::<u32>()).await;
@@ -342,7 +342,7 @@ async fn empty_window_is_inconclusive_and_alerts_no_one() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn ready_spc_baseline_charts_a_scheduled_window() {
-    let watch = Watch::start_with("latency-steady.yaml", "latency-control").await;
+    let watch = Box::pin(Watch::start_with("latency-steady.yaml", "latency-control")).await;
     watch.submit(std::iter::repeat_n(99, 20)).await;
 
     let result = watch.judge().await;
@@ -392,22 +392,24 @@ async fn ready_spc_baseline_charts_a_scheduled_window() {
     watch.deployment.shutdown().await;
 }
 
-/// An Operator with only a path and no connection to supply its origin is
+/// A reaction with only a path and no connection to supply its origin is
 /// refused at registration.
 ///
 /// # Panics
 /// Panics when registration succeeds or is refused with another code.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn path_only_operator_without_connection_is_refused() {
+async fn path_only_reaction_without_connection_is_refused() {
     let deployment = Deployment::start().await;
 
     let refused = deployment
         .cards()
         .await
-        .declare_from_path(&fixture("invalid/operator-path-without-connection.yaml"))
+        .declare_from_path(&fixture(
+            "invalid/reaction-path-without-connection/service.yaml",
+        ))
         .await
-        .expect_err("a path-only Operator needs a connection");
+        .expect_err("a path-only reaction needs a connection");
 
     assert_eq!(refused.code(), "WYRD_SPEC_400_INVALID_OPERATOR");
     deployment.shutdown().await;

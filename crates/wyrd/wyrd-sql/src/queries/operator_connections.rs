@@ -81,6 +81,16 @@ const FIND_SQL: &str = concat!(
     " FROM wyrd.operator_connections WHERE provider = $1 AND name = $2"
 );
 
+/// Read the named connections' redacted views, holding each against change.
+/// `$1` and `$2` are aligned provider and name columns.
+const FIND_VIEWS_SQL: &str = concat!(
+    "SELECT ",
+    view_columns!(),
+    " FROM wyrd.operator_connections
+      WHERE (provider, name) IN (SELECT * FROM UNNEST($1::text[], $2::text[]))
+        FOR SHARE"
+);
+
 /// Apply one update to the exact row it was prepared from; `NULL` secret
 /// parameters keep the stored secret. No row is returned when the stored
 /// authority, status, secret version, or envelope changed since that read.
@@ -216,8 +226,8 @@ pub async fn get_connection(
 
 /// Read one connection by its tenant-unique (provider, name).
 ///
-/// Registration uses only the view; delivery also opens the sealed secret.
-/// Missing and other-tenant connections are both `Ok(None)`.
+/// Delivery uses it to open the sealed secret; registration reads only views,
+/// through [`find_connection_views`]. Missing and other-tenant connections are both `Ok(None)`.
 ///
 /// # Errors
 /// Returns the database error when the read fails, or a decode error.
@@ -232,6 +242,31 @@ pub async fn find_connection(
         .fetch_optional(&mut **conn.transaction())
         .await?;
     row.map(ConnectionRow::into_stored).transpose()
+}
+
+/// Read the redacted views of these (provider, name) connections, in no
+/// order, in one statement however many are named.
+///
+/// The sealed secret is never read. Missing and other-tenant connections are
+/// both absent from the answer. Each row stays share-locked until the caller's
+/// transaction ends, so what was read cannot change before that commit.
+///
+/// # Errors
+/// Returns the database error when the read fails, or a decode error.
+pub async fn find_connection_views<'n>(
+    conn: &mut TenantConn<'_>,
+    named: impl IntoIterator<Item = (OperatorProvider, &'n ConnectionName)>,
+) -> Result<Vec<OperatorConnectionView>, SqlxError> {
+    let (providers, names): (Vec<&'static str>, Vec<&str>) = named
+        .into_iter()
+        .map(|(provider, name)| (<&'static str>::from(provider), name.as_str()))
+        .unzip();
+    let rows: Vec<ViewRow> = sqlx::query_as(FIND_VIEWS_SQL)
+        .bind(providers)
+        .bind(names)
+        .fetch_all(&mut **conn.transaction())
+        .await?;
+    rows.into_iter().map(ViewRow::into_view).collect()
 }
 
 /// Apply one update to the connection exactly as `observed` was read.
@@ -345,32 +380,43 @@ where
 }
 
 #[cfg(test)]
-mod pg_tests {
+pub(in crate::queries) mod pg_tests {
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use sqlx::types::{Json, Uuid};
-    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes, plan_nodes};
 
-    use super::LIST_SQL;
+    use super::{FIND_VIEWS_SQL, LIST_SQL};
 
-    /// The node types of `plan` and every relation it scans sequentially.
-    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
-        let (mut types, mut scans) = (Vec::new(), Vec::new());
-        let mut nodes = vec![&plan[0]["Plan"]];
-        while let Some(node) = nodes.pop() {
-            types.push(node["Node Type"].clone());
-            if node["Node Type"] == "Seq Scan" {
-                scans.push(node["Relation Name"].clone());
+    /// Assert `plan` reads its table only by seeking `index` on `name`, with
+    /// no sequential scan and no sort anywhere.
+    ///
+    /// # Panics
+    /// Panics when the plan scans, sorts, reads another index, or uses the
+    /// index without the name.
+    pub(in crate::queries) fn assert_seeks_names(plan: &Value, index: &str) {
+        let mut seeks = Vec::new();
+        for node in plan_nodes(plan) {
+            let kind = node["Node Type"].as_str().unwrap_or_default();
+            assert!(
+                kind != "Seq Scan" && kind != "Sort" && kind != "Incremental Sort",
+                "{plan}"
+            );
+            if let Some(used) = node["Index Name"].as_str() {
+                let on = node["Index Cond"].as_str().unwrap_or_default();
+                seeks.push((used, on.contains("(name = ")));
             }
-            nodes.extend(node["Plans"].as_array().into_iter().flatten());
         }
-        (types, scans)
+        assert!(
+            !seeks.is_empty() && seeks.iter().all(|seek| *seek == (index, true)),
+            "{plan}"
+        );
     }
-
     /// Under the tenant policy, with 20,000 analyzed connections of another
     /// tenant and 300 of this one, a connection page, first or continued,
     /// reads connections on the tenant (provider, name) key in order, and the
-    /// resume key by its primary key: no sequential scan and no sort.
+    /// resume key by its primary key: no sequential scan and no sort. Reading
+    /// one or fifty connections by name seeks the same key once per name.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
@@ -421,9 +467,24 @@ mod pg_tests {
                     .fetch_one(&mut **conn.transaction())
                     .await
                     .expect("connection page explains");
-            let (types, scans) = shape(&plan);
-            assert!(scans.is_empty(), "{plan}");
-            assert!(!types.contains(&Value::from("Sort")), "{plan}");
+            let mut expected = vec!["operator_connections_data_tenant_id_provider_name_key"];
+            expected.extend(after.map(|_| "operator_connections_pkey"));
+            assert_eq!(plan_indexes(&plan, true), expected, "{plan}");
+        }
+        for count in [1, 50] {
+            let names: Vec<String> = (1..=count).map(|n| format!("ops-{n}")).collect();
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN (FORMAT JSON) {FIND_VIEWS_SQL}"
+            )))
+            .bind(vec!["slack"; names.len()])
+            .bind(&names)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("named read explains");
+            assert_seeks_names(
+                &plan,
+                "operator_connections_data_tenant_id_provider_name_key",
+            );
         }
     }
 }

@@ -32,6 +32,7 @@ const ROLES = {
   '--ok-text': ['#14603c', '#a9dfb6'],
   '--warn-text': ['#94500d', '#ffc07d'],
   '--danger-text': ['#a32630', '#ff968d'],
+  '--info-text': ['#336094', '#8bbafe'],
   '--code-bg': ['#f7f1ed', '#151219'],
   '--code-text': ['#131014', '#faf5f6'],
   '--code-muted': ['#6b6169', '#bab0be'],
@@ -86,7 +87,7 @@ test('each mode block draws native scrollbars and controls in its own scheme', (
     const start = css.indexOf(`[data-mode="${mode}"] {`);
     const body = css.slice(start, css.indexOf('}', start));
     assert.match(body, new RegExp(`color-scheme: ${mode};`), `brand/theme.css ${mode}`);
-    assert.match(body, /scrollbar-color: var\(--muted\) transparent;/, `brand/theme.css ${mode}`);
+    assert.match(body, /scrollbar-color: var\(--border\) transparent;/, `brand/theme.css ${mode}`);
   }
 });
 

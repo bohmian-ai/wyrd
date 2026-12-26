@@ -29,6 +29,8 @@ mod company_sso;
 mod console;
 mod contacts;
 mod methods;
+/// Upgrading an earlier release through the shipped binary.
+mod promotion;
 mod resets;
 mod setup;
 mod signup;
@@ -37,7 +39,7 @@ mod signup;
 mod stored_secrets;
 
 /// Tenant resource policy over its tenant and platform routes.
-mod tenant_policy;
+pub(crate) mod tenant_policy;
 
 /// The one header every Wyrd plane authenticates on.
 ///

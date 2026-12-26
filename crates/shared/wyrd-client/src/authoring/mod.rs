@@ -50,8 +50,8 @@ use wyrd_spec::refs::ReferenceSlotVisitor;
 use wyrd_spec::registry::CardSubmission;
 
 pub use kinds::{
-    Agent, Artifact, Audit, Binding, Component, Data, Experiment, Mcp, Model, Operator, Service,
-    Table, Trigger,
+    Agent, Artifact, Binding, Component, Data, Experiment, Mcp, Model, Reaction, Service, Table,
+    Trigger,
 };
 pub use verifier::{Action, Check, InputSlot, Requirement, Step, Trace, Verifier};
 pub use wyrd_spec::verification::ExecutionPlan;
@@ -617,10 +617,7 @@ card_ref_shorthands!(
     agent => Agent,
     mcp => Mcp,
     service => Service,
-    audit => Audit,
     verifier => Verifier,
-    trigger => Trigger,
-    operator => Operator,
 );
 
 impl CardRef {
@@ -762,13 +759,6 @@ impl Card {
             spec,
             source: None,
         }
-    }
-
-    /// This Card with the spec field `field` written into the spec itself,
-    /// as `#[serde(flatten)]` reads it.
-    fn flattening(mut self, field: &'static str) -> Self {
-        self.spec.flatten = Some(field);
-        self
     }
 
     /// The exact reference this Card registers as, when its version is set.

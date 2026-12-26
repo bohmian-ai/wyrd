@@ -655,6 +655,141 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
     }
 }
 
+/// Creating a Service account with one scoped role grants exactly the role's
+/// operations that apply at that scope: a destination or connection scope
+/// takes its own operation and leaves the other out. A role with nothing to
+/// contribute, or a target that does not exist, is refused with no account and
+/// no key. A family restriction alone grants nothing.
+///
+/// # Panics
+/// Panics when the server fails to start, an account holds more or less than
+/// its assignment contributes, or a refusal leaves an account or key behind.
+#[tokio::test(flavor = "current_thread")]
+async fn account_creation_grants_only_what_its_scope_takes() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let (_, admin_jwt) = user(&server, "cr-admin", &["admin"]).await;
+    let (status, connection) = send(
+        &server,
+        &admin_jwt,
+        Method::POST,
+        "/v1/tenants/test-tenant-1/operator-connections",
+        Some(
+            json!({ "provider": "slack", "name": "cr-slack", "workspace_id": "T0001",
+                     "bot_token": "xoxb-account-creation" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let connection = connection["connection_id"].clone();
+    let destination = server
+        .seed_destination(
+            "cr-alerts",
+            &json!({ "kind": "slack", "connection": "cr-slack",
+                     "channel_id": "C0123456789", "text": "verification failed" }),
+        )
+        .await
+        .expect("destination stores");
+    let (status, role) = send(
+        &server,
+        &admin_jwt,
+        Method::PUT,
+        "/v1/tenants/test-tenant-1/access/roles/cr_notifier",
+        Some(json!({ "operations": [
+            { "resource": "destinations", "action": "invoke" },
+            { "resource": "connections", "action": "use" },
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    let keys = async || {
+        let mut conn = server
+            .tenant_conn_for(server.data_tenant_id())
+            .await
+            .expect("tenant connection opens");
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wyrd.auth_api_keys")
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("keys count")
+    };
+
+    let held = keys().await;
+    let family = json!({ "card": { "family": { "kind": "Service", "name": "cr-checkout" } } });
+    for (case, role, scope) in [
+        ("notifier-card", "cr_notifier", family),
+        (
+            "admin-connection",
+            "admin",
+            json!({ "connection": connection }),
+        ),
+        (
+            "no-destination",
+            "cr_notifier",
+            json!({ "destination": Uuid::now_v7() }),
+        ),
+        (
+            "no-connection",
+            "cr_notifier",
+            json!({ "connection": Uuid::now_v7() }),
+        ),
+    ] {
+        let (status, problem) = send(
+            &server,
+            &admin_jwt,
+            Method::POST,
+            "/v1/tenants/test-tenant-1/principals",
+            Some(json!({ "name": case, "assignments": [{ "role": role, "scope": scope }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {problem}");
+        let (_, page) = call(
+            &server,
+            &admin_jwt,
+            Method::GET,
+            &format!("/v1/tenants/test-tenant-1/principals?name={case}"),
+        )
+        .await;
+        assert_eq!(page["principals"], json!([]), "{case}: no account");
+        assert_eq!(keys().await, held, "{case}: no key");
+    }
+
+    let restriction = json!({ "mode": "family", "kind": "Service", "name": "cr-checkout" });
+    let destination = json!({ "destination": destination });
+    let connection = json!({ "connection": connection });
+    for (body, permissions) in [
+        (
+            json!({ "name": "cr-sender", "assignments": [{ "role": "cr_notifier", "scope": destination }] }),
+            json!([{ "resource": "destinations", "action": "invoke", "scope": destination }]),
+        ),
+        (
+            json!({ "name": "cr-attacher", "assignments": [{ "role": "cr_notifier", "scope": connection }] }),
+            json!([{ "resource": "connections", "action": "use", "scope": connection }]),
+        ),
+        (
+            json!({ "name": "cr-restricted", "workload_restriction": restriction }),
+            json!([]),
+        ),
+    ] {
+        let (status, created) = send(
+            &server,
+            &admin_jwt,
+            Method::POST,
+            "/v1/tenants/test-tenant-1/principals",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = created["principal_id"]
+            .as_str()
+            .expect("created principal")
+            .parse()
+            .expect("uuid");
+        let effective = access(&server, &admin_jwt, id).await;
+        assert_eq!(effective["permissions"], permissions, "{effective}");
+    }
+}
+
 /// Unknown, deleted, foreign-tenant, and tenant-administrator principals all
 /// answer with one non-enumerating not-found error; malformed ids, unknown
 /// Roles, and out-of-range pages are validation errors.
@@ -1699,14 +1834,17 @@ async fn access_changes_reach_another_replica_within_the_bound() {
 }
 
 /// The choice list a subject picker reads pages every assignable principal
-/// by id with only an id and a label, resolves already-referenced ids beyond
+/// by id with only an id, a kind and a label, resolves already-referenced ids beyond
 /// the first page in one batch, and never names a deleted, tenant
-/// administrator, or foreign principal.
+/// administrator, or foreign principal. A page of one, a page of 50 and a
+/// batch of 200 ids each cost one account statement.
 ///
 /// # Panics
-/// Panics when the server fails to start, a fixture fails, or a page differs.
+/// Panics when the server fails to start, a fixture fails, a page differs,
+/// or a read issues another statement.
 #[tokio::test(flavor = "current_thread")]
 async fn principal_choices_page_and_resolve_referenced_ids() {
+    let capture = wyrd_testing::StatementCapture::installed(&["list_principal_choices_route"]);
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -1773,8 +1911,14 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
                 .map(String::as_str)
                 .collect();
             fields.sort_unstable();
-            assert_eq!(fields, ["label", "principal_id"], "{choice}");
-            listed.push(choice["principal_id"].as_str().expect("id").to_owned());
+            assert_eq!(fields, ["kind", "label", "principal_id"], "{choice}");
+            let id = choice["principal_id"].as_str().expect("id");
+            if id == admin.to_string() {
+                assert_eq!(choice["kind"], "user", "{choice}");
+            } else if services.iter().any(|service| id == service.to_string()) {
+                assert_eq!(choice["kind"], "service", "{choice}");
+            }
+            listed.push(id.to_owned());
         }
         match page["next"].as_str() {
             Some(next) => {
@@ -1799,8 +1943,31 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(
         page,
-        json!({"choices": [{"principal_id": beyond, "label": "pc-service-204"}], "next": null})
+        json!({
+            "choices": [{"principal_id": beyond, "kind": "service", "label": "pc-service-204"}],
+            "next": null
+        })
     );
+
+    let batch = services
+        .iter()
+        .take(200)
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    for (query, size) in [
+        ("limit=1".to_owned(), 1),
+        ("limit=50".to_owned(), 50),
+        (format!("limit=200&ids={batch}"), 200),
+    ] {
+        let _ = capture.take();
+        let uri = format!("/v1/tenants/test-tenant-1/principals/choices?{query}");
+        let (status, page) = call(&server, &admin_jwt, Method::GET, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["choices"].as_array().map(Vec::len), Some(size));
+        let statements = capture.take_touching(&["wyrd.auth_"]);
+        assert_eq!(statements.len(), 1, "{size}: {statements:?}");
+    }
 
     let too_many = vec![Uuid::nil().to_string(); 201].join(",");
     for uri in [
@@ -2258,13 +2425,30 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
 /// Every concrete built-in operation can be discovered separately.
 ///
 /// # Panics
-/// Panics if a named read or an operation used by a built-in role is missing.
+/// Panics if a named operation or one used by a built-in role is missing, or a
+/// retired operation is offered.
 #[tokio::test]
 async fn console_permission_catalog() {
     let seen = Box::pin(permission_catalog()).await;
-    for key in ["cards:read", "executions:read", "audit:read"] {
+    for key in [
+        "cards:read",
+        "executions:read",
+        "audit:read",
+        "destinations:read",
+        "destinations:write",
+        "destinations:invoke",
+        "connections:read",
+        "connections:write",
+        "connections:use",
+    ] {
         assert!(seen.contains(key), "missing {key}");
     }
+    assert!(
+        !seen
+            .iter()
+            .any(|key| key.starts_with("operators:") || key.starts_with("triggers:")),
+        "a retired operation is offered: {seen:?}"
+    );
     for role in wyrd_runtime::builtin_roles::BUILTIN_ROLES {
         for op in role.operations {
             if op.resource == wyrd_spec::auth::Resource::Wildcard {
@@ -2281,14 +2465,109 @@ async fn console_permission_catalog() {
     }
 }
 
+/// Creating a role never replaces one another administrator is creating at the
+/// same moment: the request waits for the competing write, answers `409`, and
+/// the winner's operations stand. A plain `PUT` still replaces.
+///
+/// # Panics
+/// Panics when the losing create changes the role, or either form answers
+/// anything else.
+#[tokio::test]
+async fn competing_role_creation_keeps_the_first_bundle() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let (_, admin_jwt) = user(&server, "race-admin", &["admin"]).await;
+    let uri = "/v1/tenants/test-tenant-1/access/roles/race_reader";
+    let put = async |condition: Option<&str>| {
+        let mut request = Request::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(condition) = condition {
+            request = request.header(header::IF_NONE_MATCH, condition);
+        }
+        let response = server
+            .oneshot_authenticated(
+                &admin_jwt,
+                request
+                    .body(Body::from(
+                        json!({ "operations": [{ "resource": "audit", "action": "read" }] })
+                            .to_string(),
+                    ))
+                    .expect("request builds"),
+            )
+            .await
+            .expect("request responds");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("response body reads");
+        let body: Value = serde_json::from_slice(&bytes).expect("response body is JSON");
+        (status, body)
+    };
+    let stored = async || {
+        let (status, page) = call(
+            &server,
+            &admin_jwt,
+            Method::GET,
+            "/v1/tenants/test-tenant-1/access/roles?name=race_reader",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page["roles"][0]["operations"].clone()
+    };
+
+    // The competitor has written the role and not committed it yet.
+    let first = json!([{ "resource": "cards", "action": "read" }]);
+    let mut competitor = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    wyrd_sql::queries::auth::insert_role(
+        &mut competitor,
+        Uuid::now_v7(),
+        &wyrd_runtime::RoleRef::new("race_reader").expect("role name"),
+        &first,
+        false,
+    )
+    .await
+    .expect("competitor writes");
+    let mut losing = Box::pin(put(Some("*")));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut losing)
+            .await
+            .is_err(),
+        "the create waits for the competing write"
+    );
+    competitor.commit().await.expect("competitor commits");
+    let (status, problem) = losing.await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["code"], "WYRD_SPEC_409_CONFLICT");
+    assert_eq!(stored().await, first);
+
+    let (status, problem) = put(Some("\"etag\"")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(stored().await, first);
+    let (status, body) = put(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored().await,
+        json!([{ "resource": "audit", "action": "read" }])
+    );
+}
+
 /// Card-only, execution-only, both, and neither grants stay strictly independent
 /// across compiled bindings, direct HTTP reads, publication lists, downloads,
 /// decoded Bifrost SQL identities and row counts, active revocation, and cold
-/// server reload without widening on upgrade.
+/// server reload without widening on upgrade. `audit:read` is independent of
+/// both: it alone opens neither, and only it reopens another caller's retained
+/// query.
 ///
 /// # Panics
 /// Panics if `cards:read` reveals executions, `executions:read` reveals Card
-/// definitions, revocation fails to stop subsequent reads, or reload widens.
+/// definitions, either implies or follows from `audit:read`, revocation fails to
+/// stop subsequent reads, or reload widens.
 #[tokio::test(flavor = "multi_thread")]
 async fn console_card_execution_split_and_revocation() {
     use secrecy::ExposeSecret as _;
@@ -2319,6 +2598,10 @@ async fn console_card_execution_split_and_revocation() {
             "split_unrelated",
             json!([{ "resource": "policy", "action": "read" }]),
         ),
+        (
+            "split_audit_only",
+            json!([{ "resource": "audit", "action": "read" }]),
+        ),
     ] {
         let (status, body) = send(
             &server,
@@ -2331,8 +2614,8 @@ async fn console_card_execution_split_and_revocation() {
         assert_eq!(status, StatusCode::OK, "{name}: {body}");
     }
 
-    // Bind four local password users covering all four combinations so we can
-    // also re-authenticate them cleanly after a cold server restart.
+    // Local password users cover every combination and can re-authenticate
+    // after a cold server restart.
     let pw = "split matrix password 2026";
     let enroll_split = async |name: &str, roles: &[&str]| {
         let assignments: Vec<_> = roles
@@ -2381,6 +2664,12 @@ async fn console_card_execution_split_and_revocation() {
     let (exec_id, exec_jwt) = enroll_split("split-exec", &["split_executions_only"]).await;
     let (both_id, both_jwt) = enroll_split("split-both", &["split_cards_only"]).await;
     let (_none_id, none_jwt) = enroll_split("split-none", &["split_unrelated"]).await;
+    let (audit_id, audit_jwt) = enroll_split("split-audit", &["split_audit_only"]).await;
+    let (_, exec_audit_jwt) = enroll_split(
+        "split-exec-audit",
+        &["split_executions_only", "split_audit_only"],
+    )
+    .await;
     // Bind `split_executions_only` directly to `split-both` so we can revoke it cleanly.
     let (status, bound) = send(
         &server,
@@ -2397,11 +2686,12 @@ async fn console_card_execution_split_and_revocation() {
     assert_eq!(status, StatusCode::OK, "{bound}");
     let both_exec_binding_id = bound["id"].as_str().expect("binding id").to_owned();
 
-    // Compiled access summary agrees with the four combinations.
-    for (pid, expect_cards, expect_execs) in [
-        (cards_id, true, false),
-        (exec_id, false, true),
-        (both_id, true, true),
+    // Compiled access summary agrees with each combination.
+    for (pid, expect_cards, expect_execs, expect_audit) in [
+        (cards_id, true, false, false),
+        (exec_id, false, true, false),
+        (both_id, true, true, false),
+        (audit_id, false, false, true),
     ] {
         let (status, summary) = call(
             &server,
@@ -2419,6 +2709,7 @@ async fn console_card_execution_split_and_revocation() {
         };
         assert_eq!(has("cards", "read"), expect_cards, "{summary}");
         assert_eq!(has("executions", "read"), expect_execs, "{summary}");
+        assert_eq!(has("audit", "read"), expect_audit, "{summary}");
     }
 
     // Seed a real Service Card, a recorded verification execution, and a publication.
@@ -2476,6 +2767,7 @@ async fn console_card_execution_split_and_revocation() {
         ("exec_only", exec_jwt.as_str(), false, true),
         ("both", both_jwt.as_str(), true, true),
         ("neither", none_jwt.as_str(), false, false),
+        ("audit_only", audit_jwt.as_str(), false, false),
     ] {
         // Direct HTTP Card inventory agrees with `cards:read`.
         let (status, body) = call(
@@ -2568,6 +2860,58 @@ async fn console_card_execution_split_and_revocation() {
                 assert_eq!(code, "WYRD_PERMISSION_403_DENIED_RBAC", "{label}");
             }
         }
+    }
+
+    // Reopening another caller's retained query needs `audit:read` beside the
+    // query's own sources: neither permission stands in for the other.
+    let bifrost =
+        |jwt: &str| Bifrost::query_only(&wyrd_testing::server_journeys::client(&base_url, jwt));
+    let request_id = bifrost(&both_jwt)
+        .sql_profiled(sql_count, &[])
+        .await
+        .expect("profiled query runs")
+        .terminal()
+        .profile
+        .as_deref()
+        .expect("terminal carries its profile")
+        .request_id
+        .clone();
+    let reopen = async |jwt: &str| {
+        bifrost(jwt)
+            .profile(&request_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                wyrd_client::bifrost::BifrostClientError::Transport(error) => {
+                    error.code().to_owned()
+                }
+                other => panic!("unexpected error: {other}"),
+            })
+    };
+    // Recording is asynchronous, so the authorized reader waits for it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match reopen(&exec_audit_jwt).await {
+            Ok(()) => break,
+            Err(code) => assert!(
+                code == "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND"
+                    && tokio::time::Instant::now() < deadline,
+                "execution and audit reader: {code}"
+            ),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        reopen(&exec_jwt).await,
+        Err("WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN".to_owned()),
+        "executions:read is not audit:read"
+    );
+    for (label, jwt) in [("cards_only", &cards_jwt), ("audit_only", &audit_jwt)] {
+        assert_eq!(
+            reopen(jwt).await,
+            Err("WYRD_PERMISSION_403_DENIED_RBAC".to_owned()),
+            "{label}"
+        );
     }
 
     let issued_download_url = issued_download_url.expect("authorized download URL captured");
@@ -2771,23 +3115,166 @@ async fn custom_role_rejects_uncatalogued_and_ineligible_operations() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// Measure the eight existing reads before composing the workspace overview.
+/// The Gateway totals read, the one overview read that is a `POST`.
+const GATEWAY_TOTALS: &str = "admin/gateway/usage/summary";
+
+/// The month's accepted ingress and current storage.
+const USAGE_SUMMARY: &str = "usage/summary";
+
+/// Every read the workspace overview issues: its route, its PostgreSQL
+/// statements, the tenant transactions they run in, and its Bifrost
+/// statements.
+///
+/// Statements of one transaction run one after another on its connection, so
+/// a read in one transaction is as many statements deep as it has statements.
+/// The Usage summary issues its three together, before its aggregate.
+const OVERVIEW_READS: [(&str, usize, usize, usize); 10] = [
+    ("access/counts", 2, 1, 0),
+    ("principals/users/invitations", 2, 1, 0),
+    ("identity/oidc/connections", 1, 1, 0),
+    ("identity/login-policy", 3, 1, 0),
+    ("admin/gateway/views/deployments", 2, 1, 0),
+    ("admin/gateway/views/controls", 3, 1, 0),
+    ("bifrost/expiration", 1, 1, 0),
+    ("integrations/github", 1, 1, 0),
+    (GATEWAY_TOTALS, 0, 0, 1),
+    (USAGE_SUMMARY, 3, 2, 1),
+];
+
+/// Read one overview route as `jwt`; `week` is the window of the Gateway
+/// totals.
 ///
 /// # Panics
-/// Panics if a route refuses the administrator, loses its response, or the
-/// capture misses a known read or detects additional product statements.
-#[tokio::test]
+/// Panics when the route refuses the caller or answers nothing.
+async fn overview_read(server: &WyrdTestServer, jwt: &str, path: &str, week: &Value) -> Value {
+    let uri = format!("http://localhost/v1/tenants/test-tenant-1/{path}");
+    let (status, body) = if path == GATEWAY_TOTALS {
+        send(server, jwt, Method::POST, &uri, Some(week.clone())).await
+    } else {
+        call(server, jwt, Method::GET, &uri).await
+    };
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    assert!(
+        body.as_object().is_some_and(|fields| !fields.is_empty()),
+        "{path}: {body}"
+    );
+    body
+}
+
+/// Drain the captured product statements. Transaction control and the read
+/// cut Oracle refreshes inside its own statement are not product reads.
+fn overview_statements(capture: &wyrd_testing::StatementCapture) -> Vec<(String, String)> {
+    let mut statements = capture.take();
+    statements.retain(|(_, sql)| {
+        let verb = sql
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        !matches!(
+            verb.trim_end_matches(';'),
+            "BEGIN" | "COMMIT" | "ROLLBACK" | "SET"
+        ) && !sql.contains("vala.oracle_read_table_cut(")
+    });
+    statements
+}
+
+/// Record one priced, one unpriced and one refused Gateway call, two accepted
+/// ingress sources and one standalone object, as the server's own recorders do.
+///
+/// # Panics
+/// Panics when a fixture value is invalid or a record is not accepted.
+async fn record_overview_traffic(server: &WyrdTestServer) {
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+    use wyrd_server_gateway::capture::call_capture_from_facts;
+    use wyrd_server_gateway::capture::capture_fixtures::refused_facts;
+    use wyrd_spec::accounting::Decimal;
+    use wyrd_spec::gateway::{CurrencyCode, GatewayCallOutcome, ModelRef};
+    use wyrd_spec::usage::UsageSource;
+
+    let tenant = server.data_tenant_id();
+    let outbox = &server.state().bifrost.scribe_outbox();
+    for (refused, priced) in [(true, false), (false, false), (false, true)] {
+        let model = ModelRef::from_projection("overview-00/m").expect("model address");
+        let mut row = call_capture_from_facts(refused_facts(tenant, model, chrono::Utc::now()))
+            .expect("the call row projects");
+        let recorded = &mut row.payload;
+        if !refused {
+            (recorded.refused, recorded.outcome, recorded.error_code) =
+                (false, GatewayCallOutcome::Succeeded, None);
+            recorded.usage = serde_json::from_value(wyrd_testing::gateway_harness::tokens(11, 4))
+                .expect("usage amounts");
+        }
+        if priced {
+            recorded.cost = Some(Decimal::new("0.5").expect("cost"));
+            recorded.currency = Some(CurrencyCode::new("USD").expect("currency"));
+            recorded.pricing_versions = ["v1".to_owned()].into();
+        }
+        assert!(outbox.stage(tenant, row), "the outbox takes the call");
+    }
+    let entry = |source, bytes| UsageEntry {
+        accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+        source,
+        bytes,
+        rows: 1,
+        objects: 0,
+    };
+    wyrd_server_outbox::usage::ScribeUsageEmitter::new(std::sync::Arc::clone(outbox))
+        .emit(
+            tenant,
+            Uuid::now_v7(),
+            &UsageSummary {
+                meter_version: wyrd_spec::usage::USAGE_METER_VERSION,
+                entries: vec![
+                    entry(UsageSource::Traces, 2),
+                    entry(UsageSource::CustomData, 3),
+                ],
+            },
+        )
+        .await
+        .expect("ingress is recorded");
+    let path = wyrd_storage::tenant_path::evidence(
+        tenant,
+        &wyrd_spec::auth::Sha256Hex::new(&"ab".repeat(32)).expect("a canonical digest"),
+        &wyrd_spec::storage::UploadId::from_uuid(Uuid::now_v7()),
+    );
+    let wyrd_storage::settings::BackendConfig::Local { root } =
+        server.state().storage.backend_config()
+    else {
+        panic!("the test server stores objects locally");
+    };
+    // Storage is measured by listing it, so the object must exist.
+    let stored = root.join(path.full.as_str());
+    std::fs::create_dir_all(stored.parent().expect("a parent directory"))
+        .expect("the directory exists");
+    std::fs::write(&stored, [b'x'; 100]).expect("the object is stored");
+    server
+        .record_object_for_test(
+            &path,
+            wyrd_spec::storage::ObjectState::Completed,
+            100,
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
+        .await
+        .expect("the object records");
+}
+
+/// The workspace overview is ten independent reads. Each keeps its own
+/// statement count and depth at one and at fifty rows, the ten together cost
+/// their sum, and the two analytical statements are in flight at one instant
+/// while the eight metadata reads answer without them.
+///
+/// # Panics
+/// Panics if a route refuses the administrator, reports other figures than
+/// were recorded, issues another number of statements, or waits for a sibling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn console_overview_owner_costs() {
-    let operations = [
-        ("access/counts", 2),
-        ("principals/users/invitations", 2),
-        ("identity/oidc/connections", 1),
-        ("identity/login-policy", 3),
-        ("admin/gateway/views/deployments", 2),
-        ("admin/gateway/views/controls", 3),
-        ("bifrost/expiration", 1),
-        ("integrations/github", 1),
-    ];
+    use chrono::{DurationRound as _, TimeDelta, Utc};
+    use futures_util::future::join_all;
+    use wyrd_testing::lock_waits::{
+        READ_CUT, await_waiting_readers, forget_read_cuts, hold, lock_pool,
+    };
+
     let capture = wyrd_testing::StatementCapture::installed(&[
         "read_access_counts",
         "list_user_invitations",
@@ -2797,6 +3284,8 @@ async fn console_overview_owner_costs() {
         "controls_view",
         "bifrost.expiration.list",
         "get_connection",
+        "usage_summary",
+        "read_usage_summary",
     ]);
     let github = wyrd_testing::github::GithubAppMock::start().expect("GitHub starts");
     let server = WyrdTestServer::builder()
@@ -2805,6 +3294,9 @@ async fn console_overview_owner_costs() {
         .await
         .expect("server starts");
     let (_, jwt) = user(&server, "overview-admin", &["admin"]).await;
+    let bucket = TimeDelta::hours(6);
+    let to = Utc::now().duration_trunc(bucket).expect("a UTC bucket") + bucket;
+    let week = json!({"section": "totals", "from": to - TimeDelta::days(7), "to": to});
     let mut names = Vec::new();
     let mut recipients = Vec::new();
     for count in [1, 50] {
@@ -2818,7 +3310,9 @@ async fn console_overview_owner_costs() {
                 Some(json!({"name": name,"adapter":"openai","auth":"none","capabilities":["chat_completions"]}))).await;
             assert_eq!(status, StatusCode::OK, "{deployment}");
             names.push(name);
+            record_overview_traffic(&server).await;
         }
+        server.project_usage().await.expect("usage is recorded");
         let next: Vec<_> = (recipients.len()..count)
             .map(|i| format!("person{i:02}@example.test"))
             .collect();
@@ -2834,15 +3328,19 @@ async fn console_overview_owner_costs() {
             assert_eq!(status, StatusCode::CREATED);
         }
         recipients.extend(next);
-        for (path, expected) in operations {
-            capture.take();
-            let uri = format!("http://localhost/v1/tenants/test-tenant-1/{path}");
-            let (status, body) = call(&server, &jwt, Method::GET, &uri).await;
-            assert_eq!(status, StatusCode::OK, "{path}: {body}");
-            assert!(
-                body.as_object().is_some_and(|fields| !fields.is_empty()),
-                "{path}: {body}"
+        // The first summary may also look up the usage table's definition,
+        // which Oracle then keeps.
+        capture.take();
+        overview_read(&server, &jwt, USAGE_SUMMARY, &week).await;
+        let first = overview_statements(capture);
+        assert!(first.len() <= 4, "{first:#?}");
+        for (path, statements, transactions, queries) in OVERVIEW_READS {
+            let _ = (
+                capture.take(),
+                capture.take_tenant_bindings(),
+                capture.take_submissions(),
             );
+            let body = overview_read(&server, &jwt, path, &week).await;
             if path == "access/counts" {
                 assert_eq!(body["people"]["active"], count, "{body}");
             }
@@ -2856,7 +3354,7 @@ async fn console_overview_owner_costs() {
                 returned.sort_unstable();
                 assert_eq!(returned, recipients);
             }
-            if path.starts_with("admin/gateway/") {
+            if path.starts_with("admin/gateway/views/") {
                 let returned: Vec<_> = body["deployments"]
                     .as_array()
                     .expect("deployments")
@@ -2872,24 +3370,69 @@ async fn console_overview_owner_costs() {
                     .collect();
                 assert_eq!(returned, names, "{path}");
             }
-            let statements = capture.take();
-            let reads = statements
-                .iter()
-                .filter(|(_, sql)| {
-                    let verb = sql
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or_default()
-                        .to_ascii_uppercase();
-                    !matches!(
-                        verb.trim_end_matches(';'),
-                        "BEGIN" | "COMMIT" | "ROLLBACK" | "SET"
-                    )
-                })
-                .count();
-            assert_eq!(reads, expected, "{path}: {statements:#?}");
+            if path == GATEWAY_TOTALS {
+                assert_eq!(
+                    body["counts"],
+                    json!({"requests": 3 * count, "failed": 0, "refused": count, "unpriced": count}),
+                );
+                let cost: f64 = body["costs"][0]["amount"]
+                    .as_str()
+                    .and_then(|amount| amount.parse().ok())
+                    .expect("a known cost");
+                let calls = u32::try_from(count).expect("a small count");
+                assert!((cost - f64::from(calls) / 2.0).abs() < 1e-9, "{body}");
+            }
+            if path == USAGE_SUMMARY {
+                let bytes = |source: &str| {
+                    body["totals"]
+                        .as_array()
+                        .expect("totals")
+                        .iter()
+                        .find(|total| total["source"] == source)
+                        .map(|total| &total["bytes"])
+                };
+                assert_eq!(bytes("traces"), Some(&json!(2 * count)), "{body}");
+                assert_eq!(bytes("custom_data"), Some(&json!(3 * count)), "{body}");
+                assert_eq!(body["storage"]["standalone_bytes"], 100 * count, "{body}");
+            }
+            let issued = overview_statements(capture);
+            assert_eq!(
+                (
+                    issued.len(),
+                    capture.take_tenant_bindings(),
+                    capture.take_submissions()
+                ),
+                (statements, transactions, queries),
+                "{path}: {issued:#?}"
+            );
         }
+
+        let composed = OVERVIEW_READS.map(|(path, ..)| overview_read(&server, &jwt, path, &week));
+        assert_eq!(join_all(composed).await.len(), 10);
+        let issued = overview_statements(capture);
+        assert_eq!(issued.len(), 15 + 3, "{issued:#?}");
+        assert_eq!(capture.take_submissions(), 2);
     }
+
+    let pool = lock_pool(&server).await;
+    forget_read_cuts(&pool).await;
+    let cuts = hold(&pool, &[READ_CUT]).await;
+    let (metadata, analytical): (Vec<_>, Vec<_>) = OVERVIEW_READS
+        .into_iter()
+        .partition(|(.., queries)| *queries == 0);
+    let reads = |paths: Vec<(&'static str, usize, usize, usize)>| {
+        join_all(
+            paths
+                .into_iter()
+                .map(|(path, ..)| overview_read(&server, &jwt, path, &week)),
+        )
+    };
+    tokio::join!(reads(analytical), async {
+        assert_eq!(reads(metadata).await.len(), 8);
+        await_waiting_readers(&pool, &[READ_CUT], 2).await;
+        assert_eq!(capture.take_submissions(), 2, "both are in flight");
+        cuts.rollback().await.expect("the cuts unlock");
+    });
     server.shutdown().await.expect("server shuts down");
 }
 

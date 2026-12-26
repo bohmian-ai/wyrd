@@ -3,6 +3,7 @@
  * a tenant API client that seeds real Cards, executions and telemetry, and one
  * Chromium page per journey. Callers own navigation and assertions.
  */
+import { createHash } from 'node:crypto';
 import { chromium, type BrowserContext, type BrowserContextOptions, type Locator, type Page } from 'playwright';
 import { expect } from 'vitest';
 import { browserContext, createHumanUser, exchangeApiKey, submitPasswordLogin } from './browser';
@@ -56,10 +57,42 @@ export type RunnerEvidence = {
   readonly expired: { readonly executionId: string };
 };
 
+/**
+ * One pull request reviewed twice at one head commit, on its own server. The
+ * older review ran to its verdicts; the newer one is still queued, and
+ * cancelled what the older had left waiting.
+ */
+export type ReviewsFixture = {
+  readonly server: string;
+  readonly tenantKey: string;
+  readonly adminKey: string;
+  readonly host: string;
+  readonly repositoryId: string;
+  readonly number: number;
+  readonly headSha: string;
+  readonly older: string;
+  readonly newer: string;
+};
+
+/**
+ * Notifications sent on their own server: one page of HTTP requests, then one
+ * execution that notified three destinations, of which two wait to retry.
+ */
+export type DeliveriesFixture = {
+  readonly server: string;
+  readonly tenantKey: string;
+  readonly adminKey: string;
+  /** Sends every waiting retry on another runtime, and answers once each is settled. */
+  readonly retryUrl: string;
+  /** HTTP requests the older execution sent. */
+  readonly earlier: number;
+};
+
 export type BoardFixture = {
   readonly origin: string;
   readonly server: string;
   readonly humanPassword: string;
+  readonly platformToken: string;
   readonly delayControlUrl: string;
   readonly tenants: readonly [TenantFixture, TenantFixture, ...TenantFixture[]];
   readonly boardExecution: {
@@ -69,6 +102,12 @@ export type BoardFixture = {
     readonly subjectUid: string;
   };
   readonly runnerEvidence?: Partial<RunnerEvidence>;
+  /** Bytes of accepted ingress recorded for the first tenant by source; seeded only when a Settings Overview journey is selected. */
+  readonly ingress?: Readonly<Record<string, number>>;
+  /** Seeded only when a review journey is selected. */
+  readonly reviews?: ReviewsFixture;
+  /** Seeded only when a delivery journey is selected. */
+  readonly deliveries?: DeliveriesFixture;
 };
 
 export function loadFixture(): BoardFixture {
@@ -84,6 +123,26 @@ export function runnerEvidence<K extends keyof RunnerEvidence>(fixture: BoardFix
   const evidence = fixture.runnerEvidence?.[part];
   if (!evidence) throw new Error(`WYRD_UI_BOARD.runnerEvidence.${part} was not seeded by the launcher`);
   return evidence as RunnerEvidence[K];
+}
+
+/** The reviewed pull request, and this fixture pointed at the server that holds it. */
+export function reviewsFixture(): { readonly fixture: BoardFixture; readonly reviews: ReviewsFixture } {
+  const board = loadFixture();
+  const { reviews } = board;
+  if (!reviews) throw new Error('WYRD_UI_BOARD.reviews was not seeded by the launcher');
+  const { server, tenantKey: key, adminKey } = reviews;
+  const [first, ...rest] = board.tenants;
+  return { reviews, fixture: { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] } };
+}
+
+/** The sent notifications, and this fixture pointed at the server that sent them. */
+export function deliveriesFixture(): { readonly fixture: BoardFixture; readonly deliveries: DeliveriesFixture } {
+  const board = loadFixture();
+  const { deliveries } = board;
+  if (!deliveries) throw new Error('WYRD_UI_BOARD.deliveries was not seeded by the launcher');
+  const { server, tenantKey: key, adminKey } = deliveries;
+  const [first, ...rest] = board.tenants;
+  return { deliveries, fixture: { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] } };
 }
 
 /** A name no other journey on the shared server uses. */
@@ -164,6 +223,21 @@ export class TenantApi {
     return new TenantApi(fixture, tenant, await exchangeApiKey(fixture.server, tenant.adminKey));
   }
 
+  /** The same tenant's API under another access token. */
+  withToken(token: string): TenantApi {
+    return new TenantApi(this.fixture, this.tenant, token);
+  }
+
+  /** This API under a new credential of the Service itself, whose verifications are recorded as its own. */
+  async asService(name: string, uid: string): Promise<TenantApi> {
+    const { credential } = await this.ok('POST', '/principals', {
+      name: unique('runtime'),
+      assignments: [{ role: 'editor', scope: 'all' }],
+      workload_restriction: { mode: 'family', kind: 'Service', name },
+    });
+    return new TenantApi(this.fixture, this.tenant, await exchangeApiKey(this.fixture.server, String(credential), uid));
+  }
+
   /** The tenant's API path for `path`. */
   path(path: string): string {
     return `/v1/tenants/${encodeURIComponent(this.tenant.key)}${path}`;
@@ -190,11 +264,37 @@ export class TenantApi {
     return json;
   }
 
-  /** Register version 1.0.0 of one Card and return its uid. */
-  async card(kind: 'Service' | 'Prompt' | 'Verifier', name: string, spec: unknown): Promise<string> {
-    const submission = { apiVersion: 'wyrd/v1', kind, metadata: { name, version: '1.0.0' }, spec, artifacts: [] };
-    const { root } = await this.ok('POST', '/cards', { submissions: [submission] });
-    return (root as { uid: string }).uid;
+  /** Register one Card version, storing `files` with it, and return its uid. */
+  async card(
+    kind: 'Service' | 'Prompt' | 'Verifier' | 'Agent' | 'Model' | 'Data' | 'Mcp' | 'Repository',
+    name: string,
+    spec: unknown,
+    version = '1.0.0',
+    files: Readonly<Record<string, Uint8Array>> = {},
+  ): Promise<string> {
+    const artifacts = Object.entries(files).map(([relative_path, bytes]) => ({
+      relative_path,
+      sha256: createHash('sha256').update(bytes).digest('base64'),
+      size_bytes: bytes.length,
+    }));
+    const submission = { apiVersion: 'wyrd/v1', kind, metadata: { name, version }, spec, artifacts };
+    const { root, upload_plans } = (await this.ok('POST', '/cards', { submissions: [submission] })) as {
+      root: { uid: string };
+      upload_plans: Array<{ entries: Array<{ relative_path: string; upload_id: string; plan: { data: { put_url: string } } }> }>;
+    };
+    const entries = upload_plans.flatMap((plan) => plan.entries);
+    if (entries.length !== artifacts.length) throw new Error(`${name} was planned ${entries.length} uploads`);
+    for (const { relative_path, upload_id, plan } of entries) {
+      const stored = await fetch(new URL(plan.data.put_url, this.fixture.server), {
+        method: 'PUT',
+        headers: { 'x-wyrd-access-token': `Bearer ${this.token}` },
+        body: files[relative_path] as Uint8Array<ArrayBuffer>,
+      });
+      if (!stored.ok) throw new Error(`PUT ${relative_path} answered ${stored.status}: ${await stored.text()}`);
+      await this.ok('POST', `/cards/upload/${upload_id}/complete`, { protocol: 'single_put', data: {} });
+    }
+    if (entries.length > 0) await this.ok('POST', `/cards/${root.uid}/complete`);
+    return root.uid;
   }
 
   prompt(name: string): Promise<string> {
@@ -230,8 +330,8 @@ export class TenantApi {
   }
 
   /** Save revision 1 of an analytics asset and return its id. */
-  async asset(title: string, definition: unknown): Promise<string> {
-    const { summary } = await this.ok('POST', '/analytics/assets', { title, definition });
+  async asset(title: string, definition: unknown, association?: unknown): Promise<string> {
+    const { summary } = await this.ok('POST', '/analytics/assets', { title, definition, association });
     return (summary as { id: string }).id;
   }
 
@@ -308,26 +408,43 @@ export class TenantApi {
   }
 
   async gauges(service: string, metrics: Readonly<Record<string, readonly PointSeed[]>>): Promise<void> {
-    await this.otlp('metrics', {
-      resourceMetrics: [
-        {
-          resource: this.resource(service, 'prod'),
-          scopeMetrics: [
-            {
-              metrics: Object.entries(metrics).map(([name, points]) => ({
-                name,
-                gauge: {
-                  dataPoints: points.map((point) => ({
-                    timeUnixNano: nanos(point.atMs),
-                    asDouble: point.value,
-                    attributes: otlpAttributes(point.attributes ?? {}),
-                  })),
-                },
-              })),
-            },
-          ],
+    await this.metrics(
+      service,
+      Object.entries(metrics).map(([name, points]) => ({
+        name,
+        gauge: {
+          dataPoints: points.map((point) => ({
+            timeUnixNano: nanos(point.atMs),
+            asDouble: point.value,
+            attributes: otlpAttributes(point.attributes ?? {}),
+          })),
         },
-      ],
+      })),
+    );
+  }
+
+  /** One delta histogram in seconds; each point is one interval holding a single sample. */
+  async histogram(service: string, name: string, points: readonly PointSeed[]): Promise<void> {
+    const explicitBounds = [0.1, 0.5, 1];
+    const dataPoints = points.map((point) => {
+      const above = explicitBounds.findIndex((bound) => point.value <= bound);
+      const bucket = above === -1 ? explicitBounds.length : above;
+      return {
+        startTimeUnixNano: nanos(point.atMs - 1_000),
+        timeUnixNano: nanos(point.atMs),
+        count: '1',
+        sum: point.value,
+        explicitBounds,
+        bucketCounts: Array.from({ length: explicitBounds.length + 1 }, (_, index) => (index === bucket ? '1' : '0')),
+        attributes: otlpAttributes(point.attributes ?? {}),
+      };
+    });
+    await this.metrics(service, [{ name, unit: 's', histogram: { aggregationTemporality: 1, dataPoints } }]);
+  }
+
+  private async metrics(service: string, metrics: readonly unknown[]): Promise<void> {
+    await this.otlp('metrics', {
+      resourceMetrics: [{ resource: this.resource(service, 'prod'), scopeMetrics: [{ metrics }] }],
     });
   }
 

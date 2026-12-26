@@ -242,6 +242,16 @@ check_selection "brand token change selects codegen drift, UI checks, Chromium s
 check_selection "generated SPA contracts change selects codegen drift, UI checks, Chromium suites, and server packaging" \
   "full_gate=false ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
   "crates/wyrd/wyrd-server/wyrd-ui/spa/generated/contracts.ts"
+for billing in crates/wyrd/wyrd-testing/src/billing.rs \
+  crates/wyrd/wyrd-server/src/config/billing.rs \
+  crates/wyrd/wyrd-server-platform/src/tenant_policy/routes.rs \
+  crates/wyrd/wyrd-sql/src/queries/tenant_policies.rs; do
+  check_selection "$billing alone selects the browser-free and Chromium billing journeys" \
+    "full_gate=false identity=true ci_lanes~test:wyrd ci_lanes~test:identity:ui" "$billing"
+done
+check_selection "the console's usage page alone selects the Chromium billing journey" \
+  "full_gate=false ui=true ci_lanes~test:identity:ui" \
+  "crates/wyrd/wyrd-server/wyrd-ui/spa/routes/tenant/UsagePage.tsx"
 check_selection "installer or init change selects CLI suite, local-dev journey, and bundle packaging" \
   "full_gate=false package_server=true package_server_debian=true package_server_rocky=true ci_lanes~test:wyrd ci_lanes~test:local-dev:journey" \
   "crates/wyrd/wyrd-cli/src/init.rs"
@@ -274,6 +284,9 @@ check_selection "Python example runs Python checks" "full_gate=false python=true
 check_selection "docs example Card runs every language's journeys" \
   "full_gate=false docs=true python=true typescript=true ci_lanes~test:examples ci_lanes~py:test:integration ci_lanes~ts:test:integration" \
   "examples/setup-check/no-refund-promise.yaml"
+check_selection "quickstart file runs the published starter, its console page, and server packaging" \
+  "full_gate=false ui=true package_server=true ci_lanes~test:quickstarts ci_lanes~test:board:ui ci_lanes~test:examples" \
+  "examples/quickstarts/python/table.py"
 check_selection "docs example Rust program runs the examples journeys only" \
   "full_gate=false python=false typescript=false ci_lanes~test:examples ci_lanes~check:examples" \
   "examples/setup-check/check.rs"
@@ -354,7 +367,7 @@ expect_jobs "server change runs hosted shard jobs with one writer per cache" \
 rust:families: test:wyrd test:shared (cache test, saves cache)
 rust:gateway: test:gateway:gate (cache test)
 rust:bifrost: test:bifrost:gate (cache test)
-rust:journeys: test:identity:journey test:identity:ui test:rust-sdk:journey test:local-dev:journey test:examples (cache test)
+rust:journeys: test:identity:journey test:identity:ui test:rust-sdk:journey test:local-dev:journey test:quickstarts test:examples (cache test)
 storage: test:storage:matrix (cache test)
 python: py:test:integration (cache test)
 typescript: ts:napi:check ts:test:integration (cache napi, saves cache)" \

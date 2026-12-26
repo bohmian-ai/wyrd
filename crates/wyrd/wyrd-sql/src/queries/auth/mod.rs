@@ -16,6 +16,9 @@ pub mod human_connections;
 pub mod local_passwords;
 pub mod login_policy;
 pub mod login_state;
+/// The invitation that enrolls a reserved tenant's first administrator, and
+/// the operator's tenant directory that shows it.
+pub mod owner_invitations;
 /// Discovery of the users and Service or Agent principals a tenant
 /// administrator can assign Roles to.
 pub mod principal_directory;
@@ -87,8 +90,8 @@ pub use role_bindings::{
     list_scope_bindings, replace_idp_user_bindings, subject_scopes,
 };
 pub use roles::{
-    RoleRow, RoleSelection, delete_role, insert_role, role_by_id, role_by_name, role_holder_counts,
-    role_page, role_total, roles_by_name, set_role_description,
+    RoleRow, RoleSelection, create_role, delete_role, insert_role, role_by_id, role_by_name,
+    role_holder_counts, role_page, role_total, roles_by_name, set_role_description,
 };
 pub use service_accounts::{
     ApiKeyLookupRow, ApiKeyOwner, ApiKeyStatus, ServiceAccountPrincipalRow, api_key_by_prefix,

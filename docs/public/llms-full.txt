@@ -1116,7 +1116,7 @@ Every workflow uses the same parts. Cards declare exact versions of what you shi
 
 **Problem.** Inputs, outputs, or model behavior shift slowly, and no single request fails.
 
-**Workflow.** Declare a baseline as a Data Card, record samples from your code, and run a [drift](/wyrd/build-and-verify/verify/verifier-recipes/#drift) Verifier on a schedule. An Operator on that binding can notify Slack or PagerDuty when a window fails; [React to a failure](/wyrd/build-and-verify/declare/bind-a-verifier/#3-react-to-a-failure) adds one.
+**Workflow.** Declare a baseline as a Data Card, record samples from your code, and run a [drift](/wyrd/build-and-verify/verify/verifier-recipes/#drift) Verifier on a schedule. A reaction on that binding can notify Slack or PagerDuty when a window fails; [React to a failure](/wyrd/build-and-verify/declare/bind-a-verifier/#3-react-to-a-failure) adds one.
 
 ## Next
 
@@ -1557,7 +1557,7 @@ It lists the Service, its components, and each bound Verifier. A Verifier with n
 
 ## 2. Run a Verifier on a schedule
 
-A schedule judges samples your service recorded over time, such as request latency, instead of one request. Add `runs_on` with a Trigger:
+A schedule judges samples your service recorded over time, such as request latency, instead of one request. Add `runs_on` with a schedule:
 
 ```yaml title="latency-watch.yaml"
 apiVersion: wyrd/v1
@@ -1576,9 +1576,7 @@ Only a Verifier whose inputs are `samples` can run on a schedule. The [drift rec
 
 ## 3. React to a failure
 
-Add `on_failure` with the Operators to run after a `failed` verdict:
-
-**latency-watch.yaml**
+Add `on_failure` with the reactions to send after a `failed` verdict:
 
 ```yaml title="latency-watch.yaml"
 apiVersion: wyrd/v1
@@ -1589,63 +1587,35 @@ metadata:
 spec:
   verified_by:
     - verifier: ./latency-shift.yaml
-      runs_on: ./daily.yaml
+      runs_on: {kind: schedule, cron: "0 0 * * *"}
       on_failure:
-        - ./alert-on-call.yaml
+        # Page the on-call hook. The origin comes from the connection.
+        - kind: http
+          method: post
+          url: /hooks/latency-shift
+          auth: {scheme: bearer, connection: on-call-hooks}
+          body:
+            execution_id: "{{execution_id}}"
+            summary: "{{summary}}"
 
 ```
 
-**daily.yaml**
+Each day at midnight UTC, the server judges the day's `latency` samples and, on a `failed` verdict, posts to the on-call hook. A reaction is either an `http` request or a workspace `destination`. Declaring any reaction needs `destinations:invoke`, and an `http` request that names a connection also needs `connections:use` on it.
 
-```yaml title="daily.yaml"
-apiVersion: wyrd/v1
-kind: Trigger
-metadata:
-  name: daily
-  version: 1.0.0
-spec:
-  description: Once a day at midnight UTC.
-  kind: schedule
-  cron: "0 0 * * *"
-
-```
-
-**alert-on-call.yaml**
-
-```yaml title="alert-on-call.yaml"
-apiVersion: wyrd/v1
-kind: Operator
-metadata:
-  name: alert-on-call
-  version: 1.0.0
-spec:
-  description: Page the on-call hook when latency shifts. The origin comes from the connection.
-  kind: http
-  method: post
-  url: /hooks/latency-shift
-  auth:
-    scheme: bearer
-    connection: on-call-hooks
-  body:
-    execution_id: "{{execution_id}}"
-    summary: "{{summary}}"
-
-```
-
-The Trigger now lives in its own file, so several bindings can share it. Each day at midnight UTC, the server judges the day's `latency` samples and, on a `failed` verdict, posts to the on-call hook. Declaring an `on_failure` binding needs the `operators:invoke` permission.
+A schedule and its reactions belong to this binding in this version of the Service. To change them, edit the file and declare a new version; the earlier version keeps what it declared.
 
 **Judge a whole conversation:**
 
-A `group_end` Trigger judges every turn sharing a `group_id` once the conversation goes quiet, and `on_verdict_change` runs Operators when that verdict changes. See the [grouped recipe](/wyrd/build-and-verify/verify/verifier-recipes/#grouped-session).
+A `group_end` binding judges every turn sharing a `group_id` once the conversation goes quiet, and `on_verdict_change` sends its reactions when that verdict changes. See the [grouped recipe](/wyrd/build-and-verify/verify/verifier-recipes/#grouped-session).
 
 ## Binding fields
 
 | Field | Required | Holds |
 | --- | --- | --- |
 | `verifier` | Yes | A path to the Verifier's file, or a declared Verifier |
-| `runs_on` | No | A `schedule` or `group_end` Trigger, or `pull_request` on a [Repository](/wyrd/build-and-verify/declare/declare-a-repository/), as a path, a declared Trigger, or inline. Absent, only your code runs the Verifier |
-| `on_failure` | No | Operators to run after a `failed` verdict. Not allowed with `group_end` |
-| `on_verdict_change` | No | Operators to run when a `group_end` verdict changes |
+| `runs_on` | No | A `schedule` or `group_end` activation, or `pull_request` on a [Repository](/wyrd/build-and-verify/declare/declare-a-repository/). Absent, only your code runs the Verifier |
+| `on_failure` | No | Reactions to send after a `failed` verdict. Not allowed with `group_end` |
+| `on_verdict_change` | No | Reactions to send when a `group_end` verdict changes |
 
 Any other field is rejected.
 
@@ -1656,7 +1626,7 @@ Any other field is rejected.
 | `WYRD_SDK_404_UNKNOWN_VERIFIER` from `verify` or `submit` | Call it on the Service or component that binds it, or add the binding |
 | `WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING` | The same Verifier is bound twice on one subject: remove one |
 | `WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH` | A schedule is set on a Verifier that doesn't judge `samples`: remove `runs_on` and call it from code |
-| `WYRD_PERMISSION_403_DENIED_RBAC` when you declare | Declare `on_failure` with a credential that has `operators:invoke` |
+| `WYRD_PERMISSION_403_DENIED_RBAC` when you declare | Declare `on_failure` with a credential that has `destinations:invoke` |
 
 ## Next
 
@@ -3492,7 +3462,7 @@ spec:
       check: {kind: assert, each: "inputs.outcomes[*]", operator: equals, expected: passed}
 ```
 
-Bind it beside `reply-rules` with a `group_end` Trigger:
+Bind it beside `reply-rules` with `group_end`:
 
 ```yaml
 verified_by:
@@ -4615,7 +4585,7 @@ Page: /wyrd/build-and-verify/verify/monitor-drift/
 
 Have the server check a checkout Service's latency on a schedule, with no call from your application.
 
-The application only records samples. A `schedule` Trigger tells the server when to judge them: each run judges the samples recorded since the previous one, called a window.
+The application only records samples. A `schedule` on the binding tells the server when to judge them: each run judges the samples recorded since the previous one, called a window.
 
 ## Before you start
 
@@ -4623,7 +4593,7 @@ Finish [Set up Wyrd](/wyrd/get-started/setup/). Work in its `quickstart` directo
 
 ## 1. Declare the check
 
-Save three Cards: the `checkout` Service, the `latency-budget` Verifier it is checked by, and the `every-minute` Trigger that runs it.
+Save two Cards: the `checkout` Service, whose binding sets the schedule, and the `latency-budget` Verifier it is checked by.
 
 ```yaml title="checkout/checkout.yaml"
 apiVersion: wyrd/v1
@@ -4633,9 +4603,12 @@ metadata:
   version: 1.0.0
 spec:
   verified_by:
-    # The server judges latency-budget on every-minute's schedule; no client call runs it.
+    # The server judges latency-budget every minute; no client call runs it.
     - verifier: ./latency-budget.yaml
-      runs_on: ./every-minute.yaml
+      runs_on:
+        description: At the start of every minute, UTC.
+        kind: schedule
+        cron: "* * * * *"
 
 ```
 
@@ -4660,19 +4633,6 @@ spec:
         signal: {kind: Metric, name: latency}
         condition: {kind: Statistical}
         profile: {kind: Custom, metric_name: latency, baseline_value: 0.0, alert_threshold: 100.0}
-
-```
-
-```yaml title="checkout/every-minute.yaml"
-apiVersion: wyrd/v1
-kind: Trigger
-metadata:
-  name: every-minute
-  version: 1.0.0
-spec:
-  description: At the start of every minute, UTC.
-  kind: schedule
-  cron: "* * * * *"
 
 ```
 
@@ -4992,7 +4952,7 @@ Each stored result names the exact Verifier and Service versions it judged.
 
 **Choose a real schedule:**
 
-A minute keeps this guide short. A production check usually runs hourly or daily, such as `cron: "0 * * * *"`. `cron` is evaluated in UTC unless the Trigger sets `tz`. A window missed while the server was down is skipped, not judged later.
+A minute keeps this guide short. A production check usually runs hourly or daily, such as `cron: "0 * * * *"`. `cron` is evaluated in UTC unless the binding sets `tz`. A window missed while the server was down is skipped, not judged later.
 
 ## If it fails
 
@@ -6229,6 +6189,8 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`.
 | `WYRD_SELF_COLLECT_SERVER_TRACES` | `true` to keep the server's own sampled traces, without customer data, for Platform admin's Performance page | Performance shows no server traces |
 | `WYRD_PLATFORM_METRICS_URL` | Your Prometheus-compatible backend's HTTP API base, such as `http://prometheus:9090`, scraping each server every 15 seconds with a `replica` label | Performance shows its metric panels as unconfigured |
 | `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` | Path to a file holding the backend's bearer token, if it needs one | The server calls the backend without a token |
+| `WYRD_DELETION_JOURNAL_URL` | A second bucket that you never roll back, in the same form as `WYRD_STORAGE_URL`. Wyrd reads it before serving, so restoring a backup cannot bring back a deleted workspace | Workspaces cannot be deleted. The server does not start if this names the same bucket as `WYRD_STORAGE_URL` |
+| `WYRD_DELETION_BACKUP_RETENTION_DAYS` | How many days your backups are kept | A finished deletion does not say when its last backup copy expires |
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash
@@ -6266,6 +6228,20 @@ login_url: https://wyrd.example.com/t/acme/login
 Store both credentials in your secret manager. The platform credential creates and recovers tenants; the tenant `admin_credential` is the tenant's first administrator. Give `login_url` and the password to the person named by `--admin-username`.
 
 `setup` is safe to rerun. For an active tenant it prints `is already set up; nothing to do.` and discloses nothing. If a run was interrupted, rerun the same command: it finishes the tenant and keeps the administrator the first run created. To add another tenant later, set `WYRD_PLATFORM_CREDENTIAL` and rerun `setup` with the new slug.
+
+### Provision from the browser
+
+People who run the deployment can also work in the platform console at `https://wyrd.example.com/platform`. Only registered platform administrators can sign in there. Register the first one with the platform credential, which stays out of the browser. The administrator and their password are saved together or not at all:
+
+```bash
+curl -X POST https://wyrd.example.com/platform/admins \
+  -H "X-Wyrd-Access-Token: Bearer $PLATFORM_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"jordan","password":"a passphrase of 15 to 128 characters"}'
+```
+
+In the console, open **Workspaces**, then **Create workspace**, and enter the first administrator's email. Wyrd reserves the workspace key and mails the invitation, or shows a setup link to hand over when [no mail relay](/wyrd/operate/add-people/#email-invitations) is configured or the relay refuses. The link works once, for 24 hours. The workspace activates when that person finishes setup, and until then the operator can issue a new link or revoke the invitation. Creating a workspace does not make the operator a member of it.
+
+The console asks for a fresh sign-in before a sensitive change. Recovering a tenant's administrator and rotating stored secrets need the platform credential and are not available in the browser.
 
 ## 5. Decide who can create a workspace
 
@@ -6534,6 +6510,8 @@ People sign in to Wyrd with a local username and password, or through your organ
 
 You connect the provider once per tenant. Wyrd only trusts a connection after a real test sign-in succeeds, so a typo in the issuer or client ID cannot lock your team out.
 
+This guide uses the API. An administrator can also stage, test and activate the connection in the UI under **Settings**, then **Sign-in**.
+
 ## Before you start
 
 - A tenant and its `admin_credential`, from [Deploy for a team](/wyrd/operate/deploy-wyrd-for-a-team/#4-create-the-first-tenant).
@@ -6694,15 +6672,15 @@ Wyrd recomputes a person's group roles at every sign-in. Remove someone from `wy
 Once the connection is active, you can make it the only way people sign in to the tenant. Password and Google or GitHub sign-in then stop, and so do the sessions and CLI sign-ins they started. API keys keep working.
 
 1. Sign in to the UI through your company provider, as an account that holds `admin`.
-2. Open **Settings**. **Require company SSO** shows how many active accounts cannot sign in through your company.
-3. Check **Require company SSO for every person** and select **Enable**.
+2. Open **Settings**, then **Sign-in**. **Workspace policy** shows how many active accounts cannot sign in through your company.
+3. Select **Require SSO**, confirm that you understand who loses access, and select **Require company SSO**.
 
-The page then reads `✓ Required`, and the sign-in page offers only your company provider. **Disable** works the same way. Disabling lets password and social sign-in start again, but every session and CLI sign-in that enabling ended stays ended.
+The page then says the workspace requires company SSO, and the sign-in page offers only your company provider. **Allow other methods** turns the requirement off in the same way. Turning it off lets password and social sign-in start again, but every session and CLI sign-in that the requirement ended stays ended.
 
 **Wyrd never links accounts:**
-A password, Google or GitHub account and a company account are separate accounts, even with the same email. Requiring company sign-in moves no roles, keys or history to the company account. Grant the company accounts their roles before you enable it. The warning count tells you how many accounts this leaves out.
+A password, Google or GitHub account and a company account are separate accounts, even with the same email. Requiring company sign-in moves no roles, keys or history to the company account. Grant the company accounts their roles before you require it. The warning count tells you how many accounts this leaves out.
 
-Enabling and disabling need a company sign-in from the last five minutes. An API key or a recovery session cannot change the policy. If your provider is down while company sign-in is required, people cannot sign in until it returns or you activate a replacement connection with the recovery key, as in step 5.
+Either change needs a company sign-in from the last five minutes. An API key or a recovery session cannot change the policy. If your provider is down while company sign-in is required, people cannot sign in until it returns or you activate a replacement connection with the recovery key, as in step 5.
 
 ## Without an identity provider
 
@@ -6754,7 +6732,7 @@ From then on, Wyrd emails each new or resent link separately to its recipient an
 | The provider says the redirect URI is invalid | Register the exact `callback_url` from step 1. If it names an internal address, set the server's `WYRD_PUBLIC_URL` to the public one and restart Wyrd |
 | `WYRD_AUTH_409_CONNECTION_NOT_TESTED` from activate | The test expired after 15 minutes, or you staged a new revision since. Rerun step 4 |
 | `WYRD_AUTH_409_CONNECTION_CONFLICT` | `expected_revision` is stale, or the recovery key is not an admin key of this tenant. Read the current revision with the step 1 call |
-| `WYRD_AUTH_403_RECENT_LOGIN_REQUIRED` when you enable or disable company sign-in | Sign in through your company again, return to **Settings**, and confirm again |
+| `WYRD_AUTH_403_RECENT_LOGIN_REQUIRED` when you change the company sign-in requirement | Sign in through your company again, return to **Settings**, then **Sign-in**, and confirm again |
 | A person signs in but every call returns `WYRD_PERMISSION_403_DENIED_RBAC` | They hold no grant yet. Bind one as in step 6, or check the `groups` claim and `group_role_map` if you map groups |
 
 ## Next
@@ -7057,6 +7035,8 @@ wyrd github connect
 ```
 
 Within 5 minutes, open `authorization_url` in a browser where you are signed in to the Wyrd web app as the same account. GitHub asks you to choose the repositories to install the App on, then to authorize the App. The browser ends on the connection's JSON with `"state":"active"`.
+
+In the web app, **Settings**, then **Integrations**, then **Connect GitHub** begins the same connection and shows the repositories it reaches.
 
 You can also start from GitHub: install the App from `https://github.com/apps/<slug>` while signed in to the Wyrd web app. Either way, Wyrd connects only after GitHub confirms the installation and that your GitHub account can reach it.
 
@@ -7592,7 +7572,7 @@ Files are mounted unchanged and unparsed. `fs.read` and `fs.search` serve raw te
 
 ### Bindings
 
-A binding attaches a Verifier to what it checks, under `verified_by`. It can sit on a Service, on one of its components (an Agent, Model, Data, Prompt, or any other Card the Service uses), or on a standalone Agent. A binding can also name a Trigger in `runs_on`, so the server runs it on a schedule, and Operators in `on_failure`. On a [Repository](/wyrd/build-and-verify/declare/declare-a-repository/), the `pull_request` Trigger queues one execution per binding for each new head or base of a ready pull request. Each execution is pinned to that source and to the policy selected when GitHub's delivery was accepted, and a newer source cancels the older one's unfinished work.
+A binding attaches a Verifier to what it checks, under `verified_by`. It can sit on a Service, on one of its components (an Agent, Model, Data, Prompt, or any other Card the Service uses), or on a standalone Agent. A binding can also carry a schedule in `runs_on`, so the server runs it, and reactions in `on_failure`. On a [Repository](/wyrd/build-and-verify/declare/declare-a-repository/), a `pull_request` binding queues one execution per binding for each new head or base of a ready pull request. Each execution is pinned to that source and to the policy selected when GitHub's delivery was accepted, and a newer source cancels the older one's unfinished work.
 
 ## Code or YAML
 
@@ -7613,7 +7593,7 @@ Wyrd runs a Verifier on three paths. They differ in when the verdict arrives, an
 | --- | --- | --- | --- |
 | Inline | `verify` | In the call's response | The application must decide before it responds or acts |
 | Queued | `submit` | Later; any process holding the execution can wait for it | The decision can wait, a model judge is too slow for the request, or evidence such as trace spans lands after the call |
-| Scheduled | A binding with a Trigger in `runs_on` | When the server runs the schedule | A time window of recorded samples needs judging. Only drift Verifiers are scheduled, and they refuse `verify` |
+| Scheduled | A binding with a schedule in `runs_on` | When the server runs the schedule | A time window of recorded samples needs judging. Only drift Verifiers are scheduled, and they refuse `verify` |
 
 `verify` runs the Verifier now and returns the result. These calls use `no-refund-promise`, the Verifier from the [setup check](/wyrd/get-started/setup/#3-check-it-end-to-end). A `failed` verdict is an ordinary value, not an exception:
 
@@ -7671,9 +7651,9 @@ Spans can land after the call that verifies them. A trace with no visible span h
 
 A completed result is final. Spans that land after it are judged only by a new execution.
 
-### Operators
+### Reactions
 
-An Operator reacts when a scheduled execution of a binding returns `failed`, by sending a Slack or PagerDuty notification or calling a URL. `verify` and `submit` never run Operators; your code reads their verdicts.
+A reaction is sent when a scheduled execution of a binding returns `failed`: a Slack or PagerDuty notification to a workspace destination, or a request to a URL. `verify` and `submit` never send one; your code reads their verdicts.
 
 ## Where the time goes
 
@@ -8006,7 +7986,7 @@ These are direct answers to the questions engineers ask before adopting Wyrd. Ea
 
 No. Wyrd returns a verdict; your application decides what to do with it. In the [finance API](/wyrd/understand/how-verification-works/#one-verification-end-to-end), the handler releases a report only when `result.passed` is true and holds it otherwise. If the handler ignored the verdict, nothing would stop the release.
 
-Enforcement lives in your code because the right response depends on the action: hold a report, rewrite a reply, ask a person, or log and continue. Executions a binding's Trigger creates can also notify through an [Operator](/wyrd/understand/how-verification-works/#operators), which reports a failure but does not undo anything.
+Enforcement lives in your code because the right response depends on the action: hold a report, rewrite a reply, ask a person, or log and continue. Executions the server starts for a binding can also send a [reaction](/wyrd/understand/how-verification-works/#reactions), which reports a failure but does not undo anything.
 
 ## When should I use verify, submit, or a schedule?
 
@@ -8164,7 +8144,7 @@ When to use each kind is in [Steps and checks](/wyrd/understand/how-verification
 
 A `trace` check reads every retained span with the trace ID from `bifrost.traces.spans`, as the executing account, ordered by start time then span ID, up to 10,000 spans. A larger trace, a refused or failed query, a timed-out read, an undecodable span, or an input with no trace makes it `inconclusive`. A trace with no visible span is `inconclusive` under `verify`; in a queued execution, each attempt before the last ends with error code `evidence_unavailable` and status `retrying` (3 attempts, 30 s then 60 s apart), and the last is `inconclusive`. [Trace evidence](/wyrd/understand/how-verification-works/#trace-evidence) explains the behavior.
 
-A `drift` check judges a scheduled window of `samples`. A Verifier with a `samples` slot or a `drift` check has only those, and is bound with a `schedule` Trigger and no `inputs`. `condition` is `Statistical`. A feature drifts when its score exceeds the threshold, and the requirement fails if any feature drifted; a window with no samples in a slot is `inconclusive`.
+A `drift` check judges a scheduled window of `samples`. A Verifier with a `samples` slot or a `drift` check has only those, and is bound with a `schedule` and no `inputs`. `condition` is `Statistical`. A feature drifts when its score exceeds the threshold, and the requirement fails if any feature drifted; a window with no samples in a slot is `inconclusive`.
 
 | `method` | Scores | `profile` |
 | --- | --- | --- |
@@ -8768,7 +8748,7 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | `cards.lookup` | `cards:read` | `{refs, uids, include_spec, include_inbound}`, at most 1000 refs and UIDs → `{items: [{card, spec?, inbound_refs?, more_inbound?}]}` | Read many exact Cards at once; missing, deleted and unreadable Cards are omitted; at most 50 readable inbound refs each |
 | `cards.related` | `cards:read` | `{card_ref, direction, kinds, include_spec, include_inbound, cursor}` → `{items, next_cursor}` | Page the readable Cards referencing (`inbound`) or referenced by (`outbound`) one exact Card, at most 50 per page |
 | `cards.repositories` | `cards:read` | `{query, show, repository_id, reachable, limit, cursor}` → `{items, next_cursor, total, undeclared_included}` | List Repository families joined to the GitHub connection, then reachable repositories without a Card |
-| `verification.get_binding` | `cards:read` | `{binding_id}` → binding status | Read one binding |
+| `verification.get_binding` | `cards:read` on the owner Card | `{binding_id}` → binding status | Read one binding; `last_execution_id` is null without `executions:read` on the Card it verified |
 | `verification.get_execution` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution status with its compact result | Read one execution |
 | `verification.get_execution_details` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution details: checks, provenance, steps, and pinned evidence | Read what one completed execution ran |
 | `verification.list_invocations` | `executions:read` on the execution's trusted parent | `{execution_id, limit?, cursor?}` → `{execution_id, status, items, next_cursor, history}` | Page invocation attempts and their progress |
@@ -8777,7 +8757,7 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | `verification.download_publication` | `executions:read` on the execution's trusted parent | The `verification.get_publication` arguments plus `path` for a directory → `{plan, size_bytes, sha256}` | Plan one publication file's download |
 | `verification.evidence` | `verifier:run` | `{files: [{sha256, size_bytes}]}` → `{uploads: [{sha256, upload_id, plan}]}` | Plan uploads for files the tenant lacks; complete each with `POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/complete` |
 | `verification.publish_evidence` | `verifier:run` on each subscribed Verifier | `{repository: "owner/name", tags: {commit}, input, value}` → `{evidence_id, repository, tags, input, status, matched_subscriptions, recorded_at}` | Publish a deferred input for one commit; waiting executions resume; `status` is `accepted` or `replayed` |
-| `verification.execute` | `verifier:run` on exact Verifier | Verifier, subject, optional `run_id`, and named input declarations → `VerificationResult` | Verify now and store the result; no Operator dispatch |
+| `verification.execute` | `verifier:run` on exact Verifier | Verifier, subject, optional `run_id`, and named input declarations → `VerificationResult` | Verify now and store the result; no reaction is sent |
 | `verification.enqueue` | `verifier:run` on exact Verifier | The `verification.execute` arguments plus optional `idempotency_key` → `{execution_id}` | Queue a verification; poll `verification.get_execution` |
 | `verification.cancel` | `verifier:run` on the execution's Verifier | `{execution_id}` → `{execution_id, status}` | Cancel unfinished queued work; settled work keeps its status |
 | `verification.decide_approval` | `verifier:approve` on the execution's Verifier and `executions:read` on its trusted parent | `{execution_id, approval_id, decision, reason?}` → `{approval_id, status, actor_id, decided_at, reason}` | Approve or reject one pending approval; the same execution continues; the same decision and reason replays |
@@ -8855,11 +8835,11 @@ A binding change reaches the subject's existing credentials within about five se
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `operator_connections.list` | `operators:read` | `{}` → `{connections}` | List connections |
-| `operator_connections.get` | `operators:read` | `{connection_id}` → OperatorConnectionView | Read one connection |
-| `operator_connections.create` | `operators:write` | `{request: CreateOperatorConnectionRequest}` → OperatorConnectionView | Create a Slack, PagerDuty, or HTTP connection |
-| `operator_connections.update` | `operators:write` | `{connection_id, request}` → OperatorConnectionView | Patch a connection; provider and name are fixed |
-| `operator_connections.disable` | `operators:write` | `{connection_id}` → OperatorConnectionView | Disable a connection |
+| `operator_connections.list` | `connections:read` | `{}` → `{connections}` | List connections |
+| `operator_connections.get` | `connections:read` on the connection | `{connection_id}` → OperatorConnectionView | Read one connection |
+| `operator_connections.create` | `connections:write` | `{request: CreateOperatorConnectionRequest}` → OperatorConnectionView | Create a Slack, PagerDuty, or HTTP connection |
+| `operator_connections.update` | `connections:write` on the connection | `{connection_id, request}` → OperatorConnectionView | Patch a connection; provider and name are fixed |
+| `operator_connections.disable` | `connections:write` on the connection | `{connection_id}` → OperatorConnectionView | Disable a connection |
 
 ## Saved analytics
 
@@ -9438,6 +9418,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_401_TOKEN_EXPIRED` | 401 | Token expired | Re-authenticate to obtain a fresh token. |
 | `WYRD_AUTH_401_UNAUTHENTICATED` | 401 | Not authenticated | Present a valid Wyrd token as `X-Wyrd-Access-Token: Bearer &lt;token&gt;`. |
 | `WYRD_AUTH_401_WORKLOAD_UID_REFUSED` | 401 | Workload root refused | `workload_uid` is optional. When supplied it must name an active, registered Service Card version in this tenant that the account's workload restriction allows; unknown and foreign roots are refused identically. Omit it to authenticate the account without workload context, or register the release and pass its exact Card UID. |
+| `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` | 402 | Workspace subscription unpaid | Do not retry. Ask a workspace administrator to read tenant/subscription and resolve the payment: at stage restricted, pay the outstanding invoice; at stage closed, an administrator can still export data and must start a new subscription; at stage review, contact the deployment's operator. |
 | `WYRD_AUTH_403_METHOD_UNAVAILABLE` | 403 | Method not available | Reload the page or read `GET /auth/browser/methods` and use a method it currently offers; retrying the same method does not help until an operator enables it. |
 | `WYRD_AUTH_403_ORIGIN_REFUSED` | 403 | Request origin refused | Send browser-session requests from the Wyrd application's own origin; cross-site and origin-less browser-session mutations are refused. |
 | `WYRD_AUTH_403_PRINCIPAL_ORPHANED` | 403 | The backing Service or Agent card has been soft-deleted | Re-declare the card or use a different principal to obtain a token. |
@@ -9446,6 +9427,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT` | 403 | Workspace limit reached | Sign in to a workspace this identity already owns, or ask an operator to retire one; retrying does not help. |
 | `WYRD_AUTH_403_UNREPRESENTABLE_DELEGATION` | 403 | Delegated permissions cannot be represented | The subject's and actor's shared permissions cannot be represented by token scopes, so the exchange issued no token. Exchange with grants whose exact shared authority fits the supported scopes, such as both parties holding the same explicit gateway deployment or model grant. |
 | `WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED` | 403 | Workload context required | This account is restricted to one workload family, so Card-attributed emission needs the exact release root. Exchange the key with `workload_uid`, send `x-wyrd-workload-uid`, or use the WyrdState loaded for that release. Generic authorized calls do not need a root. |
+| `WYRD_AUTH_403_WORKSPACE_DELETING` | 403 | Workspace is being deleted | A workspace administrator can sign in to the console and restore the workspace until its recovery ends; nothing else is accepted. |
 | `WYRD_AUTH_404_ADMIN_NOT_FOUND` | 404 | Admin resource not found in tenant | Confirm the issuer URL (and subject for bindings) and that the resource exists in the current tenant. |
 | `WYRD_AUTH_404_PRINCIPAL_NOT_FOUND` | 404 | Requested principal not found in tenant | The principal named by the `subject_token` or `actor_token` no longer exists in the current tenant. Re-authenticate both parties and retry the exchange. |
 | `WYRD_AUTH_409_ADMIN_CONFLICT` | 409 | Admin resource already exists or is still referenced | A trusted issuer or workload binding with this key already exists, or the issuer still has live bindings. Use a distinct key, or delete the bindings first (or with --cascade). |
@@ -9521,6 +9503,15 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_DATA_400_UNKNOWN_DATA_TYPE` | 400 | Unknown DataCard data type | Pass a supported data object, path, or explicit DataInterface. |
 | `WYRD_DATA_400_VALIDATION` | 400 | DataCard validation failed | Fix the DataCard schema, artifact, stats, or interface metadata. |
 
+## WYRD_DESTINATION
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_DESTINATION_404_NOT_FOUND` | 404 | Notification destination not found | List GET /v1/tenants/`{tenantKey}`/destinations in the same workspace and retry with one of those destination IDs. |
+| `WYRD_DESTINATION_409_CONFLICT` | 409 | Notification destination conflict | For a create, choose another name or PATCH the existing destination; for an edit or a test, read the destination again and retry with its current revision. |
+| `WYRD_DESTINATION_409_IN_USE` | 409 | Notification destination in use | Remove the binding reference before deleting, or PATCH the destination to `disabled` to stop its deliveries. |
+| `WYRD_DESTINATION_429_TEST_ATTEMPTS` | 429 | Too many notification tests | Wait `details.retry_after_seconds`, then send the test again. |
+
 ## WYRD_DRIFT
 
 | Code | Status | Title | Fix |
@@ -9551,7 +9542,6 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_GATEWAY_409_RESOURCE_CONFLICT` | 409 | Gateway resource conflicts with its current state | A revoked credential cannot be replaced, a credential referenced by a deployment cannot be deleted, a pricing version's content is immutable, and an identical batch creation still pending cannot be repeated. Use a new name or version, remove the referencing deployment first, or vary the batch metadata. |
 | `WYRD_GATEWAY_422_COST_UNBOUNDED` | 422 | Gateway call cost cannot be bounded | A rejecting budget covers the call or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count. |
 | `WYRD_GATEWAY_429_BUDGET_EXCEEDED` | 429 | Gateway budget exceeded | Wait for the next budget period, request a smaller bounded call, or ask a tenant administrator to raise the budget. |
-| `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` | 429 | Gateway capture staging is full | Nothing of the refused call was charged or sent upstream: retry the identical call after `details.retry_after_seconds`, or lower the request rate. |
 | `WYRD_GATEWAY_429_LIMIT_EXCEEDED` | 429 | Gateway limit exceeded | Retry after `details.retry_after_seconds`, reduce concurrency, or ask a tenant administrator to raise the limit. |
 | `WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE` | 502 | Gateway upstream unavailable | Retry with backoff. If failures persist, a tenant administrator should check the deployment's provider, credential, and fallback configuration. |
 | `WYRD_GATEWAY_504_DEADLINE_EXCEEDED` | 504 | Gateway deadline exceeded | Retry with a longer deadline or a smaller request. |
@@ -9760,15 +9750,15 @@ This page is generated from the error definitions in the Wyrd source.
 
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
-| `WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR` | 400 | Duplicate binding Operator | Remove the duplicate on_failure Operator from this binding. |
+| `WYRD_SPEC_400_DESTINATION_UNAVAILABLE` | 400 | Notification destination unavailable | Name an enabled notification destination that exists in this workspace, or ask a workspace administrator to create or enable it. |
+| `WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR` | 400 | Duplicate binding reaction | Remove the repeated destination or HTTP request from this on_failure or on_verdict_change list. |
 | `WYRD_SPEC_400_DUPLICATE_SUBMISSION` | 400 | Duplicate card submission | Submit each (kind, name, version) identity at most once per request. |
 | `WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING` | 400 | Duplicate verification binding | Remove the duplicate verified_by entry; one subject occurrence binds each Verifier version once. |
-| `WYRD_SPEC_400_INVALID_BINDING_REF_KIND` | 400 | Invalid verification binding reference kind | Set runs_on to a Trigger CardRef or inline TriggerSpec, and each on_failure entry to an Operator CardRef or inline OperatorSpec. |
-| `WYRD_SPEC_400_INVALID_OPERATOR` | 400 | Invalid Operator | Reference only failure-context fields in `{{field}}` templates, keep the URL origin literal https, and do not author server-owned headers. |
-| `WYRD_SPEC_400_INVALID_SERVICE_COMPONENT_KIND` | 400 | Invalid Service component kind | Move Verifier, Trigger, Operator, Audit, and Source cards out of Service.components; attach a Verifier with verified_by. |
+| `WYRD_SPEC_400_INVALID_OPERATOR` | 400 | Invalid reaction | Reference only failure-context fields in `{{field}}` templates, keep the URL origin literal https, and do not author server-owned headers. |
+| `WYRD_SPEC_400_INVALID_SERVICE_COMPONENT_KIND` | 400 | Invalid Service component kind | Move the Verifier out of Service.components and attach it with verified_by. |
 | `WYRD_SPEC_400_INVALID_VERIFIER_REF_KIND` | 400 | Invalid Verifier reference kind | Set verified_by[..].verifier to a Verifier CardRef. |
-| `WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE` | 400 | Operator connection unavailable | Create or re-enable an active connection of the Operator's provider with this name in the tenant, whose HTTP origin and auth scheme match the Operator. |
-| `WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH` | 400 | Trigger activation does not match Verifier | Attach a schedule Trigger only to a Verifier whose samples slots declare the recorded features it judges; attach a group_end Trigger only to a Verifier with source inputs, reacting through on_verdict_change; use the pull_request Trigger exactly on Repository bindings; supply other evidence through verify or submit. |
+| `WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE` | 400 | Operator connection unavailable | Create or re-enable an active connection of this provider with this name in the tenant, whose HTTP origin and auth scheme match the reaction. |
+| `WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH` | 400 | Activation does not match Verifier | Set a schedule runs_on only for a Verifier whose samples slots declare the recorded features it judges; set group_end only for a Verifier with source inputs, reacting through on_verdict_change; use pull_request only on Repository bindings; supply other evidence through verify or submit. |
 | `WYRD_SPEC_400_UNBOUND_VERIFIER_PEER` | 400 | Unbound Verifier peer | Add the Verifier CardRef to the Service, a Service component, or a submitted Agent verified_by list, or declare the shared Verifier separately. |
 | `WYRD_SPEC_400_VALIDATION` | 400 | Validation failed | Check the submitted Wyrd request fields against the published schema and retry. |
 | `WYRD_SPEC_404_NOT_FOUND` | 404 | Resource not found | Check that the referenced Wyrd resource exists. |

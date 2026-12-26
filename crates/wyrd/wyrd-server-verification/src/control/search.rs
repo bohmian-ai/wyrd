@@ -64,7 +64,7 @@ pub struct VerifySearch<'a> {
     /// Server state holding the analytical, registry and auth owners.
     state: &'a VerificationState,
     /// The authenticated caller every read runs as.
-    caller: &'a Caller,
+    pub(super) caller: &'a Caller,
 }
 
 impl<'a> VerifySearch<'a> {
@@ -79,7 +79,7 @@ impl<'a> VerifySearch<'a> {
     ///
     /// # Errors
     /// Returns authorization, planning, execution and result-ceiling errors.
-    async fn query(
+    pub(super) async fn query(
         &self,
         statement: Statement,
         max_rows: usize,
@@ -610,6 +610,8 @@ impl<'a> VerifySearch<'a> {
         Ok(ExecutionReviewAssociationResponse {
             execution_id: execution_id.to_string(),
             repository: req_str(row, "repository")?,
+            host: req_str(row, "host")?,
+            repository_id: req_str(row, "repository_id")?,
             generation: req_str(row, "generation")?,
             pr_number: opt_i64(row, "pr_number")?,
             head_sha: opt_str(row, "head_sha")?,
@@ -925,6 +927,8 @@ fn execution_row(row: &RowMap) -> Result<VerifyExecutionRow, WyrdError> {
         pr_number: opt_i64(row, "pr_number")?,
         review_set: opt_str(row, "review_set")?,
         head_sha: opt_str(row, "head")?,
+        review_host: opt_str(row, "review_host")?,
+        review_repository_id: opt_str(row, "review_repository_id")?,
         policy: opt_str(row, "policy")?,
         recorded_at: req_ts(row, "recorded_at")?,
         started_at: opt_ts(row, "started_at")?,
@@ -934,7 +938,7 @@ fn execution_row(row: &RowMap) -> Result<VerifyExecutionRow, WyrdError> {
 }
 
 /// `rows` as an in-memory row count.
-fn row_count(rows: u32) -> usize {
+pub(super) fn row_count(rows: u32) -> usize {
     usize::try_from(rows).unwrap_or(usize::MAX)
 }
 

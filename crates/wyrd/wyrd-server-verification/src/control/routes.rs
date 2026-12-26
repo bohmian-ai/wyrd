@@ -2,7 +2,8 @@
 //!
 //! Evidence upload planning, deferred evidence publication, direct execution, background submission,
 //! execution status and details, invocation and publication inspection,
-//! publication download planning, cancellation, approval decisions, and binding status. Evidence bytes travel
+//! publication download planning, cancellation, approval decisions, binding
+//! status, notification destination tests, and delivery history. Evidence bytes travel
 //! through the shared storage upload lifecycle. Each handler parses its
 //! path, header, and body, then delegates to [`VerificationControl`], which
 //! owns authorization, audit, tenancy, and error mapping.
@@ -13,8 +14,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use wyrd_spec::destination::{
+    DestinationDeliveryDetail, DestinationTestRequest, DestinationTestResult,
+    LatestDeliveriesRequest, LatestDeliveriesResponse, SearchDeliveriesRequest,
+    SearchDeliveriesResponse, SearchDestinationReferencesRequest,
+    SearchDestinationReferencesResponse, SearchDestinationTestsRequest,
+    SearchDestinationTestsResponse,
+};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
-use wyrd_spec::ids::{ApprovalId, BindingId, ExecutionId, SlotName};
+use wyrd_spec::ids::{ApprovalId, BindingId, ExecutionId, OperatorDispatchId, SlotName};
 use wyrd_spec::registry::{CardFilePreview, CardFilePreviewRequest};
 use wyrd_spec::storage::DownloadInitResponse;
 use wyrd_spec::verification::execution::{
@@ -25,6 +33,10 @@ use wyrd_spec::verification::execution::{
 };
 use wyrd_spec::verification::feedback::{
     FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery, SaveFindingFeedbackRequest,
+};
+use wyrd_spec::verification::review::{
+    PullRequestReviewMembersRequest, PullRequestReviewMembersResponse,
+    SearchPullRequestReviewsRequest, SearchPullRequestReviewsResponse,
 };
 use wyrd_spec::verification::search::{
     ExecutionDriftHistoryResponse, ExecutionDriftQuery, ExecutionGroupMemberPage,
@@ -37,9 +49,11 @@ use wyrd_spec::verification::{
     MAX_EXECUTE_BODY_BYTES, PublicationName, TaskId, VerificationBindingStatus,
 };
 
+use super::deliveries::DeliveryHistory;
 use super::search::VerifySearch;
 use super::service::{InputDownload, VerificationControl};
 use crate::domain_state::VerificationState;
+use crate::operators::DestinationTester;
 use crate::telemetry::record_submission;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -56,6 +70,8 @@ pub fn verification_router(state: VerificationState) -> OpenApiRouter<()> {
         .routes(routes!(verify_search))
         .routes(routes!(verify_summary))
         .routes(routes!(verify_values))
+        .routes(routes!(search_reviews))
+        .routes(routes!(review_members))
         .routes(routes!(evidence))
         .routes(routes!(publish_evidence))
         .routes(routes!(execute))
@@ -77,6 +93,12 @@ pub fn verification_router(state: VerificationState) -> OpenApiRouter<()> {
         .routes(routes!(preview_card_file))
         .routes(routes!(decide_approval))
         .routes(routes!(finding_feedback, save_finding_feedback))
+        .routes(routes!(test_destination))
+        .routes(routes!(search_destination_tests))
+        .routes(routes!(search_destination_references))
+        .routes(routes!(latest_deliveries))
+        .routes(routes!(search_deliveries))
+        .routes(routes!(get_delivery))
         .with_state(state)
 }
 
@@ -101,9 +123,13 @@ async fn decode_body<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Wy
 
 /// Read one verification binding's identities, activity, readiness, and cursor.
 ///
+/// The definition needs `cards:read` on the owner Card. `last_execution_id` is
+/// null without `executions:read` on the Card that execution verified.
+///
 /// # Errors
-/// Returns a stable Wyrd error when the path is malformed, the caller lacks
-/// `cards:read`, the binding is not in the caller's tenant, or a read fails.
+/// Returns a stable Wyrd error when the path is malformed, the caller holds no
+/// `cards:read` grant, the binding is not in the caller's tenant or its owner
+/// Card is not readable, or a read fails.
 #[utoipa::path(
     get,
     path = "/verification/bindings/{binding_id}",
@@ -118,7 +144,7 @@ async fn decode_body<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Wy
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not read Cards \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
-        (status = 404, description = "No such binding in the caller's tenant \
+        (status = 404, description = "No such binding is visible to the caller \
           (WYRD_VERIFICATION_404_BINDING_NOT_FOUND)", body = WyrdProblem),
         (status = 503, description = "The registry is unavailable, or no verifier is \
           configured for the access token (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
@@ -1223,6 +1249,71 @@ async fn get_execution_drift(
     ))
 }
 
+/// List retained pull request reviews, newest first: one row per review, also
+/// when two reviews share a head commit.
+///
+/// # Errors
+/// Returns validation, authorization, or Bifrost query errors.
+#[utoipa::path(
+    post,
+    path = "/verification/reviews/search",
+    request_body = SearchPullRequestReviewsRequest,
+    responses(
+        (status = 200, description = "Page of the reviews whose Repository executions the caller may read", body = SearchPullRequestReviewsResponse),
+        (status = 400, description = "Invalid range, page size or cursor (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
+    ),
+    tag = "Verification"
+)]
+#[tracing::instrument(
+    skip(state, caller, request),
+    fields(operation = "verification.reviews.search")
+)]
+async fn search_reviews(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<SearchPullRequestReviewsRequest>, JsonRejection>,
+) -> Result<Json<SearchPullRequestReviewsResponse>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|err| body_rejection(&err))?;
+    Ok(Json(
+        VerifySearch::new(&state, &caller).reviews(&request).await?,
+    ))
+}
+
+/// Page the Verifiers of one exact review with each one's recorded execution
+/// and failed requirements.
+///
+/// # Errors
+/// Returns validation, authorization, not-found, or Bifrost query errors.
+#[utoipa::path(
+    post,
+    path = "/verification/reviews/members",
+    request_body = PullRequestReviewMembersRequest,
+    responses(
+        (status = 200, description = "Page of members; a failed execution or judgment read carries its own problem", body = PullRequestReviewMembersResponse),
+        (status = 400, description = "Invalid page size or cursor (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
+        (status = 404, description = "No such review is readable by the caller (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
+    ),
+    tag = "Verification"
+)]
+#[tracing::instrument(
+    skip(state, caller, request),
+    fields(operation = "verification.reviews.members")
+)]
+async fn review_members(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<PullRequestReviewMembersRequest>, JsonRejection>,
+) -> Result<Json<PullRequestReviewMembersResponse>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|err| body_rejection(&err))?;
+    Ok(Json(
+        VerifySearch::new(&state, &caller)
+            .review_members(&request)
+            .await?,
+    ))
+}
+
 /// Read the pinned pull-request review association for an execution.
 ///
 /// # Errors
@@ -1434,5 +1525,264 @@ async fn preview_card_file(
     .map_err(|_| WyrdError::internal("the stored file path is not a valid tenant path"))?;
     Ok(Json(
         crate::hosted::inspection::preview(&state, &object, &stored, body.selection).await?,
+    ))
+}
+
+/// Send one synthetic message to a saved or draft notification target.
+///
+/// This is a real send: Slack posts it, and PagerDuty may open an incident and
+/// page someone. It saves nothing and starts no verification. An `unknown`
+/// outcome means no answer arrived; the message is never sent again
+/// automatically.
+///
+/// # Errors
+/// Returns a stable Wyrd error, with nothing sent, when the body is malformed,
+/// the caller lacks a grant the target needs, the destination or connection is
+/// missing, disabled, or changed, the workspace's test limit is spent, or the
+/// credential or registry is unavailable.
+#[utoipa::path(
+    post,
+    path = "/destination-tests",
+    request_body = DestinationTestRequest,
+    responses(
+        (status = 200, description = "What the provider answered: accepted, failed, or unknown", body = DestinationTestResult),
+        (status = 400, description = "The body or draft target is invalid, or the destination or \
+          connection is missing or disabled (WYRD_SPEC_400_VALIDATION, \
+          WYRD_SPEC_400_INVALID_OPERATOR, WYRD_SPEC_400_DESTINATION_UNAVAILABLE, \
+          WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks destinations:invoke on the saved \
+          destination or, for a draft, workspace destinations:write, workspace \
+          destinations:invoke, or connections:use on the connection \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "No such destination in the caller's workspace \
+          (WYRD_DESTINATION_404_NOT_FOUND)", body = WyrdProblem),
+        (status = 409, description = "The saved destination changed since the given revision \
+          (WYRD_DESTINATION_409_CONFLICT)", body = WyrdProblem),
+        (status = 429, description = "The workspace sent too many tests; Retry-After says when \
+          to try again (WYRD_DESTINATION_429_TEST_ATTEMPTS)", body = WyrdProblem),
+        (status = 503, description = "The connection credential or the registry is unavailable \
+          (WYRD_OPERATOR_503_KEY_UNAVAILABLE, WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Notification destinations"
+)]
+#[tracing::instrument(skip(state, caller, body), fields(operation = "destination.test"))]
+async fn test_destination(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    body: Result<Json<DestinationTestRequest>, JsonRejection>,
+) -> Result<Json<DestinationTestResult>, WyrdErrorResponse> {
+    let Json(request) = body.map_err(|rejection| body_rejection(&rejection))?;
+    Ok(Json(
+        DestinationTester::new(&state)
+            .send(&caller, request)
+            .await?,
+    ))
+}
+
+/// List recorded test sends, newest first. Tests are never deliveries: they
+/// belong to no execution.
+///
+/// # Errors
+/// Returns validation, authorization, or Bifrost query errors.
+#[utoipa::path(
+    post,
+    path = "/destination-tests/search",
+    request_body = SearchDestinationTestsRequest,
+    responses(
+        (status = 200, description = "Page of recorded test sends, newest first", body = SearchDestinationTestsResponse),
+        (status = 400, description = "Invalid range, page size, or cursor \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks destinations:read at every scope \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 503, description = "Retained history cannot be read now \
+          (WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Notification destinations"
+)]
+#[tracing::instrument(
+    skip(state, caller, request),
+    fields(operation = "destination.tests.search")
+)]
+async fn search_destination_tests(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<SearchDestinationTestsRequest>, JsonRejection>,
+) -> Result<Json<SearchDestinationTestsResponse>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|err| body_rejection(&err))?;
+    Ok(Json(
+        DeliveryHistory::new(&state, &caller)
+            .tests(&request)
+            .await?,
+    ))
+}
+
+/// List the Card versions whose bindings send to one destination, newest
+/// first. Each one keeps the destination from being removed. Cards the caller
+/// may not read are absent.
+///
+/// # Errors
+/// Returns validation, authorization, or registry errors.
+#[utoipa::path(
+    post,
+    path = "/destination-references/search",
+    request_body = SearchDestinationReferencesRequest,
+    responses(
+        (status = 200, description = "Page of at most 50 references of readable Cards", body = SearchDestinationReferencesResponse),
+        (status = 400, description = "Invalid destination ID or cursor \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks destinations:read on the destination, \
+          or cards:read at every scope (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Notification destinations"
+)]
+#[tracing::instrument(
+    skip(state, caller, request),
+    fields(operation = "destination.references.search")
+)]
+async fn search_destination_references(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<SearchDestinationReferencesRequest>, JsonRejection>,
+) -> Result<Json<SearchDestinationReferencesResponse>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|err| body_rejection(&err))?;
+    Ok(Json(
+        DeliveryHistory::new(&state, &caller)
+            .references(&request)
+            .await?,
+    ))
+}
+
+/// Read the newest delivery outcome of each named destination in one batch.
+///
+/// # Errors
+/// Returns validation, authorization, or Bifrost query errors.
+#[utoipa::path(
+    post,
+    path = "/destination-deliveries/latest",
+    request_body = LatestDeliveriesRequest,
+    responses(
+        (status = 200, description = "The newest readable outcome of each destination that has one", body = LatestDeliveriesResponse),
+        (status = 400, description = "Invalid range, page size, or cursor \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks destinations:read or executions:read at every scope \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 503, description = "Retained history cannot be read now \
+          (WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Notification destinations"
+)]
+#[tracing::instrument(
+    skip(state, caller, request),
+    fields(operation = "destination.deliveries.latest")
+)]
+async fn latest_deliveries(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<LatestDeliveriesRequest>, JsonRejection>,
+) -> Result<Json<LatestDeliveriesResponse>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|err| body_rejection(&err))?;
+    Ok(Json(
+        DeliveryHistory::new(&state, &caller)
+            .latest(&request)
+            .await?,
+    ))
+}
+
+/// List dispatches at their latest recorded outcome, newest first.
+///
+/// A row needs `destinations:read` on its destination, or for the workspace
+/// when it is an HTTP reaction, and `executions:read` on the Card its
+/// execution verified. Others are absent.
+///
+/// # Errors
+/// Returns validation, authorization, or Bifrost query errors.
+#[utoipa::path(
+    post,
+    path = "/destination-deliveries/search",
+    request_body = SearchDeliveriesRequest,
+    responses(
+        (status = 200, description = "Page of the dispatches the caller may read, each at its latest outcome", body = SearchDeliveriesResponse),
+        (status = 400, description = "Invalid range, page size, or cursor \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks destinations:read or executions:read at every scope \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 503, description = "Retained history cannot be read now \
+          (WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Notification destinations"
+)]
+#[tracing::instrument(
+    skip(state, caller, request),
+    fields(operation = "destination.deliveries.search")
+)]
+async fn search_deliveries(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<SearchDeliveriesRequest>, JsonRejection>,
+) -> Result<Json<SearchDeliveriesResponse>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|err| body_rejection(&err))?;
+    Ok(Json(
+        DeliveryHistory::new(&state, &caller)
+            .search(&request)
+            .await?,
+    ))
+}
+
+/// Read one dispatch: its recorded attempts and the other reactions of its
+/// execution that the caller may read.
+///
+/// # Errors
+/// Returns authorization, not-found, or Bifrost query errors.
+#[utoipa::path(
+    get,
+    path = "/destination-deliveries/{dispatch_id}",
+    params(("dispatch_id" = OperatorDispatchId, Path, description = "Dispatch ID from a delivery history row")),
+    responses(
+        (status = 200, description = "The recorded attempts and the readable reactions of the same execution", body = DestinationDeliveryDetail),
+        (status = 400, description = "The dispatch ID is not a valid UUIDv7 \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks destinations:read or executions:read at every scope \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "No such delivery is readable by the caller \
+          (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
+        (status = 503, description = "Retained history cannot be read now \
+          (WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Notification destinations"
+)]
+#[tracing::instrument(
+    skip(state, caller, path),
+    fields(operation = "destination.deliveries.get")
+)]
+async fn get_delivery(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    path: Result<Path<(TenantKey, OperatorDispatchId)>, PathRejection>,
+) -> Result<Json<DestinationDeliveryDetail>, WyrdErrorResponse> {
+    let Path((_, dispatch_id)) = path.map_err(|err| path_rejection(&err))?;
+    Ok(Json(
+        DeliveryHistory::new(&state, &caller)
+            .detail(dispatch_id)
+            .await?,
     ))
 }

@@ -25,6 +25,8 @@
     "--declare-fill":  { "group": "declare", "light": "#c5e557", "dark": "#c5e557", "role": "Citrus primary action." },
     "--declare-soft":  { "group": "declare", "light": "#f1e6ef", "dark": "#3b2941", "role": "Selected item background." },
     "--declare-ink":   { "group": "declare", "light": "#131014", "dark": "#131014", "role": "Ink on a citrus primary action." },
+    "--declare-fill-border": { "group": "declare", "light": "#a1b83f", "dark": "#a1b83f", "role": "Edge of the citrus primary action." },
+    "--declare-fill-hover":  { "group": "declare", "light": "#d4ed7e", "dark": "#d4ed7e", "role": "Hover fill of the citrus primary action." },
 
     "--observe":       { "group": "observe", "light": "#c5e557", "dark": "#c5e557", "role": "Observed value fill." },
     "--observe-soft":  { "group": "observe", "light": "#e5f3ae", "dark": "#485329", "role": "Highlighted observation." },
@@ -42,6 +44,8 @@
     "--ok-text":       { "group": "status", "light": "#14603c", "dark": "#a9dfb6", "role": "Success text — a readable green for a status word; light mode deepens --ok toward ink." },
     "--warn-text":     { "group": "status", "light": "#94500d", "dark": "#ffc07d", "role": "Warning text — a readable orange for a status word; light mode deepens --warn toward ink." },
     "--danger-text":   { "group": "status", "light": "#a32630", "dark": "#ff968d", "role": "Failure text — a readable red for a status word; light mode deepens and dark mode lifts --danger." },
+    "--info-text":     { "group": "status", "light": "#336094", "dark": "#8bbafe", "role": "Informational status word and icon (log Info level)." },
+    "--failure":       { "group": "status", "light": "#cd5154", "dark": "#ff8985", "role": "Failed row edge — the three-pixel leading bar. Never text; the row also carries the failed word and glyph." },
 
     "--code-bg":       { "group": "code", "light": "#f7f1ed", "dark": "#151219", "role": "Code surface — code and terminal blocks: the panel surface in light mode, the dark panel field lifted above the dark canvas in dark mode." },
     "--code-text":     { "group": "code", "light": "#131014", "dark": "#faf5f6", "role": "Code ink — default code text." },
@@ -62,6 +66,17 @@
     "--series-3":        { "group": "observe-canvas", "light": "#926596", "dark": "#b98cca", "role": "Third chart series." },
     "--series-4":        { "group": "observe-canvas", "light": "#642d66", "dark": "#e1affb", "role": "Fourth chart series." },
     "--series-5":        { "group": "observe-canvas", "light": "#61751c", "dark": "#c5e557", "role": "Fifth chart series." },
+    "--service-0":       { "group": "observe-canvas", "light": "#86518a", "dark": "#c799d8", "role": "First service in a trace." },
+    "--service-1":       { "group": "observe-canvas", "light": "#4074ae", "dark": "#8bbafe", "role": "Second service in a trace." },
+    "--service-2":       { "group": "observe-canvas", "light": "#267b75", "dark": "#6bc7b6", "role": "Third service in a trace." },
+    "--service-3":       { "group": "observe-canvas", "light": "#ac641a", "dark": "#eab26c", "role": "Fourth service in a trace." },
+
+    "--rail":        { "group": "rail", "light": "#311832", "dark": "#241329", "role": "Product rail background." },
+    "--rail-active": { "group": "rail", "light": "#543157", "dark": "#543157", "role": "Active and hovered product on the rail." },
+    "--rail-text":   { "group": "rail", "light": "#d3bed5", "dark": "#d3bed5", "role": "Inactive product icon on the rail." },
+    "--rail-mark":   { "group": "rail", "light": "#fffcf8", "dark": "#fffcf8", "role": "Wyrd mark wings on the rail." },
+    "--avatar-bg":   { "group": "rail", "light": "#eddae7", "dark": "#eddae7", "role": "Viewer avatar circle on the rail." },
+    "--avatar-ink":  { "group": "rail", "light": "#4a204e", "dark": "#4a204e", "role": "Viewer initials in the avatar." },
 
     "--weight-strong": { "group": "type", "light": "700", "dark": "600", "role": "Strong weight — headings, labels, and emphasis. Capped at 600 in dark mode, where light-on-dark text renders heavier." },
     "--r":             { "group": "geometry", "light": "2px", "dark": "2px", "role": "Radius — crisp two-pixel corners (true circles only for dots/avatars)." }
@@ -84,6 +99,7 @@
     { "ink": "--declare", "fill": "--declare-soft", "min": 4.0, "role": "selected declaration label" },
     { "ink": "--text", "fill": "--declare-soft", "min": 7.0, "role": "text in a selected declaration field" },
     { "ink": "--declare-ink", "fill": "--declare-fill", "min": 4.5, "role": "primary action label" },
+    { "ink": "--declare-ink", "fill": "--declare-fill-hover", "min": 4.5, "role": "hovered primary action label" },
 
     { "ink": "--text", "fill": "--observe-soft", "min": 7.0, "role": "text in a selected observation field" },
     { "ink": "--evidence-ink", "fill": "--observe", "min": 4.5, "role": "label on an observe fill (citrus is a fill, never text on a light field)" },
@@ -105,6 +121,12 @@
     { "ink": "--danger-text", "fill": "--surface-2", "min": 4.5, "role": "failure word in subordinate regions" },
     { "ink": "--danger-text", "fill": "--surface-hover", "min": 4.5, "role": "failure word on a hovered row" },
     { "ink": "--danger-text", "fill": "--danger-soft", "min": 4.5, "role": "failure word in a failure context field (the danger button label)" },
+    { "ink": "--info-text", "fill": "--bg", "min": 4.5, "role": "informational word on canvas" },
+    { "ink": "--info-text", "fill": "--surface", "min": 4.5, "role": "informational word on a panel" },
+    { "ink": "--info-text", "fill": "--surface-2", "min": 4.5, "role": "informational word in subordinate regions" },
+    { "ink": "--info-text", "fill": "--surface-hover", "min": 4.5, "role": "informational word on a hovered row" },
+    { "ink": "--info-text", "fill": "--declare-soft", "min": 4.5, "role": "informational word in a selected row" },
+    { "ink": "--info-text", "fill": "--nav-surface", "min": 4.5,"role": "informational word in the sidebar's Severity facet" },
     { "ink": "--ok-text", "fill": "--ok-soft", "min": 4.5, "role": "success badge label" },
     { "ink": "--warn-text", "fill": "--warn-soft", "min": 4.5, "role": "warning badge label" },
     { "ink": "--observe-text", "fill": "--observe-soft", "min": 4.5, "role": "observation badge label" },
@@ -112,6 +134,9 @@
 
     { "ink": "--text", "fill": "--nav-surface", "min": 7.0, "role": "navigation labels on the rail" },
     { "ink": "--muted", "fill": "--nav-surface", "min": 4.5, "role": "inactive navigation labels on the rail" },
+    { "ink": "--rail-text", "fill": "--rail", "min": 4.5, "role": "inactive product icon on the rail" },
+    { "ink": "--evidence", "fill": "--rail-active", "min": 4.5, "role": "active product icon on the rail" },
+    { "ink": "--avatar-ink", "fill": "--avatar-bg", "min": 4.5, "role": "viewer initials in the avatar" },
     { "ink": "--selected-border", "fill": "--surface", "min": 1.2, "role": "selected/filter border on a panel — separation only; the selected state also carries --declare-soft or a label" },
 
     { "ink": "--code-text", "fill": "--code-bg", "min": 7.0, "role": "code and terminal text" },

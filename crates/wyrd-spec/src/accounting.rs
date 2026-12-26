@@ -62,6 +62,14 @@ impl Decimal {
         self.0 == "0"
     }
 
+    /// Digits after the decimal point; none for a whole amount.
+    #[must_use]
+    pub fn fraction_digits(&self) -> usize {
+        self.0
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len())
+    }
+
     /// Borrows the normalized decimal text.
     #[must_use]
     pub fn as_str(&self) -> &str {

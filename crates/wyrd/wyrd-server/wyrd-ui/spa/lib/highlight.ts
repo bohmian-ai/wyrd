@@ -40,6 +40,12 @@ const ALIAS: Record<string, Language> = { py: 'python', ts: 'typescript', mts: '
 /** The longest text tokenized; a longer block stays plain so one value cannot stall the page. */
 const MOST = 65_536;
 const THEME = 'wyrd';
+const ROLES = createCssVariablesTheme({ name: THEME, variablePrefix: '--hl-', fontStyle: false });
+/** JSON braces and brackets, which the stock theme leaves without a role. */
+const BRACKETS = {
+  scope: ['punctuation.definition.dictionary', 'punctuation.definition.array'],
+  settings: { foreground: 'var(--hl-token-punctuation)' }
+};
 
 /** One run of a line's text and its syntax role; an empty role is plain. */
 export interface Token {
@@ -65,6 +71,24 @@ export function languageOf(word: string | undefined): Language {
 /** The language of a source path from its extension alone (`retry.py` → python, `Makefile` → text). */
 export const languageOfPath = (path: string) => languageOf(/\.([a-z0-9]+)$/i.exec(path)?.[1]);
 
+/** Where each quote first occurs in `text`, in order and without overlaps. */
+export function quoteRanges(text: string, quotes: readonly string[]): { readonly start: number; readonly end: number }[] {
+  const found = quotes
+    .filter((quote) => quote !== '')
+    .map((quote) => ({ start: text.indexOf(quote), length: quote.length }))
+    .filter(({ start }) => start >= 0)
+    .sort((a, b) => a.start - b.start);
+  const ranges: { start: number; end: number }[] = [];
+  let at = 0;
+  for (const { start, length } of found) {
+    const end = start + length;
+    if (end <= at) continue;
+    ranges.push({ start: Math.max(start, at), end });
+    at = end;
+  }
+  return ranges;
+}
+
 const plain = (code: string): Token[][] => code.split('\n').map((text) => [{ text, role: '' }]);
 
 /**
@@ -76,7 +100,7 @@ export function tokenize(code: string, language: Language): Token[][] {
   if (language === 'text' || code.length > MOST) return plain(code);
   try {
     highlighter ??= createHighlighterCoreSync({
-      themes: [createCssVariablesTheme({ name: THEME, variablePrefix: '--hl-', fontStyle: false })],
+      themes: [{ ...ROLES, tokenColors: [...(ROLES.tokenColors ?? []), BRACKETS] }],
       langs: [python, typescript, tsx, rust, sql, json, yaml, toml, markdown],
       engine: createJavaScriptRegexEngine()
     });

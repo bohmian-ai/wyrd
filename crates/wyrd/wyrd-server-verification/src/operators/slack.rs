@@ -7,7 +7,7 @@
 use serde_json::Value;
 use wyrd_spec::card::operator::OperatorFailureContext;
 
-use super::{Attempt, INVALID_REQUEST, PROVIDER_REJECTED, PROVIDER_TRANSIENT};
+use super::{Attempt, DeliveryFailureReason};
 
 /// Slack errors that are transient rather than configuration failures.
 const TRANSIENT: [&str; 5] = [
@@ -21,17 +21,25 @@ const TRANSIENT: [&str; 5] = [
 /// The `chat.postMessage` body posting the rendered `text` to `channel_id`.
 ///
 /// # Errors
-/// Returns a terminal [`INVALID_REQUEST`] attempt when the text template does
-/// not render against `context`.
+/// Returns a terminal [`DeliveryFailureReason::InvalidRequest`] attempt when
+/// the text template does not render against `context`.
 pub(super) fn message(
     channel_id: &str,
     text: &str,
     context: &OperatorFailureContext,
 ) -> Result<Value, Attempt> {
-    let text = context
-        .render(text)
-        .map_err(|_| Attempt::terminal(INVALID_REQUEST, "the Slack text template is invalid"))?;
+    let text = context.render(text).map_err(|_| {
+        Attempt::terminal(
+            DeliveryFailureReason::InvalidRequest,
+            "the Slack text template is invalid",
+        )
+    })?;
     Ok(serde_json::json!({ "channel": channel_id, "text": text }))
+}
+
+/// The `chat.postMessage` body posting the fixed test message to `channel_id`.
+pub(super) fn test_message(channel_id: &str) -> Value {
+    serde_json::json!({ "channel": channel_id, "text": super::test_send::TEST_MESSAGE })
 }
 
 /// Classify a 2xx Slack reply body: delivered when its JSON `ok` is true,
@@ -45,9 +53,9 @@ pub(super) fn outcome(reply: &[u8]) -> Attempt {
     let code = reply["error"].as_str().unwrap_or("unknown_error");
     let message = format!("Slack refused the message: {code}");
     if TRANSIENT.contains(&code) {
-        Attempt::retry(PROVIDER_TRANSIENT, &message)
+        Attempt::retry(DeliveryFailureReason::ProviderTransient, &message)
     } else {
-        Attempt::terminal(PROVIDER_REJECTED, &message)
+        Attempt::terminal(DeliveryFailureReason::ProviderRejected, &message)
     }
 }
 

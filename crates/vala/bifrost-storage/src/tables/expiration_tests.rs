@@ -99,6 +99,13 @@ const BUILTIN_LAYOUT_LEDGER: &[(&str, &str, &str, PartitionTransformWire, &[&str
         &["approval_id", "execution_id"],
     ),
     (
+        "verification",
+        "deliveries",
+        "occurred_at",
+        PartitionTransformWire::Day,
+        &["dispatch_id", "execution_id", "destination_id"],
+    ),
+    (
         "storage",
         "objects",
         "recorded_at",
@@ -170,8 +177,15 @@ const BUILTIN_LAYOUT_LEDGER: &[(&str, &str, &str, PartitionTransformWire, &[&str
     ),
     (
         "system",
+        "destination_tests",
+        "tested_at",
+        PartitionTransformWire::Day,
+        &["test_id", "destination_id"],
+    ),
+    (
+        "system",
         "usage_hourly",
-        "hour_start",
+        "accepted_at",
         PartitionTransformWire::Day,
         &["delivery_id"],
     ),

@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use axum::extract::FromRef;
 use tokio_util::sync::CancellationToken;
-use wyrd_runtime::Permission;
+use wyrd_runtime::{Permission, Principal};
 use wyrd_server_auth::audit;
+use wyrd_server_auth::tenant_policy::ReviewAccess;
 use wyrd_server_auth::{AuthHandles, Caller, TenantPolicies};
 use wyrd_server_bifrost::Bifrost;
 use wyrd_server_foundation::{ServerPostgres, ServerSettings, registry_db_error};
@@ -87,6 +88,21 @@ impl RegistryState {
     ) -> Result<(), WyrdError> {
         self.tenant_policies
             .admit(self.postgres.operator_pool().as_ref(), tenant, resources)
+            .await
+    }
+
+    /// Admits any request of `principal` against its workspace's unpaid
+    /// subscription, reads included; see [`TenantPolicies::admit_caller`].
+    ///
+    /// # Errors
+    /// As [`TenantPolicies::admit_caller`].
+    pub async fn admit_caller(&self, principal: &Principal) -> Result<(), WyrdError> {
+        self.tenant_policies
+            .admit_caller(
+                self.postgres.operator_pool().as_ref(),
+                principal,
+                ReviewAccess::None,
+            )
             .await
     }
 

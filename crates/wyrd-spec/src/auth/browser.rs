@@ -392,6 +392,16 @@ pub struct BrowserSessionView {
     /// The principal's current operations as `resource:action` names,
     /// resolved for this request; informational only, never authority.
     pub permissions: Vec<String>,
+    /// Whether this principal can manage a hosted subscription here: the
+    /// deployment has a billing authority and the principal administers the
+    /// workspace. Informational only; every billing route checks again.
+    #[serde(default)]
+    pub hosted_billing: bool,
+    /// Whether the workspace is being deleted. Such a session can only read
+    /// the deletion and, for an administrator, restore the workspace; every
+    /// other route refuses it.
+    #[serde(default)]
+    pub deleting: bool,
     /// The session's absolute expiry; it never slides.
     pub expires_at: DateTime<Utc>,
 }

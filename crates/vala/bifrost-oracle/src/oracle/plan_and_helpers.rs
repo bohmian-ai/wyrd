@@ -1045,12 +1045,14 @@ pub(super) fn authorize_resolved_tables(
     );
     for (binding, table_uid) in resolved {
         if context.principal.kind != wyrd_runtime::PrincipalKind::System
-            && crate::tables::QueryProfilesTable::is(&binding.table_ref)
+            && (crate::tables::QueryProfilesTable::is(&binding.table_ref)
+                || crate::tables::DestinationTestsTable::is(&binding.table_ref)
+                || crate::tables::DeliveriesTable::is(&binding.table_ref))
         {
             tracing::warn!(
                 request_id = %context.request_id,
                 table = %binding.table_ref,
-                "Oracle refused a direct query over executed query profiles"
+                "Oracle refused a direct query over a System-only table"
             );
             return Err(BifrostError::QueryForbidden);
         }

@@ -155,27 +155,17 @@ test("declaring the graph again is idempotent", async ({ cards, desk }) => {
   const again = await cards.declareFromPath(DESK);
 
   expect(again.root).toEqual(desk.root);
-  // The desk's only binding has no schedule Trigger, so none is projected.
+  // The desk's only binding has no schedule, so none is projected.
   expect((await cards.get(again.root)).status?.verification).toBeUndefined();
 });
 
 test("cards get returns every kind typed", async ({ cards, model, desk }) => {
   const baseline = await cards.declareFromPath(fixture("cards/latency_baseline/latency-baseline.yaml"));
-  const daily = await cards.declareFromPath(fixture("cards/scheduled_drift_alerts_operator/daily.yaml"));
-  const refs = [baseline, daily, model, desk].flatMap((receipt) => receipt.outcomes.map((outcome) => outcome.card_ref));
+  const refs = [baseline, model, desk].flatMap((receipt) => receipt.outcomes.map((outcome) => outcome.card_ref));
 
   const read = await Promise.all(refs.map((ref) => cards.get(ref)));
 
-  expect(read.map((card) => card.kind).sort()).toEqual([
-    "Agent",
-    "Data",
-    "Model",
-    "Operator",
-    "Prompt",
-    "Service",
-    "Trigger",
-    "Verifier",
-  ]);
+  expect(read.map((card) => card.kind).sort()).toEqual(["Agent", "Data", "Model", "Prompt", "Service", "Verifier"]);
   const verifier = read.find((card) => card.kind === "Verifier");
   expect(verifier?.kind === "Verifier" && verifier.spec.requirements?.[0]?.check.kind).toBe("assert");
   const data = read.find((card) => card.kind === "Data");

@@ -374,6 +374,7 @@ pub(crate) mod test_support {
         services: &[PrincipalId],
     ) {
         let loaded = TenantAuthority::compile(AuthorityState {
+            admitted: true,
             revision: 0,
             bindings: Json(Vec::new()),
             memberships: Json(Vec::new()),

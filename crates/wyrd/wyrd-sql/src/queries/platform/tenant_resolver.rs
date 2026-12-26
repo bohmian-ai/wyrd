@@ -14,7 +14,9 @@ use crate::{OperatorPool, SqlError, TenantConn};
 /// resolver every login, workload, and boot caller goes through, and it fails
 /// closed when no operator pool is configured.
 ///
-/// Returns `Ok(None)` when the slug is absent, suspended, or deleted.
+/// Returns `Ok(None)` when the slug is absent, suspended, or deleted. A tenant
+/// being deleted still resolves, so its administrators can sign in to recover
+/// it; [`tenant_admits_credentials`] refuses everything else there.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when Postgres rejects the resolver query.
@@ -40,6 +42,35 @@ pub(crate) async fn resolve_by_slug(
         .map_err(SqlError::InvalidDataTenantId)
 }
 
+/// Resolve a URL tenant slug to the tenant an invitation link may enroll in:
+/// a live tenant, or one reserved for its invited first administrator.
+///
+/// Only redeeming an invitation code admits anyone, so a reserved tenant
+/// resolved here still has no other way in.
+///
+/// # Errors
+/// Returns [`SqlError::Query`] when Postgres rejects the read, and
+/// [`SqlError::InvalidDataTenantId`] when the stored id is not a Wyrd tenant
+/// id.
+pub(crate) async fn resolve_enrollment_by_slug(
+    operator: &OperatorPool,
+    slug: &TenantSlug,
+) -> Result<Option<DataTenantId>, SqlError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT data_tenant_id FROM platform.tenants
+          WHERE slug = $1 AND deleted_at IS NULL
+            AND (status = 'active'
+                 OR (status = 'provisioning' AND owner_attempt_id IS NOT NULL))",
+    )
+    .bind(slug.as_str())
+    .fetch_optional(operator.pool())
+    .await
+    .map_err(SqlError::from)?
+    .map(DataTenantId::new)
+    .transpose()
+    .map_err(SqlError::InvalidDataTenantId)
+}
+
 /// Report whether a tenant's lifecycle state admits its credentials.
 ///
 /// The authentication path's one question about the tenant directory, answered
@@ -59,6 +90,23 @@ pub async fn tenant_admits_credentials(
     tenant: DataTenantId,
 ) -> Result<bool, SqlxError> {
     sqlx::query_scalar::<_, bool>("SELECT platform.tenant_admits_credentials($1)")
+        .bind(tenant.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await
+}
+
+/// Report whether a tenant is being deleted and so still lets its human
+/// administrators sign in, only to recover it.
+///
+/// Asked on a tenant session after [`tenant_admits_credentials`] refused.
+///
+/// # Errors
+/// Returns a SQLx error when the call fails.
+pub async fn tenant_is_deleting(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<bool, SqlxError> {
+    sqlx::query_scalar::<_, bool>("SELECT platform.tenant_is_deleting($1)")
         .bind(tenant.as_uuid())
         .fetch_one(&mut **conn.transaction())
         .await

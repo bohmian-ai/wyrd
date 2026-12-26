@@ -1,14 +1,16 @@
 ---
 id: TASK-007
-kind: implementation
-status: proposed
+kind: delivery-group
+status: superseded
 spec: SPEC-platform-console
-spec_revision: 5
+spec_revision: 6
 requirements: [WF-1, WF-2, WF-3, REG-2, VIS-1, AC-4, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-006]
 ---
 
 # Configure notifications and review a pull request
+
+> Scope only. [Plan this group as ordered slices](../design/delivery-sequence.md#execution-target-after-approval) before implementation.
 
 Use 005’s existing scheduler, dispatch and destination APIs, 006’s versioned Card views and 004’s investigation pages. Start from the selected binding. Follow the [multi-step review](../design/new_style/review-workflow/review.md). Register the notification and GitHub routes in the 003B shell. Do not require the later Settings overview.
 
@@ -22,11 +24,9 @@ Own `spa/features/{repositories,review,delivery}/`. Restore [007’s transfers](
 
 ### 1. Configure and test a destination (WF-1/2)
 
-Extend `crates/wyrd/wyrd-server-platform/src/operators/{service.rs::OperatorConnectionControl,routes.rs}`, `crates/wyrd/wyrd-server-auth/src/operators.rs` and workspace settings. Test `pg_operator_connection_routes.rs` and B with independent connection use, destination write and invoke grants. Reject wrong workspace, disabled, incompatible, disallowed origin, in-use deletion and rate excess.
+Use 005C’s destination routes and permission checks from workspace settings. Reuse `pg_operator_connection_routes.rs` evidence and exercise the browser via B with independent connection use, destination write and invoke grants. Reject wrong workspace, disabled, incompatible, disallowed origin, in-use deletion and rate excess.
 
 From draft and saved configurations confirm target and real-page warning. Observe synthetic Slack confirmation, PagerDuty acceptance, ambiguous timeout and separate authorized history. Inspect the outbound body and read back config, bindings and executions. No draft save, verification content, execution or automatic resend.
-
-Retain E’s `pg_operator_connection_routes::admin_manages_redacted_encrypted_connections` proof of redacted connection lifecycle.
 
 From the selected Card, edit one binding and verify the new digest, unchanged sibling and prior version after reload. Reuse 005’s partial delivery fixture. Open history, page outcomes and inspect a retry after a destination change. Compare targets, current permissions, redaction, sibling visibility and provenance with the retained records. Count the directory batch and each selected read separately.
 

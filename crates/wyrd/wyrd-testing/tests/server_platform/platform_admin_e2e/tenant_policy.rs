@@ -10,21 +10,34 @@
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 use vala_sql::queries::table_expiration;
+use wyrd_server_outbox::usage::ScribeUsageEmitter;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::AccountingPeriod;
+use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
+use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
 use wyrd_spec::vala::api::{DataTypeSpec, FieldSpec, RegisterTableRequest};
 use wyrd_spec::vala::expiration::{ExpirationHorizon, ExpirationUnit};
 use wyrd_sql::TenantConn;
-use wyrd_sql::queries::tenant_policies::{advance, tenant_policy_entries};
+use wyrd_sql::queries::tenant_policies::{
+    ResourceWrite, advance, operator_policy, tenant_policy_entries, write_resources,
+};
 use wyrd_testing::WyrdTestServer;
 
 use super::{
     body_json, initialize_platform_root, platform_post, platform_request, platform_session,
     token_exchange,
 };
+
+/// Hosted subscription changes against a loopback billing authority.
+pub(crate) mod subscription;
+
+/// Workspace deletion, its undo, removal and restored backups.
+mod deletion;
 
 /// Sends one tenant-plane request as `jwt` and returns its status and body.
 ///
@@ -956,6 +969,404 @@ async fn either_source_rejects_new_ingress_whatever_the_other_reports() {
     assert_eq!(status, StatusCode::OK, "neither source rejects: {body}");
 }
 
+/// Replaces the default allowances the fixture tenant's plan grants, as a
+/// plan owner does in an operator session.
+///
+/// # Panics
+/// Panics when the write fails or loses its revision.
+async fn grant_plan(srv: &WyrdTestServer, resources: Value) {
+    let tenant = srv.data_tenant_id();
+    let pool = srv.operator_pool();
+    let mut conn = pool
+        .begin_platform_audited()
+        .await
+        .expect("operator session opens");
+    let current = operator_policy(&mut conn, tenant)
+        .await
+        .expect("policy reads")
+        .expect("the tenant has a policy");
+    write_resources(
+        &mut conn,
+        tenant,
+        current.entry.revision,
+        ResourceWrite::Plan(&serde_json::from_value(resources).expect("valid rules")),
+    )
+    .await
+    .expect("plan writes")
+    .expect("the revision is current");
+    conn.commit().await.expect("plan commits");
+}
+
+/// A platform operator raises a workspace held at its plan's 5 GiB to 8 GiB
+/// total without touching what it has used. The plan's allowance refuses the
+/// export first, and nothing the tenant writes lifts it. Of two operators
+/// editing one revision, one is refused and reapplies after rereading. The
+/// raise then admits the export while the counters, every unrelated rule and
+/// the pricing of the month stay as they were, and the billing meter, past the
+/// 5 GiB Free includes, still charges nothing. A tighter workspace rule still
+/// refuses, the override outlives a plan change, and removing it brings the
+/// plan's allowance back.
+///
+/// # Panics
+/// Panics when a write or read differs from the contract, or an export's
+/// admission does not follow the policy within ten seconds.
+#[tokio::test]
+async fn an_operator_raises_a_plan_allowance_without_resetting_usage() {
+    const GIB: u64 = 1 << 30;
+    const TENANT_POLICY: &str = "/v1/tenants/test-tenant-1/tenant/policy";
+
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let admin = user(&srv, "quota-admin", &["admin"]).await;
+    let tenant_id = srv.data_tenant_id();
+    let uri = format!("/platform/tenants/{tenant_id}/policy");
+    let pricing_uri = format!("/platform/tenants/{tenant_id}/pricing");
+    let monthly = |gib: u64| json!({ "period": "calendar_month_utc", "bytes": gib * GIB, "on_exhaustion": "reject" });
+    let storage = |gib: u64| json!({ "bytes": gib * GIB, "on_exhaustion": "reject" });
+
+    let read = async || {
+        let (status, body) = platform(&srv, &session, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    let put = async |revision: &Value, resources: &Value| {
+        let body = json!({ "expected_revision": revision, "resources": resources });
+        platform(&srv, &session, Method::PUT, &uri, Some(body)).await
+    };
+    let tenant_put = async |resources: Value| {
+        let (status, current) = tenant(&srv, &admin, Method::GET, TENANT_POLICY, None).await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        let (status, body) = tenant(
+            &srv,
+            &admin,
+            Method::PUT,
+            &format!("{TENANT_POLICY}/resources"),
+            Some(json!({ "expected_revision": current["revision"], "resources": resources })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    // Sends real exports until the replica's admission matches `refused_by`:
+    // the origins naming the refusal, or none for an accepted export.
+    let exports_until = async |refused_by: &[&str]| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let now = chrono::Utc::now()
+                .timestamp_nanos_opt()
+                .expect("now fits")
+                .to_string();
+            let (status, body) = tenant(
+                &srv,
+                &admin,
+                Method::POST,
+                "/v1/traces",
+                Some(json!({ "resourceSpans": [{
+                    "resource": { "attributes": [
+                        { "key": "service.name", "value": { "stringValue": "quota" } }
+                    ] },
+                    "scopeSpans": [{ "spans": [{
+                        "traceId": "5b8efff798038103d269b633813fc60d",
+                        "spanId": "eee19b7ec3c1b175",
+                        "name": "quota",
+                        "kind": 1,
+                        "startTimeUnixNano": now,
+                        "endTimeUnixNano": now,
+                    }] }],
+                }] })),
+            )
+            .await;
+            let origins: Vec<_> = body["details"]["violations"]
+                .as_array()
+                .map(|violations| {
+                    violations
+                        .iter()
+                        .filter_map(|violation| violation["origin"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let expected = if refused_by.is_empty() {
+                StatusCode::OK
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            if status == expected && origins == refused_by {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "admission never became {refused_by:?}: {status} {body}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    // The budget the operator's view names as limiting monthly ingress.
+    let limiting = |view: &Value| {
+        let budgets = view["budgets"].as_array().expect("budgets");
+        let named: Vec<_> = budgets
+            .iter()
+            .filter(|budget| budget["resource"] == "bifrost_ingress" && budget["limiting"] == true)
+            .map(|budget| {
+                json!([
+                    budget["origin"],
+                    budget["limit_bytes"].as_u64().expect("bytes") / GIB,
+                    budget["state"]
+                ])
+            })
+            .collect();
+        assert_eq!(named.len(), 1, "one budget limits ingress: {view}");
+        named[0].clone()
+    };
+    // Records `bytes` of accepted ingress with the billing meter, as Scribe does.
+    let metered = async |bytes: u64| {
+        ScribeUsageEmitter::new(std::sync::Arc::clone(srv.state().bifrost.scribe_outbox()))
+            .emit(
+                tenant_id,
+                Uuid::now_v7(),
+                &UsageSummary {
+                    meter_version: USAGE_METER_VERSION,
+                    entries: vec![UsageEntry {
+                        accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+                        source: UsageSource::Traces,
+                        bytes,
+                        rows: 1,
+                        objects: 0,
+                    }],
+                },
+            )
+            .await
+            .expect("the meter records ingress");
+    };
+    // The month's charges under its pinned pricing, with that pricing, and
+    // the bytes the billing meter holds for it.
+    let charges = async || {
+        srv.project_usage()
+            .await
+            .expect("metered usage is recorded");
+        let (status, pricing) = platform(&srv, &session, Method::GET, &pricing_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{pricing}");
+        let now = chrono::Utc::now();
+        let (from, to) = AccountingPeriod::CalendarMonthUtc
+            .bounds(now)
+            .expect("month bounds");
+        let range = format!(
+            "/v1/tenants/test-tenant-1/usage?from={}&to={}",
+            from.format("%Y-%m-%dT%H:%M:%SZ"),
+            to.format("%Y-%m-%dT%H:%M:%SZ")
+        );
+        let (status, usage) = tenant(&srv, &admin, Method::GET, &range, None).await;
+        assert_eq!(status, StatusCode::OK, "{usage}");
+        let estimate = &usage["estimate"];
+        let charged = (
+            pricing,
+            estimate["pricing_revision"].clone(),
+            estimate["ingress_amount"].clone(),
+            estimate["total_amount"].clone(),
+        );
+        (
+            charged,
+            usage["total_bytes"].as_u64().expect("metered bytes"),
+        )
+    };
+
+    // A Free month measured whole: 5 GiB included, and nothing due beyond it.
+    let superuser = srv
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    sqlx::query(
+        "UPDATE vala.usage_accounting SET accounting_start = accounting_start - interval '40 days'",
+    )
+    .execute(&superuser)
+    .await
+    .expect("accounting began before the month");
+    let (status, body) = platform(
+        &srv,
+        &session,
+        Method::PUT,
+        &pricing_uri,
+        Some(json!({ "schema_version": "1", "spec": {
+            "currency": "USD",
+            "base_fee": "0",
+            "bifrost_ingress": {
+                "included_bytes": 5 * GIB,
+                "overage": { "amount": "0", "per_bytes": GIB },
+            },
+        } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    srv.backdate_usage_pricing_for_test(tenant_id, 1)
+        .await
+        .expect("the pricing takes effect");
+
+    grant_plan(
+        &srv,
+        json!({ "bifrost_ingress": monthly(5), "object_storage": storage(1) }),
+    )
+    .await;
+    let unrelated = json!({
+        "member_limit": 50,
+        "object_storage": storage(20),
+        "default_retention": { "amount": 90, "unit": "days" },
+    });
+    let current = read().await;
+    let (status, body) = put(&current["revision"], &unrelated).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let state = srv.state();
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            tenant_id,
+            &TenantResourcePolicyV1::default(),
+            5 * GIB,
+        )
+        .await;
+
+    exports_until(&["plan"]).await;
+    let held = read().await;
+    assert_eq!(limiting(&held), json!(["plan", 5, "rejected"]));
+    let used = |view: &Value| {
+        view["usage"]["ingress_month"]["bytes"]
+            .as_u64()
+            .expect("measured ingress")
+    };
+    assert!(
+        held["usage"]["ingress_month"]["measured_at"].is_string(),
+        "{held}"
+    );
+    metered(5 * GIB).await;
+    let (charged, included) = charges().await;
+    assert!(included >= 5 * GIB, "the meter holds the month: {included}");
+    assert_eq!(
+        (&charged.2, &charged.3),
+        (&json!("0"), &json!("0")),
+        "use within Free is not charged"
+    );
+
+    // The tenant cannot raise itself, on its own route or the platform's.
+    tenant_put(json!({ "bifrost_ingress": monthly(8) })).await;
+    exports_until(&["plan"]).await;
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::PUT,
+        &uri,
+        Some(json!({
+            "expected_revision": read().await["revision"],
+            "resources": { "bifrost_ingress": monthly(8) },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    tenant_put(json!({})).await;
+
+    // Two operators edit one revision; the refused one rereads and reapplies.
+    let opened = read().await;
+    let with_ingress = |view: &Value, budget: Value| {
+        let mut resources = view["resources"].clone();
+        resources["bifrost_ingress"] = budget;
+        resources
+    };
+    let (six, eight) = (
+        with_ingress(&opened, monthly(6)),
+        with_ingress(&opened, monthly(8)),
+    );
+    let (first, second) = tokio::join!(
+        put(&opened["revision"], &six),
+        put(&opened["revision"], &eight)
+    );
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let (winner, loser) = if first.0 == StatusCode::OK {
+        (6, second.1)
+    } else {
+        (8, first.1)
+    };
+    assert_eq!(code(&loser), "WYRD_SPEC_409_CONFLICT");
+    let reread = read().await;
+    assert_eq!(
+        reread["resources"]["bifrost_ingress"]["bytes"],
+        winner * GIB,
+        "the refused edit changed nothing"
+    );
+    let (status, body) = put(&reread["revision"], &with_ingress(&reread, monthly(8))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    exports_until(&[]).await;
+    let raised = read().await;
+    assert_eq!(limiting(&raised), json!(["operator", 8, "within"]));
+    let replaced = raised["budgets"]
+        .as_array()
+        .expect("budgets")
+        .iter()
+        .find(|budget| budget["origin"] == "plan" && budget["resource"] == "bifrost_ingress")
+        .expect("the plan allowance is still reported");
+    assert_eq!(
+        (
+            &replaced["in_effect"],
+            replaced["limit_bytes"].as_u64().expect("bytes")
+        ),
+        (&json!(false), 5 * GIB)
+    );
+    assert_eq!(
+        raised["usage"]["ingress_month"]["from"],
+        held["usage"]["ingress_month"]["from"]
+    );
+    assert!(
+        used(&raised) >= used(&held) && used(&raised) < used(&held) + (1 << 20),
+        "a raise resets nothing: {} then {}",
+        used(&held),
+        used(&raised)
+    );
+    for rule in ["member_limit", "object_storage", "default_retention"] {
+        assert_eq!(
+            raised["resources"][rule], held["resources"][rule],
+            "{rule} is preserved"
+        );
+        assert!(!raised["resources"][rule].is_null(), "{rule} was set");
+    }
+    // The admitted export is metered as itself, beside a further GiB.
+    metered(GIB).await;
+    let (overshot, total) = charges().await;
+    assert!(
+        total > included + GIB,
+        "the meter passed Free by the admitted export too: {included} then {total}"
+    );
+    assert_eq!(
+        overshot, charged,
+        "at {total} metered bytes the month is neither repriced nor charged"
+    );
+
+    tenant_put(json!({ "bifrost_ingress": monthly(5) })).await;
+    exports_until(&["tenant"]).await;
+    assert_eq!(limiting(&read().await), json!(["tenant", 5, "rejected"]));
+    tenant_put(json!({})).await;
+    exports_until(&[]).await;
+
+    grant_plan(&srv, json!({ "bifrost_ingress": monthly(1) })).await;
+    let moved = read().await;
+    assert_eq!(
+        limiting(&moved),
+        json!(["operator", 8, "within"]),
+        "the override outlives a plan change"
+    );
+    assert_eq!(moved["resources"], raised["resources"]);
+    exports_until(&[]).await;
+
+    let (status, body) = put(&moved["revision"], &with_ingress(&moved, Value::Null)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    exports_until(&["plan"]).await;
+    let removed = read().await;
+    assert_eq!(limiting(&removed), json!(["plan", 1, "rejected"]));
+    assert!(used(&removed) >= used(&held), "removal resets nothing");
+}
+
 /// A tenant read and an operator read each return one committed revision
 /// with that revision's sections while a retention write commits between
 /// the read's first statement and its retention statement: the write's new
@@ -1044,12 +1455,48 @@ async fn policy_reads_return_one_revision_while_retention_changes() {
     );
 }
 
+/// The operator read's three statements on a deployment that sells plans wait
+/// together at locks they need, so none starts only after another answered.
+///
+/// # Panics
+/// Panics when one statement waits alone or the released read fails.
+#[tokio::test]
+async fn the_operator_read_is_one_wave() {
+    let simulator = wyrd_testing::billing::BillingSimulator::start().expect("the simulator starts");
+    let srv = WyrdTestServer::builder()
+        .with_billing_for_test(&simulator)
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let tenant_id = srv.data_tenant_id();
+    let superuser = srv
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let uri = format!("/platform/tenants/{tenant_id}/policy");
+    let lock = locked(&superuser, tenant_id, "wyrd.tenant_policies").await;
+    let ((status, body), ()) =
+        tokio::join!(platform(&srv, &session, Method::GET, &uri, None), async {
+            blocked_on(&superuser, "%policy.effective_from, t.display_name%").await;
+            blocked_on(&superuser, "%LEFT JOIN vala.operator_expiration_defaults%").await;
+            lock.commit().await.expect("the table unlocks");
+        });
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tenant_id"], tenant_id.to_string());
+}
+
 /// A superuser transaction bound to `tenant` holding `table` exclusively, so
-/// a policy read blocks when it reaches that table.
+/// a statement blocks when it reaches that table.
 ///
 /// # Panics
 /// Panics when the transaction or lock fails.
-async fn locked<'a>(pool: &'a PgPool, tenant: DataTenantId, table: &str) -> TenantConn<'a> {
+pub(super) async fn locked<'a>(
+    pool: &'a PgPool,
+    tenant: DataTenantId,
+    table: &str,
+) -> TenantConn<'a> {
     let mut conn = TenantConn::acquire(pool, tenant)
         .await
         .expect("the writer opens");
@@ -1066,7 +1513,7 @@ async fn locked<'a>(pool: &'a PgPool, tenant: DataTenantId, table: &str) -> Tena
 ///
 /// # Panics
 /// Panics when none does within 30 seconds.
-async fn blocked_on(pool: &PgPool, pattern: &str) {
+pub(super) async fn blocked_on(pool: &PgPool, pattern: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let waiting: i64 = sqlx::query_scalar(
@@ -1192,16 +1639,20 @@ async fn gateway_section_writes_advance_the_policy_revision() {
 
 /// The tenant and operator policy reads cost the same statements with one
 /// retention rule as with fifty: each section is one statement, and the
-/// revision re-read that proves them coherent is one more.
+/// tenant read's revision re-read that proves them coherent is one more.
+/// Neither submits a Bifrost query, which a real query shows the same probe
+/// would see.
 ///
 /// # Panics
-/// Panics when a read fails, or its statements differ between sizes or
-/// from its budget.
+/// Panics when a read fails, its statements differ between sizes or from its
+/// budget, a read submits a query, or the probe misses one.
 #[tokio::test]
 async fn policy_reads_cost_fixed_statements_however_many_rules() {
+    use tracing::Instrument as _;
     use wyrd_testing::StatementCapture;
 
-    let capture = StatementCapture::installed(&["read_policy", "read_operator_resources"]);
+    let capture =
+        StatementCapture::installed(&["read_policy", "read_operator_resources", "probe.query"]);
     let srv = WyrdTestServer::builder()
         .with_public_url_for_test(super::SOCIAL_ORIGIN)
         .start_in_process()
@@ -1215,6 +1666,28 @@ async fn policy_reads_cost_fixed_statements_however_many_rules() {
         .superuser_pool()
         .expect("superuser pool opens");
     let operator_uri = format!("/platform/tenants/{tenant_id}/policy");
+    let _ = capture.take_submissions();
+    // The answer is an Arrow stream, drained so the query runs to its end.
+    async {
+        let request = Request::post("/v1/tenants/test-tenant-1/query")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" })
+                    .to_string(),
+            ))
+            .expect("request builds");
+        let response = srv
+            .oneshot_authenticated(&admin, request)
+            .await
+            .expect("query responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("query answer drains");
+    }
+    .instrument(tracing::info_span!("probe.query"))
+    .await;
+    assert_eq!(capture.take_submissions(), 1, "the probe sees a query");
     let mut counts = Vec::new();
     for (first, last) in [(1, 1), (2, 50)] {
         sqlx::query(
@@ -1265,6 +1738,12 @@ async fn policy_reads_cost_fixed_statements_however_many_rules() {
         let (status, body) = platform(&srv, &session, Method::GET, &operator_uri, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let operator_read = capture.take();
+        assert_eq!(capture.take_submissions(), 0, "policy is metadata alone");
+        assert_eq!(
+            body["resources"]["retention"].as_array().map(Vec::len),
+            usize::try_from(last).ok(),
+            "every rule is returned"
+        );
         counts.push((tenant_read.len(), operator_read.len()));
     }
     assert_eq!(
@@ -1273,5 +1752,5 @@ async fn policy_reads_cost_fixed_statements_however_many_rules() {
     );
     // Every statement in each handler span, authorization and COMMIT
     // included; the capture records no BEGIN.
-    assert_eq!(counts[0], (7, 4), "each read keeps its statement budget");
+    assert_eq!(counts[0], (7, 3), "each read keeps its statement budget");
 }

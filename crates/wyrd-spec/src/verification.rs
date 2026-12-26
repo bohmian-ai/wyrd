@@ -15,6 +15,7 @@ pub mod ids;
 pub mod operator;
 pub mod plan;
 pub mod report;
+pub mod review;
 pub mod search;
 pub mod state;
 
@@ -49,19 +50,19 @@ pub enum ContextCapture {
     Redact,
 }
 
-/// A frozen reference to one effective Trigger or Operator.
+/// The frozen identity of one effective activation or reaction.
 ///
-/// A referenced Card is frozen by its exact UID; an inline body, which has no
-/// Card, by the canonical digest of its typed spec. Binding projection, runs,
-/// and dispatches store this identity so later Card changes never retarget
-/// admitted work.
+/// Both are authored inline on a binding and frozen by the canonical digest of
+/// their typed body, so a later Card version never retargets admitted work.
+/// `uid` appears only on retained history that named a separately registered
+/// Card; no new work records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FrozenTarget {
-    /// A registered Card version.
+    /// The separately registered Card version retained history named.
     Uid(CardUid),
-    /// The canonical spec digest of an inline body.
+    /// The canonical digest of the inline body.
     Digest(String),
 }
 
@@ -229,6 +230,10 @@ pub struct VerificationBindingStatus {
     pub active: bool,
     /// Whether the Verifier can run, and why not when it cannot.
     pub readiness: VerifierReadiness,
+    /// The cadence of a scheduled binding, exactly as its owner Card version
+    /// declares it; null for any other binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<BindingScheduleStatus>,
     /// Next scheduled occurrence; null before activation and for a binding
     /// without a schedule.
     pub next_run_at: Option<DateTime<Utc>>,
@@ -236,7 +241,8 @@ pub struct VerificationBindingStatus {
     pub last_activated_at: Option<DateTime<Utc>>,
     /// Latest execution admitted for this binding by queue admission order;
     /// retries do not create a new admission. Read its status, result, and
-    /// dispatches through execution status.
+    /// dispatches through execution status. Null before any admission, and to a
+    /// caller without `executions:read` on the Card that execution verified.
     pub last_execution_id: Option<ExecutionId>,
     /// Pinned end timing and source bindings of a `group_end` binding; null
     /// for any other binding.
@@ -244,8 +250,19 @@ pub struct VerificationBindingStatus {
     pub group_end: Option<GroupEndSettings>,
 }
 
+/// The cadence and zone a scheduled binding runs on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct BindingScheduleStatus {
+    /// Five-field cron expression.
+    pub cron: String,
+    /// IANA timezone the expression is evaluated in; `UTC` when the binding
+    /// declares none.
+    pub tz: String,
+}
+
 /// The settings a `group_end` binding was registered with, frozen on the
-/// binding so later Trigger or Verifier registrations never change them.
+/// binding so later Card registrations never change them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct GroupEndSettings {
@@ -303,7 +320,7 @@ pub struct GroupSourceSnapshot {
 pub struct OperatorDispatchState {
     /// The dispatch.
     pub dispatch_id: OperatorDispatchId,
-    /// The frozen Operator Card UID or inline-spec digest.
+    /// The frozen reaction identity.
     pub operator: FrozenTarget,
     /// Independent delivery status.
     pub status: OperatorDispatchStatus,

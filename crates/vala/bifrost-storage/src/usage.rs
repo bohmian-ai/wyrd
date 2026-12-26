@@ -1,5 +1,5 @@
-//! The ingress meter: logical bytes of accepted rows, by ingestion hour and
-//! source.
+//! The ingress meter: logical bytes of accepted rows, by acceptance instant
+//! and source.
 //!
 //! Scribe calls [`meter_rows`] on its persistence CPU lane for each frozen
 //! memtable generation it stages, never on the append path. The resulting
@@ -37,7 +37,6 @@ use crate::namespaces::BifrostNamespace;
 use crate::tables::DomainTable as _;
 use crate::tables::managed_columns::MANAGED_COLUMNS;
 use crate::tables::storage::ObjectsTable;
-use crate::tables::{StorageHourlyTable, UsageHourlyTable};
 
 /// Namespace UUID for deterministic `bifrost.system.usage_hourly` delivery ids
 /// derived from `(tenant, node_id, writer_epoch, wal_lsn_min, wal_lsn_max)`.
@@ -98,9 +97,6 @@ pub trait IngressBudgetObserver: Send + Sync {
     fn reconcile(&self, _tenant: DataTenantId, _receipt_micros: i64, _delta: i64) {}
 }
 
-/// Microseconds in one UTC hour.
-const HOUR_MICROS: i64 = 3_600_000_000;
-
 /// Why a generation could not be metered.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UsageMeterError {
@@ -117,11 +113,15 @@ pub enum UsageMeterError {
     Malformed(String),
 }
 
-/// Sums of one tenant's accepted data in one ingestion hour and source.
+/// Sums of one tenant's data accepted at one instant under one source.
+///
+/// Scribe stamps every row of an accepted submission with one instant, so an
+/// entry keeps that submission apart from any other: a price or grant that
+/// changes inside an hour applies to exactly the entries on its side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageEntry {
-    /// UTC start of the ingestion hour, in microseconds since the epoch.
-    pub hour_start_micros: i64,
+    /// The instant Scribe accepted the data, in microseconds since the epoch.
+    pub accepted_at_micros: i64,
     /// Closed category of the data.
     pub source: UsageSource,
     /// Logical bytes accepted.
@@ -132,7 +132,8 @@ pub struct UsageEntry {
     pub objects: u64,
 }
 
-/// One tenant's metered intake, sorted by hour then source, one entry per key.
+/// One tenant's metered intake, sorted by acceptance instant then
+/// source, one entry per key.
 ///
 /// Immutable once computed: its meter version and source categories never
 /// change, and merging two summaries only adds matching keys.
@@ -140,7 +141,7 @@ pub struct UsageEntry {
 pub struct UsageSummary {
     /// Meter version the entries were computed under.
     pub meter_version: u16,
-    /// Sums in `(hour_start_micros, source)` order.
+    /// Sums in `(accepted_at_micros, source)` order.
     pub entries: Vec<UsageEntry>,
 }
 
@@ -178,7 +179,7 @@ impl UsageSummary {
                 ));
             }
             for entry in &summary.entries {
-                keyed.add(entry.hour_start_micros, entry.source, |sum| {
+                keyed.add(entry.accepted_at_micros, entry.source, |sum| {
                     sum.bytes = sum.bytes.saturating_add(entry.bytes);
                     sum.rows = sum.rows.saturating_add(entry.rows);
                     sum.objects = sum.objects.saturating_add(entry.objects);
@@ -189,15 +190,16 @@ impl UsageSummary {
     }
 }
 
-/// Running sums keyed by hour and source.
+/// Running sums keyed by acceptance instant and source.
 #[derive(Default)]
 struct Keyed(BTreeMap<(i64, UsageSource), UsageEntry>);
 
 impl Keyed {
-    /// Applies `update` to the entry of `hour` and `source`, creating it empty.
-    fn add(&mut self, hour: i64, source: UsageSource, update: impl FnOnce(&mut UsageEntry)) {
-        update(self.0.entry((hour, source)).or_insert(UsageEntry {
-            hour_start_micros: hour,
+    /// Applies `update` to the entry of `accepted_at` and `source`, creating it
+    /// empty.
+    fn add(&mut self, accepted_at: i64, source: UsageSource, update: impl FnOnce(&mut UsageEntry)) {
+        update(self.0.entry((accepted_at, source)).or_insert(UsageEntry {
+            accepted_at_micros: accepted_at,
             source,
             bytes: 0,
             rows: 0,
@@ -217,9 +219,11 @@ impl Keyed {
 /// The source `table`'s accepted rows count under for `tenant`, or `None` when
 /// they are accounting or platform bookkeeping that is never metered.
 ///
-/// The decision reads only the trusted tenant and table identity. The usage
-/// table itself is excluded so metering never meters its own output; the
-/// object inventory is accounting bookkeeping of storage, which is measured
+/// The decision reads only the trusted tenant and table identity. Every table
+/// of `bifrost.system` is excluded: Wyrd alone writes its audit, query profile,
+/// diagnostic and usage records, so a tenant is never charged for reading or
+/// cleaning up, nor metering for its own output. The object inventory is
+/// accounting bookkeeping of storage, which is measured
 /// as retained storage rather than ingress; and the system owner's rows are
 /// platform bookkeeping, not tenant ingress. The match
 /// is exhaustive over [`BifrostNamespace`], so a new namespace cannot compile
@@ -231,14 +235,9 @@ pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSourc
         return None;
     }
     Some(match table.namespace {
-        BifrostNamespace::Audit
-            if table.name == UsageHourlyTable::NAME || table.name == StorageHourlyTable::NAME =>
-        {
-            return None;
-        }
+        BifrostNamespace::Audit => return None,
         BifrostNamespace::Storage if table.name == ObjectsTable::NAME => return None,
-        BifrostNamespace::Audit
-        | BifrostNamespace::Bifrost
+        BifrostNamespace::Bifrost
         | BifrostNamespace::Storage
         | BifrostNamespace::Experiments
         | BifrostNamespace::Rum
@@ -252,10 +251,10 @@ pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSourc
     })
 }
 
-/// Meters one tenant table's accepted rows by ingestion hour and source.
+/// Meters one tenant table's accepted rows by acceptance instant and source.
 ///
 /// `batches` are the rows exactly as accepted, carrying the managed
-/// `wyrd_ingested_at` column the hour is read from. Each row's logical bytes
+/// `wyrd_ingested_at` column the instant is read from. Each row's logical bytes
 /// are the sum of its authored columns' values; managed columns count zero.
 /// Standalone object content never enters this meter: it is measured as
 /// retained storage from the object inventory, which [`usage_source`]
@@ -276,7 +275,7 @@ pub fn meter_rows(
     };
     let mut keyed = Keyed::default();
     for batch in batches {
-        let hours = ingestion_hours(batch)?;
+        let accepted = acceptance_instants(batch)?;
         let mut sizes = vec![0_u64; batch.num_rows()];
         for (field, column) in batch.schema_ref().fields().iter().zip(batch.columns()) {
             if MANAGED_COLUMNS
@@ -292,8 +291,8 @@ pub fn meter_rows(
                 }
             })?;
         }
-        for (&hour, &bytes) in hours.iter().zip(&sizes) {
-            keyed.add(hour, source, |sum| {
+        for (&at, &bytes) in accepted.iter().zip(&sizes) {
+            keyed.add(at, source, |sum| {
                 sum.bytes = sum.bytes.saturating_add(bytes);
                 sum.rows = sum.rows.saturating_add(1);
             });
@@ -378,11 +377,11 @@ pub fn reconcile_live_generation_ingress_with_estimates(
     }
     let recorded = recorded_estimates.filter(|est| est.len() == batches.len());
     let day_of = |micros: i64| micros.div_euclid(86_400_000_000);
-    let first_hour = summary.entries[0].hour_start_micros;
+    let first_accepted = summary.entries[0].accepted_at_micros;
     let single_day = summary
         .entries
         .iter()
-        .all(|entry| day_of(entry.hour_start_micros) == day_of(first_hour));
+        .all(|entry| day_of(entry.accepted_at_micros) == day_of(first_accepted));
     if single_day {
         let estimated = recorded.map_or_else(
             || estimate_ingress_bytes(tenant, table, batches),
@@ -402,7 +401,7 @@ pub fn reconcile_live_generation_ingress_with_estimates(
             i64::MAX
         });
         if delta != 0 {
-            observer.reconcile(tenant, first_hour, delta);
+            observer.reconcile(tenant, first_accepted, delta);
         }
         return;
     }
@@ -425,21 +424,21 @@ pub fn reconcile_live_generation_ingress_with_estimates(
         let Some(first) = batch_summary.entries.first() else {
             continue;
         };
-        let day = day_of(first.hour_start_micros);
+        let day = day_of(first.accepted_at_micros);
         let delta = i128::from(batch_canon) - i128::from(batch_est);
         let entry = day_deltas
             .entry(day)
-            .or_insert((first.hour_start_micros, 0_i128));
+            .or_insert((first.accepted_at_micros, 0_i128));
         entry.1 += delta;
     }
-    for (hour_micros, delta) in day_deltas.into_values() {
+    for (accepted_at, delta) in day_deltas.into_values() {
         let delta = i64::try_from(delta).unwrap_or(if delta.is_negative() {
             i64::MIN
         } else {
             i64::MAX
         });
         if delta != 0 {
-            observer.reconcile(tenant, hour_micros, delta);
+            observer.reconcile(tenant, accepted_at, delta);
         }
     }
 }
@@ -509,15 +508,15 @@ fn offset_span_bytes<O: OffsetSizeTrait>(offsets: &[O]) -> u64 {
     }
 }
 
-/// The UTC hour start of every row's accepted ingestion time, index-aligned
-/// with the batch's rows.
+/// Every row's accepted ingestion time in microseconds since the epoch,
+/// index-aligned with the batch's rows.
 ///
 /// # Errors
 ///
 /// Returns [`UsageMeterError::Malformed`] when the batch has no
 /// `wyrd_ingested_at` column, it is not a microsecond timestamp, or it holds
 /// a null.
-fn ingestion_hours(batch: &RecordBatch) -> Result<Vec<i64>, UsageMeterError> {
+fn acceptance_instants(batch: &RecordBatch) -> Result<&[i64], UsageMeterError> {
     let column = batch.column_by_name(WYRD_INGESTED_AT).ok_or_else(|| {
         UsageMeterError::Malformed(format!("a batch has no `{WYRD_INGESTED_AT}` column"))
     })?;
@@ -533,11 +532,7 @@ fn ingestion_hours(batch: &RecordBatch) -> Result<Vec<i64>, UsageMeterError> {
             "`{WYRD_INGESTED_AT}` holds a null"
         )));
     }
-    Ok(times
-        .values()
-        .iter()
-        .map(|micros| micros.div_euclid(HOUR_MICROS) * HOUR_MICROS)
-        .collect())
+    Ok(times.values())
 }
 
 /// Adds every row's reconstructed Variant JSON byte length to `out`.

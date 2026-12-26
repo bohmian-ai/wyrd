@@ -42,6 +42,7 @@ pub use source::TrustedIngress;
 pub use state::{AuthHandles, ServerAuth};
 pub use system_read::{SystemReadAuthority, SystemReadAuthorityError};
 pub use tenant_policy::{BudgetDecision, POLICY_CHANNEL, TenantBudgets, TenantPolicies};
+pub use wyrd_auth::authority::StreamAuthority;
 pub use wyrd_auth::{
     card_scope as auth_card_scope, exchange_api_key, issue_api_key, pg_resolvers, refresh, roles,
     seed,

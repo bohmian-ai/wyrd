@@ -42,12 +42,12 @@ pub(crate) mod pg_tests {
     /// whose callsite another test's thread reached first.
     static STATEMENTS: OnceLock<&'static StatementCapture> = OnceLock::new();
 
-    /// Global layer that records the summary of every sqlx statement.
+    /// Global layer that records the summary and full SQL of every sqlx statement.
     #[derive(Default)]
-    struct StatementCapture(Mutex<Vec<(ThreadId, String)>>);
+    struct StatementCapture(Mutex<Vec<(ThreadId, String, String)>>);
 
-    /// Summaries of the statements one captured future executed.
-    pub(crate) struct StatementLog(Vec<String>);
+    /// Summary and full SQL of each statement one captured future executed.
+    pub(crate) struct StatementLog(Vec<(String, String)>);
 
     impl StatementLog {
         /// Runs `work` and returns its output with the statements it executed.
@@ -70,49 +70,70 @@ pub(crate) mod pg_tests {
             let start = capture.0.lock().expect("statement log lock").len();
             let output = work.await;
             let thread = std::thread::current().id();
-            let summaries = capture.0.lock().expect("statement log lock")[start..]
+            let statements = capture.0.lock().expect("statement log lock")[start..]
                 .iter()
-                .filter(|(executed_on, _)| *executed_on == thread)
-                .map(|(_, summary)| summary.clone())
+                .filter(|(executed_on, _, _)| *executed_on == thread)
+                .map(|(_, summary, sql)| (summary.clone(), sql.clone()))
                 .collect();
-            (output, Self(summaries))
+            (output, Self(statements))
         }
 
         /// Counts executed statements whose summary starts with `prefix`.
         pub(crate) fn count(&self, prefix: &str) -> usize {
             self.0
                 .iter()
-                .filter(|summary| summary.starts_with(prefix))
+                .filter(|(summary, _)| summary.starts_with(prefix))
                 .count()
+        }
+
+        /// The full SQL of the one statement executed.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the work executed any other number of statements, or
+        /// one so short that sqlx logs only its summary.
+        pub(crate) fn only_statement(&self) -> &str {
+            let [(summary, sql)] = self.0.as_slice() else {
+                panic!("one statement executes: {:?}", self.0);
+            };
+            assert!(!sql.is_empty(), "sqlx logs the full SQL of {summary}");
+            sql
         }
     }
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for &'static StatementCapture {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            /// Extracts the `summary` field of one sqlx statement event.
-            struct Summary(Option<String>);
-            impl Visit for Summary {
+            /// Extracts the summary and full SQL of one sqlx statement event.
+            #[derive(Default)]
+            struct Statement {
+                summary: Option<String>,
+                sql: String,
+            }
+            impl Visit for Statement {
                 fn record_str(&mut self, field: &Field, value: &str) {
-                    if field.name() == "summary" {
-                        self.0 = Some(value.to_owned());
+                    match field.name() {
+                        "summary" => self.summary = Some(value.to_owned()),
+                        "db.statement" => value.clone_into(&mut self.sql),
+                        _ => {}
                     }
                 }
                 fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
                     if field.name() == "summary" {
-                        self.0 = Some(format!("{value:?}").trim_matches('"').to_owned());
+                        self.summary = Some(format!("{value:?}").trim_matches('"').to_owned());
                     }
                 }
             }
             if event.metadata().target() != "sqlx::query" {
                 return;
             }
-            let mut summary = Summary(None);
-            event.record(&mut summary);
-            if let Some(summary) = summary.0 {
-                self.0
-                    .lock()
-                    .expect("statement log lock")
-                    .push((std::thread::current().id(), summary));
+            let mut statement = Statement::default();
+            event.record(&mut statement);
+            if let Some(summary) = statement.summary {
+                self.0.lock().expect("statement log lock").push((
+                    std::thread::current().id(),
+                    summary,
+                    statement.sql,
+                ));
             }
         }
     }

@@ -97,7 +97,13 @@ IMAGE_SHARED = re.compile(
 # Card files select both language lanes as well as its program.
 PYTHON = re.compile(r"^(sdks/wyrd-sdk-python/|examples/(python/|[^/]+/[^/]+\.(py|ya?ml)$))")
 TYPESCRIPT = re.compile(
-    r"^(sdks/wyrd-sdk-ts/|examples/(package\.json|tsconfig\.json|[^/]+/[^/]+\.(ts|ya?ml)$))"
+    r"^(sdks/wyrd-sdk-ts/|examples/(package\.json|tsconfig\.json|(quickstarts/)?[^/]+/[^/]+\.(ts|ya?ml)$))"
+)
+# The console's Getting started page embeds these files in wyrd-server and offers
+# them for download, so they are shipped SPA inputs as well as examples.
+QUICKSTART = re.compile(
+    r"^(examples/(quickstarts/|setup-check/[^/]+\.ya?ml$)"
+    r"|sdks/wyrd-sdk-python/tests/integration/test_quickstarts\.py$)"
 )
 # Non-package inputs of the environment-owning journeys; package changes reach
 # them through the closure.
@@ -350,7 +356,7 @@ DECLARED_MISE_LANES: tuple[str, ...] = (
     "check", "check:deps", "check:examples", "codegen:check", "docs:check", "ui:check",
     "verify:bifrost", "test:wyrd", "test:skald", "test:vala", "test:shared",
     "test:bifrost:gate", "test:gateway:gate", "test:kms:vault", "test:rust-sdk:journey",
-    "test:local-dev:journey", "test:examples", "test:storage:matrix",
+    "test:local-dev:journey", "test:quickstarts", "test:examples", "test:storage:matrix",
     "test:identity:journey", "test:identity:ui", "test:board:ui",
     "test:identity:ui:container", "test:server:startup", "test:wyrd-sdk", "test:wyrd-client",
     "py:format:check", "py:lints", "py:typecheck", "py:test:unit", "py:test:tensorflow",
@@ -729,7 +735,12 @@ def select(
             sel.flag("ui", f"UI input {path}")
             sel.lane("test:board:ui", f"browser board suite covers {path}")
             sel.lane("test:identity:ui", f"browser identity suite covers {path}")
-        if UI_SHIPPED.match(path):
+        if QUICKSTART.match(path):
+            sel.lane("test:quickstarts", f"published quickstart input {path}")
+        if QUICKSTART.match(path) and path.startswith("examples/"):
+            sel.flag("ui", f"Getting started embeds {path}")
+            sel.lane("test:board:ui", f"Getting started embeds {path}")
+        if UI_SHIPPED.match(path) or (QUICKSTART.match(path) and path.startswith("examples/")):
             sel.flag("package_server", f"embedded SPA input {path}")
             sel.flag("package_server_debian", f"embedded SPA input {path}")
             sel.flag("package_server_rocky", f"embedded SPA input {path}")
@@ -820,6 +831,7 @@ def select(
         sel.lane("test:identity:ui", "SPA browser contracts derive from wyrd-spec")
     if "wyrd-cli" in affected:
         sel.lane("test:local-dev:journey", "wyrd-cli owns local-dev and installer flows")
+        sel.lane("test:quickstarts", "the published quickstarts sign in with wyrd-cli")
     if "wyrd-cli" in shipped:
         sel.flag("package_server", "wyrd-cli owns server bundle verification")
         sel.flag("package_server_debian", "wyrd-cli owns server bundle verification")

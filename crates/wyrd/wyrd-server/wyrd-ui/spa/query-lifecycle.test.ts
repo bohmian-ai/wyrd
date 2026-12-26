@@ -1,16 +1,18 @@
 // @vitest-environment node
-import { focusManager, MutationObserver, onlineManager, QueryObserver } from '@tanstack/react-query';
+import { focusManager, InfiniteQueryObserver, MutationObserver, onlineManager, QueryObserver } from '@tanstack/react-query';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { AnalyticsAsset } from './generated/contracts';
 import { classifyHttpError, fallbackProblem, SpaHttpError } from './lib/problems';
 import { CACHE_TIERS, createSessionQueryClient, MAX_TRANSIENT_READ_RETRIES } from './lib/query';
 import {
   analyticsAssetQueryOptions,
+  analyticsLibraryQueryOptions,
   credentialsQueryOptions,
   facetFieldQueryOptions,
   observeMetricSeriesQueryOptions,
   profileQueryOptions,
   publishSavedAsset,
+  rumExplorerQueryOptions,
 } from './lib/queries';
 import {
   clearPendingProviderLogin,
@@ -309,20 +311,67 @@ test('pending provider login marker requires fixed return, clears on abandonment
   });
 
   // Non-fixed return (e.g. Account deep link) does not consume or broadcast.
-  markPendingProviderLogin('board-a', 1_000);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: false, now: 2_000 })).toBe(false);
-  expect(consumePendingProviderLogin('board-b', { isFixedReturn: true, now: 2_000 })).toBe(false);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(true);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(false);
+  markPendingProviderLogin('board-a', null, 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: false, now: 2_000 })).toBeNull();
+  expect(consumePendingProviderLogin('board-b', { isFixedReturn: true, now: 2_000 })).toBeNull();
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toEqual({ next: null });
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
 
   // Abandoned attempt cleared on login/invitation mount.
-  markPendingProviderLogin('board-a', 1_000);
+  markPendingProviderLogin('board-a', null, 1_000);
   clearPendingProviderLogin('board-a');
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(false);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
 
   // Stale marker (>10 min) never emits a false login notification.
-  markPendingProviderLogin('board-a', 1_000);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 1_000 + 11 * 60 * 1000 })).toBe(false);
+  markPendingProviderLogin('board-a', null, 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 1_000 + 11 * 60 * 1000 })).toBeNull();
+
+  // The login continues once to the page that asked for it.
+  markPendingProviderLogin('board-a', '/t/board-a/settings/sign-in', 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toEqual({ next: '/t/board-a/settings/sign-in' });
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
+});
+
+test('Browser RUM keeps the last answer up within one application, never across tenant, viewer or application', async () => {
+  const fetchMock = vi.fn<typeof fetch>(() => new Promise<Response>(() => {}));
+  fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ problems: [] }), { status: 200 }));
+  vi.stubGlobal('fetch', fetchMock);
+  const client = createSessionQueryClient();
+  const view = {
+    app: 'shop',
+    applications: true,
+    tab: 'sessions',
+    from: '2026-12-23T00:00:00Z',
+    to: '2026-12-23T01:00:00Z',
+    session: null,
+    error: null,
+    error_type: null,
+    message: null,
+    page: null,
+    cursor: null,
+    occurrence_cursor: null,
+    event_cursor: null,
+  } as const;
+  const answered = rumExplorerQueryOptions('acme', 'user-1', view);
+  await client.prefetchQuery(answered);
+  const shownAfter = (next: typeof answered) => {
+    const observer = new QueryObserver(client, answered);
+    const unsubscribe = observer.subscribe(() => {});
+    observer.setOptions(next);
+    const { data, isPlaceholderData } = observer.getCurrentResult();
+    unsubscribe();
+    return data === undefined ? 'nothing' : isPlaceholderData ? 'previous' : 'own';
+  };
+  try {
+    expect(shownAfter(answered)).toBe('own');
+    expect(shownAfter(rumExplorerQueryOptions('acme', 'user-1', { ...view, session: 's1' }))).toBe('previous');
+    expect(shownAfter(rumExplorerQueryOptions('acme', 'user-1', { ...view, app: 'admin' }))).toBe('nothing');
+    expect(shownAfter(rumExplorerQueryOptions('acme', 'user-2', view))).toBe('nothing');
+    expect(shownAfter(rumExplorerQueryOptions('globex', 'user-1', view))).toBe('nothing');
+  } finally {
+    client.clear();
+    vi.unstubAllGlobals();
+  }
 });
 
 test('same-tenant navigation guard keeps cumulative selected-session fetches at 1', async () => {
@@ -618,6 +667,56 @@ test('a refused resource drops only its own disclosed data and keeps siblings an
   controller.dispose();
 });
 
+test.each([401, 403, 404])('data withdrawn by a %i stays gone through a failed retry until an authorized read', async (status) => {
+  const client = createSessionQueryClient();
+  const asset = analyticsAssetQueryOptions('acme', 'user-1', 'asset-1');
+  const library = analyticsLibraryQueryOptions('acme', 'user-1', { kind: 'query' });
+  const fetchMock = vi.fn<typeof fetch>();
+  vi.stubGlobal('fetch', fetchMock);
+  const assetObserver = new QueryObserver(client, { ...asset, enabled: false, retry: false });
+  const libraryObserver = new InfiniteQueryObserver(client, { ...library, enabled: false, retry: false });
+  const subscriptions = [assetObserver.subscribe(() => {}), libraryObserver.subscribe(() => {})];
+  const readBoth = async (answer: number, title = '') => {
+    fetchMock.mockImplementation(async (input) => {
+      if (answer !== 200) return jsonResponse(fallbackProblem(answer), answer);
+      const summary = { id: 'asset-1', title };
+      return jsonResponse(String(input).includes('/assets/asset-1') ? { summary, title } : { assets: [summary] });
+    });
+    await Promise.all([assetObserver.refetch(), libraryObserver.refetch()]);
+  };
+  const expectShown = (title: string) => {
+    expect(client.getQueryState(asset.queryKey)).toMatchObject({ status: 'success', data: { title } });
+    expect(client.getQueryState(library.queryKey)).toMatchObject({
+      status: 'success',
+      data: { pages: [{ assets: [{ title }] }] },
+    });
+  };
+  const expectNothingShown = (failure: number) => {
+    for (const { queryKey } of [asset, library]) {
+      const state = client.getQueryCache().find({ queryKey, exact: true })?.state;
+      expect(state).toMatchObject({ status: 'error', error: { status: failure } });
+      expect(state?.data).toBeUndefined();
+    }
+    expect(assetObserver.getCurrentResult().data).toBeUndefined();
+    expect(libraryObserver.getCurrentResult().data).toBeUndefined();
+  };
+
+  try {
+    await readBoth(200, 'Private');
+    expectShown('Private');
+    await readBoth(status);
+    expectNothingShown(status);
+    await readBoth(500);
+    expectNothingShown(500);
+    await readBoth(200, 'Granted again');
+    expectShown('Granted again');
+  } finally {
+    for (const unsubscribe of subscriptions) unsubscribe();
+    client.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
 test('publishing a saved revision fills that revision and the latest without touching older ones', () => {
   const client = createSessionQueryClient();
   const revision = (number: number, sql: string) =>
@@ -764,6 +863,28 @@ test('protected analytical 401 notifies active SessionController while 403 refus
       retry: false,
     }),
   ).rejects.toThrow();
+  expect(expirySignals).toBe(1);
+
+  unsub();
+  controller.dispose();
+});
+
+test('a 401 on any change ends the session once, while a refused change does not', async () => {
+  const controller = new SessionController();
+  controller.bindIdentity('board-a', 'user-1');
+  let expirySignals = 0;
+  const unsub = controller.onUnauthenticated(() => {
+    expirySignals += 1;
+  });
+  const change = (status: number, code: string, kind: 'refused' | 'unauthenticated') =>
+    controller.queryClient
+      .getMutationCache()
+      .build(controller.queryClient, { mutationFn: () => Promise.reject(new SpaHttpError(status, { code, title: 'Refused' }, kind)) })
+      .execute(undefined);
+
+  await expect(change(403, 'WYRD_AUTH_403_RECENT_LOGIN_REQUIRED', 'refused')).rejects.toThrow();
+  expect(expirySignals).toBe(0);
+  await expect(change(401, 'WYRD_AUTH_401_UNAUTHENTICATED', 'unauthenticated')).rejects.toThrow();
   expect(expirySignals).toBe(1);
 
   unsub();

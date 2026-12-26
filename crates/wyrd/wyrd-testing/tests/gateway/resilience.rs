@@ -31,6 +31,7 @@ use wyrd_testing::bifrost::shared_process_telemetry_for_test;
 use wyrd_testing::gateway_capture::{GatewayCapture, PacedUpstream, Pacing};
 use wyrd_testing::kms::TransitFixture;
 use wyrd_testing::metrics::{Histogram, Metrics};
+use wyrd_testing::server::WyrdTestServerBuilder;
 
 use crate::harness::{
     INVOKER_ROLE, Journey, PROVIDER_KEY, UPSTREAM_DELAY, api_key, chat, deploy_at,
@@ -1023,6 +1024,156 @@ async fn capacity_capture_accounting_waits_for_post_response_work() {
         3,
         "the tenant reads every captured call"
     );
+}
+
+/// Proves calls survive a saturated recording share on a real server, and that
+/// Bifrost holds exactly the records the workspace was told were kept.
+///
+/// Scribe's log refuses appends, so staged records stay pending until the
+/// smallest outbox's ordinary share is full. Every call meanwhile is answered
+/// by its provider and charged to the budget. Each call's recording outcome is
+/// read from the workspace's status as it happens. Once the log accepts
+/// appends again, `bifrost.gateway.calls` holds the kept calls and a later
+/// one, and none of the lost ones.
+///
+/// # Panics
+/// Panics when a call is refused, the share never fills, or the loss, spend,
+/// dispatch count or stored rows differ.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn saturated_capture_loses_only_its_records_and_recovers() {
+    let journey = Journey::start_with_smallest_outbox().await;
+    Mock::given(method("POST"))
+        .and(path("/first/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
+        .mount(&journey.upstream)
+        .await;
+    deploy_compatible(&journey, "acme-first", "/first").await;
+    journey
+        .put(
+            "governance-policy",
+            json!({
+                "limits": [],
+                "budgets": [{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+                             "amount": "100", "currency": "USD", "on_exhaustion": "reject"}],
+                "pricing": [{
+                    "model": {"deployment": "acme-first", "model": "m"}, "version": "v1",
+                    "currency": "USD", "effective_at": "2020-01-01T00:00:00Z", "active": true,
+                    "rates": [
+                        {"dimension": "input_tokens", "unit": "1m_tokens", "price": "1000"},
+                        {"dimension": "output_tokens", "unit": "1m_tokens", "price": "1000"},
+                    ],
+                }],
+                "unknown_cost": "reject",
+            }),
+        )
+        .await;
+    journey
+        .put(
+            "capture-policy",
+            json!({"mode": "payload", "payload_fields": ["request", "response"]}),
+        )
+        .await;
+    let inspector = api_key(&journey.server, "saturation_inspector", &["admin"]).await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+    let call = async || {
+        let answered = journey
+            .post("/v1/chat/completions", &bearer, &chat(PROJECTION))
+            .await;
+        assert_eq!(answered.status().as_u16(), 200, "capture refuses no call");
+        let id = answered.headers()["wyrd-request-id"]
+            .to_str()
+            .expect("a text request id")
+            .to_owned();
+        answered.json::<Value>().await.expect("the answer is JSON");
+        journey.drain_calls().await;
+        id
+    };
+    let status = async || {
+        journey
+            .http
+            .get(format!(
+                "{}/v1/tenants/test-tenant-1/admin/gateway/status",
+                journey.base
+            ))
+            .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+            .send()
+            .await
+            .expect("status request sends")
+            .json::<Value>()
+            .await
+            .expect("status json")
+    };
+    let dropped = |status: &Value| {
+        status["recording"]["dropped"]
+            .as_u64()
+            .expect("dropped count")
+    };
+
+    let mut kept = BTreeSet::from([call().await]);
+    drained(&journey).await;
+    assert_eq!(dropped(&status().await), 0);
+
+    journey
+        .server
+        .trip_bifrost_wal_disk_full_for_test()
+        .expect("the Scribe WAL refuses appends");
+    let mut lost = BTreeSet::new();
+    for _ in 0..WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY {
+        let id = call().await;
+        if dropped(&status().await) > lost.len() as u64 {
+            lost.insert(id);
+        } else {
+            kept.insert(id);
+        }
+        if lost.len() == 2 {
+            break;
+        }
+    }
+    let saturated = status().await;
+    journey
+        .server
+        .clear_bifrost_wal_disk_full_injection_for_test()
+        .expect("the injected WAL refusal clears");
+    assert_eq!(lost.len(), 2, "the ordinary share filled");
+    assert!(kept.len() > 1, "records staged before it filled are kept");
+    assert_eq!(dropped(&saturated), 2);
+    assert_eq!(saturated["recording"]["last_drop_reason"], "shed");
+
+    drained(&journey).await;
+    kept.insert(call().await);
+    let rows = journey
+        .captured_json(
+            &inspector,
+            "SELECT CAST(wyrd_request_id AS VARCHAR) AS request FROM bifrost.gateway.calls",
+            kept.len(),
+        )
+        .await;
+    let stored: Vec<&str> = rows
+        .iter()
+        .map(|row| row["request"].as_str().expect("a request id"))
+        .collect();
+    assert_eq!(stored.len(), kept.len(), "each kept call is stored once");
+    assert_eq!(
+        stored.into_iter().collect::<BTreeSet<_>>(),
+        kept.iter().map(String::as_str).collect(),
+        "Bifrost holds the kept calls and the recovered one, never a lost one"
+    );
+
+    let calls = kept.len() + lost.len();
+    assert_eq!(journey.upstream_calls().await.len(), calls);
+    // 11 input and 4 output tokens at 1000 per million for every call.
+    let settled = status().await;
+    let spent: f64 = settled["quotas"][0]["consumed"]
+        .as_str()
+        .and_then(|amount| amount.parse().ok())
+        .expect("the budget's spend");
+    let expected = 0.015 * f64::from(u32::try_from(calls).expect("few calls"));
+    assert!(
+        (spent - expected).abs() < 1e-9,
+        "every call is charged, recorded or not: {settled}"
+    );
+    assert_eq!(dropped(&settled), 2, "recording resumed without more loss");
 }
 
 /// Stream events [`gateway_capacity_paces_streams_isolates_tenants_and_recovers`]'s

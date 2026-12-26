@@ -2,9 +2,31 @@
 
 Status: finalized
 
+## Remaining delivery
+
+The maintainer chose dependency-based delivery after 004 and one integrated
+console for acceptance. The [21-task design](remaining-tasks.md) replaces
+005–011 as the basis for planning. The approved product design, work
+through 004, evidence, study coverage and single release stay intact.
+Keep one packet. Integrating a working capability on `main` neither enables
+hosted services on an unconfigured installation nor authorizes release.
+
+**Draft notification tests.** The maintainer requires workspace-scoped
+`destinations:write` and `destinations:invoke` plus `connections:use` on
+the selected connection for an unsaved target. A changed target is a draft
+even when the editor started from a saved destination. For the unchanged
+saved target, invoke on that destination suffices. Verify each missing
+grant stops the send before provider contact.
+
+The maintainer approved this design. [Revision 7](../spec.md#approval-boundary)
+is approved for [planning](../tasks/README.md). Retain the earlier tasks as
+references for coverage and evidence.
+
 ## Rebuild handoff
 
-[Delivery sequence and coverage](delivery-sequence.md) maps the approved outcomes to eleven sequential tasks for the revised specification.
+Revision 6 records the [previous order](delivery-sequence.md#execution-target-after-approval).
+Review each working slice before extending it. Keep incompatible encoding
+changes together and reuse accepted evidence across slices.
 
 The maintainer approved the design across [all ten review groups](new_style/remaining-reviews.md).
 Use the [approved gallery](new_style/index.html) and
@@ -59,7 +81,7 @@ and trace behavior. Replace assertions tied to SSR request counts, browser SQL,
 API key browser entry, retired Card kinds and the external App bundle at the
 corresponding owner. No new endpoint or billing result has been measured here.
 
-No product choice remains in this design. The specification must name affected
+The specification must name affected
 persistent records, migration boundaries and read budgets before planning.
 Module names, private component boundaries and equivalent implementation
 details remain with implementers. Live prices, tax configuration and backup
@@ -85,7 +107,7 @@ line, grow automatically to four visible lines, then scroll internally.
 Allow manual expansion beyond four lines. Keep the chart visible while editing.
 The mock uses local sample data and a plain text editor for layout review.
 
-[chart study](new_style/charts/review.md) · The maintainer selected [B, Failure detail](new_style/charts/b-light.png),
+[chart study](new_style/charts/review.md) · The maintainer selected [B, Failure detail](new_style/tables/b-light.png),
 for Verify. Show total executions above failed executions on a shared time
 axis with independently labeled count scales. A single selected verdict
 uses one count series. Both charts reuse the same verdict buckets. Keep
@@ -588,7 +610,7 @@ Omission retains explicit-only activation. Preserve schedule windows and
 timezone defaults, group quiet periods measured from acknowledged evidence,
 Repository-only pull request eligibility, and validation against the bound
 Verifier. Freeze the inline declaration with its owning Card version using
-the [existing digest path](../../../../crates/wyrd/wyrd-server/src/components/cards/service.rs#L1934).
+the [existing digest path](../../../../crates/wyrd/wyrd-server-registry/src/cards/service.rs#L1957).
 Changing one binding must leave every other binding and prior version intact.
 
 Show the rule directly in binding details. Remove Trigger from Card navigation,

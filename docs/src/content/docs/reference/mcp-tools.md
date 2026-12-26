@@ -53,7 +53,7 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | `cards.lookup` | `cards:read` | `{refs, uids, include_spec, include_inbound}`, at most 1000 refs and UIDs → `{items: [{card, spec?, inbound_refs?, more_inbound?}]}` | Read many exact Cards at once; missing, deleted and unreadable Cards are omitted; at most 50 readable inbound refs each |
 | `cards.related` | `cards:read` | `{card_ref, direction, kinds, include_spec, include_inbound, cursor}` → `{items, next_cursor}` | Page the readable Cards referencing (`inbound`) or referenced by (`outbound`) one exact Card, at most 50 per page |
 | `cards.repositories` | `cards:read` | `{query, show, repository_id, reachable, limit, cursor}` → `{items, next_cursor, total, undeclared_included}` | List Repository families joined to the GitHub connection, then reachable repositories without a Card |
-| `verification.get_binding` | `cards:read` | `{binding_id}` → binding status | Read one binding |
+| `verification.get_binding` | `cards:read` on the owner Card | `{binding_id}` → binding status | Read one binding; `last_execution_id` is null without `executions:read` on the Card it verified |
 | `verification.get_execution` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution status with its compact result | Read one execution |
 | `verification.get_execution_details` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution details: checks, provenance, steps, and pinned evidence | Read what one completed execution ran |
 | `verification.list_invocations` | `executions:read` on the execution's trusted parent | `{execution_id, limit?, cursor?}` → `{execution_id, status, items, next_cursor, history}` | Page invocation attempts and their progress |
@@ -62,7 +62,7 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | `verification.download_publication` | `executions:read` on the execution's trusted parent | The `verification.get_publication` arguments plus `path` for a directory → `{plan, size_bytes, sha256}` | Plan one publication file's download |
 | `verification.evidence` | `verifier:run` | `{files: [{sha256, size_bytes}]}` → `{uploads: [{sha256, upload_id, plan}]}` | Plan uploads for files the tenant lacks; complete each with `POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/complete` |
 | `verification.publish_evidence` | `verifier:run` on each subscribed Verifier | `{repository: "owner/name", tags: {commit}, input, value}` → `{evidence_id, repository, tags, input, status, matched_subscriptions, recorded_at}` | Publish a deferred input for one commit; waiting executions resume; `status` is `accepted` or `replayed` |
-| `verification.execute` | `verifier:run` on exact Verifier | Verifier, subject, optional `run_id`, and named input declarations → `VerificationResult` | Verify now and store the result; no Operator dispatch |
+| `verification.execute` | `verifier:run` on exact Verifier | Verifier, subject, optional `run_id`, and named input declarations → `VerificationResult` | Verify now and store the result; no reaction is sent |
 | `verification.enqueue` | `verifier:run` on exact Verifier | The `verification.execute` arguments plus optional `idempotency_key` → `{execution_id}` | Queue a verification; poll `verification.get_execution` |
 | `verification.cancel` | `verifier:run` on the execution's Verifier | `{execution_id}` → `{execution_id, status}` | Cancel unfinished queued work; settled work keeps its status |
 | `verification.decide_approval` | `verifier:approve` on the execution's Verifier and `executions:read` on its trusted parent | `{execution_id, approval_id, decision, reason?}` → `{approval_id, status, actor_id, decided_at, reason}` | Approve or reject one pending approval; the same execution continues; the same decision and reason replays |
@@ -140,11 +140,11 @@ A binding change reaches the subject's existing credentials within about five se
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `operator_connections.list` | `operators:read` | `{}` → `{connections}` | List connections |
-| `operator_connections.get` | `operators:read` | `{connection_id}` → OperatorConnectionView | Read one connection |
-| `operator_connections.create` | `operators:write` | `{request: CreateOperatorConnectionRequest}` → OperatorConnectionView | Create a Slack, PagerDuty, or HTTP connection |
-| `operator_connections.update` | `operators:write` | `{connection_id, request}` → OperatorConnectionView | Patch a connection; provider and name are fixed |
-| `operator_connections.disable` | `operators:write` | `{connection_id}` → OperatorConnectionView | Disable a connection |
+| `operator_connections.list` | `connections:read` | `{}` → `{connections}` | List connections |
+| `operator_connections.get` | `connections:read` on the connection | `{connection_id}` → OperatorConnectionView | Read one connection |
+| `operator_connections.create` | `connections:write` | `{request: CreateOperatorConnectionRequest}` → OperatorConnectionView | Create a Slack, PagerDuty, or HTTP connection |
+| `operator_connections.update` | `connections:write` on the connection | `{connection_id, request}` → OperatorConnectionView | Patch a connection; provider and name are fixed |
+| `operator_connections.disable` | `connections:write` on the connection | `{connection_id}` → OperatorConnectionView | Disable a connection |
 
 ## Saved analytics
 

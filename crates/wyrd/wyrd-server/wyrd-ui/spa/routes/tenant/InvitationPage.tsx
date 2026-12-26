@@ -8,7 +8,7 @@ import { PROVIDERS } from '@spa/lib/onboarding';
 import { Entry, EntryLink, Links } from '@spa/components/onboarding';
 import { Mark, PasswordInput } from '@spa/components/settings/controls';
 import { Button, Field, Input } from '@spa/components/ui/core';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { SpaHttpError, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { methodsQueryOptions } from '@spa/lib/queries';
 import { clearPendingProviderLogin, markPendingProviderLogin, type SessionController } from '@spa/lib/session';
 import { isValidTenantKey } from '@spa/lib/tenant';
@@ -64,7 +64,7 @@ export default function InvitationPage({ controller }: { controller: SessionCont
       window.location.assign(base);
     } catch (cause) {
       setBusy(false);
-      setIssue(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setIssue(shownProblem(cause));
     }
   }
 
@@ -81,7 +81,7 @@ export default function InvitationPage({ controller }: { controller: SessionCont
       window.location.assign(begun.authorization_url);
     } catch (cause) {
       setBusy(false);
-      setIssue(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setIssue(shownProblem(cause));
     }
   }
 

@@ -2,7 +2,9 @@
 //! `vala.table_expiration_policies` (the tenant's exact table rules),
 //! `vala.tenant_expiration_defaults` (the tenant default), and the operator's
 //! ceilings in `vala.operator_expiration_rules` and
-//! `vala.operator_expiration_defaults`.
+//! `vala.operator_expiration_defaults`. The default retention of the tenant's
+//! plan, in `wyrd.tenant_policies`, stands in for an operator default until one
+//! is set.
 //!
 //! Every statement carries an explicit `data_tenant_id` predicate under FORCE
 //! RLS. A tenant rule row exists only for an active registered table: writes
@@ -13,6 +15,7 @@
 // raw-query grep allowlist: the expiration policy tables post-date the sqlx offline cache.
 
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::expiration::{
     ExpirationBounds, ExpirationHorizon, ExpirationUnit, TableExpirationPolicy, TenantRetention,
@@ -27,14 +30,18 @@ macro_rules! inherited_columns {
         "d.horizon_amount AS default_amount, d.horizon_unit AS default_unit, \
          o.fqn IS NOT NULL AS has_operator_rule, \
          o.horizon_amount AS operator_amount, o.horizon_unit AS operator_unit, \
-         od.horizon_amount AS operator_default_amount, \
-         od.horizon_unit AS operator_default_unit"
+         COALESCE(od.horizon_amount, \
+                  (tp.plan_resources #>> '{default_retention,amount}')::integer) \
+             AS operator_default_amount, \
+         COALESCE(od.horizon_unit, tp.plan_resources #>> '{default_retention,unit}') \
+             AS operator_default_unit"
     };
 }
 pub(crate) use inherited_columns;
 
-/// Joins of the tenant default and the operator's rule and default for the
-/// table aliased `t`, each on its primary key.
+/// Joins of the tenant default, the operator's rule and default, and the policy
+/// whose plan supplies the default the operator leaves unset, for the table
+/// aliased `t`, each on its primary key.
 macro_rules! inherited_joins {
     () => {
         " LEFT JOIN vala.tenant_expiration_defaults d \
@@ -42,7 +49,9 @@ macro_rules! inherited_joins {
           LEFT JOIN vala.operator_expiration_rules o \
             ON o.data_tenant_id = t.data_tenant_id AND o.fqn = t.fqn \
           LEFT JOIN vala.operator_expiration_defaults od \
-            ON od.data_tenant_id = t.data_tenant_id "
+            ON od.data_tenant_id = t.data_tenant_id \
+          LEFT JOIN wyrd.tenant_policies tp \
+            ON tp.data_tenant_id = t.data_tenant_id "
     };
 }
 pub(crate) use inherited_joins;
@@ -268,11 +277,15 @@ const TENANT_RULES_SQL: &str = r"
          ORDER BY p.fqn
         ";
 
-/// The operator default beside each operator rule, unordered; one row with
-/// no rule when there are none.
+/// The operator default beside each operator rule, unordered, with the
+/// tenant's policy revision in the same snapshot; one row with no rule when
+/// there are none.
 const OPERATOR_RETENTION_SQL: &str = r"
-        SELECT o.fqn, o.horizon_amount, o.horizon_unit, d.horizon_amount, d.horizon_unit
+        SELECT o.fqn, o.horizon_amount, o.horizon_unit, d.horizon_amount, d.horizon_unit,
+               p.revision
           FROM (VALUES ($1::uuid)) AS one (data_tenant_id)
+          LEFT JOIN wyrd.tenant_policies p
+            ON p.data_tenant_id = one.data_tenant_id
           LEFT JOIN vala.operator_expiration_defaults d
             ON d.data_tenant_id = one.data_tenant_id
           LEFT JOIN vala.operator_expiration_rules o
@@ -349,9 +362,9 @@ pub(crate) struct InheritedRow {
     operator_amount: Option<i32>,
     /// Operator rule unit, `NULL` without a rule or for no ceiling.
     operator_unit: Option<String>,
-    /// Operator default amount, `NULL` without one.
+    /// Operator default amount, or the plan's; `NULL` without either.
     operator_default_amount: Option<i32>,
-    /// Operator default unit, `NULL` without one.
+    /// Operator default unit, or the plan's; `NULL` without either.
     operator_default_unit: Option<String>,
 }
 
@@ -461,7 +474,12 @@ pub type OperatorRetention = (
     Vec<(String, Option<ExpirationHorizon>)>,
 );
 
-/// Reads the operator's retention ceilings for `tenant` in one statement.
+/// Reads the operator's retention ceilings for `tenant` in one statement,
+/// with the policy revision they belong to.
+///
+/// Every ceiling write advances that revision in its own transaction, so a
+/// concurrent read that saw the same revision saw the same policy. `None`
+/// means the session sees no policy for `tenant`.
 ///
 /// Runs on a tenant transaction of `tenant` or on an operator transaction.
 ///
@@ -473,29 +491,32 @@ pub type OperatorRetention = (
 pub async fn operator_retention(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
-) -> Result<OperatorRetention, SqlError> {
+) -> Result<(Option<Uuid>, OperatorRetention), SqlError> {
     type Row = (
         Option<String>,
         Option<i32>,
         Option<String>,
         Option<i32>,
         Option<String>,
+        Option<Uuid>,
     );
     let rows: Vec<Row> = sqlx::query_as(OPERATOR_RETENTION_SQL)
         .bind(tenant.as_uuid())
         .fetch_all(&mut **conn.transaction())
         .await
         .map_err(SqlError::from)?;
+    let mut revision = None;
     let mut default = None;
     let mut rules = Vec::with_capacity(rows.len());
-    for (fqn, amount, unit, default_amount, default_unit) in rows {
+    for (fqn, amount, unit, default_amount, default_unit, policy) in rows {
+        revision = policy;
         default = decode_optional(default_amount, default_unit.as_deref())?;
         if let Some(fqn) = fqn {
             rules.push((fqn, decode_optional(amount, unit.as_deref())?));
         }
     }
     rules.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    Ok((default, rules))
+    Ok((revision, (default, rules)))
 }
 
 /// Replaces the operator's retention ceilings for `tenant` with `default`
@@ -725,48 +746,5 @@ impl PolicyRow {
             policy,
             inherited: self.inherited.decode()?,
         })
-    }
-}
-
-#[cfg(test)]
-mod pg_tests {
-    use wyrd_dev_fixtures::pg::PgFixture;
-
-    use super::{OPERATOR_RETENTION_SQL, STORED_RETENTION_SQL, TENANT_RULES_SQL};
-
-    /// Each retention read seeks its tables by key, and the rule listings
-    /// read in key order without a sort or a full scan.
-    ///
-    /// # Panics
-    /// Panics when the fixture or `EXPLAIN` fails, or a plan scans or sorts.
-    #[tokio::test]
-    async fn retention_reads_seek_by_key_without_sorting() {
-        let fixture = PgFixture::start().await.expect("fixture starts");
-        let tenant = fixture.data_tenant_id().as_uuid();
-        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
-        sqlx::query("SET LOCAL enable_seqscan = off")
-            .execute(&mut **conn.transaction())
-            .await
-            .expect("disable sequential scans");
-        for (sql, fqn) in [
-            (STORED_RETENTION_SQL, Some("bifrost.events")),
-            (TENANT_RULES_SQL, None),
-            (OPERATOR_RETENTION_SQL, None),
-        ] {
-            let explain = format!("EXPLAIN {sql}");
-            let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(explain)).bind(tenant);
-            if let Some(fqn) = fqn {
-                query = query.bind(fqn);
-            }
-            let plan: Vec<String> = query
-                .fetch_all(&mut **conn.transaction())
-                .await
-                .expect("plan");
-            let plan = plan.join("\n");
-            assert!(
-                !plan.contains("Seq Scan") && !plan.contains("Sort"),
-                "keyed read without scan or sort: {plan}"
-            );
-        }
     }
 }

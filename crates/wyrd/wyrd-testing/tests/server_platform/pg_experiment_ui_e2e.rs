@@ -5,7 +5,7 @@
 //! through the real public Rust SDK ([`Cards`], [`Experiments`], [`WyrdClient`]),
 //! flushes Bifrost so analytical reads are complete, and verifies multipage
 //! Run and file reads, previews, native Bifrost tables, and authorization
-//! boundaries directly against the server. TASK-006 restores Chromium execution
+//! boundaries directly against the server, then opens the same Runs in Chromium
 //! through the shared launcher (`tests/experiment.integration.test.ts`).
 
 use std::sync::Arc;
@@ -29,11 +29,27 @@ use wyrd_spec::ids::DataTenantId;
 use wyrd_spec::metadata::Labels;
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder};
 
+use crate::identity_ui_e2e::{ActiveUiSuite, UiVitestRequest, free_port, run_ui_vitest};
+
+/// Chromium cases of `tests/experiment.integration.test.ts`, all of which must pass.
+const UI_CASES: &[&str] = &[
+    "browse Runs, open one Run, compare selected Runs, every Run tab, and refresh live updates",
+    "inspect plots, stored files and native tables of one Run",
+    "bounded pages, search, reuse, direct links and late replies",
+    "a person without access and another workspace learn nothing about a Run",
+];
+
 /// How long a read may wait for an accepted Run recording to become complete.
 const VISIBLE: Duration = Duration::from_secs(60);
 
 /// Number of filler Runs seeded to ensure total Runs exceed a 50-row page.
 const FILLER_RUNS: usize = 50;
+
+/// Models the running Run links: one more than a single read of judgments covers.
+const LINKED_MODELS: usize = 21;
+
+/// Points of the running Run's `sweep` metric: more than one page of a history.
+const SWEEP_POINTS: i64 = 250;
 
 /// Number of files uploaded in the batch directory to exceed a 50-file page.
 const BATCH_FILE_COUNT: usize = 60;
@@ -461,6 +477,13 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
             .expect("alpha loss queues");
     }
     alpha
+        .log_metric(
+            Metric::new("false_alarms", 0.0)
+                .and_then(|metric| metric.with_step(5))
+                .expect("valid false alarms"),
+        )
+        .expect("alpha false alarms queue");
+    alpha
         .log_data(data_ref.clone())
         .await
         .expect("alpha logs data card");
@@ -558,6 +581,15 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
         .log_table("empty_audit", &predictions_batch("empty", 0), None)
         .await
         .expect("empty native table logs");
+    // One path that first held a table and now holds a file.
+    alpha
+        .log_table("replaced", &predictions_batch("stale", 2), None)
+        .await
+        .expect("replaced table logs");
+    alpha
+        .log_text("now a file\n", "replaced")
+        .await
+        .expect("replacing file uploads");
 
     // Allow the hardware sampler's initial tick to fire before ending with its final sample.
     tokio::time::sleep(Duration::from_millis(1150)).await;
@@ -580,6 +612,19 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
         .await
         .expect("trial-live starts");
     let live_id = live_started.run_id;
+    let mut swept_models = Vec::with_capacity(LINKED_MODELS);
+    for index in 0..LINKED_MODELS {
+        let yaml = format!(
+            "apiVersion: wyrd/v1\nkind: Model\nmetadata:\n  name: swept-model-{index:02}\n  version: \"1.0.0\"\nspec:\n  interface:\n    kind: Custom\n    meta:\n      framework_version: \"0.1.0\"\n      loader_module: fixture\n      loader_class: SweptModel\n      extra: {{}}\n  task_type: Other\n  signature:\n    inputs:\n      - name: f0\n        dtype: float64\n    outputs:\n      - name: score\n        dtype: float64\n  card_refs: []\n",
+        );
+        swept_models.push(declare_card(&cards, "swept-model.yaml", &yaml).await);
+    }
+    let sweep = (1..=SWEEP_POINTS).map(|step| {
+        Metric::new("sweep", 0.5)
+            .and_then(|metric| metric.with_step(step))
+            .map(|metric| metric.with_timestamp(chrono::Utc::now()))
+            .expect("valid sweep point")
+    });
     experiments
         .record(
             &live_id,
@@ -594,11 +639,14 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
                         .and_then(|metric| metric.with_step(2))
                         .map(|metric| metric.with_timestamp(chrono::Utc::now()))
                         .expect("valid step 2"),
-                ],
+                ]
+                .into_iter()
+                .chain(sweep)
+                .collect(),
                 parameters: vec![Parameter::new("learning_rate", 0.01_f64).expect("valid param")],
                 labels: Labels::new(),
                 description: wyrd_spec::experiment::DescriptionChange::Keep,
-                cards: Vec::new(),
+                cards: swept_models,
                 artifacts: Vec::new(),
                 hardware: None,
                 hardware_measurements: Vec::new(),
@@ -640,6 +688,7 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
                 "text": "notes/readme.txt",
                 "html": "reports/sandbox.html",
                 "binary": "weights/model.bin",
+                "replacedTable": "replaced",
                 "textContent": README_TEXT,
                 "binaryHex": hex::encode(UNSUPPORTED_BINARY),
                 "batchCount": BATCH_FILE_COUNT,
@@ -740,16 +789,23 @@ async fn seed_tenant_b(srv: &WyrdTestServer) -> (DataTenantId, Value) {
     (tenant, fixture)
 }
 
-/// Direct Rust Experiment journey preserving the real SDK-created Runs,
-/// multipage continuation, files, previews, native Bifrost tables, and
-/// authorization/tenant isolation assertions until TASK-006 restores Chromium.
+/// Runs recorded through the SDK, read over HTTP and then in Chromium: paged
+/// Runs and files, previews, native Bifrost tables, comparison, refusals and
+/// tenant isolation.
 ///
 /// # Panics
-/// Panics when server setup, SDK seeding, or any authorization/read assertion fails.
+/// Panics when server setup, SDK seeding, an authorization or read assertion,
+/// or a browser case fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "exercises full SDK-seeded experiment workspace against Postgres and Bifrost"]
 async fn experiment_ui_journey() {
+    // A browser session is accepted only at the server's own public origin.
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let origin = format!("http://{http_addr}");
     let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
+        .with_public_url_for_test(&origin)
         .start_bound()
         .await
         .expect("server starts");
@@ -1597,5 +1653,14 @@ async fn experiment_ui_journey() {
         json!("WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND")
     );
 
+    let browser = run_ui_vitest(UiVitestRequest {
+        suite: ActiveUiSuite::Experiment,
+        verify_origins: &[&origin],
+        fixture: json!({ "origin": origin, "tenantA": fixture_a, "tenantB": fixture_b }),
+        filter: None,
+        required_cases: UI_CASES,
+    })
+    .await;
     srv.shutdown().await.expect("server shuts down");
+    browser.expect("every browser case passes");
 }

@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use wyrd_loader::{build_submissions, load};
+use wyrd_spec::card::operator::Reaction;
+use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::Check;
 use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::reference::{InlineableRef, Ref};
@@ -15,15 +17,15 @@ fn fixture(name: &str) -> PathBuf {
 /// Load the canonical Service tree and prove all references resolve before submission.
 ///
 /// The tree binds sibling drift and assert Verifiers through `verified_by`,
-/// covering a referenced schedule Trigger Card, a
-/// referenced failure Operator, and explicit-only bindings without `runs_on`
+/// covering an inline schedule, destination reactions with and without a
+/// message, and explicit-only bindings without `runs_on`
 /// on a standalone Agent, the Service, and a Service component, so every
 /// binding slot must leave the loader resolved.
 #[test]
 fn load_end_to_end_reference_tree() {
     let tree = load(&fixture("end_to_end")).expect("canonical loader fixture must load");
 
-    assert_eq!(tree.cards.len(), 10);
+    assert_eq!(tree.cards.len(), 8);
     assert!(tree.diagnostics.is_empty());
     assert_eq!(
         tree.cards.last().map(|card| &card.submission.kind),
@@ -42,8 +44,6 @@ fn load_end_to_end_reference_tree() {
     assert!(position("cohort-check") < position("churn-triage"));
     assert!(position("churn-triage") < service_position);
     assert!(position("retention-runbook") < service_position);
-    assert!(position("slack-ops-alerts") < service_position);
-    assert!(position("churn-classifier-drift-schedule") < service_position);
 
     let mut saw_materialized_file = false;
     for loaded in &tree.cards {
@@ -70,22 +70,6 @@ fn load_end_to_end_reference_tree() {
                         | InlineableRef::Inline(_)
                 ));
             }
-            SlotValue::InlineableTrigger(reference) => {
-                assert!(matches!(
-                    reference,
-                    InlineableRef::Ref(_)
-                        | InlineableRef::Sibling { .. }
-                        | InlineableRef::Inline(_)
-                ));
-            }
-            SlotValue::InlineableOperator(reference) => {
-                assert!(matches!(
-                    reference,
-                    InlineableRef::Ref(_)
-                        | InlineableRef::Sibling { .. }
-                        | InlineableRef::Inline(_)
-                ));
-            }
         });
         if loaded.submission.metadata.name.as_str() == "retention-runbook" {
             saw_materialized_file = loaded
@@ -104,11 +88,14 @@ fn load_end_to_end_reference_tree() {
             assert!(matches!(model_binding.verifier, Ref::Sibling { .. }));
             assert!(matches!(
                 model_binding.runs_on,
-                Some(InlineableRef::Sibling { .. })
+                Some(TriggerSpec {
+                    activation: TriggerActivation::Schedule { .. },
+                    ..
+                })
             ));
             assert!(matches!(
                 model_binding.on_failure.as_slice(),
-                [InlineableRef::Sibling { .. }]
+                [Reaction::Destination(alerts)] if alerts.message.is_none()
             ));
             let [agent_binding, component_task] = service.components[1].verified_by.as_slice()
             else {
@@ -127,7 +114,7 @@ fn load_end_to_end_reference_tree() {
             assert!(service_task.runs_on.is_none());
             assert!(matches!(
                 service_binding.on_failure.as_slice(),
-                [InlineableRef::Inline(_)]
+                [Reaction::Destination(alerts)] if alerts.message.is_some()
             ));
         }
         if loaded.submission.metadata.name.as_str() == "retention-runbook" {
@@ -141,7 +128,7 @@ fn load_end_to_end_reference_tree() {
             assert!(standalone_binding.runs_on.is_none());
             assert!(matches!(
                 standalone_binding.on_failure.as_slice(),
-                [InlineableRef::Ref(_)]
+                [Reaction::Destination(_)]
             ));
         }
         if loaded.submission.metadata.name.as_str() == "churn-triage" {
@@ -167,7 +154,7 @@ fn load_end_to_end_reference_tree() {
     assert!(saw_materialized_file);
 
     let submissions = build_submissions(tree).expect("loaded tree is wire-ready");
-    assert_eq!(submissions.len(), 10);
+    assert_eq!(submissions.len(), 8);
 }
 
 #[test]

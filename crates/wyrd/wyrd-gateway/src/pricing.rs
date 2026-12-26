@@ -11,7 +11,7 @@ use std::num::NonZeroU128;
 use std::ops::Add;
 use std::str::FromStr;
 
-use bigdecimal::{BigDecimal, Zero};
+use bigdecimal::{BigDecimal, RoundingMode, Zero};
 use chrono::{DateTime, Utc};
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
@@ -76,6 +76,18 @@ impl GatewayCost {
     #[must_use]
     pub fn mul_div(&self, factor: &Self, divisor: NonZeroU128) -> Self {
         Self(&self.0 * &factor.0 / BigDecimal::from(divisor.get()))
+    }
+
+    /// The amount in whole units of `currency`'s smallest denomination, half
+    /// up, as an invoice line charges it.
+    ///
+    /// # Panics
+    ///
+    /// Never for amounts built by this module, like [`Self::to_decimal`].
+    #[must_use]
+    pub fn to_invoice_decimal(&self, currency: &CurrencyCode) -> Decimal {
+        let digits = i64::from(currency.minor_digits());
+        Self(self.0.with_scale_round(digits, RoundingMode::HalfUp)).to_decimal()
     }
 
     /// Renders the canonical contract decimal, truncated to 12 fractional

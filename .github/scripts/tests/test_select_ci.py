@@ -440,6 +440,7 @@ def test_shipped_consumers_resolve_before_bifrost_shortcuts_and_isolate_cli_dev_
     assert "wyrd-cli" in wt_out["rust_packages"].split()
     assert "wyrd-server" not in wt_out["rust_packages"].split()
     assert "test:local-dev:journey" in wt_sel.lanes
+    assert any("test:quickstarts" in job.lanes for job in wt_plan.jobs)
     assert not wt_sel.flags.get("package_server")
     assert not wt_sel.flags.get("package_server_debian")
     assert not wt_sel.flags.get("package_server_rocky")

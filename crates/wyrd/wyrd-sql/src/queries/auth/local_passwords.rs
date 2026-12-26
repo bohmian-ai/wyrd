@@ -23,8 +23,12 @@ use crate::TenantConn;
 pub struct InvitationRow {
     /// Invitation id.
     pub id: Uuid,
-    /// The principal that issued it.
+    /// The principal that issued it: one of the tenant's own, or the platform
+    /// principal that reserved the tenant when `owner_attempt_id` is set.
     pub issuer_principal_id: Uuid,
+    /// The creation attempt this invitation enrolls the tenant's first
+    /// administrator for; `None` for an invitation into a live tenant.
+    pub owner_attempt_id: Option<Uuid>,
     /// The email address it is for.
     pub recipient: String,
     /// The stored [`InvitationDelivery`] label of its current link; read it
@@ -111,7 +115,7 @@ pub async fn insert_invitation(
             created_at, expires_at
         ) VALUES ($1, $2, $3, $4, $5, $6, statement_timestamp(),
                   statement_timestamp() + interval '24 hours')
-        RETURNING id, issuer_principal_id, recipient, delivery, assignments, created_at, expires_at
+        RETURNING id, issuer_principal_id, owner_attempt_id, recipient, delivery, assignments, created_at, expires_at
         ",
     )
     .bind(id)
@@ -148,7 +152,7 @@ pub async fn consume_invitation(
            AND consumed_at IS NULL
            AND revoked_at IS NULL
            AND expires_at > statement_timestamp()
-        RETURNING id, issuer_principal_id, recipient, delivery, assignments, created_at, expires_at
+        RETURNING id, issuer_principal_id, owner_attempt_id, recipient, delivery, assignments, created_at, expires_at
         ",
     )
     .bind(code_hash.as_bytes().as_slice())
@@ -166,7 +170,7 @@ pub async fn pending_invitations(
 ) -> Result<Vec<InvitationRow>, sqlx::Error> {
     sqlx::query_as::<_, InvitationRow>(
         r"
-        SELECT id, issuer_principal_id, recipient, delivery, assignments, created_at, expires_at
+        SELECT id, issuer_principal_id, owner_attempt_id, recipient, delivery, assignments, created_at, expires_at
           FROM wyrd.auth_user_invitations
          WHERE consumed_at IS NULL
            AND revoked_at IS NULL
@@ -200,7 +204,7 @@ pub async fn reissue_invitation(
          WHERE id = $1
            AND consumed_at IS NULL
            AND revoked_at IS NULL
-        RETURNING id, issuer_principal_id, recipient, delivery, assignments, created_at, expires_at
+        RETURNING id, issuer_principal_id, owner_attempt_id, recipient, delivery, assignments, created_at, expires_at
         ",
     )
     .bind(id)

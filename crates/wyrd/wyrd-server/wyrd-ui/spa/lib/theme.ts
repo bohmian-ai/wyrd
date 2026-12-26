@@ -10,22 +10,22 @@ export const THEME_STORAGE_KEY = 'wyrd-theme';
 
 /**
  * Synchronous pre-paint script injected into `spa/index.html` so the `dark`
- * class matches the saved preference before first paint.
+ * class matches the saved preference before first paint. Light is the default.
  */
-export const THEME_INIT_SCRIPT = `(function(){try{var m=localStorage.getItem('${THEME_STORAGE_KEY}');if(m==='light')document.documentElement.classList.remove('dark');else document.documentElement.classList.add('dark');}catch(e){}})();`;
+export const THEME_INIT_SCRIPT = `(function(){try{if(localStorage.getItem('${THEME_STORAGE_KEY}')==='dark')document.documentElement.classList.add('dark');}catch(e){}})();`;
 
-/** Read the saved theme preference, defaulting to `'dark'`. */
+/** Read the saved theme preference, defaulting to `'light'`. */
 export function readTheme(): ThemeMode {
   try {
-    return localStorage.getItem(THEME_STORAGE_KEY) === 'light' ? 'light' : 'dark';
+    return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
   } catch {
-    return 'dark';
+    return 'light';
   }
 }
 
 /** Return whether the document root currently has the `dark` class enabled. */
 export function isDarkTheme(): boolean {
-  if (typeof document === 'undefined') return true;
+  if (typeof document === 'undefined') return false;
   return document.documentElement.classList.contains('dark');
 }
 

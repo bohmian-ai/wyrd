@@ -7,20 +7,24 @@
  * field never hides its siblings, and a selected value stays listed even when
  * the page of values does not contain it.
  */
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { hashKey, useQueries, type UseQueryResult } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, Search } from 'lucide-react';
-import { Button, Checkbox, Input, ProblemNotice, cn } from '@spa/components/ui/core';
+import { ChevronDown, ChevronRight, Maximize2, Minimize2, Play, Search, X } from 'lucide-react';
+import { Button, Checkbox, FOCUS, Input, ProblemNotice, cn } from '@spa/components/ui/core';
 import { SqlEditor } from '@spa/components/SqlEditor';
-import { fmtCount } from '@spa/lib/format';
+import { fmtNumber, hashText } from '@spa/lib/format';
 import { useSettled, type HoldSource, type InvestigationPhase, type LiveState } from '@spa/lib/investigation';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { shownProblem } from '@spa/lib/problems';
 import { facetFieldQueryOptions, type FacetKeyInput, type FacetSection } from '@spa/lib/queries';
 
 export interface FacetRailField<TField extends string> {
   readonly id: TField;
   readonly title: string;
   readonly selected: readonly string[];
+  /** A value as readers know it; without one the server's label or the value itself is shown. */
+  readonly valueLabel?: (value: string) => string | undefined;
+  /** Draws a value with more than text, such as a symbol; its label stays the tooltip. */
+  readonly renderValue?: (value: string) => ReactNode;
 }
 
 export interface FacetRailProps<TField extends string> {
@@ -52,7 +56,15 @@ export function FacetRail<TField extends string>({
   onToggleField,
   onToggleValue,
   facetInput,
-}: FacetRailProps<TField>) {
+  variant,
+}: FacetRailProps<TField> & {
+  /**
+   * `sidebar` is flat rows under a Filters heading for the shell's sidebar, and
+   * `drawer` is the same rows for a container that already has a title. `menu`
+   * drops the field headings too, for a dropdown that names its one field.
+   */
+  readonly variant: 'sidebar' | 'drawer' | 'menu';
+}) {
   const [draftSearch, setDraftSearch] = useState('');
   const search = useSettled(draftSearch.trim());
   const [continuations, setContinuations] = useState<Readonly<Record<string, Continuation>>>({});
@@ -81,86 +93,102 @@ export function FacetRail<TField extends string>({
     offset += read.pages.length;
   }
 
-  if (!open) {
-    return (
-      <div className="shrink-0 border-r border-[var(--border-soft)] bg-[var(--surface)] p-2">
-        <Button type="button" size="xs" onClick={onToggleOpen} aria-expanded={false}>
-          Facets
-        </Button>
-      </div>
-    );
+  function showMore(field: TField, cursor: string) {
+    const read = loaded.get(field);
+    if (!read) return;
+    setContinuations((current) => ({
+      ...current,
+      [field]: { population: read.population, cursors: [...read.cursors, cursor] },
+    }));
   }
 
+  // Searching only helps once a field holds more values than it lists.
+  const searchable = draftSearch !== '' || search !== '' || results.some((page) => page.data?.next_cursor);
   return (
-    <aside
-      aria-label="Facets"
-      className="flex w-[240px] shrink-0 flex-col border-r border-[var(--border-soft)] bg-[var(--surface)]"
-    >
-      <div className="flex items-center justify-between border-b border-[var(--border-soft)] px-3 py-2">
-        <span className="text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--muted)]">
-          Facets
-        </span>
-        <Button type="button" size="xs" variant="ghost" onClick={onToggleOpen} aria-expanded={true}>
-          Hide
-        </Button>
-      </div>
-
-      <div className="relative border-b border-[var(--border-soft)] p-2">
-        <Search
-          size={12}
-          aria-hidden="true"
-          className="pointer-events-none absolute left-4 top-4.5 text-[var(--muted)]"
-        />
-        <Input
-          type="search"
-          aria-label="Filter facet values"
-          placeholder="Search values…"
-          value={draftSearch}
-          onChange={(event) => setDraftSearch(event.currentTarget.value)}
-          className="h-7 pl-7 text-[12px]"
-        />
-      </div>
-
-      <div className="flex-1 divide-y divide-[var(--border-soft)] overflow-y-auto">
-        {fields.map((field) => {
-          const read = loaded.get(field.id);
-          return (
-            <div key={field.id} data-facet-field={field.id} className="px-2.5 py-2">
-              <button
-                type="button"
-                aria-expanded={read !== undefined}
-                onClick={() => onToggleField(field.id)}
-                className="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent p-0 text-left text-[12.5px] font-medium text-[var(--text)]"
-              >
-                <span className="inline-flex items-center gap-1">
-                  {read ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  {field.title}
-                </span>
-                {field.selected.length > 0 && (
-                  <span className="rounded-[2px] bg-[var(--declare-soft)] px-1.5 text-[11px] font-semibold text-[var(--declare)]">
-                    {field.selected.length}
-                  </span>
-                )}
-              </button>
-
-              {read && (
-                <FacetValues
-                  selected={field.selected}
-                  results={read.results}
-                  onToggle={(value) => onToggleValue(field.id, value)}
-                  onMore={(cursor) =>
-                    setContinuations((current) => ({
-                      ...current,
-                      [field.id]: { population: read.population, cursors: [...read.cursors, cursor] },
-                    }))
-                  }
-                />
-              )}
+    <section aria-label="Filters" className="text-[13px]">
+      {variant === 'sidebar' && (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={onToggleOpen}
+          className={cn(
+            'flex h-8 w-full cursor-pointer items-center justify-between rounded-md border-0 bg-transparent px-[9px] text-[13px] font-semibold text-[var(--muted)] hover:text-[var(--declare)]',
+            FOCUS,
+            'focus-visible:-outline-offset-2',
+          )}
+        >
+          Filters
+          {!open && <ChevronRight size={14} aria-hidden="true" />}
+        </button>
+      )}
+      {open && (
+        <>
+          {searchable && (
+            <div className="relative my-1 px-1.5">
+              <Search
+                size={13}
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[var(--muted)]"
+              />
+              <Input
+                type="search"
+                aria-label="Filter facet values"
+                placeholder="Search values…"
+                value={draftSearch}
+                onChange={(event) => setDraftSearch(event.currentTarget.value)}
+                className="h-7 bg-transparent pl-7 text-[13px]"
+              />
             </div>
-          );
-        })}
-      </div>
-    </aside>
+          )}
+          {fields.map((field) => {
+            const read = loaded.get(field.id);
+            return (
+              <div
+                key={field.id}
+                data-facet-field={field.id}
+                className={cn(read && 'mb-1 border-b border-[var(--border)] pb-1.5 last:border-b-0')}
+              >
+                {variant !== 'menu' && (
+                  <button
+                    type="button"
+                    aria-expanded={read !== undefined}
+                    onClick={() => onToggleField(field.id)}
+                    className={cn(
+                      'flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-1.5 text-left text-[13px] text-[var(--muted)] hover:text-[var(--declare)]',
+                      read && 'font-semibold text-[var(--text)]',
+                      FOCUS,
+                      'focus-visible:-outline-offset-2',
+                    )}
+                  >
+                    {read ? (
+                      <ChevronDown size={14} aria-hidden="true" className="shrink-0" />
+                    ) : (
+                      <ChevronRight size={14} aria-hidden="true" className="shrink-0" />
+                    )}
+                    <span className="truncate">{field.title}</span>
+                    {field.selected.length > 0 && (
+                      <span className="ml-auto rounded-sm bg-[var(--declare-soft)] px-1.5 text-[12px] font-semibold text-[var(--declare)]">
+                        {field.selected.length}
+                      </span>
+                    )}
+                  </button>
+                )}
+                {read && (
+                  <FacetValues
+                    selected={field.selected}
+                    valueLabel={field.valueLabel}
+                    renderValue={field.renderValue}
+                    results={read.results}
+                    onToggle={(value) => onToggleValue(field.id, value)}
+                    onMore={(cursor) => showMore(field.id, cursor)}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -171,11 +199,15 @@ type FacetPageResult = Pick<
 
 function FacetValues({
   selected,
+  valueLabel,
+  renderValue,
   results,
   onToggle,
   onMore,
 }: {
   readonly selected: readonly string[];
+  readonly valueLabel?: (value: string) => string | undefined;
+  readonly renderValue?: (value: string) => ReactNode;
   readonly results: readonly FacetPageResult[];
   readonly onToggle: (value: string) => void;
   readonly onMore: (cursor: string) => void;
@@ -190,15 +222,16 @@ function FacetValues({
   const nextCursor = last?.data?.next_cursor;
 
   return (
-    <div className="mt-2 grid gap-1.5">
+    <div className="grid min-w-0">
       {values.map(({ value, label, count }) => {
         const checked = selected.includes(value);
-        const labelText = value === '__null__' ? 'Unfinished (null)' : (label ?? value) || '(empty)';
+        const labelText =
+          valueLabel?.(value) ?? (value === '__null__' ? 'Unfinished (null)' : (label ?? value) || '(empty)');
         return (
           <div
             key={value}
             className={cn(
-              'flex items-center justify-between gap-2 rounded-[2px] px-1 py-0.5 text-[12px]',
+              'flex h-[30px] min-w-0 items-center justify-between gap-2 rounded-md px-1.5 text-[13px] hover:bg-[var(--declare-soft)]',
               checked && 'bg-[var(--selected)]',
             )}
           >
@@ -206,23 +239,24 @@ function FacetValues({
               checked={checked}
               onChange={() => onToggle(value)}
               label={
-                <span className="max-w-[140px] truncate" title={labelText}>
-                  {labelText}
+                <span className="truncate" title={labelText}>
+                  {renderValue?.(value) ?? labelText}
                 </span>
               }
-              className="min-w-0 flex-1 text-[12px]"
+              className={cn(
+                'h-full min-w-0 flex-1 cursor-pointer text-[13px] text-[var(--muted)] [&>input]:shrink-0',
+                checked && 'text-[var(--declare)]',
+              )}
             />
             {count !== undefined && (
-              <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--muted)]">
-                {fmtCount(count)}
-              </span>
+              <span className="shrink-0 text-[13px] text-[var(--muted)] tabular-nums">{fmtNumber(count)}</span>
             )}
           </div>
         );
       })}
       {last?.error ? (
         <div className="grid gap-1.5">
-          <ProblemNotice problem={readProblem(last.error)} />
+          <ProblemNotice problem={shownProblem(last.error)} />
           <Button type="button" size="xs" disabled={last.isFetching} onClick={() => void last.refetch()}>
             Retry
           </Button>
@@ -248,17 +282,13 @@ function FacetValues({
   );
 }
 
-export function readProblem(error: Error): ShownProblem {
-  return error instanceof SpaHttpError ? error.problem : localFailureDisplay('network');
-}
-
 /** One read on its own: its data as soon as it has any, otherwise its own loading or problem. */
 export function ReadState<T>({
   query,
   loading,
   children,
 }: {
-  readonly query: Pick<UseQueryResult<T, Error>, 'data' | 'error' | 'isFetching' | 'refetch'>;
+  readonly query: Pick<UseQueryResult<T, Error>, 'data' | 'error' | 'isFetching'> & { readonly refetch: () => unknown };
   readonly loading: string;
   readonly children: (data: T) => ReactNode;
 }) {
@@ -266,7 +296,7 @@ export function ReadState<T>({
     <>
       {query.error && (
         <div className="grid gap-3 p-4">
-          <ProblemNotice problem={readProblem(query.error)} />
+          <ProblemNotice problem={shownProblem(query.error)} />
           <div>
             <Button type="button" size="xs" disabled={query.isFetching} onClick={() => void query.refetch()}>
               Retry
@@ -298,6 +328,83 @@ export function PhaseNotice({ phase }: { readonly phase: InvestigationPhase<unkn
   return null;
 }
 
+/** One WHERE predicate in a tinted strip that grows with its text, or stays tall while expanded. */
+function PredicateStrip({
+  ariaLabel,
+  placeholder,
+  clearable,
+  draft,
+  onDraft,
+  onApply,
+}: {
+  readonly ariaLabel: string;
+  readonly placeholder: string;
+  readonly clearable: boolean;
+  readonly draft: string;
+  readonly onDraft: (value: string) => void;
+  readonly onApply: (value: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const expandLabel = expanded ? 'Collapse filter editor' : 'Expand filter editor';
+  return (
+    <div className="mt-2 flex items-start gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-2)] py-0.5 pr-1.5 pl-2.5 focus-within:border-[var(--declare)]">
+      <span aria-hidden="true" className="shrink-0 pt-[6px] font-mono text-[13px] leading-[20px] text-[var(--code-keyword)]">
+        WHERE
+      </span>
+      <div className="relative min-w-0 flex-1">
+        <SqlEditor
+          mode="where"
+          ariaLabel={ariaLabel}
+          value={draft}
+          onChange={onDraft}
+          onSubmit={onApply}
+          className={cn(
+            'border-0 [&_.monaco-editor]:outline-none!',
+            expanded && '[&_[data-testid=monaco-where-editor]]:h-40!',
+          )}
+        />
+        {draft === '' && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-2 top-[6px] truncate font-mono text-[13px] leading-[20px] text-[var(--code-muted)]"
+          >
+            {placeholder}
+          </span>
+        )}
+      </div>
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        aria-label={expandLabel}
+        title={expandLabel}
+        aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}
+        className="mt-0.5 w-7 shrink-0 px-0"
+      >
+        {expanded ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
+      </Button>
+      {clearable && (
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          aria-label="Clear filter"
+          title="Clear filter"
+          onClick={() => onApply('')}
+          className="mt-0.5 w-7 shrink-0 px-0"
+        >
+          <X size={15} aria-hidden="true" />
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The WHERE predicate and what applying it did. The `toolbar` variant puts
+ * `children` and Apply in one row above a full-width predicate strip.
+ */
 export function PredicateBar({
   ariaLabel,
   placeholder,
@@ -306,6 +413,7 @@ export function PredicateBar({
   draft,
   onDraft,
   onApply,
+  variant = 'default',
   children,
 }: {
   readonly ariaLabel: string;
@@ -315,8 +423,34 @@ export function PredicateBar({
   readonly draft: string;
   readonly onDraft: (value: string) => void;
   readonly onApply: (value: string) => void;
+  readonly variant?: 'default' | 'toolbar';
   readonly children?: ReactNode;
 }) {
+  if (variant === 'toolbar') {
+    return (
+      // Raised so its menus open over the results below.
+      <div className="relative z-10 shrink-0 border-b border-[var(--border)] bg-[var(--bg)] px-5 py-2.5 max-[900px]:px-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {children}
+          <Button type="button" variant="primary" className="text-[13px]" onClick={() => onApply(draft)}>
+            <Play size={14} aria-hidden="true" />
+            Apply
+          </Button>
+        </div>
+        <PredicateStrip
+          ariaLabel={ariaLabel}
+          placeholder={placeholder}
+          clearable={committed !== undefined || draft !== ''}
+          draft={draft}
+          onDraft={onDraft}
+          onApply={onApply}
+        />
+        <div className="mt-2 empty:hidden">
+          <PhaseNotice phase={phase} />
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="grid gap-2 border-b border-[var(--border-soft)] bg-[var(--surface)] px-6 py-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -373,19 +507,62 @@ export function PageControls({
   );
 }
 
-/** A scrolling list whose live rows stay still while the reader points at, focuses, or scrolls it. */
+/** Where the reader left one list on one visit, kept for this browser tab. */
+const scrollKey = (entryKey: string, listKey: string) => `wyrd-list-scroll:${entryKey}:${hashText(listKey)}`;
+
+/** Null when this visit has not shown the list yet. */
+function savedScroll(entryKey: string, listKey: string): number | null {
+  try {
+    const top = sessionStorage.getItem(scrollKey(entryKey, listKey));
+    return top === null ? null : Number(top);
+  } catch {
+    return null;
+  }
+}
+
+function saveScroll(entryKey: string, listKey: string, top: number): void {
+  try {
+    sessionStorage.setItem(scrollKey(entryKey, listKey), String(top));
+  } catch {
+    // Without storage the list opens at its top.
+  }
+}
+
+/**
+ * A scrolling list whose live rows stay still while the reader points at,
+ * focuses, or scrolls it, and which Back and reload reopen where the reader left it.
+ */
 export function HoldRegion({
+  entryKey,
+  listKey,
   live,
   onHold,
+  className,
   children,
 }: {
+  /** Names the visit: two history entries showing the same rows each keep their own place. */
+  readonly entryKey: string;
+  /** Names the rows listed; other rows start at their own place. */
+  readonly listKey: string;
   readonly live: LiveState<unknown>['status'];
   readonly onHold: (source: HoldSource, on: boolean) => void;
+  readonly className?: string;
   readonly children: ReactNode;
 }) {
   const region = useRef<HTMLDivElement>(null);
   const hold = useRef(onHold);
   hold.current = onHold;
+
+  // The rows are already laid out here, so the list never paints at the wrong place first.
+  const shownList = useRef<string>(undefined);
+  useLayoutEffect(() => {
+    if (!region.current) return;
+    // Opening a record beside these rows adds a history entry without moving them.
+    const top = savedScroll(entryKey, listKey) ?? (shownList.current === listKey ? region.current.scrollTop : 0);
+    shownList.current = listKey;
+    region.current.scrollTop = top;
+    saveScroll(entryKey, listKey, top);
+  }, [entryKey, listKey]);
 
   // Resuming reveals the newest rows, which are at the top.
   useEffect(() => {
@@ -403,9 +580,12 @@ export function HoldRegion({
   return (
     <div
       ref={region}
-      className="max-h-[640px] overflow-auto"
+      className={cn('max-h-[640px] overflow-auto', className)}
       onScroll={(event) => {
-        if (event.target === event.currentTarget) onHold('scroll', event.currentTarget.scrollTop > 0);
+        if (event.target !== event.currentTarget) return;
+        const { scrollTop } = event.currentTarget;
+        saveScroll(entryKey, listKey, scrollTop);
+        onHold('scroll', scrollTop > 0);
       }}
       onMouseEnter={() => onHold('hover', true)}
       onMouseLeave={() => onHold('hover', false)}

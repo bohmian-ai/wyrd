@@ -12,6 +12,7 @@
 //! listener: it is a Rust API consumed only inside `wyrd-server`.
 
 mod adapter;
+mod charges;
 mod credential;
 mod engine;
 mod health;
@@ -27,6 +28,7 @@ pub use adapter::{
     IngressDialect, MediaRequest, UnsupportedRequest, anthropic_error_body, google_error_body,
     openai_error_body,
 };
+pub use charges::{CycleCharges, ingress_overage, prorate};
 pub use credential::{CredentialError, CredentialResolver, ProviderSecret};
 pub use engine::{
     AttemptRecord, AttemptResult, AttemptUsage, CallExecution, CallInput, EventStream,

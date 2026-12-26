@@ -9,7 +9,7 @@ use wyrd_spec::card::trigger::TriggerSpec;
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::{CardName, RepositoryId};
 use wyrd_spec::metadata::{Annotations, Labels};
-use wyrd_spec::reference::{InlineableRef, Ref};
+use wyrd_spec::reference::Ref;
 
 use crate::error::WyrdConfigError;
 
@@ -128,7 +128,7 @@ pub struct RepositoryBindings {
     pub verifier: Vec<Ref>,
     /// Activation shared by every binding, such as `{ kind = "pull_request" }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runs_on: Option<InlineableRef<TriggerSpec>>,
+    pub runs_on: Option<TriggerSpec>,
 }
 
 impl WyrdConfig {
@@ -303,7 +303,7 @@ mod parse {
     /// Panics when the minimal table or its overrides do not parse.
     #[test]
     fn repository_table_parses_minimal_policy_and_overrides() {
-        use wyrd_spec::reference::{InlineableRef, Ref};
+        use wyrd_spec::reference::Ref;
 
         let cfg = parse(
             r#"
@@ -326,8 +326,8 @@ runs_on = { kind = "pull_request" }
         assert!(matches!(repository.verified_by.verifier[0], Ref::Path(_)));
         assert!(matches!(repository.verified_by.verifier[1], Ref::Ref(_)));
         assert!(matches!(
-            repository.verified_by.runs_on,
-            Some(InlineableRef::Inline(_))
+            repository.verified_by.runs_on.unwrap().activation,
+            wyrd_spec::card::trigger::TriggerActivation::PullRequest {}
         ));
         let empty = parse("[repository.verified_by]\nverifier = []\n").unwrap();
         assert!(empty.repository.unwrap().verified_by.verifier.is_empty());

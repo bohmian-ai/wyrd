@@ -2,8 +2,10 @@
 
 [Revision 7](../spec.md#approval) governs the [engine](engine.md),
 [infrastructure interfaces](interfaces.md) and [storage protocol](notes.md).
-Use the [eight-task plan](../acceptance.md) for execution. Earlier reviews
-do not establish readiness for revision 7.
+Start with the [initiative roadmap](../../../initiatives/verification-engine/roadmap.md).
+The [original plan](../acceptance.md) and sequence below describe the
+earlier proposal. Follow the [current benchmark decision](../../../initiatives/verification-engine/design.md#required-benchmarks)
+when designing successor changes. Earlier reviews do not establish readiness.
 
 ## Authority before implementation
 
@@ -237,11 +239,9 @@ targets](engine.md#evidence-of-success) are separate.
 
 ## Delivery order and evidence
 
-1. **Establish the baseline.** After server remediation, branch from
-   `spike/platform-console` and merge the latest `wyrd-vortex` into
-   `verification-engine`. Resolve integration issues there. Recheck the
-   packet against the combined source before measuring the pre-extraction
-   builds. Keep the original VE-26 runtime baseline separate.
+1. **Establish the baseline.** Follow [source preparation](../acceptance.md#before-task-001).
+   Keep the original VE-26 runtime baseline separate from the combined
+   pre-extraction build measurements.
 2. **Extract the engine.** Follow the [refactor order](engine.md#order-of-work).
    Bind in-memory and production adapters under the current storage protocol.
 3. **Encode incremental history and record direct calls.** Prove golden

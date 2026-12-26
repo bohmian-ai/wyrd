@@ -14,7 +14,7 @@ import type {
   SocialProvider,
 } from '@spa/generated/contracts';
 import { postBrowserLogout } from './http';
-import { localFailureDisplay, SpaHttpError, type ShownProblem } from './problems';
+import { SpaHttpError, shownProblem, type ShownProblem } from './problems';
 import { createSessionQueryClient } from './query';
 import { TENANT_KEY_PATTERN, isValidTenantKey, tenantKeyOf } from './tenant';
 import { safeNextPath } from './tenant-navigation';
@@ -43,17 +43,20 @@ const PENDING_PROVIDER_LOGIN_MAX_AGE_MS = 10 * 60 * 1000;
 type PendingProviderLogin = {
   readonly tenant: string;
   readonly startedAt: number;
+  /** Where in the workspace to go once signed in; validated again when used. */
+  readonly next?: string | null;
 };
 
 /**
  * Record a tiny non-secret marker before leaving for a provider redirect so
  * `TenantLayout` notifies sibling tabs once the confirmed fixed-return flow
- * completes. Abandoned/failed attempts clear the marker on login/invitation mount.
+ * completes, and can continue to `next`: the provider callback always returns
+ * to tenant Home. Abandoned/failed attempts clear the marker on login/invitation mount.
  */
-export function markPendingProviderLogin(tenant: string, now = Date.now()): void {
+export function markPendingProviderLogin(tenant: string, next: string | null = null, now = Date.now()): void {
   if (!isValidTenantKey(tenant) || typeof sessionStorage === 'undefined') return;
   try {
-    const payload: PendingProviderLogin = { tenant, startedAt: now };
+    const payload: PendingProviderLogin = { tenant, startedAt: now, next };
     sessionStorage.setItem(PENDING_PROVIDER_LOGIN_KEY, JSON.stringify(payload));
   } catch {
     // Storage may be unavailable; login flow still succeeds.
@@ -87,32 +90,31 @@ export function clearPendingProviderLogin(tenant?: string): void {
  * Consume the non-secret provider-login marker ONLY when landing on the
  * confirmed fixed-return tenant Home route (`/t/{tenant}`) within the valid
  * window. Prevents ordinary Home visits or failed/abandoned attempts from
- * broadcasting false login events.
+ * broadcasting false login events. Returns where that login asked to continue,
+ * or `null` when none completed here.
  */
 export function consumePendingProviderLogin(
   tenant: string,
   options: { isFixedReturn: boolean; now?: number },
-): boolean {
-  if (!options.isFixedReturn || typeof sessionStorage === 'undefined') return false;
+): { readonly next: string | null } | null {
+  if (!options.isFixedReturn || typeof sessionStorage === 'undefined') return null;
   try {
     const raw = sessionStorage.getItem(PENDING_PROVIDER_LOGIN_KEY);
-    if (!raw) return false;
+    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PendingProviderLogin>;
-    if (parsed.tenant !== tenant) return false;
+    if (parsed.tenant !== tenant) return null;
     sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
     const now = options.now ?? Date.now();
-    return (
-      typeof parsed.startedAt === 'number' &&
-      now - parsed.startedAt >= 0 &&
-      now - parsed.startedAt <= PENDING_PROVIDER_LOGIN_MAX_AGE_MS
-    );
+    const age = typeof parsed.startedAt === 'number' ? now - parsed.startedAt : -1;
+    if (age < 0 || age > PENDING_PROVIDER_LOGIN_MAX_AGE_MS) return null;
+    return { next: typeof parsed.next === 'string' ? parsed.next : null };
   } catch {
     try {
       sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
     } catch {
       // Ignore cleanup failure.
     }
-    return false;
+    return null;
   }
 }
 
@@ -358,10 +360,7 @@ export class SessionController {
       await postBrowserLogout({ tenant: tenantKey });
     } catch (cause) {
       if (!(cause instanceof SpaHttpError && cause.kind === 'unauthenticated')) {
-        return {
-          ok: false,
-          problem: cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'),
-        };
+        return { ok: false, problem: shownProblem(cause) };
       }
     }
     this.resetForIdentityChange({ tenant: tenantKey, event: 'logout', broadcast: true });
@@ -371,6 +370,14 @@ export class SessionController {
   /** Push a tab-local recent record (capped at 5 distinct entries, never persisted). */
   recordRecent(entry: RecentEntry): void {
     const next = [entry, ...this.#recent.filter((item) => item.key !== entry.key)].slice(0, 5);
+    this.#recent = next;
+    this.#emit();
+  }
+
+  /** Drop the Recent entry of a record the reader can no longer read. */
+  forgetRecent(key: string): void {
+    const next = this.#recent.filter((entry) => entry.key !== key);
+    if (next.length === this.#recent.length) return;
     this.#recent = next;
     this.#emit();
   }

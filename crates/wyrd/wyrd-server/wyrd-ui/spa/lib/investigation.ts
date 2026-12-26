@@ -19,6 +19,8 @@ import {
   type QueryKey,
 } from '@tanstack/react-query';
 import type {
+  CardKind,
+  CardLifecycleStatus,
   ExecutionDetailTab,
   ObserveFilter,
   ObserveLogDetailRequest,
@@ -27,7 +29,9 @@ import type {
   ObserveShortLinkState,
   ObserveSortDirection,
   ObserveTraceSortField,
+  QueryParam,
   RumExplorerTab,
+  RunStatus,
   TraceLogScope,
   TraceOriginState,
   TraceOriginTab,
@@ -40,7 +44,8 @@ import type {
   VerifySortDirection,
   VerifySortField,
 } from '@spa/generated/contracts';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from './problems';
+import { fmtNumber } from './format';
+import { shownProblem, type ShownProblem } from './problems';
 import { parseInstantNanos, presetRange, slideRangeToNow, validateUtcRange, type UtcRange } from './time';
 
 /* ── Parsing primitives ────────────────────────────────────────────────── */
@@ -418,6 +423,10 @@ const OBSERVE_FACETS: readonly ObserveFacet[] = ['severity_text', ...TRACE_FACET
 
 export const LOG_COLUMNS = ['time', 'severity', 'service', 'body', 'trace'] as const;
 export type LogColumn = (typeof LOG_COLUMNS)[number];
+export const TRACE_COLUMNS = ['start', 'service', 'operation', 'duration', 'spans', 'matched', 'errors', 'trace'] as const;
+export type TraceColumn = (typeof TRACE_COLUMNS)[number];
+export const SPAN_COLUMNS = ['start', 'service', 'operation', 'duration', 'kind', 'status', 'trace'] as const;
+export type SpanColumn = (typeof SPAN_COLUMNS)[number];
 
 export const TRACE_SORTS = ['start_time', 'duration'] as const satisfies readonly ObserveTraceSortField[];
 
@@ -431,7 +440,7 @@ export const METRIC_AGGREGATIONS = [
   'p99',
 ] as const satisfies readonly ObserveMetricAggregation[];
 
-export const RUM_TABS = ['sessions', 'errors', 'performance'] as const satisfies readonly RumExplorerTab[];
+export const RUM_TABS = ['performance', 'sessions', 'errors'] as const satisfies readonly RumExplorerTab[];
 
 /** Facet values are codes, so a linked name selects the same value as its code. */
 const STATUS_CODES = { UNSET: '0', OK: '1', ERROR: '2', '0': '0', '1': '1', '2': '2' };
@@ -468,11 +477,14 @@ export interface ObserveSearch
   cursor?: string;
   facets?: ObserveFacet[];
   facetOpen?: 0;
-  cols?: LogColumn[];
+  /** The columns shown by `tab`; the parser refuses another tab's. */
+  cols?: (LogColumn | TraceColumn | SpanColumn)[];
   wrap?: 1;
   log?: ObserveLogDetailRequest;
   rumApp?: string;
   rumTab?: RumExplorerTab;
+  /** Only sessions that viewed this page; short links cannot carry it. */
+  rumPage?: string;
   rumSession?: string;
   rumError?: string;
   rumErrorType?: string;
@@ -539,6 +551,7 @@ function rumSelection(raw: RawSearch) {
   const rum = {
     rumApp: text(raw, 'rumApp'),
     rumTab: oneOf(raw, 'rumTab', RUM_TABS),
+    rumPage: text(raw, 'rumPage'),
     rumSession: text(raw, 'rumSession'),
     rumError: rawText(raw, 'rumError'),
     rumErrorType: rawText(raw, 'rumErrorType'),
@@ -549,6 +562,7 @@ function rumSelection(raw: RawSearch) {
   if (rum.rumCursor !== undefined && rum.rumTab === 'performance') {
     refuse('rumCursor', 'continues only sessions or errors.');
   }
+  if (rum.rumPage !== undefined && rum.rumTab !== 'sessions') refuse('rumPage', 'needs `rumTab=sessions`.');
   if (rum.rumEventCursor !== undefined && rum.rumSession === undefined) {
     refuse('rumEventCursor', 'needs `rumSession`.');
   }
@@ -567,7 +581,9 @@ export function parseObserveSearch(raw: RawSearch): SearchResult<ObserveSearch> 
     const identity = metricIdentity(raw);
     const metric = text(raw, 'metric') ?? identity?.metric_name;
     if (identity && identity.metric_name !== metric) refuse('identity', 'must name the same metric as `metric`.');
-    const cols = orderedList(raw, 'cols')?.map((column) => choice('cols', column, LOG_COLUMNS));
+    const columns: readonly (LogColumn | TraceColumn | SpanColumn)[] =
+      tab === 'traces' ? TRACE_COLUMNS : tab === 'spans' ? SPAN_COLUMNS : LOG_COLUMNS;
+    const cols = orderedList(raw, 'cols')?.map((column) => choice('cols', column, columns));
     const groupBy = orderedList(raw, 'groupBy');
     const facets: readonly ObserveFacet[] =
       tab === 'logs' ? LOG_FACETS : tab === 'traces' || tab === 'spans' ? TRACE_FACETS : OBSERVE_FACETS;
@@ -821,25 +837,100 @@ export function parseExecutionSearch(params: RawSearch, raw: RawSearch): SearchR
   });
 }
 
+/** The Bifrost sections that share `/query`. */
+const QUERY_TABS = ['workbench', 'tables', 'saved'] as const;
+export type QueryTab = (typeof QUERY_TABS)[number];
+
+function isQueryParam(value: unknown): value is QueryParam {
+  return value === null || ['string', 'number', 'boolean'].includes(typeof value);
+}
+
+/** Positional parameters carried by a link, none when absent, or null when they are not a JSON array of scalars. */
+export function parseQueryParams(raw: unknown): readonly QueryParam[] | null {
+  if (raw === undefined) return [];
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return Array.isArray(parsed) && parsed.every(isQueryParam) ? parsed : null;
+}
+
 export function parseQuerySearch(raw: RawSearch): SearchResult<RawSearch> {
   return checked(raw, () => {
     range(raw);
+    oneOf(raw, 'tab', QUERY_TABS);
     const sql = rawText(raw, 'sql');
     const asset = uuid(raw, 'asset');
     if (sql !== undefined && asset !== undefined) refuse('sql', 'and `asset` cannot both be given.');
     if (integer(raw, 'revision', 1) !== undefined && asset === undefined) refuse('revision', 'needs `asset`.');
-    if (raw.params === undefined) return;
-    let values: unknown = raw.params;
-    if (typeof values === 'string') {
-      try {
-        values = JSON.parse(values);
-      } catch {
-        refuse('params', 'must be a JSON array.');
-      }
+    if (parseQueryParams(raw.params) === null) refuse('params', 'must be a JSON array of scalar values.');
+  });
+}
+
+/* ── Gateway ───────────────────────────────────────────────────────────── */
+
+export const GATEWAY_TABS = ['overview', 'deployments', 'controls', 'pricing'] as const;
+export type GatewayTab = (typeof GATEWAY_TABS)[number];
+export const GATEWAY_SECTIONS = ['limits', 'budgets', 'fallback', 'capture'] as const;
+export type GatewaySection = (typeof GATEWAY_SECTIONS)[number];
+
+const HOUR_MS = 3_600_000;
+/** The windows Gateway usage is read over, and the bucket each is drawn in. */
+export const GATEWAY_WINDOWS = [
+  { value: '24h', label: '24h', spanMs: 24 * HOUR_MS, bucketMs: HOUR_MS },
+  { value: '7d', label: '7d', spanMs: 7 * 24 * HOUR_MS, bucketMs: 6 * HOUR_MS },
+  { value: '30d', label: '30d', spanMs: 30 * 24 * HOUR_MS, bucketMs: 24 * HOUR_MS },
+] as const;
+export type GatewayWindow = (typeof GATEWAY_WINDOWS)[number];
+
+export interface GatewaySearch extends Partial<UtcRange> {
+  tab?: GatewayTab;
+  /** Overview: the usage shown. Deployments: the deployment open beside the list. */
+  deployment?: string;
+  /** Overview: a page of deployment models. */
+  cursor?: string;
+  /** Controls: the open section. */
+  section?: GatewaySection;
+  /** Pricing: the model whose price history is open. */
+  model?: string;
+  /** Pricing: a page of models, after this one. */
+  after?: string;
+  /** Pricing: a page of price history, before this instant. */
+  before?: string;
+}
+
+/** The usage window ending at the close of the bucket `nowMs` falls in. */
+export function gatewayWindowRange({ spanMs, bucketMs }: GatewayWindow, nowMs = Date.now()): UtcRange {
+  const to = Math.ceil(nowMs / bucketMs) * bucketMs;
+  return { from: new Date(to - spanMs).toISOString(), to: new Date(to).toISOString() };
+}
+
+export function gatewayWindowOf({ from, to }: UtcRange): GatewayWindow | undefined {
+  const span = Date.parse(to) - Date.parse(from);
+  return GATEWAY_WINDOWS.find(({ spanMs }) => spanMs === span);
+}
+
+export function parseGatewaySearch(raw: RawSearch): SearchResult<GatewaySearch> {
+  return attempt(() => {
+    const tab = oneOf(raw, 'tab', GATEWAY_TABS);
+    if (tab === 'deployments') return closed<GatewaySearch>(raw, { tab, deployment: text(raw, 'deployment') });
+    if (tab === 'controls') return closed<GatewaySearch>(raw, { tab, section: oneOf(raw, 'section', GATEWAY_SECTIONS) });
+    if (tab === 'pricing') {
+      const model = text(raw, 'model');
+      const before = text(raw, 'before');
+      if (before !== undefined && model === undefined) refuse('before', 'needs `model`.');
+      if (before !== undefined && parseInstantNanos(before) === null) refuse('before', 'must be an RFC 3339 timestamp.');
+      return closed<GatewaySearch>(raw, { tab, model, before, after: text(raw, 'after') });
     }
-    if (!Array.isArray(values) || values.some((value) => typeof value === 'object' && value !== null)) {
-      refuse('params', 'must be a JSON array of scalar values.');
+    const window = range(raw);
+    if (window.from !== undefined && !gatewayWindowOf(window as UtcRange)) {
+      refuse('to', 'must be exactly 24 hours, 7 days or 30 days after `from`.');
     }
+    return closed<GatewaySearch>(raw, { tab, ...window, deployment: text(raw, 'deployment'), cursor: cursor(raw, 'cursor') });
   });
 }
 
@@ -851,6 +942,160 @@ export function parseDashboardSearch(params: RawSearch, raw: RawSearch): SearchR
   });
 }
 
+export const CARD_KINDS = [
+  'Data',
+  'Model',
+  'Artifact',
+  'Experiment',
+  'Prompt',
+  'Agent',
+  'Mcp',
+  'Service',
+  'Verifier',
+  'Repository',
+] as const satisfies readonly CardKind[];
+export const CARD_STATUSES = [
+  'active',
+  'pending',
+  'deprecated',
+  'failed',
+  'expired',
+] as const satisfies readonly CardLifecycleStatus[];
+
+export interface CardsSearch {
+  readonly q?: string;
+  readonly kind?: CardKind;
+  readonly status?: (typeof CARD_STATUSES)[number];
+  readonly prerelease?: 1;
+}
+
+export function parseCardsSearch(raw: RawSearch): SearchResult<CardsSearch> {
+  return attempt(() =>
+    closed<CardsSearch>(raw, {
+      q: rawText(raw, 'q')?.trim() || undefined,
+      kind: oneOf(raw, 'kind', CARD_KINDS),
+      status: oneOf(raw, 'status', CARD_STATUSES),
+      prerelease: setFlag(raw, 'prerelease'),
+    }),
+  );
+}
+
+/** The metadata query for search text: one plain word finds names containing it, anything else is a query as written. */
+export function cardFilter(q: string | undefined): string | undefined {
+  if (!q || !/^[\w.-]+$/.test(q)) return q;
+  return `name =~ "(?i)${q.replaceAll('.', '[.]')}"`;
+}
+
+export const CARD_TABS = ['runs', 'overview', 'charts', 'versions', 'files', 'yaml'] as const;
+export type CardTab = (typeof CARD_TABS)[number];
+
+/** The views of one Run besides its overview, which an absent `view` opens. */
+export const RUN_VIEWS = ['metrics', 'parameters', 'artifacts', 'plots', 'hardware', 'lineage'] as const;
+export type RunView = (typeof RUN_VIEWS)[number];
+
+export const RUN_STATUSES = ['running', 'finished', 'failed', 'killed'] as const satisfies readonly RunStatus[];
+
+/** The fewest and most Runs one comparison shows. */
+export const MIN_COMPARED = 2;
+export const MAX_COMPARED = 3;
+
+/** An Experiment's recorded Runs: the listing, one Run or a comparison. */
+export interface RunsSearch {
+  /** The Run on screen; the listing or the comparison when absent. */
+  readonly run?: string;
+  /** What to show of the Run, or `compare` for the selected Runs side by side. */
+  readonly view?: RunView | 'compare';
+  /** The Runs selected for comparison, in the order they were chosen. */
+  readonly runs?: readonly string[];
+  readonly status?: RunStatus;
+  /** The listing's order: `asc` or `desc`, then `started_at` or `metric:` and a metric's name. */
+  readonly sort?: string;
+  /** Continues the listing. */
+  readonly after?: string;
+  readonly metric?: string;
+  /** Curves by time since the Run started; by step when absent. */
+  readonly axis?: 'elapsed';
+  readonly show?: 'table';
+  /** The Run output opened in Artifacts. */
+  readonly path?: string;
+  /** Text a listed file's path contains. */
+  readonly find?: string;
+  /** Continues the file or plot listing. */
+  readonly page?: string;
+}
+
+function runsSearch(raw: RawSearch): RunsSearch {
+  const runs = orderedList(raw, 'runs');
+  if (runs?.some((run) => !UUID.test(run))) refuse('runs', 'must be Run UUIDs.');
+  if (runs && runs.length > MAX_COMPARED) refuse('runs', `must name at most ${MAX_COMPARED} Runs.`);
+  const run = uuid(raw, 'run');
+  const view = oneOf(raw, 'view', [...RUN_VIEWS, 'compare'] as const);
+  if (view === 'compare') {
+    if (run) refuse('view', 'compares selected Runs, so it takes no `run`.');
+    if ((runs?.length ?? 0) < MIN_COMPARED) refuse('runs', `must name at least ${MIN_COMPARED} Runs to compare.`);
+  } else if (view && !run) {
+    refuse('view', 'needs `run`.');
+  }
+  return {
+    run,
+    view,
+    runs: runs?.length ? runs : undefined,
+    status: oneOf(raw, 'status', RUN_STATUSES),
+    sort: matching(raw, 'sort', /^(?:asc|desc):(?:started_at|metric:[^]+)$/, 'a Run order such as desc:started_at'),
+    after: cursor(raw, 'after'),
+    metric: rawText(raw, 'metric') || undefined,
+    axis: oneOf(raw, 'axis', ['elapsed'] as const),
+    show: oneOf(raw, 'show', ['table'] as const),
+    path: text(raw, 'path'),
+    find: rawText(raw, 'find')?.trim() || undefined,
+    page: cursor(raw, 'page'),
+  };
+}
+
+/** One Card version as a link names it: by UID, or by name and version. */
+export interface ExactCard {
+  readonly kind: CardKind;
+  readonly name?: string;
+  readonly version?: string;
+  readonly uid?: string;
+}
+
+export interface CardSearch extends ExactCard, Partial<UtcRange>, RunsSearch {
+  readonly tab?: CardTab;
+  /** What a Service's Overview lists; its components when absent. An open binding implies `verification`. */
+  readonly list?: 'verification';
+  /** The binding opened in the version's declaration, by its place there. */
+  readonly binding?: string;
+  readonly file?: string;
+  /** The version compared with this one. */
+  readonly compare?: string;
+}
+
+export function parseCardSearch(raw: RawSearch): SearchResult<CardSearch> {
+  return attempt(() => {
+    const search = closed<CardSearch>(raw, {
+      kind: required('kind', oneOf(raw, 'kind', CARD_KINDS)),
+      name: text(raw, 'name'),
+      version: text(raw, 'version'),
+      uid: uuid(raw, 'uid'),
+      tab: oneOf(raw, 'tab', CARD_TABS),
+      list: oneOf(raw, 'list', ['verification'] as const),
+      binding: text(raw, 'binding'),
+      file: text(raw, 'file'),
+      compare: text(raw, 'compare'),
+      ...runsSearch(raw),
+      from: undefined,
+      to: undefined,
+      ...range(raw),
+    });
+    if (!search.uid) {
+      required('name', search.name);
+      required('version', search.version);
+    }
+    return search;
+  });
+}
+
 export function parseHomeSearch(raw: RawSearch): SearchResult<RawSearch> {
   return checked(raw, () => {
     range(raw);
@@ -859,10 +1104,135 @@ export function parseHomeSearch(raw: RawSearch): SearchResult<RawSearch> {
   });
 }
 
+/** The month a Usage page shows, the current one when absent, and how it shows its days. */
+export interface UsageSearch {
+  readonly month?: string;
+  readonly view?: 'chart' | 'table';
+  /** The billing portal sent the browser here; it says nothing about payment. */
+  readonly billing?: 'returned';
+}
+
+export function parseUsageSearch(raw: RawSearch): SearchResult<UsageSearch> {
+  return attempt(() =>
+    closed(raw, {
+      month: matching(raw, 'month', /^20\d\d-(?:0[1-9]|1[0-2])$/, 'a month such as 2026-11'),
+      view: oneOf(raw, 'view', ['chart', 'table']),
+      billing: oneOf(raw, 'billing', ['returned']),
+    }),
+  );
+}
+
 export function parseShortLinkRoute(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {
   return checked(raw, () => {
     matching(params, 'linkId', LINK_ID, 'a link identifier created by Wyrd');
   });
+}
+
+/* ── Reviews ───────────────────────────────────────────────────────────── */
+
+export const PULLS_DEFAULT_RANGE_MS = 30 * 24 * 60 * 60_000;
+
+/** The Review list: one window of pull request reviews. */
+export interface PullsSearch extends Partial<UtcRange> {
+  cursor?: string;
+}
+
+export function parsePullsSearch(raw: RawSearch): SearchResult<PullsSearch> {
+  return attempt(() => closed<PullsSearch>(raw, { from: undefined, to: undefined, ...range(raw), cursor: cursor(raw, 'cursor') }));
+}
+
+/** The pull request a review page's path names. */
+export interface PullRoute {
+  readonly host: string;
+  readonly repositoryId: string;
+  readonly number: number;
+}
+
+/**
+ * What one pull request's page shows; without `generation` it follows the
+ * latest review. A choice made inside a review names that review, as
+ * `generation` or, while following, as `latest`: it means nothing in another.
+ */
+export interface PullSearch {
+  generation?: string;
+  latest?: string;
+  history?: string;
+  /** The page of Verifiers after this cursor. */
+  members?: string;
+  /** The page of Verifiers holding this execution. */
+  around?: string;
+  execution?: string;
+  report?: 1;
+  finding?: string;
+  feedbackCursor?: string;
+}
+
+export function parsePullRoute(params: RawSearch): SearchResult<PullRoute> {
+  return attempt(() => ({
+    host: required('host', matching(params, 'host', /^[a-z0-9.:-]{1,253}$/i, 'a provider host')),
+    repositoryId: required('repositoryId', matching(params, 'repositoryId', /^[1-9]\d{0,19}$/, 'a repository ID')),
+    number: required('number', integer(params, 'number', 1)),
+  }));
+}
+
+export function parsePullSearch(raw: RawSearch): SearchResult<PullSearch> {
+  return attempt(() => {
+    const search = closed<PullSearch>(raw, {
+      generation: text(raw, 'generation'),
+      latest: text(raw, 'latest'),
+      history: cursor(raw, 'history'),
+      members: cursor(raw, 'members'),
+      around: uuid(raw, 'around'),
+      execution: uuid(raw, 'execution'),
+      report: setFlag(raw, 'report'),
+      finding: text(raw, 'finding'),
+      feedbackCursor: cursor(raw, 'feedbackCursor'),
+    });
+    // The latest review is on the first page, so an older page keeps the review it was opened beside.
+    if (search.history !== undefined && search.generation === undefined) refuse('history', 'needs `generation`.');
+    if (search.generation !== undefined && search.latest !== undefined) refuse('latest', 'excludes `generation`.');
+    if (search.members !== undefined && search.around !== undefined) refuse('around', 'excludes `members`.');
+    const reviewed = search.generation ?? search.latest;
+    for (const field of ['members', 'around', 'execution'] as const) {
+      if (search[field] !== undefined && reviewed === undefined) refuse(field, 'needs `generation` or `latest`.');
+    }
+    if (search.report !== undefined && search.execution === undefined) refuse('report', 'needs `execution`.');
+    if (search.finding !== undefined && search.report === undefined) refuse('finding', 'needs `report=1`.');
+    if (search.feedbackCursor !== undefined && search.finding === undefined) refuse('feedbackCursor', 'needs `finding`.');
+    return search;
+  });
+}
+
+/* ── Repositories ──────────────────────────────────────────────────────── */
+
+export const REPOSITORY_SHOWS = ['ready', 'inactive', 'undeclared'] as const;
+
+export interface RepositoriesSearch {
+  q?: string;
+  show?: (typeof REPOSITORY_SHOWS)[number];
+}
+
+export function parseRepositoriesSearch(raw: RawSearch): SearchResult<RepositoriesSearch> {
+  return attempt(() =>
+    closed<RepositoriesSearch>(raw, {
+      q: rawText(raw, 'q')?.trim() || undefined,
+      show: oneOf(raw, 'show', REPOSITORY_SHOWS),
+    }),
+  );
+}
+
+/** Rows on one page of an investigation list. */
+export const LIST_PAGE_ROWS = 50;
+
+/** Where the page sits in the results → "51–81 of 81"; a page linked partway through has no known position. */
+export function pageRange(shown: number, pagesBefore: number | undefined, total?: number | null): string {
+  let range = `${shown} rows`;
+  if (shown === 0) range = '0';
+  else if (pagesBefore !== undefined) {
+    const before = pagesBefore * LIST_PAGE_ROWS;
+    range = `${fmtNumber(before + 1)}–${fmtNumber(before + shown)}`;
+  }
+  return typeof total === 'number' ? `${range} of ${fmtNumber(total)}` : range;
 }
 
 /** `value` once it has stopped changing for 300ms, so typing sends one search. */
@@ -873,6 +1243,24 @@ export function useSettled(value: string): string {
     return () => window.clearTimeout(handle);
   }, [value]);
   return settled;
+}
+
+/**
+ * Text typed into a search box whose applied value lives in the URL: `apply`
+ * runs once typing pauses, and a navigation elsewhere replaces what was typed.
+ */
+export function useSearchText(applied: string | undefined, apply: (q: string | undefined) => void) {
+  const [text, setText] = useState(applied ?? '');
+  const [shown, setShown] = useState(applied);
+  if (applied !== shown) {
+    setShown(applied);
+    if ((applied ?? '') !== text.trim()) setText(applied ?? '');
+  }
+  const settled = useSettled(text);
+  useEffect(() => {
+    if (settled === text && settled.trim() !== (applied ?? '')) apply(settled.trim() || undefined);
+  }, [settled]);
+  return [text, setText] as const;
 }
 
 /* ── Lifecycle ─────────────────────────────────────────────────────────── */
@@ -934,10 +1322,6 @@ function readKeys({ population, support }: InvestigationReads): QueryKey[] {
   return [...(population ? [population] : []), ...support].map((read) => read.queryKey);
 }
 
-function shownProblem(cause: unknown): ShownProblem {
-  return cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network');
-}
-
 /** Cursors of the pages passed on the way here, kept on the history entry so Back and reload restore them. */
 function cursorTrail(state: unknown): readonly (string | null)[] {
   const trail = isRecord(state) ? state.cursorTrail : undefined;
@@ -959,7 +1343,8 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
   const { applied } = options;
   const client = useQueryClient();
   const navigate = useNavigate();
-  const trail = cursorTrail(useLocation({ select: (location) => location.state }));
+  const entry = useLocation({ select: (location) => location.state });
+  const trail = cursorTrail(entry);
 
   const [pending, setPendingState] = useState<Pending<TSearch> | null>(null);
   const [live, setLiveState] = useState<LiveState<TRow>>({ status: 'paused' });
@@ -1051,6 +1436,7 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
       to: latest.current.options.path as never,
       search: search as never,
       replace,
+      resetScroll: false,
       state: { cursorTrail: nextTrail ?? trail } as never,
     });
   }
@@ -1245,6 +1631,10 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
     /** The committed search with the live window laid over it: what every observer reads. */
     view,
     draft,
+    /** Names the browser history entry on screen, which Back and reload return to. */
+    entryKey: entry.__TSR_key ?? '',
+    /** Names the rows on screen by the read behind them, however the URL spells it. */
+    listKey: hashKey(options.reads(view).population?.queryKey ?? []),
     /** Track an edited predicate; whatever was being applied no longer matches the editor. */
     setDraft(value: string) {
       // The editor echoes programmatic updates, which are not edits.
@@ -1286,6 +1676,8 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
       void apply({ cursor: previous } as Partial<TSearch>, trail.slice(0, -1));
     },
     canGoNewer: view.cursor !== undefined,
+    /** Pages before the one on screen, or `undefined` when a link opened partway through. */
+    pagesBefore: view.cursor === undefined ? 0 : trail[0] === null ? trail.length : undefined,
     setLive: toggleLive,
     hold,
     resume,

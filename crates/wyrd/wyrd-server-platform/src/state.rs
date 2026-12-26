@@ -15,6 +15,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_sql::TenantConn;
 
 use crate::platform::telemetry::PlatformTelemetry;
+use crate::tenant_policy::{Subscriptions, WorkspaceDeletions};
 
 /// Shared handles for the platform domain.
 ///
@@ -49,6 +50,11 @@ pub struct PlatformStateInner {
     pub gateway_state: GatewayState,
     /// Platform fleet metrics and server diagnostic reads.
     pub platform_telemetry: Arc<PlatformTelemetry>,
+    /// The deployment's billing authority; `None` when not configured, which
+    /// mounts no subscription route.
+    pub subscriptions: Option<Arc<Subscriptions>>,
+    /// The owner of workspace deletion and its decision journal.
+    pub deletions: Arc<WorkspaceDeletions>,
 }
 
 impl PlatformState {
@@ -152,6 +158,7 @@ pub(crate) mod test_support {
 
     use super::{PlatformState, PlatformStateInner};
     use crate::platform::telemetry::PlatformTelemetry;
+    use crate::tenant_policy::WorkspaceDeletions;
 
     /// Process-lifetime fixture database, catalog and storage shared by this
     /// crate's unit tests.
@@ -353,6 +360,13 @@ pub(crate) mod test_support {
             )
             .expect("default test gateway builds"),
         );
+        let deletions = Arc::new(WorkspaceDeletions::new(
+            Arc::clone(&postgres),
+            Arc::clone(&storage),
+            None,
+            None,
+            None,
+        ));
         let gateway_state = GatewayState::new(GatewayStateInner {
             settings,
             postgres: Arc::clone(&postgres),
@@ -373,6 +387,8 @@ pub(crate) mod test_support {
             tenant_policies,
             gateway_state,
             platform_telemetry: Arc::new(PlatformTelemetry::default()),
+            subscriptions: None,
+            deletions,
         }
     }
 
@@ -512,6 +528,18 @@ pub(crate) mod test_support {
                 .map(|(_, text)| text.clone())
                 .collect();
             (output, Self(statements))
+        }
+
+        /// Every statement the work itself issued, whatever it reads.
+        ///
+        /// Only the one leading `COMMIT` of the permission decision that
+        /// admits the caller is left out, so any read, write or further
+        /// transaction is counted.
+        pub(crate) fn product(&self) -> &[String] {
+            match self.0.split_first() {
+                Some((decision, work)) if decision == "COMMIT" => work,
+                _ => &self.0,
+            }
         }
 
         /// The statements naming any of `tables`.

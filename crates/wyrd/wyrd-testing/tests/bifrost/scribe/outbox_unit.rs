@@ -76,6 +76,69 @@ mod tests {
         call_capture_from_facts(facts).expect("metadata projects")
     }
 
+    /// Captures waiting for their objects hold back neither their tenant's
+    /// other lanes nor another tenant, even with more of them than writers,
+    /// and none is delivered early. Once the objects are given up,
+    /// each call is recorded without any reference to them.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a decision or call is not recorded in time, a waiting call
+    /// is recorded early, or a row references an object that was not stored.
+    #[tokio::test]
+    async fn waiting_captures_hold_back_no_other_lane() {
+        let scribe = Arc::new(RecordingScribe::default());
+        let outbox = ScribeSink::local_outbox(scribe.clone(), None);
+        let tenants: Vec<_> = std::iter::repeat_with(DataTenantId::new_v7)
+            .take(SCRIBE_WRITERS + 1)
+            .collect();
+        let mut waiting = Vec::new();
+        let mut held = Vec::new();
+        for tenant in &tenants {
+            let mut facts = facts(policy(
+                GatewayCaptureMode::Payload,
+                &[GatewayPayloadField::Request],
+            ));
+            facts.tenant = *tenant;
+            let mut call = call_capture_from_facts(facts).expect("payload projects");
+            let weight = call.content_bytes();
+            waiting.push(call.defer_objects().expect("the request holds an image"));
+            assert_eq!(
+                call.content_bytes(),
+                weight,
+                "waiting objects stay accounted"
+            );
+            let call = ScribeWrite::from(call);
+            held.push(ScribeSink::lane(&call));
+            assert!(outbox.stage(*tenant, call));
+        }
+        for (tenant, held) in tenants.iter().zip(held) {
+            let elsewhere = std::iter::repeat_with(|| ScribeWrite::from(decision("gateway.chat")))
+                .take(256)
+                .find(|write| ScribeSink::lane(write) != held)
+                .expect("some decision takes another lane");
+            assert!(outbox.stage(*tenant, elsewhere));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while scribe.audit_decisions().len() < tenants.len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("every decision is recorded while the captures wait");
+        assert_eq!(outbox.pending(), tenants.len());
+        assert!(scribe.calls().is_empty(), "no waiting call is recorded");
+
+        drop(waiting);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(outbox.settle(deadline).await, 0);
+        assert_eq!(scribe.calls().len(), tenants.len());
+        assert!(
+            !scribe.published().contains("sha256:"),
+            "no row references an object that was never stored"
+        );
+    }
+
     /// A fresh Card UID.
     ///
     /// # Panics
@@ -356,9 +419,10 @@ mod tests {
         ));
         let mut event = decision("gateway.chat");
         event.request_id = selected.request_id.clone();
-        let call = call_capture_from_facts(selected).expect("payload projects");
+        let mut call = call_capture_from_facts(selected).expect("payload projects");
         let content = call.content_bytes();
         assert!(content > 0, "the selected request is accounted");
+        let _waiting = call.defer_objects().expect("the request holds an image");
         let call = ScribeWrite::from(call);
         assert_eq!(
             ScribeSink::lane(&call),
@@ -1114,13 +1178,16 @@ mod tests {
     /// One completed storage object write at `path`, and the receiver its
     /// acknowledgement fires.
     fn object(path: &str) -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
+        let recorded_at = chrono::Utc::now();
         let fact = ObjectFact {
             storage_path: path.to_owned(),
             backend: StorageBackendKind::Local,
             size_bytes: 1,
             origin: ObjectOrigin::CardFile,
             state: ObjectState::Completed,
-            recorded_at: chrono::Utc::now(),
+            recorded_at,
+            recorder_id: uuid::Uuid::now_v7(),
+            began_at: recorded_at,
             card_uid: Some(uid()),
             relative_path: Some("a.txt".to_owned()),
             detail: ObjectDetail {

@@ -12,7 +12,8 @@
 //! [`ObjectInventory::file_object`], and standalone stored bytes sum through
 //! [`ObjectInventory::stored_bytes`], under a SYSTEM principal granted only
 //! this table, after the caller's domain
-//! authorization; an absent row is retryable readiness, never proof of
+//! authorization. [`ObjectInventory::stored_objects`] lists what a caller may
+//! see, a bounded span of history per page; an absent row is retryable readiness, never proof of
 //! deletion.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,32 +21,43 @@ use std::time::Duration;
 
 use arrow::array::ArrayRef;
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
-use arrow::datatypes::{Decimal128Type, Int64Type};
+use arrow::datatypes::{ArrowPrimitiveType, Decimal128Type, Int64Type, TimestampMicrosecondType};
 use base64::Engine as _;
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::tables::DomainTable as _;
 use bifrost_oracle::tables::storage::ObjectsTable;
 pub use bifrost_oracle::tables::storage::{ObjectOrigin, ObjectState};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+use wyrd_runtime::Permission;
+use wyrd_runtime::permission::CardPermissionScope;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::{RelativeArtifactPath, StoredArtifactEntry};
-use wyrd_spec::storage::UploadId;
+use wyrd_spec::storage::{
+    MAX_STORED_OBJECT_PAGE, StoredObject, StoredObjectKind, StoredObjectPage, StoredObjectQuery,
+    UploadId,
+};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam, QueryTerminalOutcome};
 use wyrd_spec::vala::managed_columns::SUBJECT_CARD_UID;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::cards::{ObjectOwners, object_owners};
 use wyrd_storage::tenant_path::{self, ValidatedPath};
 
+use crate::cards::operations::authorize_card_objects;
 use crate::state::RegistryState;
+use crate::storage::coverage::CLOCK_BOUND;
+use crate::storage::lifetimes::{Effect, ORDER_BOUND};
 use std::sync::Arc;
-use wyrd_server_auth::SystemReadAuthority;
+use wyrd_server_auth::{Caller, SystemReadAuthority};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND, sql_quote_text};
+use wyrd_server_foundation::registry_db_error;
 
 /// Fully qualified name of the inventory table.
 const OBJECTS: &str = "bifrost.storage.objects";
@@ -84,6 +96,135 @@ const STORAGE_TIME_SQL: &str = "WITH events AS ( \
      FROM intervals \
      WHERE state = 'completed' AND coalesce(next_at, arrow_cast($2, 'Timestamp(Microsecond, Some(\"UTC\"))')) > arrow_cast($1, 'Timestamp(Microsecond, Some(\"UTC\"))') \
      GROUP BY origin";
+
+/// Every distinct effect recorded in `[$1, $2)`.
+const EFFECTS_SQL: &str = "SELECT DISTINCT backend, storage_path, origin, state, size_bytes, \
+     recorded_at, recorder_id, began_at \
+     FROM bifrost.storage.objects WHERE recorded_at >= $1 AND recorded_at < $2";
+
+/// The earliest effect recorded in `[$2, $3)` that arrived at or after `$1`.
+const LATE_EFFECT_SQL: &str = "SELECT min(recorded_at) AS recorded_at \
+     FROM bifrost.storage.objects \
+     WHERE wyrd_ingested_at >= $1 AND recorded_at >= $2 AND recorded_at < $3";
+
+/// Every distinct effect recorded before `$1`, narrowed by `filter`, whose
+/// order still matters then: each object's latest, any other confirmed less
+/// than [`ORDER_BOUND`] before that one was issued, and any recorded from `$2`
+/// on.
+fn latest_effects_sql(filter: &str) -> String {
+    format!(
+        "SELECT DISTINCT backend, storage_path, origin, state, size_bytes, recorded_at, \
+         recorder_id, began_at \
+         FROM (SELECT *, first_value(began_at) OVER ( \
+         PARTITION BY backend, storage_path \
+         ORDER BY recorded_at DESC, began_at) AS latest_began \
+         FROM {OBJECTS} WHERE recorded_at < $1{filter}) AS recorded \
+         WHERE recorded_at >= latest_began - INTERVAL '{} seconds' OR recorded_at >= $2",
+        ORDER_BOUND.num_seconds()
+    )
+}
+
+/// Paths one [`ObjectInventory::latest_effects`] statement names.
+const PATH_CHUNK: usize = 500;
+
+/// History one listing page reads.
+const PAGE_SPAN: TimeDelta = TimeDelta::days(31);
+
+/// More than the database's clock, which stamps an upload's completion, and a
+/// server's, which stamps its deletion, can differ by.
+const CLOCK_SLACK: TimeDelta = TimeDelta::minutes(1);
+
+/// The Card a Card object's path names, `<tenant>/cards/<card>/...`. A record
+/// the storage reconciler restored binds no Card, so only the path tells.
+const PATH_CARD: &str = "split_part(storage_path, '/', 3)";
+
+/// One listing page: the newest `rows` objects of `scope` completed in
+/// `[$1, $2)`, or at `$2` past the path `after`, that no deletion since `$3`
+/// names by path or by Card, each beside the latest of those deletions. One
+/// row of null objects carries that instant for an empty page.
+///
+/// A deletion always follows its object's completion, so none older than the
+/// page's span matters.
+// ponytail: an object may be deleted at any later time and only its deletion
+// record says so, so an older page reads every deletion since its span. Bound
+// it once an object's current state is recorded where its completion is.
+fn page_sql(scope: &str, after: Option<&str>, rows: u32) -> String {
+    let tied = after.map_or_else(String::new, |path| {
+        format!(
+            " OR (recorded_at = $2 AND storage_path > {})",
+            sql_quote_text(path)
+        )
+    });
+    format!(
+        "WITH deleted AS (SELECT backend, storage_path, {SUBJECT_CARD_UID}, recorded_at \
+         FROM {OBJECTS} WHERE state = 'deleted' AND recorded_at >= $3 AND ({scope})), \
+         stored AS (SELECT backend, storage_path, max(recorded_at) AS recorded_at, \
+         last_value(origin ORDER BY recorded_at) AS origin, \
+         last_value(size_bytes ORDER BY recorded_at) AS size_bytes, \
+         max({PATH_CARD}) AS card_uid, max(content_type) AS content_type \
+         FROM {OBJECTS} WHERE state = 'completed' AND recorded_at >= $1 \
+         AND recorded_at <= $2 AND (recorded_at < $2{tied}) AND ({scope}) \
+         GROUP BY backend, storage_path), \
+         page AS (SELECT stored.* FROM stored \
+         LEFT ANTI JOIN deleted ON stored.backend = deleted.backend \
+         AND stored.storage_path = deleted.storage_path \
+         LEFT ANTI JOIN deleted AS card ON stored.card_uid = card.{SUBJECT_CARD_UID} \
+         ORDER BY stored.recorded_at DESC, stored.storage_path LIMIT {rows}) \
+         SELECT latest.last_deleted_at, page.* \
+         FROM (SELECT max(recorded_at) AS last_deleted_at FROM deleted) AS latest \
+         LEFT JOIN page ON true ORDER BY page.recorded_at DESC, page.storage_path"
+    )
+}
+
+/// Where one listing page continues: objects stored before `before`, and
+/// those stored at it whose path follows `after`.
+#[derive(Debug, Serialize, Deserialize)]
+struct PagePosition {
+    /// The instant the page starts below.
+    before: DateTime<Utc>,
+    /// The last path already listed at `before`.
+    after: Option<String>,
+}
+
+impl PagePosition {
+    /// The position `cursor` names, or the newest object without one.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` when it is not a cursor.
+    fn decode(cursor: Option<&str>) -> Result<Self, WyrdError> {
+        let Some(cursor) = cursor else {
+            // A completion stamped by a clock ahead of this one still counts.
+            return Ok(Self {
+                before: Utc::now() + CLOCK_SLACK,
+                after: None,
+            });
+        };
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cursor)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or_else(|| invalid_query("cursor", "cursor was not issued by this listing"))
+    }
+
+    /// The opaque cursor naming this position.
+    ///
+    /// # Errors
+    /// Returns an internal error when serialization fails.
+    fn encode(&self) -> Result<String, WyrdError> {
+        let bytes = serde_json::to_vec(self).map_err(|error| {
+            WyrdError::internal(format!("cursor serialization failed: {error}"))
+        })?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    }
+}
+
+/// Refuses the listing query's `field`.
+fn invalid_query(field: &str, message: &str) -> WyrdError {
+    WyrdError::Validation {
+        message: message.to_owned(),
+        details: serde_json::json!({ "field": field }),
+    }
+}
 
 /// One Card's recorded objects, as readers serve them.
 #[derive(Debug, Default)]
@@ -213,8 +354,9 @@ impl<'s> ObjectInventory<'s> {
     /// `tenant`, which no upload session records; `None` when the inventory
     /// holds none.
     ///
-    /// Only a `file_upload` record minted under `upload_id` qualifies, and
-    /// never one whose path a deletion names. The returned path is the
+    /// Only a `file_upload` record whose path was minted under `upload_id`
+    /// qualifies, and never one whose path a deletion names. The path decides
+    /// because a record the storage reconciler restored carries no upload. The returned path is the
     /// recorded location, validated as this tenant's File object. A missing
     /// record does not prove the File was never produced.
     ///
@@ -230,14 +372,205 @@ impl<'s> ObjectInventory<'s> {
             .rows(
                 tenant,
                 &format!(
-                    "origin = {} AND (upload_id = {} OR state = {})",
+                    "origin = {} AND (storage_path LIKE {} OR state = {})",
                     sql_quote_text(ObjectOrigin::FileUpload.as_str()),
-                    sql_quote_text(&upload_id.to_string()),
+                    sql_quote_text(&format!("%/{upload_id}")),
                     sql_quote_text(ObjectState::Deleted.as_str())
                 ),
             )
             .await?;
         Self::file_fold(tenant, None, &batches)
+    }
+
+    /// One page of the stored objects `caller` may see, newest first.
+    ///
+    /// Files need an explicit `storage:delete` grant, and Card files and
+    /// definitions Card read, within its granted families and versions. Both
+    /// decisions are audited and either suffices. What the caller may see and
+    /// what is still stored are decided inside the one inventory statement,
+    /// before the page is cut. One registry statement names the Cards: before
+    /// the page for a scoped Card reader, whose Cards narrow it, and after it
+    /// for anyone else. Gateway captures and RUM source maps are not listed;
+    /// they count only in the measured capacity.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` for a limit outside 1 to 100 or an
+    /// undecodable cursor, the permission refusal of a caller with neither
+    /// grant, registry unavailability, the errors of [`Self::query`], and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` for a malformed row.
+    #[tracing::instrument(skip_all, fields(tenant = %caller.data_tenant_id))]
+    pub async fn stored_objects(
+        &self,
+        caller: &Caller,
+        query: &StoredObjectQuery,
+    ) -> Result<StoredObjectPage, WyrdError> {
+        const OPERATION: &str = "storage.object.list";
+        let limit = query.limit.unwrap_or(MAX_STORED_OBJECT_PAGE);
+        if !(1..=MAX_STORED_OBJECT_PAGE).contains(&limit) {
+            return Err(invalid_query("limit", "limit must be between 1 and 100"));
+        }
+        let position = PagePosition::decode(query.cursor.as_deref())?;
+        let searched_from = position
+            .before
+            .checked_sub_signed(PAGE_SPAN)
+            .ok_or_else(|| invalid_query("cursor", "cursor is out of range"))?;
+        let deleted_from = searched_from
+            .checked_sub_signed(CLOCK_SLACK)
+            .ok_or_else(|| invalid_query("cursor", "cursor is out of range"))?;
+
+        let files = self
+            .state
+            .authorize(caller, &Permission::storage_delete(), OPERATION, "files");
+        let cards = authorize_card_objects(self.state, caller, OPERATION, "cards");
+        let files_included = files.is_ok();
+        let visible = match (files, cards) {
+            (Err(refused), Err(_)) => return Err(refused),
+            (Ok(()), Err(_)) => Some(Vec::new()),
+            (_, Ok(visible)) => visible,
+        };
+        let owners = match &visible {
+            Some(visible) => Some(self.owners(caller, None, Some(visible)).await?),
+            None => None,
+        };
+
+        let quoted = |origin: ObjectOrigin| sql_quote_text(origin.as_str());
+        let mut scope = Vec::new();
+        if files_included {
+            scope.push(format!("origin = {}", quoted(ObjectOrigin::FileUpload)));
+        }
+        let card_origins = format!(
+            "origin IN ({}, {})",
+            quoted(ObjectOrigin::CardFile),
+            quoted(ObjectOrigin::CardEnvelope)
+        );
+        match &owners {
+            None => scope.push(card_origins),
+            // ponytail: names every Card a scoped reader may see; record the
+            // Card family on inventory rows if grants cover thousands.
+            Some(owners) if !owners.cards.is_empty() => {
+                let uids: Vec<_> = owners
+                    .cards
+                    .keys()
+                    .map(|uid| sql_quote_text(uid.as_str()))
+                    .collect();
+                scope.push(format!(
+                    "{card_origins} AND {PATH_CARD} IN ({})",
+                    uids.join(", ")
+                ));
+            }
+            Some(_) => {}
+        }
+        let mut page = StoredObjectPage {
+            items: Vec::new(),
+            searched_from,
+            files_included,
+            capacity_pending_until: None,
+            next_cursor: None,
+        };
+        if scope.is_empty() {
+            return Ok(page);
+        }
+        let batches = self
+            .query(
+                caller.data_tenant_id,
+                page_sql(&scope.join(" OR "), position.after.as_deref(), limit + 1),
+                vec![
+                    instant(searched_from),
+                    instant(position.before),
+                    instant(deleted_from),
+                ],
+            )
+            .await?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                page.capacity_pending_until =
+                    optional::<TimestampMicrosecondType>(batch, "last_deleted_at", row)?
+                        .map(|at| at_micros(at).map(|at| at + CLOCK_BOUND))
+                        .transpose()?;
+                rows.extend(ListedRow::decode(caller.data_tenant_id, batch, row)?);
+            }
+        }
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let owners = if let Some(owners) = owners {
+            owners
+        } else {
+            let uids: BTreeSet<_> = rows.iter().filter_map(|row| row.card.clone()).collect();
+            let uids: Vec<_> = uids.into_iter().collect();
+            self.owners(caller, Some(&uids), None).await?
+        };
+        let next = match rows.last() {
+            Some(last) if more => Some(PagePosition {
+                before: last.object.recorded_at,
+                after: Some(last.storage_path.clone()),
+            }),
+            _ if searched_from > owners.since - CLOCK_SLACK => Some(PagePosition {
+                before: searched_from,
+                after: None,
+            }),
+            _ => None,
+        };
+        page.next_cursor = next.map(|next| next.encode()).transpose()?;
+        if let (true, Some(last)) = (more, rows.last()) {
+            page.searched_from = last.object.recorded_at;
+        }
+        page.items = rows
+            .into_iter()
+            .map(|row| {
+                let mut object = row.object;
+                if let StoredObjectKind::CardFile { owner, .. }
+                | StoredObjectKind::CardDefinition { owner } = &mut object.kind
+                {
+                    *owner = row.card.and_then(|uid| owners.cards.get(&uid).cloned());
+                }
+                object
+            })
+            .collect();
+        Ok(page)
+    }
+
+    /// The Cards a listing may name, by `uids` or else inside `visible`, and
+    /// the tenant's start.
+    ///
+    /// # Errors
+    /// Returns registry unavailability, also for a tenant without a SYSTEM
+    /// principal.
+    async fn owners(
+        &self,
+        caller: &Caller,
+        uids: Option<&[CardUid]>,
+        visible: Option<&[CardPermissionScope]>,
+    ) -> Result<ObjectOwners, WyrdError> {
+        let mut conn = self
+            .state
+            .registry_tenant_conn(caller.data_tenant_id)
+            .await?;
+        let owners = object_owners(&mut conn, uids, visible).await?;
+        conn.commit().await.map_err(registry_db_error)?;
+        owners.ok_or_else(|| WyrdError::registry_unavailable("the tenant has no SYSTEM principal"))
+    }
+
+    /// The executed plan of the first listing page over every File of
+    /// `tenant` stored before `before`.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn explain_stored_files(
+        &self,
+        tenant: DataTenantId,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        let scope = format!(
+            "origin = {}",
+            sql_quote_text(ObjectOrigin::FileUpload.as_str())
+        );
+        let sql = page_sql(&scope, None, MAX_STORED_OBJECT_PAGE + 1);
+        let from = before - PAGE_SPAN;
+        let params = vec![instant(from), instant(before), instant(from - CLOCK_SLACK)];
+        self.query(tenant, format!("EXPLAIN ANALYZE {sql}"), params)
+            .await
     }
 
     /// Bytes of `tenant`'s objects stored at `cutoff`, by origin: each
@@ -305,6 +638,86 @@ impl<'s> ObjectInventory<'s> {
         })
     }
 
+    /// Every effect recorded on `tenant`'s objects in `[from, to)`, replays
+    /// collapsed, in no particular order.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`], and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is malformed.
+    pub(super) async fn effects(
+        &self,
+        tenant: DataTenantId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<Effect>, WyrdError> {
+        let params = vec![instant(from), instant(to)];
+        effects(&self.query(tenant, EFFECTS_SQL.to_owned(), params).await?)
+    }
+
+    /// Every effect that could be an object's state at `cutoff`, for the
+    /// objects at `paths` on any backend, or for every object `tenant` ever
+    /// recorded when `paths` is `None`: its latest before `cutoff`, any other
+    /// whose order with that one must still be proven, and any recorded from
+    /// `since` on, which an effect past `cutoff` may have overlapped.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::effects`].
+    pub(super) async fn latest_effects(
+        &self,
+        tenant: DataTenantId,
+        cutoff: DateTime<Utc>,
+        since: DateTime<Utc>,
+        paths: Option<&[String]>,
+    ) -> Result<Vec<Effect>, WyrdError> {
+        let named = |chunk: &[String]| {
+            let quoted: Vec<_> = chunk.iter().map(|path| sql_quote_text(path)).collect();
+            format!(" AND storage_path IN ({})", quoted.join(", "))
+        };
+        let filters = match paths {
+            Some(paths) => paths.chunks(PATH_CHUNK).map(named).collect(),
+            None => vec![String::new()],
+        };
+        let mut latest = Vec::new();
+        for filter in filters {
+            let sql = latest_effects_sql(&filter);
+            let batches = self
+                .query(tenant, sql, vec![instant(cutoff), instant(since)])
+                .await?;
+            latest.extend(effects(&batches)?);
+        }
+        Ok(latest)
+    }
+
+    /// The instant of the earliest effect in `[from, to)` that arrived at or
+    /// after `arrived_from`; `None` when nothing arrived.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::effects`].
+    pub(super) async fn earliest_late_effect(
+        &self,
+        tenant: DataTenantId,
+        arrived_from: DateTime<Utc>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, WyrdError> {
+        let params = vec![instant(arrived_from), instant(from), instant(to)];
+        let batches = self
+            .query(tenant, LATE_EFFECT_SQL.to_owned(), params)
+            .await?;
+        batches
+            .iter()
+            .filter(|batch| batch.num_rows() > 0)
+            .find(|batch| {
+                batch
+                    .column_by_name("recorded_at")
+                    .is_none_or(|column| !column.is_null(0))
+            })
+            .map(|batch| cell::<TimestampMicrosecondType>(batch, "recorded_at", 0))
+            .transpose()?
+            .map(at_micros)
+            .transpose()
+    }
+
     /// The plans Oracle selects for [`Self::stored_bytes`] and
     /// [`Self::storage_time`] over `tenant`'s inventory, explained through
     /// the same SYSTEM authority and query path as the aggregates: per
@@ -366,7 +779,7 @@ impl<'s> ObjectInventory<'s> {
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
     /// principal or read authority is unavailable, and the query's own error
     /// when it fails.
-    async fn query(
+    pub(super) async fn query(
         &self,
         tenant: DataTenantId,
         sql: String,
@@ -554,8 +967,195 @@ impl<'s> ObjectInventory<'s> {
     }
 }
 
+/// One object a listing page read, before its owner is named.
+struct ListedRow {
+    /// The backend path, which orders objects stored at one instant.
+    storage_path: String,
+    /// The owning Card.
+    card: Option<CardUid>,
+    /// The listed object, without its owner.
+    object: StoredObject,
+}
+
+impl ListedRow {
+    /// Decodes `row` of a [`page_sql`] batch; `None` for the row an empty page
+    /// carries.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the row is
+    /// malformed, or its path is not `tenant`'s.
+    fn decode(
+        tenant: DataTenantId,
+        batch: &RecordBatch,
+        row: usize,
+    ) -> Result<Option<Self>, WyrdError> {
+        let text = |column: &str| -> Result<Option<String>, WyrdError> {
+            let values = batch
+                .column_by_name(column)
+                .and_then(|values| values.as_string_opt::<i32>())
+                .ok_or_else(|| malformed(column))?;
+            Ok((!values.is_null(row)).then(|| values.value(row).to_owned()))
+        };
+        let Some(storage_path) = text("storage_path")? else {
+            return Ok(None);
+        };
+        // The path names a File's upload and digest and a Card object's Card
+        // and file, which a record the storage reconciler restored does not
+        // repeat.
+        let bound = || -> Result<(CardUid, String), WyrdError> {
+            let path = tenant_path::validate(&storage_path, tenant)
+                .map_err(|_| malformed("storage_path"))?;
+            let card = CardUid::new(&path.card_uid).map_err(|_| malformed("storage_path"))?;
+            Ok((card, path.relative_path))
+        };
+        let origin = text("origin")?.and_then(|origin| ObjectOrigin::parse(&origin));
+        let (card, kind) = match origin {
+            Some(ObjectOrigin::FileUpload) => {
+                let path = tenant_path::validate_evidence(&storage_path, tenant).ok();
+                let file = path.and_then(|path| {
+                    let mut segments = path.full.rsplit('/');
+                    Some(StoredObjectKind::File {
+                        upload_id: segments.next()?.parse().ok()?,
+                        sha256: segments.next()?.to_owned(),
+                    })
+                });
+                (None, file.ok_or_else(|| malformed("storage_path"))?)
+            }
+            Some(ObjectOrigin::CardFile) => {
+                let (card, path) = bound()?;
+                (Some(card), StoredObjectKind::CardFile { path, owner: None })
+            }
+            Some(ObjectOrigin::CardEnvelope) => {
+                let (card, _) = bound()?;
+                (Some(card), StoredObjectKind::CardDefinition { owner: None })
+            }
+            _ => return Err(malformed("origin")),
+        };
+        let size = cell::<Int64Type>(batch, "size_bytes", row)?;
+        Ok(Some(Self {
+            card,
+            object: StoredObject {
+                kind,
+                content_type: text("content_type")?,
+                size_bytes: u64::try_from(size).map_err(|_| malformed("size_bytes"))?,
+                recorded_at: at_micros(cell::<TimestampMicrosecondType>(
+                    batch,
+                    "recorded_at",
+                    row,
+                )?)?,
+            },
+            storage_path,
+        }))
+    }
+}
+
+/// The value of `column` in `row`, a primitive of type `T`, or `None` when it
+/// is null.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the column is
+/// missing or of another type.
+fn optional<T: ArrowPrimitiveType>(
+    batch: &RecordBatch,
+    column: &str,
+    row: usize,
+) -> Result<Option<T::Native>, WyrdError> {
+    batch
+        .column_by_name(column)
+        .and_then(|values| values.as_primitive_opt::<T>())
+        .map(|values| (!values.is_null(row)).then(|| values.value(row)))
+        .ok_or_else(|| malformed(column))
+}
+
+/// The value of `column` in `row`, a non-null primitive of type `T`.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the column is
+/// missing, null, or of another type.
+pub(super) fn cell<T: ArrowPrimitiveType>(
+    batch: &RecordBatch,
+    column: &str,
+    row: usize,
+) -> Result<T::Native, WyrdError> {
+    batch
+        .column_by_name(column)
+        .and_then(|values| values.as_primitive_opt::<T>())
+        .filter(|values| !values.is_null(row))
+        .map(|values| values.value(row))
+        .ok_or_else(|| malformed(column))
+}
+
+/// The text of `column` in `row`.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the column is
+/// missing, null, or not text.
+pub(super) fn text<'b>(
+    batch: &'b RecordBatch,
+    column: &str,
+    row: usize,
+) -> Result<&'b str, WyrdError> {
+    batch
+        .column_by_name(column)
+        .and_then(|values| values.as_string_opt::<i32>())
+        .filter(|values| !values.is_null(row))
+        .map(|values| values.value(row))
+        .ok_or_else(|| malformed(column))
+}
+
+/// The instant `micros` after the epoch.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when it is out of
+/// range.
+pub(super) fn at_micros(micros: i64) -> Result<DateTime<Utc>, WyrdError> {
+    DateTime::from_timestamp_micros(micros).ok_or_else(|| malformed("timestamp"))
+}
+
+/// Reports a stored row this server cannot read, naming `what` in the log.
+pub(super) fn malformed(what: &str) -> WyrdError {
+    tracing::warn!(what, "a stored inventory row is malformed");
+    BifrostError::QueryVisibilityUnavailable.into()
+}
+
+/// Decodes effect rows, leaving out Bifrost files, whose lifetimes are not
+/// measured.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is
+/// malformed.
+fn effects(batches: &[RecordBatch]) -> Result<Vec<Effect>, WyrdError> {
+    let mut effects = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let instant =
+                |column| cell::<TimestampMicrosecondType>(batch, column, row).and_then(at_micros);
+            let effect = Effect {
+                backend: text(batch, "backend", row)?
+                    .parse()
+                    .map_err(|_| malformed("backend"))?,
+                path: text(batch, "storage_path", row)?.to_owned(),
+                origin: ObjectOrigin::parse(text(batch, "origin", row)?)
+                    .ok_or_else(|| malformed("origin"))?,
+                state: ObjectState::parse(text(batch, "state", row)?)
+                    .ok_or_else(|| malformed("state"))?,
+                size_bytes: cell::<Int64Type>(batch, "size_bytes", row)?,
+                recorded_at: instant("recorded_at")?,
+                recorder: text(batch, "recorder_id", row)?
+                    .parse()
+                    .map_err(|_| malformed("recorder_id"))?,
+                began_at: instant("began_at")?,
+            };
+            if !effect.origin.is_bifrost() {
+                effects.push(effect);
+            }
+        }
+    }
+    Ok(effects)
+}
+
 /// `at` bound as a microsecond UTC instant.
-fn instant(at: DateTime<Utc>) -> QueryParam {
+pub(super) fn instant(at: DateTime<Utc>) -> QueryParam {
     QueryParam::String(at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
 }
 
@@ -571,10 +1171,6 @@ fn by_origin<T>(
     value: &str,
     read: impl Fn(&ArrayRef, usize) -> Option<T>,
 ) -> Result<BTreeMap<ObjectOrigin, T>, WyrdError> {
-    let malformed = |what: &str| {
-        tracing::warn!(what, "an object inventory aggregate is malformed");
-        WyrdError::from(BifrostError::QueryVisibilityUnavailable)
-    };
     let mut totals = BTreeMap::new();
     for batch in batches {
         let origins = batch
@@ -608,6 +1204,7 @@ mod tests {
     use datafusion::common::ScalarValue;
     use datafusion::datasource::MemTable;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use uuid::Uuid;
 
     use super::*;
 
@@ -621,19 +1218,28 @@ mod tests {
             .with_timezone(&Utc)
     }
 
-    /// Runs `sql` bound to `params` over `facts` of `(path, origin, state,
-    /// size, recorded_at)`, planned then bound as Oracle does, and returns
-    /// its totals by origin.
+    /// One recorded `(path, origin, state, size, recorded_at)`.
+    type Fact<'a> = (&'a str, &'a str, &'a str, i64, &'a str);
+
+    /// Runs `sql` bound to `params` over `facts` with each one's backend and
+    /// start, planned then bound as Oracle does, and returns its rows.
     ///
     /// # Panics
     /// Panics when the fixture cannot be built, or the query does not plan,
-    /// bind, run, or fold.
-    async fn run(
+    /// bind, or run.
+    async fn select(
         sql: &str,
         params: &[DateTime<Utc>],
-        facts: &[(&str, &str, &str, i64, &str)],
-        value: &str,
-    ) -> BTreeMap<ObjectOrigin, u128> {
+        facts: &[(&str, Fact<'_>, &str)],
+    ) -> Vec<RecordBatch> {
+        let instants = |text: fn(&(&str, Fact<'_>, &str)) -> DateTime<Utc>| -> ArrayRef {
+            Arc::new(
+                TimestampMicrosecondArray::from_iter_values(
+                    facts.iter().map(|fact| text(fact).timestamp_micros()),
+                )
+                .with_timezone("UTC"),
+            )
+        };
         let schema = Arc::new(Schema::new(vec![
             Field::new("backend", DataType::Utf8, false),
             Field::new("storage_path", DataType::Utf8, false),
@@ -645,34 +1251,37 @@ mod tests {
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 false,
             ),
+            Field::new("recorder_id", DataType::Utf8, false),
+            Field::new(
+                "began_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
         ]));
         let column = |index: usize| {
             Arc::new(StringArray::from(
                 facts
                     .iter()
-                    .map(|fact| [fact.0, fact.1, fact.2][index])
+                    .map(|(backend, fact, _)| [backend, fact.0, fact.1, fact.2][index])
                     .collect::<Vec<_>>(),
             )) as ArrayRef
         };
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(StringArray::from(vec!["local"; facts.len()])),
                 column(0),
                 column(1),
                 column(2),
-                Arc::new(Int64Array::from(
-                    facts.iter().map(|fact| fact.3).collect::<Vec<_>>(),
+                column(3),
+                Arc::new(Int64Array::from_iter_values(
+                    facts.iter().map(|(_, fact, _)| fact.3),
                 )),
-                Arc::new(
-                    TimestampMicrosecondArray::from(
-                        facts
-                            .iter()
-                            .map(|fact| at(fact.4).timestamp_micros())
-                            .collect::<Vec<_>>(),
-                    )
-                    .with_timezone("UTC"),
-                ),
+                instants(|(_, fact, _)| at(fact.4)),
+                Arc::new(StringArray::from(vec![
+                    Uuid::nil().to_string();
+                    facts.len()
+                ])),
+                instants(|(_, _, began)| at(began)),
             ],
         )
         .expect("fixture batch");
@@ -692,7 +1301,7 @@ mod tests {
                 _ => unreachable!("instants bind as text"),
             })
             .collect::<Vec<_>>();
-        let batches = context
+        context
             .sql(sql)
             .await
             .expect("plans")
@@ -700,7 +1309,22 @@ mod tests {
             .expect("binds")
             .collect()
             .await
-            .expect("runs");
+            .expect("runs")
+    }
+
+    /// The totals by origin of `sql` over `facts` on one backend, as
+    /// [`select`] runs it.
+    ///
+    /// # Panics
+    /// Panics when the query fails or does not fold.
+    async fn run(
+        sql: &str,
+        params: &[DateTime<Utc>],
+        facts: &[Fact<'_>],
+        value: &str,
+    ) -> BTreeMap<ObjectOrigin, u128> {
+        let facts: Vec<_> = facts.iter().map(|fact| ("local", *fact, fact.4)).collect();
+        let batches = select(sql, params, &facts).await;
         by_origin(&batches, value, |column, row| {
             column
                 .as_primitive_opt::<Decimal128Type>()
@@ -890,6 +1514,70 @@ mod tests {
             partial.get(&ObjectOrigin::RumSource).copied(),
             Some(30 * 10 * day + 60 * day / 2),
             "a cutoff inside the month ends the open interval there"
+        );
+    }
+
+    /// Effects keep their backend, so one path on two backends stays two
+    /// objects, and an object's state at a cutoff keeps every effect whose
+    /// order still matters: any that its latest may have overlapped, however
+    /// long that one took, and any from the given instant on. A replay
+    /// collapses, and nothing else, and nothing at or past the cutoff, is
+    /// returned.
+    ///
+    /// # Panics
+    /// Panics when a backend, an effect or its start is lost or added.
+    #[tokio::test]
+    async fn effects_keep_their_backend_and_every_unsettled_state() {
+        let fact = |backend, state, size, recorded, began| {
+            (
+                backend,
+                ("t/a", "file_upload", state, size, recorded),
+                began,
+            )
+        };
+        let (seven, eight) = ("2026-11-01T07:00:00Z", "2026-11-01T08:00:00Z");
+        let (nine, ten) = ("2026-11-01T09:00:00Z", "2026-11-01T10:00:00Z");
+        let facts = [
+            fact("s3", "completed", 3, eight, eight),
+            fact("s3", "completed", 5, nine, nine),
+            fact("s3", "completed", 5, nine, nine),
+            // Issued just after the write was confirmed, answered much later.
+            fact(
+                "s3",
+                "deleted",
+                0,
+                "2026-11-01T09:59:59Z",
+                "2026-11-01T09:00:02Z",
+            ),
+            fact("s3", "completed", 9, ten, ten),
+            fact("gcs", "completed", 7, seven, seven),
+        ];
+        let read = async |sql: String, params: [&str; 2]| {
+            let mut found = effects(&select(&sql, &params.map(at), &facts).await)
+                .expect("rows decode")
+                .into_iter()
+                .map(|effect| {
+                    let backend = effect.backend.to_string();
+                    (backend, effect.size_bytes, effect.began_at)
+                })
+                .collect::<Vec<_>>();
+            found.sort();
+            found
+        };
+        let row = |backend: &str, size, began| (backend.to_owned(), size, at(began));
+        let latest = latest_effects_sql(" AND storage_path IN ('t/a')");
+        let unsettled = [
+            row("gcs", 7, seven),
+            row("s3", 0, "2026-11-01T09:00:02Z"),
+            row("s3", 5, nine),
+        ];
+        assert_eq!(read(latest.clone(), [ten, ten]).await, unsettled);
+        let mut since = unsettled.to_vec();
+        since.insert(2, row("s3", 3, eight));
+        assert_eq!(read(latest, [ten, eight]).await, since);
+        assert_eq!(
+            read(EFFECTS_SQL.to_owned(), [seven, "2026-11-01T08:00:01Z"]).await,
+            [row("gcs", 7, seven), row("s3", 3, eight)]
         );
     }
 }

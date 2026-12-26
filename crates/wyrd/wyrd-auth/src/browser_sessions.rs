@@ -40,7 +40,7 @@ use wyrd_sql::row_types::auth::HumanLoginAnchor;
 use crate::audit::{LOGIN_OPERATION, principal_event};
 use crate::connections::HumanConnections;
 use crate::error::store_error;
-use crate::issuance::{IssuanceError, TenantGrant, TenantTokenIssuer};
+use crate::issuance::{IssuanceError, TenantGrant, TenantTokenIssuer, VerifiedSignIn};
 
 /// Absolute lifetime of a browser session; it never slides.
 pub const BROWSER_SESSION_TTL: Duration = Duration::from_hours(12);
@@ -62,6 +62,9 @@ pub struct BrowserSession {
     /// password revision or a provider connection revision. `None` for a
     /// recovery session, which is never human sign-in proof.
     pub anchor: Option<HumanLoginAnchor>,
+    /// Whether the workspace is being deleted, which leaves the session only
+    /// the recovery routes.
+    pub deleting: bool,
 }
 
 /// A session just created, with the cookie value returned exactly once.
@@ -193,9 +196,29 @@ impl BrowserSessions {
     /// Returns [`WyrdError::InvalidToken`] for a malformed, unknown, expired,
     /// revoked, or other tenant's value and for a session whose connection or
     /// key is no longer valid; [`WyrdError::CredentialRevoked`] for an
-    /// inactive principal or tenant; and [`WyrdError::AuthVerifyUnavailable`]
-    /// when the store fails.
+    /// inactive principal or tenant; [`WyrdError::WorkspaceDeleting`] for a
+    /// workspace being deleted; and [`WyrdError::AuthVerifyUnavailable`] when
+    /// the store fails.
     pub async fn resolve(&self, cookie: &str) -> Result<BrowserSession, WyrdError> {
+        let session = self.resolve_recovering(cookie).await?;
+        if session.deleting {
+            return Err(WyrdError::WorkspaceDeleting {
+                message: "this workspace is being deleted and does no other work; an \
+                          administrator can restore it until its recovery ends"
+                    .to_owned(),
+                details: json!({}),
+            });
+        }
+        Ok(session)
+    }
+
+    /// [`Self::resolve`], also for a workspace being deleted. Only the
+    /// workspace's deletion routes and the session listing may ask; the
+    /// caller must confine a [`BrowserSession::deleting`] session to them.
+    ///
+    /// # Errors
+    /// As [`Self::resolve`], less the deletion refusal.
+    pub async fn resolve_recovering(&self, cookie: &str) -> Result<BrowserSession, WyrdError> {
         let (tenant, hash) = cookie_key(cookie)?;
         let mut conn = self
             .connections
@@ -293,6 +316,8 @@ impl BrowserSessions {
                     .flatten()
                     .unwrap_or_default(),
             ),
+            hosted_billing: false,
+            deleting: session.deleting,
             expires_at: session.expires_at,
         })
     }
@@ -340,9 +365,13 @@ impl BrowserSessions {
         if !self.issuer.method_still_offered(password, social).await? {
             return Err(IssuanceError::ConnectionInactive.into());
         }
-        let verified = self.issuer.verify(conn, live.principal_id, grant).await?;
+        let VerifiedSignIn { token, deleting } = self
+            .issuer
+            .verify_sign_in(conn, live.principal_id, grant)
+            .await?;
         Ok(BrowserSession {
-            verified,
+            verified: token,
+            deleting,
             credential,
             expires_at: live.expires_at,
             recent: live.recent && credential != BrowserCredential::ApiKey,
@@ -367,7 +396,7 @@ impl BrowserSessions {
     }
 }
 
-/// Store a new session for `verified`'s principal created through
+/// Store a new session for `sign_in`'s principal created through
 /// `authority` on `conn`, and return it with its cookie value.
 ///
 /// The caller commits `conn`; nothing is visible until it does. A password
@@ -382,9 +411,13 @@ impl BrowserSessions {
 /// when the insert fails.
 pub(crate) async fn create_session(
     conn: &mut TenantConn<'_>,
-    verified: VerifiedToken,
+    sign_in: VerifiedSignIn,
     authority: BrowserSessionAuthority,
 ) -> Result<CreatedBrowserSession, WyrdError> {
+    let VerifiedSignIn {
+        token: verified,
+        deleting,
+    } = sign_in;
     let tenant = conn.data_tenant_id();
     let cookie = SecretString::from(format!("{tenant}.{}", random_secret()));
     let expires_at = insert_browser_session(
@@ -414,6 +447,7 @@ pub(crate) async fn create_session(
             expires_at,
             recent: credential != BrowserCredential::ApiKey,
             anchor: authority.human_anchor(),
+            deleting,
         },
     })
 }

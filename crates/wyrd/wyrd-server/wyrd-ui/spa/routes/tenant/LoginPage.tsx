@@ -12,7 +12,7 @@ import { PROVIDERS } from '@spa/lib/onboarding';
 import { EntryLink, NOTE } from '@spa/components/onboarding';
 import { Mark, PasswordInput } from '@spa/components/settings/controls';
 import { Button, Field, Input, Notice, WyrdLogo } from '@spa/components/ui/core';
-import { SpaHttpError, localFailureDisplay, problemGuidance, type ShownProblem } from '@spa/lib/problems';
+import { SpaHttpError, problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { methodsQueryOptions, selectedSessionQueryOptions } from '@spa/lib/queries';
 import { clearPendingProviderLogin, markPendingProviderLogin, type SessionController } from '@spa/lib/session';
 import { isValidTenantKey } from '@spa/lib/tenant';
@@ -22,6 +22,7 @@ export default function LoginPage({ controller }: { controller: SessionControlle
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
   const search = useSearch({ strict: false }) as { next?: string; login?: string; reset?: string };
   const base = `/t/${encodeURIComponent(tenantKey)}`;
+  const guides = `${base}/getting-started`;
   const validTenant = isValidTenantKey(tenantKey);
   const next = typeof window !== 'undefined' ? safeNextPath(search.next, tenantKey, window.location.origin) : null;
   const loginStatus = search.login === 'no_account' || search.login === 'account_exists' || search.login === 'failed' ? search.login : null;
@@ -84,7 +85,7 @@ export default function LoginPage({ controller }: { controller: SessionControlle
       window.location.assign(next ?? base);
     } catch (cause) {
       setBusy(false);
-      setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setActionProblem(shownProblem(cause));
     }
   }
 
@@ -93,11 +94,11 @@ export default function LoginPage({ controller }: { controller: SessionControlle
     setActionProblem(null);
     try {
       const begun = await postBrowserLogin(provider ? { tenant: tenantKey, provider } : { tenant: tenantKey });
-      markPendingProviderLogin(tenantKey);
+      markPendingProviderLogin(tenantKey, next);
       window.location.assign(begun.authorization_url);
     } catch (cause) {
       setBusy(false);
-      setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setActionProblem(shownProblem(cause));
     }
   }
 
@@ -150,6 +151,11 @@ export default function LoginPage({ controller }: { controller: SessionControlle
                 That sign-in already has an account in {tenantKey}. Sign in with it below, or ask an administrator for more access.
               </p>
             )}
+            {next?.startsWith(guides) && (
+              <p role="status" className={NOTE}>
+                Sign in to open Getting started.
+              </p>
+            )}
             {methods?.password && (
               <form onSubmit={submitPassword} className="grid gap-2.5">
                 <Field label="Username">
@@ -192,6 +198,7 @@ export default function LoginPage({ controller }: { controller: SessionControlle
                 <h2 id="other-sign-in" className="m-0 text-[11.5px] font-medium text-[var(--muted)]">
                   Other sign-in
                 </h2>
+                {!next && <EntryLink href={guides}>Getting started</EntryLink>}
                 <EntryLink href={`${base}/signup`}>Sign up with an invitation</EntryLink>
                 {methods.password && <EntryLink href={`${base}/reset`}>Forgot password</EntryLink>}
               </nav>

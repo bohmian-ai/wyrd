@@ -74,8 +74,8 @@ pub enum UsageSource {
     Gateway,
     /// Rows of tenant-defined Bifrost tables.
     CustomData,
-    /// Any other managed data Wyrd retains for the tenant, such as audit
-    /// history.
+    /// Any other managed data Wyrd retains for the tenant, such as browser
+    /// events. Wyrd's own audit and diagnostic records count nowhere.
     OtherManaged,
 }
 
@@ -193,11 +193,14 @@ pub struct UsageBucket {
     /// Category the data was accepted under.
     pub source: UsageSource,
     /// Exact logical bytes accepted.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub bytes: u64,
     /// Rows accepted.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub rows: u64,
     /// Opaque objects accepted; meter version 1 counts none, since object
     /// content is retained storage, not ingress.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub objects: u64,
 }
 
@@ -209,10 +212,13 @@ pub struct UsageSourceTotal {
     /// The category.
     pub source: UsageSource,
     /// Exact logical bytes accepted in the range.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub bytes: u64,
     /// Rows accepted in the range.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub rows: u64,
     /// Opaque objects accepted in the range; meter version 1 counts none.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub objects: u64,
 }
 
@@ -237,30 +243,37 @@ pub struct UsageFreshness {
 
 /// What one tenant's objects occupy in storage now, across every period.
 ///
-/// Measured from the object inventory: each physical object's latest
-/// recorded state, summed when completed. Reported apart from ingress:
+/// Measured by listing object storage each hour. Reported apart from ingress:
 /// compression and compaction change it while accepted ingress never
-/// changes, and neither is inferred from the other.
+/// changes, and neither is inferred from the other. It says nothing about
+/// what was stored earlier; [`UsageStoragePeriod`] measures that.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct UsageStorage {
     /// Bytes of every stored object: Bifrost data and metadata files and
     /// standalone objects alike.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub stored_bytes: u64,
     /// Bytes of stored standalone objects only: Card, File, source-map, and
     /// Gateway capture content, the measure object capacity limits. Bifrost
     /// files are excluded; their storage is included in ingress.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub standalone_bytes: u64,
-    /// The instant the inventory was measured at.
+    /// The instant storage was listed at.
     pub measured_at: DateTime<Utc>,
-    /// Whether the measure may still change: object effects reach the
-    /// inventory eventually, so a measure taken now may miss the latest.
+    /// Whether the measure may still change: objects written or deleted since
+    /// `measured_at` appear in the next measurement.
     pub provisional: bool,
 }
 
 /// Standalone object storage accrued over a range, the measure storage-time
 /// pricing rates.
+///
+/// Accrual comes only from confirmed object lifetimes in hours proven
+/// complete, never from a size sampled later. When `complete` is false an hour
+/// is missing, so the measure is a partial sum and the storage charge is
+/// withheld.
 ///
 /// Each completed object counts its size for the part of its stored
 /// lifetime inside the range, so an object deleted inside the range counts
@@ -274,13 +287,17 @@ pub struct UsageStoragePeriod {
     pub from: DateTime<Utc>,
     /// Exclusive end of the range.
     pub to: DateTime<Utc>,
-    /// The instant accrual is measured through: `to`, or the measurement
-    /// time when the range has not ended.
+    /// Exclusive end of the last hour measured: `to`, or the last hour proven
+    /// so far; `from` when none is.
     pub measured_through: DateTime<Utc>,
     /// Exact byte-microseconds standalone objects occupied from `from`
     /// through `measured_through`, as an integer decimal.
     pub standalone_byte_microseconds: Decimal,
-    /// Whether accrual may still grow, because the range has not ended.
+    /// Whether every due hour of the range is proven. Zero with `complete` is
+    /// a measured zero; without it the range's storage time is unknown.
+    pub complete: bool,
+    /// Whether accrual may still change, because hours of the range are not
+    /// measured yet.
     pub provisional: bool,
 }
 
@@ -348,18 +365,49 @@ pub struct UsageReport {
     /// Every source's range total, in [`UsageSource::ALL`] order.
     pub totals: Vec<UsageSourceTotal>,
     /// Exact logical bytes accepted in the range across every source.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub total_bytes: u64,
     /// Whether the totals may still grow.
     pub provisional: bool,
     /// Recording freshness.
     pub freshness: UsageFreshness,
-    /// Storage the tenant's objects occupy now, independent of the range.
-    pub storage: UsageStorage,
+    /// Storage the tenant's objects occupy now, independent of the range;
+    /// `None` until it is first measured, which is unknown rather than zero.
+    pub storage: Option<UsageStorage>,
     /// Standalone object storage accrued over the range.
     pub storage_period: UsageStoragePeriod,
     /// Estimated charges when the range is exactly one UTC calendar month
     /// with a pricing revision in effect at its start; `None` otherwise.
     pub estimate: Option<UsageEstimate>,
+}
+
+/// One tenant's accepted ingress this UTC month by source, with its current
+/// storage: the bounded summary an overview shows.
+///
+/// It carries no buckets, storage time, or estimate; [`UsageReport`] does.
+/// Hours before `accounting_start` are unavailable, never zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct UsageSummary {
+    /// Meter version every reported count was computed under.
+    pub meter_version: u16,
+    /// Instant this deployment began counting; earlier intake is unavailable.
+    pub accounting_start: DateTime<Utc>,
+    /// Start of the current UTC calendar month.
+    pub from: DateTime<Utc>,
+    /// Exclusive end of the current UTC calendar month.
+    pub to: DateTime<Utc>,
+    /// Every source's total this month, in [`UsageSource::ALL`] order.
+    pub totals: Vec<UsageSourceTotal>,
+    /// Exact logical bytes accepted this month across every source.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
+    pub total_bytes: u64,
+    /// Whether the totals may still grow; true until the month ends.
+    pub provisional: bool,
+    /// Storage the tenant's objects occupy now; `None` until it is first
+    /// measured, which is unknown rather than zero.
+    pub storage: Option<UsageStorage>,
 }
 
 #[cfg(test)]

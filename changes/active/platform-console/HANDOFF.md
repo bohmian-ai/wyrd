@@ -1,4 +1,20 @@
-# Platform Console — Current State Handoff
+# Platform console handoff
+
+The maintainer finalized the [21-task design](design/remaining-tasks.md)
+for work after 004. [Revision 7](spec.md#approval-boundary) is approved. Use the
+[task plan](tasks/README.md) for dependencies and proof. Delivery requires
+separate authorization. The earlier 005–011 assignments retain coverage and
+evidence only. The [notification decision](design/notes.md#remaining-delivery)
+resolves the former 005C question.
+
+Preserve the [browser transfers](acceptance.md#browser-assertion-transfer)
+and earlier verdicts. Follow [repository delivery](../../spec-driven-development.md#delivery-sequence)
+for independent review and integration when authorized.
+
+## Historical handoff through TASK-004
+
+The following snapshot records the earlier bridge and machine setup. Use
+the owning task and verdict for current status.
 
 **Updated:** 2026-12-20  
 **Branch:** `spike/platform-console`  
@@ -79,28 +95,10 @@ All three tasks in the initial `001–003` batch have passed independent formal 
 
 ---
 
-## 3. Workflow & Delegation Rules (From `TASK-003` 5-Why Root Cause Analysis)
+## 3. Review policy
 
-To prevent multi-round remediation churn on `TASK-003B` and `TASK-004+`:
-
-- **Model assignment:**
-  - **Codex `gpt-6.3-astra` (medium)** owns high-risk mechanics: authentication/identity transitions, QueryClient replacement/cancellation/late-response isolation, browser lifecycle/history/BFCache, SQL accounting/tracing, mixed-host cutover/deletion (`TASK-003B`), and pre-submission audits.
-  - **Fast/smaller workers** only take mechanically bounded work (static components from references, repetitive fixtures following exact existing patterns, styling/a11y/layout, straightforward deterministic assertions) — and **never without a source-grounded execution brief** derived by Astra/orchestrator first.
-- **Required execution brief before delegating:**
-  1. Assigned scenario, requirement IDs, production owner, actual consumer, existing fixture, exact write set.
-  2. **Explicit deletion targets** (duplicate helpers, dead branches, legacy wrappers, stale logic that must be deleted rather than left in parallel).
-  3. Exact starting state, trigger, held/refused requests, and causal ordering.
-  4. Exact positive + prohibited assertions, terminal event, independent expected value, preserved prior assertions, and the exact plausible broken implementation that must fail the new assertion.
-  5. Exact focused command, supported launcher, expected selected tests, and escalation rule (stop on source disagreement rather than guessing).
-- **Mandatory 5-question integration-owner checkpoint before formal `$wyrd-task-review`:**
-  1. What exact production behavior is being proved?
-  2. Which real input and trigger cause that behavior?
-  3. Which plausible broken implementation could still pass?
-  4. Which executed assertion excludes that implementation?
-  5. Which supported caller, launcher, or previous assertion could this change accidentally break?
-- **Formal review:** Always run independent `$wyrd-task-review` on Codex `gpt-6.3-astra` medium (`--sandbox read-only`) against an immutable tested SHA and matching tree hashes. More than 3 remediation rounds triggers a full Astra review + 5-Why RCA.
-
----
+The [repository workflow](../../spec-driven-development.md#review-and-remediation)
+supersedes the earlier delegation and escalation instructions.
 
 ## 4. New Computer Setup Checklist
 

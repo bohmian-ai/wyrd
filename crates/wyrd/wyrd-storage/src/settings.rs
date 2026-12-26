@@ -72,6 +72,28 @@ impl BackendConfig {
         }
     }
 
+    /// Whether this and `other` name one store, so whatever rolls one back
+    /// rolls back the other. A local directory also overlaps its parents and
+    /// children, through any link.
+    ///
+    /// # Errors
+    /// Returns the IO error of a local directory whose real path cannot be
+    /// resolved, since it may then be any directory.
+    pub(crate) fn overlaps(&self, other: &Self) -> std::io::Result<bool> {
+        Ok(match (self, other) {
+            (Self::Local { root: a }, Self::Local { root: b }) => {
+                let (a, b) = (a.canonicalize()?, b.canonicalize()?);
+                a.starts_with(&b) || b.starts_with(&a)
+            }
+            (Self::S3(a), Self::S3(b)) => a.bucket == b.bucket,
+            (Self::Gcs(a), Self::Gcs(b)) => a.bucket == b.bucket,
+            (Self::Azure(a), Self::Azure(b)) => {
+                (&a.account, &a.container) == (&b.account, &b.container)
+            }
+            _ => false,
+        })
+    }
+
     /// Parse a storage URL and optional endpoint override into a backend.
     ///
     /// `file:///absolute/path` selects an existing local root, `s3://bucket`
@@ -383,6 +405,53 @@ mod tests {
         "GOOGLE_APPLICATION_CREDENTIALS_JSON",
         "GOOGLE_ACCOUNT_JSON_BASE64",
     ];
+
+    /// One bucket, container or directory tree is one store however it is
+    /// written or linked; another of the same kind is not. A directory that
+    /// cannot be resolved is never taken for a separate one.
+    ///
+    /// # Panics
+    /// Panics when a pair is judged otherwise or a URL does not parse.
+    #[test]
+    fn overlapping_stores_are_recognized() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let inside = root.path().join("inside");
+        let beside = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(&inside).expect("directory is made");
+        let alias = beside.path().join("alias");
+        std::os::unix::fs::symlink(root.path(), &alias).expect("link is made");
+        let gone = beside.path().join("gone");
+        std::fs::create_dir(&gone).expect("directory is made");
+        let parse = |url: &str| BackendConfig::from_url(url, None, None).expect("URL parses");
+        let unresolved = parse(&file_url(&gone));
+        std::fs::remove_dir(&gone).expect("directory goes");
+        let (root, inside, beside, alias) = (
+            file_url(root.path()),
+            file_url(&inside),
+            file_url(beside.path()),
+            file_url(&alias),
+        );
+        assert!(parse(&root).overlaps(&unresolved).is_err());
+        assert!(unresolved.overlaps(&parse(&root)).is_err());
+        for (own, other, expected) in [
+            ("s3://bucket", "s3://bucket/", true),
+            ("s3://bucket", "s3://journal", false),
+            ("gs://bucket", "gs://bucket", true),
+            ("gs://bucket", "gs://journal", false),
+            ("az://account/container", "az://account/container/", true),
+            ("az://account/container", "az://account/journal", false),
+            ("s3://bucket", "gs://bucket", false),
+            (&root, &root, true),
+            (&root, &inside, true),
+            (&inside, &root, true),
+            (&root, &beside, false),
+            (&root, &alias, true),
+            (&alias, &inside, true),
+        ] {
+            let overlap = parse(own).overlaps(&parse(other)).expect("paths resolve");
+            assert_eq!(overlap, expected, "{own} {other}");
+        }
+    }
 
     /// Every accepted storage URL maps to its backend, and every forbidden
     /// shape is refused with `InvalidUrl` naming the offending variable.

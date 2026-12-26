@@ -755,6 +755,20 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// The workspace is being deleted and accepts no ordinary request.
+    #[error("[WYRD_AUTH_403_WORKSPACE_DELETING] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_403_WORKSPACE_DELETING",
+        status = 403,
+        title = "Workspace is being deleted",
+        remediation = "A workspace administrator can sign in to the console and restore the workspace until its recovery ends; nothing else is accepted."
+    )]
+    WorkspaceDeleting {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// OIDC ID token nonce did not match the stored login nonce.
     #[error("[WYRD_AUTH_400_INVALID_NONCE] {message}")]
     #[wyrd_error(
@@ -1023,6 +1037,21 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// The workspace's hosted subscription is unpaid past its grace period;
+    /// `details.stage` is the [`crate::subscription::DelinquencyStage`].
+    #[error("[WYRD_AUTH_402_SUBSCRIPTION_UNPAID] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_402_SUBSCRIPTION_UNPAID",
+        status = 402,
+        title = "Workspace subscription unpaid",
+        remediation = "Do not retry. Ask a workspace administrator to read tenant/subscription and resolve the payment: at stage restricted, pay the outstanding invoice; at stage closed, an administrator can still export data and must start a new subscription; at stage review, contact the deployment's operator."
+    )]
+    SubscriptionUnpaid {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload naming the stage.
+        details: serde_json::Value,
+    },
     /// Tenant-admin get/delete targeted a row absent from the tenant.
     #[error("[WYRD_AUTH_404_ADMIN_NOT_FOUND] {message}")]
     #[wyrd_error(
@@ -1244,24 +1273,6 @@ pub enum WyrdError {
         remediation = "Wait for the ingress budget's next period, delete stored objects through their owners and wait for storage to be measured again, or ask an administrator to raise the budget named in details.violations."
     )]
     ResourceBudgetExceeded {
-        /// Human-readable error message.
-        message: String,
-        /// Structured detail payload.
-        details: serde_json::Value,
-    },
-    /// The process Scribe outbox had no capture slot for a capturing call
-    /// before its deadline.
-    ///
-    /// Admission is refused before anything is charged or dispatched, so the
-    /// identical call may be retried whole.
-    #[error("[WYRD_GATEWAY_429_CAPTURE_STAGING_FULL] {message}")]
-    #[wyrd_error(
-        code = "WYRD_GATEWAY_429_CAPTURE_STAGING_FULL",
-        status = 429,
-        title = "Gateway capture staging is full",
-        remediation = "Nothing of the refused call was charged or sent upstream: retry the identical call after `details.retry_after_seconds`, or lower the request rate."
-    )]
-    GatewayCaptureStagingFull {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -2194,27 +2205,13 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
-    /// A `runs_on` or `on_failure` reference names the wrong Card kind.
-    #[error("[WYRD_SPEC_400_INVALID_BINDING_REF_KIND] {message}")]
-    #[wyrd_error(
-        code = "WYRD_SPEC_400_INVALID_BINDING_REF_KIND",
-        status = 400,
-        title = "Invalid verification binding reference kind",
-        remediation = "Set runs_on to a Trigger CardRef or inline TriggerSpec, and each on_failure entry to an Operator CardRef or inline OperatorSpec."
-    )]
-    SpecInvalidBindingRefKind {
-        /// Human-readable error message.
-        message: String,
-        /// Structured detail payload.
-        details: serde_json::Value,
-    },
-    /// One binding lists the same Operator identity more than once.
+    /// One binding lists the same reaction more than once.
     #[error("[WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR] {message}")]
     #[wyrd_error(
         code = "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR",
         status = 400,
-        title = "Duplicate binding Operator",
-        remediation = "Remove the duplicate on_failure Operator from this binding."
+        title = "Duplicate binding reaction",
+        remediation = "Remove the repeated destination or HTTP request from this on_failure or on_verdict_change list."
     )]
     SpecDuplicateBindingOperator {
         /// Human-readable error message.
@@ -2592,12 +2589,12 @@ pub enum WyrdError {
         /// refused work.
         details: Value,
     },
-    /// An Operator template, URL origin, or header violates the Operator contract.
+    /// A reaction or destination template, URL origin, or header is invalid.
     #[error("[WYRD_SPEC_400_INVALID_OPERATOR] {message}")]
     #[wyrd_error(
         code = "WYRD_SPEC_400_INVALID_OPERATOR",
         status = 400,
-        title = "Invalid Operator",
+        title = "Invalid reaction",
         remediation = "Reference only failure-context fields in {{field}} templates, keep the URL origin literal https, and do not author server-owned headers."
     )]
     SpecInvalidOperator {
@@ -2606,15 +2603,88 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: Value,
     },
-    /// An Operator names a connection that is missing, disabled, of another provider, or of incompatible authority.
+    /// A reaction or destination names a connection that is missing, disabled, of another provider, or of incompatible authority.
     #[error("[WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE] {message}")]
     #[wyrd_error(
         code = "WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE",
         status = 400,
         title = "Operator connection unavailable",
-        remediation = "Create or re-enable an active connection of the Operator's provider with this name in the tenant, whose HTTP origin and auth scheme match the Operator."
+        remediation = "Create or re-enable an active connection of this provider with this name in the tenant, whose HTTP origin and auth scheme match the reaction."
     )]
     SpecOperatorConnectionUnavailable {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A binding names a workspace destination that is missing or disabled.
+    #[error("[WYRD_SPEC_400_DESTINATION_UNAVAILABLE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_SPEC_400_DESTINATION_UNAVAILABLE",
+        status = 400,
+        title = "Notification destination unavailable",
+        remediation = "Name an enabled notification destination that exists in this workspace, or ask a workspace administrator to create or enable it."
+    )]
+    SpecDestinationUnavailable {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// No notification destination with this identity is visible to the
+    /// caller's workspace.
+    #[error("[WYRD_DESTINATION_404_NOT_FOUND] {message}")]
+    #[wyrd_error(
+        code = "WYRD_DESTINATION_404_NOT_FOUND",
+        status = 404,
+        title = "Notification destination not found",
+        remediation = "List GET /v1/tenants/{tenantKey}/destinations in the same workspace and retry with one of those destination IDs."
+    )]
+    DestinationNotFound {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// The workspace already has a destination of this name, or the
+    /// destination changed after the caller read it.
+    #[error("[WYRD_DESTINATION_409_CONFLICT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_DESTINATION_409_CONFLICT",
+        status = 409,
+        title = "Notification destination conflict",
+        remediation = "For a create, choose another name or PATCH the existing destination; for an edit or a test, read the destination again and retry with its current revision."
+    )]
+    DestinationConflict {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A Card version still references the destination, so it cannot be removed.
+    #[error("[WYRD_DESTINATION_409_IN_USE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_DESTINATION_409_IN_USE",
+        status = 409,
+        title = "Notification destination in use",
+        remediation = "Remove the binding reference before deleting, or PATCH the destination to `disabled` to stop its deliveries."
+    )]
+    DestinationInUse {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// The workspace sent its allowed number of notification tests in the
+    /// current window; nothing was sent.
+    #[error("[WYRD_DESTINATION_429_TEST_ATTEMPTS] {message}")]
+    #[wyrd_error(
+        code = "WYRD_DESTINATION_429_TEST_ATTEMPTS",
+        status = 429,
+        title = "Too many notification tests",
+        remediation = "Wait `details.retry_after_seconds`, then send the test again."
+    )]
+    DestinationTestAttempts {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -2888,13 +2958,13 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: Value,
     },
-    /// A binding's effective Trigger activation cannot run its Verifier.
+    /// A binding's activation cannot run its Verifier.
     #[error("[WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH] {message}")]
     #[wyrd_error(
         code = "WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH",
         status = 400,
-        title = "Trigger activation does not match Verifier",
-        remediation = "Attach a schedule Trigger only to a Verifier whose samples slots declare the recorded features it judges; attach a group_end Trigger only to a Verifier with source inputs, reacting through on_verdict_change; use the pull_request Trigger exactly on Repository bindings; supply other evidence through verify or submit."
+        title = "Activation does not match Verifier",
+        remediation = "Set a schedule runs_on only for a Verifier whose samples slots declare the recorded features it judges; set group_end only for a Verifier with source inputs, reacting through on_verdict_change; use pull_request only on Repository bindings; supply other evidence through verify or submit."
     )]
     SpecTriggerActivationMismatch {
         /// Human-readable error message.
@@ -2908,7 +2978,7 @@ pub enum WyrdError {
         code = "WYRD_SPEC_400_INVALID_SERVICE_COMPONENT_KIND",
         status = 400,
         title = "Invalid Service component kind",
-        remediation = "Move Verifier, Trigger, Operator, Audit, and Source cards out of Service.components; attach a Verifier with verified_by."
+        remediation = "Move the Verifier out of Service.components and attach it with verified_by."
     )]
     SpecInvalidServiceComponentKind {
         /// Human-readable error message.
@@ -4520,6 +4590,7 @@ impl WyrdError {
             | Self::SignupChallenge { message, details }
             | Self::OneTimeCodeInvalid { message, details }
             | Self::RecentLoginRequired { message, details }
+            | Self::WorkspaceDeleting { message, details }
             | Self::DeviceAuthorization { message, details }
             | Self::InvalidNonce { message, details }
             | Self::RefreshReused { message, details }
@@ -4540,6 +4611,7 @@ impl WyrdError {
             | Self::PrincipalNotFound { message, details }
             | Self::AdminConflict { message, details }
             | Self::MemberLimitReached { message, details }
+            | Self::SubscriptionUnpaid { message, details }
             | Self::AdminNotFound { message, details }
             | Self::HumanConnectionRequired { message, details }
             | Self::ConnectionConflict { message, details }
@@ -4556,7 +4628,6 @@ impl WyrdError {
             | Self::GatewayLimitExceeded { message, details }
             | Self::GatewayBudgetExceeded { message, details }
             | Self::ResourceBudgetExceeded { message, details }
-            | Self::GatewayCaptureStagingFull { message, details }
             | Self::GatewayUpstreamUnavailable { message, details }
             | Self::GatewayDeadlineExceeded { message, details }
             | Self::AuthVerifyUnavailable { message, details }
@@ -4679,7 +4750,6 @@ impl WyrdError {
             | Self::SpecDuplicateVerificationBinding { message, details }
             | Self::SpecDuplicateSubmission { message, details }
             | Self::SpecInvalidVerifierRefKind { message, details }
-            | Self::SpecInvalidBindingRefKind { message, details }
             | Self::SpecDuplicateBindingOperator { message, details }
             | Self::VerificationBindingNotFound { message, details }
             | Self::VerificationExecutionNotFound { message, details }
@@ -4708,6 +4778,11 @@ impl WyrdError {
             | Self::VerificationWrongTarget { message, details }
             | Self::SpecInvalidOperator { message, details }
             | Self::SpecOperatorConnectionUnavailable { message, details }
+            | Self::SpecDestinationUnavailable { message, details }
+            | Self::DestinationNotFound { message, details }
+            | Self::DestinationConflict { message, details }
+            | Self::DestinationInUse { message, details }
+            | Self::DestinationTestAttempts { message, details }
             | Self::OperatorConnectionNotFound { message, details }
             | Self::OperatorConnectionConflict { message, details }
             | Self::OperatorConnectionInvalid { message, details }

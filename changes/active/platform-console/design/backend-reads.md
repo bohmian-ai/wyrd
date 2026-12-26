@@ -77,17 +77,18 @@ the first statement. Verify that plan before adopting the ceiling.
 | One facet, attribute name or eligible value search | 1 | 1 | 1 | 1 |
 | Metric names and recorded points, no chart selected | 2 | 1 | 2 | 1 |
 | Selected ungrouped numeric chart alone | 1 | 1 | 1 | 1 |
-| Selected grouped chart or histogram alone | 1 | 1 | 2 | 2 |
+| Selected grouped chart or single-measure histogram alone | 1 | 1 | 2 | 2 |
+| Selected ungrouped histogram `Percentiles` (`p50`, `p95`, `p99`, `Mean` in parallel) | 4 | 1 | 8 | 2 |
 | Selected chart with individual series labels | 1 | 1 | 3 | 2 |
 | Group keys or cadence, each on demand | 1 | 1 | 1 | 1 |
 | Close inspector or facet, change columns, wrap lines | 0 | 0 | 0 | 0 |
 
 - **Overview.** One typed section operation accepts a named section and
   selection. Preserve [independent delivery](../../../../crates/wyrd/wyrd-server/wyrd-ui/app/routes/tenant-observe-overview-support.tsx#L9)
-  of requests, error rate, latency, trace totals, log totals, services,
-  service count and failures. Defer service and environment choices to
-  their controls. One slow section cannot delay its siblings. Revisit
-  batching only if it preserves that property.
+  of each displayed section (requests, error rate, latency, log totals,
+  services, service count, failures, and trace totals when rendered). Defer
+  service and environment choices to their controls. One slow section cannot
+  delay its siblings. Revisit batching only if it preserves that property.
 - **Logs.** Return row summaries with exact timestamp and row ID. A single
   grouped statement yields counts by interval and severity. Fetch payload
   fields only for the selected record. A deep link adds that request in
@@ -128,7 +129,7 @@ retrieves one exact item. Preserve [Wyrd's independent reads](../../../../crates
 
 | Interaction | HTTP | Browser waves | Bifrost | Engine waves |
 |---|---:|---:|---:|---:|
-| Open trace without a selected span | 1 | 1 | 1 | 1 |
+| Open trace without a selected span (summary, then default span detail) | 2 | 2 | 2 | 2 |
 | Open with an exact span link, including a later page | 2 | 1 | 2 | 1 |
 | Load More or select a different uncached span | 1 | 1 | 1 | 1 |
 | Close inspector, switch waterfall/tree/graph, local zoom | 0 | 0 | 0 | 0 |

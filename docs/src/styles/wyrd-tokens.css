@@ -21,6 +21,8 @@
   --declare-fill: #c5e557;
   --declare-soft: #f1e6ef;
   --declare-ink: #131014;
+  --declare-fill-border: #a1b83f;
+  --declare-fill-hover: #d4ed7e;
 
   /* observe */
   --observe: #c5e557;
@@ -41,6 +43,8 @@
   --ok-text: #14603c;
   --warn-text: #94500d;
   --danger-text: #a32630;
+  --info-text: #336094;
+  --failure: #cd5154;
 
   /* code */
   --code-bg: #f7f1ed;
@@ -64,6 +68,18 @@
   --series-3: #926596;
   --series-4: #642d66;
   --series-5: #61751c;
+  --service-0: #86518a;
+  --service-1: #4074ae;
+  --service-2: #267b75;
+  --service-3: #ac641a;
+
+  /* rail */
+  --rail: #311832;
+  --rail-active: #543157;
+  --rail-text: #d3bed5;
+  --rail-mark: #fffcf8;
+  --avatar-bg: #eddae7;
+  --avatar-ink: #4a204e;
 
   /* type */
   --weight-strong: 700;
@@ -73,7 +89,7 @@
 
   /* native controls */
   color-scheme: light;
-  scrollbar-color: var(--muted) transparent;
+  scrollbar-color: var(--border) transparent;
 }
 :root[data-theme="dark"] {
   /* surface */
@@ -93,6 +109,8 @@
   --declare-fill: #c5e557;
   --declare-soft: #3b2941;
   --declare-ink: #131014;
+  --declare-fill-border: #a1b83f;
+  --declare-fill-hover: #d4ed7e;
 
   /* observe */
   --observe: #c5e557;
@@ -113,6 +131,8 @@
   --ok-text: #a9dfb6;
   --warn-text: #ffc07d;
   --danger-text: #ff968d;
+  --info-text: #8bbafe;
+  --failure: #ff8985;
 
   /* code */
   --code-bg: #151219;
@@ -136,6 +156,18 @@
   --series-3: #b98cca;
   --series-4: #e1affb;
   --series-5: #c5e557;
+  --service-0: #c799d8;
+  --service-1: #8bbafe;
+  --service-2: #6bc7b6;
+  --service-3: #eab26c;
+
+  /* rail */
+  --rail: #241329;
+  --rail-active: #543157;
+  --rail-text: #d3bed5;
+  --rail-mark: #fffcf8;
+  --avatar-bg: #eddae7;
+  --avatar-ink: #4a204e;
 
   /* type */
   --weight-strong: 600;
@@ -145,5 +177,5 @@
 
   /* native controls */
   color-scheme: dark;
-  scrollbar-color: var(--muted) transparent;
+  scrollbar-color: var(--border) transparent;
 }

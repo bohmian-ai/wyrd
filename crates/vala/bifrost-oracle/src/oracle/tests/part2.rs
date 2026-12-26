@@ -442,35 +442,46 @@ fn execution_read_admits_only_managed_verification_tables() {
     ));
 }
 
-/// Proves only the tenant SYSTEM principal reaches executed query
-/// profiles: a tenant admin holding tenant-wide query read is refused.
+/// Proves only the tenant SYSTEM principal reaches executed query profiles,
+/// notification test records, and delivery outcomes: a tenant admin holding
+/// tenant-wide query and execution read is refused.
 ///
 /// # Panics
 ///
 /// Panics when a non-SYSTEM principal is admitted or SYSTEM is refused.
 #[test]
-fn executed_query_profiles_admit_only_the_system_principal() {
+fn system_only_tables_admit_only_the_system_principal() {
     use crate::namespaces::BifrostNamespace;
     use wyrd_runtime::PrincipalKind;
 
     let tenant = DataTenantId::new_v7();
-    let binding = TenantTableBinding::resolve((
-        tenant,
-        TableRef::new(BifrostNamespace::Audit, "query_profiles"),
-    ))
-    .expect("tenant table binding");
-    let profiles = vec![(binding, TableUid::from_bytes([7; 16]))];
-    let mut context = payload_context(&[Permission::bifrost_query_read()]);
-    context.principal.tenant_id = tenant;
-    context.data_tenant_id = tenant;
-    context.principal.kind = PrincipalKind::TenantAdmin;
+    for (namespace, name) in [
+        (BifrostNamespace::Audit, "query_profiles"),
+        (BifrostNamespace::Audit, "destination_tests"),
+        (BifrostNamespace::Verification, "deliveries"),
+    ] {
+        let binding = TenantTableBinding::resolve((tenant, TableRef::new(namespace, name)))
+            .expect("tenant table binding");
+        let resolved = vec![(binding, TableUid::from_bytes([7; 16]))];
+        let mut context = payload_context(&[
+            Permission::bifrost_query_read(),
+            Permission::executions_read_any(),
+        ]);
+        context.principal.tenant_id = tenant;
+        context.data_tenant_id = tenant;
+        context.principal.kind = PrincipalKind::TenantAdmin;
 
-    assert!(matches!(
-        authorize_resolved_tables(&context, &profiles),
-        Err(BifrostError::QueryForbidden)
-    ));
-    context.principal.kind = PrincipalKind::System;
-    authorize_resolved_tables(&context, &profiles).expect("SYSTEM reads executed profiles");
+        assert!(
+            matches!(
+                authorize_resolved_tables(&context, &resolved),
+                Err(BifrostError::QueryForbidden)
+            ),
+            "{name}"
+        );
+        context.principal.kind = PrincipalKind::System;
+        authorize_resolved_tables(&context, &resolved)
+            .unwrap_or_else(|error| panic!("SYSTEM reads {name}: {error}"));
+    }
 }
 
 /// A request's row limit bounds the executed root itself: an ordered

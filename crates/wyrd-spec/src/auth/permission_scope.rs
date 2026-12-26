@@ -17,7 +17,8 @@ use uuid::Uuid;
 use crate::card::agent::ToolId;
 use crate::envelope::CardKind;
 use crate::ids::{
-    AnalyticsAssetId, CardName, CardUid, GithubConnectionId, ModelId, ProviderDeploymentName,
+    AnalyticsAssetId, CardName, CardUid, DestinationId, GithubConnectionId, ModelId,
+    OperatorConnectionId, ProviderDeploymentName,
 };
 
 /// Longest accepted catalog or schema identifier segment.
@@ -60,6 +61,10 @@ pub enum PermissionScope {
     Gateway(GatewayAccess),
     /// One Card family, or one exact version of it.
     Card(CardPermissionScope),
+    /// One workspace notification destination, by its stable ID.
+    Destination(DestinationId),
+    /// One credential-bearing delivery connection, by its stable ID.
+    Connection(OperatorConnectionId),
     /// The tenant's GitHub connection, by its stable connection id.
     GithubConnection(GithubConnectionId),
     /// One exact Agent tool, never a prefix or path: a built-in, or an
@@ -262,8 +267,8 @@ impl PermissionScope {
     ///
     /// [`Self::All`] covers everything; an object scope never covers `All`,
     /// because "all objects" is strictly wider than any single object. A Card
-    /// family covers its versions; a GitHub connection or tool scope covers
-    /// only the same connection or tool.
+    /// family covers its versions; a destination, connection, or tool scope
+    /// covers only that same object.
     #[must_use]
     pub fn covers(&self, required: &Self) -> bool {
         match (self, required) {
@@ -271,6 +276,8 @@ impl PermissionScope {
             (Self::Bifrost(granted), Self::Bifrost(required)) => granted.covers(required),
             (Self::Gateway(granted), Self::Gateway(required)) => granted.covers(required),
             (Self::Card(granted), Self::Card(required)) => granted.covers(required),
+            (Self::Destination(granted), Self::Destination(required)) => granted == required,
+            (Self::Connection(granted), Self::Connection(required)) => granted == required,
             (Self::GithubConnection(granted), Self::GithubConnection(required)) => {
                 granted == required
             }
@@ -280,6 +287,8 @@ impl PermissionScope {
                 Self::Bifrost(_)
                 | Self::Gateway(_)
                 | Self::Card(_)
+                | Self::Destination(_)
+                | Self::Connection(_)
                 | Self::GithubConnection(_)
                 | Self::Tool(_)
                 | Self::Analytics(_),
@@ -323,6 +332,8 @@ impl PermissionScope {
         match self {
             Self::All
             | Self::Gateway(_)
+            | Self::Destination(_)
+            | Self::Connection(_)
             | Self::GithubConnection(_)
             | Self::Tool(_)
             | Self::Analytics(_) => Ok(()),

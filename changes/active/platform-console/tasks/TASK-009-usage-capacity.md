@@ -1,14 +1,16 @@
 ---
 id: TASK-009
-kind: implementation
-status: proposed
+kind: delivery-group
+status: superseded
 spec: SPEC-platform-console
-spec_revision: 5
+spec_revision: 6
 requirements: [BILL-1, BILL-2, ADM-2, STORE-1, STORE-2, VIS-1, AC-5, AC-6, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-008]
 ---
 
 # Measure usage, free space and adjust quota
+
+> Scope only. [Plan this group as ordered slices](../design/delivery-sequence.md#execution-target-after-approval) before implementation.
 
 Use 008’s administrative and platform access. Begin at physical storage confirmation and accepted ingress. Inventory reports current capacity only. Reconstruct historical charges from covered lifetimes. Preserve exact pricing and the existing policy owner. Use [accounting](../design/new_style/usage/accounting-design.md), [anniversary rules](../design/new_style/usage/anniversary-billing.md), [fixture amounts](../design/new_style/usage/pricing-cases.csv) and [delivery matrix](../design/new_style/usage/delivery-plan.md#acceptance-matrix). Test prices never enable or define a commercial installation.
 

@@ -1,13 +1,16 @@
 //! Operator connection management shared by HTTP and MCP.
 //!
 //! [`OperatorConnectionControl`] is the one owner of create, list, get,
-//! update, disable, and encryption renewal. Every read authorizes `operators:read`, every write
-//! `operators:write`, and each decision is staged on the process audit outbox
+//! update, disable, and encryption renewal. A create and a list are decided at
+//! workspace scope, `connections:write` and `connections:read`; an operation
+//! on one connection is decided on that connection. Each decision is staged on the process audit outbox
 //! before the operation runs. Secrets are sealed by [`OperatorSecrets`] before
 //! any transaction opens, writes are fenced on the exact row they were
-//! prepared from, and no operation returns or logs a secret.
+//! prepared from, and no operation returns or logs a secret. The notification
+//! destinations that send through these connections extend the same owner in
+//! [`super::destinations`].
 
-use wyrd_runtime::Permission;
+use wyrd_runtime::{Action, Permission};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::OperatorConnectionId;
 use wyrd_spec::operator_connection::{
@@ -77,7 +80,7 @@ enum Change {
 /// Owner of Operator connection management for one request.
 pub struct OperatorConnectionControl<'a> {
     /// Server state providing tenant connections, authorization, audit, and keys.
-    state: &'a PlatformState,
+    pub(super) state: &'a PlatformState,
 }
 
 impl<'a> OperatorConnectionControl<'a> {
@@ -95,7 +98,7 @@ impl<'a> OperatorConnectionControl<'a> {
     ///
     /// # Errors
     /// Returns [`WyrdError::OperatorConnectionInvalid`] for an invalid body,
-    /// [`WyrdError::PermissionDeniedRbac`] without `operators:write`,
+    /// [`WyrdError::PermissionDeniedRbac`] without `connections:write`,
     /// [`WyrdError::OperatorKeyUnavailable`] when the secret cannot be sealed,
     /// [`WyrdError::OperatorConnectionConflict`] when the provider/name exists,
     /// or a registry error.
@@ -106,7 +109,7 @@ impl<'a> OperatorConnectionControl<'a> {
     ) -> Result<OperatorConnectionView, WyrdError> {
         let (name, config, secret) = request.split()?;
         let resource = format!("operator_connection:{}/{name}", config.provider());
-        self.authorize_write(caller, CREATE, &resource)?;
+        self.authorize(caller, &Permission::connections_write(), CREATE, &resource)?;
         let connection_id = OperatorConnectionId::new_v7();
         let identity = SecretIdentity::new(
             caller.data_tenant_id,
@@ -155,7 +158,7 @@ impl<'a> OperatorConnectionControl<'a> {
     ///
     /// # Errors
     /// Returns [`WyrdError::Validation`] for a page size outside 1–200,
-    /// [`WyrdError::PermissionDeniedRbac`] without `operators:read`, or a
+    /// [`WyrdError::PermissionDeniedRbac`] without `connections:read`, or a
     /// registry error.
     pub async fn list(
         &self,
@@ -163,11 +166,9 @@ impl<'a> OperatorConnectionControl<'a> {
         query: &OperatorConnectionQuery,
     ) -> Result<OperatorConnectionPage, WyrdError> {
         let limit = DirectoryLimit::new(query.limit)?;
-        audit::authorize(
-            &self.state.auth,
-            self.state.bifrost.scribe_outbox(),
+        self.authorize(
             caller,
-            &Permission::operators_read(),
+            &Permission::connections_read(),
             LIST,
             "operator_connections",
         )?;
@@ -186,7 +187,7 @@ impl<'a> OperatorConnectionControl<'a> {
     /// Read one connection, redacted.
     ///
     /// # Errors
-    /// Returns [`WyrdError::PermissionDeniedRbac`] without `operators:read`,
+    /// Returns [`WyrdError::PermissionDeniedRbac`] without `connections:read`,
     /// [`WyrdError::OperatorConnectionNotFound`] when the tenant has no such
     /// connection, or a registry error.
     pub async fn get(
@@ -194,11 +195,9 @@ impl<'a> OperatorConnectionControl<'a> {
         caller: &Caller,
         connection_id: OperatorConnectionId,
     ) -> Result<OperatorConnectionView, WyrdError> {
-        audit::authorize(
-            &self.state.auth,
-            self.state.bifrost.scribe_outbox(),
+        self.authorize(
             caller,
-            &Permission::operators_read(),
+            &Permission::connection(connection_id, Action::Read),
             GET,
             &format!("operator_connection:{connection_id}"),
         )?;
@@ -218,7 +217,7 @@ impl<'a> OperatorConnectionControl<'a> {
     /// the ciphertext on the same identity with the next secret version.
     ///
     /// # Errors
-    /// Returns [`WyrdError::PermissionDeniedRbac`] without `operators:write`,
+    /// Returns [`WyrdError::PermissionDeniedRbac`] without `connections:write`,
     /// [`WyrdError::OperatorConnectionNotFound`],
     /// [`WyrdError::OperatorConnectionInvalid`] for a wrong provider or
     /// invalid value, [`WyrdError::OperatorKeyUnavailable`] when a supplied
@@ -239,7 +238,7 @@ impl<'a> OperatorConnectionControl<'a> {
     /// re-enabled by an update.
     ///
     /// # Errors
-    /// Returns [`WyrdError::PermissionDeniedRbac`] without `operators:write`,
+    /// Returns [`WyrdError::PermissionDeniedRbac`] without `connections:write`,
     /// [`WyrdError::OperatorConnectionNotFound`], or a registry error.
     pub async fn disable(
         &self,
@@ -259,7 +258,7 @@ impl<'a> OperatorConnectionControl<'a> {
     /// [`Self::update`].
     ///
     /// # Errors
-    /// Returns [`WyrdError::PermissionDeniedRbac`] without `operators:write`,
+    /// Returns [`WyrdError::PermissionDeniedRbac`] without `connections:write`,
     /// [`WyrdError::OperatorConnectionNotFound`],
     /// [`WyrdError::OperatorKeyUnavailable`] when the stored secret cannot be
     /// opened or resealed, [`WyrdError::OperatorConnectionConflict`] when a
@@ -296,8 +295,9 @@ impl<'a> OperatorConnectionControl<'a> {
         operation: &str,
         change: Change,
     ) -> Result<OperatorConnectionView, WyrdError> {
-        self.authorize_write(
+        self.authorize(
             caller,
+            &Permission::connection(connection_id, Action::Write),
             operation,
             &format!("operator_connection:{connection_id}"),
         )?;
@@ -362,15 +362,16 @@ impl<'a> OperatorConnectionControl<'a> {
             })
     }
 
-    /// Evaluate `operators:write` and stage the decision on the process audit
-    /// outbox before the operation runs.
+    /// Evaluate `required` and stage the decision on the process audit outbox
+    /// before the operation runs.
     ///
     /// # Errors
     /// Returns [`WyrdError::PermissionDeniedRbac`] when the caller lacks
-    /// `operators:write`.
-    fn authorize_write(
+    /// `required`.
+    pub(super) fn authorize(
         &self,
         caller: &Caller,
+        required: &Permission,
         operation: &str,
         resource: &str,
     ) -> Result<(), WyrdError> {
@@ -378,7 +379,7 @@ impl<'a> OperatorConnectionControl<'a> {
             &self.state.auth,
             self.state.bifrost.scribe_outbox(),
             caller,
-            &Permission::operators_write(),
+            required,
             operation,
             resource,
         )
@@ -387,7 +388,7 @@ impl<'a> OperatorConnectionControl<'a> {
 
 /// Postgres-backed proofs for the redacted Operator connection directory.
 #[cfg(test)]
-mod pg_tests {
+pub(super) mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_runtime::Permission;
     use wyrd_spec::error::WyrdError;
@@ -403,7 +404,7 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when the insert fails.
-    async fn seed(fixture: &PgFixture, from: i32, count: i32) {
+    pub(in crate::operators) async fn seed(fixture: &PgFixture, from: i32, count: i32) {
         let superuser = fixture.superuser_pool().expect("superuser pool");
         sqlx::query(
             "INSERT INTO wyrd.operator_connections
@@ -424,7 +425,7 @@ mod pg_tests {
     }
 
     /// A user of the fixture tenant holding exactly `permissions`.
-    fn caller(fixture: &PgFixture, permissions: &[Permission]) -> Caller {
+    pub(in crate::operators) fn caller(fixture: &PgFixture, permissions: &[Permission]) -> Caller {
         let tenant = fixture.data_tenant_id();
         Caller {
             data_tenant_id: tenant,
@@ -449,7 +450,7 @@ mod pg_tests {
     async fn connection_pages_are_one_read_at_any_size() {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let state = fixture_state(&fixture);
-        let reader = caller(&fixture, &[Permission::operators_read()]);
+        let reader = caller(&fixture, &[Permission::connections_read()]);
         let control = OperatorConnectionControl::new(&state);
         let page = |limit: Option<u32>, after: Option<OperatorConnectionId>| {
             OperatorConnectionQuery { limit, after }

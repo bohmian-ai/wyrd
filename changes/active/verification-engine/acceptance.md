@@ -2,8 +2,10 @@
 
 **Eight proposed tasks** · [Approved revision 7](spec.md)
 
-Start with [source preparation](#before-task-001). The plan can be
-reviewed now. Implementation requires the combined source below.
+Start with the [initiative roadmap](../../initiatives/verification-engine/roadmap.md).
+The original tasks below remain reference material during redesign.
+The [updated benchmark decision](../../initiatives/verification-engine/design.md#required-benchmarks)
+replaces the original baseline instructions for successor packets.
 
 1. [Establish the two baselines](tasks/TASK-001-baseline-harness.md)
 2. [Extract the standalone engine](tasks/TASK-002-standalone-engine.md)
@@ -16,12 +18,10 @@ reviewed now. Implementation requires the combined source below.
 
 ## Before TASK-001
 
-After server remediation, create the `verification-engine` branch and
-worktree from the remediated `spike/platform-console` including revision 7
-and its architecture changes. Merge the latest `wyrd-vortex` there. Record
-both source revisions and the combined tree. Confirm the intended split
-and Vortex changes are included. A branch tip omits uncommitted edits.
-Keep integration fixes on the verification branch.
+Follow the [agreed delivery model](../../initiatives/verification-engine/design.md#integration-activation-and-release).
+Use the combined worktree for source preparation and integration checks.
+Deliver prerequisites and verification slices through separate PRs from
+current `main`. Recheck the actual merged inputs before depending on them.
 
 Reconcile Cargo features with the merged sources. If Oracle and ingest
 have removed `bench-support`, keep `wyrd-server-bifrost/bench` for its

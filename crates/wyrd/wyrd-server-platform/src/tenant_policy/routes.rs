@@ -27,22 +27,24 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::gateway::GatewayGovernancePolicy;
 use wyrd_spec::ids::TenantPolicyRevisionId;
+use wyrd_spec::subscription::{SubscriptionDelinquency, SubscriptionTerm};
 use wyrd_spec::tenant_policy::{
-    PutTenantResourcesRequest, TableRetentionRule, TenantPolicyDocument, TenantPolicyError,
-    TenantPolicyRevision, TenantPolicyV1, TenantResourcesRevision, UsagePricingDocument,
-    UsagePricingRevision, UsagePricingSchedule,
+    OperatorResourcesView, PutTenantResourcesRequest, ResourceUsage, TableRetentionRule,
+    TenantPolicyDocument, TenantPolicyError, TenantPolicyRevision, TenantPolicyV1,
+    TenantResourcesRevision, UsagePricingDocument, UsagePricingRevision, UsagePricingSchedule,
 };
 use wyrd_spec::vala::expiration::ExpirationHorizon;
-use wyrd_sql::TenantConn;
+use wyrd_sql::queries::subscriptions;
 use wyrd_sql::queries::tenant_policies::{
-    ResourceWrite, TenantPolicyRow, put_usage_pricing, tenant_policy, usage_pricing_schedule,
-    write_resources,
+    OperatorPolicyRow, ResourceWrite, TenantPolicyRow, operator_policy, put_usage_pricing,
+    tenant_policy, usage_pricing_schedule, write_resources,
 };
+use wyrd_sql::{OperatorPool, TenantConn};
 
 use crate::state::PlatformState;
 use wyrd_server_auth::PlatformCaller;
 use wyrd_server_auth::audit;
-use wyrd_server_auth::tenant_policy::unavailable;
+use wyrd_server_auth::tenant_policy::{TenantBudgets, unavailable};
 use wyrd_server_gateway::load_governance;
 use wyrd_server_http::{WyrdErrorResponse, path_rejection};
 
@@ -183,7 +185,10 @@ async fn put_resources(
 }
 
 /// Read one tenant's operator resource rules, retention ceilings included,
-/// at its effective revision.
+/// at its effective revision, beside every source's budgets, which of them
+/// limits each resource, and the latest measured use.
+///
+/// The answer carries limits and byte totals, never the tenant's content.
 ///
 /// # Errors
 /// Returns a stable Wyrd error without `tenants:read`, for no such tenant,
@@ -193,7 +198,8 @@ async fn put_resources(
     path = "/platform/tenants/{tenant_id}/policy",
     params(("tenant_id" = DataTenantId, Path, description = "Tenant whose operator rules to read")),
     responses(
-        (status = 200, description = "The operator's rules at the effective revision", body = TenantResourcesRevision),
+        (status = 200, description = "The operator's rules, every source's budgets and measured use at \
+          the effective revision", body = OperatorResourcesView),
         (status = 400, description = "A path identifier is not a valid UUID \
           (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "Platform session required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
@@ -209,19 +215,50 @@ async fn read_operator_resources(
     State(state): State<PlatformState>,
     wyrd_server_http::HttpPlatformCaller(caller): wyrd_server_http::HttpPlatformCaller,
     tenant_id: Result<Path<DataTenantId>, PathRejection>,
-) -> Result<Json<TenantResourcesRevision>, WyrdErrorResponse> {
+) -> Result<Json<OperatorResourcesView>, WyrdErrorResponse> {
     let Path(tenant) = tenant_id.map_err(|rejection| path_rejection(&rejection))?;
     let authz = platform(&state)?;
-    let mut decision = decide(&authz, &caller, &Permission::tenant_read(), tenant).await?;
-    let (row, (default_retention, rules)) = operator_sections(&mut decision, tenant).await?;
-    decision.commit().await.map_err(unavailable)?;
-    let mut revision = source(row, true)?;
-    revision.resources.default_retention = default_retention;
-    revision.resources.retention = rules
+    // The decision ends before the reads begin, so no request holds one
+    // connection while it waits for another.
+    decide(&authz, &caller, &Permission::tenant_read(), tenant)
+        .await?
+        .commit()
+        .await
+        .map_err(unavailable)?;
+    let (row, (default_retention, rules), (subscription, delinquency)) =
+        operator_sections(&state, tenant).await?;
+    let OperatorPolicyRow {
+        entry,
+        effective_from,
+        display_name,
+    } = row;
+    let policy = TenantBudgets::measured(entry)?;
+    let budgets = policy.statuses(Utc::now());
+    let mut resources = policy.operator;
+    resources.default_retention = default_retention;
+    resources.retention = rules
         .into_iter()
         .map(|(table, horizon)| TableRetentionRule { table, horizon })
         .collect();
-    Ok(Json(revision))
+    let usage = policy
+        .snapshot
+        .map_or_else(ResourceUsage::default, |measured| ResourceUsage {
+            ingress_day: measured.ingress_day,
+            ingress_month: measured.ingress_month,
+            ingress_cycle: measured.ingress_cycle,
+            storage: measured.storage,
+        });
+    Ok(Json(OperatorResourcesView {
+        tenant_id: tenant,
+        display_name,
+        revision: policy.revision,
+        effective_from,
+        resources,
+        budgets,
+        usage,
+        subscription,
+        delinquency,
+    }))
 }
 
 /// Replace one tenant's operator resource rules when `expected_revision` is
@@ -418,15 +455,22 @@ async fn put_pricing(
 ///
 /// # Errors
 /// Returns `ServiceUnavailable` when the deployment has no operator pool.
-fn platform(state: &PlatformState) -> Result<PlatformAuthorization, WyrdError> {
-    let operator = state
-        .postgres
-        .operator_pool()
-        .ok_or_else(|| unavailable("platform control plane is not configured"))?;
+pub(super) fn platform(state: &PlatformState) -> Result<PlatformAuthorization, WyrdError> {
     Ok(PlatformAuthorization::new(
-        operator,
+        operator_pool(state)?,
         Arc::clone(state.bifrost.scribe_outbox()) as _,
     ))
+}
+
+/// The deployment's operator pool.
+///
+/// # Errors
+/// Returns `ServiceUnavailable` when no platform control plane is configured.
+pub(super) fn operator_pool(state: &PlatformState) -> Result<OperatorPool, WyrdError> {
+    state
+        .postgres
+        .operator_pool()
+        .ok_or_else(|| unavailable("platform control plane is not configured"))
 }
 
 /// Authorizes `required` on `tenant` and returns the operator transaction
@@ -435,7 +479,7 @@ fn platform(state: &PlatformState) -> Result<PlatformAuthorization, WyrdError> {
 /// # Errors
 /// Returns `PermissionDeniedRbac` for a recorded denial and
 /// `ServiceUnavailable` when the transaction fails.
-async fn decide<'a>(
+pub(super) async fn decide<'a>(
     authz: &'a PlatformAuthorization,
     caller: &PlatformCaller,
     required: &Permission,
@@ -462,7 +506,7 @@ async fn decide<'a>(
 ///
 /// # Errors
 /// Returns `Validation` naming the body.
-fn decoded<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, WyrdError> {
+pub(super) fn decoded<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, WyrdError> {
     body.map(|Json(body)| body)
         .map_err(|rejection| WyrdError::Validation {
             message: "the body does not decode as the documented request".to_owned(),
@@ -541,26 +585,80 @@ async fn tenant_sections(
     Err(unavailable("tenant policy kept changing during the read"))
 }
 
-/// The tenant's policy row and operator retention ceilings, as of one
-/// committed revision, as [`tenant_sections`] proves it.
+/// The tenant's rules and measurements, the operator's retention ceilings and,
+/// where plans are sold, the subscription's current cycle and unpaid renewal, as
+/// of one committed revision.
+///
+/// The statements run together, each on its own operator transaction,
+/// and each names the revision its snapshot saw. Every section writer
+/// advances the revision in the transaction that changes its section, so
+/// equal revisions prove one policy; unequal ones mean a write landed
+/// between them, and both are read again.
 ///
 /// # Errors
 /// Returns `NotFound` for no such tenant and `ServiceUnavailable` when the
 /// store fails or writes keep landing for [`SECTION_READ_ATTEMPTS`] reads.
 async fn operator_sections(
-    conn: &mut TenantConn<'_>,
+    state: &PlatformState,
     tenant: DataTenantId,
-) -> Result<(TenantPolicyRow, table_expiration::OperatorRetention), WyrdError> {
+) -> Result<
+    (
+        OperatorPolicyRow,
+        table_expiration::OperatorRetention,
+        (Option<SubscriptionTerm>, Option<SubscriptionDelinquency>),
+    ),
+    WyrdError,
+> {
+    let operator = operator_pool(state)?;
     for _ in 0..SECTION_READ_ATTEMPTS {
-        let row = tenant_policy(conn, tenant)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(no_tenant)?;
-        let retention = table_expiration::operator_retention(conn, tenant)
-            .await
-            .map_err(unavailable)?;
-        if still_effective(conn, tenant, row.revision).await? {
-            return Ok((row, retention));
+        let (row, (revision, retention), subscription) = tokio::try_join!(
+            async {
+                let mut conn = operator
+                    .begin_platform_audited()
+                    .await
+                    .map_err(unavailable)?;
+                operator_policy(&mut conn, tenant)
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(no_tenant)
+            },
+            async {
+                let mut conn = operator
+                    .begin_platform_audited()
+                    .await
+                    .map_err(unavailable)?;
+                table_expiration::operator_retention(&mut conn, tenant)
+                    .await
+                    .map_err(unavailable)
+            },
+            // Read only where plans are sold.
+            async {
+                if state.subscriptions.is_none() {
+                    return Ok(None);
+                }
+                let mut conn = operator
+                    .begin_platform_audited()
+                    .await
+                    .map_err(unavailable)?;
+                let row = subscriptions::status(&mut conn, tenant)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(row)
+            },
+        )?;
+        if revision == Some(row.entry.revision) {
+            if let Some(subscription) = &subscription
+                && subscription.policy_revision != row.entry.revision
+            {
+                continue;
+            }
+            let term = subscription
+                .as_ref()
+                .map(super::cycles::term)
+                .transpose()?
+                .flatten();
+            let unpaid = subscription.as_ref().and_then(super::cycles::delinquency);
+            return Ok((row, retention, (term, unpaid)));
         }
     }
     Err(unavailable("tenant policy kept changing during the read"))

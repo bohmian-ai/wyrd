@@ -15,6 +15,50 @@ export type JsonValue =
 export type AbsoluteUrl = string;
 
 /**
+ * How many accounts are in each status, for the Settings shell.
+ */
+export interface AccessCounts {
+  /**
+   * Users by status.
+   */
+  readonly people: PrincipalStatusCounts;
+  /**
+   * Every role, built-in and custom.
+   */
+  readonly roles: number;
+  /**
+   * Service accounts by status.
+   */
+  readonly services: PrincipalStatusCounts;
+}
+
+/**
+ * One binding contributing to an account's access.
+ */
+export interface AccessGrant {
+  /**
+   * Binding id; remove it at its source to remove this grant.
+   */
+  readonly binding_id: RoleBindingId;
+  /**
+   * The scoped permissions it contributes.
+   */
+  readonly permissions: readonly Permission[];
+  /**
+   * Role name.
+   */
+  readonly role: string;
+  /**
+   * Objects the role's operations reach.
+   */
+  readonly scope: PermissionScope;
+  /**
+   * Where the binding comes from.
+   */
+  readonly source: GrantSource;
+}
+
+/**
  * Durable identity of one optional local access group.
  */
 export type AccessGroupId = string;
@@ -25,12 +69,69 @@ export type AccessGroupId = string;
 export type AccessLevel = "read" | "edit" | "manage";
 
 /**
+ * Which page of an account's grants `GET /v1/tenants/{tenantKey}/principals/{id}/access`
+ * returns.
+ */
+export interface AccessQuery {
+  /**
+   * The previous page's `next_cursor` for the same account; the first
+   * page when absent.
+   */
+  readonly after?: string | null;
+}
+
+/**
+ * One account's current access, as the server enforces it.
+ *
+ * Grants are additive: removing one binding does not remove authority that
+ * another binding still grants.
+ */
+export interface AccessSummary {
+  /**
+   * One page of at most [`ACCESS_GRANT_PAGE_SIZE`] contributing
+   * bindings with their sources, in binding order.
+   */
+  readonly grants: readonly AccessGrant[];
+  /**
+   * Account kind.
+   */
+  readonly kind: PrincipalKindTag;
+  /**
+   * Pass as `after` for the next page of grants; `null` on the last page.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * The combined scoped permissions of every contributing binding, on
+   * every page.
+   */
+  readonly permissions: readonly Permission[];
+  /**
+   * Account id.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Account status.
+   */
+  readonly status: PrincipalStatus;
+  /**
+   * The Service family a runtime account may run as, separate from its
+   * operation grants; absent for Users and unrestricted automation.
+   */
+  readonly workload_restriction?: WorkloadRestriction;
+}
+
+/**
  * How a User account authenticates.
  *
  * Read from the account's stored credential and linked identity, never
  * inferred from its email address.
  */
 export type AccountAuthentication = "password" | "google" | "github" | "sso";
+
+/**
+ * UTC calendar accounting period of a budget or measurement.
+ */
+export type AccountingPeriod = "calendar_day_utc" | "calendar_month_utc";
 
 /**
  * A data-producing step action. Actions read and compute only.
@@ -40,7 +141,7 @@ export type Action = ActionExtract | ActionAgent | ActionCode | ActionApproval;
 /**
  * Action performed against a resource.
  */
-export type Action2 = "read" | "write" | "delete" | "invoke" | "install" | "lock" | "run" | "approve" | "suspend" | "recover" | "manage_access" | Action2AnyOf | "wildcard";
+export type Action2 = "read" | "write" | "delete" | "invoke" | "use" | "install" | "lock" | "run" | "approve" | "suspend" | "recover" | "manage_access" | Action2AnyOf | "wildcard";
 
 /**
  * One of several actions.
@@ -640,6 +741,16 @@ export interface ArrowMeta {
 }
 
 /**
+ * Stored artifact inventory response.
+ */
+export interface ArtifactInventoryResponse {
+  /**
+   * Stored artifacts.
+   */
+  readonly artifacts: readonly StoredArtifactEntry[];
+}
+
+/**
  * Files of one Artifact Card version mounted into a workspace.
  */
 export interface ArtifactSelection {
@@ -652,6 +763,32 @@ export interface ArtifactSelection {
    * omitted, the whole collection.
    */
   readonly path?: string | null;
+}
+
+/**
+ * Which part of a source `artifacts.open` reads.
+ */
+export type ArtifactSelection2 = ArtifactSelection2Image | ArtifactSelection2Table | ArtifactSelection2Text | "auto";
+
+/**
+ * Bounded pixels of an image.
+ */
+export interface ArtifactSelection2Image {
+  readonly image: ImageSelection;
+}
+
+/**
+ * Ordered cells of a table.
+ */
+export interface ArtifactSelection2Table {
+  readonly table: TableSelection;
+}
+
+/**
+ * Located units of text.
+ */
+export interface ArtifactSelection2Text {
+  readonly text: TextSelection;
 }
 
 /**
@@ -924,29 +1061,22 @@ export interface AuditDelegationStep {
 }
 
 /**
- * Audit artifact or evidence bundle metadata.
+ * The Bifrost objects one grant reaches.
  */
-export interface AuditSpec {
-  /**
-   * Audit description.
-   */
-  readonly description?: string | null;
-  /**
-   * Free-form details.
-   */
-  readonly details?: Readonly<Record<string, NonSecretValue>>;
-  /**
-   * Evidence artifact references.
-   */
-  readonly evidence_refs?: readonly Ref[];
-  /**
-   * Policy references.
-   */
-  readonly policy_refs?: readonly Ref[];
-  /**
-   * Subject Card references.
-   */
-  readonly subject_refs?: readonly Ref[];
+export type BifrostPermissionScope = BifrostPermissionScopeSchema | BifrostPermissionScopeTable;
+
+/**
+ * Every table currently or later resolved beneath one catalog/schema pair.
+ */
+export interface BifrostPermissionScopeSchema {
+  readonly schema: BifrostSchemaScope;
+}
+
+/**
+ * Exactly one registered table, identified by its stable server-managed UID.
+ */
+export interface BifrostPermissionScopeTable {
+  readonly table: BifrostTableScope;
 }
 
 /**
@@ -1000,6 +1130,24 @@ export interface BifrostQueryRequest {
    * One SELECT statement, or one `EXPLAIN [ANALYZE]` of it.
    */
   readonly sql: string;
+}
+
+/**
+ * One canonical Bifrost catalog and schema pair.
+ *
+ * These are the *logical* names a caller writes in SQL — catalog `bifrost`,
+ * schema `logs` — not the flattened internal namespace (`bifrost.logs`) and not
+ * the physical Iceberg catalog name.
+ */
+export interface BifrostSchemaScope {
+  /**
+   * Logical catalog, `vala` for every table Bifrost serves today.
+   */
+  readonly catalog: string;
+  /**
+   * Logical schema beneath the catalog, such as `logs` or `traces`.
+   */
+  readonly schema: string;
 }
 
 /**
@@ -1117,6 +1265,71 @@ export interface BifrostTableEntry {
    * Wall-clock last-update time.
    */
   readonly updated_at: string;
+}
+
+/**
+ * One exact registered Bifrost table.
+ *
+ * The UID is the authority: it is assigned at registration and never reused,
+ * so a grant does not follow a dropped-and-recreated table of the same name.
+ * The catalog and schema ride alongside it so the synchronous checker can
+ * evaluate schema containment without a catalog lookup.
+ */
+export interface BifrostTableScope {
+  /**
+   * Logical catalog the table resolves under.
+   */
+  readonly catalog: string;
+  /**
+   * Logical schema the table resolves under.
+   */
+  readonly schema: string;
+  /**
+   * Stable server-managed table UID.
+   */
+  readonly table_uid: string;
+}
+
+/**
+ * The billing authority's customer portal, opened for one administrator.
+ */
+export interface BillingPortalResponse {
+  /**
+   * The page to pay an outstanding invoice on and manage payment methods.
+   * The link is short-lived; ask again for a new one.
+   */
+  readonly url: string;
+}
+
+/**
+ * The billing authority's record of a checkout, an invoice or a credit.
+ */
+export interface BillingReceipt {
+  /**
+   * When the authority confirmed that collecting an invoice failed; absent
+   * while it only waits. The authority may still collect it later.
+   */
+  readonly failed_at: string | null;
+  /**
+   * When the authority confirmed that the money moved: the checkout or the
+   * invoice was paid, or the credit was refunded. Absent while an invoice is
+   * unpaid, and on a credit that reduced an unpaid invoice.
+   */
+  readonly paid_at?: string | null;
+  /**
+   * The authority's own name for the document.
+   */
+  readonly provider_reference: string;
+  /**
+   * Tax the authority calculated; absent while it is unknown, which is
+   * never a confirmed zero.
+   */
+  readonly tax?: Decimal | null;
+  /**
+   * Total the authority charges or returns with tax; absent while it is
+   * unknown.
+   */
+  readonly total?: Decimal | null;
 }
 
 /**
@@ -1249,9 +1462,21 @@ export interface BrowserSessionView {
    */
   readonly credential: BrowserCredential;
   /**
+   * Whether the workspace is being deleted. Such a session can only read
+   * the deletion and, for an administrator, restore the workspace; every
+   * other route refuses it.
+   */
+  readonly deleting: boolean;
+  /**
    * The session's absolute expiry; it never slides.
    */
   readonly expires_at: string;
+  /**
+   * Whether this principal can manage a hosted subscription here: the
+   * deployment has a billing authority and the principal administers the
+   * workspace. Informational only; every billing route checks again.
+   */
+  readonly hosted_billing: boolean;
   /**
    * The principal's current operations as `resource:action` names,
    * resolved for this request; informational only, never authority.
@@ -1296,6 +1521,33 @@ export interface BrowserSessionsResponse {
 }
 
 /**
+ * What admission does once a budget's measured use reaches its limit.
+ *
+ * Budgets are optional; an omitted action tracks and reports without
+ * refusing. Only an explicit `reject` refuses new covered work, and
+ * work already accepted always finishes.
+ */
+export type BudgetExhaustionAction = "allow_and_report" | "reject";
+
+/**
+ * Which rule source a budget comes from: the tenant's own rules, the
+ * operator's protected rules, or the plan's default allowance.
+ */
+export type BudgetOrigin = "tenant" | "operator" | "plan";
+
+/**
+ * How one budget stands against the latest measured use.
+ */
+export type BudgetState = "within" | "not_measured" | "exhausted_reported" | "rejected";
+
+/**
+ * A resource a tenant budget covers, named by the operation admitting new
+ * work: Bifrost data ingestion checks `bifrost_ingress`, standalone object
+ * creation checks `object_storage`.
+ */
+export type BudgetedResource = "bifrost_ingress" | "object_storage";
+
+/**
  * One server-owned built-in Agent tool.
  *
  * The closed catalog a Verifier step Agent may name in
@@ -1304,6 +1556,23 @@ export interface BrowserSessionsResponse {
  * vocabulary, so a name is either a built-in everywhere or nowhere.
  */
 export type BuiltinTool = "cards.list" | "cards.get" | "bifrost.list_tables" | "bifrost.describe_table" | "bifrost.query" | "fs.list" | "fs.read" | "fs.search" | "fs.extract" | "fs.write" | "code.run" | "publish" | "artifacts.list_files" | "artifacts.download" | "artifacts.open" | "experiments.search_runs" | "experiments.list_artifacts";
+
+/**
+ * Exact amount per explicit byte quantity.
+ *
+ * Cost is `bytes * amount / per_bytes`, in the parent pricing currency;
+ * `per_bytes` of 1073741824 prices per GiB.
+ */
+export interface ByteRate {
+  /**
+   * Amount per `per_bytes`; zero is valid.
+   */
+  readonly amount: Decimal;
+  /**
+   * Byte denominator of `amount`.
+   */
+  readonly per_bytes: number;
+}
 
 /**
  * What executed one Agent, code, extract, or drift block.
@@ -1412,6 +1681,76 @@ export interface Card {
 }
 
 /**
+ * What a browser preview of one Artifact file read, or why it read
+ * nothing: `content` is `null` when the file is over the preview limit or
+ * its format or the selection cannot be read, and `limitations` says why.
+ * The original stays downloadable either way.
+ */
+export interface CardFilePreview {
+  /**
+   * The content read.
+   */
+  readonly content?: OpenedContent | null;
+  /**
+   * The format the file was read as, when known.
+   */
+  readonly format?: MediaFormat | null;
+  /**
+   * What the read could not show, or why it read nothing.
+   */
+  readonly limitations: readonly string[];
+  /**
+   * An image selection's delivered pixels.
+   */
+  readonly media?: PreviewMedia | null;
+  /**
+   * Continues this selection, or `null` when nothing follows.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The selection actually read, when one was.
+   */
+  readonly selection?: ArtifactSelection2 | null;
+  /**
+   * SHA-256 of the whole original file.
+   */
+  readonly sha256: Sha256Hex;
+  /**
+   * Length of the whole original file in bytes.
+   */
+  readonly size_bytes: number;
+}
+
+/**
+ * One bounded browser preview of an exact Artifact file: the file, by its
+ * Card version and path inside it, and the part of it to read.
+ */
+export interface CardFilePreviewRequest {
+  /**
+   * The Artifact Card version holding the file.
+   */
+  readonly card_uid: CardUid;
+  /**
+   * The file's path inside the Artifact.
+   */
+  readonly relative_path: string;
+  /**
+   * What part of the file to read.
+   */
+  readonly selection: ArtifactSelection2;
+}
+
+/**
+ * A filter on a Run's registered Cards.
+ */
+export interface CardFilter {
+  /**
+   * Exact registered Model or Data Card.
+   */
+  readonly card: CardRef;
+}
+
+/**
  * The caller's readable Card inventory at a glance.
  *
  * Counts and the newest registrations cover exactly the versions the
@@ -1434,7 +1773,7 @@ export interface CardInventoryResponse {
 /**
  * Wyrd Card kind.
  */
-export type CardKind = "Data" | "Model" | "Experiment" | "Prompt" | "Agent" | "Verifier" | "Service" | "Policy" | "Mcp" | "Audit" | "Artifact" | "Trigger" | "Operator" | "Source" | "Repository";
+export type CardKind = "Data" | "Model" | "Experiment" | "Prompt" | "Agent" | "Verifier" | "Service" | "Mcp" | "Artifact" | "Repository";
 
 /**
  * How many listed Card versions of one kind the caller may read.
@@ -1454,6 +1793,11 @@ export interface CardKindCount {
  * Server-managed lifecycle state for a Card.
  */
 export type CardLifecycleStatus = "pending" | "active" | "deprecated" | "failed" | "expired" | "deleted";
+
+/**
+ * Order of a [`ListCardsRequest`] page.
+ */
+export type CardListOrder = "registration_asc" | "version_desc";
 
 /**
  * One Card a [`CardLookupRequest`] matched.
@@ -1522,6 +1866,58 @@ export interface CardLookupResponse {
  * Human-visible Card name.
  */
 export type CardName = string;
+
+/**
+ * The Card objects one grant reaches.
+ *
+ * Family identity is tenant + kind + name, so a family grant covers every
+ * existing and future version and the retained history of deleted ones. An
+ * exact version follows its UID and never a replacement version. The exact
+ * variant carries its trusted family so family coverage is a pure
+ * comparison; the server derives that family from its own Card state or
+ * retained admission metadata, never from a caller's assertion.
+ */
+export type CardPermissionScope = CardPermissionScopeFamily | CardPermissionScopeVersion;
+
+/**
+ * Every version of one Card family.
+ */
+export interface CardPermissionScopeFamily {
+  readonly family: CardPermissionScopeFamilyFamily;
+}
+
+export interface CardPermissionScopeFamilyFamily {
+  /**
+   * Card kind of the family.
+   */
+  readonly kind: CardKind;
+  /**
+   * Card name of the family.
+   */
+  readonly name: CardName;
+}
+
+/**
+ * One exact Card version, with its trusted family.
+ */
+export interface CardPermissionScopeVersion {
+  readonly version: CardPermissionScopeVersionVersion;
+}
+
+export interface CardPermissionScopeVersionVersion {
+  /**
+   * Card kind of the version's family.
+   */
+  readonly kind: CardKind;
+  /**
+   * Card name of the version's family.
+   */
+  readonly name: CardName;
+  /**
+   * Exact immutable version UID.
+   */
+  readonly uid: CardUid;
+}
 
 /**
  * Reference to a registered Card by kind, name, one version, and optional UID.
@@ -1633,6 +2029,55 @@ export interface CatboostMeta {
    * Concrete model subtype, when known.
    */
   readonly model_subtype?: string | null;
+}
+
+/**
+ * Move a workspace to another plan.
+ *
+ * A dearer plan is paid for now and applies once payment is confirmed. A
+ * cheaper one, or the free one, is scheduled for the end of the cycle and
+ * charges nothing now. Every value but `request_id` and the acknowledgment is
+ * what the administrator was quoted; the change is refused when any of them
+ * no longer holds. Sending the same request again continues the same change.
+ */
+export interface ChangeSubscriptionRequest {
+  /**
+   * Whether the administrator accepted that older data may be permanently
+   * removed; required for a change that shortens retention.
+   */
+  readonly acknowledge_shorter_retention?: boolean;
+  /**
+   * Catalog revision the plan was read at.
+   */
+  readonly catalog_revision: string;
+  /**
+   * Policy revision the quote was read at.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * Name of the chosen plan.
+   */
+  readonly plan: string;
+  /**
+   * [`SubscriptionStatus::quoted_at`] of the quote, which fixes how much of
+   * the cycle an upgrade pays for.
+   */
+  readonly quoted_at: string;
+  /**
+   * Client-minted identity of this request.
+   */
+  readonly request_id: string;
+}
+
+/**
+ * What a plan change needs next.
+ */
+export interface ChangeSubscriptionResponse {
+  /**
+   * The payment to confirm; absent for a change scheduled for the end of
+   * the cycle, which charges nothing.
+   */
+  readonly checkout?: SubscriptionCheckout | null;
 }
 
 /**
@@ -1823,6 +2268,25 @@ export interface CheckTrace {
 }
 
 /**
+ * What the confirmed checkouts of one cycle were charged together.
+ */
+export interface CheckoutPayment {
+  /**
+   * Amount before tax.
+   */
+  readonly amount: Decimal;
+  /**
+   * Tax the billing authority calculated; absent while any of it is unknown,
+   * which is never a confirmed zero.
+   */
+  readonly tax?: Decimal | null;
+  /**
+   * Total the billing authority charged; absent while any of it is unknown.
+   */
+  readonly total?: Decimal | null;
+}
+
+/**
  * A reference to an original input slot, never to scratch space: the whole
  * source, or one precise location in it.
  */
@@ -1844,6 +2308,25 @@ export interface Citation {
    * The original input slot.
    */
   readonly slot: SlotName;
+}
+
+/**
+ * Serde mirror of the domain claim mapping, whose claim paths are not directly
+ * (de)serializable.
+ */
+export interface ClaimMappingPayload {
+  /**
+   * Optional claim path that yields the principal email.
+   */
+  readonly email?: string | null;
+  /**
+   * Optional claim path that yields the principal groups.
+   */
+  readonly groups?: string | null;
+  /**
+   * Claim path that yields the principal subject.
+   */
+  readonly subject: string;
 }
 
 /**
@@ -1981,6 +2464,56 @@ export type CommitSha = string;
  */
 export type CompactionTypeWire = "auto" | "full" | "small-files" | "files-with-delete";
 
+/**
+ * Request to read selected Runs of one Experiment side by side.
+ */
+export interface CompareRunsRequest {
+  /**
+   * Exact Experiment version every Run must belong to.
+   */
+  readonly experiment_uid: CardUid;
+  /**
+   * Two or three distinct Runs, in the order they are compared.
+   */
+  readonly run_ids: readonly RunId[];
+}
+
+/**
+ * Selected Runs side by side.
+ */
+export interface CompareRunsResponse {
+  /**
+   * One outcome per requested Run, in request order.
+   */
+  readonly runs: readonly ComparedRun[];
+}
+
+/**
+ * One selected Run of a comparison, or why it cannot be compared; one
+ * missing Run never fails the others.
+ */
+export type ComparedRun = ComparedRunRun | ComparedRunProblem;
+
+/**
+ * `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`: the tenant's Experiment has no
+ * such Run.
+ */
+export interface ComparedRunProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * The Run as recorded.
+ */
+export interface ComparedRunRun {
+  readonly run: RunRecord;
+}
+
+/**
+ * Comparison a [`MetricPredicate`] applies.
+ */
+export type Comparison = "eq" | "ne" | "lt" | "le" | "gt" | "ge";
+
 export type ComparisonOperator = ParameterlessComparisonOperatorSchema | ParameterizedComparisonOperator;
 
 /**
@@ -2021,9 +2554,148 @@ export interface Condition {
 export type Confidence = "high" | "medium" | "low";
 
 /**
+ * Body of `PUT /platform/mail`: the deployment's one SMTP relay, replacing
+ * any earlier one. Provider accounts and sending domains are set up outside
+ * Wyrd; any standard SMTP relay works.
+ */
+export interface ConfigureMailRelayRequest {
+  /**
+   * Relay host name or address.
+   */
+  readonly host: string;
+  /**
+   * Password for `username`; sealed before storage and never returned.
+   * Omit it to keep the stored password while `username` is unchanged;
+   * a changed `username` needs its password. Omitting `username`
+   * removes the stored password.
+   */
+  readonly password?: string | null;
+  /**
+   * Relay TCP port.
+   */
+  readonly port: number;
+  /**
+   * Sender address invitations are sent from, such as `invites@example.com`.
+   */
+  readonly sender: string;
+  /**
+   * How the connection is secured.
+   */
+  readonly tls: SmtpTls;
+  /**
+   * Username, when the relay requires authentication.
+   */
+  readonly username?: string | null;
+}
+
+/**
+ * Body of `PUT /platform/social/providers/{provider}`: register or replace a
+ * shared provider's OAuth client.
+ *
+ * Storing a client always starts a new, untested, disabled revision, so a
+ * replaced secret or client id is never used for sign-in before it passes a
+ * real provider test.
+ */
+export interface ConfigureSocialProviderRequest {
+  /**
+   * The OAuth client id the provider console issued.
+   */
+  readonly client_id: string;
+  /**
+   * The OAuth client secret; sealed before storage and never returned.
+   */
+  readonly client_secret: string;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/activate` body.
+ */
+export interface ConnectionActivate {
+  /**
+   * Candidate revision to activate; must match the tested revision.
+   */
+  readonly expected_revision: number;
+  /**
+   * API key of an existing headless principal of this tenant holding
+   * `identity_connections:write`, proving a non-SSO way back in exists
+   * before the old provider is retired. Verified, never stored or echoed.
+   */
+  readonly recovery_api_key: SecretBearer;
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/identity/oidc/candidate` body: stage or rotate the candidate.
+ *
+ * Also the rotation path for a secret or group-role map on an unchanged
+ * issuer: stage the same issuer with the new values, test, and activate.
+ */
+export interface ConnectionInput {
+  /**
+   * Claim mapping. `subject` must be exactly `sub`: a human is identified
+   * by the provider's immutable OIDC subject, never a mutable claim such as
+   * email. `email` and `groups` stay configurable.
+   */
+  readonly claim_mapping: ClaimMappingPayload;
+  /**
+   * Client-authentication method.
+   */
+  readonly client_auth: HumanClientAuth;
+  /**
+   * Wyrd's client id at the provider; the ID-token audience is derived
+   * from it.
+   */
+  readonly client_id: string;
+  /**
+   * Client secret for `SecretBasic`/`SecretPost`; must be absent for
+   * `Public`. Sealed before storage and never returned.
+   */
+  readonly client_secret?: SecretBearer | null;
+  /**
+   * Revision of the candidate being replaced. Required when a candidate
+   * exists; must be omitted when none does.
+   */
+  readonly expected_revision?: number | null;
+  /**
+   * Provider group to tenant role names.
+   */
+  readonly group_role_map?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Provider issuer URL; endpoints and JWKS come from its discovery document.
+   */
+  readonly issuer: IssuerUrl;
+}
+
+/**
  * Immutable tenant-scoped Operator connection name, unique per provider.
  */
 export type ConnectionName = string;
+
+/**
+ * `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test` body.
+ */
+export interface ConnectionTestRequest {
+  /**
+   * Candidate revision to test; a newer revision is a conflict.
+   */
+  readonly expected_revision: number;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test` response: the test sign-in to
+ * complete.
+ *
+ * The candidate is marked tested only when a person completes this real
+ * authorization-code sign-in and the common callback verifies its ID token
+ * exactly as a login; the test issues no session, credential, or user.
+ */
+export interface ConnectionTestResponse {
+  /**
+   * Provider authorization URL that starts the test sign-in. It carries
+   * one-use state bound to the candidate revision and the caller, and
+   * expires with that state.
+   */
+  readonly authorization_url: AbsoluteUrl;
+}
 
 /**
  * Body of `POST /auth/browser/email/request`: send a proof to the
@@ -2173,6 +2845,82 @@ export interface CreateAnalyticsAssetRequest {
 }
 
 /**
+ * `POST /v1/tenants/{tenantKey}/destinations` body.
+ */
+export interface CreateDestinationRequest {
+  /**
+   * Connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * Immutable name bindings declare, unique in the workspace.
+   */
+  readonly name: DestinationName;
+}
+
+/**
+ * Request to bind one role to one account or group at one scope.
+ */
+export interface CreateRoleBindingRequest {
+  /**
+   * Role name.
+   */
+  readonly role: string;
+  /**
+   * Objects the role's operations reach.
+   */
+  readonly scope: PermissionScope;
+  /**
+   * Account or group receiving the grant.
+   */
+  readonly subject: BindingSubject;
+}
+
+/**
+ * Request to create a stable tenant Service account.
+ *
+ * The account outlives every release: it is never a Card version. The exact
+ * Service version a request runs as is selected per token or
+ * request as workload context, within `workload_restriction`.
+ */
+export interface CreateServicePrincipalRequest {
+  /**
+   * Roles to bind, each at an explicit scope. Narrower than tenant
+   * administration, so automation never needs the tenant administrative
+   * credential. Empty creates an account with no operation grants.
+   */
+  readonly assignments?: readonly ScopedRoleAssignment[];
+  /**
+   * Optional description.
+   */
+  readonly description?: string | null;
+  /**
+   * Operator-facing name, unique within the tenant.
+   */
+  readonly name: string;
+  /**
+   * Workload-family limit; omitted means unrestricted. A family restriction
+   * is that family's unique scheduled runtime account and additionally
+   * requires tenant-administrative wildcard permission.
+   */
+  readonly workload_restriction?: WorkloadRestriction | null;
+}
+
+/**
+ * A created machine principal and its first credential.
+ */
+export interface CreateServicePrincipalResponse {
+  /**
+   * Its first credential, returned exactly once.
+   */
+  readonly credential: string;
+  /**
+   * Durable principal id, stable across credential rotation.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
  * Request body for `POST /v1/tenants/{tenantKey}/short-links`.
  */
 export interface CreateShortLinkRequest {
@@ -2227,6 +2975,34 @@ export interface CreateUserCredentialRequest {
    */
   readonly permission_ceiling: readonly string[];
 }
+
+/**
+ * Body of `POST /v1/tenants/{tenantKey}/principals/users/invitations`.
+ *
+ * Each recipient receives a separate invitation with the same assignments.
+ * The issuer's tenant is the invitation's tenant, and its lifetime is a fixed
+ * twenty-four hours; neither is caller-selected.
+ */
+export interface CreateUserInvitationRequest {
+  /**
+   * Roles the enrolled User receives, each at an explicit scope;
+   * nonempty. Revalidated against the issuer's current authority when
+   * the invitation is accepted.
+   */
+  readonly assignments: readonly ScopedRoleAssignment[];
+  /**
+   * Email addresses to invite, one invitation each; 1 to
+   * [`INVITATION_RECIPIENTS_MAX`], without repeats. An address names whom
+   * the invitation is for and where it is emailed; it never selects or
+   * links an existing User.
+   */
+  readonly recipients: readonly string[];
+}
+
+/**
+ * Operator-configured gateway credential binding name.
+ */
+export type CredentialBindingName = string;
 
 /**
  * Query of `GET /v1/tenants/{tenantKey}/principals/{principal_id}/credentials`.
@@ -2322,6 +3098,33 @@ export interface CredentialRef {
 }
 
 /**
+ * A pixel rectangle, origin top-left.
+ */
+export interface Crop {
+  /**
+   * Height in pixels, at least one.
+   */
+  readonly height: number;
+  /**
+   * Width in pixels, at least one.
+   */
+  readonly width: number;
+  /**
+   * Left column.
+   */
+  readonly x: number;
+  /**
+   * Top row.
+   */
+  readonly y: number;
+}
+
+/**
+ * ISO-4217 alphabetic currency code, such as `USD`.
+ */
+export type CurrencyCode = string;
+
+/**
  * Response of `GET /v1/tenants/{tenantKey}/principals/me`: the calling User's safe profile.
  *
  * Derived from the verified caller and current User state. It carries the
@@ -2415,6 +3218,84 @@ export interface CustomMeta {
 }
 
 /**
+ * One reduction of an issued invoice.
+ */
+export interface CycleCredit {
+  /**
+   * Amount returned, before tax.
+   */
+  readonly amount: Decimal;
+  /**
+   * When the overcharge was found.
+   */
+  readonly created_at: string;
+  /**
+   * Identity shared with the billing authority.
+   */
+  readonly credit_id: string;
+  /**
+   * Whether it returns the invoice's prior-period line, not what the invoice
+   * charged for the cycle it closed.
+   */
+  readonly prior_period: boolean;
+  /**
+   * The billing authority's receipt; absent until it accepted the credit.
+   */
+  readonly receipt?: BillingReceipt | null;
+}
+
+/**
+ * One issued invoice. Its lines never change; later corrections are
+ * credits or the next invoice's prior-period line.
+ */
+export interface CycleInvoice {
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Whether the closed cycle's excess was left out because its usage could
+   * not be verified in time.
+   */
+  readonly excess_withheld: boolean;
+  /**
+   * Identity shared with the billing authority.
+   */
+  readonly invoice_id: string;
+  /**
+   * When it was issued.
+   */
+  readonly issued_at: string;
+  /**
+   * What it charges for.
+   */
+  readonly lines: readonly InvoiceLine[];
+  /**
+   * The billing authority's receipt; absent until it accepted the invoice.
+   */
+  readonly receipt?: BillingReceipt | null;
+  /**
+   * Sum of the lines, before tax.
+   */
+  readonly subtotal: Decimal;
+}
+
+/**
+ * A shortfall found after an invoice was issued.
+ */
+export interface CycleUndercharge {
+  /**
+   * Amount the next invoice adds, before tax.
+   */
+  readonly amount: Decimal;
+  /**
+   * When administrators could first see it: always before the running cycle
+   * ends, so at least a day before the invoice that adds it.
+   */
+  readonly noticed_at: string;
+}
+
+/**
  * A dashboard: common variables and placed read-only chart panels.
  */
 export interface DashboardDefinition {
@@ -2451,7 +3332,8 @@ export interface DashboardExecution {
   readonly dashboard?: AssetRevisionRef | null;
   /**
    * The Service family dashboard's execution an unsaved execution asked
-   * for with `family`, absent when the family has none.
+   * for with `family`, absent when the family has none. A Service preset
+   * always answers it: without an `asset`, its panels are the starters.
    */
   readonly family?: DashboardExecution | null;
   /**
@@ -2490,7 +3372,19 @@ export interface DashboardPanel {
  * Named built-in dashboard presets executed by Rust without sending raw SQL
  * from the browser.
  */
-export type DashboardPreset = "home_starters";
+export type DashboardPreset = "home_starters" | DashboardPresetService;
+
+/**
+ * The charts of one exact Service version: those the version declares, in
+ * order and with their declared names as panel ids, then as `family` the
+ * Service family's latest saved dashboard, or four starter charts when
+ * the family has saved none. Every scan reads the family's population:
+ * rows recorded under the Service name, across its versions. The range
+ * defaults to the last 24 hours.
+ */
+export interface DashboardPresetService {
+  readonly service: ServiceScope;
+}
 
 /**
  * Closed navigation state for a shared Saved Dashboard.
@@ -2889,6 +3783,17 @@ export interface DecidePassRatePassRate {
 }
 
 /**
+ * Non-negative decimal amount carried as canonical text.
+ *
+ * The contract layer performs no arithmetic, so the value stays an exact
+ * decimal string rather than a lossy float. Decoding normalizes redundant
+ * leading integer zeros and trailing fractional zeros, so `01.50` and `1.5`
+ * are the same amount and compare equal. Zero is a valid amount; a contract
+ * that needs a positive amount refuses zero itself.
+ */
+export type Decimal = string;
+
+/**
  * One chart declared in a Service Card, versioned with that Card.
  */
 export interface DeclaredChart {
@@ -2904,6 +3809,58 @@ export interface DeclaredChart {
    * Title.
    */
   readonly title: string;
+}
+
+/**
+ * How far an unpaid renewal has gone.
+ *
+ * Stages only advance, and each starts at a deadline counted from
+ * [`CycleDelinquency::due_at`], never from a retry or a later event. None of
+ * them removes data.
+ */
+export type DelinquencyStage = "grace" | "restricted" | "closed" | "review";
+
+/**
+ * Why a delivery attempt, a dispatch, or a test send did not succeed.
+ */
+export type DeliveryFailureReason = "authority_refused" | "authority_unavailable" | "destination_unavailable" | "operator_unavailable" | "connection_unavailable" | "credential_store_unavailable" | "credential_invalid" | "invalid_request" | "destination_rejected" | "destination_unreachable" | "attempt_timed_out" | "provider_transient" | "provider_rejected" | "deadline_exceeded" | "attempts_exhausted";
+
+/**
+ * How one settled delivery attempt left its dispatch.
+ */
+export type DeliveryOutcome = "delivered" | "retrying" | "failed";
+
+/**
+ * A recorded failure reason as it is read back: one this contract defines, or
+ * the text of one it does not, such as a reason since retired.
+ */
+export type DeliveryReason = DeliveryFailureReason | string;
+
+/**
+ * The destination target a dispatch froze when its execution settled. Every
+ * attempt sends to it, whatever the destination says now.
+ */
+export interface DeliveryTarget {
+  /**
+   * Connection, routing, and message template at dispatch.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * The destination it came from, which may since have changed.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * Whether the template is the destination's or the binding's.
+   */
+  readonly message_source: MessageSource;
+  /**
+   * Its name.
+   */
+  readonly name: DestinationName;
+  /**
+   * Its revision at dispatch.
+   */
+  readonly revision: number;
 }
 
 /**
@@ -2924,6 +3881,277 @@ export interface DependsOnAnySucceeded {
    * Nonempty, unique, known steps.
    */
   readonly any_succeeded: readonly TaskId[];
+}
+
+/**
+ * Who may invoke a deployment beyond its administrators.
+ *
+ * Neither value permits anonymous inference: every call still needs a
+ * `gateway:invoke` grant of its effective subject. `Open` admits the
+ * unscoped `all` grant; `Granted` admits only a grant naming the deployment
+ * or one of its exact models.
+ */
+export type DeploymentAccess = "open" | "granted";
+
+/**
+ * One recorded outcome of a dispatch: one reaction of one execution, to its
+ * failure or to a changed group verdict.
+ */
+export interface DestinationDelivery {
+  /**
+   * Attempts charged when the outcome was recorded; `0` when the deadline
+   * passed before the first.
+   */
+  readonly attempt: number;
+  /**
+   * The binding that declared the reaction.
+   */
+  readonly binding_id: BindingId;
+  /**
+   * The dispatch, shared by all its attempts.
+   */
+  readonly dispatch_id: OperatorDispatchId;
+  /**
+   * The execution reacted to.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * When a `retrying` dispatch becomes eligible again.
+   */
+  readonly next_attempt_at: string | null;
+  /**
+   * When the outcome was recorded.
+   */
+  readonly occurred_at: string;
+  /**
+   * How the attempt left the dispatch.
+   */
+  readonly outcome: DeliveryOutcome;
+  /**
+   * Stable reason of a `retrying` or `failed` outcome, such as
+   * `provider_transient`; never provider response content.
+   */
+  readonly reason: DeliveryReason | null;
+  /**
+   * Exact verified Card as `Kind/name@version`.
+   */
+  readonly subject_ref: string;
+  /**
+   * The frozen target; `null` for an HTTP reaction.
+   */
+  readonly target: DeliveryTarget | null;
+  /**
+   * Exact Verifier Card UID.
+   */
+  readonly verifier_card_uid: CardUid;
+  /**
+   * Exact Verifier as `Kind/name@version`.
+   */
+  readonly verifier_ref: string;
+}
+
+/**
+ * One dispatch: its recorded attempts and the other reactions of its
+ * execution.
+ */
+export interface DestinationDeliveryDetail {
+  /**
+   * Every recorded outcome of the dispatch, newest first; never empty.
+   */
+  readonly attempts: readonly DestinationDelivery[];
+  /**
+   * The latest outcome of each other dispatch of the same execution. One
+   * the caller may not read is absent, and nothing says so.
+   */
+  readonly siblings: readonly DestinationDelivery[];
+}
+
+/**
+ * Durable identity of one tenant notification destination.
+ *
+ * Bindings name a destination by its immutable name; declaration pins
+ * this ID, and grants and dispatch provenance address it.
+ */
+export type DestinationId = string;
+
+/**
+ * Immutable tenant-scoped notification destination name.
+ */
+export type DestinationName = string;
+
+/**
+ * One page of the workspace's destinations, ordered by name.
+ */
+export interface DestinationPage {
+  /**
+   * Destinations.
+   */
+  readonly destinations: readonly DestinationView[];
+  /**
+   * `after` for the next page; `null` when no further destination exists.
+   */
+  readonly next: DestinationName | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/destinations`: keyset paging in name
+ * order. Every reply is one bounded page; follow `next` for the rest.
+ */
+export interface DestinationQuery {
+  /**
+   * Last `name` of the previous page.
+   */
+  readonly after?: DestinationName | null;
+  /**
+   * Page size between 1 and 200; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * One authored reaction of a Card version's bindings that sends to the
+ * destination. Each one keeps the destination from being removed.
+ */
+export interface DestinationReference {
+  /**
+   * The exact Card version whose bindings declare it, with its UID.
+   */
+  readonly card_ref: CardRef;
+  /**
+   * Whether it sends the destination's message or the binding's own.
+   */
+  readonly message_source: MessageSource;
+}
+
+/**
+ * Durable identity of one notification destination test send.
+ *
+ * The server mints it before sending; it is the PagerDuty dedup key of
+ * the test event and the batch identity of the retained test record.
+ */
+export type DestinationTestId = string;
+
+/**
+ * What is known about one test send.
+ */
+export type DestinationTestOutcome = "accepted" | "failed" | "unknown";
+
+/**
+ * One recorded test send.
+ */
+export interface DestinationTestRecord {
+  /**
+   * The connection it was sent through.
+   */
+  readonly connection: string;
+  /**
+   * The saved destination it named; `null` for a draft that edits none.
+   */
+  readonly destination_id: DestinationId | null;
+  /**
+   * Whether the target sent to was unsaved.
+   */
+  readonly draft: boolean;
+  /**
+   * What the provider answered.
+   */
+  readonly result: DestinationTestResult;
+  /**
+   * The Slack channel ID or PagerDuty route it was sent to.
+   */
+  readonly routing: string;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-tests` body: the target one
+ * synthetic message is sent to.
+ */
+export type DestinationTestRequest = DestinationTestRequestSaved | DestinationTestRequestDraft;
+
+/**
+ * An unsaved target. Needs workspace `destinations:write` and
+ * `destinations:invoke` plus `connections:use` on its connection, even
+ * when it edits a saved destination. Nothing is saved.
+ */
+export interface DestinationTestRequestDraft {
+  /**
+   * The unsaved connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * The saved destination this draft edits, when there is one.
+   */
+  readonly destination_id?: DestinationId | null;
+  readonly target: "draft";
+}
+
+/**
+ * The saved target, unchanged. Needs only `destinations:invoke` on it.
+ */
+export interface DestinationTestRequestSaved {
+  /**
+   * The destination to test.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * The revision whose target was confirmed; when given, a destination
+   * changed since then is refused instead of sent to.
+   */
+  readonly revision?: number | null;
+  readonly target: "saved";
+}
+
+/**
+ * The result of one test send.
+ */
+export interface DestinationTestResult {
+  /**
+   * What is known about the send.
+   */
+  readonly outcome: DestinationTestOutcome;
+  /**
+   * The provider the message was sent through.
+   */
+  readonly provider: OperatorProvider;
+  /**
+   * Stable reason of a `failed` or `unknown` outcome, such as
+   * `provider_rejected`; never provider response content.
+   */
+  readonly reason: DeliveryReason | null;
+  /**
+   * Identity of this test and its retained record.
+   */
+  readonly test_id: DestinationTestId;
+  /**
+   * When the outcome was known.
+   */
+  readonly tested_at: string;
+}
+
+/**
+ * One workspace destination.
+ */
+export interface DestinationView {
+  /**
+   * Connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * Destination identity, kept across every edit.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * Immutable name.
+   */
+  readonly name: DestinationName;
+  /**
+   * Advances by one on every change.
+   */
+  readonly revision: number;
+  /**
+   * Whether bindings, delivery, and tests may use it.
+   */
+  readonly status: OperatorConnectionStatus;
 }
 
 /**
@@ -3269,6 +4497,20 @@ export interface DriftWindow {
    * Inclusive window start.
    */
   readonly start: string;
+}
+
+/**
+ * Body of `PUT /platform/social/providers/{provider}/enabled`.
+ */
+export interface EnableSocialProviderRequest {
+  /**
+   * Whether the provider is offered for sign-in.
+   */
+  readonly enabled: boolean;
+  /**
+   * The revision being enabled; it must be the tested current revision.
+   */
+  readonly expected_revision: number;
 }
 
 /**
@@ -3770,6 +5012,10 @@ export interface ExecutionReviewAssociationResponse {
    */
   readonly head_sha?: string | null;
   /**
+   * Provider host of the reviewed pull request, such as `github.com`.
+   */
+  readonly host: string;
+  /**
    * Pull request number when recorded.
    */
   readonly pr_number?: number | null;
@@ -3777,6 +5023,10 @@ export interface ExecutionReviewAssociationResponse {
    * Repository Card name or identifier.
    */
   readonly repository: string;
+  /**
+   * Stable provider id of the pull request's base repository.
+   */
+  readonly repository_id: string;
 }
 
 /**
@@ -3907,6 +5157,13 @@ export interface ExecutionTargetDefinition {
 }
 
 /**
+ * The Experiment a Run starts in or a search reads: a name, which selects
+ * the latest Active version, or one exact reference, which is never
+ * retargeted.
+ */
+export type ExperimentSelector = CardName | CardRef;
+
+/**
  * Where the code that produced a Run came from, recorded independently of
  * any pull request that later uses its results.
  */
@@ -3964,6 +5221,44 @@ export interface ExperimentSpec {
 }
 
 /**
+ * How long one table keeps its data before whole partitions may expire.
+ *
+ * A horizon names a duration, not a cutoff: Forge evaluates it against its
+ * own clock on every pass, so the cutoff moves forward with time. Removal is
+ * partition-granular, so rows may be retained longer than the horizon.
+ */
+export interface ExpirationHorizon {
+  /**
+   * Number of `unit`s, at least one; at most 36500 days or 1200 months.
+   */
+  readonly amount: number;
+  /**
+   * Unit `amount` counts.
+   */
+  readonly unit: ExpirationUnit;
+}
+
+/**
+ * Who owns one expirable table's horizon.
+ */
+export type ExpirationOwner = "tenant" | "deployment";
+
+/**
+ * Calendar unit of one expiration horizon.
+ */
+export type ExpirationUnit = "days" | "months";
+
+/**
+ * Vault KV v2 reference of the form `<path>#<key>`.
+ *
+ * `<path>` is one or more `/`-separated segments inside the operator's KV v2
+ * mount; `<key>` names a member of the secret's `data` object. Segments are
+ * non-empty, never `.` or `..`, and contain no `?`, `#`, `%`, or `\`. The
+ * whole reference is at most 1024 bytes without control characters.
+ */
+export type ExternalSecretReference = string;
+
+/**
  * One tool of a registered external MCP server.
  *
  * The exact `Mcp` Card version, by its tenant-local UID, and the upstream
@@ -3985,6 +5280,53 @@ export interface ExternalTool {
  * The extractor an `extract` action runs instead of reading a media slot.
  */
 export type Extractor = "pull_request";
+
+/**
+ * Ordered fallback candidates for one scope.
+ */
+export interface FallbackRule {
+  /**
+   * Non-empty, ordered, duplicate-free candidates.
+   */
+  readonly candidates: readonly ModelRef[];
+  /**
+   * Scope the rule applies to.
+   */
+  readonly scope: FallbackScope;
+}
+
+/**
+ * Where one fallback rule applies.
+ */
+export type FallbackScope = "global" | FallbackScopeOperation | FallbackScopeModel;
+
+/**
+ * Calls for one exact requested model.
+ */
+export interface FallbackScopeModel {
+  readonly model: FallbackScopeModelModel;
+}
+
+export interface FallbackScopeModelModel {
+  /**
+   * Requested model the rule applies to.
+   */
+  readonly model: ModelRef;
+}
+
+/**
+ * Calls for one operation.
+ */
+export interface FallbackScopeOperation {
+  readonly operation: FallbackScopeOperationOperation;
+}
+
+export interface FallbackScopeOperationOperation {
+  /**
+   * Operation the rule applies to.
+   */
+  readonly operation: GatewayOperation;
+}
 
 /**
  * The Drift report of one feature.
@@ -4305,27 +5647,1111 @@ export interface FrameworkAdapterRef {
 }
 
 /**
- * A frozen reference to one effective Trigger or Operator.
+ * Whether a panel's data is current.
+ */
+export type Freshness = "live" | "stale" | "no_data";
+
+/**
+ * The frozen identity of one effective activation or reaction.
  *
- * A referenced Card is frozen by its exact UID; an inline body, which has no
- * Card, by the canonical digest of its typed spec. Binding projection, runs,
- * and dispatches store this identity so later Card changes never retarget
- * admitted work.
+ * Both are authored inline on a binding and frozen by the canonical digest of
+ * their typed body, so a later Card version never retargets admitted work.
+ * `uid` appears only on retained history that named a separately registered
+ * Card; no new work records it.
  */
 export type FrozenTarget = FrozenTargetUid | FrozenTargetDigest;
 
 /**
- * The canonical spec digest of an inline body.
+ * The canonical digest of the inline body.
  */
 export interface FrozenTargetDigest {
   readonly digest: string;
 }
 
 /**
- * A registered Card version.
+ * The separately registered Card version retained history named.
  */
 export interface FrozenTargetUid {
   readonly uid: CardUid;
+}
+
+/**
+ * The gateway deployment objects one invoke grant reaches.
+ *
+ * A deployment grant covers every model that deployment permits; a model
+ * grant covers only the exact deployment/model pair. Identities are the same
+ * typed values call addressing uses. Unlike the unscoped `all` grant, either
+ * variant also reaches a `granted` deployment.
+ */
+export type GatewayAccess = GatewayAccessDeployment | GatewayAccessModel;
+
+/**
+ * Every model one deployment permits.
+ */
+export interface GatewayAccessDeployment {
+  readonly deployment: GatewayAccessDeploymentDeployment;
+}
+
+export interface GatewayAccessDeploymentDeployment {
+  /**
+   * Covered deployment.
+   */
+  readonly deployment: ProviderDeploymentName;
+}
+
+/**
+ * One exact model addressed through one deployment.
+ */
+export interface GatewayAccessModel {
+  readonly model: GatewayAccessModelModel;
+}
+
+export interface GatewayAccessModelModel {
+  /**
+   * Deployment serving the model.
+   */
+  readonly deployment: ProviderDeploymentName;
+  /**
+   * Provider-native model identifier.
+   */
+  readonly model: ModelId;
+}
+
+/**
+ * Spending budget for one subject, target, and period.
+ *
+ * Each provider attempt, including a chargeable failed or fallback attempt,
+ * counts against the budgets whose target matches its actual deployment and
+ * model. An omitted `on_exhaustion` reports without refusing.
+ */
+export interface GatewayBudget {
+  /**
+   * Positive budget amount.
+   */
+  readonly amount: Decimal;
+  /**
+   * Budget currency.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+  /**
+   * Accounting period.
+   */
+  readonly period: AccountingPeriod;
+  /**
+   * Budgeted principal set.
+   */
+  readonly subject: GatewayPolicySubject;
+  /**
+   * Budgeted calls.
+   */
+  readonly target: GatewayPolicyTarget;
+}
+
+/**
+ * Gateway-call payload capture mode.
+ *
+ * Non-content call metadata is recorded to `bifrost.gateway.calls` under
+ * every mode; the mode decides only whether request or response content is
+ * captured with it.
+ */
+export type GatewayCaptureMode = "disabled" | "metadata" | "payload";
+
+/**
+ * Persisted capture policy with its server-assigned version.
+ */
+export interface GatewayCapturePolicy {
+  /**
+   * Capture mode.
+   */
+  readonly mode: GatewayCaptureMode;
+  /**
+   * Selected payload fields.
+   */
+  readonly payload_fields: readonly GatewayPayloadField[];
+  /**
+   * Version that increases only when effective content changes.
+   */
+  readonly version: number;
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy` body.
+ */
+export interface GatewayCapturePolicyWrite {
+  /**
+   * Capture mode.
+   */
+  readonly mode: GatewayCaptureMode;
+  /**
+   * Payload fields; empty unless `mode` is `payload`.
+   */
+  readonly payload_fields: readonly GatewayPayloadField[];
+}
+
+/**
+ * Freshness of the background price catalog.
+ */
+export type GatewayCatalogState = "current" | "stale" | "unavailable";
+
+/**
+ * `GET /admin/gateway/views/controls`: governance without pricing history,
+ * fallback, capture, and quota state.
+ */
+export interface GatewayControlsView {
+  /**
+   * Spending budgets.
+   */
+  readonly budgets: readonly GatewayBudget[];
+  /**
+   * Capture policy.
+   */
+  readonly capture: GatewayCapturePolicy;
+  /**
+   * The one currency active prices and budgets share, else `USD`.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * One page of deployments a limit can target, ordered by name.
+   */
+  readonly deployments: readonly GatewayDeploymentModels[];
+  /**
+   * Fallback policy.
+   */
+  readonly fallback: GatewayFallbackPolicy;
+  /**
+   * Rate and concurrency limits.
+   */
+  readonly limits: readonly GatewayLimit[];
+  /**
+   * Cursor of the next deployment page, present only when one may exist.
+   */
+  readonly next?: string | null;
+  /**
+   * One quota entry per limit measure and budget, as this replica holds
+   * them.
+   */
+  readonly quotas: readonly GatewayQuotaView[];
+  /**
+   * Unknown-cost admission.
+   */
+  readonly unknown_cost: UnknownCostPolicy;
+}
+
+/**
+ * A deployment's name and the models it lists.
+ */
+export interface GatewayDeploymentModels {
+  /**
+   * Models it lists; null when it serves any model.
+   */
+  readonly models?: readonly ModelId[] | null;
+  /**
+   * Deployment name.
+   */
+  readonly name: ProviderDeploymentName;
+}
+
+/**
+ * One deployment with the state of the credential it names and this
+ * replica's cooldown.
+ */
+export interface GatewayDeploymentState {
+  /**
+   * Whether this replica is cooling the deployment down.
+   */
+  readonly cooling_down: boolean;
+  /**
+   * State of the credential it names; null when it names none or the
+   * credential does not exist.
+   */
+  readonly credential_state?: ProviderCredentialState | null;
+  /**
+   * The stored deployment.
+   */
+  readonly deployment: ProviderDeployment;
+}
+
+/**
+ * `GET /admin/gateway/views/deployments`.
+ */
+export interface GatewayDeploymentsView {
+  /**
+   * One page of deployments, ordered by name.
+   */
+  readonly deployments: readonly GatewayDeploymentState[];
+  /**
+   * The tenant fallback policy, whose rules name deployments.
+   */
+  readonly fallback: GatewayFallbackPolicy;
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
+ * Tenant fallback policy; at most one rule per scope, rules never merge.
+ */
+export interface GatewayFallbackPolicy {
+  /**
+   * Scoped rules.
+   */
+  readonly rules: readonly FallbackRule[];
+}
+
+/**
+ * `PATCH /admin/gateway/governance-policy`: replaces only the named
+ * sections; pricing and omitted sections stay as stored.
+ */
+export interface GatewayGovernancePatch {
+  /**
+   * Replacement budgets.
+   */
+  readonly budgets?: readonly GatewayBudget[] | null;
+  /**
+   * Replacement limits.
+   */
+  readonly limits?: readonly GatewayLimit[] | null;
+  /**
+   * Replacement unknown-cost admission.
+   */
+  readonly unknown_cost?: UnknownCostPolicy | null;
+}
+
+/**
+ * Known cost of one population in one currency.
+ */
+export interface GatewayKnownCost {
+  /**
+   * Exact sum of the priced calls' costs.
+   */
+  readonly amount: Decimal;
+  /**
+   * Currency of `amount`.
+   */
+  readonly currency: CurrencyCode;
+}
+
+/**
+ * Approximate duration of the calls that started in one bucket.
+ */
+export interface GatewayLatencyBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Approximate median seconds; absent when no call started in the bucket.
+   */
+  readonly p50_seconds?: number | null;
+  /**
+   * Approximate 95th percentile seconds; absent when no call started in
+   * the bucket.
+   */
+  readonly p95_seconds?: number | null;
+}
+
+/**
+ * Rate and concurrency limit for one subject and target.
+ */
+export interface GatewayLimit {
+  /**
+   * Maximum concurrently admitted calls.
+   */
+  readonly concurrent_calls?: number | null;
+  /**
+   * Maximum admitted requests per minute.
+   */
+  readonly requests_per_minute?: number | null;
+  /**
+   * Limited principal set.
+   */
+  readonly subject: GatewayLimitSubject;
+  /**
+   * Limited calls.
+   */
+  readonly target: GatewayPolicyTarget;
+  /**
+   * Maximum tokens per minute.
+   */
+  readonly tokens_per_minute?: number | null;
+}
+
+/**
+ * Principal set a limit applies to; limits have no role subject.
+ */
+export type GatewayLimitSubject = "tenant" | GatewayLimitSubjectPrincipal;
+
+/**
+ * One principal.
+ */
+export interface GatewayLimitSubjectPrincipal {
+  readonly principal: GatewayLimitSubjectPrincipalPrincipal;
+}
+
+export interface GatewayLimitSubjectPrincipalPrincipal {
+  /**
+   * Principal identity.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
+ * One immutable pricing version for a model.
+ */
+export interface GatewayModelPricing {
+  /**
+   * Whether the entry is eligible for newly admitted calls.
+   */
+  readonly active: boolean;
+  /**
+   * Pricing currency.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Admission time from which this entry applies.
+   */
+  readonly effective_at: string;
+  /**
+   * Priced model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Non-empty rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+  /**
+   * Immutable version label.
+   */
+  readonly version: string;
+}
+
+/**
+ * The prices one model is valued at now and whether the tenant overrides it.
+ */
+export interface GatewayModelPricingSummary {
+  /**
+   * Adapter of its deployment; null when the deployment no longer exists.
+   */
+  readonly adapter?: ProviderAdapter | null;
+  /**
+   * Price analytics records new calls at.
+   */
+  readonly analytics?: GatewayPriceInForce | null;
+  /**
+   * Price budgets and unknown-cost refusal value new calls at.
+   */
+  readonly enforcement?: GatewayPriceInForce | null;
+  /**
+   * Model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Whether any tenant pricing version of the model is active.
+   */
+  readonly overridden: boolean;
+  /**
+   * When the tenant version `analytics` uses took effect; null for a
+   * catalog price or none.
+   */
+  readonly since?: string | null;
+}
+
+/**
+ * Exact token totals of one model; a dimension no call reported is absent.
+ */
+export interface GatewayModelTokens {
+  /**
+   * Input tokens read from the provider's cache.
+   */
+  readonly cache_read_input_tokens?: Decimal | null;
+  /**
+   * Input tokens, including cached input.
+   */
+  readonly input_tokens?: Decimal | null;
+  /**
+   * Output tokens.
+   */
+  readonly output_tokens?: Decimal | null;
+}
+
+/**
+ * One requested deployment model's usage over the window.
+ */
+export interface GatewayModelUsage {
+  /**
+   * Known cost per currency, in currency order; absent when its read
+   * failed.
+   */
+  readonly costs?: readonly GatewayKnownCost[] | null;
+  /**
+   * The model's calls by outcome.
+   */
+  readonly counts: GatewayUsageCounts;
+  /**
+   * Requested deployment.
+   */
+  readonly deployment: ProviderDeploymentName;
+  /**
+   * Requested model.
+   */
+  readonly model: ModelId;
+  /**
+   * Approximate 95th percentile duration in seconds.
+   */
+  readonly p95_seconds?: number | null;
+  /**
+   * Token totals; absent when their read failed.
+   */
+  readonly tokens?: GatewayModelTokens | null;
+}
+
+/**
+ * Typed capability a caller requests from the gateway.
+ */
+export type GatewayOperation = "chat_completions" | "responses" | "embeddings" | "images" | "audio" | "batches" | "system_one" | "decisions";
+
+/**
+ * Calls that started in one bucket, by outcome.
+ */
+export interface GatewayOutcomeBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Admitted calls that ended without success.
+   */
+  readonly failed: number;
+  /**
+   * Calls refused before any provider attempt.
+   */
+  readonly refused: number;
+  /**
+   * Calls that succeeded.
+   */
+  readonly succeeded: number;
+}
+
+/**
+ * `GET /admin/gateway/views/overview`: what the Overview needs besides its
+ * Bifrost reads.
+ */
+export interface GatewayOverviewView {
+  /**
+   * One page of deployment names, ordered by name.
+   */
+  readonly deployments: readonly ProviderDeploymentName[];
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+  /**
+   * This replica's call metadata recording counts.
+   */
+  readonly recording: GatewayRecordingHealth;
+}
+
+/**
+ * Payload column selected for capture.
+ */
+export type GatewayPayloadField = "request" | "response";
+
+/**
+ * Principal set a budget applies to.
+ */
+export type GatewayPolicySubject = "tenant" | GatewayPolicySubjectPrincipal | GatewayPolicySubjectRole;
+
+/**
+ * One principal.
+ */
+export interface GatewayPolicySubjectPrincipal {
+  readonly principal: GatewayPolicySubjectPrincipalPrincipal;
+}
+
+export interface GatewayPolicySubjectPrincipalPrincipal {
+  /**
+   * Principal identity.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
+ * Every principal holding one role.
+ */
+export interface GatewayPolicySubjectRole {
+  readonly role: GatewayPolicySubjectRoleRole;
+}
+
+export interface GatewayPolicySubjectRoleRole {
+  /**
+   * Role name.
+   */
+  readonly role_name: RoleName;
+}
+
+/**
+ * Calls a limit applies to.
+ */
+export type GatewayPolicyTarget = "all" | GatewayPolicyTargetDeployment | GatewayPolicyTargetModel;
+
+/**
+ * Every model of one deployment.
+ */
+export interface GatewayPolicyTargetDeployment {
+  readonly deployment: GatewayPolicyTargetDeploymentDeployment;
+}
+
+export interface GatewayPolicyTargetDeploymentDeployment {
+  /**
+   * Deployment name.
+   */
+  readonly deployment: ProviderDeploymentName;
+}
+
+/**
+ * One exact model.
+ */
+export interface GatewayPolicyTargetModel {
+  readonly model: GatewayPolicyTargetModelModel;
+}
+
+export interface GatewayPolicyTargetModelModel {
+  /**
+   * Model identity.
+   */
+  readonly model: ModelRef;
+}
+
+/**
+ * Source, revision, and age of the active price catalog.
+ */
+export interface GatewayPriceCatalogStatus {
+  /**
+   * When the revision in force was fetched.
+   */
+  readonly fetched_at?: string | null;
+  /**
+   * When this replica last attempted a refresh.
+   */
+  readonly last_attempt_at?: string | null;
+  /**
+   * Closed reason the last attempt failed, or null after success.
+   */
+  readonly last_error?: string | null;
+  /**
+   * Background refresh interval in seconds.
+   */
+  readonly refresh_interval_seconds: number;
+  /**
+   * Content revision in force for analytics, or null when none loaded.
+   */
+  readonly revision?: string | null;
+  /**
+   * Catalog source name, `genai-prices`.
+   */
+  readonly source: string;
+  /**
+   * Freshness of the revision in force.
+   */
+  readonly state: GatewayCatalogState;
+}
+
+/**
+ * One page of a model's retained pricing versions, newest first.
+ */
+export interface GatewayPriceHistory {
+  /**
+   * `before` of the next page, present only when one may exist.
+   */
+  readonly next_before?: string | null;
+  /**
+   * The model's prices now.
+   */
+  readonly summary: GatewayModelPricingSummary;
+  /**
+   * Versions ordered by `effective_at`, newest first.
+   */
+  readonly versions: readonly GatewayModelPricing[];
+}
+
+/**
+ * The price one valuation uses for a model now.
+ */
+export interface GatewayPriceInForce {
+  /**
+   * Price currency.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+  /**
+   * Tenant override or catalog.
+   */
+  readonly source: GatewayPriceSource;
+  /**
+   * Pricing version calls record: the tenant version, or
+   * `catalog:<revision>`.
+   */
+  readonly version: string;
+}
+
+/**
+ * Price for one provider billing dimension.
+ */
+export interface GatewayPriceRate {
+  /**
+   * Open provider billing dimension, such as `input_tokens`.
+   */
+  readonly dimension: string;
+  /**
+   * Lowest call input-token count this rate applies from, for tiered
+   * prices whose rate changes for every token once the input crosses a
+   * threshold. Of a dimension's rates, the one with the greatest threshold
+   * not above the call's `input_tokens` applies; absent means zero. A
+   * tiered dimension is unpriced when input usage is unknown.
+   */
+  readonly min_input_tokens?: number | null;
+  /**
+   * Non-negative price per unit.
+   */
+  readonly price: Decimal;
+  /**
+   * Billing unit, such as `1m_tokens`.
+   */
+  readonly unit: string;
+}
+
+/**
+ * Outcome of a retirement.
+ */
+export interface GatewayPriceRetired {
+  /**
+   * Versions that were active and are now retired.
+   */
+  readonly retired: number;
+}
+
+/**
+ * `POST /admin/gateway/model-prices/retire`: stops every tenant pricing
+ * version of one model; versions are retained.
+ */
+export interface GatewayPriceRetirement {
+  /**
+   * Model whose versions stop.
+   */
+  readonly model: ModelRef;
+}
+
+/**
+ * Where a price in force comes from.
+ */
+export type GatewayPriceSource = "tenant" | "catalog";
+
+/**
+ * `POST /admin/gateway/model-prices`: a new active tenant pricing version
+ * for one model. The server names it `tenant-<YYYY-MM-DD>`, adding `-2`,
+ * `-3`, ... when the label is taken; earlier versions are kept.
+ */
+export interface GatewayPriceVersionWrite {
+  /**
+   * Pricing currency; must match active prices and budgets.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Admission time from which it applies.
+   */
+  readonly effective_at: string;
+  /**
+   * Priced model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Non-empty rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+}
+
+/**
+ * `GET /admin/gateway/views/pricing`.
+ */
+export interface GatewayPricingView {
+  /**
+   * Background price catalog state.
+   */
+  readonly catalog: GatewayPriceCatalogStatus;
+  /**
+   * The one currency active prices and budgets share, else `USD`.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Catalog revision the monetary policy pinned for enforcement.
+   */
+  readonly enforcement_catalog_revision?: string | null;
+  /**
+   * The requested model's history page; null when none was requested.
+   */
+  readonly history?: GatewayPriceHistory | null;
+  /**
+   * One page of the models the tenant prices or lists on a deployment,
+   * ordered by deployment then model.
+   */
+  readonly models: readonly GatewayModelPricingSummary[];
+  /**
+   * Cursor of the next page, `<deployment>/<model>`, present only when one
+   * may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
+ * The quantity a quota entry measures.
+ */
+export type GatewayQuotaMeasure = "requests_per_minute" | "tokens_per_minute" | "concurrent_calls" | "spend";
+
+/**
+ * Which configured policy a quota entry reports.
+ */
+export type GatewayQuotaScope = GatewayQuotaScopeLimit | GatewayQuotaScopeBudget;
+
+/**
+ * A spending budget.
+ */
+export interface GatewayQuotaScopeBudget {
+  readonly budget: GatewayQuotaScopeBudgetBudget;
+}
+
+export interface GatewayQuotaScopeBudgetBudget {
+  /**
+   * Accounting period.
+   */
+  readonly period: AccountingPeriod;
+  /**
+   * Budgeted principals.
+   */
+  readonly subject: GatewayPolicySubject;
+  /**
+   * Budgeted calls.
+   */
+  readonly target: GatewayPolicyTarget;
+}
+
+/**
+ * A rate or concurrency limit.
+ */
+export interface GatewayQuotaScopeLimit {
+  readonly limit: GatewayQuotaScopeLimitLimit;
+}
+
+export interface GatewayQuotaScopeLimitLimit {
+  /**
+   * Limited principals.
+   */
+  readonly subject: GatewayLimitSubject;
+  /**
+   * Limited calls.
+   */
+  readonly target: GatewayPolicyTarget;
+}
+
+/**
+ * Configured limit, consumption, remaining allowance, and reset of one
+ * quota, with the refusal a covered call meets once it is exhausted.
+ */
+export interface GatewayQuotaView {
+  /**
+   * Always true: replicas see each other's usage only after refresh.
+   */
+  readonly approximate: boolean;
+  /**
+   * Current consumption, or null when this replica holds no usable view.
+   */
+  readonly consumed?: Decimal | null;
+  /**
+   * Budget currency; null for limits.
+   */
+  readonly currency?: CurrencyCode | null;
+  /**
+   * Configured limit.
+   */
+  readonly limit: Decimal;
+  /**
+   * Measured quantity.
+   */
+  readonly measure: GatewayQuotaMeasure;
+  /**
+   * When the shared view of other replicas was last refreshed, or null
+   * when it is not loaded; consumption older than 30 seconds is refused
+   * by enforcement as unhealthy.
+   */
+  readonly refreshed_at?: string | null;
+  /**
+   * Stable error code a covered call is refused with when exhausted, or
+   * null for a budget that reports spend past its amount without
+   * refusing.
+   */
+  readonly refusal_code?: string | null;
+  /**
+   * Limit minus consumption floored at zero, or null when unknown.
+   */
+  readonly remaining?: Decimal | null;
+  /**
+   * When the window or period resets; null for concurrency.
+   */
+  readonly resets_at?: string | null;
+  /**
+   * Configured policy.
+   */
+  readonly scope: GatewayQuotaScope;
+}
+
+/**
+ * One replica's call metadata recording counts for the tenant since start.
+ */
+export interface GatewayRecordingHealth {
+  /**
+   * Call rows lost before staging, or shed by a full outbox.
+   */
+  readonly dropped: number;
+  /**
+   * Closed reason of the last loss.
+   */
+  readonly last_drop_reason?: string | null;
+  /**
+   * When a row was last lost.
+   */
+  readonly last_dropped_at?: string | null;
+  /**
+   * When a row was last staged.
+   */
+  readonly last_staged_at?: string | null;
+  /**
+   * Call rows staged for Bifrost.
+   */
+  readonly staged: number;
+}
+
+/**
+ * Calls of one population by outcome.
+ */
+export interface GatewayUsageCounts {
+  /**
+   * Admitted calls that ended without success.
+   */
+  readonly failed: number;
+  /**
+   * Calls refused before any provider attempt.
+   */
+  readonly refused: number;
+  /**
+   * Every recorded call.
+   */
+  readonly requests: number;
+  /**
+   * Calls that succeeded or reported usage but have no usable price.
+   */
+  readonly unpriced: number;
+}
+
+/**
+ * Request body for `POST /admin/gateway/usage/models`.
+ */
+export interface GatewayUsageModelsRequest {
+  /**
+   * The `next` or `previous` cursor of a page over the same workspace,
+   * window, and deployment.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Only calls that requested this deployment.
+   */
+  readonly deployment?: ProviderDeploymentName | null;
+  /**
+   * Inclusive UTC start of the calls' start times.
+   */
+  readonly from: string;
+  /**
+   * Exclusive UTC end of the calls' start times; the window is exactly 24
+   * hours, 7 days, or 30 days.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /admin/gateway/usage/models`: up to
+ * [`GATEWAY_USAGE_MODEL_PAGE`] models in deployment then model order.
+ */
+export interface GatewayUsageModelsResponse {
+  /**
+   * Why every shown model's costs are absent, when their read failed.
+   */
+  readonly costs_problem?: WyrdProblem | null;
+  /**
+   * The page's models.
+   */
+  readonly models: readonly GatewayModelUsage[];
+  /**
+   * Cursor of the following page, if more models exist.
+   */
+  readonly next?: string | null;
+  /**
+   * Cursor of the preceding page, if this page continued one.
+   */
+  readonly previous?: string | null;
+  /**
+   * Why every shown model's tokens are absent, when their read failed.
+   */
+  readonly tokens_problem?: WyrdProblem | null;
+}
+
+/**
+ * One independently computed part of a Gateway usage window.
+ */
+export type GatewayUsageSection = "counts" | "costs" | "totals" | "outcomes" | "latency" | "unpriced";
+
+/**
+ * Request body for `POST /admin/gateway/usage/summary`.
+ *
+ * The window is exactly 24 hours, 7 days, or 30 days, bucketed by one hour,
+ * six hours, or one day from its start. The `unpriced` section instead
+ * starts at a UTC calendar month and ends within it.
+ */
+export interface GatewayUsageSummaryRequest {
+  /**
+   * Only calls that requested this deployment.
+   */
+  readonly deployment?: ProviderDeploymentName | null;
+  /**
+   * Inclusive UTC start of the calls' start times.
+   */
+  readonly from: string;
+  /**
+   * The section to compute.
+   */
+  readonly section: GatewayUsageSection;
+  /**
+   * Exclusive UTC end of the calls' start times.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /admin/gateway/usage/summary`, tagged by section.
+ */
+export type GatewayUsageSummaryResponse = GatewayUsageSummaryResponseCounts | GatewayUsageSummaryResponseCosts | GatewayUsageSummaryResponseTotals | GatewayUsageSummaryResponseOutcomes | GatewayUsageSummaryResponseLatency | GatewayUsageSummaryResponseUnpriced;
+
+/**
+ * Known cost per currency over the window.
+ */
+export interface GatewayUsageSummaryResponseCosts {
+  /**
+   * One entry per currency, in currency order.
+   */
+  readonly costs: readonly GatewayKnownCost[];
+  readonly section: "costs";
+}
+
+/**
+ * Calls by outcome over the window.
+ */
+export interface GatewayUsageSummaryResponseCounts {
+  /**
+   * The window's calls.
+   */
+  readonly counts: GatewayUsageCounts;
+  readonly section: "counts";
+}
+
+/**
+ * Approximate duration percentiles per bucket.
+ */
+export interface GatewayUsageSummaryResponseLatency {
+  /**
+   * Every bucket of the window, absent values where no call started.
+   */
+  readonly buckets: readonly GatewayLatencyBucket[];
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  readonly section: "latency";
+}
+
+/**
+ * Calls per bucket by outcome.
+ */
+export interface GatewayUsageSummaryResponseOutcomes {
+  /**
+   * Every bucket of the window, zero where no call started.
+   */
+  readonly buckets: readonly GatewayOutcomeBucket[];
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  readonly section: "outcomes";
+}
+
+/**
+ * Counts and known costs of the same calls.
+ */
+export interface GatewayUsageSummaryResponseTotals {
+  /**
+   * One entry per currency, in currency order.
+   */
+  readonly costs: readonly GatewayKnownCost[];
+  /**
+   * The window's calls.
+   */
+  readonly counts: GatewayUsageCounts;
+  readonly section: "totals";
+}
+
+/**
+ * Unpriced calls of the month to date.
+ */
+export interface GatewayUsageSummaryResponseUnpriced {
+  /**
+   * Calls that succeeded or reported usage but have no usable price.
+   */
+  readonly calls: number;
+  readonly section: "unpriced";
+}
+
+/**
+ * Paging of an administration view.
+ */
+export interface GatewayViewQuery {
+  /**
+   * Cursor of the previous page: a deployment or credential name, or a
+   * `<deployment>/<model>` address on the Pricing view.
+   */
+  readonly after?: string | null;
+  /**
+   * Pricing view only: return history versions effective before this
+   * instant, the previous history page's `next_before`.
+   */
+  readonly before?: string | null;
+  /**
+   * Page size between 1 and 200; default 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Pricing view only: `<deployment>/<model>` whose retained versions to
+   * include.
+   */
+  readonly model?: string | null;
+  /**
+   * Credentials view only: list just the credential of this name, so a
+   * selected credential beyond the first page is still shown.
+   */
+  readonly name?: ProviderCredentialName | null;
 }
 
 /**
@@ -4344,6 +6770,87 @@ export interface GetCardResponse {
    * Last update time.
    */
   readonly updated_at: string;
+}
+
+/**
+ * The deployment's configured GitHub App.
+ */
+export interface GithubAppIdentity {
+  /**
+   * GitHub App id.
+   */
+  readonly id: number;
+  /**
+   * GitHub App slug, as in `https://github.com/apps/<slug>`.
+   */
+  readonly slug: string;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/integrations/github/connect` response: a durable, bounded
+ * connection transaction.
+ */
+export interface GithubConnectResponse {
+  /**
+   * GitHub's install page for the configured App. It carries the
+   * transaction's one-use state, which completes only in a browser signed
+   * in to Wyrd as the principal that began it.
+   */
+  readonly authorization_url: AbsoluteUrl;
+  /**
+   * Instant after which the transaction can no longer complete.
+   */
+  readonly expires_at: string;
+}
+
+/**
+ * Stable identity of a tenant's GitHub connection slot.
+ *
+ * Minted when the tenant first associates an installation and kept
+ * across disconnects and reconnects, so a GitHub-configuration grant
+ * names the same connection for the tenant's lifetime.
+ */
+export type GithubConnectionId = string;
+
+/**
+ * Lifecycle state of a tenant's GitHub connection.
+ */
+export type GithubConnectionState = "not_connected" | "active" | "suspended";
+
+/**
+ * `GET /v1/tenants/{tenantKey}/integrations/github` response, and the result of a completed
+ * callback or a disconnect: the redacted connection and access view.
+ */
+export interface GithubConnectionView {
+  /**
+   * The deployment's configured App.
+   */
+  readonly app: GithubAppIdentity;
+  /**
+   * When the current association was verified; `None` when not connected.
+   */
+  readonly connected_at?: string | null;
+  /**
+   * Configured GitHub web host, such as `github.com`.
+   */
+  readonly host: string;
+  /**
+   * Verified installation id; `None` when not connected.
+   */
+  readonly installation_id?: number | null;
+  /**
+   * Selected repositories the installation can currently reach, by id.
+   */
+  readonly repositories: readonly GithubRepositoryAccess[];
+  /**
+   * Connection state.
+   */
+  readonly state: GithubConnectionState;
+  /**
+   * Last change to the association or its access; `None` when not
+   * connected.
+   */
+  readonly updated_at?: string | null;
 }
 
 /**
@@ -4380,6 +6887,21 @@ export type GithubDeliveryReason = "superseded" | "access_removed" | "github_ref
 export type GithubDeliveryStatus = "pending" | "delivered" | "skipped" | "failed";
 
 /**
+ * A repository the tenant selected that its installation can currently
+ * reach.
+ */
+export interface GithubRepositoryAccess {
+  /**
+   * `owner/name` as GitHub last reported it; display only, not identity.
+   */
+  readonly full_name: string;
+  /**
+   * Stable provider repository id as a positive decimal string.
+   */
+  readonly repository_id: string;
+}
+
+/**
  * Grant one account or group access to one library asset.
  */
 export interface GrantAssetAccessRequest {
@@ -4396,6 +6918,40 @@ export interface GrantAssetAccessRequest {
    * Account or group.
    */
   readonly subject: BindingSubject;
+}
+
+/**
+ * Where one of an account's grants comes from.
+ */
+export type GrantSource = GrantSourceDirect | GrantSourceGroup | GrantSourceProvider;
+
+/**
+ * A binding on the account itself, administered in Wyrd.
+ */
+export interface GrantSourceDirect {
+  readonly kind: "direct";
+}
+
+/**
+ * A binding on a group the account belongs to.
+ */
+export interface GrantSourceGroup {
+  /**
+   * Group id.
+   */
+  readonly id: AccessGroupId;
+  readonly kind: "group";
+  /**
+   * Group name.
+   */
+  readonly name: string;
+}
+
+/**
+ * A binding an identity provider's login projected onto the account.
+ */
+export interface GrantSourceProvider {
+  readonly kind: "provider";
 }
 
 /**
@@ -4471,6 +7027,46 @@ export interface HardwareRecording {
    * Names of the hardware measurements recorded so far.
    */
   readonly measurements?: readonly string[];
+}
+
+/**
+ * One recorded hardware sample with its accepted position.
+ */
+export interface HardwareSample {
+  /**
+   * Measurement name.
+   */
+  readonly name: string;
+  /**
+   * When the producer observed the sample.
+   */
+  readonly observed_at: string;
+  /**
+   * Position within that operation.
+   */
+  readonly record_ordinal: number;
+  /**
+   * Sequence of the Run operation that recorded it.
+   */
+  readonly run_sequence: number;
+  /**
+   * Measured value.
+   */
+  readonly value: number;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface HardwareSamplePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly HardwareSample[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
 }
 
 /**
@@ -4660,9 +7256,94 @@ export interface HttpAuthHeader {
 }
 
 /**
- * HTTP methods supported by an HTTP Operator action.
+ * Redacted HTTP authority: the scheme and custom header name only.
+ */
+export type HttpAuthScheme = HttpAuthSchemeBearer | HttpAuthSchemeBasic | HttpAuthSchemeHeader;
+
+/**
+ * Username and password.
+ */
+export interface HttpAuthSchemeBasic {
+  readonly scheme: "basic";
+}
+
+/**
+ * Bearer token.
+ */
+export interface HttpAuthSchemeBearer {
+  readonly scheme: "bearer";
+}
+
+/**
+ * Custom header.
+ */
+export interface HttpAuthSchemeHeader {
+  /**
+   * Header name as created.
+   */
+  readonly name: string;
+  readonly scheme: "header";
+}
+
+/**
+ * Write-only HTTP credential of a create or update.
+ */
+export type HttpConnectionAuth = HttpConnectionAuthBearer | HttpConnectionAuthBasic | HttpConnectionAuthHeader;
+
+/**
+ * `Authorization: Basic` from a username and password.
+ */
+export interface HttpConnectionAuthBasic {
+  /**
+   * The password.
+   */
+  readonly password: SecretBearer;
+  readonly scheme: "basic";
+  /**
+   * The username; treated as secret.
+   */
+  readonly username: SecretBearer;
+}
+
+/**
+ * `Authorization: Bearer <token>`.
+ */
+export interface HttpConnectionAuthBearer {
+  readonly scheme: "bearer";
+  /**
+   * The bearer token.
+   */
+  readonly token: SecretBearer;
+}
+
+/**
+ * A custom header carrying `value`.
+ */
+export interface HttpConnectionAuthHeader {
+  /**
+   * Header name; case-insensitive, never a server-owned header.
+   */
+  readonly name: string;
+  readonly scheme: "header";
+  /**
+   * The header value.
+   */
+  readonly value: SecretBearer;
+}
+
+/**
+ * HTTP methods supported by an HTTP reaction.
  */
 export type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
+
+/**
+ * A normalized HTTPS origin: `https://host[:port]`, default port elided.
+ *
+ * No path, query, fragment, or userinfo. Plain `http` is accepted only for a
+ * loopback host, matching the repository's local-fixture issuer rule; the
+ * SSRF screen still decides reachability per deployment.
+ */
+export type HttpsOrigin = string;
 
 /**
  * Hugging Face task identifier.
@@ -4718,6 +7399,106 @@ export interface HuggingfaceMeta2 {
 }
 
 /**
+ * How Wyrd authenticates to the provider token endpoint for human login.
+ */
+export type HumanClientAuth = "SecretBasic" | "SecretPost" | "Public";
+
+/**
+ * Lifecycle state of one tenant human connection.
+ */
+export type HumanConnectionState = "Candidate" | "Active" | "Inactive";
+
+/**
+ * Redacted projection of one tenant human connection.
+ *
+ * Never carries a client secret, its ciphertext, or sealing-key identifiers.
+ */
+export interface HumanConnectionView {
+  /**
+   * Exact redirect URI to register at the provider, derived from the
+   * deployment's configured public origin. `None` only when the deployment
+   * has no public origin configured, in which case staging and testing are
+   * refused.
+   */
+  readonly callback_url?: string | null;
+  /**
+   * Verified claim mapping (`subject`, optional `email` and `groups`).
+   */
+  readonly claim_mapping: ClaimMappingPayload;
+  /**
+   * Client-authentication method; the secret itself is never returned.
+   */
+  readonly client_auth: HumanClientAuth;
+  /**
+   * Wyrd's client id at the provider, also the ID-token audience.
+   */
+  readonly client_id: string;
+  /**
+   * Creation instant.
+   */
+  readonly created_at: string;
+  /**
+   * Provider group to tenant role names.
+   */
+  readonly group_role_map: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Stable connection id; kept as a tombstone after removal.
+   */
+  readonly id: string;
+  /**
+   * Provider issuer URL, pinned as the ID-token `iss`.
+   */
+  readonly issuer: string;
+  /**
+   * JWKS key-cache lifetime in seconds.
+   */
+  readonly jwks_ttl_secs: number;
+  /**
+   * Tenant-monotonic configuration revision.
+   */
+  readonly revision: number;
+  /**
+   * Lifecycle state.
+   */
+  readonly state: HumanConnectionState;
+  /**
+   * Owning tenant.
+   */
+  readonly tenant_id: DataTenantId;
+  /**
+   * Revision the last successful test proved, when one is current.
+   */
+  readonly tested_revision?: number | null;
+  /**
+   * Instant after which activation requires a fresh test.
+   */
+  readonly tested_until?: string | null;
+  /**
+   * Last mutation instant.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * `GET /v1/tenants/{tenantKey}/identity/oidc/connections` response.
+ */
+export interface HumanConnectionsResponse {
+  /**
+   * The connection human login trusts, if any.
+   */
+  readonly active?: HumanConnectionView | null;
+  /**
+   * Redirect URI to register at the provider, available before any
+   * connection exists. `None` when no public origin is configured.
+   */
+  readonly callback_url?: string | null;
+  /**
+   * The staged replacement, if any.
+   */
+  readonly candidate?: HumanConnectionView | null;
+}
+
+/**
  * Image format family accepted by DataCard image manifests.
  */
 export type ImageFormat = "Png" | "Jpeg" | "Webp" | "Mixed";
@@ -4741,9 +7522,110 @@ export interface ImageMeta {
 }
 
 /**
+ * An image selection; an empty one is the whole first page.
+ */
+export interface ImageSelection {
+  /**
+   * Pixel region of the source image; `null` is the whole image.
+   */
+  readonly crop?: Crop | null;
+  /**
+   * One-based page: a GIF's frame, a TIFF's image, or a PDF page,
+   * rendered; page 1 when absent, the only page of a PNG or JPEG.
+   */
+  readonly page?: number | null;
+}
+
+/**
  * Predicate operator for a column split.
  */
 export type Inequality = "Eq" | "Ne" | "Gt" | "Ge" | "Lt" | "Le" | "In";
+
+/**
+ * Budget on accepted logical Bifrost ingress in one UTC calendar period.
+ *
+ * Counts accepted Bifrost data once; standalone uploads, physical
+ * persistence, and compaction are excluded. Policy edits never reset the
+ * period's measured use.
+ */
+export interface IngressBudget {
+  /**
+   * Accepted bytes allowed per period.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+  /**
+   * Calendar period the bytes accrue over.
+   */
+  readonly period: AccountingPeriod;
+}
+
+/**
+ * Budget on accepted logical Bifrost ingress in one UTC calendar period.
+ *
+ * Counts accepted Bifrost data once; standalone uploads, physical
+ * persistence, and compaction are excluded. Policy edits never reset the
+ * period's measured use.
+ */
+export interface IngressBudgetInput {
+  /**
+   * Accepted bytes allowed per period.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion?: BudgetExhaustionAction;
+  /**
+   * Calendar period the bytes accrue over.
+   */
+  readonly period: AccountingPeriod;
+}
+
+/**
+ * Monthly Bifrost ingress pricing.
+ *
+ * Overage bytes are the month's accepted bytes above `included_bytes`.
+ */
+export interface IngressPricing {
+  /**
+   * Accepted bytes included each month; zero is valid.
+   */
+  readonly included_bytes: number;
+  /**
+   * Rate charged for overage bytes.
+   */
+  readonly overage: ByteRate;
+}
+
+/**
+ * Accepted ingress measured over one period.
+ */
+export interface IngressUsage {
+  /**
+   * Accepted logical bytes measured in the period.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * Inclusive period start.
+   */
+  readonly from: string;
+  /**
+   * When the measurement was taken.
+   */
+  readonly measured_at: string;
+  /**
+   * Whether the measurement may still grow.
+   */
+  readonly provisional: boolean;
+  /**
+   * Exclusive period end.
+   */
+  readonly to: string;
+}
 
 /**
  * A reference position that may carry an embedded child spec.
@@ -4771,50 +7653,12 @@ export interface InlineableRef_for_AgentSpecSibling {
  * the server rejects unresolved paths at the wire boundary. `Inline`
  * bodies are authored, not synthesized by the loader.
  */
-export type InlineableRef_for_OperatorSpec = CardRef | InlineableRef_for_OperatorSpecSibling | OperatorSpec | string;
-
-/**
- * A declaration-only reference to another submission in the same request.
- */
-export interface InlineableRef_for_OperatorSpecSibling {
-  /**
-   * Identity of the sibling submission; its version may be omitted.
-   */
-  readonly sibling: SiblingRef;
-}
-
-/**
- * A reference position that may carry an embedded child spec.
- *
- * Loaders rewrite `Path` values to `Sibling` values before submitting a request;
- * the server rejects unresolved paths at the wire boundary. `Inline`
- * bodies are authored, not synthesized by the loader.
- */
 export type InlineableRef_for_Prompt = CardRef | InlineableRef_for_PromptSibling | Prompt | string;
 
 /**
  * A declaration-only reference to another submission in the same request.
  */
 export interface InlineableRef_for_PromptSibling {
-  /**
-   * Identity of the sibling submission; its version may be omitted.
-   */
-  readonly sibling: SiblingRef;
-}
-
-/**
- * A reference position that may carry an embedded child spec.
- *
- * Loaders rewrite `Path` values to `Sibling` values before submitting a request;
- * the server rejects unresolved paths at the wire boundary. `Inline`
- * bodies are authored, not synthesized by the loader.
- */
-export type InlineableRef_for_TriggerSpec = CardRef | InlineableRef_for_TriggerSpecSibling | TriggerSpec | string;
-
-/**
- * A declaration-only reference to another submission in the same request.
- */
-export interface InlineableRef_for_TriggerSpecSibling {
   /**
    * Identity of the sibling submission; its version may be omitted.
    */
@@ -4915,6 +7759,14 @@ export interface InputWait {
 export type InspectionUnavailableReason = "definition_unavailable";
 
 /**
+ * What became of an invitation's most recent link when Wyrd tried to email it.
+ *
+ * `accepted` means the SMTP relay accepted the message, not that it reached
+ * an inbox.
+ */
+export type InvitationDelivery = "not_emailed" | "accepted" | "failed";
+
+/**
  * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` response.
  */
 export interface InvocationPage {
@@ -4941,6 +7793,43 @@ export interface InvocationPage {
 }
 
 /**
+ * One invoice line, rounded to the currency's smallest unit.
+ */
+export interface InvoiceLine {
+  /**
+   * Amount before tax.
+   */
+  readonly amount: Decimal;
+  /**
+   * Excess bytes charged, of all its plans together; absent on other lines.
+   */
+  readonly bytes?: number | null;
+  /**
+   * Start of the period it charges for.
+   */
+  readonly from: string;
+  /**
+   * What it charges for.
+   */
+  readonly kind: InvoiceLineKind;
+  /**
+   * Names of the plans it charges for, in the order they applied: several on
+   * an excess line when they share its rate, and none on a prior-period line,
+   * which is a difference in the whole period's total.
+   */
+  readonly plans: readonly string[];
+  /**
+   * Exclusive end of that period.
+   */
+  readonly to: string;
+}
+
+/**
+ * What one invoice line charges for.
+ */
+export type InvoiceLineKind = "renewal" | "excess" | "prior_period";
+
+/**
  * A newly issued credential for an existing principal.
  */
 export interface IssuedCredential {
@@ -4953,6 +7842,39 @@ export interface IssuedCredential {
    */
   readonly id: string;
 }
+
+/**
+ * A newly issued or resent invitation and its link, returned once.
+ */
+export interface IssuedUserInvitation {
+  /**
+   * Invitation metadata, including what became of emailing this link.
+   */
+  readonly invitation: UserInvitationView;
+  /**
+   * The tenant signup page with the one-time code in its fragment
+   * (`#invitation=<code>`), so the code reaches no server log or referrer.
+   * Anyone holding it can enroll once until it expires, is resent or is
+   * revoked; it is never recoverable.
+   */
+  readonly invitation_link: string;
+}
+
+/**
+ * Response of `POST /v1/tenants/{tenantKey}/principals/users/invitations`: one entry per
+ * recipient, in request order.
+ */
+export interface IssuedUserInvitations {
+  /**
+   * The issued invitations.
+   */
+  readonly invitations: readonly IssuedUserInvitation[];
+}
+
+/**
+ * Absolute OIDC issuer URL. Trailing slashes are normalized away.
+ */
+export type IssuerUrl = string;
 
 export type JsonPath = string;
 
@@ -4984,6 +7906,35 @@ export interface JsonlMeta {
  * Validated value for queryable Card and Run labels.
  */
 export type LabelValue = string;
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-deliveries/latest` body.
+ */
+export interface LatestDeliveriesRequest {
+  /**
+   * The destinations to read, 1 to 200.
+   */
+  readonly destination_ids: readonly DestinationId[];
+  /**
+   * Oldest outcome considered, inclusive.
+   */
+  readonly from: string;
+  /**
+   * Newest outcome considered, exclusive.
+   */
+  readonly to: string;
+}
+
+/**
+ * The newest readable outcome of each requested destination. A destination
+ * with none in the range, or none the caller may read, is absent.
+ */
+export interface LatestDeliveriesResponse {
+  /**
+   * At most one outcome per destination.
+   */
+  readonly deliveries: readonly DestinationDelivery[];
+}
 
 /**
  * A policy judging one selected question: a member of an [`AllTransform`].
@@ -5118,6 +8069,121 @@ export interface ListAssetAccessQuery {
 }
 
 /**
+ * Query parameters for card listing.
+ */
+export interface ListCardsRequest {
+  /**
+   * Opaque continuation cursor. A cursor continues only the order that
+   * issued it.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Optional metadata query encoded as its canonical query-language string.
+   */
+  readonly filter?: string | null;
+  /**
+   * Include prerelease versions.
+   */
+  readonly include_prerelease?: boolean;
+  /**
+   * Optional kind filter.
+   */
+  readonly kind?: CardKind | null;
+  /**
+   * Maximum result count.
+   */
+  readonly limit?: number | null;
+  /**
+   * Optional name filter.
+   */
+  readonly name?: CardName | null;
+  /**
+   * Page order; absent means [`CardListOrder::RegistrationAsc`].
+   */
+  readonly order?: CardListOrder | null;
+  /**
+   * Optional lifecycle filter.
+   */
+  readonly status?: CardLifecycleStatus | null;
+  /**
+   * Optional semver range filter.
+   */
+  readonly version_range?: string | null;
+}
+
+/**
+ * A page of card summaries.
+ */
+export interface ListCardsResponse {
+  /**
+   * Page items.
+   */
+  readonly items: readonly CardSummary[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor: string | null;
+}
+
+/**
+ * List the tenant's Repository Card families, and the reachable GitHub
+ * repositories no Card names.
+ */
+export interface ListRepositoriesRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Maximum rows, `1..=200`; 50 when omitted.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep rows whose family name or `owner/name` contains this text,
+   * ignoring case.
+   */
+  readonly query?: string | null;
+  /**
+   * Keep only rows the GitHub connection currently reaches.
+   */
+  readonly reachable?: boolean;
+  /**
+   * Keep only the row of this provider repository id.
+   */
+  readonly repository_id?: string | null;
+  /**
+   * Keep rows of this readiness group; `all` when omitted.
+   */
+  readonly show?: RepositoryShow | null;
+}
+
+/**
+ * One page of repositories: Card families by name, then undeclared
+ * repositories by `owner/name`.
+ */
+export interface ListRepositoriesResponse {
+  /**
+   * Page rows.
+   */
+  readonly items: readonly RepositoryEntry[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * Every row the `query`, `show`, `repository_id` and `reachable`
+   * filters keep, across all pages; the cursor does not change it.
+   */
+  readonly total: number;
+  /**
+   * Whether undeclared repositories are listed: only for a caller who may
+   * read the GitHub connection. When false, a repository without a row
+   * may still be reachable.
+   */
+  readonly undeclared_included: boolean;
+}
+
+/**
  * The username and password of a workspace's first local administrator.
  */
 export interface LocalCredentials {
@@ -5206,57 +8272,21 @@ export interface LocatorSlide {
 }
 
 /**
- * Log vendor connection. Discriminated by `vendor`.
+ * Platform-administrator login initiation response.
+ *
+ * The platform plane posts the provider's `code` and `state` back itself, so
+ * it receives the state here. Tenant human login never does: the browser
+ * carries it to the provider inside the authorization redirect.
  */
-export type LogConnection = LogConnectionLoki | LogConnectionElasticsearch | LogConnectionSplunk;
-
-/**
- * Elasticsearch / OpenSearch.
- */
-export interface LogConnectionElasticsearch {
+export interface LoginInitResponse {
   /**
-   * Credential reference.
+   * Authorization URL used as the redirect target.
    */
-  readonly auth?: SourceAuth;
+  readonly authorization_url: AbsoluteUrl;
   /**
-   * Query endpoint URL.
+   * Opaque login state echoed for SDK correlation.
    */
-  readonly endpoint: string;
-  /**
-   * Default index or data stream.
-   */
-  readonly index?: string | null;
-  readonly vendor: "elasticsearch";
-}
-
-/**
- * Grafana Loki.
- */
-export interface LogConnectionLoki {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  readonly vendor: "loki";
-}
-
-/**
- * Splunk.
- */
-export interface LogConnectionSplunk {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  readonly vendor: "splunk";
+  readonly state: string;
 }
 
 /**
@@ -5324,6 +8354,197 @@ export interface LoginMethodsResponse {
    * Shared providers usable to create a workspace, in display order.
    */
   readonly signup_providers: readonly SocialProvider[];
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/identity/login-policy` body: the desired policy and the
+ * revisions the administrator confirmed it against.
+ *
+ * Only a browser session created by a company sign-in through the current
+ * Active connection within the last five minutes may submit it.
+ */
+export interface LoginPolicyChange {
+  /**
+   * The Active connection the administrator read, `None` when the read
+   * showed none; a change without a current Active connection is always
+   * a conflict.
+   */
+  readonly expected_connection?: LoginPolicyConnection | null;
+  /**
+   * The policy revision the administrator read.
+   */
+  readonly expected_revision: number;
+  /**
+   * Require company SSO (`true`) or allow the other enabled methods again
+   * (`false`).
+   */
+  readonly require_company_sso: boolean;
+}
+
+/**
+ * A tenant connection revision a login-policy read observed or a change
+ * expects.
+ */
+export interface LoginPolicyConnection {
+  /**
+   * The Active company connection's id.
+   */
+  readonly id: string;
+  /**
+   * That connection's revision.
+   */
+  readonly revision: number;
+}
+
+/**
+ * `GET /v1/tenants/{tenantKey}/identity/login-policy` response: whether the tenant requires
+ * company SSO, and what enabling it would affect.
+ *
+ * Read by tenant administrators before they confirm a change. The warning
+ * is a count only; it names no User.
+ */
+export interface LoginPolicyView {
+  /**
+   * The current Active company connection, or `None` without one.
+   */
+  readonly connection?: LoginPolicyConnection | null;
+  /**
+   * The Active connection can sign people in now; enabling requires it.
+   */
+  readonly ready: boolean;
+  /**
+   * Company SSO is the tenant's only human sign-in method.
+   */
+  readonly require_company_sso: boolean;
+  /**
+   * The policy revision; `0` before the policy was ever changed. A change
+   * submits the revision it read.
+   */
+  readonly revision: number;
+  /**
+   * Active Users with no identity at the Active connection, who cannot
+   * sign in while company SSO is required. Disabled Users and Services
+   * are not counted.
+   */
+  readonly users_without_company_identity: number;
+}
+
+/**
+ * Deployment-wide login settings.
+ *
+ * Password starts enabled and public signup starts disabled.
+ */
+export interface LoginSettings {
+  /**
+   * Whether tenant-local username/password sign-in is available.
+   */
+  readonly password_enabled: boolean;
+  /**
+   * The optional human challenge browser workspace creation must pass;
+   * `null` requires none. Writing `null` or omitting it removes it.
+   */
+  readonly signup_challenge: SignupChallenge | null;
+  /**
+   * Whether a visitor may create a new workspace with an enabled provider.
+   */
+  readonly signup_enabled: boolean;
+  /**
+   * The most unretired signup-created workspaces one proven identity may
+   * own; failed and provisioning claims count until retired.
+   */
+  readonly signup_workspace_cap: number;
+}
+
+/**
+ * Deployment-wide login settings.
+ *
+ * Password starts enabled and public signup starts disabled.
+ */
+export interface LoginSettingsInput {
+  /**
+   * Whether tenant-local username/password sign-in is available.
+   */
+  readonly password_enabled: boolean;
+  /**
+   * The optional human challenge browser workspace creation must pass;
+   * `null` requires none. Writing `null` or omitting it removes it.
+   */
+  readonly signup_challenge?: SignupChallenge | null;
+  /**
+   * Whether a visitor may create a new workspace with an enabled provider.
+   */
+  readonly signup_enabled: boolean;
+  /**
+   * The most unretired signup-created workspaces one proven identity may
+   * own; failed and provisioning claims count until retired.
+   */
+  readonly signup_workspace_cap?: number;
+}
+
+/**
+ * The configured SMTP relay as management reads it, never its password.
+ */
+export interface MailRelayView {
+  /**
+   * Relay host name or address.
+   */
+  readonly host: string;
+  /**
+   * Whether a password is stored.
+   */
+  readonly password_set: boolean;
+  /**
+   * Relay TCP port.
+   */
+  readonly port: number;
+  /**
+   * Sender address.
+   */
+  readonly sender: string;
+  /**
+   * How the connection is secured.
+   */
+  readonly tls: SmtpTls;
+  /**
+   * Username, when the relay authenticates.
+   */
+  readonly username?: string | null;
+}
+
+/**
+ * Response of `GET`/`PUT /platform/mail`.
+ */
+export interface MailSettings {
+  /**
+   * The relay; `null` when Wyrd emails nothing and invitations are only
+   * copied.
+   */
+  readonly relay?: MailRelayView | null;
+}
+
+/**
+ * Body of `POST /platform/mail/test`.
+ */
+export interface MailTestRequest {
+  /**
+   * Address to send the test message to.
+   */
+  readonly recipient: string;
+}
+
+/**
+ * Response of `POST /platform/mail/test`. Acceptance means the relay took
+ * the message, not that it reached an inbox.
+ */
+export interface MailTestResponse {
+  /**
+   * Whether the relay accepted the message.
+   */
+  readonly accepted: boolean;
+  /**
+   * The relay or connection error when it did not.
+   */
+  readonly error?: string | null;
 }
 
 /**
@@ -5429,6 +8650,11 @@ export interface MediaSourceUrl {
 }
 
 /**
+ * Whose message a dispatch froze.
+ */
+export type MessageSource = "destination" | "binding";
+
+/**
  * Card metadata common to every kind.
  *
  * `version` and `bump` capture the author's declarative intent on the
@@ -5496,6 +8722,78 @@ export interface Metadata {
 }
 
 /**
+ * Request to read or continue several metric series at once.
+ *
+ * Every series reads in one order. A cursor is interchangeable with the
+ * single-series read of the same Run, metric, order and direction.
+ */
+export interface MetricHistoriesRequest {
+  /**
+   * Direction of the order; ascending when omitted.
+   */
+  readonly direction?: SortDirection | null;
+  /**
+   * Order of every series; accepted order when omitted.
+   */
+  readonly order?: MetricHistoryOrder | null;
+  /**
+   * One to twelve distinct Run and metric pairs.
+   */
+  readonly series: readonly MetricSeriesRequest[];
+}
+
+/**
+ * Pages of several metric series.
+ */
+export interface MetricHistoriesResponse {
+  /**
+   * One outcome per requested series, in request order.
+   */
+  readonly series: readonly MetricSeriesOutcome[];
+}
+
+/**
+ * What orders a metric history page; the direction applies to every key.
+ */
+export type MetricHistoryOrder = "recorded" | "step" | "observed_at";
+
+/**
+ * Query of a metric history read.
+ */
+export interface MetricHistoryQuery {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Direction of the order; ascending when omitted.
+   */
+  readonly direction?: SortDirection | null;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Observation the read observations precede, exclusive.
+   */
+  readonly observed_before?: string | null;
+  /**
+   * Earliest observation read, inclusive.
+   */
+  readonly observed_from?: string | null;
+  /**
+   * Page order; accepted order when omitted.
+   */
+  readonly order?: MetricHistoryOrder | null;
+}
+
+/**
+ * The registered fleet metric panels. Each names fixed server-owned queries
+ * over the series Wyrd already emits; no request supplies a query.
+ */
+export type MetricPanel = "fleet_replicas" | "fleet_requests" | "managed_memory" | "managed_memory_capacity" | "memory_pressure" | "memory_pools" | "memory_pool_peaks" | "process_memory" | "process_cpu" | "verification_work" | "verification_duration" | "verification_attempts" | "verification_failures" | "bifrost_requests" | "bifrost_requests_by_replica" | "bifrost_duration" | "bifrost_publication" | "bifrost_maintenance" | "bifrost_refusals" | "gateway_requests" | "gateway_requests_by_replica" | "gateway_duration" | "gateway_failures";
+
+/**
  * One recorded metric sample, as reads return it.
  *
  * A [`RunSummary`] carries the latest point of each series: the largest
@@ -5525,64 +8823,164 @@ export interface MetricPoint {
 }
 
 /**
- * Metrics vendor connection. Discriminated by `vendor`.
+ * One bounded page of a tracking read.
  */
-export type MetricsConnection = MetricsConnectionPrometheus | MetricsConnectionDatadog | MetricsConnectionCloudwatch;
-
-/**
- * AWS CloudWatch.
- */
-export interface MetricsConnectionCloudwatch {
+export interface MetricPointPage {
   /**
-   * Credential reference.
+   * The page's items, in the read's order.
    */
-  readonly auth?: SourceAuth;
+  readonly items: readonly MetricPoint[];
   /**
-   * Default metric namespace.
+   * Continuation of the same read; absent on the last page.
    */
-  readonly namespace?: string | null;
-  /**
-   * AWS region.
-   */
-  readonly region: string;
-  readonly vendor: "cloudwatch";
+  readonly next_cursor?: string | null;
 }
 
 /**
- * Datadog metrics.
+ * A condition on a Run's latest metric value.
+ *
+ * Without a context the predicate matches any series of the name. A Run
+ * without the metric satisfies no comparison, `ne` included.
  */
-export interface MetricsConnectionDatadog {
+export interface MetricPredicate {
   /**
-   * Required API read scopes, e.g. `metrics_read`.
+   * Metric name.
    */
-  readonly api_scopes?: readonly string[];
+  readonly name: string;
   /**
-   * Credential reference.
+   * Comparison to apply.
    */
-  readonly auth?: SourceAuth;
+  readonly op: Comparison;
   /**
-   * API site, e.g. `datadoghq.com` or `datadoghq.eu`.
+   * Finite value compared against.
    */
-  readonly site: string;
-  readonly vendor: "datadog";
+  readonly value: number;
 }
 
 /**
- * Prometheus / PromQL. Any PromQL-compatible backend (Grafana Mimir,
- * Grafana Cloud, Thanos, VictoriaMetrics) targets this variant via
- * `endpoint`.
+ * One series of a panel.
  */
-export interface MetricsConnectionPrometheus {
+export interface MetricSeries {
   /**
-   * Credential reference.
+   * The panel's closed dimensions and their bounded values; every other
+   * backend label is discarded.
    */
-  readonly auth?: SourceAuth;
+  readonly labels: Readonly<Record<string, string>>;
   /**
-   * Query endpoint URL.
+   * Samples at the actual step; a missing sample is absent, never zero.
    */
-  readonly endpoint: string;
-  readonly vendor: "prometheus";
+  readonly points: readonly PanelPoint[];
 }
+
+/**
+ * One series of a batched history read, or why it cannot be read; one
+ * refused series never fails the others.
+ */
+export type MetricSeriesOutcome = MetricSeriesOutcomePage | MetricSeriesOutcomeProblem;
+
+/**
+ * The series' next observations.
+ */
+export interface MetricSeriesOutcomePage {
+  readonly page: MetricSeriesPage;
+}
+
+/**
+ * The Run does not exist, or the cursor belongs to another series.
+ */
+export interface MetricSeriesOutcomeProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * Up to [`MAX_PAGE_LIMIT`] observations of one metric series.
+ */
+export interface MetricSeriesPage {
+  /**
+   * Continuation of this series; absent on its last page.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Observations in the requested order; empty for a metric the Run never
+   * recorded.
+   */
+  readonly points: readonly MetricPoint[];
+}
+
+/**
+ * One metric series of a batched history read.
+ */
+export interface MetricSeriesRequest {
+  /**
+   * Continuation a previous page of this series returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Metric name.
+   */
+  readonly name: string;
+  /**
+   * Run that recorded the series.
+   */
+  readonly run_id: RunId;
+}
+
+/**
+ * Unit of a panel's values.
+ */
+export type MetricUnit = "bytes" | "seconds" | "per_second" | "count" | "cores" | "up";
+
+/**
+ * `POST /platform/telemetry/metrics/query`: every panel a view shows, over
+ * one shared range and resolution, authorized and audited once.
+ */
+export interface MetricsQueryRequest {
+  /**
+   * Range start; defaults to one hour before `to`.
+   */
+  readonly from?: string | null;
+  /**
+   * The panel reads, 1 to [`METRICS_MAX_PANELS`], each panel and replica
+   * at most once; answers come back in this order.
+   */
+  readonly panels: readonly PanelRead[];
+  /**
+   * Requested resolution in seconds; the server raises it to fit.
+   */
+  readonly step_seconds?: number | null;
+  /**
+   * Range end; defaults to now.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * Answer of a metrics query: the served window and one answer per panel
+ * read, in request order.
+ */
+export interface MetricsQueryResponse {
+  /**
+   * Actual range start, aligned to the step.
+   */
+  readonly from: string;
+  /**
+   * One answer per panel read.
+   */
+  readonly panels: readonly PanelAnswer[];
+  /**
+   * Actual step, raised to fit the point bound.
+   */
+  readonly step_seconds: number;
+  /**
+   * Actual range end, aligned to the step.
+   */
+  readonly to: string;
+}
+
+/**
+ * Provider-native gateway model identifier: 1..=255 UTF-8 bytes without control characters.
+ */
+export type ModelId = string;
 
 /**
  * Framework interface tag for a Model spec.
@@ -5659,6 +9057,25 @@ export interface ModelInterfaceTorch {
 export interface ModelInterfaceXgboost {
   readonly kind: "Xgboost";
   readonly meta: XgboostMeta;
+}
+
+/**
+ * One exact model addressed through one named deployment.
+ *
+ * Typed surfaces carry the pair; the OpenAI-compatible `model` string is the
+ * canonical `<deployment>/<model>` address, split on the first `/` so a
+ * provider-native model identifier may itself contain slashes. The model
+ * half is sent upstream unchanged.
+ */
+export interface ModelRef {
+  /**
+   * Deployment that serves the call.
+   */
+  readonly deployment: ProviderDeploymentName;
+  /**
+   * Provider-native model identifier.
+   */
+  readonly model: ModelId;
 }
 
 /**
@@ -5774,7 +9191,11 @@ export interface NonSecretValueStr {
 }
 
 /**
- * Typed notification destinations.
+ * Typed notification target: a connection, non-secret routing, and message
+ * templates.
+ *
+ * A workspace destination stores one as its configuration; a dispatch freezes
+ * the effective one, with any binding message override applied.
  */
 export type NotifyChannel = NotifyChannelPagerDuty | NotifyChannelSlack;
 
@@ -5852,11 +9273,6 @@ export interface NumpyMeta {
    */
   readonly shape?: readonly number[];
 }
-
-/**
- * Object-store record format.
- */
-export type ObjectFormat = "parquet" | "jsonl" | "arrow_ipc" | "csv";
 
 /**
  * One discovered custom attribute key and all observed native OTel value types.
@@ -7360,7 +10776,95 @@ export interface ObserveTracesSummaryResponse {
 }
 
 /**
- * Operator execution limits.
+ * The content of one open.
+ */
+export type OpenedContent = OpenedContentImage | OpenedContentTable | OpenedContentText;
+
+/**
+ * The delivered image's dimensions; its pixels are the media.
+ */
+export interface OpenedContentImage {
+  readonly image: OpenedImage;
+}
+
+/**
+ * Ordered cells.
+ */
+export interface OpenedContentTable {
+  readonly table: OpenedTable;
+}
+
+/**
+ * Located text.
+ */
+export interface OpenedContentText {
+  readonly text: OpenedText;
+}
+
+/**
+ * The image delivered to the model.
+ */
+export interface OpenedImage {
+  /**
+   * Delivered height in pixels.
+   */
+  readonly height: number;
+  /**
+   * MIME type of the delivered media.
+   */
+  readonly mime_type: string;
+  /**
+   * The evidence reference a Verdict cites the selected page or crop by,
+   * issued when the source is an exact Artifact original; absent
+   * otherwise.
+   */
+  readonly reference?: string | null;
+  /**
+   * Delivered width in pixels.
+   */
+  readonly width: number;
+}
+
+/**
+ * Ordered cells of a bounded run of data rows.
+ */
+export interface OpenedTable {
+  /**
+   * Projected header names, in cell order.
+   */
+  readonly columns: readonly string[];
+  /**
+   * The rows read.
+   */
+  readonly rows: readonly TableRow[];
+}
+
+/**
+ * Located units of text, each whole.
+ */
+export interface OpenedText {
+  /**
+   * The units read, in source order.
+   */
+  readonly units: readonly TextUnit[];
+}
+
+/**
+ * One operation a reusable role grants, without an object selection.
+ */
+export interface Operation {
+  /**
+   * Action the operation performs.
+   */
+  readonly action: Action2;
+  /**
+   * Resource the operation acts on.
+   */
+  readonly resource: Resource;
+}
+
+/**
+ * HTTP reaction execution limits.
  */
 export interface OperatorBudget {
   /**
@@ -7374,10 +10878,152 @@ export interface OperatorBudget {
 }
 
 /**
+ * Durable identity of one tenant Operator connection.
+ *
+ * The server mints it on create; secret rotation, metadata updates,
+ * disable, and re-enable keep it, so destinations and HTTP reactions name the connection by its
+ * immutable name while management surfaces address it by this ID.
+ */
+export type OperatorConnectionId = string;
+
+/**
+ * The tenant's connections, or one page of them, redacted, ordered by
+ * provider then name.
+ */
+export interface OperatorConnectionPage {
+  /**
+   * Redacted connections.
+   */
+  readonly connections: readonly OperatorConnectionView[];
+  /**
+   * `after` for the next page; `null` when no further connection exists.
+   */
+  readonly next: OperatorConnectionId | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/operator-connections`: keyset paging in provider and
+ * name order. Without `limit` every connection is listed.
+ */
+export interface OperatorConnectionQuery {
+  /**
+   * Last `connection_id` of the previous page.
+   */
+  readonly after?: OperatorConnectionId | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * Whether a connection may be used by Operators.
+ */
+export type OperatorConnectionStatus = "active" | "disabled";
+
+/**
+ * Redacted connection read returned by every management surface.
+ */
+export type OperatorConnectionView = OperatorConnectionViewSlack | OperatorConnectionViewPagerDuty | OperatorConnectionViewHttp;
+
+/**
+ * HTTP authority.
+ */
+export interface OperatorConnectionViewHttp {
+  /**
+   * Scheme and custom header name.
+   */
+  readonly auth: HttpAuthScheme;
+  /**
+   * Connection identity.
+   */
+  readonly connection_id: OperatorConnectionId;
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Immutable name.
+   */
+  readonly name: ConnectionName;
+  /**
+   * The only origin the credential may be sent to.
+   */
+  readonly origin: HttpsOrigin;
+  readonly provider: "http";
+  /**
+   * Whether Operators may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+  /**
+   * Last update time.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * PagerDuty has no nonsecret configuration.
+ */
+export interface OperatorConnectionViewPagerDuty {
+  /**
+   * Connection identity.
+   */
+  readonly connection_id: OperatorConnectionId;
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Immutable name.
+   */
+  readonly name: ConnectionName;
+  readonly provider: "pager_duty";
+  /**
+   * Whether Operators may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+  /**
+   * Last update time.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * Slack authority.
+ */
+export interface OperatorConnectionViewSlack {
+  /**
+   * Connection identity.
+   */
+  readonly connection_id: OperatorConnectionId;
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Immutable name.
+   */
+  readonly name: ConnectionName;
+  readonly provider: "slack";
+  /**
+   * Whether Operators may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+  /**
+   * Last update time.
+   */
+  readonly updated_at: string;
+  /**
+   * Slack workspace ID.
+   */
+  readonly workspace_id: string;
+}
+
+/**
  * Durable identity of one Operator dispatch in `wyrd.operator_dispatches`.
  *
  * Settlement of a failed binding-created run mints one per distinct
- * configured Operator. Every delivery retry keeps it, so it is also the
+ * configured reaction. Every delivery retry keeps it, so it is also the
  * idempotency key an external destination may honor.
  */
 export type OperatorDispatchId = string;
@@ -7395,7 +11041,7 @@ export interface OperatorDispatchState {
    */
   readonly error?: VerificationError | null;
   /**
-   * The frozen Operator Card UID or inline-spec digest.
+   * The frozen reaction identity.
    */
   readonly operator: FrozenTarget;
   /**
@@ -7410,73 +11056,60 @@ export interface OperatorDispatchState {
 export type OperatorDispatchStatus = "pending" | "running" | "retrying" | "delivered" | "failed";
 
 /**
- * A server-owned side-effect template.
+ * The closed set of Operator connection providers.
  */
-export type OperatorSpec = OperatorSpecNotify | OperatorSpecHttp;
+export type OperatorProvider = "slack" | "pager_duty" | "http";
 
 /**
- * Perform an HTTP request.
+ * What a platform operator needs to change one tenant's limits: the
+ * operator's own rules at the effective revision, and every source's
+ * budgets beside the use they are measured against.
+ *
+ * Carries limits and byte totals only, never the tenant's files or evidence.
+ * `resources` is the exact body to edit and send back, so rules the operator
+ * does not touch are preserved.
  */
-export interface OperatorSpecHttp {
+export interface OperatorResourcesView {
   /**
-   * Credential authority; omitted for an unauthenticated request.
+   * Every source's budgets, those not in effect included.
    */
-  readonly auth?: HttpAuth | null;
+  readonly budgets: readonly ResourceBudgetStatus[];
   /**
-   * Optional structured JSON body; string values are templates.
+   * The unpaid renewal holding the workspace back, or the latest one it
+   * paid. At stage `review` the workspace waits for an operator; nothing is
+   * removed meanwhile.
    */
-  readonly body?: JsonValue;
+  readonly delinquency?: SubscriptionDelinquency | null;
   /**
-   * Optional execution limits.
+   * The tenant's display name.
    */
-  readonly budget?: OperatorBudget | null;
+  readonly display_name: string;
   /**
-   * Optional human-readable purpose.
+   * Instant the revision became effective.
    */
-  readonly description?: string | null;
+  readonly effective_from: string;
   /**
-   * Optional expected response status; any 2xx is accepted when omitted.
+   * The operator's rules, retention ceilings included.
    */
-  readonly expect_status?: number | null;
+  readonly resources: TenantResourcePolicyV1;
   /**
-   * Optional request headers; values are templates.
+   * Effective revision of the whole tenant policy; the expected revision
+   * of the next write.
    */
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly kind: "http";
+  readonly revision: TenantPolicyRevisionId;
   /**
-   * HTTP method.
+   * The hosted subscription's current cycle, as the workspace's
+   * administrators see it; absent without one.
    */
-  readonly method: HttpMethod;
+  readonly subscription?: SubscriptionTerm | null;
   /**
-   * Optional request timeout, clipped to [`MAX_ATTEMPT_SECONDS`].
+   * Tenant the rules apply to.
    */
-  readonly timeout_seconds?: number | null;
+  readonly tenant_id: DataTenantId;
   /**
-   * URL template; its origin is literal and `{{field}}` placeholders may
-   * appear only in the path and query. A template beginning with `/` is
-   * path-only and is sent to the origin stored on the `auth`
-   * connection, read at each attempt; it requires `auth`.
+   * Latest measured use, whether or not a budget covers it.
    */
-  readonly url: string;
-}
-
-/**
- * Send a typed notification.
- */
-export interface OperatorSpecNotify {
-  /**
-   * Optional execution limits.
-   */
-  readonly budget?: OperatorBudget | null;
-  /**
-   * Notification destination and payload.
-   */
-  readonly channel: NotifyChannel;
-  /**
-   * Optional human-readable purpose.
-   */
-  readonly description?: string | null;
-  readonly kind: "notify";
+  readonly usage: ResourceUsage;
 }
 
 /**
@@ -7532,6 +11165,31 @@ export interface OutcomeDetails {
 }
 
 /**
+ * The pending first-administrator invitation of a reserved tenant, without
+ * its link.
+ */
+export interface OwnerInvitationView {
+  /**
+   * When its current link was issued.
+   */
+  readonly created_at: string;
+  /**
+   * What became of emailing its current link.
+   */
+  readonly delivery: InvitationDelivery;
+  /**
+   * When its current link stops working. An expired invitation can still be
+   * replaced.
+   */
+  readonly expires_at: string;
+  /**
+   * The email address it is for. It names whom the operator invited and
+   * proves nothing about who accepts.
+   */
+  readonly recipient: string;
+}
+
+/**
  * PagerDuty Events API v2 severities.
  */
 export type PagerDutySeverity = "critical" | "error" | "warning" | "info";
@@ -7548,6 +11206,24 @@ export interface PandasMeta {
    * Installed pandas version inferred by the Python boundary.
    */
   readonly framework_version: string;
+}
+
+/**
+ * One panel read's answer: its series, or the problem that kept them.
+ */
+export interface PanelAnswer {
+  /**
+   * The series, or the safe problem in their place.
+   */
+  readonly outcome: PanelOutcome;
+  /**
+   * The panel answered.
+   */
+  readonly panel: MetricPanel;
+  /**
+   * The replica the panel was read for, when only one.
+   */
+  readonly replica?: string | null;
 }
 
 /**
@@ -7618,6 +11294,81 @@ export interface PanelLayout {
    * Row.
    */
   readonly y: number;
+}
+
+/**
+ * A panel read's series, or why the backend gave none; one failed panel
+ * never fails the others.
+ */
+export type PanelOutcome = PanelOutcomeSeries | PanelOutcomeProblem;
+
+/**
+ * `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` for this panel: the
+ * backend was busy, slow, failing or out of bounds.
+ */
+export interface PanelOutcomeProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * The panel's closed series.
+ */
+export interface PanelOutcomeSeries {
+  readonly series: PanelSeries;
+}
+
+/**
+ * One sample of a series.
+ */
+export interface PanelPoint {
+  /**
+   * Sample time in unix seconds.
+   */
+  readonly t: number;
+  /**
+   * Sample value.
+   */
+  readonly v: number;
+}
+
+/**
+ * One registered panel, over every replica or only one.
+ */
+export interface PanelRead {
+  /**
+   * The panel.
+   */
+  readonly panel: MetricPanel;
+  /**
+   * Only this server-generated replica.
+   */
+  readonly replica?: string | null;
+}
+
+/**
+ * One panel's closed series over the response's window.
+ */
+export interface PanelSeries {
+  /**
+   * Whether the data is current.
+   */
+  readonly freshness: Freshness;
+  /**
+   * Latest sample time across the series, when any.
+   */
+  readonly latest_sample?: string | null;
+  /**
+   * The series.
+   */
+  readonly series: readonly MetricSeries[];
+  /**
+   * Whether series beyond the bound were omitted.
+   */
+  readonly truncated: boolean;
+  /**
+   * Unit of every value.
+   */
+  readonly unit: MetricUnit;
 }
 
 /**
@@ -7984,6 +11735,70 @@ export interface PasswordSignupRequest {
 }
 
 /**
+ * One subscription change reserved but not yet confirmed.
+ *
+ * Only the administrator who started it continues it, by sending these values
+ * back as a [`ChangeSubscriptionRequest`].
+ */
+export interface PendingSubscription {
+  /**
+   * Whether the caller started it and so can continue to its payment.
+   */
+  readonly can_continue: boolean;
+  /**
+   * Catalog revision they were quoted at.
+   */
+  readonly catalog_revision: string;
+  /**
+   * When the operation was reserved.
+   */
+  readonly created_at: string;
+  /**
+   * Policy revision they were quoted at.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * The reserved operation.
+   */
+  readonly operation_id: SubscriptionOperationId;
+  /**
+   * The pinned terms.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * The pinned price and grant.
+   */
+  readonly quote: SubscriptionQuote;
+  /**
+   * Request that reserved it.
+   */
+  readonly request_id: string;
+}
+
+/**
+ * One operation/object authorization triple.
+ *
+ * Wyrd RBAC is `(resource, action, scope)`: the first two axes name the
+ * operation and the third names the objects it reaches. Scope is required, so
+ * a grant that targets no particular object states [`PermissionScope::All`]
+ * explicitly rather than leaving the object axis unsaid.
+ */
+export interface Permission {
+  /**
+   * Action allowed on the resource.
+   */
+  readonly action: Action2;
+  /**
+   * Resource the permission applies to.
+   */
+  readonly resource: Resource;
+  /**
+   * Objects of that resource the permission reaches.
+   */
+  readonly scope: PermissionScope;
+}
+
+/**
  * The complete shared permission catalog returned by
  * `GET /v1/access/permissions`.
  */
@@ -8028,9 +11843,75 @@ export interface PermissionCatalogEntry {
 }
 
 /**
+ * Objects one permission grant reaches.
+ *
+ * Domain-tagged rather than a shared string object language: a future Wyrd
+ * domain that needs object scope adds its own typed variant instead of
+ * overloading someone else's identity spelling.
+ */
+export type PermissionScope = "all" | PermissionScopeBifrost | PermissionScopeGateway | PermissionScopeCard | PermissionScopeDestination | PermissionScopeConnection | PermissionScopeGithubConnection | PermissionScopeTool | PermissionScopeAnalytics;
+
+/**
+ * One saved analytics asset, every revision of it.
+ */
+export interface PermissionScopeAnalytics {
+  readonly analytics: AnalyticsAssetId;
+}
+
+/**
+ * One Bifrost schema or table.
+ */
+export interface PermissionScopeBifrost {
+  readonly bifrost: BifrostPermissionScope;
+}
+
+/**
+ * One Card family, or one exact version of it.
+ */
+export interface PermissionScopeCard {
+  readonly card: CardPermissionScope;
+}
+
+/**
+ * One credential-bearing delivery connection, by its stable ID.
+ */
+export interface PermissionScopeConnection {
+  readonly connection: OperatorConnectionId;
+}
+
+/**
+ * One workspace notification destination, by its stable ID.
+ */
+export interface PermissionScopeDestination {
+  readonly destination: DestinationId;
+}
+
+/**
+ * One gateway deployment or exact deployment/model pair.
+ */
+export interface PermissionScopeGateway {
+  readonly gateway: GatewayAccess;
+}
+
+/**
+ * The tenant's GitHub connection, by its stable connection id.
+ */
+export interface PermissionScopeGithubConnection {
+  readonly github_connection: GithubConnectionId;
+}
+
+/**
  * Kind of object scope a catalog operation accepts.
  */
-export type PermissionScopeKind = "all" | "card" | "verifier_card" | "service_card" | "bifrost" | "gateway" | "tool" | "analytics" | "github_connection";
+export type PermissionScopeKind = "all" | "card" | "verifier_card" | "service_card" | "bifrost" | "gateway" | "tool" | "analytics" | "destination" | "connection" | "github_connection";
+
+/**
+ * One exact Agent tool, never a prefix or path: a built-in, or an
+ * external tool by its exact `Mcp` Card UID and upstream name.
+ */
+export interface PermissionScopeTool {
+  readonly tool: ToolId;
+}
 
 /**
  * The authoritative physical layout of one Bifrost table.
@@ -8077,6 +11958,216 @@ export interface PhysicalLayoutWire {
 }
 
 /**
+ * How a platform browser session was created.
+ */
+export type PlatformBrowserMethod = "password" | "oidc";
+
+/**
+ * Safe metadata of the platform browser session a request presents. It
+ * carries no session identifier, API token, bootstrap key or provider token.
+ */
+export interface PlatformBrowserSessionView {
+  /**
+   * The absolute deadline; activity never extends it.
+   */
+  readonly expires_at: string;
+  /**
+   * The idle deadline after this request's activity.
+   */
+  readonly idle_expires_at: string;
+  /**
+   * How the session was created.
+   */
+  readonly method: PlatformBrowserMethod;
+  /**
+   * Its operator-facing name.
+   */
+  readonly name: string;
+  /**
+   * The signed-in platform principal.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Whether the session holds fresh human proof, which destructive
+   * platform operations require.
+   */
+  readonly recent: boolean;
+}
+
+/**
+ * Complete a platform federated login.
+ */
+export interface PlatformCallbackRequest {
+  /**
+   * Authorization code returned by the provider.
+   */
+  readonly code: string;
+  /**
+   * RFC 9207 authorization-response issuer identifier, when the provider
+   * sends one. It must equal the login's recorded issuer exactly, and is
+   * required when the provider's discovery advertises
+   * `authorization_response_iss_parameter_supported`.
+   */
+  readonly iss?: string | null;
+  /**
+   * Opaque state key issued when the login began.
+   */
+  readonly state: string;
+}
+
+/**
+ * Response of `GET /platform/overview`: the deployment at a glance, without
+ * any directory rows.
+ */
+export interface PlatformOverview {
+  /**
+   * Live tenants whose status is `active`.
+   */
+  readonly active_workspaces: number;
+  /**
+   * The deployment login settings.
+   */
+  readonly login_settings: LoginSettings;
+  /**
+   * Whether an application-mail relay is configured.
+   */
+  readonly mail_relay_configured: boolean;
+  /**
+   * Shared sign-in providers currently enabled.
+   */
+  readonly providers_enabled: number;
+  /**
+   * Shared sign-in providers the deployment offers.
+   */
+  readonly providers_total: number;
+}
+
+/**
+ * Body of `POST /platform/browser/password/login`: sign a platform `user` in
+ * to the platform console with its platform-user password.
+ */
+export interface PlatformPasswordLoginRequest {
+  /**
+   * The platform-user password.
+   */
+  readonly password: string;
+  /**
+   * The platform principal's operator-facing name.
+   */
+  readonly username: string;
+}
+
+/**
+ * Body of `POST /platform/browser/password/reauth`: prove the signed-in
+ * platform `user`'s password again before a destructive operation.
+ */
+export interface PlatformPasswordReauthRequest {
+  /**
+   * The signed-in platform user's password.
+   */
+  readonly password: string;
+}
+
+/**
+ * Every platform principal, including the ones no longer permitted to act.
+ */
+export interface PlatformPrincipalListResponse {
+  /**
+   * `after` for the next page; `null` when no further principal exists.
+   */
+  readonly next: PrincipalId | null;
+  /**
+   * Principals, newest first.
+   */
+  readonly principals: readonly PlatformPrincipalSummary[];
+}
+
+/**
+ * Query of `GET /platform/admins`: keyset paging, newest first. Without
+ * `limit` every principal is listed.
+ */
+export interface PlatformPrincipalQuery {
+  /**
+   * Last `principal_id` of the previous page.
+   */
+  readonly after?: PrincipalId | null;
+  /**
+   * `false` leaves deleted principals out; omitted or `true` lists them.
+   */
+  readonly include_deleted?: boolean | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep principals whose name or matching claim contains this text,
+   * ignoring case. At most 128 characters.
+   */
+  readonly q?: string | null;
+  /**
+   * Keep principals in this lifecycle state.
+   */
+  readonly status?: PlatformPrincipalStatusFilter | null;
+}
+
+/**
+ * The lifecycle states the administrator directory can be filtered by.
+ */
+export type PlatformPrincipalStatusFilter = "active" | "suspended";
+
+/**
+ * One platform principal as an operator sees it.
+ */
+export interface PlatformPrincipalSummary {
+  /**
+   * Whether this administrator can sign in with a platform-user password.
+   */
+  readonly has_password: boolean;
+  /**
+   * Claim a human administrator was registered against.
+   */
+  readonly match_claim?: string | null;
+  /**
+   * Operator-facing name.
+   */
+  readonly name: string;
+  /**
+   * Durable principal id.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Principal kind: `global_admin` for the deployment root, `user` for a
+   * human administrator.
+   */
+  readonly principal_kind: string;
+  /**
+   * Lifecycle status: `active`, `suspended`, or `deleted`.
+   */
+  readonly status: string;
+  /**
+   * Subject pinned at first login, once one has happened. `None` means this
+   * administrator has never signed in.
+   */
+  readonly subject?: string | null;
+}
+
+/**
+ * Response of `GET /platform/browser/methods`: the sign-in methods the
+ * signed-out platform entry may offer. Hiding a method enforces nothing;
+ * each sign-in path still decides.
+ */
+export interface PlatformSignInMethods {
+  /**
+   * Whether a platform OIDC connection exists, so OIDC sign-in can begin.
+   */
+  readonly oidc: boolean;
+  /**
+   * Whether platform-user password sign-in is available.
+   */
+  readonly password: boolean;
+}
+
+/**
  * Polars interface metadata.
  */
 export interface PolarsMeta {
@@ -8088,50 +12179,6 @@ export interface PolarsMeta {
    * Installed polars version inferred by the Python boundary.
    */
   readonly framework_version: string;
-}
-
-/**
- * One policy rule.
- */
-export interface PolicyRule {
-  /**
-   * Action such as `allow`, `warn`, `block`, or `approval_required`.
-   */
-  readonly action: string;
-  /**
-   * Rule expression.
-   */
-  readonly expression: string;
-  /**
-   * Rule metadata.
-   */
-  readonly metadata?: Readonly<Record<string, NonSecretValue>>;
-  /**
-   * Rule name.
-   */
-  readonly name: string;
-}
-
-/**
- * Declarative policy rule set.
- */
-export interface PolicySpec {
-  /**
-   * Policy description.
-   */
-  readonly description?: string | null;
-  /**
-   * Free-form details.
-   */
-  readonly details?: Readonly<Record<string, NonSecretValue>>;
-  /**
-   * Enforcement mode.
-   */
-  readonly enforcement?: string | null;
-  /**
-   * Policy rules.
-   */
-  readonly rules?: readonly PolicyRule[];
 }
 
 /**
@@ -8206,6 +12253,73 @@ export interface PortableSettings {
 }
 
 /**
+ * Delivered image bytes of one preview.
+ */
+export interface PreviewMedia {
+  /**
+   * Standard base64 of the image bytes.
+   */
+  readonly data: string;
+  /**
+   * MIME type of `data`.
+   */
+  readonly mime_type: string;
+}
+
+/**
+ * One assignable principal as a choice list shows it.
+ */
+export interface PrincipalChoice {
+  /**
+   * Whether the principal is a User or a Service account.
+   */
+  readonly kind: PrincipalKindTag;
+  /**
+   * Display name, else account name, else email, else the id.
+   */
+  readonly label: string;
+  /**
+   * Principal id.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
+ * Response of `GET /v1/tenants/{tenantKey}/principals/choices`.
+ */
+export interface PrincipalChoicePage {
+  /**
+   * Choices ordered by id.
+   */
+  readonly choices: readonly PrincipalChoice[];
+  /**
+   * Cursor for the next page, present only when one may exist.
+   */
+  readonly next: PrincipalId | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/principals/choices`: keyset paging, or exactly the
+ * listed ids.
+ */
+export interface PrincipalChoiceQuery {
+  /**
+   * Last `principal_id` of the previous page.
+   */
+  readonly after?: PrincipalId | null;
+  /**
+   * Comma-separated principal ids to resolve, at most 200; when present
+   * the page holds exactly those that are assignable and `after` is
+   * ignored.
+   */
+  readonly ids?: string | null;
+  /**
+   * Page size between 1 and 200; default 200.
+   */
+  readonly limit?: number | null;
+}
+
+/**
  * Stable principal id on auth wire contracts.
  */
 export type PrincipalId = string;
@@ -8219,6 +12333,123 @@ export type PrincipalId = string;
  * `principal_kind` columns.
  */
 export type PrincipalKindTag = "global_admin" | "tenant_admin" | "user" | "service" | "system";
+
+/**
+ * Response of `GET /v1/tenants/{tenantKey}/principals`.
+ */
+export interface PrincipalPage {
+  /**
+   * Status counts for the query's filters, independent of `limit` and
+   * `after`.
+   */
+  readonly counts: PrincipalStatusCounts;
+  /**
+   * Cursor for the next page, present only when one may exist.
+   */
+  readonly next: PrincipalId | null;
+  /**
+   * Principals ordered by id, which is UUIDv7 and therefore creation order.
+   */
+  readonly principals: readonly PrincipalSummary[];
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/principals`: exact-match filters and keyset paging.
+ */
+export interface PrincipalQuery {
+  /**
+   * Last `principal_id` of the previous page.
+   */
+  readonly after?: PrincipalId | null;
+  /**
+   * Exact email; matches users only.
+   */
+  readonly email?: string | null;
+  /**
+   * `user` or `service`; omitted lists both.
+   */
+  readonly kind?: PrincipalKindTag | null;
+  /**
+   * Page size between 1 and 200; default 100.
+   */
+  readonly limit?: number | null;
+  /**
+   * Exact account name: a Service's name or a local User's username.
+   */
+  readonly name?: string | null;
+  /**
+   * Role name: principals holding it at any scope, directly or through a
+   * Group.
+   */
+  readonly role?: string | null;
+}
+
+/**
+ * Lifecycle status of an assignable principal. Deleted principals are never
+ * listed.
+ */
+export type PrincipalStatus = "active" | "suspended";
+
+/**
+ * How many principals matching a `GET /v1/tenants/{tenantKey}/principals` query are in each
+ * status, across every page.
+ */
+export interface PrincipalStatusCounts {
+  /**
+   * Active principals.
+   */
+  readonly active: number;
+  /**
+   * Suspended principals.
+   */
+  readonly suspended: number;
+}
+
+/**
+ * One assignable principal in a `GET /v1/tenants/{tenantKey}/principals` page.
+ */
+export interface PrincipalSummary {
+  /**
+   * How a User signs in; `null` for a Service.
+   */
+  readonly authentication: AccountAuthentication | null;
+  /**
+   * A User's provider-sourced display name; `null` for a Service or a
+   * password User. Label a person by display name, else name, else email.
+   */
+  readonly display_name: string | null;
+  /**
+   * Email, for users.
+   */
+  readonly email: string | null;
+  /**
+   * `user` or `service`.
+   */
+  readonly kind: PrincipalKindTag;
+  /**
+   * Account name: a Service's name, or a local User's username; `null`
+   * for an SSO-only User.
+   */
+  readonly name: string | null;
+  /**
+   * Durable principal id.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * The distinct Roles the account holds, each at its scope, directly or
+   * through a Group; ordered by role.
+   */
+  readonly roles: readonly ScopedRoleAssignment[];
+  /**
+   * Lifecycle status.
+   */
+  readonly status: PrincipalStatus;
+  /**
+   * The account's workload restriction: explicit for a Service, null for a
+   * User.
+   */
+  readonly workload_restriction: WorkloadRestriction | null;
+}
 
 /**
  * The producer invocation attempt that accepted a publication.
@@ -8373,11 +12604,370 @@ export interface ProofStatusResponse {
 }
 
 /**
+ * Upstream protocol family a deployment speaks.
+ *
+ * The built-in variants use Skald's typed provider protocols and authenticate
+ * with a credential of their reserved provider identity. `OpenAiCompatible`
+ * uses the standard OpenAI routes under `base_url` with a credential of any
+ * non-reserved provider identity.
+ */
+export type ProviderAdapter = "openai" | "anthropic" | "gemini" | ProviderAdapterVertex | "jev" | ProviderAdapterOpenaiCompatible;
+
+/**
+ * Standard OpenAI-compatible routes under a tenant base URL.
+ */
+export interface ProviderAdapterOpenaiCompatible {
+  readonly openai_compatible: ProviderAdapterOpenaiCompatibleOpenaiCompatible;
+}
+
+export interface ProviderAdapterOpenaiCompatibleOpenaiCompatible {
+  /**
+   * Absolute base URL whose standard OpenAI routes the deployment uses.
+   */
+  readonly base_url: AbsoluteUrl;
+}
+
+/**
+ * Google Vertex GenerateContent protocol.
+ */
+export interface ProviderAdapterVertex {
+  readonly vertex: ProviderAdapterVertexVertex;
+}
+
+export interface ProviderAdapterVertexVertex {
+  /**
+   * Google Cloud location, such as `us-central1`.
+   */
+  readonly location: VertexLocation;
+  /**
+   * Google Cloud project identifier.
+   */
+  readonly project: VertexLocation;
+}
+
+/**
+ * Authentication the gateway presents to an upstream provider.
+ *
+ * Unrelated to the caller's Wyrd access token, which is never forwarded. The
+ * header value is built from the referenced tenant credential at call time.
+ */
+export type ProviderAuth = "none" | ProviderAuthBearer | ProviderAuthApiKeyHeader;
+
+/**
+ * A named API-key header carrying the credential.
+ */
+export interface ProviderAuthApiKeyHeader {
+  readonly api_key_header: ProviderAuthApiKeyHeaderApiKeyHeader;
+}
+
+export interface ProviderAuthApiKeyHeaderApiKeyHeader {
+  /**
+   * Tenant credential supplying the header value.
+   */
+  readonly credential: ProviderCredentialName;
+  /**
+   * Validated non-reserved HTTP field name.
+   */
+  readonly header: ProviderAuthHeader;
+}
+
+/**
+ * `Authorization: Bearer <credential>`.
+ */
+export interface ProviderAuthBearer {
+  readonly bearer: ProviderAuthBearerBearer;
+}
+
+export interface ProviderAuthBearerBearer {
+  /**
+   * Tenant credential supplying the bearer value.
+   */
+  readonly credential: ProviderCredentialName;
+}
+
+/**
+ * HTTP field name for an upstream API-key header.
+ *
+ * Stored lowercase. Authorization, proxy, host, forwarding, connection,
+ * framing, cookie, and Wyrd-owned headers are rejected so a tenant cannot
+ * forward or forge security-sensitive upstream headers.
+ */
+export type ProviderAuthHeader = string;
+
+/**
+ * `GET /admin/gateway/views/credentials`.
+ */
+export interface ProviderCredentialInventory {
+  /**
+   * One page of credentials, ordered by name.
+   */
+  readonly credentials: readonly ProviderCredentialUse[];
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
+ * Tenant-unique gateway provider credential name.
+ */
+export type ProviderCredentialName = string;
+
+/**
+ * Redacted credential source.
+ *
+ * Discloses no plaintext, ciphertext, digest, fingerprint, prefix, or suffix.
+ */
+export type ProviderCredentialSourceView = ProviderCredentialSourceViewEnvironment | ProviderCredentialSourceViewExternalSecret | "managed_secret";
+
+/**
+ * Operator-configured binding.
+ */
+export interface ProviderCredentialSourceViewEnvironment {
+  readonly environment: ProviderCredentialSourceViewEnvironmentEnvironment;
+}
+
+export interface ProviderCredentialSourceViewEnvironmentEnvironment {
+  /**
+   * Binding name.
+   */
+  readonly binding: CredentialBindingName;
+}
+
+/**
+ * External secret backend reference.
+ */
+export interface ProviderCredentialSourceViewExternalSecret {
+  readonly external_secret: ProviderCredentialSourceViewExternalSecretExternalSecret;
+}
+
+export interface ProviderCredentialSourceViewExternalSecretExternalSecret {
+  /**
+   * Configured backend identity.
+   */
+  readonly backend: SecretBackendName;
+  /**
+   * Opaque backend reference.
+   */
+  readonly reference: ExternalSecretReference;
+}
+
+/**
+ * Lifecycle state of a provider credential.
+ */
+export type ProviderCredentialState = "active" | "revoked";
+
+/**
+ * A credential with the deployments that name it.
+ */
+export interface ProviderCredentialUse {
+  /**
+   * The redacted credential.
+   */
+  readonly credential: ProviderCredentialView;
+  /**
+   * Deployments naming it, ordered by name.
+   */
+  readonly deployments: readonly ProviderDeploymentName[];
+}
+
+/**
+ * Redacted read view of one provider credential.
+ */
+export interface ProviderCredentialView {
+  /**
+   * First creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Tenant-unique credential name.
+   */
+  readonly name: ProviderCredentialName;
+  /**
+   * Provider the credential authenticates to.
+   */
+  readonly provider: ProviderId;
+  /**
+   * Revocation time, if revoked.
+   */
+  readonly revoked_at: string | null;
+  /**
+   * Last active replacement time, if ever rotated.
+   */
+  readonly rotated_at: string | null;
+  /**
+   * Redacted source.
+   */
+  readonly source: ProviderCredentialSourceView;
+  /**
+   * Lifecycle state.
+   */
+  readonly state: ProviderCredentialState;
+  /**
+   * Last mutation time.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}` body.
+ */
+export interface ProviderCredentialWrite {
+  /**
+   * Tenant-unique credential name; must match the path name.
+   */
+  readonly name: ProviderCredentialName;
+  /**
+   * Provider the credential authenticates to.
+   */
+  readonly provider: ProviderId;
+  /**
+   * Credential source.
+   */
+  readonly source: ProviderCredentialWriteSource;
+}
+
+/**
+ * Where a provider credential's value comes from, as written by an admin.
+ *
+ * `Environment` and `ExternalSecret` name operator-owned authority the server
+ * resolves at runtime. `ManagedSecret` is the one source carrying a value:
+ * it is write-only, crosses the bounded administration ingress once, and is
+ * encrypted through the deployment's `[kms]` stored-secret owner, bound to
+ * its tenant, name, and provider, before persistence.
+ */
+export type ProviderCredentialWriteSource = ProviderCredentialWriteSourceEnvironment | ProviderCredentialWriteSourceExternalSecret | ProviderCredentialWriteSourceManagedSecret;
+
+/**
+ * Operator-configured environment variable or mounted-file binding.
+ */
+export interface ProviderCredentialWriteSourceEnvironment {
+  readonly environment: ProviderCredentialWriteSourceEnvironmentEnvironment;
+}
+
+export interface ProviderCredentialWriteSourceEnvironmentEnvironment {
+  /**
+   * Binding name the operator configured on the server.
+   */
+  readonly binding: CredentialBindingName;
+}
+
+/**
+ * Reference resolved from an operator-configured secret backend.
+ */
+export interface ProviderCredentialWriteSourceExternalSecret {
+  readonly external_secret: ProviderCredentialWriteSourceExternalSecretExternalSecret;
+}
+
+export interface ProviderCredentialWriteSourceExternalSecretExternalSecret {
+  /**
+   * Configured backend identity.
+   */
+  readonly backend: SecretBackendName;
+  /**
+   * Opaque backend reference.
+   */
+  readonly reference: ExternalSecretReference;
+}
+
+/**
+ * Provider key the tenant administrator submits for Wyrd to protect.
+ *
+ * Write-only: the redacted view is the unit
+ * [`ProviderCredentialSourceView::ManagedSecret`], so no read, listing,
+ * error, log, or audit record can disclose the value.
+ */
+export interface ProviderCredentialWriteSourceManagedSecret {
+  readonly managed_secret: ProviderCredentialWriteSourceManagedSecretManagedSecret;
+}
+
+export interface ProviderCredentialWriteSourceManagedSecretManagedSecret {
+  /**
+   * Submitted provider key, redacted in `Debug` and write-only in every
+   * generated schema.
+   */
+  readonly secret: SecretBearer;
+}
+
+/**
+ * One named tenant inference target.
+ *
+ * Callers address it as `<name>/<model>`; the name selects exactly this
+ * adapter and credential binding. The same shape is the `PUT` body and the
+ * redacted read view because it carries no secret material.
+ */
+export interface ProviderDeployment {
+  /**
+   * Who may invoke the deployment.
+   */
+  readonly access: DeploymentAccess;
+  /**
+   * Upstream protocol family.
+   */
+  readonly adapter: ProviderAdapter;
+  /**
+   * Upstream authentication.
+   */
+  readonly auth: ProviderAuth;
+  /**
+   * Operations narrowing what the adapter serves; absent permits every
+   * adapter-supported operation. Never inferred by probing.
+   */
+  readonly capabilities?: readonly GatewayOperation[] | null;
+  /**
+   * Models callers may address; absent applies no Wyrd allowlist, which
+   * promises neither upstream entitlement nor model existence.
+   */
+  readonly models?: readonly ModelId[] | null;
+  /**
+   * Tenant-unique deployment name, the first segment of every address.
+   */
+  readonly name: ProviderDeploymentName;
+}
+
+/**
  * Tenant-unique gateway provider deployment name.
  */
 export type ProviderDeploymentName = string;
 
+/**
+ * Tenant-visible gateway provider identifier using the canonical Wyrd name grammar.
+ */
+export type ProviderId = string;
+
 export type ProviderName = string;
+
+/**
+ * The tenant that was provisioned.
+ */
+export interface ProvisionedTenant {
+  /**
+   * Human-readable tenant name.
+   */
+  readonly display_name: string;
+  /**
+   * Server-assigned tenant isolation key.
+   */
+  readonly id: DataTenantId;
+  /**
+   * The invitation a reserved tenant is waiting on: its first administrator
+   * activates it by accepting. Absent for every other tenant.
+   */
+  readonly owner_invitation?: OwnerInvitationView | null;
+  /**
+   * Whether this is the deployment's own system tenant, which can never be
+   * suspended.
+   */
+  readonly protected: boolean;
+  /**
+   * URL-safe tenant identifier.
+   */
+  readonly slug: TenantSlug;
+  /**
+   * Lifecycle state. `active` once the tenant is usable.
+   */
+  readonly status: string;
+}
 
 /**
  * PSI numeric binning strategy.
@@ -8674,6 +13264,189 @@ export interface PullRequestRef {
 }
 
 /**
+ * One review as admission froze it. A later rename or edit of the pull
+ * request never changes it.
+ */
+export interface PullRequestReview {
+  /**
+   * What admitted the review: the delivered pull request action, or
+   * `fresh_review` for an explicit request.
+   */
+  readonly admission_cause: string;
+  /**
+   * Verifier executions accepted to run.
+   */
+  readonly admitted: number;
+  /**
+   * Base repository `owner/name` at admission.
+   */
+  readonly full_name: string;
+  /**
+   * The review's opaque identity; the head commit does not identify it.
+   */
+  readonly generation: string;
+  /**
+   * Reviewed head commit.
+   */
+  readonly head_sha: string;
+  /**
+   * When admission observed the pull request.
+   */
+  readonly observed_at: string;
+  /**
+   * The exact Repository Card version whose bindings admitted it.
+   */
+  readonly policy: CardRef;
+  /**
+   * The reviewed pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+  /**
+   * Verifier executions refused at admission, which never started.
+   */
+  readonly refused: number;
+  /**
+   * Pull request title at admission.
+   */
+  readonly title: string;
+}
+
+/**
+ * One Verifier of a review and its execution.
+ */
+export interface PullRequestReviewMember {
+  /**
+   * The admission decision.
+   */
+  readonly admission: ReviewAdmission;
+  /**
+   * Its recorded execution; absent when none is readable yet.
+   */
+  readonly execution?: ReviewExecution | null;
+  /**
+   * The member's execution.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * Refusal code of a refused member.
+   */
+  readonly refusal_code?: string | null;
+  /**
+   * Refusal message of a refused member.
+   */
+  readonly refusal_message?: string | null;
+  /**
+   * The exact Verifier admission froze; deleting its Card never renames it.
+   */
+  readonly verifier: CardRef;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/reviews/members`.
+ */
+export interface PullRequestReviewMembersRequest {
+  /**
+   * Opaque cursor from the previous page of the same review.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Open the page holding this execution instead of the first, or the first
+   * when the review holds no readable such member. Excludes `cursor`.
+   */
+  readonly execution_id?: ExecutionId | null;
+  /**
+   * The exact review; there is no implicit latest.
+   */
+  readonly generation: string;
+  /**
+   * Page size, `1..=50`; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * The reviewed pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/reviews/members`.
+ */
+export interface PullRequestReviewMembersResponse {
+  /**
+   * Why no member carries an execution, when that read failed.
+   */
+  readonly executions_problem?: WyrdProblem | null;
+  /**
+   * Members on this page by Verifier name, version, UID and execution.
+   */
+  readonly items: readonly PullRequestReviewMember[];
+  /**
+   * Why no execution carries failed requirements, when that read failed.
+   */
+  readonly judgments_problem?: WyrdProblem | null;
+  /**
+   * Opaque cursor for the next page, absent on the last.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The review, with the counts of its whole membership.
+   */
+  readonly review: PullRequestReview;
+}
+
+/**
+ * Request to create or replace a custom role's operations.
+ */
+export interface PutRoleRequest {
+  /**
+   * One-line summary; omitted or `null` clears it.
+   */
+  readonly description?: string | null;
+  /**
+   * Operations from the closed catalog; never empty.
+   */
+  readonly operations: readonly Operation[];
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration` body: the
+ * tenant's exact rule for one table.
+ */
+export interface PutTableExpirationRequest {
+  /**
+   * Horizon the tenant's table keeps; older complete partitions expire.
+   * `null` explicitly retains every partition, overriding the tenant
+   * default; delete the rule to inherit that default instead.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+}
+
+/**
+ * Replace one source of a tenant's resource rules, guarded by the
+ * effective revision.
+ *
+ * A tenant administrator replaces the tenant's own rules; a platform
+ * operator replaces the separately protected operator rules. Either write
+ * preserves the other source, and a stale `expected_revision` changes
+ * nothing. A tenant administers its retention through the Bifrost table
+ * expiration routes, so its request carries none ([`Self::validate`]); an
+ * operator's request carries its retention ceilings, which cap the
+ * tenant's horizons, and is checked by
+ * [`TenantResourcePolicyV1::validate`] alone.
+ */
+export interface PutTenantResourcesRequest {
+  /**
+   * Revision the caller read; the write is refused once it is replaced.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * Budgets and member limit replacing this source's rules, and for the
+   * operator its retention ceilings.
+   */
+  readonly resources: TenantResourcePolicyV1Input;
+}
+
+/**
  * A reusable query: one read-only statement and its positional bindings.
  *
  * `parameters[i]` binds placeholder `$(i + 1)`. The statement's highest
@@ -8780,6 +13553,77 @@ export interface RangeSpecVariant1 {
 }
 
 /**
+ * One authored entry of a binding's `on_failure` or `on_verdict_change` list.
+ *
+ * Each reaction is dispatched independently. A `destination` reaction names a
+ * workspace destination, whose connection, routing, and default message live
+ * outside the Card; an `http` reaction carries its complete request inline.
+ */
+export type Reaction = ReactionDestination | ReactionHttp;
+
+/**
+ * Send a message through a workspace notification destination.
+ */
+export interface ReactionDestination {
+  /**
+   * Name of the workspace destination.
+   */
+  readonly destination: DestinationName;
+  readonly kind: "destination";
+  /**
+   * Message template used instead of the destination's default: the Slack
+   * text or the PagerDuty summary.
+   */
+  readonly message?: string | null;
+}
+
+/**
+ * Perform an HTTP request.
+ */
+export interface ReactionHttp {
+  /**
+   * Credential authority; omitted for an unauthenticated request.
+   */
+  readonly auth?: HttpAuth | null;
+  /**
+   * Optional structured JSON body; string values are templates.
+   */
+  readonly body?: JsonValue;
+  /**
+   * Optional execution limits.
+   */
+  readonly budget?: OperatorBudget | null;
+  /**
+   * Optional human-readable purpose.
+   */
+  readonly description?: string | null;
+  /**
+   * Optional expected response status; any 2xx is accepted when omitted.
+   */
+  readonly expect_status?: number | null;
+  /**
+   * Optional request headers; values are templates.
+   */
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly kind: "http";
+  /**
+   * HTTP method.
+   */
+  readonly method: HttpMethod;
+  /**
+   * Optional request timeout, clipped to [`MAX_ATTEMPT_SECONDS`].
+   */
+  readonly timeout_seconds?: number | null;
+  /**
+   * URL template; its origin is literal and `{{field}}` placeholders may
+   * appear only in the path and query. A template beginning with `/` is
+   * path-only and is sent to the origin stored on the `auth` connection,
+   * read at each attempt; it requires `auth`.
+   */
+  readonly url: string;
+}
+
+/**
  * How much a reasoning model reasons before it answers.
  *
  * The levels are the Chat Completions `reasoning_effort` values; a
@@ -8810,6 +13654,42 @@ export interface RefSibling {
  * Scope reference: inputs.<slot>, steps.<id>.output, steps.<id>.status, steps.<id>.requirements.<id>.outcome|reason, requirement.id, requirement.statement, item, item_index, iteration.output, iteration.previous, or iteration.index, with .field, [n], and (in assert each) [*] selectors below inputs, step outputs, item, and iteration outputs; an Agent workspace source may also mount steps.<id>.publications or steps.<id>.publications.<name>.
  */
 export type Reference = string;
+
+/**
+ * Pre-register a human platform administrator.
+ */
+export interface RegisterPlatformAdminRequest {
+  /**
+   * Claim value matched on this administrator's first login through the
+   * platform OIDC connection only. After that the pinned subject resolves
+   * them and this is no longer consulted. Omit it to register a platform
+   * `user` that signs in with a platform-user password instead; no
+   * connection is then required.
+   */
+  readonly match_claim?: string | null;
+  /**
+   * Operator-facing name, unique across the deployment.
+   */
+  readonly name: string;
+  /**
+   * The platform-user password, held to the same policy as
+   * `PUT /platform/admins/{principal_id}/password`. The identity, password
+   * and grant are created together or not at all. When it and
+   * `match_claim` are both absent the user cannot sign in until a password
+   * is set.
+   */
+  readonly password?: string | null;
+}
+
+/**
+ * A registered human platform administrator, awaiting first login.
+ */
+export interface RegisterPlatformAdminResponse {
+  /**
+   * Durable principal id, stable across every later login.
+   */
+  readonly principal_id: PrincipalId;
+}
 
 /**
  * Registered `Agent` Card envelope.
@@ -8872,39 +13752,9 @@ export interface RegisteredArtifactCard {
 }
 
 /**
- * Registered `Audit` Card envelope.
- */
-export interface RegisteredAuditCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Audit";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: AuditSpec;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
  * One registered Card envelope as `cards.get` returns it, discriminated by `kind`.
  */
-export type RegisteredCard = RegisteredDataCard | RegisteredModelCard | RegisteredArtifactCard | RegisteredExperimentCard | RegisteredPromptCard | RegisteredAgentCard | RegisteredMcpCard | RegisteredServiceCard | RegisteredAuditCard | RegisteredVerifierCard | RegisteredTriggerCard | RegisteredOperatorCard | RegisteredRepositoryCard | RegisteredUntypedCard;
+export type RegisteredCard = RegisteredDataCard | RegisteredModelCard | RegisteredArtifactCard | RegisteredExperimentCard | RegisteredPromptCard | RegisteredAgentCard | RegisteredMcpCard | RegisteredServiceCard | RegisteredVerifierCard | RegisteredRepositoryCard;
 
 /**
  * Registered `Data` Card envelope.
@@ -9027,66 +13877,6 @@ export interface RegisteredModelCard {
 }
 
 /**
- * Registered `Operator` Card envelope.
- */
-export interface RegisteredOperatorCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Operator";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: OperatorSpec;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
- * Registered `Policy` Card envelope; its spec is not typed yet.
- */
-export interface RegisteredPolicyCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Policy";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: Readonly<Record<string, JsonValue>>;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
  * Registered `Prompt` Card envelope.
  */
 export interface RegisteredPromptCard {
@@ -9177,71 +13967,6 @@ export interface RegisteredServiceCard {
 }
 
 /**
- * Registered `Source` Card envelope; its spec is not typed yet.
- */
-export interface RegisteredSourceCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Source";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: Readonly<Record<string, JsonValue>>;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
- * Registered `Trigger` Card envelope.
- */
-export interface RegisteredTriggerCard {
-  /**
-   * API version. Must be `wyrd/v1` for v1 Cards.
-   */
-  readonly apiVersion: ApiVersion;
-  /**
-   * Card kind discriminator.
-   */
-  readonly kind: "Trigger";
-  /**
-   * Card metadata.
-   */
-  readonly metadata: Metadata;
-  /**
-   * Server-derived relationship summary.
-   */
-  readonly relationships?: Relationships;
-  /**
-   * Kind-specific spec payload.
-   */
-  readonly spec: TriggerSpec;
-  /**
-   * Optional server-derived status.
-   */
-  readonly status?: Status | null;
-}
-
-/**
- * Registered Card envelope of a kind whose spec is not typed yet.
- */
-export type RegisteredUntypedCard = RegisteredPolicyCard | RegisteredSourceCard;
-
-/**
  * Registered `Verifier` Card envelope.
  */
 export interface RegisteredVerifierCard {
@@ -9290,6 +14015,43 @@ export interface RejectedCitation {
 }
 
 /**
+ * Read one page of the live Cards related to one exact Card.
+ *
+ * The page holds at most 50 related Cards the caller may read, each
+ * once, ordered by kind, name, version and UID, with `next_cursor` for the
+ * rest. A related Card that is deleted, failed, expired or outside the
+ * caller's Card read grants is omitted, as is every row when `card_ref`
+ * itself is absent or unreadable.
+ */
+export interface RelatedCardsRequest {
+  /**
+   * The exact Card whose relationships are followed; a UID, when named,
+   * must be the Card's.
+   */
+  readonly card_ref: CardRef;
+  /**
+   * The `next_cursor` of the previous page, with the same other fields.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Inbound: Cards referencing `card_ref`. Outbound: Cards it references.
+   */
+  readonly direction: RelatedDirection;
+  /**
+   * Return the first 50 readable Cards pointing at each related Card.
+   */
+  readonly include_inbound?: boolean;
+  /**
+   * Return each related Card's stored spec.
+   */
+  readonly include_spec?: boolean;
+  /**
+   * Keep related Cards of these kinds; every kind when empty.
+   */
+  readonly kinds?: readonly CardKind[];
+}
+
+/**
  * One page of related Cards.
  */
 export interface RelatedCardsResponse {
@@ -9302,6 +14064,12 @@ export interface RelatedCardsResponse {
    */
   readonly next_cursor: string | null;
 }
+
+/**
+ * Which edges of a Card's server-derived relationships a
+ * [`RelatedCardsRequest`] follows.
+ */
+export type RelatedDirection = "inbound" | "outbound";
 
 /**
  * Server-derived outbound relationship summary for graph, UI, policy,
@@ -9318,6 +14086,11 @@ export interface Relationships {
    */
   readonly outbound_refs?: readonly CardRelationship[];
 }
+
+/**
+ * A validated relative path inside a card's artifact manifest.
+ */
+export type RelativeArtifactPath = string;
 
 /**
  * How to fix a finding.
@@ -9352,6 +14125,30 @@ export interface Repeat {
 }
 
 /**
+ * Body of `POST /platform/tenants/{tenant_id}/owner-invitation`: replace the
+ * pending first-administrator invitation's link.
+ */
+export interface ReplaceOwnerInvitationRequest {
+  /**
+   * Invite this address instead; the current one is kept when absent.
+   */
+  readonly owner_email?: string | null;
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret` body: the replacement client
+ * secret for a `SecretBasic` or `SecretPost` issuer.
+ *
+ * A [`SecretBearer`]: redacted in `Debug` and write-only in the schema.
+ */
+export interface ReplaceTrustedIssuerSecretRequest {
+  /**
+   * The new client secret the issuer accepts.
+   */
+  readonly client_secret: SecretBearer;
+}
+
+/**
  * The step output, or fanout item of one, that held a report envelope.
  */
 export interface ReportSource {
@@ -9368,6 +14165,45 @@ export interface ReportSource {
 export type ReportVersion = 1;
 
 /**
+ * One Repository Card family, or one reachable repository without a Card.
+ */
+export interface RepositoryEntry {
+  /**
+   * Bindings the selected version declares; 0 without one.
+   */
+  readonly bindings: number;
+  /**
+   * The connected `owner/name`; absent when the connection does not reach
+   * the repository.
+   */
+  readonly full_name: string | null;
+  /**
+   * The Card family name; absent for an undeclared repository.
+   */
+  readonly name: CardName | null;
+  /**
+   * The version a reader opens: the selected one, else the newest.
+   */
+  readonly opens: VersionBlock | null;
+  /**
+   * Whether pull requests start verification.
+   */
+  readonly readiness: RepositoryReadiness;
+  /**
+   * The provider repository id.
+   */
+  readonly repository_id: string | null;
+  /**
+   * The family's selected version.
+   */
+  readonly selected_version: VersionBlock | null;
+  /**
+   * Readable versions of the family.
+   */
+  readonly versions: number;
+}
+
+/**
  * Stable provider repository id: a positive decimal integer, as a string, that survives repository renames and transfers.
  */
 export type RepositoryId = string;
@@ -9376,6 +14212,16 @@ export type RepositoryId = string;
  * Source-hosting provider of a Repository.
  */
 export type RepositoryProvider = "github";
+
+/**
+ * Whether a repository's pull requests start verification.
+ */
+export type RepositoryReadiness = "ready" | "inactive" | "none" | "unselected" | "undeclared";
+
+/**
+ * Which repositories a [`ListRepositoriesRequest`] keeps.
+ */
+export type RepositoryShow = "all" | "ready" | "inactive" | "undeclared";
 
 /**
  * A connected provider repository and the Verifiers bound to it.
@@ -9437,6 +14283,20 @@ export interface RepositoryStatus {
    * family completed.
    */
   readonly selected_version?: VersionBlock | null;
+}
+
+/**
+ * An administrator's confirmation that the workspace is to be deleted.
+ */
+export interface RequestWorkspaceDeletion {
+  /**
+   * The workspace's permanent id, as last read.
+   */
+  readonly tenant_id: DataTenantId;
+  /**
+   * The workspace's name, as typed; it must match exactly.
+   */
+  readonly workspace_name: string;
 }
 
 /**
@@ -9613,6 +14473,52 @@ export interface RequirementResult {
 }
 
 /**
+ * Body of `POST /platform/tenants/reservations`: reserve a workspace key and
+ * invite its first administrator.
+ */
+export interface ReserveTenantRequest {
+  /**
+   * Human-readable tenant name.
+   */
+  readonly display_name: string;
+  /**
+   * Email address of the first administrator.
+   */
+  readonly owner_email: string;
+  /**
+   * URL-safe tenant identifier, unique across the deployment.
+   */
+  readonly slug: TenantSlug;
+}
+
+/**
+ * A reserved tenant and the one disclosure of its first administrator's
+ * link.
+ *
+ * The reservation confers no credential and no membership on the operator:
+ * the tenant becomes active only when the invited person enrolls.
+ */
+export interface ReservedTenant {
+  /**
+   * The reserved tenant.
+   */
+  readonly id: DataTenantId;
+  /**
+   * Its pending invitation, with the outcome of emailing it.
+   */
+  readonly invitation: OwnerInvitationView;
+  /**
+   * The single-use enrollment link, shown once so it can be handed over
+   * when no relay emailed it.
+   */
+  readonly invitation_link: string;
+  /**
+   * Its URL-safe identifier.
+   */
+  readonly slug: TenantSlug;
+}
+
+/**
  * The Service population a scoped execution read: one exact version, or
  * a Service family by its recorded name across versions.
  */
@@ -9692,7 +14598,7 @@ export interface ResolvedShortLink {
 /**
  * Resource the permission applies to.
  */
-export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "rum_source" | "tool" | "analytics" | "usage" | "storage" | ResourceAnyOf | "wildcard";
+export type Resource = "cards" | "services" | "destinations" | "connections" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "rum_source" | "tool" | "analytics" | "usage" | "storage" | ResourceAnyOf | "wildcard";
 
 /**
  * One of several resources.
@@ -9702,12 +14608,107 @@ export interface ResourceAnyOf {
 }
 
 /**
+ * One source's budget on one resource, as the policy owner evaluates it.
+ */
+export interface ResourceBudgetStatus {
+  /**
+   * Whether admission applies this budget. `false` only for a plan
+   * default an operator budget replaces.
+   */
+  readonly in_effect: boolean;
+  /**
+   * The budget's limit, in bytes.
+   */
+  readonly limit_bytes: number | bigint;
+  /**
+   * Whether this is the budget that limits the resource: of those in
+   * effect, the rejecting one with the least remaining capacity, or the
+   * reporting one when none rejects. At most one per resource.
+   */
+  readonly limiting: boolean;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+  /**
+   * Rule source of the budget.
+   */
+  readonly origin: BudgetOrigin;
+  /**
+   * The ingress budget's period; `null` for object capacity.
+   */
+  readonly period?: AccountingPeriod | null;
+  /**
+   * Resource the budget covers.
+   */
+  readonly resource: BudgetedResource;
+  /**
+   * How the budget stands now.
+   */
+  readonly state: BudgetState;
+}
+
+/**
+ * The latest measured use of each budgeted resource.
+ *
+ * An absent slot is unknown, never zero. Each carries its real measurement
+ * time; a change of policy never resets one.
+ */
+export interface ResourceUsage {
+  /**
+   * Accepted ingress in the subscription's current cycle, which a plan's
+   * monthly allowance is measured against; absent without a subscription.
+   */
+  readonly ingress_cycle?: IngressUsage | null;
+  /**
+   * Accepted ingress in the current UTC day.
+   */
+  readonly ingress_day?: IngressUsage | null;
+  /**
+   * Accepted ingress in the current UTC month.
+   */
+  readonly ingress_month?: IngressUsage | null;
+  /**
+   * Current retained storage.
+   */
+  readonly storage?: UsageStorage | null;
+}
+
+/**
  * An authored `response_format`.
  *
  * A string or an object with `kind` is a [`NamedResponseFormat`]; any other
  * object is a JSON Schema. Both serialize exactly as authored.
  */
 export type ResponseFormat = NamedResponseFormat | Readonly<Record<string, JsonValue>>;
+
+/**
+ * Whether admission accepted a Verifier execution.
+ */
+export type ReviewAdmission = "reserved" | "refused";
+
+/**
+ * What one member's execution has recorded so far.
+ */
+export interface ReviewExecution {
+  /**
+   * Requirements the selected result recorded as failed; absent when its
+   * judgments could not be read or are not retained.
+   */
+  readonly failed_requirements?: readonly string[] | null;
+  /**
+   * The selected result.
+   */
+  readonly result_id?: string | null;
+  /**
+   * Lifecycle status, independent of the verdict.
+   */
+  readonly status: string;
+  /**
+   * Verdict of the selected result; absent until one is recorded.
+   */
+  readonly verdict?: string | null;
+}
 
 /**
  * What a completed execution's selected result holds of a standard code
@@ -9793,9 +14794,144 @@ export interface ReviewInspectionUnavailable {
 }
 
 /**
+ * Which reviews a search lists.
+ */
+export type ReviewScope = ReviewScopeWindow | ReviewScopePullRequest;
+
+/**
+ * Every retained review of one pull request.
+ */
+export interface ReviewScopePullRequest {
+  readonly kind: "pull_request";
+  /**
+   * The pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+}
+
+/**
+ * Every readable review observed in a half-open time range.
+ */
+export interface ReviewScopeWindow {
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  readonly kind: "window";
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One pull request by its provider identity, which a rename never changes.
+ */
+export interface ReviewedPullRequest {
+  /**
+   * Provider web host, such as `github.com`.
+   */
+  readonly host: string;
+  /**
+   * Pull request number in that repository.
+   */
+  readonly number: number;
+  /**
+   * Stable provider id of the base repository.
+   */
+  readonly repository_id: RepositoryId;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/principals/{id}/revoke` body.
+ */
+export interface RevokePrincipalRequest {
+  /**
+   * Required kind discriminator; principal ids are only unique with their table.
+   */
+  readonly principal_kind: PrincipalKindTag;
+  /**
+   * Required audit reason for the revocation.
+   */
+  readonly reason: string;
+}
+
+/**
  * Durable identity of one scoped role binding.
  */
 export type RoleBindingId = string;
+
+/**
+ * One page of the tenant's roles, ordered by name.
+ */
+export interface RoleList {
+  /**
+   * Pass as `after` for the next page; `null` on the last page.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * At most [`ROLE_PAGE_SIZE`] roles, ordered by name.
+   */
+  readonly roles: readonly RoleView[];
+}
+
+/**
+ * RBAC role identifier.
+ */
+export type RoleName = string;
+
+/**
+ * Which roles `GET /v1/tenants/{tenantKey}/access/roles` returns: a name-ordered page, a page
+ * of names starting with `q`, or exactly the role `name`.
+ */
+export interface RoleQuery {
+  /**
+   * The previous page's `next_cursor`, issued for the same `q`; the first
+   * page when absent.
+   */
+  readonly after?: string | null;
+  /**
+   * Exactly the role with this name, or none; excludes `q` and `after`.
+   */
+  readonly name?: string | null;
+  /**
+   * Only roles whose name starts with this text, compared literally and
+   * case-insensitively.
+   */
+  readonly q?: string | null;
+}
+
+/**
+ * One role: a reusable operation bundle.
+ */
+export interface RoleView {
+  /**
+   * Built-in roles are read-only.
+   */
+  readonly builtin: boolean;
+  /**
+   * One-line summary: server-set for a built-in role, administrator-set
+   * for a custom role; `null` when it has none.
+   */
+  readonly description: string | null;
+  /**
+   * Role id.
+   */
+  readonly id: string;
+  /**
+   * Distinct Users and Service accounts holding the role at any scope,
+   * directly or through a Group, each counted once.
+   */
+  readonly member_count: number;
+  /**
+   * Role name.
+   */
+  readonly name: string;
+  /**
+   * Operations the role grants at a binding's scope.
+   */
+  readonly operations: readonly Operation[];
+}
 
 /**
  * One explicit named action.
@@ -10988,13 +16124,23 @@ export interface RunFile {
    */
   readonly path: string;
   /**
-   * When storage recorded the completed object.
+   * Position within that operation. Of two outputs read for one path, the
+   * one with the greater `(run_sequence, record_ordinal)` is current.
+   */
+  readonly record_ordinal: number;
+  /**
+   * When storage recorded the completed object, which can precede the
+   * Run's reference to it.
    */
   readonly recorded_at: string;
   /**
    * The file's path inside the Artifact.
    */
   readonly relative_path: string;
+  /**
+   * Sequence of the Run operation that bound the file at `output_path`.
+   */
+  readonly run_sequence: number;
   /**
    * Lowercase hex SHA-256 of the stored bytes.
    */
@@ -11006,6 +16152,65 @@ export interface RunFile {
 }
 
 /**
+ * One bounded page of a tracking read.
+ */
+export interface RunFilePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunFile[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * Query of a Run's stored-file listing: the files of its current Artifact
+ * outputs, in path order.
+ */
+export interface RunFilesQuery {
+  /**
+   * Prefix of every listed file's recorded content type, such as
+   * `image/`; empty lists every file, and a file stored without a
+   * content type matches only an empty prefix.
+   */
+  readonly content_type?: string;
+  /**
+   * Continuation a previous page of the same query returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Exact Run-relative path of the one file to read, for a direct link;
+   * it combines with no other filter or paging.
+   */
+  readonly path?: string | null;
+  /**
+   * Run-relative path prefix; empty lists every file.
+   */
+  readonly prefix?: string;
+  /**
+   * Case-insensitive substring every listed Run-relative path contains;
+   * empty lists every file.
+   */
+  readonly search?: string;
+}
+
+/**
+ * Request for one page of a Run's hardware samples.
+ */
+export interface RunHardwareRequest {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+}
+
+/**
  * Run identifier carried by every observation from one agent invocation.
  *
  * UUIDv7 string at the wire boundary. Client-generated so retries converge on
@@ -11013,6 +16218,86 @@ export interface RunFile {
  * before the server first sees the run.
  */
 export type RunId = string;
+
+/**
+ * A search over Runs. Every filter given must hold.
+ */
+export interface RunQuery {
+  /**
+   * Exact Model or Data associations the Run must have.
+   */
+  readonly cards?: readonly CardFilter[];
+  /**
+   * Continuation a previous page of this same search returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Run end selected Runs precede, exclusive; a running Run has no end.
+   */
+  readonly ended_before?: string | null;
+  /**
+   * Earliest Run end selected, inclusive; a running Run has no end.
+   */
+  readonly ended_from?: string | null;
+  /**
+   * Experiment to search; a name resolves once per search and its cursor.
+   */
+  readonly experiment?: ExperimentSelector | null;
+  /**
+   * Labels the Run must carry with these values.
+   */
+  readonly labels?: Readonly<Record<string, LabelValue>>;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Metric observation those reads precede, exclusive.
+   */
+  readonly metric_observed_before?: string | null;
+  /**
+   * Earliest metric observation the metric predicates, metric sort and
+   * returned summaries read, inclusive; their latest is then the latest
+   * within the bounds.
+   */
+  readonly metric_observed_from?: string | null;
+  /**
+   * Conditions on the Run's latest metric values.
+   */
+  readonly metrics?: readonly MetricPredicate[];
+  /**
+   * Parameters the Run must have recorded with these values.
+   */
+  readonly parameters?: Readonly<Record<string, ParameterValue>>;
+  /**
+   * Parent whose child Runs are selected.
+   */
+  readonly parent_run_id?: RunId | null;
+  /**
+   * Runs to select, any of which may match; empty selects every Run.
+   */
+  readonly run_ids?: readonly RunId[];
+  /**
+   * Order; latest ended first when omitted.
+   */
+  readonly sort?: RunSort | null;
+  /**
+   * Producing source the Run must have recorded.
+   */
+  readonly source?: SourceFilter | null;
+  /**
+   * Run start selected Runs precede, exclusive.
+   */
+  readonly started_before?: string | null;
+  /**
+   * Earliest Run start selected, inclusive.
+   */
+  readonly started_from?: string | null;
+  /**
+   * Statuses to include; empty includes running and terminal Runs.
+   */
+  readonly statuses?: readonly RunStatus[];
+}
 
 /**
  * One Run in full: its summary, registered Cards, and hardware state.
@@ -11079,12 +16364,220 @@ export interface RunRecord {
 }
 
 /**
+ * Explicit order of a Run search. Missing values come last and the Run id
+ * breaks ties.
+ */
+export type RunSort = RunSortStartedAt | RunSortEndedAt | RunSortMetric;
+
+/**
+ * By server end time.
+ */
+export interface RunSortEndedAt {
+  readonly by: "ended_at";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+}
+
+/**
+ * By the latest value of one metric series: "best" is this sort with an
+ * explicit direction.
+ */
+export interface RunSortMetric {
+  readonly by: "metric";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+  /**
+   * Metric name.
+   */
+  readonly name: string;
+}
+
+/**
+ * By server start time.
+ */
+export interface RunSortStartedAt {
+  readonly by: "started_at";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+}
+
+/**
  * Lifecycle status of a Run.
  *
  * Status is lifecycle metadata with start and end times; it is not a writer
  * lease or proof that the producing process is alive.
  */
 export type RunStatus = "running" | "finished" | "failed" | "killed";
+
+/**
+ * A Run with its current metadata, parameters, and latest metrics.
+ */
+export interface RunSummary {
+  /**
+   * Current description.
+   */
+  readonly description?: string;
+  /**
+   * When the server ended the Run.
+   */
+  readonly ended_at?: string;
+  /**
+   * Exact Experiment the Run belongs to.
+   */
+  readonly experiment_ref: CardRef;
+  /**
+   * Current labels.
+   */
+  readonly labels: Readonly<Record<string, LabelValue>>;
+  /**
+   * Latest point of each metric series.
+   */
+  readonly metrics: readonly MetricPoint[];
+  /**
+   * Recorded parameters by name.
+   */
+  readonly parameters: Readonly<Record<string, ParameterValue>>;
+  /**
+   * Parent Run, for a child trial.
+   */
+  readonly parent_run_id?: RunId;
+  /**
+   * Run identity.
+   */
+  readonly run_id: RunId;
+  /**
+   * Display and search name.
+   */
+  readonly run_name?: string;
+  /**
+   * Producing source provenance; absent when none was recorded.
+   */
+  readonly source?: ExperimentSource;
+  /**
+   * When the server started the Run.
+   */
+  readonly started_at: string;
+  /**
+   * Lifecycle status.
+   */
+  readonly status: RunStatus;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface RunSummaryPage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunSummary[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * One path of a Run whose current output is a native Bifrost table.
+ */
+export interface RunTable {
+  /**
+   * Run-relative logical path.
+   */
+  readonly path: string;
+  /**
+   * Position within that operation. Of two outputs read for one path, the
+   * one with the greater `(run_sequence, record_ordinal)` is current.
+   */
+  readonly record_ordinal: number;
+  /**
+   * When the server recorded the reference.
+   */
+  readonly recorded_at: string;
+  /**
+   * Sequence of the Run operation that recorded the reference.
+   */
+  readonly run_sequence: number;
+  /**
+   * Resolved Bifrost table name, for display.
+   */
+  readonly table_name: string;
+  /**
+   * Resolved Bifrost table identity.
+   */
+  readonly table_uid: string;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface RunTablePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunTable[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * The first rows one Run wrote to a native table output.
+ *
+ * Columns are the author's own, without the identity columns Wyrd manages;
+ * a registered table with no rows still names them.
+ */
+export interface RunTablePreview {
+  /**
+   * Typed columns in table order.
+   */
+  readonly columns: readonly TablePreviewColumn[];
+  /**
+   * Positional rows, at most [`TABLE_PREVIEW_ROWS`].
+   */
+  readonly rows: readonly (readonly JsonValue[])[];
+  /**
+   * Whether the Run wrote more rows than these.
+   */
+  readonly truncated: boolean;
+}
+
+/**
+ * Request to preview the native table a Run currently holds at one path.
+ */
+export interface RunTablePreviewRequest {
+  /**
+   * Exact Run-relative path.
+   */
+  readonly path: string;
+  /**
+   * Table identity the caller saw at that path; a path that now holds
+   * another output is refused.
+   */
+  readonly table_uid: string;
+}
+
+/**
+ * Request for a Run's current native table outputs: a page in path order, or
+ * the one at an exact path.
+ */
+export interface RunTablesRequest {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Exact Run-relative path; excludes `cursor`.
+   */
+  readonly path?: string | null;
+}
 
 /**
  * Sample input description for loader-side rehydration.
@@ -11134,6 +16627,200 @@ export interface SaveFindingFeedbackRequest {
 export type ScalarType = "string" | "integer" | "float" | "boolean";
 
 /**
+ * A plan change waiting for the end of the cycle.
+ */
+export interface ScheduledChange {
+  /**
+   * When it was scheduled.
+   */
+  readonly created_at: string;
+  /**
+   * Administrator who scheduled it.
+   */
+  readonly created_by: string;
+  /**
+   * The terms the next cycle starts with.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * Request that scheduled it.
+   */
+  readonly request_id: string;
+  /**
+   * This schedule's own identity, minted by the server and never used again;
+   * undoing the change names it.
+   */
+  readonly schedule_id: string;
+}
+
+/**
+ * One role assigned at one explicit scope, before it has a subject.
+ *
+ * Used by invitations, account creation, and binding creation. The scope is
+ * required: a missing scope is refused, never read as tenant-wide.
+ */
+export interface ScopedRoleAssignment {
+  /**
+   * Role name.
+   */
+  readonly role: string;
+  /**
+   * Objects the role's operations reach.
+   */
+  readonly scope: PermissionScope;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-deliveries/search` body.
+ */
+export interface SearchDeliveriesRequest {
+  /**
+   * `next_cursor` of the previous page of the same selection.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Only this destination's dispatches.
+   */
+  readonly destination_id?: DestinationId | null;
+  /**
+   * Oldest outcome considered, inclusive.
+   */
+  readonly from: string;
+  /**
+   * Page size between 1 and 50; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Only dispatches whose latest outcome is this one.
+   */
+  readonly outcome?: DeliveryOutcome | null;
+  /**
+   * Newest outcome considered, exclusive.
+   */
+  readonly to: string;
+}
+
+/**
+ * One page of dispatches, each at its latest outcome, newest first.
+ */
+export interface SearchDeliveriesResponse {
+  /**
+   * Dispatches the caller may read.
+   */
+  readonly items: readonly DestinationDelivery[];
+  /**
+   * `cursor` of the next page; `null` on the last.
+   */
+  readonly next_cursor: string | null;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-references/search` body.
+ */
+export interface SearchDestinationReferencesRequest {
+  /**
+   * `next_cursor` of the previous page for the same destination.
+   */
+  readonly cursor?: string | null;
+  /**
+   * The destination whose references are read.
+   */
+  readonly destination_id: DestinationId;
+}
+
+/**
+ * One page of at most 50 references, the newest Card version first.
+ */
+export interface SearchDestinationReferencesResponse {
+  /**
+   * References of Cards the caller may read. Others are absent, and
+   * nothing says so.
+   */
+  readonly items: readonly DestinationReference[];
+  /**
+   * `cursor` of the next page; `null` on the last.
+   */
+  readonly next_cursor: string | null;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-tests/search` body.
+ */
+export interface SearchDestinationTestsRequest {
+  /**
+   * `next_cursor` of the previous page of the same selection.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Only tests naming this destination.
+   */
+  readonly destination_id?: DestinationId | null;
+  /**
+   * Oldest test considered, inclusive.
+   */
+  readonly from: string;
+  /**
+   * Page size between 1 and 50; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Newest test considered, exclusive.
+   */
+  readonly to: string;
+}
+
+/**
+ * One page of test sends, newest first.
+ */
+export interface SearchDestinationTestsResponse {
+  /**
+   * Tests the caller may read.
+   */
+  readonly items: readonly DestinationTestRecord[];
+  /**
+   * `cursor` of the next page; `null` on the last.
+   */
+  readonly next_cursor: string | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/reviews/search`.
+ */
+export interface SearchPullRequestReviewsRequest {
+  /**
+   * Opaque cursor from the previous page of the same scope.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, `1..=50`; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Which reviews to list.
+   */
+  readonly scope: ReviewScope;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/reviews/search`.
+ */
+export interface SearchPullRequestReviewsResponse {
+  /**
+   * Authorized reviews on this page, newest first.
+   */
+  readonly items: readonly PullRequestReview[];
+  /**
+   * Opaque cursor for the next page, absent on the last.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * Operator-configured external secret backend identity.
+ */
+export type SecretBackendName = string;
+
+/**
  * Opaque secret. Redacted in logs and audit payloads.
  */
 export type SecretBearer = string;
@@ -11146,6 +16833,129 @@ export interface SelectAnalyticsHomeRequest {
    * Dashboard to show on Home.
    */
   readonly dashboard_id: AnalyticsAssetId;
+}
+
+/**
+ * One safe self-collected server span as platform reads return it.
+ */
+export interface ServerSpan {
+  /**
+   * Duration in nanoseconds.
+   */
+  readonly duration_ns: number;
+  /**
+   * Server end time.
+   */
+  readonly end_time: string;
+  /**
+   * Stable Wyrd error code, when the operation recorded one.
+   */
+  readonly error_code?: string | null;
+  /**
+   * Closed HTTP method of a request-edge span.
+   */
+  readonly http_method?: string | null;
+  /**
+   * Registered numeric HTTP status of a request-edge span.
+   */
+  readonly http_status_code?: number | null;
+  /**
+   * Registered static operation name.
+   */
+  readonly operation: string;
+  /**
+   * Closed outcome.
+   */
+  readonly outcome: SpanOutcome;
+  /**
+   * Parent span, when one was recorded. It may name a span the projection
+   * omitted or that is not retained; such a parent is reported missing.
+   */
+  readonly parent_span_id?: SpanId | null;
+  /**
+   * Server-generated replica identity.
+   */
+  readonly replica: string;
+  /**
+   * Closed server role of the replica.
+   */
+  readonly role: string;
+  /**
+   * Opaque span identifier, lowercase hex.
+   */
+  readonly span_id: SpanId;
+  /**
+   * Server start time.
+   */
+  readonly start_time: string;
+  /**
+   * The operation's subsystem.
+   */
+  readonly subsystem: Subsystem;
+  /**
+   * Opaque trace identifier, lowercase hex.
+   */
+  readonly trace_id: TraceId;
+  /**
+   * Server build version.
+   */
+  readonly version: string;
+}
+
+/**
+ * `GET /platform/telemetry/traces/{trace_id}`: one trace's safe server spans.
+ */
+export interface ServerTraceDetail {
+  /**
+   * What this page cannot show.
+   */
+  readonly coverage: TraceCoverage;
+  /**
+   * Continuation, present only when more spans follow.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Spans ordered by start time then span id.
+   */
+  readonly spans: readonly ServerSpan[];
+  /**
+   * The trace.
+   */
+  readonly trace_id: TraceId;
+}
+
+/**
+ * One server trace as a search returns it: its earliest retained span.
+ */
+export interface ServerTraceSummary {
+  /**
+   * Duration of that span in nanoseconds.
+   */
+  readonly duration_ns: number;
+  /**
+   * Operation of the trace's earliest retained span.
+   */
+  readonly operation: string;
+  /**
+   * Outcome of that span.
+   */
+  readonly outcome: SpanOutcome;
+  /**
+   * Replica that recorded that span.
+   */
+  readonly replica: string;
+  /**
+   * Start of that span.
+   */
+  readonly start_time: string;
+  /**
+   * That operation's subsystem.
+   */
+  readonly subsystem: Subsystem;
+  /**
+   * Opaque trace identifier.
+   */
+  readonly trace_id: TraceId;
 }
 
 /**
@@ -11336,6 +17146,47 @@ export interface SetMaintainerRequest {
    * New maintainer: a User or Service account of the tenant.
    */
   readonly maintainer: PrincipalId;
+}
+
+/**
+ * Body of `PUT /platform/admins/{principal_id}/password`: set or replace a
+ * platform `user`'s platform-user password.
+ *
+ * The password follows the tenant local-password policy: 15–128 characters
+ * after NFC normalization, no control characters and not blocklisted.
+ * Replacing it ends every platform browser session it created.
+ */
+export interface SetPlatformPasswordRequest {
+  /**
+   * The new password; never stored or returned.
+   */
+  readonly password: string;
+}
+
+/**
+ * Change whether a platform principal may act.
+ */
+export interface SetPlatformPrincipalStatusRequest {
+  /**
+   * `active` to restore, `suspended` to stop this principal acting.
+   */
+  readonly status: string;
+}
+
+/**
+ * Request to move a tenant between `active` and `suspended`.
+ *
+ * Suspension is reversible and destroys nothing: the tenant's rows, grants,
+ * and credentials survive, so resuming restores exactly what was there. The
+ * states a tenant reaches on its own — `provisioning`, `failed` — are not
+ * settable here, because an operator declaring them would contradict what
+ * provisioning observed.
+ */
+export interface SetTenantStatusRequest {
+  /**
+   * Either `active` or `suspended`.
+   */
+  readonly status: string;
 }
 
 /**
@@ -11815,6 +17666,21 @@ export interface SignupBeginRequestSocial {
 }
 
 /**
+ * A Cloudflare Turnstile challenge for browser workspace creation.
+ */
+export interface SignupChallenge {
+  /**
+   * The Siteverify secret; write-only, sealed before storage and never
+   * returned. Omit it to keep the stored secret.
+   */
+  readonly secret?: string | null;
+  /**
+   * The widget's public site key.
+   */
+  readonly site_key: string;
+}
+
+/**
  * Body of `POST /auth/signup/complete`: create the workspace the proven
  * identity will administer.
  */
@@ -11899,12 +17765,88 @@ export interface SklearnMeta {
 export type SlotName = string;
 
 /**
+ * How Wyrd secures its connection to the SMTP relay.
+ */
+export type SmtpTls = "none" | "starttls" | "tls";
+
+/**
  * A shared social sign-in provider an operator can enable.
  *
  * Deliberately closed: Google and GitHub.com are the only shared providers,
  * not instances of a generic provider framework.
  */
 export type SocialProvider = "google" | "github";
+
+/**
+ * Lifecycle state of a shared provider's current revision.
+ */
+export type SocialProviderState = "untested" | "tested" | "enabled";
+
+/**
+ * Body of `POST /platform/social/providers/{provider}/test`.
+ */
+export interface SocialProviderTestRequest {
+  /**
+   * The revision the operator is testing; a newer revision refuses.
+   */
+  readonly expected_revision: number;
+}
+
+/**
+ * Response of a begun provider test: where the operator's browser signs in.
+ */
+export interface SocialProviderTestResponse {
+  /**
+   * The provider authorization URL for this one test sign-in.
+   */
+  readonly authorization_url: AbsoluteUrl;
+}
+
+/**
+ * A shared provider as operator management reads it, never with its secret.
+ */
+export interface SocialProviderView {
+  /**
+   * The exact callback URL to register in the provider console.
+   */
+  readonly callback_url: AbsoluteUrl;
+  /**
+   * The configured OAuth client id, or `None` when unconfigured.
+   */
+  readonly client_id?: string | null;
+  /**
+   * Which provider.
+   */
+  readonly provider: SocialProvider;
+  /**
+   * What to do in the provider console before configuring Wyrd.
+   */
+  readonly registration_instructions: string;
+  /**
+   * The current configuration revision, or `None` when unconfigured.
+   */
+  readonly revision?: number | null;
+  /**
+   * Lifecycle of the current revision, or `None` when unconfigured.
+   */
+  readonly state?: SocialProviderState | null;
+}
+
+/**
+ * Response of `GET /platform/social/providers`: every shared provider, in
+ * display order, configured or not.
+ */
+export interface SocialProvidersResponse {
+  /**
+   * Google, then GitHub.com.
+   */
+  readonly providers: readonly SocialProviderView[];
+}
+
+/**
+ * Direction of a sort.
+ */
+export type SortDirection = "asc" | "desc";
 
 /**
  * Sort direction of one declared physical sort key.
@@ -11952,180 +17894,40 @@ export interface SourceAnchor {
 }
 
 /**
- * Credential reference for Source read access. Every secret is a named
- * server-side environment variable resolved at read time; the Card carries
- * only the env-var *name*, never a secret value (Doctrine #7).
- *
- * `CredentialRef` (see `common.rs`) is a distinct type used on ServiceSpec
- * for outbound service identity. `SourceAuth` is the read-path credential
- * shape, scoped to Source Cards.
+ * A filter on a Run's producing source.
  */
-export type SourceAuth = SourceAuthNone | SourceAuthEnv | SourceAuthBasic | SourceAuthMultiEnv | SourceAuthSecretStore;
-
-/**
- * Username (non-secret) plus a password read from an env var.
- */
-export interface SourceAuthBasic {
+export interface SourceFilter {
   /**
-   * Server-side env-var name holding the password.
+   * Exact producing commit.
    */
-  readonly password_env: string;
-  readonly scheme: "basic";
+  readonly commit?: string | null;
   /**
-   * Login user (redacted in Debug output; omitted from logs to avoid accidental exposure).
+   * Exact producing Repository Card.
    */
-  readonly username: string;
+  readonly repository: CardRef;
 }
 
 /**
- * Single secret read from one env var (bearer token, password, connection
- * secret, key-pair, or service-account JSON delivered via env).
+ * Availability of one telemetry source.
  */
-export interface SourceAuthEnv {
-  /**
-   * Server-side env-var name holding the secret.
-   */
-  readonly env: string;
-  readonly scheme: "env";
-}
-
-/**
- * Multiple named secrets, each read from its own env var. Keys are logical
- * credential names (e.g. `api_key`, `app_key`); values are env-var names.
- */
-export interface SourceAuthMultiEnv {
-  readonly scheme: "multi_env";
-  /**
-   * Logical credential name → server-side env-var name.
-   */
-  readonly vars: Readonly<Record<string, string>>;
-}
-
-/**
- * No credential (public/unauthenticated endpoint).
- */
-export interface SourceAuthNone {
-  readonly scheme: "none";
-}
-
-/**
- * Secret stored in a server-side secret store (Vault, AWS SSM, GCP
- * Secret Manager). Carries only the provider identifier and secret path,
- * never the secret value.
- */
-export interface SourceAuthSecretStore {
-  /**
-   * Secret name or path within the provider.
-   */
-  readonly name: string;
-  /**
-   * Provider identifier, e.g. `vault`, `aws-ssm`, `gcp-secretmanager`.
-   */
-  readonly provider: string;
-  readonly scheme: "secret_store";
-}
-
-/**
- * Read-shape bucket. The top-level discriminator (`kind`) is the *shape of
- * data a consumer reads*, not the vendor. Vendors live inside each variant.
- */
-export type SourceKind = SourceKindObjectStore | SourceKindSqlWarehouse | SourceKindMetrics | SourceKindLogs | SourceKindTraces;
-
-/**
- * Log query. Yields log records.
- */
-export interface SourceKindLogs {
-  /**
-   * Vendor connection coordinates and auth.
-   */
-  readonly connection: LogConnection;
-  readonly kind: "logs";
-}
-
-/**
- * Metric/time-series query. Yields a labeled time series.
- */
-export interface SourceKindMetrics {
-  /**
-   * Vendor connection coordinates and auth.
-   */
-  readonly connection: MetricsConnection;
-  readonly kind: "metrics";
-}
-
-/**
- * Blobs at a URI parsed by `format`. Vendor (GCS/S3/Azure/file) is the
- * URI scheme. Yields a record stream.
- */
-export interface SourceKindObjectStore {
-  /**
-   * Credential reference for the object store. Defaults to `None`
-   * (unauthenticated / ambient IAM). Use `Env` for service-account
-   * keys or `SecretStore` for Vault/SSM-managed credentials.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * On-disk record format.
-   */
-  readonly format: ObjectFormat;
-  readonly kind: "object_store";
-  /**
-   * Object URI, e.g. `gs://bucket/prefix`, `s3://bucket/prefix`,
-   * `az://container/prefix`, or `file:///path`. Must not embed
-   * credentials in the authority component (Doctrine #7).
-   */
-  readonly uri: string;
-}
-
-/**
- * SQL query against a warehouse. Yields a row set.
- */
-export interface SourceKindSqlWarehouse {
-  /**
-   * Vendor connection coordinates and auth.
-   */
-  readonly connection: SqlConnection;
-  readonly kind: "sql_warehouse";
-}
-
-/**
- * Trace/span query. Yields spans.
- */
-export interface SourceKindTraces {
-  /**
-   * Vendor connection coordinates and auth.
-   */
-  readonly connection: TraceConnection;
-  readonly kind: "traces";
-}
-
-/**
- * Read-side reference to an external data system. Wyrd reads, never writes.
- */
-export interface SourceSpec {
-  /**
-   * Non-secret read defaults (projection, page size, time-window hints).
-   */
-  readonly defaults?: Readonly<Record<string, NonSecretValue>>;
-  /**
-   * Source description.
-   */
-  readonly description?: string | null;
-  /**
-   * Read-shape bucket plus its vendor connection.
-   */
-  readonly source: SourceKind;
-}
+export type SourceState = "unconfigured" | "available" | "unavailable";
 
 /**
  * Group source reference: verifiers.<name>.inputs.<slot> or verifiers.<name>.requirements.<requirement>.outcome, selecting one whole slot or requirement outcome per source execution.
  */
 export type SourceText = string;
 
+export type SpanId = string;
+
+/**
+ * Closed outcome category of one server span.
+ */
+export type SpanOutcome = "ok" | "error";
+
 /**
  * One typed Wyrd Card spec variant.
  */
-export type Spec = DataSpec | ModelSpec | ExperimentSpec | PromptSpec | AgentSpec | VerifierSpec | ServiceSpec | PolicySpec | McpSpec | AuditSpec | ArtifactSpec | TriggerSpec | OperatorSpec | SourceSpec | RepositorySpec;
+export type Spec = DataSpec | ModelSpec | ExperimentSpec | PromptSpec | AgentSpec | VerifierSpec | ServiceSpec | McpSpec | ArtifactSpec | RepositorySpec;
 
 /**
  * Canonical hash of a [`Spec`] over its RFC 8785 (JCS) canonicalized JSON.
@@ -12210,92 +18012,6 @@ export interface SplitStrategyIndices {
 export interface SplitStrategyMaterialized {
   readonly kind: "Materialized";
   readonly value: Ref;
-}
-
-/**
- * SQL-warehouse vendor connection. Discriminated by `vendor`.
- */
-export type SqlConnection = SqlConnectionBigQuery | SqlConnectionSnowflake | SqlConnectionPostgres;
-
-/**
- * Google BigQuery.
- */
-export interface SqlConnectionBigQuery {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Default dataset.
-   */
-  readonly dataset?: string | null;
-  /**
-   * Processing location, e.g. `US` or `EU`.
-   */
-  readonly location?: string | null;
-  /**
-   * GCP project id.
-   */
-  readonly project: string;
-  readonly vendor: "big_query";
-}
-
-/**
- * PostgreSQL (and wire-compatible engines).
- */
-export interface SqlConnectionPostgres {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Database name.
-   */
-  readonly database: string;
-  /**
-   * Host name.
-   */
-  readonly host: string;
-  /**
-   * TCP port.
-   */
-  readonly port?: number | null;
-  /**
-   * TLS mode, e.g. `require` or `verify-full`.
-   */
-  readonly sslmode?: string | null;
-  readonly vendor: "postgres";
-}
-
-/**
- * Snowflake.
- */
-export interface SqlConnectionSnowflake {
-  /**
-   * Account identifier.
-   */
-  readonly account: string;
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Database.
-   */
-  readonly database: string;
-  /**
-   * Session role.
-   */
-  readonly role?: string | null;
-  /**
-   * Default schema.
-   */
-  readonly schema?: string | null;
-  readonly vendor: "snowflake";
-  /**
-   * Virtual warehouse.
-   */
-  readonly warehouse: string;
 }
 
 /**
@@ -12473,6 +18189,524 @@ export interface StepResult {
 export type StepStatus = "succeeded" | "failed" | "skipped";
 
 /**
+ * Budget on current retained standalone-object bytes.
+ *
+ * Has no period: confirmed deletion frees capacity once measurement
+ * refreshes. Bifrost-owned data and metadata files do not count.
+ */
+export interface StorageCapacityBudget {
+  /**
+   * Retained standalone-object bytes allowed.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+}
+
+/**
+ * Budget on current retained standalone-object bytes.
+ *
+ * Has no period: confirmed deletion frees capacity once measurement
+ * refreshes. Bifrost-owned data and metadata files do not count.
+ */
+export interface StorageCapacityBudgetInput {
+  /**
+   * Retained standalone-object bytes allowed.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion?: BudgetExhaustionAction;
+}
+
+/**
+ * Monthly standalone-object storage-time pricing in GiB-months.
+ *
+ * Overage is measured GiB-months above `included_gib_month`, priced at
+ * `overage_per_gib_month` in the parent pricing currency.
+ */
+export interface StoragePricing {
+  /**
+   * GiB-months included each month; zero is valid.
+   */
+  readonly included_gib_month: Decimal;
+  /**
+   * Amount per overage GiB-month; zero is valid.
+   */
+  readonly overage_per_gib_month: Decimal;
+}
+
+/**
+ * One stored artifact.
+ */
+export interface StoredArtifactEntry {
+  /**
+   * Optional MIME type.
+   */
+  readonly content_type?: string | null;
+  /**
+   * Relative artifact path.
+   */
+  readonly relative_path: RelativeArtifactPath;
+  /**
+   * Base64-encoded SHA-256.
+   */
+  readonly sha256: string;
+  /**
+   * Stored byte length.
+   */
+  readonly size_bytes: number;
+}
+
+/**
+ * One stored standalone object the caller may see.
+ */
+export type StoredObject = StoredObjectFile | StoredObjectCardFile | StoredObjectCardDefinition;
+
+/**
+ * A Card's stored definition, deleted only with that Card.
+ */
+export interface StoredObjectCardDefinition {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "card_definition";
+  /**
+   * The owning Card; `None` once it is no longer registered.
+   */
+  readonly owner?: CardRef | null;
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+}
+
+/**
+ * A file a Card declared, deleted only with that Card.
+ */
+export interface StoredObjectCardFile {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "card_file";
+  /**
+   * The owning Card; `None` once it is no longer registered.
+   */
+  readonly owner?: CardRef | null;
+  /**
+   * The path the file has inside its Card.
+   */
+  readonly path: string;
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+}
+
+/**
+ * A standalone verification File bound to no Card.
+ */
+export interface StoredObjectFile {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "file";
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * The content's SHA-256 as lowercase hex.
+   */
+  readonly sha256: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+  /**
+   * The id that deletes the File.
+   */
+  readonly upload_id: UploadId;
+}
+
+/**
+ * One page of the stored objects the caller may see, newest first.
+ *
+ * A page reads a bounded span of history, so it can hold fewer objects than
+ * its limit, or none, while `next_cursor` still names older ones.
+ */
+export interface StoredObjectPage {
+  /**
+   * Capacity measured at or before this instant may still count a deleted
+   * object: the latest deletion of an object the caller may see, among
+   * those since `searched_from`, plus the most a server's clock and the
+   * measuring clock can differ by. `None` when none was deleted.
+   */
+  readonly capacity_pending_until?: string | null;
+  /**
+   * Whether standalone Files are listed, which needs an explicit
+   * `storage:delete` grant.
+   */
+  readonly files_included: boolean;
+  /**
+   * The page's objects, newest first.
+   */
+  readonly items: readonly StoredObject[];
+  /**
+   * Continues with older objects; `None` once all of them were searched.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The page holds every visible object stored from this instant up to
+   * where the page began.
+   */
+  readonly searched_from: string;
+}
+
+/**
+ * Position and size of one stored-object page.
+ */
+export interface StoredObjectQuery {
+  /**
+   * The previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size from 1 to 100; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * What moving to a plan does.
+ */
+export type SubscriptionChange = "start" | "upgrade" | "downgrade" | "cancel";
+
+/**
+ * One payment to confirm.
+ */
+export interface SubscriptionCheckout {
+  /**
+   * The reserved operation.
+   */
+  readonly operation_id: SubscriptionOperationId;
+  /**
+   * The billing authority's checkout page for it. The link is short-lived;
+   * send the same request again for a new one to the same operation.
+   */
+  readonly url: string;
+}
+
+/**
+ * A failed renewal payment and what happens while it stays unpaid.
+ *
+ * Every date counts from the original due time; a payment retry, a repeated
+ * event or a provider outage never moves one. Nothing here erases data, and
+ * the workspace's ordinary retention continues unchanged.
+ */
+export interface SubscriptionDelinquency {
+  /**
+   * When the subscription closes and access narrows to administrators.
+   */
+  readonly closes_at: string;
+  /**
+   * When the renewal was originally due.
+   */
+  readonly due_at: string;
+  /**
+   * End of normal service: new ingest, uploads, executions and Gateway calls
+   * stop, and so do renewals.
+   */
+  readonly restricts_at: string;
+  /**
+   * When self-service recovery ends and an operator reviews the workspace.
+   */
+  readonly review_at: string;
+  /**
+   * When the payment was confirmed, which restored normal access; absent
+   * while the workspace must still act.
+   */
+  readonly settled_at?: string | null;
+  /**
+   * How far it has gone, or had when it was paid.
+   */
+  readonly stage: DelinquencyStage;
+}
+
+/**
+ * The limits a workspace is held to under one plan; an absent one is
+ * unlimited.
+ */
+export interface SubscriptionLimits {
+  /**
+   * Most members with access before normal writes stop.
+   */
+  readonly member_limit?: number | null;
+  /**
+   * Standalone storage before new objects are refused.
+   */
+  readonly object_storage_bytes?: number | null;
+}
+
+/**
+ * One plan the workspace can move to, at its quoted price.
+ */
+export interface SubscriptionOffer {
+  /**
+   * Ingress bytes the cycle gains once the payment is confirmed.
+   */
+  readonly added_bytes: number;
+  /**
+   * Charged now, before tax; zero for a change at the end of the cycle.
+   */
+  readonly amount_due: Decimal;
+  /**
+   * What moving to it does.
+   */
+  readonly change: SubscriptionChange;
+  /**
+   * When the change applies; absent when it applies once paid.
+   */
+  readonly effective_at?: string | null;
+  /**
+   * Limits then in force, with the operator's overrides and the
+   * workspace's own tighter limits.
+   */
+  readonly limits: SubscriptionLimits;
+  /**
+   * The plan.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * The plan's retention, when it is shorter than the current plan's: older
+   * data may then be permanently removed, which the request acknowledges.
+   */
+  readonly shorter_retention?: ExpirationHorizon | null;
+}
+
+/**
+ * Server-minted identity of one subscription change.
+ *
+ * Reserved before the billing authority is asked to charge, and reused by
+ * every retry, so one change is charged and applied once.
+ */
+export type SubscriptionOperationId = string;
+
+/**
+ * One plan: what it costs and what it grants.
+ *
+ * `pricing.bifrost_ingress.included_bytes` is the full allowance of one
+ * monthly cycle.
+ */
+export interface SubscriptionPlan {
+  /**
+   * Name shown to people.
+   */
+  readonly label: string;
+  /**
+   * Stable plan name, unique in its catalog.
+   */
+  readonly name: string;
+  /**
+   * Monthly price, included ingress and excess rate.
+   */
+  readonly pricing: UsagePricing;
+  /**
+   * Plan default limits; operator overrides and the workspace's own limits
+   * still apply beside them.
+   */
+  readonly resources: TenantResourcePolicyV1;
+}
+
+/**
+ * What a pending change was quoted, pinned when it was reserved.
+ */
+export interface SubscriptionQuote {
+  /**
+   * Ingress bytes the cycle gains.
+   */
+  readonly added_bytes: number;
+  /**
+   * Charged once, before tax.
+   */
+  readonly amount_due: Decimal;
+  /**
+   * What the change does.
+   */
+  readonly change: SubscriptionChange;
+  /**
+   * When the quote can no longer be paid, which ends a checkout nobody
+   * finished; absent only on a first plan reserved before those expired too.
+   */
+  readonly expires_at?: string | null;
+  /**
+   * When it was priced.
+   */
+  readonly quoted_at: string;
+}
+
+/**
+ * The workspace's subscription, from locally confirmed terms.
+ */
+export interface SubscriptionStatus {
+  /**
+   * Current catalog revision, which a change request names.
+   */
+  readonly catalog_revision: string;
+  /**
+   * Credits and refunds of that invoice.
+   */
+  readonly credits: readonly CycleCredit[];
+  /**
+   * The failed renewal payment the workspace must resolve, or the latest one
+   * it did; absent without one.
+   */
+  readonly delinquency?: SubscriptionDelinquency | null;
+  /**
+   * The latest invoice: for the previous cycle's excess and this cycle's
+   * price, or a closed subscription's last excess. While an unpaid renewal
+   * holds the workspace back, the oldest one still owed instead. Absent until
+   * one is issued, a day after its cycle ended.
+   */
+  readonly invoice?: CycleInvoice | null;
+  /**
+   * The limits in force now, with the operator's overrides and the
+   * workspace's own tighter limits.
+   */
+  readonly limits: SubscriptionLimits;
+  /**
+   * Members with access now; one whose access was revoked holds no seat.
+   */
+  readonly members: number;
+  /**
+   * Plans this workspace can move to now; empty while a change is pending
+   * or scheduled.
+   */
+  readonly offers: readonly SubscriptionOffer[];
+  /**
+   * The change waiting for the billing authority.
+   */
+  readonly pending?: PendingSubscription | null;
+  /**
+   * Effective policy revision, which a change request names.
+   */
+  readonly policy_revision: TenantPolicyRevisionId;
+  /**
+   * When the offers were priced, by the server's clock; a change request
+   * names it and is refused once the quote is too old.
+   */
+  readonly quoted_at: string;
+  /**
+   * Latest measured standalone storage; absent until measured.
+   */
+  readonly standalone_bytes?: number | null;
+  /**
+   * The current cycle; absent for a workspace that never had a paid plan.
+   */
+  readonly term?: SubscriptionTerm | null;
+  /**
+   * The previous cycle's confirmed shortfall, added to the next invoice.
+   */
+  readonly undercharge?: CycleUndercharge | null;
+}
+
+/**
+ * One monthly cycle at the prices and allowances it was sold at.
+ */
+export interface SubscriptionTerm {
+  /**
+   * This cycle's price before tax, with every upgrade's addition, whether or
+   * not it was invoiced or paid yet.
+   */
+  readonly base_amount: Decimal;
+  /**
+   * What this cycle's checkouts were charged; absent without one. A renewal
+   * is charged by an invoice instead.
+   */
+  readonly checkout?: CheckoutPayment | null;
+  /**
+   * Exclusive end of the cycle: the subscription's own UTC day and time,
+   * clamped to the last day of a short month.
+   */
+  readonly ends_at: string;
+  /**
+   * Bytes included in this cycle, with every upgrade's addition.
+   */
+  readonly included_bytes: number;
+  /**
+   * The operation that granted the plan; absent on the free plan.
+   */
+  readonly operation_id?: SubscriptionOperationId | null;
+  /**
+   * The part of `base_amount` whose payment the billing authority confirmed,
+   * before tax.
+   */
+  readonly paid_amount: Decimal;
+  /**
+   * The pinned terms, whatever the catalog offers now.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * The change that replaces the plan when the cycle ends.
+   */
+  readonly scheduled?: ScheduledChange | null;
+  /**
+   * When the cycle began.
+   */
+  readonly starts_at: string;
+  /**
+   * Use measured so far; absent until measured.
+   */
+  readonly usage?: SubscriptionUsage | null;
+}
+
+/**
+ * One cycle's measured ingress and what it costs before tax.
+ */
+export interface SubscriptionUsage {
+  /**
+   * Accepted bytes in the cycle.
+   */
+  readonly accepted_bytes: number;
+  /**
+   * Price of the bytes beyond the allowance, each at the rate in effect
+   * when it was accepted.
+   */
+  readonly excess_amount: Decimal;
+  /**
+   * When the bytes were measured.
+   */
+  readonly measured_at: string;
+  /**
+   * Included bytes not yet used.
+   */
+  readonly remaining_bytes: number;
+  /**
+   * `base_amount` and `excess_amount` together.
+   */
+  readonly total_amount: Decimal;
+}
+
+/**
+ * The Wyrd subsystem a registered server operation belongs to.
+ */
+export type Subsystem = "http" | "verification" | "gateway" | "bifrost" | "otlp";
+
+/**
  * A suggested replacement of exactly one retained source range.
  */
 export interface SuggestedEdit {
@@ -12484,6 +18718,179 @@ export interface SuggestedEdit {
    * The complete replacement text of that range.
    */
   readonly replacement: string;
+}
+
+/**
+ * `GET /v1/tenants/{tenantKey}/bifrost/expiration` response: one page of the expirable tables
+ * the calling tenant has registered, ordered by namespace and name.
+ */
+export interface TableExpirationList {
+  /**
+   * Present when more tables may follow; pass it as `cursor`.
+   */
+  readonly next_cursor?: string;
+  /**
+   * Expirable tables on this page; retained tables are omitted.
+   */
+  readonly tables: readonly TableExpirationView[];
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/bifrost/expiration`: one bounded page of the calling
+ * tenant's expirable tables, ordered by fully-qualified name.
+ *
+ * A cursor resumes strictly after the last table of the page that issued
+ * it. It confers no authority: every page is tenant-scoped and re-checked.
+ */
+export interface TableExpirationListQuery {
+  /**
+   * Opaque continuation from the previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, 1–200; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * One tenant's stored expiration rule for one table.
+ */
+export interface TableExpirationPolicy {
+  /**
+   * Stored horizon; `null` explicitly retains every partition.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+  /**
+   * When the rule was last written.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * One expirable table's declaration, stored tenant policy, and the horizon
+ * Forge currently enforces for the calling tenant.
+ */
+export interface TableExpirationView {
+  /**
+   * The operator's retention ceiling for this table, which the tenant's
+   * choices cannot lift; always `null` for a deployment table.
+   */
+  readonly ceiling?: ExpirationHorizon | null;
+  /**
+   * Horizon the table declares for a tenant without a rule or default.
+   */
+  readonly default?: ExpirationHorizon | null;
+  /**
+   * Horizon Forge enforces now; `null` retains every partition.
+   */
+  readonly effective?: ExpirationHorizon | null;
+  /**
+   * Shortest horizon a tenant may store, when declared.
+   */
+  readonly minimum?: ExpirationHorizon | null;
+  /**
+   * Table name.
+   */
+  readonly name: string;
+  /**
+   * Logical namespace, such as `bifrost.datasets`.
+   */
+  readonly namespace: string;
+  /**
+   * Who owns the horizon; only `tenant` tables accept a policy.
+   */
+  readonly owner: ExpirationOwner;
+  /**
+   * The tenant's exact rule; always `null` for a deployment table.
+   */
+  readonly policy?: TableExpirationPolicy | null;
+  /**
+   * The tenant default retention, which applies without a rule ahead of
+   * `default`; always `null` for a deployment table.
+   */
+  readonly tenant_default?: ExpirationHorizon | null;
+}
+
+/**
+ * One column of a native table preview.
+ */
+export interface TablePreviewColumn {
+  /**
+   * Arrow type, as displayed.
+   */
+  readonly data_type: string;
+  /**
+   * Column name.
+   */
+  readonly name: string;
+  /**
+   * Whether the column may hold nulls.
+   */
+  readonly nullable: boolean;
+}
+
+/**
+ * Retention override for one exact fully qualified Bifrost table.
+ *
+ * `Some(horizon)` selects that horizon; a present rule with `null` explicitly
+ * retains; a table without a rule inherits `default_retention`.
+ */
+export interface TableRetentionRule {
+  /**
+   * Horizon for the table, or `null` to retain it explicitly.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+  /**
+   * Exact fully qualified Bifrost table name; no wildcards.
+   *
+   * The server write path validates the name with the existing Bifrost
+   * table-name owner; this contract checks only that it is not repeated.
+   */
+  readonly table: string;
+}
+
+/**
+ * One source row's projected cells.
+ */
+export interface TableRow {
+  /**
+   * Cell text in [`OpenedTable::columns`] order.
+   */
+  readonly cells: readonly string[];
+  /**
+   * The evidence reference a Verdict cites this row by, issued when the
+   * source is an exact Artifact original; absent otherwise.
+   */
+  readonly reference?: string | null;
+  /**
+   * One-based source row number; the header is row 1.
+   */
+  readonly row: number;
+}
+
+/**
+ * A table selection: projected columns and a bounded run of data rows.
+ */
+export interface TableSelection {
+  /**
+   * Header names to project, in the order returned; every column when
+   * absent.
+   */
+  readonly columns?: readonly string[] | null;
+  /**
+   * `next_cursor` of a previous open of this same source and selection;
+   * it carries the projection and limit, so neither is repeated.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Most data rows; [`DEFAULT_PAGE`] when absent, at most [`MAX_PAGE`].
+   */
+  readonly limit?: number | null;
+  /**
+   * The XLSX sheet to read; the first sheet when absent. A CSV has none.
+   */
+  readonly sheet?: string | null;
 }
 
 /**
@@ -12501,9 +18908,164 @@ export type TaskId = string;
 export type TaskType = "BinaryClassification" | "MultiClassClassification" | "Regression" | "Clustering" | "AnomalyDetection" | "Forecasting" | "Generation" | "Other";
 
 /**
+ * `GET /platform/telemetry/status`: safe configuration and health only,
+ * without backend addresses or secrets.
+ */
+export interface TelemetryStatus {
+  /**
+   * The Prometheus-compatible metrics backend.
+   */
+  readonly metrics: SourceState;
+  /**
+   * Documented scrape interval the panels assume.
+   */
+  readonly scrape_interval_seconds: number;
+  /**
+   * Self-collected server traces.
+   */
+  readonly traces: TraceCollectionStatus;
+}
+
+/**
+ * The tenant default retention: the body of
+ * `PUT /v1/tenants/{tenantKey}/bifrost/expiration/default` and the reply of both its routes.
+ *
+ * It applies to every tenant-owned table without an exact rule, ahead of the
+ * table's declared default, and never below the table's minimum. It never
+ * expires Cards or standalone Files.
+ */
+export interface TenantDefaultRetention {
+  /**
+   * Default horizon; `null` stores no default, so tables keep their
+   * declared default or are retained.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+}
+
+/**
+ * Query of `GET /platform/tenants`: keyset paging, newest first. Without
+ * `limit` every live tenant is listed.
+ */
+export interface TenantListQuery {
+  /**
+   * Last tenant `id` of the previous page.
+   */
+  readonly after?: DataTenantId | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep tenants whose slug or display name contains this text, ignoring
+   * case. At most 128 characters.
+   */
+  readonly q?: string | null;
+  /**
+   * Keep tenants in this lifecycle state.
+   */
+  readonly status?: TenantStatusFilter | null;
+}
+
+/**
+ * The live tenant directory.
+ *
+ * Every lifecycle state is listed, soft-deleted rows excluded: an operator's
+ * first question about a tenant is usually why it is not active, so filtering
+ * to `active` would hide exactly the rows worth looking at.
+ */
+export interface TenantListResponse {
+  /**
+   * `after` for the next page; `null` when no further tenant exists.
+   */
+  readonly next: DataTenantId | null;
+  /**
+   * Tenants newest first.
+   */
+  readonly tenants: readonly ProvisionedTenant[];
+}
+
+/**
+ * Server-minted identity of one immutable tenant policy revision.
+ *
+ * The effective revision pins the tenant's complete evaluated policy,
+ * including protected operator rules, so a change from either source
+ * mints a new one. Distinct from the document's `schema_version`.
+ */
+export type TenantPolicyRevisionId = string;
+
+/**
+ * Resource budgets, Bifrost retention, and the tenant member limit.
+ *
+ * Every field is optional: an absent budget is not configured, an absent
+ * `default_retention` retains, and an absent `member_limit` is unlimited.
+ * Retention applies only to eligible Bifrost tables and never expires Cards
+ * or standalone Files.
+ */
+export interface TenantResourcePolicyV1 {
+  /**
+   * Budget on accepted logical Bifrost ingress per UTC calendar period.
+   */
+  readonly bifrost_ingress?: IngressBudget | null;
+  /**
+   * Horizon for eligible tables without a rule; absent retains.
+   */
+  readonly default_retention?: ExpirationHorizon | null;
+  /**
+   * Most tenant members the provisioning owner admits; absent is
+   * unlimited. Not a byte counter.
+   */
+  readonly member_limit?: number | null;
+  /**
+   * Budget on current retained standalone-object bytes.
+   */
+  readonly object_storage?: StorageCapacityBudget | null;
+  /**
+   * Exact per-table overrides; at most one rule per table.
+   */
+  readonly retention: readonly TableRetentionRule[];
+}
+
+/**
+ * Resource budgets, Bifrost retention, and the tenant member limit.
+ *
+ * Every field is optional: an absent budget is not configured, an absent
+ * `default_retention` retains, and an absent `member_limit` is unlimited.
+ * Retention applies only to eligible Bifrost tables and never expires Cards
+ * or standalone Files.
+ */
+export interface TenantResourcePolicyV1Input {
+  /**
+   * Budget on accepted logical Bifrost ingress per UTC calendar period.
+   */
+  readonly bifrost_ingress?: IngressBudgetInput | null;
+  /**
+   * Horizon for eligible tables without a rule; absent retains.
+   */
+  readonly default_retention?: ExpirationHorizon | null;
+  /**
+   * Most tenant members the provisioning owner admits; absent is
+   * unlimited. Not a byte counter.
+   */
+  readonly member_limit?: number | null;
+  /**
+   * Budget on current retained standalone-object bytes.
+   */
+  readonly object_storage?: StorageCapacityBudgetInput | null;
+  /**
+   * Exact per-table overrides; at most one rule per table.
+   */
+  readonly retention?: readonly TableRetentionRule[];
+}
+
+/**
  * Human-visible tenant slug resolved to a DataTenantId at the auth boundary.
  */
 export type TenantSlug = string;
+
+/**
+ * The lifecycle states a tenant directory page can be filtered by.
+ */
+export type TenantStatusFilter = "active" | "suspended" | "provisioning" | "failed";
 
 /**
  * Config for the Tensorflow model interface.
@@ -12535,6 +19097,54 @@ export interface TextMeta {
    * Optional manifest Artifact card reference.
    */
   readonly manifest_ref?: Ref | null;
+}
+
+/**
+ * A text selection: one page or slide of a document, or a run of its
+ * located units; an empty one is the first [`DEFAULT_PAGE`] units.
+ *
+ * Units are what citations locate: PDF pages and PPTX slides, DOCX and
+ * XLSX text fields by JSON pointer, and the lines of every other text
+ * format, HTML included as its source.
+ */
+export interface TextSelection {
+  /**
+   * `next_cursor` of a previous text open of this same source; it
+   * carries the position and limit, so neither is repeated.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Most units; [`DEFAULT_PAGE`] when absent, at most [`MAX_PAGE`].
+   */
+  readonly limit?: number | null;
+  /**
+   * The one PDF page or PPTX slide to read; it cannot combine with
+   * `start`, `limit`, or `cursor`.
+   */
+  readonly page?: number | null;
+  /**
+   * One-based first unit; 1 when absent.
+   */
+  readonly start?: number | null;
+}
+
+/**
+ * One located unit of text, as a citation names it.
+ */
+export interface TextUnit {
+  /**
+   * Where the unit is in the source.
+   */
+  readonly locator: Locator;
+  /**
+   * The evidence reference a Verdict cites this unit by, issued when the
+   * source is an exact Artifact original; absent otherwise.
+   */
+  readonly reference?: string | null;
+  /**
+   * The unit's text.
+   */
+  readonly text: string;
 }
 
 /**
@@ -12698,58 +19308,50 @@ export type TorchSaveFormat = "Safetensors" | "Pickle";
 export type TorchSaveFormat2 = "Safetensors" | "Pickle";
 
 /**
- * Trace vendor connection. Discriminated by `vendor`.
- *
- * No `OtlpHttp` variant: OTLP (OpenTelemetry Protocol) is an
- * ingestion/push protocol. Wyrd reads traces from vendor query APIs
- * (Jaeger HTTP Query API, Tempo HTTP API, Datadog APM REST), which are
- * distinct from OTLP ingest endpoints.
+ * Self-collected trace health on the answering replica. Counters are
+ * process-local and reset at restart; they cannot prove zero historical loss.
  */
-export type TraceConnection = TraceConnectionTempo | TraceConnectionDatadogApm | TraceConnectionJaeger;
-
-/**
- * Datadog APM.
- */
-export interface TraceConnectionDatadogApm {
+export interface TraceCollectionStatus {
   /**
-   * Credential reference.
+   * Records dropped since start: full producer, oversize, unattached.
    */
-  readonly auth?: SourceAuth;
+  readonly dropped: number;
   /**
-   * API site, e.g. `datadoghq.com`.
+   * Days spans stay visible.
    */
-  readonly site: string;
-  readonly vendor: "datadog_apm";
+  readonly retention_days: number;
+  /**
+   * The operator sample ratio in `[0, 1]`.
+   */
+  readonly sample_ratio: number;
+  /**
+   * Safe records staged since start.
+   */
+  readonly staged: number;
+  /**
+   * Whether self-collection is enabled and its writer attached.
+   */
+  readonly state: SourceState;
+  /**
+   * The operator trace verbosity directive.
+   */
+  readonly trace_filter: string;
 }
 
 /**
- * Jaeger.
+ * What a trace-detail page could not show.
  */
-export interface TraceConnectionJaeger {
+export interface TraceCoverage {
   /**
-   * Credential reference.
+   * Spans on this page whose parent is not among the retained server spans
+   * of the trace: a client parent, an omitted span, or one not retained.
+   * The server view is incomplete there; nothing fills the gap.
    */
-  readonly auth?: SourceAuth;
+  readonly missing_parents: number;
   /**
-   * Query endpoint URL.
+   * Whether further pages follow.
    */
-  readonly endpoint: string;
-  readonly vendor: "jaeger";
-}
-
-/**
- * Grafana Tempo.
- */
-export interface TraceConnectionTempo {
-  /**
-   * Credential reference.
-   */
-  readonly auth?: SourceAuth;
-  /**
-   * Query endpoint URL.
-   */
-  readonly endpoint: string;
-  readonly vendor: "tempo";
+  readonly paged: boolean;
 }
 
 export type TraceId = string;
@@ -12758,6 +19360,11 @@ export type TraceId = string;
  * Closed correlated log scope supported by the Trace detail screen.
  */
 export type TraceLogScope = "trace" | "span";
+
+/**
+ * The order of a trace search.
+ */
+export type TraceOrder = "newest" | "slowest";
 
 /**
  * Originating Observe Traces/Spans search context preserved by a Trace link.
@@ -12805,6 +19412,74 @@ export interface TraceOriginState {
  * Originating Observe signal tab for a shared Trace detail link.
  */
 export type TraceOriginTab = "traces" | "spans";
+
+/**
+ * `POST /platform/telemetry/traces/search`: bounded safe filters only.
+ */
+export interface TraceSearchRequest {
+  /**
+   * Continuation from a previous page; only a newest-first search has one.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Window start; defaults to fifteen minutes before `to`.
+   */
+  readonly from?: string | null;
+  /**
+   * Page size, 1–200; defaults to 100.
+   */
+  readonly limit?: number | null;
+  /**
+   * Only traces whose earliest span lasted at least this long.
+   */
+  readonly min_duration_ms?: number | null;
+  /**
+   * Only traces whose earliest span is this registered operation.
+   */
+  readonly operation?: string | null;
+  /**
+   * Newest first when absent.
+   */
+  readonly order?: TraceOrder | null;
+  /**
+   * Only traces whose earliest span had this outcome.
+   */
+  readonly outcome?: SpanOutcome | null;
+  /**
+   * Only traces recorded by this replica.
+   */
+  readonly replica?: string | null;
+  /**
+   * Only traces whose earliest span is in this subsystem.
+   */
+  readonly subsystem?: Subsystem | null;
+  /**
+   * Window end; defaults to now.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * Answer of a trace search, in the requested order.
+ */
+export interface TraceSearchResponse {
+  /**
+   * Window actually searched.
+   */
+  readonly from: string;
+  /**
+   * Continuation, present only when more traces may match.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Window actually searched.
+   */
+  readonly to: string;
+  /**
+   * Matching traces.
+   */
+  readonly traces: readonly ServerTraceSummary[];
+}
 
 /**
  * Closed navigation state for a shared Trace detail view.
@@ -13079,9 +19754,90 @@ export interface TriggerSpecSchedule {
 }
 
 /**
+ * The tenant's trusted issuers, or one page of them, ordered by issuer.
+ */
+export interface TrustedIssuerPage {
+  /**
+   * Redacted issuers.
+   */
+  readonly issuers: readonly TrustedIssuerView[];
+  /**
+   * `after` for the next page; `null` when no further issuer exists.
+   */
+  readonly next: string | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/admin/trusted-issuers`: issuer-keyed paging and an
+ * optional filter to issuers that hold a client secret. Without `limit`
+ * every matching issuer is listed.
+ */
+export interface TrustedIssuerQuery {
+  /**
+   * Last `issuer` of the previous page.
+   */
+  readonly after?: string | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * `true` lists only issuers authenticating with a client secret
+   * (`SecretBasic` or `SecretPost`).
+   */
+  readonly secret_only?: boolean | null;
+}
+
+/**
+ * Redacted issuer projection. Never carries the client secret.
+ */
+export interface TrustedIssuerView {
+  /**
+   * Claim-to-principal mapping.
+   */
+  readonly claim_mapping: ClaimMappingPayload;
+  /**
+   * Client-auth method, rendered as a string.
+   */
+  readonly client_auth: string;
+  /**
+   * Client id Wyrd presents to the issuer.
+   */
+  readonly client_id: string;
+  /**
+   * Roles granted to every principal from this issuer.
+   */
+  readonly default_roles: readonly string[];
+  /**
+   * Expected audience for tokens from this issuer.
+   */
+  readonly expected_audience: string;
+  /**
+   * Mapping from issuer group to Wyrd roles.
+   */
+  readonly group_role_map: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Normalized issuer URL.
+   */
+  readonly issuer: string;
+  /**
+   * JWKS key-cache TTL in seconds.
+   */
+  readonly jwks_ttl_secs: number;
+  /**
+   * Resolved JWKS URI.
+   */
+  readonly jwks_uri: string;
+  /**
+   * Principal kind, rendered as a string.
+   */
+  readonly principal_kind: string;
+}
+
+/**
  * Card kinds whose `spec` and `status` `cards.get` types.
  */
-export type TypedCardKind = "Data" | "Model" | "Artifact" | "Experiment" | "Prompt" | "Agent" | "Mcp" | "Service" | "Audit" | "Verifier" | "Trigger" | "Operator" | "Repository";
+export type TypedCardKind = "Data" | "Model" | "Artifact" | "Experiment" | "Prompt" | "Agent" | "Mcp" | "Service" | "Verifier" | "Repository";
 
 /**
  * One named evidence slot.
@@ -13151,6 +19907,11 @@ export interface TypedInputSlotTrace {
 }
 
 /**
+ * Admission of a call whose cost cannot be bounded.
+ */
+export type UnknownCostPolicy = "reject" | "allow_unpriced";
+
+/**
  * Save one new revision on top of `base_revision`.
  */
 export interface UpdateAnalyticsAssetRequest {
@@ -13170,6 +19931,523 @@ export interface UpdateAnalyticsAssetRequest {
    * Title, 1–200 characters.
    */
   readonly title: string;
+}
+
+/**
+ * `PATCH /v1/tenants/{tenantKey}/destinations/{destination_id}` body.
+ *
+ * Omitted fields are kept. The name is not patchable.
+ */
+export interface UpdateDestinationRequest {
+  /**
+   * Replacement connection, routing, and default message.
+   */
+  readonly channel?: NotifyChannel | null;
+  /**
+   * The revision this edit was prepared from; a destination changed since
+   * then refuses it.
+   */
+  readonly revision: number;
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+}
+
+/**
+ * `PATCH /v1/tenants/{tenantKey}/operator-connections/{connection_id}` body.
+ *
+ * Omitted fields are preserved; a supplied secret replaces the encrypted
+ * secret atomically. The provider tag must equal the stored provider, and the
+ * name is not patchable.
+ */
+export type UpdateOperatorConnectionRequest = UpdateOperatorConnectionRequestSlack | UpdateOperatorConnectionRequestPagerDuty | UpdateOperatorConnectionRequestHttp;
+
+/**
+ * Update an HTTP connection.
+ */
+export interface UpdateOperatorConnectionRequestHttp {
+  /**
+   * Replacement credential; may change its scheme and header name.
+   */
+  readonly auth?: HttpConnectionAuth | null;
+  /**
+   * Replacement origin.
+   */
+  readonly origin?: HttpsOrigin | null;
+  readonly provider: "http";
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+}
+
+/**
+ * Update a PagerDuty connection.
+ */
+export interface UpdateOperatorConnectionRequestPagerDuty {
+  /**
+   * Replacement Global Integration key.
+   */
+  readonly integration_key?: SecretBearer | null;
+  readonly provider: "pager_duty";
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+}
+
+/**
+ * Update a Slack connection.
+ */
+export interface UpdateOperatorConnectionRequestSlack {
+  /**
+   * Replacement bot token.
+   */
+  readonly bot_token?: SecretBearer | null;
+  readonly provider: "slack";
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+  /**
+   * Replacement workspace ID.
+   */
+  readonly workspace_id?: string | null;
+}
+
+/**
+ * Typed upload identifier displayed as `wyu_{uuid_v7}`.
+ */
+export type UploadId = string;
+
+/**
+ * Accepted ingress of one source in one bucket.
+ */
+export interface UsageBucket {
+  /**
+   * Exact logical bytes accepted.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * Opaque objects accepted; meter version 1 counts none, since object
+   * content is retained storage, not ingress.
+   */
+  readonly objects: number | bigint;
+  /**
+   * Rows accepted.
+   */
+  readonly rows: number | bigint;
+  /**
+   * Category the data was accepted under.
+   */
+  readonly source: UsageSource;
+  /**
+   * UTC start of the hour or day the data was accepted in.
+   */
+  readonly start: string;
+}
+
+/**
+ * Estimated charges of one UTC calendar month under the pricing revision
+ * pinned to it.
+ *
+ * The revision in effect at the month's start prices the whole month; a
+ * later pricing change applies from the next month, so a month is never
+ * repriced or prorated. Amounts are exact sums of exact per-category
+ * charges, rendered with at most 12 fractional digits (longer fractions
+ * truncate), in `currency`; formatting them for display is the reader's.
+ * An unpriced category contributes a known zero. A category whose usage is
+ * unknown, such as ingress of a month that began before accounting or
+ * retained history, is `None`, and so is `total_amount`: an incomplete sum
+ * is never a claimed total.
+ */
+export interface UsageEstimate {
+  /**
+   * The monthly base fee.
+   */
+  readonly base_amount: Decimal;
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Charge for accepted Bifrost ingress above the included bytes; `None`
+   * when the month's ingress is not completely measured.
+   */
+  readonly ingress_amount?: Decimal | null;
+  /**
+   * The pricing revision the month is priced under.
+   */
+  readonly pricing_revision: UsagePricingRevisionId;
+  /**
+   * Whether an amount may still grow, as the report's totals may.
+   */
+  readonly provisional: boolean;
+  /**
+   * Charge for standalone object storage-time above the included
+   * GiB-months; `None` when it is not completely measured.
+   */
+  readonly storage_amount?: Decimal | null;
+  /**
+   * The base fee plus both charges; `None` while either is unknown.
+   */
+  readonly total_amount?: Decimal | null;
+}
+
+/**
+ * How current the recorded totals are.
+ *
+ * Accounting is eventual: accepted data is counted after it is staged and
+ * published, and the background projector records it within about a minute
+ * after that. `last_projected_at` is not proof that all earlier intake is
+ * counted; a backlog means some hours may still grow.
+ */
+export interface UsageFreshness {
+  /**
+   * When the latest delivery of this tenant's usage was recorded; `None`
+   * when none has been.
+   */
+  readonly last_projected_at?: string | null;
+  /**
+   * When the oldest pending summary was published; `None` without backlog.
+   */
+  readonly oldest_pending_at?: string | null;
+  /**
+   * Published summaries not yet recorded in the usage table.
+   */
+  readonly pending_summaries: number;
+}
+
+/**
+ * Period a usage read groups its buckets by, in UTC.
+ */
+export type UsageGranularity = "hour" | "day";
+
+/**
+ * Monthly resource pricing used for usage estimates.
+ *
+ * Separate from budgets: included amounts never refuse work. An absent
+ * category has no configured charge; zero amounts are valid. One revision
+ * applies to a whole UTC calendar month and a change takes effect the next
+ * month, without proration.
+ */
+export interface UsagePricing {
+  /**
+   * Recurring monthly amount.
+   */
+  readonly base_fee: Decimal;
+  /**
+   * Bifrost ingress pricing, which includes its storage.
+   */
+  readonly bifrost_ingress?: IngressPricing | null;
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Standalone-object storage-time pricing.
+   */
+  readonly object_storage?: StoragePricing | null;
+}
+
+/**
+ * Server-minted identity of one immutable tenant resource-pricing
+ * revision.
+ *
+ * A usage estimate names the one revision pinned for its UTC calendar
+ * month. Distinct from the document's `schema_version` and from Gateway
+ * model-price versions.
+ */
+export type UsagePricingRevisionId = string;
+
+/**
+ * Query of one tenant usage read or export.
+ *
+ * `from` and `to` bound a half-open UTC range; `from` rounds down and `to`
+ * up to the granularity's boundary, so a partial bucket is included whole.
+ * An hourly range covers at most [`MAX_HOURLY_RANGE_DAYS`] days and a daily
+ * one [`MAX_DAILY_RANGE_DAYS`].
+ */
+export interface UsageQuery {
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  /**
+   * Bucket period; daily when omitted.
+   */
+  readonly granularity?: UsageGranularity;
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One tenant's accepted ingress over a range, with its storage now.
+ *
+ * Totals are sums of recorded hourly deltas. Hours before
+ * `accounting_start` or `retained_from` are unavailable, never zero. A
+ * `provisional` report may still grow as late deltas land in their original
+ * hours. Retained physical storage is reported apart in `storage`; ingress
+ * is counted from accepted logical values, never inferred from stored file
+ * sizes, and accrued standalone storage over the range in
+ * `storage_period`. Core imposes no commercial cap.
+ */
+export interface UsageReport {
+  /**
+   * Instant this deployment began counting; earlier intake is unavailable.
+   */
+  readonly accounting_start: string;
+  /**
+   * Nonzero buckets in start, then source order.
+   */
+  readonly buckets: readonly UsageBucket[];
+  /**
+   * Estimated charges when the range is exactly one UTC calendar month
+   * with a pricing revision in effect at its start; `None` otherwise.
+   */
+  readonly estimate?: UsageEstimate | null;
+  /**
+   * Recording freshness.
+   */
+  readonly freshness: UsageFreshness;
+  /**
+   * Inclusive start of the reported range.
+   */
+  readonly from: string;
+  /**
+   * Bucket period of `buckets`.
+   */
+  readonly granularity: UsageGranularity;
+  /**
+   * Meter version every reported count was computed under.
+   */
+  readonly meter_version: number;
+  /**
+   * Whether the totals may still grow.
+   */
+  readonly provisional: boolean;
+  /**
+   * Earliest hour the configured history retention still serves.
+   */
+  readonly retained_from: string;
+  /**
+   * Storage the tenant's objects occupy now, independent of the range;
+   * `None` until it is first measured, which is unknown rather than zero.
+   */
+  readonly storage?: UsageStorage | null;
+  /**
+   * Standalone object storage accrued over the range.
+   */
+  readonly storage_period: UsageStoragePeriod;
+  /**
+   * Exclusive end of the reported range.
+   */
+  readonly to: string;
+  /**
+   * Exact logical bytes accepted in the range across every source.
+   */
+  readonly total_bytes: number | bigint;
+  /**
+   * Every source's range total, in [`UsageSource::ALL`] order.
+   */
+  readonly totals: readonly UsageSourceTotal[];
+}
+
+/**
+ * Closed, low-cardinality category one usage count is attributed to.
+ *
+ * The category derives from the trusted identity of the table the data was
+ * accepted into, never from caller-supplied attributes.
+ */
+export type UsageSource = "traces" | "logs" | "metrics" | "verification" | "gateway" | "custom_data" | "other_managed";
+
+/**
+ * Accepted ingress of one source across the whole range.
+ */
+export interface UsageSourceTotal {
+  /**
+   * Exact logical bytes accepted in the range.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * Opaque objects accepted in the range; meter version 1 counts none.
+   */
+  readonly objects: number | bigint;
+  /**
+   * Rows accepted in the range.
+   */
+  readonly rows: number | bigint;
+  /**
+   * The category.
+   */
+  readonly source: UsageSource;
+}
+
+/**
+ * What one tenant's objects occupy in storage now, across every period.
+ *
+ * Measured by listing object storage each hour. Reported apart from ingress:
+ * compression and compaction change it while accepted ingress never
+ * changes, and neither is inferred from the other. It says nothing about
+ * what was stored earlier; [`UsageStoragePeriod`] measures that.
+ */
+export interface UsageStorage {
+  /**
+   * The instant storage was listed at.
+   */
+  readonly measured_at: string;
+  /**
+   * Whether the measure may still change: objects written or deleted since
+   * `measured_at` appear in the next measurement.
+   */
+  readonly provisional: boolean;
+  /**
+   * Bytes of stored standalone objects only: Card, File, source-map, and
+   * Gateway capture content, the measure object capacity limits. Bifrost
+   * files are excluded; their storage is included in ingress.
+   */
+  readonly standalone_bytes: number | bigint;
+  /**
+   * Bytes of every stored object: Bifrost data and metadata files and
+   * standalone objects alike.
+   */
+  readonly stored_bytes: number | bigint;
+}
+
+/**
+ * Standalone object storage accrued over a range, the measure storage-time
+ * pricing rates.
+ *
+ * Accrual comes only from confirmed object lifetimes in hours proven
+ * complete, never from a size sampled later. When `complete` is false an hour
+ * is missing, so the measure is a partial sum and the storage charge is
+ * withheld.
+ *
+ * Each completed object counts its size for the part of its stored
+ * lifetime inside the range, so an object deleted inside the range counts
+ * until its deletion and one stored before the range counts from its
+ * start.
+ */
+export interface UsageStoragePeriod {
+  /**
+   * Whether every due hour of the range is proven. Zero with `complete` is
+   * a measured zero; without it the range's storage time is unknown.
+   */
+  readonly complete: boolean;
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  /**
+   * Exclusive end of the last hour measured: `to`, or the last hour proven
+   * so far; `from` when none is.
+   */
+  readonly measured_through: string;
+  /**
+   * Whether accrual may still change, because hours of the range are not
+   * measured yet.
+   */
+  readonly provisional: boolean;
+  /**
+   * Exact byte-microseconds standalone objects occupied from `from`
+   * through `measured_through`, as an integer decimal.
+   */
+  readonly standalone_byte_microseconds: Decimal;
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One tenant's accepted ingress this UTC month by source, with its current
+ * storage: the bounded summary an overview shows.
+ *
+ * It carries no buckets, storage time, or estimate; [`UsageReport`] does.
+ * Hours before `accounting_start` are unavailable, never zero.
+ */
+export interface UsageSummary {
+  /**
+   * Instant this deployment began counting; earlier intake is unavailable.
+   */
+  readonly accounting_start: string;
+  /**
+   * Start of the current UTC calendar month.
+   */
+  readonly from: string;
+  /**
+   * Meter version every reported count was computed under.
+   */
+  readonly meter_version: number;
+  /**
+   * Whether the totals may still grow; true until the month ends.
+   */
+  readonly provisional: boolean;
+  /**
+   * Storage the tenant's objects occupy now; `None` until it is first
+   * measured, which is unknown rather than zero.
+   */
+  readonly storage?: UsageStorage | null;
+  /**
+   * Exclusive end of the current UTC calendar month.
+   */
+  readonly to: string;
+  /**
+   * Exact logical bytes accepted this month across every source.
+   */
+  readonly total_bytes: number | bigint;
+  /**
+   * Every source's total this month, in [`UsageSource::ALL`] order.
+   */
+  readonly totals: readonly UsageSourceTotal[];
+}
+
+/**
+ * Response of `GET /v1/tenants/{tenantKey}/principals/users/invitations`: the tenant's pending
+ * invitations, oldest first, never their codes.
+ */
+export interface UserInvitationList {
+  /**
+   * Unexpired, unrevoked and unconsumed invitations.
+   */
+  readonly invitations: readonly UserInvitationView[];
+}
+
+/**
+ * Safe metadata of one enrollment invitation; never its code.
+ */
+export interface UserInvitationView {
+  /**
+   * Scoped role assignments created at enrollment.
+   */
+  readonly assignments: readonly ScopedRoleAssignment[];
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * What became of its most recent link when Wyrd tried to email it.
+   */
+  readonly delivery: InvitationDelivery;
+  /**
+   * Absolute expiry, twenty-four hours after the current link was issued.
+   */
+  readonly expires_at: string;
+  /**
+   * Invitation id, used to resend or revoke it.
+   */
+  readonly id: string;
+  /**
+   * The email address the invitation is for.
+   */
+  readonly recipient: string;
+  /**
+   * The tenant's route key.
+   */
+  readonly tenant: TenantSlug;
 }
 
 /**
@@ -13257,20 +20535,21 @@ export interface VerdictTransformScore {
  * One inline declaration attaching a Verifier to its containing subject.
  *
  * Authored on a Service, a Service component occurrence, or a standalone
- * Agent. Registration resolves and UID-pins the Verifier, the effective
- * Trigger, and every effective Operator before the owning Card persists.
+ * Agent. Declaration resolves and UID-pins the Verifier and every
+ * workspace destination before the owning Card persists; the activation and
+ * reactions are part of the owning Card version and its digest.
  */
 export interface VerificationBinding {
   /**
-   * Operators dispatched independently after a `failed` verdict.
+   * Reactions dispatched independently after a `failed` verdict.
    *
    * Empty means a failed result stays durable with no reaction. A
    * `group_end` binding refuses this list; it reacts through
    * [`Self::on_verdict_change`] instead.
    */
-  readonly on_failure?: readonly InlineableRef_for_OperatorSpec[];
+  readonly on_failure?: readonly Reaction[];
   /**
-   * Operators dispatched independently when a settled group judgment's
+   * Reactions dispatched independently when a settled group judgment's
    * verdict differs from the preceding settled judgment of the same
    * binding and group.
    *
@@ -13278,14 +20557,14 @@ export interface VerificationBinding {
    * the baseline and dispatches nothing; an unchanged verdict dispatches
    * nothing.
    */
-  readonly on_verdict_change?: readonly InlineableRef_for_OperatorSpec[];
+  readonly on_verdict_change?: readonly Reaction[];
   /**
-   * When the bound Verifier runs, inline or as a referenced Trigger Card.
+   * When the bound Verifier runs.
    *
    * Absent means explicit-only: the binding attaches the Verifier to its
    * subject for direct invocation and nothing activates it.
    */
-  readonly runs_on?: InlineableRef_for_TriggerSpec | null;
+  readonly runs_on?: TriggerSpec | null;
   /**
    * The exact Verifier Card this subject is verified by.
    */
@@ -13700,6 +20979,14 @@ export interface VerifyExecutionRow {
    * Selected result identifier when a result has been recorded.
    */
   readonly result_id?: string | null;
+  /**
+   * Provider host of the reviewed pull request, such as `github.com`.
+   */
+  readonly review_host?: string | null;
+  /**
+   * Stable provider id of the reviewed pull request's base repository.
+   */
+  readonly review_repository_id?: string | null;
   /**
    * Admitting pull-request review generation.
    */
@@ -14223,6 +21510,11 @@ export interface VersionBumpPrePre {
 export type VersionSpec = string;
 
 /**
+ * Google Cloud project or location segment used by the Vertex adapter.
+ */
+export type VertexLocation = string;
+
+/**
  * How a chart draws its result columns.
  */
 export type Visualization = VisualizationTimeseries | VisualizationBar | VisualizationStat | VisualizationTable;
@@ -14282,6 +21574,125 @@ export interface VisualizationTimeseries {
    * Numeric columns.
    */
   readonly y: readonly string[];
+}
+
+/**
+ * Card kind a workload family or root may name.
+ *
+ * Workloads are Services only: an Agent is a registered subject inside a
+ * Service graph, never a root or a restricting family.
+ */
+export type WorkloadKind = "Service";
+
+/**
+ * A Service account's durable workload restriction.
+ *
+ * `unrestricted` adds no workload-family limit; it is not an operation grant
+ * and never crosses tenants. `family` limits Card-attributed emission and
+ * verification to roots of one family and is that family's unique scheduled
+ * runtime account.
+ */
+export type WorkloadRestriction = WorkloadRestrictionUnrestricted | WorkloadRestrictionFamily;
+
+/**
+ * Limited to roots of exactly one family.
+ */
+export interface WorkloadRestrictionFamily {
+  /**
+   * Family Card kind.
+   */
+  readonly kind: WorkloadKind;
+  readonly mode: "family";
+  /**
+   * Family Card name, resolved in the account's tenant.
+   */
+  readonly name: CardName;
+}
+
+/**
+ * No workload-family limit.
+ */
+export interface WorkloadRestrictionUnrestricted {
+  readonly mode: "unrestricted";
+}
+
+/**
+ * One workspace's latest deletion.
+ */
+export interface WorkspaceDeletion {
+  /**
+   * When the last backup that may hold its data expires; absent until it is
+   * removed, and while the deployment has not said how long backups keep
+   * data.
+   */
+  readonly copies_expire_at?: string | null;
+  /**
+   * Until when an administrator can undo it; absent for an erasure an
+   * operator approved, which has no undo.
+   */
+  readonly recover_until?: string | null;
+  /**
+   * Whether it can still be undone now, by the server's clock.
+   */
+  readonly recoverable: boolean;
+  /**
+   * When no live store held its data any longer.
+   */
+  readonly removed_at?: string | null;
+  /**
+   * When removal began.
+   */
+  readonly removing_at?: string | null;
+  /**
+   * When it was requested.
+   */
+  readonly requested_at: string;
+  /**
+   * When it was undone.
+   */
+  readonly restored_at?: string | null;
+  /**
+   * Where it stands.
+   */
+  readonly state: WorkspaceDeletionState;
+}
+
+/**
+ * Where a workspace's deletion stands.
+ */
+export type WorkspaceDeletionState = "pending" | "restored" | "removing" | "removed";
+
+/**
+ * What an administrator needs to delete the workspace or undo it.
+ */
+export interface WorkspaceDeletionStatus {
+  /**
+   * The latest deletion; absent when none was ever requested.
+   */
+  readonly deletion?: WorkspaceDeletion | null;
+  /**
+   * Whether the deployment can email the other administrators about a
+   * deletion. Without it they learn of one only when they open the
+   * workspace.
+   */
+  readonly emails_administrators: boolean;
+  /**
+   * Whether this session signed in recently enough to request a deletion
+   * now. Informational only; the request checks again.
+   */
+  readonly recent_login: boolean;
+  /**
+   * Days a requested deletion can be undone.
+   */
+  readonly recovery_days: number;
+  /**
+   * The workspace's permanent id, which a request must name.
+   */
+  readonly tenant_id: DataTenantId;
+  /**
+   * Its current name, which a request must repeat.
+   */
+  readonly workspace_name: string;
 }
 
 /**
@@ -14404,6 +21815,7 @@ export type WyrdErrorCode =
   | "WYRD_AUTH_401_TOKEN_EXPIRED"
   | "WYRD_AUTH_401_UNAUTHENTICATED"
   | "WYRD_AUTH_401_WORKLOAD_UID_REFUSED"
+  | "WYRD_AUTH_402_SUBSCRIPTION_UNPAID"
   | "WYRD_AUTH_403_METHOD_UNAVAILABLE"
   | "WYRD_AUTH_403_ORIGIN_REFUSED"
   | "WYRD_AUTH_403_PRINCIPAL_ORPHANED"
@@ -14412,6 +21824,7 @@ export type WyrdErrorCode =
   | "WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT"
   | "WYRD_AUTH_403_UNREPRESENTABLE_DELEGATION"
   | "WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED"
+  | "WYRD_AUTH_403_WORKSPACE_DELETING"
   | "WYRD_AUTH_404_ADMIN_NOT_FOUND"
   | "WYRD_AUTH_404_PRINCIPAL_NOT_FOUND"
   | "WYRD_AUTH_409_ADMIN_CONFLICT"
@@ -14444,6 +21857,10 @@ export type WyrdErrorCode =
   | "WYRD_DATA_400_TARGET_COLUMN_UNKNOWN"
   | "WYRD_DATA_400_UNKNOWN_DATA_TYPE"
   | "WYRD_DATA_400_VALIDATION"
+  | "WYRD_DESTINATION_404_NOT_FOUND"
+  | "WYRD_DESTINATION_409_CONFLICT"
+  | "WYRD_DESTINATION_409_IN_USE"
+  | "WYRD_DESTINATION_429_TEST_ATTEMPTS"
   | "WYRD_DRIFT_400_PROFILE_REQUIRED"
   | "WYRD_DRIFT_400_SIGNAL_METHOD_MISMATCH"
   | "WYRD_DRIFT_400_VALIDATION"
@@ -14460,7 +21877,6 @@ export type WyrdErrorCode =
   | "WYRD_GATEWAY_409_RESOURCE_CONFLICT"
   | "WYRD_GATEWAY_422_COST_UNBOUNDED"
   | "WYRD_GATEWAY_429_BUDGET_EXCEEDED"
-  | "WYRD_GATEWAY_429_CAPTURE_STAGING_FULL"
   | "WYRD_GATEWAY_429_LIMIT_EXCEEDED"
   | "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE"
   | "WYRD_GATEWAY_504_DEADLINE_EXCEEDED"
@@ -14584,10 +22000,10 @@ export type WyrdErrorCode =
   | "WYRD_SESSION_500_APPEND"
   | "WYRD_SESSION_500_RECENT"
   | "WYRD_SOURCE_400_VALIDATION"
+  | "WYRD_SPEC_400_DESTINATION_UNAVAILABLE"
   | "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR"
   | "WYRD_SPEC_400_DUPLICATE_SUBMISSION"
   | "WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING"
-  | "WYRD_SPEC_400_INVALID_BINDING_REF_KIND"
   | "WYRD_SPEC_400_INVALID_OPERATOR"
   | "WYRD_SPEC_400_INVALID_SERVICE_COMPONENT_KIND"
   | "WYRD_SPEC_400_INVALID_VERIFIER_REF_KIND"

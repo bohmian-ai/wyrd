@@ -88,9 +88,10 @@ use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use bifrost_oracle::tables::storage::{INTAKE_ID, ObjectsTable};
 use bifrost_oracle::tables::traces::project_resource_spans;
 use bifrost_oracle::tables::{
-    ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable,
-    ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
+    ApprovalsTable, AuditLogTable, DeliveriesTable, DestinationTestsTable, DomainTable,
+    EvidenceTable, ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable,
+    PullRequestReviewsTable, QueryProfilesTable, ResultsTable, RumEventsTable, SpansTable,
+    StorageHourlyTable, UsageHourlyTable,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -167,6 +168,12 @@ pub const PULL_REQUEST_HISTORY_LANE: u64 = HASHED_LANES as u64;
 /// retirement of pressure-sealed generations.
 const USAGE_DELIVERY_LANE: u64 = HASHED_LANES as u64 + 1;
 
+/// Longest one write waits for its captures' objects before it gives its
+/// writer back and is retried, so slow object storage never occupies the
+/// process's [`SCRIBE_WRITERS`]. Only that lane's later writes wait with it,
+/// and the producer bounds the whole wait.
+const OBJECT_SETTLE_WAIT: Duration = Duration::from_millis(100);
+
 /// Default of `scribe.outbox_capacity`: the most writes the process Scribe
 /// outbox admits at once, queued, retrying, or in flight.
 pub const SCRIBE_CAPACITY: usize = 1 << 20;
@@ -198,10 +205,10 @@ const SCRIBE_BATCH_WRITES: usize = 4_096;
 const SCRIBE_BATCH_BYTES: usize = 32 << 20;
 
 /// Default of `scribe.outbox_bytes`: the most accounted bytes the process
-/// Scribe outbox admits at once, as [`ScribeSink::weight`]. Reserved writes,
-/// gateway captures, may hold three quarters of it, which bounds the
-/// captured content a saturated gateway keeps in memory; the remaining
-/// 256 MiB holds unreserved writes such as audit decisions and server spans.
+/// Scribe outbox admits at once, as [`ScribeSink::weight`]. Reserved writes may
+/// hold three quarters of it; the remaining 256 MiB holds unreserved writes
+/// such as gateway captures, audit decisions and server spans, which bounds
+/// the captured content a saturated gateway keeps in memory.
 pub const SCRIBE_BYTES: usize = 1 << 30;
 
 /// Longest a peer Scribe may take to acknowledge one frame.
@@ -366,8 +373,10 @@ pub enum ScribeWrite {
     /// subscriber's acceptance of published deferred evidence
     /// ([`ScribeTable::Evidence`]), a decision of an approval occurrence
     /// ([`ScribeTable::Approvals`]), a GitHub delivery outcome
-    /// ([`ScribeTable::ExecutionEvents`]), or one execution admitted for a
-    /// pull request review generation ([`ScribeTable::PullRequestReviews`]).
+    /// ([`ScribeTable::ExecutionEvents`]), one execution admitted for a pull
+    /// request review generation ([`ScribeTable::PullRequestReviews`]), one
+    /// notification test send ([`ScribeTable::DestinationTests`]), or one
+    /// settled delivery attempt ([`ScribeTable::Deliveries`]).
     ///
     /// The acceptance is its own frame and its own Scribe batch, identified
     /// by `batch`, which the accepted identity derives, so a resubmission
@@ -448,9 +457,10 @@ pub enum ScribeWrite {
     },
     /// One reconciled hourly storage batch for `bifrost.system.storage_hourly`.
     StorageHourly {
-        /// Deterministic batch identity derived from `(tenant, hour_start)`.
+        /// Deterministic batch identity derived from the tenant and the
+        /// publication's revision.
         delivery: Uuid,
-        /// Reconciled rows for the hour, one per origin.
+        /// The publication's rows, one per hour and origin.
         rows: RecordBatch,
         /// Fired once Scribe acknowledges the frame.
         acked: Mutex<Option<oneshot::Sender<()>>>,
@@ -496,6 +506,7 @@ fn object_row(fact: &wyrd_spec::storage::ObjectFact) -> StagedRow {
     });
     let card_uid = fact.card_uid.as_ref().map(ToString::to_string);
     let backend = fact.backend.to_string();
+    let recorder = fact.recorder_id.to_string();
     let cells = STORAGE_OBJECT_SCHEMA
         .fields()
         .iter()
@@ -513,6 +524,8 @@ fn object_row(fact: &wyrd_spec::storage::ObjectFact) -> StagedRow {
             "state" => Cell::text(Some(fact.state.as_str())),
             INTAKE_ID => Cell::text(fact.detail.intake_id.as_deref()),
             "recorded_at" => Cell::Micros(Some(fact.recorded_at.timestamp_micros())),
+            "recorder_id" => Cell::text(Some(recorder.as_str())),
+            "began_at" => Cell::Micros(Some(fact.began_at.timestamp_micros())),
             _ => Cell::text(None::<&str>),
         })
         .collect();
@@ -898,6 +911,8 @@ pub enum ScribeTable {
     /// `bifrost.verification.approvals`, one row per decided approval
     /// occurrence.
     Approvals,
+    /// `bifrost.verification.deliveries`, one row per settled delivery attempt.
+    Deliveries,
     /// `bifrost.experiments.runs`, one row per Run revision.
     ExperimentRuns,
     /// `bifrost.experiments.parameters`, one row per fixed parameter.
@@ -912,7 +927,7 @@ pub enum ScribeTable {
     ExperimentRunCards,
     /// `bifrost.rum.events`, one row per accepted browser event.
     RumEvents,
-    /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
+    /// `bifrost.system.usage_hourly`, one row per tenant, acceptance instant,
     /// source, and meter version of a usage delivery.
     UsageHourly,
     /// `bifrost.system.storage_hourly`, one row per tenant, UTC hour, and
@@ -921,11 +936,13 @@ pub enum ScribeTable {
     /// `bifrost.github.pull_request_reviews`, one row per execution admitted
     /// for a pull request review generation.
     PullRequestReviews,
+    /// `bifrost.system.destination_tests`, one row per notification test send.
+    DestinationTests,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 23] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -937,6 +954,7 @@ impl ScribeTable {
         Self::ExecutionEvents,
         Self::Evidence,
         Self::Approvals,
+        Self::Deliveries,
         Self::ExperimentRuns,
         Self::ExperimentParameters,
         Self::ExperimentMetrics,
@@ -947,6 +965,7 @@ impl ScribeTable {
         Self::UsageHourly,
         Self::StorageHourly,
         Self::PullRequestReviews,
+        Self::DestinationTests,
     ];
 
     /// Fully qualified table name, which the peer RPC carries.
@@ -964,6 +983,7 @@ impl ScribeTable {
             Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
+            Self::Deliveries => "bifrost.verification.deliveries",
             Self::ExperimentRuns => "bifrost.experiments.runs",
             Self::ExperimentParameters => "bifrost.experiments.parameters",
             Self::ExperimentMetrics => "bifrost.experiments.metrics",
@@ -974,6 +994,7 @@ impl ScribeTable {
             Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
             Self::StorageHourly => wyrd_spec::usage::STORAGE_HOURLY_TABLE,
             Self::PullRequestReviews => "bifrost.github.pull_request_reviews",
+            Self::DestinationTests => "bifrost.system.destination_tests",
         }
     }
 
@@ -1010,6 +1031,9 @@ impl ScribeTable {
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
+            Self::Deliveries => {
+                TableRef::new(BifrostNamespace::Verification, DeliveriesTable::NAME)
+            }
             Self::ExperimentRuns => TableRef::new(BifrostNamespace::Experiments, RunsTable::NAME),
             Self::ExperimentParameters => {
                 TableRef::new(BifrostNamespace::Experiments, ParametersTable::NAME)
@@ -1032,6 +1056,9 @@ impl ScribeTable {
             Self::PullRequestReviews => {
                 TableRef::new(BifrostNamespace::Github, PullRequestReviewsTable::NAME)
             }
+            Self::DestinationTests => {
+                TableRef::new(BifrostNamespace::Audit, DestinationTestsTable::NAME)
+            }
         }
     }
 }
@@ -1053,6 +1080,10 @@ pub enum ScribeRefusal {
     /// failed; the slice is retried.
     #[error("group scheduling failed")]
     Scheduling,
+    /// A capture's objects are still being stored; nothing was submitted and
+    /// the slice is retried.
+    #[error("captured objects are still being stored")]
+    Objects,
 }
 
 impl ScribeRefusal {
@@ -1063,6 +1094,7 @@ impl ScribeRefusal {
             Self::Unavailable => "unavailable",
             Self::Rejected => "rejected",
             Self::Scheduling => "scheduling",
+            Self::Objects => "objects",
         }
     }
 
@@ -2539,8 +2571,8 @@ impl OutboxSink for ScribeSink {
 
     /// A gateway capture and every audit decision lane by their request
     /// correlation ID, so one call's decision and capture share a lane and
-    /// different calls spread. A Verifier execution's inputs record and its
-    /// result lane by their `execution_id`, so the inputs, staged first,
+    /// different calls spread, also while a capture waits for its
+    /// objects. A Verifier execution's inputs record and its result lane by their `execution_id`, so the inputs, staged first,
     /// commit no later than the result while different executions spread. A
     /// queued execution's inputs record lanes by
     /// [`SubmissionSink::admission_lane`] over the hashed lanes, so requests
@@ -2636,6 +2668,8 @@ impl OutboxSink for ScribeSink {
     /// Writes one tenant's slice as destination frames: every detail frame,
     /// then, once all are acknowledged, every result summary frame.
     ///
+    /// A slice whose captures' objects are still being stored submits nothing
+    /// and is retried, so a row never references an object that is not there.
     /// Within each phase up to [`FRAMES_IN_FLIGHT`] frames await Scribe at
     /// once, so their acknowledgement order is not their row order. Every
     /// frame of this attempt is submitted to the same Scribe, so a retry
@@ -2656,7 +2690,8 @@ impl OutboxSink for ScribeSink {
     ///
     /// # Errors
     ///
-    /// Returns the retryable refusal of the first frame Scribe could not take.
+    /// Returns the retryable refusal of the first frame Scribe could not take,
+    /// or [`ScribeRefusal::Objects`] while a capture's objects are unsettled.
     ///
     /// # Panics
     ///
@@ -2673,6 +2708,16 @@ impl OutboxSink for ScribeSink {
             tracing::warn!(outbox = Self::NAME, %tenant, lost = items.len(), "this process reaches no Scribe; writes are dropped");
             return Ok(());
         };
+        let objects = futures_util::future::join_all(items.iter().filter_map(|item| match item {
+            ScribeWrite::Capture(capture) => capture.objects_settled(),
+            _ => None,
+        }));
+        if tokio::time::timeout(OBJECT_SETTLE_WAIT, objects)
+            .await
+            .is_err()
+        {
+            return Err(ScribeRefusal::Objects);
+        }
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         let mut lost = BTreeSet::new();
         let projecting = Instant::now();

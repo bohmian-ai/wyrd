@@ -23,7 +23,7 @@ use skald_spec::MediaFormat;
 
 use crate::card::agent::{AgentSpec, Compiled, PromptForm};
 use crate::card::drift::DriftSpec;
-use crate::card::operator::OperatorSpec;
+use crate::card::operator::Reaction;
 use crate::card::prompt::ParameterName;
 use crate::card::trigger::TriggerSpec;
 use crate::ids::{BindingId, FeatureName, SlotName};
@@ -1128,28 +1128,29 @@ pub struct DriftBaselineStatus {
 /// One inline declaration attaching a Verifier to its containing subject.
 ///
 /// Authored on a Service, a Service component occurrence, or a standalone
-/// Agent. Registration resolves and UID-pins the Verifier, the effective
-/// Trigger, and every effective Operator before the owning Card persists.
+/// Agent. Declaration resolves and UID-pins the Verifier and every
+/// workspace destination before the owning Card persists; the activation and
+/// reactions are part of the owning Card version and its digest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct VerificationBinding {
     /// The exact Verifier Card this subject is verified by.
     pub verifier: Ref,
-    /// When the bound Verifier runs, inline or as a referenced Trigger Card.
+    /// When the bound Verifier runs.
     ///
     /// Absent means explicit-only: the binding attaches the Verifier to its
     /// subject for direct invocation and nothing activates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runs_on: Option<InlineableRef<TriggerSpec>>,
-    /// Operators dispatched independently after a `failed` verdict.
+    pub runs_on: Option<TriggerSpec>,
+    /// Reactions dispatched independently after a `failed` verdict.
     ///
     /// Empty means a failed result stays durable with no reaction. A
     /// `group_end` binding refuses this list; it reacts through
     /// [`Self::on_verdict_change`] instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub on_failure: Vec<InlineableRef<OperatorSpec>>,
-    /// Operators dispatched independently when a settled group judgment's
+    pub on_failure: Vec<Reaction>,
+    /// Reactions dispatched independently when a settled group judgment's
     /// verdict differs from the preceding settled judgment of the same
     /// binding and group.
     ///
@@ -1157,29 +1158,30 @@ pub struct VerificationBinding {
     /// the baseline and dispatches nothing; an unchanged verdict dispatches
     /// nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub on_verdict_change: Vec<InlineableRef<OperatorSpec>>,
+    pub on_verdict_change: Vec<Reaction>,
 }
 
 impl VerificationBinding {
-    /// Each authored Operator list beside its field name, in declaration
-    /// order, so every validator and reference walker covers both reactions.
+    /// Each authored reaction list beside its field name, in declaration
+    /// order, so every validator covers both.
     #[must_use]
-    pub fn operator_lists(&self) -> [(&'static str, &[InlineableRef<OperatorSpec>]); 2] {
+    pub fn reaction_lists(&self) -> [(&'static str, &[Reaction]); 2] {
         [
             ("on_failure", &self.on_failure),
             ("on_verdict_change", &self.on_verdict_change),
         ]
     }
 
-    /// Each authored Operator list beside its field name, mutably, for
-    /// reference pinning.
-    pub fn operator_lists_mut(
-        &mut self,
-    ) -> [(&'static str, &mut Vec<InlineableRef<OperatorSpec>>); 2] {
-        [
-            ("on_failure", &mut self.on_failure),
-            ("on_verdict_change", &mut self.on_verdict_change),
-        ]
+    /// Every authored reaction with its field path relative to the binding.
+    pub fn reactions(&self) -> impl Iterator<Item = (String, &Reaction)> {
+        self.reaction_lists()
+            .into_iter()
+            .flat_map(|(list, reactions)| {
+                reactions
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, reaction)| (format!("{list}[{index}]"), reaction))
+            })
     }
 }
 

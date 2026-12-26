@@ -7,7 +7,8 @@
  */
 import type { Page, Request, Response } from 'playwright';
 
-export type RequestCategory = 'module' | 'asset' | 'session' | 'product' | 'other';
+/** `external` is any HTTP request to another origin, such as an identity provider. */
+export type RequestCategory = 'module' | 'asset' | 'session' | 'product' | 'other' | 'external';
 
 export type RecordedRequest = {
   readonly id: number;
@@ -124,10 +125,11 @@ export class SpaRequestRecorder {
 
     this.#onRequest = (request) => {
       const url = new URL(request.url());
-      if (url.origin !== this.#origin) return;
-      const sanitized = sanitizePath(`${url.pathname}${url.search}`);
+      const external = url.origin !== this.#origin;
+      if (external && !url.protocol.startsWith('http')) return;
+      const sanitized = external ? `${url.origin}${url.pathname}` : sanitizePath(`${url.pathname}${url.search}`);
       const resourceType = request.resourceType();
-      const category = categorizeRequest(request.method(), sanitized, resourceType);
+      const category = external ? 'external' : categorizeRequest(request.method(), sanitized, resourceType);
       if (!this.filter(request.method(), sanitized, category)) return;
       const now = Date.now();
       this.#lastActivityAt = now;
@@ -150,7 +152,8 @@ export class SpaRequestRecorder {
       this.#requests.push(entry);
       this.#byRequest.set(request, entry);
       this.#docSeqByRequest.set(request, this.#documentSeq);
-      this.#inFlight.add(request);
+      // Another origin's page settles on its own terms; its requests are counted, not awaited.
+      if (!external) this.#inFlight.add(request);
     };
 
     this.#onResponse = (response) => {

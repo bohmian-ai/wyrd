@@ -1,6 +1,8 @@
 //! Platform, identity, browser-session, embedded-UI, principal, and operator
 //! connection server journeys.
 
+mod board_deliveries;
+mod board_reviews;
 mod identity_e2e;
 mod identity_ui_e2e;
 mod pg_browser_sessions;

@@ -1,7 +1,7 @@
 /** Drive Account and migrated entry routes directly on the bound Rust origin without a Node proxy. */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { chromium, type BrowserContext, type Page } from 'playwright';
+import { chromium, type BrowserContext, type Locator, type Page } from 'playwright';
 import { expect, test } from 'vitest';
 import {
   browserContext,
@@ -12,6 +12,7 @@ import {
   newestMail,
   submitPasswordLogin,
 } from './support/browser';
+import type { HumanConnectionsResponse, OperatorConnectionPage } from '../spa/generated/contracts';
 import { assertIntervalsOverlap, assertRequestBudget, SpaRequestRecorder } from './support/recorder';
 
 type GateStatus = {
@@ -67,7 +68,17 @@ type Fixture = {
     keycloak?: { issuer: string; clientId: string; username: string; password: string };
     dex?: { issuer: string; clientId: string; username: string; password: string };
   };
+  secretsTenant?: SecretsFixture;
   tenants: [TenantFixture, TenantFixture, ...TenantFixture[]];
+};
+
+/** A workspace storing a secret with every owner, and the value to submit for each one the browser replaces. */
+type SecretsFixture = TenantFixture & {
+  seededSecrets: string[];
+  replacements: { 'gw-replaced': string; 'ops-slack': string; 'ops-header': string; 'ops-basic': { username: string; password: string }; issuer: string };
+  active: { issuer: string; clientId: string };
+  staged: { issuer: string; clientId: string };
+  issuers: { replaced: string; renewed: string };
 };
 
 function loadFixture(): Fixture {
@@ -102,6 +113,12 @@ async function signInOnPage(page: Page, server: string, username: string, passwo
   await page.goto(new URL(nextPath, server).href);
   await submitPasswordLogin(page, username, password);
   await expect.poll(() => new URL(page.url()).pathname).toBe(nextPath);
+}
+
+/** Open Account from the header's account menu, as its deep link does, inside the current document. */
+async function openAccount(page: Page) {
+  await page.getByRole('button', { name: /Signed in as/ }).click();
+  await page.getByRole('link', { name: 'Account', exact: true }).last().click();
 }
 
 function trackErrors(page: Page): string[] {
@@ -254,10 +271,10 @@ test('Account cold load overlaps session and route module, proves real cursor co
     await setupPage.keyboard.press('ArrowRight');
     await expect.poll(async () => (await setupPage.locator('aside[aria-label="Workspace sidebar"]').boundingBox())?.width ?? 0).toBe(224);
     await setupPage.keyboard.press('ArrowLeft');
-    await setupPage.getByPlaceholder('Filter…').fill('Account');
+    await setupPage.getByPlaceholder('Jump to…').fill('Account');
     expect(await setupPage.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Account', exact: true }).isVisible()).toBe(true);
     expect(await setupPage.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Home', exact: true }).count()).toBe(0);
-    await setupPage.getByPlaceholder('Filter…').fill('');
+    await setupPage.getByPlaceholder('Jump to…').fill('');
     await setupPage.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
     await expect.poll(() => setupPage.locator('aside[aria-label="Workspace sidebar"]').count()).toBe(0);
     await setupPage.getByRole('button', { name: 'Expand sidebar', exact: true }).click();
@@ -397,10 +414,12 @@ test('Account cold load overlaps session and route module, proves real cursor co
     });
 
     // Warm return Registry -> Account reuses active selected session AND fresh Query cache (0 session, 0 product reads).
-    recorder.reset();
     await page.getByRole('link', { name: 'Registry', exact: true }).first().click();
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenantA.key}/cards`);
-    await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
+    // Registry reads its own Cards; only the return is measured.
+    await recorder.waitForSettled();
+    recorder.reset();
+    await openAccount(page);
     await expect.poll(() => new URL(page.url()).pathname).toBe(accountA);
     await expect.poll(() => page.locator('main').innerText()).toContain(tenantA.username);
     const warmFirstUseful = recorder.markFirstUsefulRender();
@@ -997,17 +1016,17 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
 
     // Real NON-PLACEHOLDER lazy chunk failure (HomePage-*.js) while a REAL Account form stays mounted with unsaved draft!
     await signInOnPage(page, fixture.server, tenant.username, fixture.humanPassword, `/t/${tenant.key}/settings/account`);
-    await page.getByPlaceholder('Filter…').fill('unsaved-sidebar-draft');
+    await page.getByPlaceholder('Jump to…').fill('unsaved-sidebar-draft');
     await page.route('**/assets/HomePage-*.js', (route) => route.fulfill({ status: 404, body: 'missing chunk' }));
     const initialHref = page.url();
     await page.getByRole('link', { name: 'Home', exact: true }).first().click();
     const banner = page.getByRole('region', { name: 'Application update available' });
     await banner.waitFor();
     expect(page.url()).toBe(initialHref);
-    expect(await page.getByPlaceholder('Filter…').inputValue()).toBe('unsaved-sidebar-draft');
+    expect(await page.getByPlaceholder('Jump to…').inputValue()).toBe('unsaved-sidebar-draft');
     await banner.getByRole('button', { name: 'Dismiss', exact: true }).click();
     expect(await banner.count()).toBe(0);
-    expect(await page.getByPlaceholder('Filter…').inputValue()).toBe('unsaved-sidebar-draft');
+    expect(await page.getByPlaceholder('Jump to…').inputValue()).toBe('unsaved-sidebar-draft');
 
     // Re-trigger chunk failure, then explicitly click Reload and confirm recovery on the same Rust origin.
     await page.getByRole('link', { name: 'Home', exact: true }).first().click();
@@ -1082,7 +1101,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     );
     await tab2.goto(new URL(accountA, fixture.server).href);
     await expect.poll(() => tab2.locator('main').innerText()).toContain(tenantA.username);
-    await tab2.getByPlaceholder('Filter…').fill('tab2-draft');
+    await tab2.getByPlaceholder('Jump to…').fill('tab2-draft');
 
     // Switch tab 1 locally from A -> B WHILE a real A credential read is held inside Rust!
     await delayControl(fixture, 'reset');
@@ -1095,16 +1114,17 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => new URL(tab1.url()).pathname).toBe(`/t/${tenantB.key}`);
     await delayControl(fixture, 'release');
     await delayControl(fixture, 'reset');
-    expect(await tab1.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
     await tab1.goto(new URL(accountB, fixture.server).href);
     await expect.poll(() => tab1.locator('main').innerText()).toContain(tenantB.username);
-    expect(await tab2.getByPlaceholder('Filter…').inputValue()).toBe('tab2-draft');
+    // The switch lands on Home, whose sidebar has no Recent list, so check it on Account.
+    expect(await tab1.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
+    expect(await tab2.getByPlaceholder('Jump to…').inputValue()).toBe('tab2-draft');
     expect(await tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
 
     // Switcher appears only in Account (never on Home).
     await tab1.getByRole('link', { name: 'Home', exact: true }).first().click();
     await expect.poll(() => new URL(tab1.url()).pathname).toBe(`/t/${tenantB.key}`);
-    await tab1.getByRole('heading', { name: 'Failed executions' }).waitFor();
+    await tab1.getByRole('heading', { name: /Failed verifications/ }).waitFor();
     expect(await tab1.getByText('Switch workspace').count()).toBe(0);
 
     // Real cold-document `back_forward` restoration (Account -> / -> goBack; Chromium runs with
@@ -1295,7 +1315,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenantA.key}`);
     const [evictedRefresh] = await Promise.all([
       tab2.waitForResponse((res) => res.request().method() === 'GET' && /\/credentials\?limit=50$/.test(`${new URL(res.url()).pathname}${new URL(res.url()).search}`)),
-      tab2.getByRole('link', { name: 'Settings', exact: true }).first().click(),
+      openAccount(tab2),
     ]);
     expect(evictedRefresh.status()).toBe(200);
     await expect.poll(() => tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBeGreaterThan(0);
@@ -1399,7 +1419,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
       try {
         await lateTab.getByRole('link', { name: 'Home', exact: true }).first().click();
         await expect.poll(() => new URL(lateTab.url()).pathname).toBe(`/t/${tenantA.key}`);
-        await lateTab.getByRole('link', { name: 'Settings', exact: true }).first().click();
+        await openAccount(lateTab);
         await expect.poll(() => new URL(lateTab.url()).pathname).toBe(accountA);
         await expect.poll(() => lateTab.getByTestId('credential-name').allTextContents()).toContain(markerKeyName);
         expect(postReloginCredGets).toBe(0);
@@ -2134,6 +2154,1272 @@ test('Provider login verifies advertised order, mandatory SSO, real completion r
   }
 }, 120_000);
 
+/** Sign a fresh workspace administrator in on `path`. */
+async function signInAsAdmin(page: Page, fixture: Fixture, tenant: TenantFixture, path: string) {
+  const username = `settings-admin-${crypto.randomUUID().slice(0, 8)}`;
+  await createHumanUser(fixture.server, tenant.key, tenant.adminKey, username, fixture.humanPassword, [{ role: 'admin', scope: 'all' }]);
+  await signInOnPage(page, fixture.server, username, fixture.humanPassword, path);
+}
+
+/** Every `/v1` and `/auth` request a page sends, as `METHOD path?query`. */
+function apiRequests(page: Page): string[] {
+  const sent: string[] = [];
+  page.on('request', (request) => {
+    const { pathname, search } = new URL(request.url());
+    if (/^\/(v1|auth|platform)\//.test(pathname)) sent.push(`${request.method()} ${pathname}${search}`);
+  });
+  return sent;
+}
+
+/**
+ * Read every API reply in full, headers included, before the page receives it.
+ * A reply that cannot be read never reaches the page and fails the returned
+ * check, which also waits for the replies still in flight.
+ */
+async function inspectReplies(page: Page, secrets: readonly string[]): Promise<() => Promise<void>> {
+  const problems: string[] = [];
+  let inspected = 0;
+  await page.route(/\/(v1|auth)\//, async (route) => {
+    const request = `${route.request().method()} ${route.request().url()}`;
+    try {
+      const response = await route.fetch();
+      const body = await response.text();
+      const reply = JSON.stringify(response.headersArray()) + body;
+      if (secrets.some((secret) => reply.includes(secret))) problems.push(`${request} disclosed a stored secret`);
+      inspected += 1;
+      await route.fulfill({ response, body });
+    } catch (cause) {
+      problems.push(`${request} was not inspected: ${String(cause)}`);
+      await route.abort().catch(() => undefined);
+    }
+  });
+  return async () => {
+    await page.waitForLoadState('networkidle');
+    await page.unrouteAll({ behavior: 'wait' });
+    expect(problems).toEqual([]);
+    expect(inspected).toBeGreaterThan(0);
+  };
+}
+
+/** Assert the page keeps none of `secrets` in its storage, address or document. */
+async function expectNotKept(page: Page, secrets: readonly string[]) {
+  const kept = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, location.href, document.documentElement.outerHTML]));
+  for (const secret of secrets) expect(kept).not.toContain(secret);
+}
+
+function secretsTenant(fixture: Fixture): SecretsFixture {
+  if (!fixture.secretsTenant) throw new Error('WYRD_UI_BOARD fixture has no stored-secret workspace');
+  return fixture.secretsTenant;
+}
+
+test('Data expiration sets and clears one table rule with one request each and rereads nothing', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const path = `/t/${tenant.key}/settings/expiration`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    await signInAsAdmin(page, fixture, tenant, path);
+    const list = page.getByRole('table', { name: 'Data expiration' });
+    const inherited = list.locator('tbody tr').filter({ has: page.getByRole('cell', { name: 'Inherit', exact: true }) });
+    await inherited.first().waitFor();
+    const name = (await inherited.first().getByRole('button').innerText()).trim();
+    const row = list.locator('tbody tr').filter({ has: page.getByRole('button', { name, exact: true }) });
+    const original = await row.locator('td').allInnerTexts();
+    const [, namespace, table] = /^(.+)\.([^.]+)$/.exec(name)!;
+    const rule = `/v1/tenants/${tenant.key}/bifrost/tables/${namespace}/${table}/expiration`;
+
+    // Opening a table reads nothing; each change is one write, answered by the row it returns.
+    await page.waitForLoadState('networkidle');
+    const sent = apiRequests(page);
+    await row.getByRole('button').click();
+    const inspector = page.getByRole('complementary', { name: 'Table expiration' });
+    await inspector.getByRole('radio', { name: 'Set a period' }).check();
+    expect(await inspector.getByRole('button', { name: 'Save rule' }).isEnabled()).toBe(true);
+    await inspector.getByLabel('Amount').fill('0');
+    expect(await inspector.getByRole('button', { name: 'Save rule' }).isDisabled()).toBe(true);
+    await inspector.getByLabel('Amount').fill('400');
+    await inspector.getByRole('button', { name: /^Unit / }).click();
+    await page.getByText('days', { exact: true }).last().click();
+    await inspector.getByRole('button', { name: 'Save rule' }).click();
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual([name, '400 days', '400 days', 'Table rule']);
+    await page.waitForLoadState('networkidle');
+    expect(sent.map((request) => request.split(' ')[0])).toEqual(['PUT']);
+    expect(decodeURIComponent(sent[0])).toBe(`PUT ${rule}`);
+
+    await inspector.getByRole('radio', { name: 'Inherit default' }).check();
+    await inspector.getByRole('button', { name: 'Use default' }).click();
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual(original);
+    await page.waitForLoadState('networkidle');
+    expect(sent.map(decodeURIComponent)).toEqual([`PUT ${rule}`, `DELETE ${rule}`]);
+
+    // The server holds the cleared rule, and the link reopens the same table.
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual(original);
+    expect(await inspector.getByRole('radio', { name: 'Inherit default' }).isChecked()).toBe(true);
+
+    // The workspace default changes every table without a rule, and clearing it restores them.
+    const fallback = page.getByTestId('workspace-default');
+    const saveDefault = async (choice: string, amount?: string) => {
+      await page.getByRole('button', { name: 'Edit default' }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('radio', { name: choice }).check();
+      if (amount) await dialog.getByLabel('Amount').fill(amount);
+      await dialog.getByRole('button', { name: 'Save default' }).click();
+      await expect.poll(() => page.getByRole('dialog').count()).toBe(0);
+    };
+    await saveDefault('Set a period', '500');
+    await expect.poll(() => fallback.innerText()).toBe('500 days');
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual([name, 'Inherit', '500 days', 'Workspace default']);
+    await saveDefault('Use each table’s default');
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual(original);
+    expect(errors).toEqual([]);
+
+    // A role that only reads expiration sees the same rules with nothing to change them; a viewer is refused.
+    const token = await exchangeApiKey(fixture.server, tenant.adminKey);
+    const role = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/access/roles/expiration_reader`, {
+      method: 'PUT',
+      headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ operations: [{ resource: 'table_expiration', action: 'read' }] }),
+    });
+    expect(role.status, await role.clone().text()).toBeLessThan(300);
+    const reader = `expiration-reader-${crypto.randomUUID().slice(0, 8)}`;
+    await createHumanUser(fixture.server, tenant.key, tenant.adminKey, reader, fixture.humanPassword, [{ role: 'expiration_reader', scope: 'all' }]);
+    const reading = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(reading, fixture.server, reader, fixture.humanPassword, path);
+    await reading.getByRole('button', { name, exact: true }).click();
+    const readOnly = reading.getByRole('complementary', { name: 'Table expiration' });
+    await expect.poll(() => readOnly.innerText()).toContain('In force now');
+    await reading.waitForLoadState('networkidle');
+    expect(await readOnly.getByRole('radio').count()).toBe(0);
+    expect(await reading.getByRole('button', { name: 'Edit default' }).count()).toBe(0);
+
+    const viewer = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(viewer, fixture.server, tenant.username, fixture.humanPassword, path);
+    await expect.poll(() => viewer.locator('main').innerText()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await viewer.getByRole('table').count()).toBe(0);
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
+
+test('Secrets adds, replaces, renews and revokes a provider key without ever showing its value', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const path = `/t/${tenant.key}/settings/secrets`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const values = [`first-${crypto.randomUUID()}`, `second-${crypto.randomUUID()}`];
+    const sent = apiRequests(page);
+    await signInAsAdmin(page, fixture, tenant, path);
+    const table = page.getByRole('table', { name: 'Secrets' });
+    const group = (name: string) => table.getByRole('rowgroup', { name });
+    for (const name of ['Gateway provider keys', 'Notification connections', 'Company SSO', 'Trusted issuers']) {
+      await expect.poll(() => group(name).innerText()).toContain('None stored');
+    }
+    // Four owners, one read each, and no workspace discovery beside the shell's own session read.
+    await page.waitForLoadState('networkidle');
+    const settings = sent.filter((request) => /credentials|connections|issuers/.test(request));
+    expect(settings.map((request) => request.split(' ')[0]), settings.join('\n')).toEqual(['GET', 'GET', 'GET', 'GET']);
+    expect(sent.filter((request) => request === 'GET /auth/browser/session')).toEqual([]);
+
+    const repliesHoldNoSecret = await inspectReplies(page, values);
+    const name = `openai-${crypto.randomUUID().slice(0, 8)}`;
+    await page.getByRole('button', { name: 'Add provider key' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Name', { exact: true }).fill(name);
+    const value = dialog.getByLabel('API key', { exact: true });
+    expect(await value.getAttribute('type')).toBe('password');
+    await value.fill(values[0]);
+    await dialog.getByRole('button', { name: 'Save key' }).click();
+    const row = group('Gateway provider keys').getByRole('row').filter({ hasText: name });
+    await expect.poll(() => row.innerText()).toContain('Active');
+
+    await row.getByRole('button').click();
+    const inspector = page.getByRole('complementary', { name: 'Secret details' });
+    expect(await inspector.innerText()).toContain('Managed by Wyrd');
+    sent.length = 0;
+    await inspector.getByRole('button', { name: 'Replace', exact: true }).click();
+    expect(await dialog.getByLabel('New API key', { exact: true }).inputValue()).toBe('');
+    await dialog.getByLabel('New API key', { exact: true }).fill(values[1]);
+    await dialog.getByRole('button', { name: 'Replace', exact: true }).click();
+    await page.getByText(`${name} replaced. The new value is in use.`).waitFor();
+    await inspector.getByRole('button', { name: 'Renew encryption' }).click();
+    await dialog.getByRole('button', { name: 'Renew encryption' }).click();
+    await page.getByText(`Encryption renewed for ${name}. Its value is unchanged.`).waitFor();
+    await page.waitForLoadState('networkidle');
+
+    const rereadsOnlyKeys = () => expect(sent.filter((request) => request.startsWith('GET')).every((request) => /gateway/.test(request)), sent.join('\n')).toBe(true);
+    rereadsOnlyKeys();
+
+    // Linked from a page that does not list it, the key is looked up by name; the first page then lists it itself.
+    const inventory = /\/views\/credentials/;
+    await page.goto(new URL(`${path}?keys=${name}&secret=provider:${name}`, fixture.server).href);
+    await inspector.getByRole('button', { name: 'Revoke', exact: true }).waitFor();
+    expect(await row.count()).toBe(0);
+    await group('Gateway provider keys').getByRole('link', { name: 'First page' }).click();
+    await row.waitFor();
+    await page.waitForLoadState('networkidle');
+
+    // When a change's reread fails, neither that earlier lookup nor an open confirmation keeps the key within reach.
+    let fail = () => {};
+    const failing = new Promise<void>((resolve) => (fail = resolve));
+    await page.route(inventory, async (route) => {
+      await failing;
+      await route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) });
+    });
+    await inspector.getByRole('button', { name: 'Renew encryption' }).click();
+    await dialog.getByRole('button', { name: 'Renew encryption' }).click();
+    await page.getByText(`Encryption renewed for ${name}. Its value is unchanged.`).waitFor();
+    await inspector.getByRole('button', { name: 'Revoke', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Revoke key' }).waitFor();
+    fail();
+    const reread = page.getByRole('button', { name: 'Retry: Gateway provider keys unavailable', includeHidden: true });
+    await reread.waitFor();
+    await dialog.waitFor({ state: 'detached' });
+    expect([await inspector.count(), await row.count()]).toEqual([0, 0]);
+    await page.unroute(inventory);
+    sent.length = 0;
+    await reread.click();
+    await row.waitFor();
+    expect(await dialog.count()).toBe(0);
+    await inspector.getByRole('button', { name: 'Revoke', exact: true }).click();
+    expect(await dialog.innerText()).toContain('Revocation is permanent.');
+    await dialog.getByRole('button', { name: 'Revoke key' }).click();
+    await expect.poll(() => row.innerText()).toContain('Revoked');
+    expect(await inspector.getByRole('button', { name: /Replace|Renew|Revoke/ }).count()).toBe(0);
+
+    // Each change rereads only the gateway keys.
+    await page.waitForLoadState('networkidle');
+    rereadsOnlyKeys();
+    await expectNotKept(page, values);
+    await repliesHoldNoSecret();
+    expect(errors).toEqual([]);
+
+    // A viewer is refused by each owner on its own, and no refused owner looks empty.
+    const viewer = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(viewer, fixture.server, tenant.username, fixture.humanPassword, path);
+    const refused = viewer.getByRole('rowgroup', { name: 'Trusted issuers' });
+    await expect.poll(() => refused.innerText()).toContain('Trusted issuers unavailable');
+    expect(await refused.innerText()).not.toContain('None stored');
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
+
+test('Notifications manages destinations and tests exactly the target it names', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[0];
+  const path = `/t/${tenant.key}/settings/integrations/notifications`;
+  const api = `/v1/tenants/${tenant.key}`;
+  const tokens = [`xoxb-${crypto.randomUUID()}`, `pd-${crypto.randomUUID()}`];
+  const authorization = { 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(fixture.server, tenant.adminKey)}`, 'content-type': 'application/json' };
+  const send = async (method: string, route: string, body: unknown) => {
+    const response = await fetch(`${fixture.server}${api}${route}`, { method, headers: authorization, body: JSON.stringify(body) });
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+  };
+  await send('POST', '/operator-connections', { provider: 'slack', name: 'ops-slack', workspace_id: 'T0001', bot_token: tokens[0] });
+  await send('POST', '/operator-connections', { provider: 'pager_duty', name: 'ops-pager', integration_key: tokens[1] });
+  await send('PUT', '/access/roles/connection_reader', { operations: [{ resource: 'connections', action: 'read' }] });
+
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const sent = apiRequests(page);
+    const tests: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/destination-tests')) tests.push(request.postDataJSON());
+    });
+    const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+    if (out) mkdirSync(out, { recursive: true });
+    const capture = async (state: string) => {
+      for (const theme of ['dark', 'light'] as const) {
+        await page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+        for (const [width, height] of [
+          [1440, 900],
+          [1280, 800],
+          [390, 844],
+        ] as const) {
+          await page.setViewportSize({ width, height });
+          expect(await page.evaluate(() => document.documentElement.scrollWidth), `${state} ${theme} ${width}`).toBeLessThanOrEqual(width);
+          if (out) await page.screenshot({ path: join(out, `notifications-${state}-${theme}-${width}.png`), animations: 'disabled' });
+        }
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+    };
+    await signInAsAdmin(page, fixture, tenant, path);
+    const list = page.getByRole('table', { name: 'Destinations' });
+    const editor = page.getByRole('complementary', { name: 'Destination editor' });
+    const detail = page.getByRole('complementary', { name: 'Destination details' });
+    const dialog = page.getByRole('dialog');
+    const choose = async (menu: string, option: string) => {
+      await editor.getByRole('button', { name: new RegExp(`^${menu} `) }).click();
+      await page.getByText(option, { exact: true }).last().click();
+    };
+    const sendTest = async (outcome: string) => {
+      await dialog.getByRole('button', { name: 'Send test notification' }).click();
+      await dialog.getByText(outcome).waitFor({ timeout: 20_000 });
+      expect(await dialog.getByRole('button', { name: 'Send test notification' }).count()).toBe(0);
+    };
+    const closeDialog = async () => {
+      await dialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+      await dialog.waitFor({ state: 'detached' });
+    };
+
+    // Opening the page is one read of one bounded page; connections wait for an editor.
+    await page.getByText('No destinations').waitFor();
+    await page.waitForLoadState('networkidle');
+    expect(sent.filter((request) => /destination|connection/.test(request))).toEqual([`GET ${api}/destinations?limit=50`]);
+
+    const repliesHoldNoSecret = await inspectReplies(page, tokens);
+
+    // A new draft is tested without being saved, and stays in the editor.
+    await page.getByRole('button', { name: 'New destination' }).click();
+    await editor.getByLabel('Name').fill('release-alerts');
+    await choose('Connection', 'ops-slack');
+    await editor.getByLabel('Channel ID').fill('C-DRAFT');
+    await capture('create');
+    await editor.getByRole('button', { name: 'Test', exact: true }).click();
+    expect(await dialog.innerText()).toContain('Channel ID · C-DRAFT · ops-slack');
+    expect(await dialog.innerText()).toContain('This posts a real message marked [Wyrd test] to the selected Slack channel.');
+    await sendTest('Slack confirmed that the test message was posted.');
+    await closeDialog();
+    expect(await editor.getByLabel('Channel ID').inputValue()).toBe('C-DRAFT');
+    expect(sent.filter((request) => request === `POST ${api}/destinations`)).toEqual([]);
+
+    // Saving creates it; the unchanged saved target is then tested by name alone.
+    await editor.getByLabel('Channel ID').fill('C-SAVED');
+    await editor.getByRole('button', { name: 'Create destination' }).click();
+    await page.getByText('release-alerts saved.').waitFor();
+    await expect.poll(() => list.locator('tbody tr').count()).toBe(1);
+    expect(await detail.innerText()).toContain('C-SAVED');
+    const id = new URL(page.url()).searchParams.get('destination')!;
+    await detail.getByRole('button', { name: 'Test', exact: true }).click();
+    await sendTest('Slack confirmed that the test message was posted.');
+    await closeDialog();
+    await detail.getByRole('button', { name: 'Edit' }).click();
+    await editor.getByRole('button', { name: 'Test', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+
+    // An edited target is a draft of the saved one. Its unanswered test stays unknown and is not resent.
+    await editor.getByLabel('Channel ID').fill('C-REFUSED');
+    await editor.getByRole('button', { name: 'Test', exact: true }).click();
+    await sendTest('Delivery failed.');
+    await closeDialog();
+    await editor.getByLabel('Channel ID').fill('C-SLOW');
+    await editor.getByRole('button', { name: 'Test', exact: true }).click();
+    await sendTest('Delivery is unknown.');
+    await capture('unknown');
+    await closeDialog();
+    expect(await editor.getByLabel('Channel ID').inputValue()).toBe('C-SLOW');
+    await editor.getByRole('button', { name: 'Cancel' }).click();
+    expect(await detail.innerText()).toContain('C-SAVED');
+    const draft = (channel_id: string, destination_id?: string) => ({
+      target: 'draft',
+      ...(destination_id && { destination_id }),
+      channel: { kind: 'slack', connection: 'ops-slack', channel_id, text: '{{verifier_ref}} failed on {{subject_ref}}.' },
+    });
+    expect(tests).toEqual([draft('C-DRAFT'), { target: 'saved', destination_id: id, revision: 1 }, draft('C-REFUSED', id), draft('C-SLOW', id)]);
+
+    // PagerDuty warns that a person may be paged, and cancelling sends nothing.
+    await page.getByRole('button', { name: 'New destination' }).click();
+    await choose('Provider', 'PagerDuty');
+    await editor.getByLabel('Name').fill('payments-on-call');
+    await choose('Connection', 'ops-pager');
+    await editor.getByLabel('Route').fill('payments-primary');
+    await choose('Severity', 'Critical');
+    await editor.getByRole('button', { name: 'Create destination' }).click();
+    await page.getByText('payments-on-call saved.').waitFor();
+    await expect.poll(() => list.locator('tbody tr').count()).toBe(2);
+    await capture('detail');
+    await detail.getByRole('button', { name: 'Test', exact: true }).click();
+    expect(await dialog.innerText()).toContain('PagerDuty may create an incident and page the on-call team.');
+    await capture('test');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await dialog.waitFor({ state: 'detached' });
+    expect(tests).toHaveLength(4);
+    await detail.getByRole('button', { name: 'Test', exact: true }).click();
+    await sendTest('PagerDuty accepted the test event. Paging is managed in PagerDuty.');
+    await closeDialog();
+
+    // A disabled destination cannot be tested, and an unreferenced one can be removed.
+    await detail.getByRole('button', { name: 'Disable' }).click();
+    const row = list.getByRole('row').filter({ hasText: 'payments-on-call' });
+    await expect.poll(() => row.innerText()).toContain('Disabled');
+    expect(await detail.getByRole('button', { name: 'Test', exact: true }).isDisabled()).toBe(true);
+    await detail.getByRole('button', { name: 'Delete' }).click();
+    await dialog.getByRole('button', { name: 'Delete destination' }).click();
+    await page.getByText('payments-on-call deleted.').waitFor();
+    await expect.poll(() => list.locator('tbody tr').count()).toBe(1);
+    await expectNotKept(page, tokens);
+    await repliesHoldNoSecret();
+    expect(errors).toEqual([]);
+
+    // Reading connections alone shows no destination, and never an empty list in its place.
+    const outsider = `connection-reader-${crypto.randomUUID().slice(0, 8)}`;
+    await createHumanUser(fixture.server, tenant.key, tenant.adminKey, outsider, fixture.humanPassword, [{ role: 'connection_reader', scope: 'all' }]);
+    const refused = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(refused, fixture.server, outsider, fixture.humanPassword, path);
+    await refused.getByText('Destinations unavailable').waitFor();
+    expect(await refused.getByText('No destinations').count()).toBe(0);
+  } finally {
+    await chrome.close();
+  }
+}, 120_000);
+
+test('Notifications tests need exactly their own grants, with or without reading destinations', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[0];
+  const path = `/t/${tenant.key}/settings/integrations/notifications`;
+  const headers = { 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(fixture.server, tenant.adminKey)}`, 'content-type': 'application/json' };
+  const send = async (method: string, route: string, body?: object) => {
+    const response = await fetch(`${fixture.server}/v1/tenants/${tenant.key}${route}`, { method, headers, body: body && JSON.stringify(body) });
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    return response.json();
+  };
+  const grants = { write: ['destinations', 'write'], invoke: ['destinations', 'invoke'], use: ['connections', 'use'] } as const;
+  for (const [name, [resource, action]] of Object.entries(grants)) {
+    await send('PUT', `/access/roles/notification_${name}`, { operations: [{ resource, action }] });
+  }
+  const slack = await send('POST', '/operator-connections', {
+    provider: 'slack', name: 'exact-slack', workspace_id: 'T0002', bot_token: `xoxb-${crypto.randomUUID()}`,
+  });
+  const other = await send('POST', '/operator-connections', { provider: 'pager_duty', name: 'exact-pager', integration_key: `pd-${crypto.randomUUID()}` });
+  const saved = await send('POST', '/destinations', {
+    name: 'exact-alerts',
+    channel: { kind: 'slack', connection: 'exact-slack', channel_id: 'C-EXACT', text: 'saved' },
+  });
+  const id: string = saved.destination_id;
+  const [here, there] = [{ connection: slack.connection_id }, { connection: other.connection_id }];
+  const only = { destination: id };
+
+  const chrome = await chromium.launch();
+  try {
+    /** Open Notifications as a new user holding exactly `held`, with every test request the page sends. */
+    const open = async (label: string, held: Partial<Record<keyof typeof grants, unknown>>) => {
+      const username = `exact-${label}-${crypto.randomUUID().slice(0, 8)}`;
+      const assignments = Object.entries(held).map(([name, scope]) => ({ role: `notification_${name}`, scope }));
+      await createHumanUser(fixture.server, tenant.key, tenant.adminKey, username, fixture.humanPassword, assignments);
+      const context = await chrome.newContext(browserContext);
+      const page = await context.newPage();
+      const tests: unknown[] = [];
+      page.on('request', (request) => {
+        if (request.url().endsWith('/destination-tests')) tests.push(request.postDataJSON());
+      });
+      await signInOnPage(page, fixture.server, username, fixture.humanPassword, path);
+      await page.getByText('Destinations unavailable').waitFor();
+      expect(await page.getByText('exact-alerts').count(), label).toBe(0);
+      return { page, tests, close: () => context.close() };
+    };
+    const confirm = async (page: Page, target: string, outcome: string) => {
+      const dialog = page.getByRole('dialog');
+      await dialog.getByText(target).waitFor();
+      await dialog.getByRole('button', { name: 'Send test notification' }).click();
+      await dialog.getByText(outcome).waitFor();
+      await dialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+      await dialog.waitFor({ state: 'detached' });
+    };
+    const testSaved = async (page: Page, outcome: string) => {
+      await page.getByLabel('Destination ID').fill(id);
+      await page.getByRole('main').getByRole('button', { name: 'Test', exact: true }).first().click();
+      await confirm(page, `Destination ID · ${id}`, outcome);
+    };
+    const editor = (page: Page) => page.getByRole('complementary', { name: 'Destination editor' });
+    /** Fill the open editor with an unsaved Slack target and test it. */
+    const testDraft = async (page: Page, channel: string, outcome: string) => {
+      await editor(page).getByText('Connections could not be listed.').waitFor();
+      await editor(page).getByLabel('Connection').fill('exact-slack');
+      await editor(page).getByLabel('Channel ID').fill(channel);
+      await editor(page).getByRole('button', { name: 'Test', exact: true }).click();
+      await confirm(page, `Channel ID · ${channel} · exact-slack`, outcome);
+    };
+    const testNew = async (page: Page, channel: string, outcome: string) => {
+      await page.getByRole('button', { name: 'New destination' }).click();
+      await testDraft(page, channel, outcome);
+    };
+    const testEdited = async (page: Page, channel: string, outcome: string) => {
+      await page.getByLabel('Destination ID').fill(id);
+      await page.getByRole('button', { name: 'Test edited settings' }).click();
+      await testDraft(page, channel, outcome);
+      expect(await editor(page).getByRole('button', { name: /Save|Create/ }).count()).toBe(0);
+    };
+    const posted = 'Slack confirmed that the test message was posted.';
+    const draft = (channel_id: string, destination_id?: string) => ({
+      target: 'draft',
+      ...(destination_id && { destination_id }),
+      channel: { kind: 'slack', connection: 'exact-slack', channel_id, text: '{{verifier_ref}} failed on {{subject_ref}}.' },
+    });
+
+    // Invoke on the one destination sends its saved target, and no edited one.
+    const invoker = await open('invoke', { invoke: only });
+    await testSaved(invoker.page, posted);
+    const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+    for (const [width, height] of [
+      [1440, 900],
+      [390, 844],
+    ] as const) {
+      await invoker.page.setViewportSize({ width, height });
+      expect(await invoker.page.evaluate(() => document.documentElement.scrollWidth), `by ID ${width}`).toBeLessThanOrEqual(width);
+      if (out) await invoker.page.screenshot({ path: join(out, `notifications-by-id-${width}.png`), animations: 'disabled' });
+    }
+    await invoker.page.setViewportSize({ width: 1440, height: 900 });
+    await testEdited(invoker.page, 'C-DENIED', 'Nothing was sent.');
+    expect(invoker.tests).toEqual([{ target: 'saved', destination_id: id }, draft('C-DENIED', id)]);
+    await invoker.close();
+
+    // Workspace write and invoke with use of the connection send a new draft and an edited one.
+    const drafter = await open('draft', { write: 'all', invoke: 'all', use: here });
+    await testNew(drafter.page, 'C-NEW', posted);
+    await testEdited(drafter.page, 'C-EDITED', posted);
+    expect(drafter.tests).toEqual([draft('C-NEW'), draft('C-EDITED', id)]);
+    await drafter.close();
+
+    // Each grant missing, narrowed to the saved destination, or on another connection refuses a new and an edited draft.
+    for (const [label, held] of [
+      ['no-write', { invoke: 'all', use: here }],
+      ['no-invoke', { write: 'all', use: here }],
+      ['no-use', { write: 'all', invoke: 'all' }],
+      ['one-write', { write: only, invoke: 'all', use: here }],
+      ['one-invoke', { write: 'all', invoke: only, use: here }],
+      ['other-use', { write: 'all', invoke: 'all', use: there }],
+    ] as const) {
+      const denied = await open(label, held);
+      await testNew(denied.page, 'C-DENIED', 'Nothing was sent.');
+      await testEdited(denied.page, 'C-DENIED', 'Nothing was sent.');
+      if (label === 'no-invoke') await testSaved(denied.page, 'Nothing was sent.');
+      expect(denied.tests, label).toEqual([draft('C-DENIED'), draft('C-DENIED', id), ...(label === 'no-invoke' ? [{ target: 'saved', destination_id: id }] : [])]);
+      await denied.close();
+    }
+    expect(await send('GET', `/destinations/${id}`)).toEqual(saved);
+  } finally {
+    await chrome.close();
+  }
+}, 180_000);
+
+test('Notifications reads one page however many destinations it holds', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[0];
+  const path = `/t/${tenant.key}/settings/integrations/notifications`;
+  const api = `/v1/tenants/${tenant.key}/destinations`;
+  const headers = { 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(fixture.server, tenant.adminKey)}`, 'content-type': 'application/json' };
+  const send = async (method: string, route: string, body?: object) => {
+    const response = await fetch(`${fixture.server}${route}`, { method, headers, body: body && JSON.stringify(body) });
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    return response.status === 204 ? undefined : response.json();
+  };
+  for (const { destination_id } of (await send('GET', api)).destinations) await send('DELETE', `${api}/${destination_id}`);
+  await send('POST', `/v1/tenants/${tenant.key}/operator-connections`, {
+    provider: 'slack', name: 'many-slack', workspace_id: 'T0003', bot_token: `xoxb-${crypto.randomUUID()}`,
+  });
+  const ids: string[] = [];
+  const nameOf = (index: number) => `many-${String(index).padStart(2, '0')}`;
+  const fillTo = async (count: number) => {
+    while (ids.length < count) {
+      const channel = { kind: 'slack', connection: 'many-slack', channel_id: `C-${ids.length}`, text: 'many' };
+      ids.push((await send('POST', api, { name: nameOf(ids.length), channel })).destination_id);
+    }
+  };
+
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    await signInAsAdmin(page, fixture, tenant, path);
+    await page.waitForLoadState('networkidle');
+    const sent = apiRequests(page);
+    const recorder = new SpaRequestRecorder(page, fixture.server);
+    const rows = page.getByRole('table', { name: 'Destinations' }).locator('tbody tr');
+    const names = () => rows.locator('button span.font-semibold').allInnerTexts();
+    const detail = page.getByRole('complementary', { name: 'Destination details' });
+    const enter = async (step: string, count: number, go: () => Promise<unknown>, useful: () => Promise<unknown>) => {
+      sent.length = 0;
+      recorder.reset();
+      await go();
+      await useful();
+      recorder.markFirstUsefulRender();
+      await recorder.waitForSettled();
+      const { firstUsefulRenderMs, settledMs, sessionCount, productCount, productWaves } = recorder.summary();
+      const cost = { step, count, firstUsefulRenderMs, settledMs, sessionCount, productCount, waves: productWaves.length };
+      console.info(`notifications read cost ${JSON.stringify(cost)}`);
+      return {
+        destinations: sent.filter((request) => request.includes('/destinations')),
+        outcomes: sent.filter((request) => request.includes('/destination-deliveries')),
+        sessionCount,
+        productCount,
+        waves: productWaves.length,
+      };
+    };
+
+    const measured = [];
+    for (const count of [1, 50]) {
+      await fillTo(count);
+      const expected = Array.from({ length: count }, (_, index) => nameOf(index));
+      const listed = () => expect.poll(names).toEqual(expected);
+      const cold = await enter('cold', count, () => page.goto(new URL(path, fixture.server).href), listed);
+      expect(cold.destinations, `cold ${count}`).toEqual([`GET ${api}?limit=50`]);
+      // One read holds the latest outcome of every destination shown.
+      expect(cold.outcomes, `cold ${count}`).toEqual([`POST /v1/tenants/${tenant.key}/destination-deliveries/latest`]);
+      // That read names the rows the list returned, so it follows the list. An
+      // unrelated read can overlap both, so the waves have a ceiling, not a count.
+      recorder.assertProductBudget({ maxWaves: 2, maxRequests: 3 });
+      expect(await page.getByText('More destinations').count()).toBe(0);
+
+      // The row already carries its settings, so choosing it reads only what uses it.
+      const last = count - 1;
+      const chosen = await enter('select', count, () => rows.nth(last).click(), () => detail.getByText(`C-${last}`, { exact: true }).waitFor());
+      expect(chosen, `select ${count}`).toEqual({ destinations: [], outcomes: [], sessionCount: 0, productCount: 1, waves: 1 });
+      expect(sent, `select ${count}`).toEqual([`POST /v1/tenants/${tenant.key}/destination-references/search`]);
+      expect(new URL(page.url()).searchParams.get('destination')).toBe(ids[last]);
+
+      // Leaving and returning while the page is fresh reads nothing again.
+      const link = (name: string) => page.getByRole('link', { name, exact: true }).first();
+      await link('Secrets').click();
+      await page.getByRole('heading', { name: 'Secrets', exact: true }).first().waitFor();
+      await recorder.waitForSettled();
+      const warm = await enter('warm', count, () => link('Notifications').click(), listed);
+      expect(warm.destinations, `warm ${count}`).toEqual([]);
+      measured.push([cold, warm].map(({ sessionCount, productCount }) => ({ sessionCount, productCount })));
+    }
+    expect(measured[1]).toEqual(measured[0]);
+
+    // A link to a destination beyond the page costs that one read more.
+    await fillTo(51);
+    const beyond = await enter(
+      'beyond', 51,
+      () => page.goto(new URL(`${path}?destination=${ids[50]}`, fixture.server).href),
+      () => detail.getByText('C-50', { exact: true }).waitFor(),
+    );
+    expect(beyond.destinations).toEqual([`GET ${api}?limit=50`, `GET ${api}/${ids[50]}`]);
+    await page.getByRole('link', { name: 'More destinations' }).click();
+    await expect.poll(names).toEqual([nameOf(50)]);
+  } finally {
+    await chrome.close();
+  }
+}, 180_000);
+
+test('Settings security reads fail, retry and recover one at a time', async () => {
+  const fixture = loadFixture();
+  const tenant = secretsTenant(fixture);
+  const settings = `/t/${tenant.key}/settings`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    await signInAsAdmin(page, fixture, tenant, `${settings}/account`);
+    await page.waitForLoadState('networkidle');
+    const sent = apiRequests(page);
+
+    /** Cut one read's connection, check the page around the failure, then retry that read alone. */
+    const recovers = async (path: string, read: RegExp, title: string, meanwhile: () => Promise<void>) => {
+      const failure = page.getByText(title, { exact: true });
+      const retry = page.getByRole('button', { name: `Retry: ${title}` });
+      await page.route(read, (route) => route.abort('connectionrefused'));
+      sent.length = 0;
+      await page.goto(new URL(settings + path, fixture.server).href);
+      await failure.waitFor();
+      await page.waitForLoadState('networkidle');
+      expect(sent.filter((request) => read.test(request)), `${title}: one read and two automatic retries`).toHaveLength(3);
+      await meanwhile();
+
+      await page.unroute(read);
+      await page.waitForLoadState('networkidle');
+      sent.length = 0;
+      await retry.click();
+      await failure.waitFor({ state: 'detached' });
+      await page.waitForLoadState('networkidle');
+      expect(sent, `${title}: Retry sends the failed read alone`).toHaveLength(1);
+      expect(sent[0]).toMatch(read);
+    };
+
+    const methods = page.getByRole('region', { name: 'Sign-in methods' });
+    const policy = page.getByRole('region', { name: 'Workspace policy' });
+    const require = policy.getByRole('button', { name: 'Require SSO', exact: true });
+    const ending = (action: string) => page.getByRole('button', { name: action, exact: true });
+
+    // Without the policy, only what depends on it is held back.
+    await recovers('/sign-in', /\/identity\/login-policy$/, 'The workspace policy could not be read', async () => {
+      expect(await methods.innerText()).toMatch(/Company SSO[\s\S]*Unknown[\s\S]*Available/);
+      expect(await require.count()).toBe(0);
+      await methods.getByRole('button', { name: 'Details', exact: true }).click();
+      expect(await page.getByRole('dialog').innerText()).toContain(tenant.active.clientId);
+      await page.getByRole('button', { name: 'Done', exact: true }).click();
+      await page.getByText('Connection management', { exact: true }).click();
+      expect([await ending('Deactivate').isDisabled(), await ending('Remove').isDisabled()]).toEqual([true, true]);
+    });
+    await require.waitFor();
+    expect([await ending('Deactivate').isDisabled(), await ending('Remove').isDisabled()]).toEqual([false, false]);
+
+    // Without the connections, the policy names the active one itself and can still change.
+    await recovers('/sign-in', /\/identity\/oidc\/connections$/, 'The company connection could not be read', async () => {
+      expect(await require.isEnabled()).toBe(true);
+      expect(await methods.innerText()).toContain('Username and password');
+      expect(await methods.getByRole('button', { name: /^(Set up|Details)$/ }).count()).toBe(0);
+    });
+    await methods.getByRole('button', { name: 'Details', exact: true }).waitFor();
+
+    // Without the login page's methods, company sign-in is unaffected.
+    await recovers('/sign-in', /\/auth\/browser\/methods\?/, 'The other sign-in methods could not be read', async () => {
+      expect(await methods.innerText()).toContain('Unknown');
+      expect(await methods.getByRole('button', { name: 'Details', exact: true }).isEnabled()).toBe(true);
+      expect(await require.isEnabled()).toBe(true);
+    });
+    await expect.poll(() => methods.innerText()).toContain('Username and password');
+
+    // The rules and the default they fall back to fail apart.
+    const tables = page.getByRole('table', { name: 'Data expiration' });
+    const fallback = page.getByTestId('workspace-default');
+    const editDefault = page.getByRole('button', { name: 'Edit default' });
+    await recovers('/expiration', /\/bifrost\/expiration\/default$/, 'The workspace default could not be read', async () => {
+      await tables.waitFor();
+      expect(await fallback.innerText()).toBe('Unavailable');
+      expect(await editDefault.count()).toBe(0);
+    });
+    await editDefault.waitFor();
+    await recovers('/expiration', /\/bifrost\/expiration(\?|$)/, 'Table rules could not be read', async () => {
+      expect(await editDefault.isEnabled()).toBe(true);
+      expect(await tables.count()).toBe(0);
+    });
+    await tables.waitFor();
+
+    // A linked key beyond the listed page is one read of its own; the inventory stays whole without it.
+    await recovers('/secrets?keys=gw-replaced&secret=provider:gw-renewed', /\/views\/credentials\?name=/, 'This key could not be read', async () => {
+      expect(await page.getByRole('rowgroup', { name: 'Notification connections' }).innerText()).toContain('ops-slack');
+      expect(await page.getByRole('button', { name: /^Retry/ }).count()).toBe(1);
+    });
+    await expect.poll(() => page.getByRole('complementary', { name: 'Secret details' }).innerText()).toContain('Managed by Wyrd');
+  } finally {
+    await chrome.close();
+  }
+}, 120_000);
+
+test('Each owner replaces or renews its own stored secret and keeps its settings', async () => {
+  const fixture = loadFixture();
+  const tenant = secretsTenant(fixture);
+  const { replacements, active, staged, issuers } = tenant;
+  const path = `/t/${tenant.key}/settings/secrets`;
+  const api = `/v1/tenants/${tenant.key}`;
+  const submitted = Object.values(replacements).flatMap((value) => (typeof value === 'string' ? [value] : Object.values(value)));
+  const bare = (url: string) => url.replace(/\/$/, '');
+  const token = await exchangeApiKey(fixture.server, tenant.adminKey);
+  const operators = await fetch(`${fixture.server}${api}/operator-connections`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+  expect(operators.status).toBe(200);
+  const { connections } = (await operators.json()) as OperatorConnectionPage;
+  const operator = (name: string) => `${api}/operator-connections/${connections.find((each) => each.name === name)!.connection_id}`;
+
+  const chrome = await chromium.launch();
+  try {
+    // A viewer may not replace any owner's secret; `SecretsWorkspace::verify` finds none of these values stored.
+    const viewer = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(viewer, fixture.server, tenant.username, fixture.humanPassword, path);
+    const refusals: [string, string, unknown][] = [
+      ['PUT', `${api}/admin/gateway/provider-credentials/gw-renewed`, { name: 'gw-renewed', provider: 'openai', source: { managed_secret: { secret: 'refused' } } }],
+      ['PATCH', operator('ops-pager'), { provider: 'pager_duty', integration_key: 'refused' }],
+      ['PUT', `${api}/admin/trusted-issuers/client-secret?issuer=${encodeURIComponent(issuers.renewed)}`, { client_secret: 'refused' }],
+      ['PUT', `${api}/identity/oidc/candidate`, { issuer: staged.issuer, client_id: 'refused', client_auth: 'SecretPost', client_secret: 'refused', claim_mapping: { subject: 'sub' }, group_role_map: {} }],
+    ];
+    for (const [method, url, body] of refusals) {
+      const answer = await viewer.evaluate(
+        async ([method, url, body]) => {
+          const response = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body });
+          return [response.status, ((await response.json()) as { code: string }).code];
+        },
+        [method, url, JSON.stringify(body)] as const,
+      );
+      expect(answer, `${method} ${url}`).toEqual([403, 'WYRD_PERMISSION_403_DENIED_RBAC']);
+    }
+
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    await signInAsAdmin(page, fixture, tenant, path);
+    await page.waitForLoadState('networkidle');
+    const secrets = [...tenant.seededSecrets, ...submitted];
+    const repliesHoldNoSecret = await inspectReplies(page, secrets);
+    await page.reload({ waitUntil: 'networkidle' });
+    const sent = apiRequests(page);
+    const inspector = page.getByRole('complementary', { name: 'Secret details' });
+    const dialog = page.getByRole('dialog');
+    const open = (owner: string, text: string) =>
+      page.getByRole('rowgroup', { name: owner }).getByRole('row').filter({ hasText: text }).getByRole('button').click();
+
+    /** Change one secret, and check it took one write to its owner and one reread of that owner. */
+    const change = async (owner: string, name: string, fields: Record<string, string> | null, write: string, reread: string) => {
+      await open(owner, name);
+      sent.length = 0;
+      const action = fields ? 'Replace' : 'Renew encryption';
+      await inspector.getByRole('button', { name: action, exact: true }).click();
+      for (const [label, value] of Object.entries(fields ?? {})) await dialog.getByLabel(label, { exact: true }).fill(value);
+      await dialog.getByRole('button', { name: action, exact: true }).click();
+      await dialog.waitFor({ state: 'detached' });
+      await page.waitForLoadState('networkidle');
+      expect(sent.map((request) => decodeURIComponent(request.split(' ')[0] === 'GET' ? request.split('?')[0] : request))).toEqual([write, `GET ${api}${reread}`]);
+    };
+    const keys = '/admin/gateway/provider-credentials';
+    const inventory = '/admin/gateway/views/credentials';
+    await change('Gateway provider keys', 'gw-replaced', { 'New API key': replacements['gw-replaced'] }, `PUT ${api}${keys}/gw-replaced`, inventory);
+    await change('Gateway provider keys', 'gw-renewed', null, `POST ${api}${keys}/gw-renewed/renew-encryption`, inventory);
+    const notifications = 'Notification connections';
+    await change(notifications, 'ops-slack', { 'New bot token': replacements['ops-slack'] }, `PATCH ${operator('ops-slack')}`, '/operator-connections');
+    await change(notifications, 'ops-header', { 'New header value': replacements['ops-header'] }, `PATCH ${operator('ops-header')}`, '/operator-connections');
+    const { username, password } = replacements['ops-basic'];
+    await change(notifications, 'ops-basic', { Username: username, 'New password': password }, `PATCH ${operator('ops-basic')}`, '/operator-connections');
+    await change(notifications, 'ops-pager', null, `POST ${operator('ops-pager')}/renew-encryption`, '/operator-connections');
+    const trusted = '/admin/trusted-issuers';
+    const host = (url: string) => new URL(url).host;
+    await change('Trusted issuers', host(issuers.replaced), { 'New client secret': replacements.issuer }, `PUT ${api}${trusted}/client-secret?issuer=${issuers.replaced}`, trusted);
+    await change('Trusted issuers', host(issuers.renewed), null, `POST ${api}${trusted}/renew-encryption?issuer=${issuers.renewed}`, trusted);
+    const company = '/identity/oidc/connections';
+    const read = await fetch(`${fixture.server}${api}${company}`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+    expect(read.status).toBe(200);
+    const activeId = ((await read.json()) as HumanConnectionsResponse).active!.id;
+    await change('Company SSO', 'Active', null, `POST ${api}${company}/${activeId}/renew-encryption`, company);
+
+    // While a replacement is staged, the active connection offers no second one from either page.
+    expect(await inspector.innerText()).toContain(active.clientId);
+    expect(await inspector.innerText()).toContain('A replacement is already staged.');
+    expect(await inspector.getByRole('link').count()).toBe(0);
+
+    // The staged row continues that connection, not the active one.
+    await open('Company SSO', 'Staged');
+    await expect.poll(() => inspector.innerText()).toContain(staged.clientId);
+    await inspector.getByRole('link', { name: 'Continue in Sign-in' }).click();
+    const wizard = page.getByRole('region', { name: 'Set up company SSO' });
+    await wizard.getByText(staged.clientId, { exact: true }).waitFor();
+    expect(await wizard.innerText()).toContain(staged.issuer);
+    expect(await wizard.innerText()).not.toContain(active.clientId);
+    await wizard.getByRole('button', { name: 'Edit details' }).click();
+    const form = async () => [bare(await wizard.getByLabel('Issuer URL').inputValue()), await wizard.getByLabel('Client ID').inputValue()];
+    expect(await form()).toEqual([bare(staged.issuer), staged.clientId]);
+    await wizard.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    expect(await dialog.innerText()).toContain(active.clientId);
+    expect(await dialog.getByRole('button', { name: 'Replace connection' }).count()).toBe(0);
+    await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+
+    // Discarding it makes the active connection replaceable again, starting from its own details.
+    await page.getByRole('button', { name: 'Continue', exact: true }).click();
+    await wizard.getByRole('button', { name: 'Discard candidate' }).click();
+    await page.getByRole('region', { name: 'Sign-in methods' }).waitFor();
+    await page.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Secrets', exact: true }).click();
+    await open('Company SSO', 'Active');
+    await inspector.getByRole('link', { name: 'Replace in Sign-in' }).click();
+    await wizard.getByLabel('Issuer URL').waitFor();
+    expect(await form()).toEqual([bare(active.issuer), active.clientId]);
+
+    await expectNotKept(page, secrets);
+    await repliesHoldNoSecret();
+    expect(errors).toEqual([]);
+  } finally {
+    await chrome.close();
+  }
+}, 120_000);
+
+/** Check a settings page fits every studied width in both themes, saving screenshots when asked. `titled` pages show their heading. */
+async function captureStudy(page: Page, study: string, titled = true) {
+  const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+  if (out) mkdirSync(out, { recursive: true });
+  for (const theme of ['dark', 'light'] as const) {
+    await page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+    for (const [width, height] of [
+      [1440, 900],
+      [1280, 800],
+      [390, 844],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `${study} ${theme} ${width}`).toBeLessThanOrEqual(width);
+      if (titled) expect(await page.locator('h1').isVisible(), `${study} ${theme} ${width} h1`).toBe(true);
+      if (out) await page.screenshot({ path: join(out, `${study}-${theme}-${width}.png`), animations: 'disabled' });
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
+
+test('Settings security studies hold at 1280, 1440, and 390 in both themes', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const settings = `/t/${tenant.key}/settings`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    await signInAsAdmin(page, fixture, tenant, `${settings}/sign-in`);
+    const capture = (study: string) => captureStudy(page, study);
+
+    // The rail opens Overview; the sidebar reaches each Security page and marks the open one.
+    const sidebar = page.locator('aside[aria-label="Workspace sidebar"]');
+    const rail = page.locator('aside[aria-label="Product rail"]');
+    expect(await rail.getByRole('link', { name: 'Settings', exact: true }).getAttribute('href')).toBe(settings);
+    expect(await sidebar.getByRole('link', { name: 'Account', exact: true }).getAttribute('href')).toBe(`${settings}/account`);
+    await page.getByRole('region', { name: 'Sign-in methods' }).waitFor();
+    await capture('sign-in');
+    await page.getByRole('button', { name: 'Set up', exact: true }).click();
+    await page.getByLabel('Redirect URI').waitFor();
+    await capture('sign-in-setup');
+
+    await sidebar.getByRole('link', { name: 'Secrets', exact: true }).click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`${settings}/secrets`);
+    expect(await sidebar.getByRole('link', { name: 'Secrets', exact: true }).getAttribute('aria-current')).toBe('page');
+    await expect.poll(() => page.getByRole('rowgroup', { name: 'Trusted issuers' }).innerText()).toContain('None stored');
+    await capture('secrets');
+
+    await sidebar.getByRole('link', { name: 'Data expiration', exact: true }).click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`${settings}/expiration`);
+    const first = page.getByRole('table', { name: 'Data expiration' }).locator('tbody tr').first();
+    await first.waitFor();
+    await capture('expiration');
+    await first.getByRole('button').click();
+    await page.getByRole('complementary', { name: 'Table expiration' }).waitFor();
+    await capture('expiration-open');
+    expect(errors).toEqual([]);
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
+
+/** Choose `option` in the select menu named `menu` inside `scope`. */
+async function choose(scope: Locator, menu: string, option: string) {
+  await scope.getByRole('button', { name: new RegExp(`^${menu} `) }).click();
+  await scope.getByRole('option', { name: option, exact: true }).click();
+}
+
+test('A viewer reads People on the next request after an administrator grants a scoped role', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const settings = `/t/${tenant.key}/settings`;
+  const role = `people_reader_${crypto.randomUUID().slice(0, 8)}`;
+  const chrome = await chromium.launch();
+  try {
+    const member = `member-${crypto.randomUUID().slice(0, 8)}`;
+    const { principalId } = await createHumanUser(fixture.server, tenant.key, tenant.adminKey, member, fixture.humanPassword, [{ role: 'viewer', scope: 'all' }]);
+    const viewer = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(viewer, fixture.server, member, fixture.humanPassword, `${settings}/people`);
+    await expect.poll(() => viewer.locator('main').innerText()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await viewer.getByRole('table').count()).toBe(0);
+
+    // The administrator defines a role from the shared vocabulary.
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const sent = apiRequests(page);
+    const catalogReads = () => sent.filter((request) => request.includes('/v1/access/permissions'));
+    await signInAsAdmin(page, fixture, tenant, `${settings}/roles`);
+    await page.getByRole('button', { name: 'New role' }).click();
+    const editor = page.getByRole('dialog', { name: 'New role' });
+    const create = editor.getByRole('button', { name: 'Create role' });
+    await editor.getByLabel('Name', { exact: true }).fill(role);
+    expect(await create.isDisabled(), 'a role needs a permission').toBe(true);
+    for (const permission of ['Administer Service accounts', 'Read Cards', 'Run Verifiers', 'Invoke destinations']) {
+      await editor.getByRole('checkbox', { name: new RegExp(`^${permission}`) }).check();
+    }
+    await create.click();
+    await expect.poll(() => page.getByRole('dialog').count()).toBe(0);
+    const search = page.getByRole('searchbox', { name: 'Find roles by name' });
+    await search.fill(role);
+    const listed = page.getByRole('table', { name: 'Roles' }).locator('tbody tr').filter({ hasText: role });
+    await expect.poll(() => listed.locator('td').allInnerTexts()).toEqual([role, 'Custom', '', '4 operations', '0', expect.stringContaining('Edit')]);
+    expect(catalogReads()).toEqual([`GET /v1/access/permissions?tenant=${tenant.key}`]);
+
+    // A second role with the same name is refused in place of replacing the first.
+    await page.getByRole('button', { name: 'New role' }).click();
+    await editor.getByLabel('Name', { exact: true }).fill(role);
+    await editor.getByRole('checkbox', { name: /^Read audit log/ }).check();
+    await create.click();
+    await expect.poll(() => editor.innerText()).toContain(`A role named ${role} already exists.`);
+    await editor.getByRole('button', { name: 'Cancel' }).click();
+    // One conditional write decided it: no earlier read says whether the name is free.
+    expect(sent.filter((request) => request.includes('/access/roles?name='))).toEqual([]);
+
+    // Assigning it previews what each scope takes, without another read.
+    await page.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'People', exact: true }).click();
+    await page.getByRole('searchbox', { name: 'Search by name or email' }).fill(member);
+    const people = page.getByRole('table', { name: 'People' });
+    await expect.poll(() => people.locator('tbody tr').count()).toBe(1);
+    await people.getByRole('button', { name: member, exact: true }).click();
+    const details = page.getByRole('complementary', { name: 'Person details' });
+    await details.getByRole('button', { name: 'Add role' }).click();
+    const grant = page.getByRole('dialog', { name: `Add role to ${member}` });
+    const add = grant.getByRole('button', { name: 'Add role', exact: true });
+    await choose(grant, 'Role', role);
+    const operations = (title: string) => grant.getByRole('region', { name: title }).locator('code').allInnerTexts();
+    const granted = () => operations('Granted by this assignment');
+    await expect.poll(async () => (await granted()).sort()).toEqual(['cards:read', 'destinations:invoke', 'service_accounts:write', 'verifier:run']);
+    await page.waitForLoadState('networkidle');
+    const before = sent.length;
+    await choose(grant, 'Applies to', 'Card · All versions');
+    expect(await granted()).toEqual(['cards:read']);
+    expect(await add.isDisabled(), 'the Card is not named').toBe(true);
+    await choose(grant, 'Card kind', 'Verifier');
+    expect((await granted()).sort()).toEqual(['cards:read', 'verifier:run']);
+    await choose(grant, 'Applies to', 'Card · One version');
+    expect((await granted()).sort()).toEqual(['cards:read', 'verifier:run']);
+    await choose(grant, 'Applies to', 'Notification destination');
+    expect(await granted()).toEqual(['destinations:invoke']);
+    expect((await operations('Excluded at this scope')).sort()).toEqual(['cards:read', 'service_accounts:write', 'verifier:run']);
+    await choose(grant, 'Applies to', 'Notification connection');
+    await grant.getByLabel('Connection ID').fill(crypto.randomUUID());
+    expect(await granted()).toEqual([]);
+    expect(await add.isDisabled(), 'nothing applies to a connection').toBe(true);
+    await choose(grant, 'Applies to', 'Whole workspace');
+    expect(sent.slice(before), 'a preview reads nothing').toEqual([]);
+
+    // One write, then one reread of each answer it changed.
+    await add.click();
+    await expect.poll(() => details.innerText()).toContain(role);
+    await page.waitForLoadState('networkidle');
+    const base = `/v1/tenants/${tenant.key}`;
+    const changed = sent.slice(before);
+    expect(changed[0]).toBe(`POST ${base}/access/bindings`);
+    expect(changed.filter((request) => request.startsWith(`GET ${base}/principals/${principalId}/access`))).toHaveLength(1);
+    expect(changed.filter((request) => request.startsWith(`GET ${base}/principals?`))).toHaveLength(1);
+    expect(changed.filter((request) => /invitations|credentials|counts|permissions/.test(request))).toEqual([]);
+    await expect.poll(() => people.locator('tbody tr').innerText()).toContain('+1');
+
+    // The same session's next request shows the actual members.
+    await viewer.reload();
+    await expect.poll(() => viewer.getByRole('table', { name: 'People' }).innerText()).toContain(member);
+    // It manages accounts and does not administer the workspace, so nothing here grants or invites.
+    await viewer.getByRole('table', { name: 'People' }).getByRole('button', { name: member, exact: true }).click();
+    await expect.poll(() => viewer.getByRole('complementary', { name: 'Person details' }).innerText()).toContain(role);
+    expect(await viewer.getByRole('button', { name: /^(Invite people|Add role)$/ }).count()).toBe(0);
+
+    // The held role counts its member and cannot be deleted; removing the grant ends the access.
+    await page.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Roles', exact: true }).click();
+    await search.fill(role);
+    await expect.poll(() => listed.locator('td').nth(4).innerText()).toBe('1');
+    await listed.getByRole('button', { name: `Delete ${role}` }).click();
+    expect(await page.getByRole('dialog').getByRole('button', { name: 'Delete role' }).isDisabled()).toBe(true);
+    await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+    await listed.getByRole('link', { name: `1 with ${role}` }).click();
+    await people.getByRole('button', { name: member, exact: true }).click();
+    await details.getByRole('button', { name: `Remove ${role} at Whole workspace` }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Remove role' }).click();
+    await expect.poll(() => details.innerText()).not.toContain(role);
+    await viewer.reload();
+    await expect.poll(() => viewer.locator('main').innerText()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await viewer.getByRole('table').count()).toBe(0);
+    expect(catalogReads()).toHaveLength(1);
+    // Chromium logs the one refused create.
+    expect(errors).toEqual(['console.error: Failed to load resource: the server responded with a status of 409 (Conflict)']);
+  } finally {
+    await chrome.close();
+  }
+}, 120_000);
+
+test('Service accounts are created with or without one scoped role and refresh their counts once', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const base = `/v1/tenants/${tenant.key}`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const sent = apiRequests(page);
+    await signInAsAdmin(page, fixture, tenant, `/t/${tenant.key}/settings/service-accounts`);
+    const table = page.getByRole('table', { name: 'Service accounts' });
+    const details = page.getByRole('complementary', { name: 'Service account details' });
+    await table.waitFor();
+    const total = async () => Number(/(\d+) accounts? ·/.exec(await page.locator('main header').first().innerText())?.[1]);
+    const start = await total();
+    expect(start).toBeGreaterThan(0);
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const secrets: string[] = [];
+
+    const dialog = page.getByRole('dialog', { name: 'New service account' });
+    const create = dialog.getByRole('button', { name: 'Create account' });
+    /** Submit the open form, then check its one write, one reread and once-shown key. */
+    const created = async (name: string, expected: number) => {
+      await page.waitForLoadState('networkidle');
+      const before = sent.length;
+      await create.click();
+      const ready = page.getByRole('dialog', { name: 'Service account created' });
+      const key = await ready.locator('[data-secret]').innerText();
+      secrets.push(key);
+      await expect.poll(total).toBe(expected);
+      await page.waitForLoadState('networkidle');
+      expect(sent.slice(before)).toEqual([`POST ${base}/principals`, `GET ${base}/principals?kind=service&limit=100`]);
+      await ready.getByRole('button', { name: 'Dismiss' }).click();
+      await expect.poll(() => details.getByRole('heading', { level: 2 }).innerText()).toBe(name);
+      await expectNotKept(page, secrets);
+      return key;
+    };
+
+    // Credentials alone, restricted to a family: the restriction grants nothing.
+    const plain = `plain-${suffix}`;
+    await page.getByRole('button', { name: 'New service account' }).click();
+    expect(await dialog.getByRole('checkbox', { name: 'Assign an initial role' }).isChecked()).toBe(false);
+    await dialog.getByLabel('Name', { exact: true }).fill(plain);
+    await dialog.getByLabel('Runtime family (optional)').fill(`family-${suffix}`);
+    const plainKey = await created(plain, start + 1);
+    await expect.poll(() => details.innerText()).toContain('No roles assigned.');
+    expect(await details.innerText()).toContain(`Service / family-${suffix}`);
+    const denied = await fetch(`${fixture.server}${base}/cards/inventory`, {
+      headers: { 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(fixture.server, plainKey)}` },
+    });
+    expect(denied.status).toBe(403);
+
+    // A role at a target that does not exist is refused with nothing created and the form kept.
+    const scoped = `scoped-${suffix}`;
+    await page.getByRole('button', { name: 'New service account' }).click();
+    await dialog.getByLabel('Name', { exact: true }).fill(scoped);
+    await dialog.getByRole('checkbox', { name: 'Assign an initial role' }).check();
+    expect(await create.isDisabled(), 'no role is chosen').toBe(true);
+    await choose(dialog, 'Role', 'viewer');
+    await choose(dialog, 'Applies to', 'Card · One version');
+    await dialog.getByLabel('Card name').fill('unregistered');
+    await dialog.getByLabel('Card UID').fill(crypto.randomUUID());
+    await create.click();
+    await dialog.getByRole('alert').waitFor();
+    expect(await dialog.getByLabel('Name', { exact: true }).inputValue()).toBe(scoped);
+    const absent = await fetch(`${fixture.server}${base}/principals?kind=service&name=${scoped}`, {
+      headers: { 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(fixture.server, tenant.adminKey)}` },
+    });
+    expect(((await absent.json()) as { principals: unknown[] }).principals).toEqual([]);
+
+    // The same form with a family scope creates the account with exactly that grant.
+    await choose(dialog, 'Applies to', 'Card · All versions');
+    await dialog.getByLabel('Card name').fill(`repo-${suffix}`);
+    const scopedKey = await created(scoped, start + 2);
+    await expect.poll(() => details.innerText()).toContain(`Repository / repo-${suffix} · All versions`);
+
+    // Another key is shown once, and revoking the first leaves the account working.
+    await details.getByRole('button', { name: 'Issue key' }).click();
+    const second = await details.locator('[data-secret]').innerText();
+    secrets.push(second);
+    await details.getByRole('button', { name: 'Dismiss' }).click();
+    await expect.poll(() => page.locator('[data-secret]').count()).toBe(0);
+    await expectNotKept(page, secrets);
+    const keys = details.getByRole('region', { name: 'API keys' });
+    await expect.poll(() => keys.getByRole('button', { name: /^Revoke key/ }).count()).toBe(2);
+    await keys.getByRole('button', { name: /^Revoke key/ }).last().click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Revoke key' }).click();
+    await expect.poll(() => keys.innerText()).toContain('Revoked');
+    await expect(exchangeApiKey(fixture.server, scopedKey)).rejects.toThrow(/Token exchange failed/);
+    await exchangeApiKey(fixture.server, second);
+
+    // Suspension needs a reason and ends the remaining key.
+    await details.getByRole('button', { name: 'Suspend' }).click();
+    const confirm = page.getByRole('dialog', { name: `Suspend ${scoped}?` });
+    await confirm.getByLabel('Reason').fill('Retired');
+    await confirm.getByRole('button', { name: 'Suspend', exact: true }).click();
+    await expect.poll(() => table.locator('tbody tr').filter({ hasText: scoped }).innerText()).toContain('Suspended');
+    await expect.poll(() => details.getByRole('button', { name: /^(Issue key|Suspend)$/ }).count()).toBe(0);
+    await expect(exchangeApiKey(fixture.server, second)).rejects.toThrow(/Token exchange failed/);
+    expect(errors).toEqual([]);
+  } finally {
+    await chrome.close();
+  }
+}, 120_000);
+
+test('Role pickers reach roles past the first page of 50', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[0];
+  const base = `/v1/tenants/${tenant.key}`;
+  const token = await exchangeApiKey(fixture.server, tenant.adminKey);
+  const names = Array.from({ length: 51 }, (_, index) => `zz_role_${String(index).padStart(2, '0')}`);
+  for (const name of names) {
+    const stored = await fetch(`${fixture.server}${base}/access/roles/${name}`, {
+      method: 'PUT',
+      headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ operations: [{ resource: 'cards', action: 'read' }] }),
+    });
+    expect(stored.status, name).toBe(200);
+  }
+  const last = names[50];
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const sent = apiRequests(page);
+    const roleReads = () => sent.filter((request) => request.includes('/access/roles'));
+    await signInAsAdmin(page, fixture, tenant, `/t/${tenant.key}/settings/people`);
+    await page.getByRole('table', { name: 'People' }).waitFor();
+    /** Open the Role menu inside `scope`, read its second page and choose the last role. */
+    const chooseLast = async (scope: Locator) => {
+      await scope.getByRole('button', { name: /^Role / }).click();
+      const options = scope.getByRole('option');
+      await scope.getByRole('button', { name: 'More roles' }).waitFor();
+      const first = await options.count();
+      expect(await options.filter({ hasText: last }).count()).toBe(0);
+      expect(roleReads()).toEqual([`GET ${base}/access/roles`]);
+      // The keyboard reaches the button after the last option.
+      await page.keyboard.press('End');
+      await page.keyboard.press('Enter');
+      await options.filter({ hasText: last }).waitFor();
+      expect(roleReads()).toHaveLength(2);
+      expect(roleReads()[1]).toContain(`GET ${base}/access/roles?after=`);
+      expect(await options.nth(first).evaluate((option) => option === document.activeElement)).toBe(true);
+      expect(await scope.getByRole('button', { name: 'More roles' }).count()).toBe(0);
+      await scope.getByRole('option', { name: last, exact: true }).click();
+    };
+
+    await chooseLast(page.locator('main'));
+    await page.waitForURL((url) => url.searchParams.get('role') === last);
+    await expect.poll(() => page.locator('main').innerText()).toContain('No one matches');
+
+    // The grant form pages the same way, and the role it finds can be assigned.
+    await page.goto(`${fixture.server}/t/${tenant.key}/settings/people`);
+    await page.getByRole('table', { name: 'People' }).waitFor();
+    sent.length = 0;
+    await page.reload();
+    await page.getByRole('button', { name: 'Invite people' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Invite people' });
+    await chooseLast(dialog);
+    await expect.poll(() => dialog.getByRole('region', { name: 'Granted by this assignment' }).locator('code').allInnerTexts()).toEqual(['cards:read']);
+    expect(errors).toEqual([]);
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
+
+test('Access studies hold at 1280, 1440, and 390 in both themes', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const settings = `/t/${tenant.key}/settings`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    await signInAsAdmin(page, fixture, tenant, `${settings}/people`);
+    const sidebar = page.locator('aside[aria-label="Workspace sidebar"]');
+    const people = page.getByRole('table', { name: 'People' });
+    await people.waitFor();
+    await captureStudy(page, 'people');
+    await people.getByRole('button', { name: 'beta-human', exact: true }).click();
+    await expect.poll(() => page.getByRole('complementary', { name: 'Person details' }).innerText()).toContain('Direct');
+    await captureStudy(page, 'people-open', false);
+    await page.getByRole('button', { name: 'Close details' }).click();
+    await page.getByRole('button', { name: 'Invite people' }).click();
+    const dialog = page.getByRole('dialog');
+    await choose(dialog, 'Role', 'viewer');
+    await choose(dialog, 'Applies to', 'Card · All versions');
+    await captureStudy(page, 'people-invite', false);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await page.getByRole('button', { name: /^Invitations/ }).click();
+    await captureStudy(page, 'people-invitations');
+
+    await sidebar.getByRole('link', { name: 'Roles', exact: true }).click();
+    await page.getByRole('table', { name: 'Roles' }).getByRole('button', { name: 'approver' }).click();
+    await captureStudy(page, 'roles');
+    await page.getByRole('button', { name: 'New role' }).click();
+    await dialog.getByRole('checkbox', { name: /^Read Cards/ }).check();
+    await captureStudy(page, 'roles-editor', false);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+
+    await sidebar.getByRole('link', { name: 'Service accounts', exact: true }).click();
+    await page.getByRole('table', { name: 'Service accounts' }).getByRole('button').first().click();
+    await expect.poll(() => page.getByRole('complementary', { name: 'Service account details' }).innerText()).toContain('Created 20');
+    await captureStudy(page, 'service-accounts', false);
+    // Keys differ only at the end of their prefix, so none of it may be cut off.
+    expect(await page.getByRole('region', { name: 'API keys' }).evaluate((keys) => keys.scrollWidth <= keys.clientWidth)).toBe(true);
+    await page.getByRole('button', { name: 'New service account' }).click();
+    await dialog.getByRole('checkbox', { name: 'Assign an initial role' }).check();
+    await captureStudy(page, 'service-accounts-create', false);
+    expect(errors).toEqual([]);
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
+
 test('Account pages 51 active personal credentials across the 50-row boundary without rediscovery or unrelated counts', async () => {
   const fixture = loadFixture();
   const tenant = fixture.tenants[0];
@@ -2302,7 +3588,7 @@ test('Rust deep link, ambiguous cookies, foreign origin mutation, workspace swit
     const anonContext = await chrome.newContext(browserContext);
     const anonPage = await anonContext.newPage();
     const anonErrors = trackErrors(anonPage);
-    const deepPath = `/t/${tenantA.key}/verify?q=alpha`;
+    const deepPath = `/t/${tenantA.key}/verify?from=2026-12-23T00%3A00%3A00.000Z&to=2026-12-24T00%3A00%3A00.000Z&sort=started_at`;
     const docRes = await anonPage.goto(new URL(deepPath, fixture.server).href);
     expect(docRes?.status()).toBe(200);
     await expect.poll(() => new URL(anonPage.url()).pathname).toBe(`/t/${tenantA.key}/login`);

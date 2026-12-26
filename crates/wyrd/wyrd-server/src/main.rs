@@ -12,7 +12,7 @@ use wyrd_spec::auth::{
     CreateTenantRequest, RegisterPlatformAdminRequest, SecretBearer, TenantHumanAdmin,
 };
 use wyrd_sql::OperatorPool;
-use wyrd_sql::queries::platform::tenants::list_tenants;
+use wyrd_sql::queries::auth::owner_invitations::list_tenants;
 use zeroize::Zeroize as _;
 
 use wyrd_server::ServerBootError;
@@ -598,10 +598,11 @@ async fn setup(args: SetupArgs) -> Result<(), BootExit> {
         .parse()
         .map_err(|e| BootExit::Config(Box::new(e)))?;
     let pool = operator_pool().await?;
-    let existing = list_tenants(&pool, None, None)
+    let existing = list_tenants(&pool, None, None, None, None)
         .await
         .map_err(|e| BootExit::Other(Box::new(e)))?
         .into_iter()
+        .map(|row| row.tenant)
         .find(|row| row.slug == args.tenant && row.status == "active");
     if let Some(row) = existing {
         println!(
@@ -668,8 +669,8 @@ async fn setup(args: SetupArgs) -> Result<(), BootExit> {
 /// principal exists, its identity and password are left untouched.
 ///
 /// # Errors
-/// Returns [`BootExit::Other`] when listing, registering, or setting the
-/// password for the platform administrator fails.
+/// Returns [`BootExit::Other`] when listing or registering the platform
+/// administrator fails.
 async fn ensure_platform_human_admin(
     platform: &Platform,
     username: &str,
@@ -686,15 +687,12 @@ async fn ensure_platform_human_admin(
     {
         return Ok(());
     }
-    let registered = platform
+    platform
         .register_admin(&RegisterPlatformAdminRequest {
             name: username.to_owned(),
             match_claim: None,
+            password: Some(password.clone()),
         })
-        .await
-        .map_err(|e| BootExit::Other(Box::new(e)))?;
-    platform
-        .set_admin_password(&registered.principal_id, password.clone())
         .await
         .map_err(|e| BootExit::Other(Box::new(e)))?;
     Ok(())

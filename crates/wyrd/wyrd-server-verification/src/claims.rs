@@ -26,7 +26,8 @@
 //! On shutdown admit no further claim, give in-flight work the drain grace,
 //! then cancel and let it release its lease. [`ClaimLoop`] owns that
 //! mechanism; each capability implements [`LeasedWork`] to supply only its
-//! due-tenant list, claim, process-and-settle, and late-claim release steps.
+//! due-tenant list, claim, committed-pass, process-and-settle, and late-claim
+//! release steps.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -52,6 +53,9 @@ use super::permits::OperatorPermits;
 pub(super) trait LeasedWork: Send + Sync + 'static {
     /// One claimed item and its lease.
     type Claim: Send + 'static;
+    /// What else a claim changed, which holds only once its transaction
+    /// commits; `()` when a claim changes nothing else.
+    type Change: Send;
 
     /// Health slot, crash switch, and log label of this capability.
     const CAPABILITY: RuntimeCapability;
@@ -67,7 +71,8 @@ pub(super) trait LeasedWork: Send + Sync + 'static {
 
     /// Claim up to `limit` of the tenant's next items inside `conn`'s
     /// uncommitted transaction; never more than `limit`, and nothing when the
-    /// tenant has nothing claimable.
+    /// tenant has nothing claimable. Whatever else the transaction changes is
+    /// returned rather than announced, since it may still roll back.
     ///
     /// # Errors
     /// Returns [`SqlError`] when the claim fails.
@@ -75,7 +80,10 @@ pub(super) trait LeasedWork: Send + Sync + 'static {
         &self,
         conn: &mut TenantConn<'_>,
         limit: u32,
-    ) -> impl Future<Output = Result<Vec<Self::Claim>, SqlError>> + Send;
+    ) -> impl Future<Output = Result<(Vec<Self::Claim>, Self::Change), SqlError>> + Send;
+
+    /// Announce what a claim of `tenant` changed, now that it committed.
+    fn committed(&self, tenant: DataTenantId, change: Self::Change);
 
     /// Execute a claimed item and apply its single fenced settlement.
     ///
@@ -400,7 +408,8 @@ impl ClaimLoop {
     /// Opening the transaction and the claim race `stop`; when `stop` wins
     /// the uncommitted transaction is dropped, which rolls it back. The
     /// commit is not raced, so committed claims are always returned and the
-    /// caller must release them if `stop` fired meanwhile.
+    /// caller must release them if `stop` fired meanwhile. Whatever else the
+    /// claim changed is announced only after the commit succeeds.
     ///
     /// # Errors
     /// Returns [`SqlError`] when the transaction or claim fails.
@@ -413,15 +422,16 @@ impl ClaimLoop {
     ) -> Result<Vec<W::Claim>, SqlError> {
         let uncommitted = async {
             let mut conn = self.postgres.tenant_conn(tenant).await?;
-            let claims = work.claim(&mut conn, limit).await?;
-            Ok::<_, SqlError>((conn, claims))
+            let claimed = work.claim(&mut conn, limit).await?;
+            Ok::<_, SqlError>((conn, claimed))
         };
-        let (conn, claims) = tokio::select! {
+        let (conn, (claims, change)) = tokio::select! {
             biased;
             () = stop.cancelled() => return Ok(Vec::new()),
             claimed = uncommitted => claimed?,
         };
         conn.commit().await?;
+        work.committed(tenant, change);
         Ok(claims)
     }
 

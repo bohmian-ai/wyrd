@@ -36,7 +36,9 @@ use crate::fault::PublicationFault;
 use crate::fitter::BaselineFitter;
 use crate::groups::GroupPoller;
 use crate::health::{RuntimeCapability, VerificationHealth};
-use crate::operators::{OperatorDelivery, OperatorWorker, ProviderEndpoints};
+#[cfg(any(test, feature = "test-support"))]
+use crate::operators::ProviderEndpoints;
+use crate::operators::{OperatorDelivery, OperatorWorker, TestSendLimit};
 #[cfg(any(test, feature = "test-support"))]
 use crate::runner::EngineScript;
 use crate::runner::VerifierRunner;
@@ -57,12 +59,16 @@ pub struct Verification {
     /// The configured queued execution deadline, measured from admission,
     /// which also closes the execution's approval occurrences.
     execution_timeout: Duration,
+    /// Provider wire adapters, shared by reaction delivery and test sends.
+    delivery: OperatorDelivery,
+    /// Each workspace's notification test window.
+    test_sends: TestSendLimit,
 }
 
 impl Verification {
     /// Capabilities over `postgres`, recording admission-time cancellations
-    /// on `scribe`, hosting `blocks`, and closing queued executions
-    /// `execution_timeout` after admission.
+    /// on `scribe`, hosting `blocks`, closing queued executions
+    /// `execution_timeout` after admission, and notifying through `delivery`.
     ///
     /// # Panics
     /// Panics when called outside a Tokio runtime, because the submission
@@ -73,13 +79,28 @@ impl Verification {
         scribe: Arc<ScribeOutbox>,
         blocks: Option<HostedBlocks>,
         execution_timeout: Duration,
+        delivery: OperatorDelivery,
     ) -> Self {
         Self {
             health: Arc::default(),
             blocks: blocks.map(Arc::new),
             submissions: SubmissionSink::outbox(postgres, scribe),
             execution_timeout,
+            delivery,
+            test_sends: TestSendLimit::default(),
         }
+    }
+
+    /// The provider wire adapters.
+    #[must_use]
+    pub const fn delivery(&self) -> &OperatorDelivery {
+        &self.delivery
+    }
+
+    /// The notification test window of each workspace.
+    #[must_use]
+    pub const fn test_sends(&self) -> &TestSendLimit {
+        &self.test_sends
     }
 
     /// The hosted Verifier blocks, when this process runs Verifiers.
@@ -311,7 +332,7 @@ impl VerificationRuntime {
         VerificationRuntimeBuilder {
             state,
             limits: RuntimeLimits::default(),
-            endpoints: ProviderEndpoints::default(),
+            delivery: state.verification.delivery().clone(),
             #[cfg(any(test, feature = "test-support"))]
             publication_fault: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -393,8 +414,8 @@ pub struct VerificationRuntimeBuilder<'a> {
     state: &'a VerificationState,
     /// Runtime bounds.
     limits: RuntimeLimits,
-    /// Slack and PagerDuty endpoints Operators deliver to.
-    endpoints: ProviderEndpoints,
+    /// Provider wire adapters Operators deliver through.
+    delivery: OperatorDelivery,
     /// Test-only publication faults.
     #[cfg(any(test, feature = "test-support"))]
     publication_fault: Option<PublicationFault>,
@@ -422,7 +443,10 @@ impl VerificationRuntimeBuilder<'_> {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn provider_endpoints(mut self, endpoints: ProviderEndpoints) -> Self {
-        self.endpoints = endpoints;
+        self.delivery = OperatorDelivery::new(
+            self.state.settings.deployment_profile.screened_http(),
+            endpoints,
+        );
         self
     }
 
@@ -481,15 +505,16 @@ impl VerificationRuntimeBuilder<'_> {
         let postgres = self.state.postgres.wyrd();
         let queue = VerifierExecutionQueue::default();
         let capacity = Arc::new(Semaphore::new(self.limits.execution_slots.max(1)));
+        let authority = BackgroundAuthority::new(
+            self.state
+                .auth
+                .tenant_issuer(self.state.bifrost.scribe_outbox()),
+        );
         let scheduler = VerificationScheduler::new(
             postgres.clone(),
             operator.clone(),
             queue,
-            BackgroundAuthority::new(
-                self.state
-                    .auth
-                    .tenant_issuer(self.state.bifrost.scribe_outbox()),
-            ),
+            authority.clone(),
             DriftEngine::new(self.state.clone(), self.limits.execution_timeout),
             Arc::clone(&self.state.tenant_policies),
             self.limits.poll_interval,
@@ -523,11 +548,13 @@ impl VerificationRuntimeBuilder<'_> {
         let worker = OperatorWorker::new(
             postgres.clone(),
             operator.clone(),
-            secrets,
-            OperatorDelivery::new(
-                self.state.settings.deployment_profile.screened_http(),
-                self.endpoints,
+            (
+                authority,
+                self.state.auth.clone(),
+                Arc::clone(self.state.bifrost.scribe_outbox()),
             ),
+            secrets,
+            self.delivery,
             self.limits,
         );
         #[cfg(any(test, feature = "test-support"))]

@@ -1430,6 +1430,7 @@ impl VerifierRunner {
 
 impl LeasedWork for VerifierRunner {
     type Claim = AttemptClaim;
+    type Change = ();
 
     const CAPABILITY: RuntimeCapability = RuntimeCapability::Runner;
     /// Verifier activity is counted per kind by [`ExecutionTelemetry`].
@@ -1467,7 +1468,7 @@ impl LeasedWork for VerifierRunner {
         &self,
         conn: &mut TenantConn<'_>,
         limit: u32,
-    ) -> Result<Vec<AttemptClaim>, SqlError> {
+    ) -> Result<(Vec<AttemptClaim>, ()), SqlError> {
         let lease = chrono::Duration::from_std(self.limits.lease)
             .unwrap_or_else(|_| chrono::Duration::minutes(10));
         let mut claims = Vec::with_capacity(limit as usize);
@@ -1528,8 +1529,11 @@ impl LeasedWork for VerifierRunner {
                 span,
             });
         }
-        Ok(claims)
+        Ok((claims, ()))
     }
+
+    /// A claim changes nothing but the runs it leases.
+    fn committed(&self, _tenant: DataTenantId, (): ()) {}
 
     /// Execute one claimed run and apply its single transition.
     ///

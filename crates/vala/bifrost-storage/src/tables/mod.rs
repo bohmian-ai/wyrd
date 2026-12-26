@@ -44,8 +44,8 @@ pub mod traces;
 pub mod verification;
 
 pub use audit::{
-    AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable, StorageHourlyTable,
-    UsageHourlyTable,
+    AuditLogTable, DestinationTestsTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable,
+    StorageHourlyTable, UsageHourlyTable,
 };
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
@@ -60,7 +60,7 @@ pub use rum::EventsTable as RumEventsTable;
 pub use storage::ObjectsTable;
 pub use traces::SpansTable;
 pub use verification::{
-    ApprovalsTable, EvidenceTable, ExecutionEventsTable, ExecutionInputsTable,
+    ApprovalsTable, DeliveriesTable, EvidenceTable, ExecutionEventsTable, ExecutionInputsTable,
     ExecutionOutputsTable, ResultsTable,
 };
 
@@ -1295,8 +1295,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of twenty-five server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 25] = [
+/// The single canonical list of twenty-seven server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 27] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1308,8 +1308,10 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 25] = [
     definition::<ExecutionEventsTable>(),
     definition::<EvidenceTable>(),
     definition::<ApprovalsTable>(),
+    definition::<DeliveriesTable>(),
     definition::<AuditLogTable>(),
     definition::<QueryProfilesTable>(),
+    definition::<DestinationTestsTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
     definition::<RunsTable>(),
@@ -1326,7 +1328,7 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 25] = [
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 25] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 27] {
     &BUILTIN_TABLES
 }
 
@@ -1405,7 +1407,7 @@ pub fn expirable_builtins() -> impl Iterator<
     })
 }
 
-/// Return the twenty-five built-in logical FQNs in canonical order.
+/// Return the twenty-seven built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES

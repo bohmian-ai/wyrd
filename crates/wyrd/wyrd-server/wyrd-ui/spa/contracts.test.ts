@@ -19,6 +19,7 @@ import {
   keyLifetimeSeconds,
   keyState,
   MAX_KEY_LIFETIME_DAYS,
+  holdsPermission,
 } from '@spa/lib/account';
 import {
   getBrowserSessions,
@@ -62,6 +63,8 @@ test('generated BrowserSessionView.credential accepts serialized Rust enum varia
     principal_kind: 'user',
     username: 'alice',
     credential: 'password',
+    hosted_billing: false,
+    deleting: false,
     permissions: ['cards:read'],
     expires_at: '2026-12-31T00:00:00Z',
   };
@@ -550,4 +553,12 @@ test('narrowCodeReviewReport accepts complete reports and returns null for any m
   for (const [name, value] of Object.entries(refused)) {
     expect(narrowCodeReviewReport(value), name).toBeNull();
   }
+});
+
+test('a permission is held exactly or through an administrator wildcard, and by nothing else', () => {
+  const holds = (...held: string[]) => holdsPermission(held, 'table_expiration:write');
+  expect(holds('cards:read', 'table_expiration:write')).toBe(true);
+  expect(holds('wildcard:wildcard')).toBe(true);
+  expect(holds('table_expiration:read', 'cards:write')).toBe(false);
+  expect(holds()).toBe(false);
 });

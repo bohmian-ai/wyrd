@@ -40,8 +40,9 @@ use wyrd_spec::verification::execution::{
     PullRequestActivation, VerificationExecutionState, VerificationRequest,
 };
 use wyrd_spec::verification::{
-    DriftWindow, FrozenTarget, GroupEndSettings, OperatorDispatchState, VerificationBindingStatus,
-    VerificationError, VerificationExecutionStatus, VerificationVerdict, VerifierReadiness,
+    BindingScheduleStatus, DriftWindow, FrozenTarget, GroupEndSettings, OperatorDispatchState,
+    VerificationBindingStatus, VerificationError, VerificationExecutionStatus, VerificationVerdict,
+    VerifierReadiness,
 };
 
 use crate::queries::verification::{BindingSchedule, InactivityTimeout, binding_activity};
@@ -525,7 +526,12 @@ const COMPLETE_MANY_SQL: &str = r"
       FROM wyrd.complete_verifier_executions($1, $2, $3, $4)
 ";
 
-/// Insert one Operator dispatch; the (tenant, execution, Operator) key absorbs retries.
+/// Insert one reaction dispatch; the (tenant, execution, reaction) key absorbs retries.
+///
+/// A destination reaction freezes the destination's current non-secret channel
+/// with the binding's message override applied, the destination's identity and
+/// revision, and which side supplied the message, all read in this statement,
+/// so no later edit changes this dispatch or its retries.
 ///
 /// The failure context is frozen here from the settled execution and its
 /// exact Verifier and subject Cards plus the runner's bounded summary (`$5`),
@@ -536,9 +542,16 @@ const COMPLETE_MANY_SQL: &str = r"
 const INSERT_DISPATCH_SQL: &str = r"
     INSERT INTO wyrd.operator_dispatches (
         dispatch_id, data_tenant_id, execution_id, operator_uid, operator_digest,
+        channel, destination_id, destination_name, destination_revision, message_source,
         failure_context, next_attempt_at, created_at, updated_at
     )
     SELECT $1, e.data_tenant_id, e.execution_id, $3, $4,
+           d.channel || CASE WHEN r.message IS NULL THEN '{}'::jsonb
+                             WHEN d.provider = 'slack' THEN jsonb_build_object('text', r.message)
+                             ELSE jsonb_build_object('summary', r.message) END,
+           d.destination_id, d.name, d.revision,
+           CASE WHEN d.destination_id IS NULL THEN NULL
+                WHEN r.message IS NULL THEN 'destination' ELSE 'binding' END,
            jsonb_build_object(
                'dispatch_id', $1::uuid,
                'execution_id', e.execution_id,
@@ -562,6 +575,9 @@ const INSERT_DISPATCH_SQL: &str = r"
       FROM wyrd.verifier_executions e
       JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
       JOIN wyrd.cards s ON s.card_uid = e.card_uid
+      LEFT JOIN wyrd.card_destination_references r
+        ON r.owner_card_uid = e.owner_card_uid AND r.reaction_digest = $4
+      LEFT JOIN wyrd.destinations d ON d.destination_id = r.destination_id
      WHERE e.execution_id = $2
     ON CONFLICT DO NOTHING
 ";
@@ -679,20 +695,56 @@ const DISPATCHES_SQL: &str = r"
      ORDER BY dispatch_id
 ";
 
-/// Read a binding's frozen targets, readiness, and latest admitted execution.
+/// Read a binding's frozen targets, readiness, and latest admitted execution,
+/// with the permission scope of its owner Card and of that execution's Card.
 ///
-/// Admission order is creation time, then identity; a retry keeps its row,
-/// so it never becomes a newer admission.
+/// Latest means last admitted by the database clock, which several servers
+/// share; execution identities carry each server's own clock and only break a
+/// tie. `verifier_executions_by_binding` yields it without a sort. A retry
+/// keeps its row, so it never becomes a newer admission.
 const BINDING_TARGETS_SQL: &str = r"
     SELECT b.card_uid, b.verifier_card_uid,
            wyrd.verifier_readiness(b.verifier_card_uid) AS readiness,
-           (SELECT e.execution_id FROM wyrd.verifier_executions e
-             WHERE e.binding_id = b.binding_id
-             ORDER BY e.created_at DESC, e.execution_id DESC LIMIT 1) AS last_execution_id,
-           b.group_end
+           last.execution_id AS last_execution_id,
+           jsonb_build_object('version',
+                jsonb_build_object('kind', o.kind, 'name', o.name, 'uid', o.card_uid))
+           AS owner_scope,
+           CASE WHEN s.card_uid IS NOT NULL THEN jsonb_build_object('version',
+                jsonb_build_object('kind', s.kind, 'name', s.name, 'uid', s.card_uid))
+           END AS last_execution_scope,
+           b.group_end, b.schedule_cron, b.schedule_tz
       FROM wyrd.verification_bindings b
+      JOIN wyrd.cards o ON o.card_uid = b.owner_card_uid
+      LEFT JOIN LATERAL (
+           SELECT e.execution_id, e.card_uid FROM wyrd.verifier_executions e
+            WHERE e.binding_id = b.binding_id
+            ORDER BY e.created_at DESC, e.execution_id DESC LIMIT 1) last ON TRUE
+      LEFT JOIN wyrd.cards s ON s.card_uid = last.card_uid
      WHERE b.binding_id = $1
 ";
+
+/// One decoded [`BINDING_TARGETS_SQL`] row.
+#[derive(sqlx::FromRow)]
+struct BindingTargetsRow {
+    /// Exact Card verified.
+    card_uid: Uuid,
+    /// Exact bound Verifier version.
+    verifier_card_uid: Uuid,
+    /// Stored readiness name of that Verifier.
+    readiness: String,
+    /// Newest execution the binding admitted.
+    last_execution_id: Option<Uuid>,
+    /// Exact-version scope of the owner Card.
+    owner_scope: Json<CardPermissionScope>,
+    /// Exact-version scope of the Card that execution verified.
+    last_execution_scope: Option<Json<CardPermissionScope>>,
+    /// Pinned `group_end` settings.
+    group_end: Option<Json<GroupEndSettings>>,
+    /// Authored five-field cron of a `schedule` binding.
+    schedule_cron: Option<String>,
+    /// Authored IANA zone; absent means UTC.
+    schedule_tz: Option<String>,
+}
 
 /// List every tenant with claimable executions, longest-waiting tenant first.
 ///
@@ -756,6 +808,8 @@ const DUE_TENANTS_SQL: &str = r"
       FROM wyrd.verification_bindings
      WHERE activation = 'schedule'
        AND next_run_at + ($2::bigint * INTERVAL '1 millisecond') <= statement_timestamp()
+       AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
+                                   WHERE state <> 'restored')
      GROUP BY data_tenant_id
      ORDER BY min(next_run_at), data_tenant_id
      LIMIT $1
@@ -766,6 +820,8 @@ const DUE_GROUP_TENANTS_SQL: &str = r"
     SELECT data_tenant_id
       FROM wyrd.verification_group_pending
      WHERE due_at <= statement_timestamp()
+       AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
+                                   WHERE state <> 'restored')
      GROUP BY data_tenant_id
      ORDER BY min(due_at), data_tenant_id
      LIMIT $1
@@ -810,12 +866,12 @@ async fn timed<T>(
     result
 }
 
-/// Insert one `pending` dispatch per frozen Operator of the just-settled
+/// Insert one `pending` dispatch per frozen reaction of the just-settled
 /// `execution`, each freezing its failure context from the settled row,
 /// `summary` clipped to [`MAX_SUMMARY_CHARS`], `drift`, `verdict`, and, for a
 /// group verdict change, the `previous` group result and verdict.
 ///
-/// The (tenant, execution, Operator) key makes a retried or replayed
+/// The (tenant, execution, reaction) key makes a retried or replayed
 /// settlement insert nothing new.
 ///
 /// # Errors
@@ -882,7 +938,7 @@ impl ExecutionOrigin {
     /// # Errors
     /// Returns [`SqlxError::Decode`] for a value outside the live set,
     /// including the retired `observation` origin, which no claimable row has.
-    fn parse(value: &str) -> Result<Self, SqlxError> {
+    pub(super) fn parse(value: &str) -> Result<Self, SqlxError> {
         match value {
             "schedule" => Ok(Self::Schedule),
             "manual" => Ok(Self::Manual),
@@ -1786,6 +1842,19 @@ impl TerminalStatus {
             Self::Errored => "errored",
         }
     }
+}
+
+/// One binding's status read, with the scopes the caller authorizes on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BindingStatus {
+    /// The binding's projection, naming its latest execution whoever reads it.
+    pub status: VerificationBindingStatus,
+    /// The owner Card's exact scope, which authorizes reading the definition.
+    pub owner_scope: CardPermissionScope,
+    /// The exact scope of the Card the latest execution verified, the trusted
+    /// parent that authorizes naming that execution; `None` when the binding
+    /// never admitted one or its Card is gone.
+    pub last_execution_scope: Option<CardPermissionScope>,
 }
 
 /// One execution's status read, with the identities the caller authorizes on.
@@ -3455,9 +3524,11 @@ impl VerifierExecutionQueue {
     /// Read one binding's Binding GET projection at database time.
     ///
     /// Combines the owner activity gate (the same query the scheduler
-    /// applies), generic Verifier readiness, the schedule cursor, the owner's
+    /// applies), generic Verifier readiness, the declared cadence and zone,
+    /// the schedule cursor, the owner's
     /// last qualifying exchange, and the latest admitted execution. An
-    /// unknown or other-tenant binding is `Ok(None)`.
+    /// unknown or other-tenant binding is `Ok(None)`. The scopes beside the
+    /// projection are what the caller authorizes before serving it.
     ///
     /// # Errors
     /// Returns the database error when a read fails, or a decode error when a
@@ -3466,34 +3537,38 @@ impl VerifierExecutionQueue {
         &self,
         conn: &mut TenantConn<'_>,
         binding_id: BindingId,
-    ) -> Result<Option<VerificationBindingStatus>, SqlxError> {
+    ) -> Result<Option<BindingStatus>, SqlxError> {
         timed("binding_status", async {
             let Some(activity) = binding_activity(conn, binding_id, self.inactivity).await? else {
                 return Ok(None);
             };
-            let (subject, verifier, readiness, last_execution, group_end): (
-                Uuid,
-                Uuid,
-                String,
-                Option<Uuid>,
-                Option<Json<GroupEndSettings>>,
-            ) = sqlx::query_as(BINDING_TARGETS_SQL)
+            let targets: BindingTargetsRow = sqlx::query_as(BINDING_TARGETS_SQL)
                 .bind(binding_id.as_uuid())
                 .fetch_one(&mut **conn.transaction())
                 .await?;
-            Ok(Some(VerificationBindingStatus {
+            let status = VerificationBindingStatus {
                 binding_id,
                 owner_card_uid: activity.owner_card_uid,
-                card_uid: stored(CardUid::from_uuid(subject))?,
-                verifier_card_uid: stored(CardUid::from_uuid(verifier))?,
+                card_uid: stored(CardUid::from_uuid(targets.card_uid))?,
+                verifier_card_uid: stored(CardUid::from_uuid(targets.verifier_card_uid))?,
                 active: activity.active,
-                readiness: stored(readiness.parse())?,
+                readiness: stored(targets.readiness.parse())?,
+                schedule: targets.schedule_cron.map(|cron| BindingScheduleStatus {
+                    cron,
+                    tz: targets.schedule_tz.unwrap_or_else(|| "UTC".to_owned()),
+                }),
                 next_run_at: activity.next_run_at,
                 last_activated_at: activity.last_authenticated_at,
-                last_execution_id: last_execution
+                last_execution_id: targets
+                    .last_execution_id
                     .map(|id| stored(ExecutionId::new(id)))
                     .transpose()?,
-                group_end: group_end.map(|Json(settings)| settings),
+                group_end: targets.group_end.map(|Json(settings)| settings),
+            };
+            Ok(Some(BindingStatus {
+                status,
+                owner_scope: targets.owner_scope.0,
+                last_execution_scope: targets.last_execution_scope.map(|Json(scope)| scope),
             }))
         })
         .await
@@ -3670,9 +3745,9 @@ struct ResolvedTarget {
     owner_card_uid: Option<Uuid>,
     /// Binding; absent for a direct target.
     binding_id: Option<Uuid>,
-    /// Frozen Trigger Card UID.
+    /// Frozen Trigger Card UID; retained history only.
     trigger_uid: Option<Uuid>,
-    /// Frozen inline Trigger digest.
+    /// Frozen inline activation digest.
     trigger_digest: Option<String>,
     /// Frozen Operators as stored JSON.
     operators: Json<Value>,
@@ -3738,9 +3813,9 @@ struct ClaimedRow {
     owner_card_uid: Option<Uuid>,
     /// Binding.
     binding_id: Option<Uuid>,
-    /// Frozen Trigger Card UID.
+    /// Frozen Trigger Card UID; retained history only.
     trigger_uid: Option<Uuid>,
-    /// Frozen inline Trigger digest.
+    /// Frozen inline activation digest.
     trigger_digest: Option<String>,
     /// Scheduled window start.
     window_start: Option<DateTime<Utc>>,
@@ -4234,7 +4309,7 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{KEYED_EXECUTIONS_SQL, RUNNABLE_TENANTS_SQL};
+    use super::{BINDING_TARGETS_SQL, KEYED_EXECUTIONS_SQL, RUNNABLE_TENANTS_SQL};
 
     /// Executions seeded before a plan is read; enough that reading the whole
     /// tenant is the plan a row-estimate join picks.
@@ -4374,5 +4449,70 @@ mod pg_tests {
                 "{node} via {index} in {plan}"
             );
         }
+    }
+
+    /// The binding read seeks its binding and its newest execution by index,
+    /// without a sort or a scan of the binding's history, however many
+    /// bindings and executions the tenant holds.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan sorts or reads either table other than through its index.
+    #[tokio::test]
+    async fn binding_status_seeks_its_binding_and_newest_execution() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        seed_stale(
+            &fixture,
+            Uuid::now_v7(),
+            "WITH bindings AS (
+                 INSERT INTO wyrd.verification_bindings (
+                     binding_id, data_tenant_id, owner_card_uid, owner_card_kind,
+                     subject_occurrence_key, card_uid, verifier_card_uid, trigger_digest,
+                     activation, schedule_cron)
+                 SELECT wyrd.uuid_v7(), $1, wyrd.uuid_v7(), 'Agent', '$owner', wyrd.uuid_v7(),
+                        wyrd.uuid_v7(), 'sha256:a', 'schedule', '0 2 * * *'
+                   FROM generate_series(1, 5000)
+                 RETURNING binding_id, owner_card_uid, verifier_card_uid, card_uid
+             ), numbered AS (SELECT *, row_number() OVER () AS n FROM bindings)
+             INSERT INTO wyrd.verifier_executions (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, owner_card_uid, binding_id, trigger_digest, window_start, window_end,
+                 sub_principal_id, act_principal_id, authority, status, error, max_attempts,
+                 settled_at, created_at, updated_at)
+             SELECT wyrd.uuid_v7(), $1, b.verifier_card_uid, '1.0.0', b.card_uid, 'schedule',
+                    b.owner_card_uid, b.binding_id, 'sha256:a',
+                    now() + g * INTERVAL '1 minute', now() + (g + 1) * INTERVAL '1 minute',
+                    $2, $2, '{}', 'errored', '{}', 3, now(), now(), now()
+               FROM generate_series(1, $3) AS g
+               JOIN numbered b ON b.n = CASE WHEN g % 2 = 0 THEN 1 ELSE 1 + g % 5000 END",
+        )
+        .await;
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let binding: Uuid = sqlx::query_scalar(
+            "SELECT binding_id FROM wyrd.verifier_executions
+              GROUP BY binding_id ORDER BY count(*) DESC LIMIT 1",
+        )
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("busiest binding reads");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {BINDING_TARGETS_SQL}"
+        )))
+        .bind(binding)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("binding read explains");
+
+        assert!(!plan.to_string().contains("Sort"), "no sort: {plan}");
+        for (node, index) in execution_reads(&plan) {
+            assert!(
+                index == "verifier_executions_by_binding",
+                "{node} via {index} in {plan}"
+            );
+        }
+        assert!(
+            plan.to_string().contains("verification_bindings_pkey"),
+            "the binding is read by key: {plan}"
+        );
     }
 }

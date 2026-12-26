@@ -702,18 +702,13 @@ impl<'a> GithubPullRequests<'a> {
         // Each review's results are Bifrost rows; an exhausted rejecting
         // ingress budget settles every binding refused, as a permission
         // refusal does, and an unreadable policy leaves the review to retry.
-        let budget = match self
+        let budget = self
             .state
-            .admit(
+            .decide(
                 tenant,
                 &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
             )
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(error @ WyrdError::ResourceBudgetExceeded { .. }) => Err(error),
-            Err(error) => return Err(error),
-        };
+            .await?;
         let refused = |error: &WyrdError| VerificationError {
             code: error.code().to_owned(),
             message: error.to_string(),

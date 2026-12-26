@@ -30,6 +30,7 @@ use chrono::{DateTime, Datelike as _, Utc};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use vala_verify::EngineOutcome;
 use wyrd_client::bifrost::TableConfig;
 use wyrd_client::{Bifrost, Principals};
 use wyrd_queue::variant::{EncodedVariant, WyrdJsonEncoderFactory};
@@ -38,7 +39,6 @@ use wyrd_runtime::{Permission, Principal, PrincipalKind};
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_foundation::LimitsConfig;
 use wyrd_server_outbox::scribe_outbox::{ScribeSink, ScribeWrite};
-use wyrd_server_verification::engines::EngineOutcome;
 use wyrd_server_verification::health::RuntimeCapability;
 use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
@@ -68,9 +68,9 @@ use wyrd_spec::verification::execution::{
 };
 use wyrd_spec::verification::state::ApprovalOccurrence;
 use wyrd_spec::verification::{
-    DriftReport, DriftVerdict, DriftWindow, VerificationError, VerificationVerdict,
+    DriftReport, DriftVerdict, DriftWindow, VerificationError, VerificationExecutionStatus,
+    VerificationVerdict,
 };
-use wyrd_sql::queries::verifier_executions::TerminalStatus;
 use wyrd_testing::bifrost::{BifrostClusterSpec, RawIngest, WyrdTestCluster, canonical_signals};
 use wyrd_testing::gateway_capture::GatewayCapture;
 use wyrd_testing::listener_stall::ListenerStallProxy;
@@ -3830,8 +3830,8 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
         .await?;
 
     for (status, word) in [
-        (TerminalStatus::Errored, "errored"),
-        (TerminalStatus::TimedOut, "timed_out"),
+        (VerificationExecutionStatus::Errored, "errored"),
+        (VerificationExecutionStatus::TimedOut, "timed_out"),
     ] {
         script.push_unheld(EngineOutcome::Terminal(status, failure(word)));
         let ended = journey.enqueue().await?;

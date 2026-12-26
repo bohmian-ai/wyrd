@@ -39,10 +39,12 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::Instrument as _;
-use vala_verify::blocks::{
-    AgentToolset, BlockError, CallInput, CodeTool, EvidenceReferences, ExternalBinding, ToolBridge,
-    ToolLimits, ToolSession, carry_permit, hold_permit, tool_error,
+use vala_verify::{PublicationHost, PublicationSource, PublishCall, Publisher};
+use vala_verify_agent::{
+    AgentToolset, CodeTool, ExternalBinding, ToolBridge, ToolLimits, ToolSession, carry_permit,
+    hold_permit, tool_error,
 };
+use vala_verify_eval::{BlockError, CallInput, EvidenceReferences};
 use wyrd_runtime::Permission;
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::auth::Sha256Hex;
@@ -56,8 +58,9 @@ use wyrd_spec::registry::{
     ExternalFile, ListArtifactFilesRequest, ListArtifactFilesResponse, ListCardsRequest,
     OpenArtifactRequest, OpenArtifactResult, OpenedContent, ReadKind,
 };
-use wyrd_spec::verification::execution::Producer;
-use wyrd_spec::verification::execution::{Citation, InputDeclaration, Locator};
+use wyrd_spec::verification::execution::{
+    Citation, InputDeclaration, Locator, Producer, PublicationKind,
+};
 use wyrd_spec::verification::{PublicationName, TaskId};
 
 use super::HostedLimits;
@@ -65,11 +68,12 @@ use super::evidence::{Loaded, StoredFile, TenantEvidence, stored_digest, stored_
 use super::inspection::{
     Delivered, Selection, bound_images, busy, decode_cursor, encode_cursor, page, refused,
 };
-use super::publications::{Publications, PublishCall};
+use super::publications::Publications;
 use super::sandbox::Sandbox;
 use super::workspace::{OpenedFile, Search, View, Workspace, Workspaces};
+use crate::control::service::ScribeRecording;
 use crate::domain_state::VerificationState;
-use crate::state::RunState;
+use crate::state::HostedRunState;
 use crate::telemetry::{Envelope, Envelopes};
 use wyrd_server_analytics::bifrost::service;
 use wyrd_server_analytics::mcp_tools::{DescribeTableArguments, compact_entry};
@@ -101,7 +105,7 @@ pub struct HostedTools {
     code_budgets: Mutex<BTreeMap<TaskId, Arc<Mutex<Duration>>>>,
     /// The execution state `publish` accepts into; `None` for tools bound
     /// to no execution, which cannot publish.
-    execution: Option<Arc<RunState>>,
+    execution: Option<Arc<HostedRunState>>,
     /// Limits in force.
     limits: HostedLimits,
     /// The execution's record of workspace, tool, and sandbox time.
@@ -135,7 +139,7 @@ impl HostedTools {
 
     /// These tools, publishing into the execution state `execution` writes.
     #[must_use]
-    pub fn with_execution(mut self, execution: Arc<RunState>) -> Self {
+    pub fn with_execution(mut self, execution: Arc<HostedRunState>) -> Self {
         self.execution = Some(execution);
         self
     }
@@ -240,12 +244,7 @@ impl AgentToolset for HostedTools {
             });
         }
         let publisher = if tools.contains(&BuiltinTool::Publish) {
-            let (Some(run), Some(producer)) = (&self.execution, producer) else {
-                return Err(BlockError::Terminal {
-                    reason: "publish is available only to a step Agent of an execution".to_owned(),
-                });
-            };
-            Some((Arc::clone(run), producer.clone()))
+            Some(Publisher::bind(self.execution.as_ref(), producer)?)
         } else {
             None
         };
@@ -356,9 +355,9 @@ struct Invocation {
     /// Python time left for `code.run` in this action, shared with its
     /// other attempts.
     code_budget: Arc<Mutex<Duration>>,
-    /// The execution state and step attempt `publish` retains content for,
-    /// when `publish` is declared.
-    publisher: Option<(Arc<RunState>, Producer)>,
+    /// The step attempt's publisher into its execution, when `publish` is
+    /// declared.
+    publisher: Option<Publisher<ScribeRecording>>,
     /// Limits in force.
     limits: HostedLimits,
     /// Blocking work the attempt's calls started; the session waits for it
@@ -1012,37 +1011,21 @@ impl Invocation {
     /// Returns a Validation refusal for an invalid name or not exactly one
     /// source, plus [`Publications::path`] and [`Publications::json`]
     /// refusals.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime when a path publication freezes the
+    /// workspace path or when the accepted change must start the background
+    /// flush.
     async fn publish(&self, call_id: &str, args: PublishArgs) -> Result<Value, ToolError> {
-        let (run, producer) = self
+        let publisher = self
             .publisher
             .as_ref()
             .ok_or_else(|| invocation("this call cannot publish".to_owned()))?;
         let name = PublicationName::new(args.name).map_err(|error| tool_error(&error))?;
-        let call = PublishCall {
-            id: call_id.to_owned(),
-            producer: producer.clone(),
-            name,
-        };
-        let publications = Publications::new(&self.state, &self.caller, run, self.limits);
-        let kind = match (args.path, args.value) {
-            (Some(path), None) => {
-                publications
-                    .path(&call, self.workspace()?, &path, &self.work)
-                    .await?
-            }
-            (None, Some(value)) => publications.json(&call, value)?,
-            _ => {
-                return Err(tool_error(&WyrdError::Validation {
-                    message: "publish needs exactly one source: a /work `path` or a JSON `value`"
-                        .to_owned(),
-                    details: json!({
-                        "rule": "publication_source", "field": "path",
-                        "expected": "exactly one of path or value",
-                    }),
-                }));
-            }
-        };
-        Ok(json!({"name": call.name, "kind": kind}))
+        let source =
+            PublicationSource::select(args.path, args.value).map_err(|error| tool_error(&error))?;
+        let (name, kind) = publisher.publish(self, call_id, name, source).await?;
+        Ok(json!({"name": name, "kind": kind}))
     }
 
     /// Run `work` on the blocking pool, holding the calling tool's concurrency
@@ -1139,6 +1122,47 @@ impl Invocation {
         self.workspace
             .as_ref()
             .ok_or_else(|| invocation("this call has no workspace".to_owned()))
+    }
+}
+
+impl PublicationHost<ScribeRecording> for Invocation {
+    type Error = ToolError;
+
+    /// Retain `path` of the attempt's workspace; see [`Publications::path`].
+    ///
+    /// # Errors
+    /// Returns [`Publications::path`]'s refusals, and
+    /// [`ToolError::Invocation`] when the attempt has no workspace.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime, which the freeze and the background
+    /// flush need.
+    async fn publish_path(
+        &self,
+        run: &HostedRunState,
+        call: &PublishCall,
+        path: &str,
+    ) -> Result<PublicationKind, ToolError> {
+        Publications::new(&self.state, &self.caller, run, self.limits)
+            .path(call, self.workspace()?, path, &self.work)
+            .await
+    }
+
+    /// Retain `value`; see [`Publications::json`].
+    ///
+    /// # Errors
+    /// Returns [`Publications::json`]'s refusals.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime when the change must start the
+    /// background flush.
+    fn publish_json(
+        &self,
+        run: &HostedRunState,
+        call: &PublishCall,
+        value: Value,
+    ) -> Result<PublicationKind, ToolError> {
+        Publications::new(&self.state, &self.caller, run, self.limits).json(call, value)
     }
 }
 

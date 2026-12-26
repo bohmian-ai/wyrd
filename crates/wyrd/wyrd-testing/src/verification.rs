@@ -20,7 +20,8 @@ use serde_json::Value;
 use sqlx::Error as SqlxError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_verify::blocks::Checkpoints as _;
+use vala_verify::{EngineOutcome, PublishCall, StateError, StateRow, approval_id};
+use vala_verify_eval::Checkpoints as _;
 use wyrd_runtime::principal::{Principal, PrincipalId, PrincipalKind};
 use wyrd_runtime::{AcceptedAuthority, Permission, PermissionSet};
 use wyrd_server::AppState;
@@ -30,14 +31,13 @@ use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeWrite};
 use wyrd_server_registry::cards::resolve::ReactionResources;
 use wyrd_server_registry::cards::service::declare_card;
-use wyrd_server_verification::engines::EngineOutcome;
 use wyrd_server_verification::hosted::HostedLimits;
-use wyrd_server_verification::hosted::publications::{Publications, PublishCall};
+use wyrd_server_verification::hosted::publications::Publications;
 use wyrd_server_verification::hosted::workspace::Workspace;
 use wyrd_server_verification::inputs::InputResolver;
 use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
 use wyrd_server_verification::runner::EngineScript;
-use wyrd_server_verification::state::{RunState, StateError, StateRow, approval_id};
+use wyrd_server_verification::state::{HostedRunState, accepted, recover};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PermissionScope};
 use wyrd_spec::card::drift::DriftMethod;
@@ -960,7 +960,7 @@ impl VerificationFixture {
                     iteration_index: None,
                     attempt: 1,
                 };
-                run.begin(&producer).await.map_err(|e| refused(&e))?;
+                run.begin(&producer).map_err(|e| refused(&e))?;
                 steps.push(step);
             }
         }
@@ -1072,7 +1072,6 @@ impl VerificationFixture {
                 iteration_index: None,
                 attempt,
             })
-            .await
             .map_err(|e| refused(&e))?;
         }
 
@@ -1107,7 +1106,7 @@ impl VerificationFixture {
         let workspace =
             Arc::new(Workspace::materialize(Vec::new(), limits, None).map_err(|e| refused(&e))?);
         for (at, (producer, name, bytes)) in publications.iter().enumerate() {
-            run.begin(producer).await.map_err(|e| refused(&e))?;
+            run.begin(producer).map_err(|e| refused(&e))?;
             let call = PublishCall {
                 id: format!("board-pub-{at}"),
                 producer: producer.clone(),
@@ -1133,7 +1132,7 @@ impl VerificationFixture {
             iteration: None,
             message: approval_message.to_owned(),
         };
-        run.reached(&occurrence).await.map_err(|e| refused(&e))?;
+        run.reached(&occurrence).map_err(|e| refused(&e))?;
         run.persisted().await.map_err(|e| refused(&e))?;
         let aid = approval_id(claimed.lease.execution_id, &occurrence);
         Ok((claimed.lease.execution_id, aid))
@@ -1459,10 +1458,7 @@ impl VerificationFixture {
             iteration_index: Some(0),
             attempt: 1,
         };
-        pub_run
-            .begin(&pub_producer)
-            .await
-            .map_err(|e| refused(&e))?;
+        pub_run.begin(&pub_producer).map_err(|e| refused(&e))?;
         let verifier_scope = {
             let mut conn = self.postgres.tenant_conn(self.tenant).await?;
             let scopes = wyrd_sql::queries::cards::card_scopes(
@@ -1630,7 +1626,7 @@ impl VerificationFixture {
         execution: ExecutionId,
     ) -> Result<Option<ExecutionState>, VerificationFixtureError> {
         let query = self.system_query(state).await?;
-        let accepted = RunState::accepted(execution, &InputResolver::new(&query, None))
+        let accepted = accepted(execution, &InputResolver::new(&query, None))
             .await
             .map_err(|error| VerificationFixtureError::Card(format!("{error:?}")))?;
         Ok((accepted.0 > 0).then_some(accepted.1))
@@ -1648,7 +1644,8 @@ impl VerificationFixture {
     pub async fn claim_state(
         &self,
         state: &AppState,
-    ) -> Result<(ClaimedExecution, Result<RunState, StateError>), VerificationFixtureError> {
+    ) -> Result<(ClaimedExecution, Result<HostedRunState, StateError>), VerificationFixtureError>
+    {
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
         let claimed = VerifierExecutionQueue::default()
             .claim(
@@ -1677,7 +1674,7 @@ impl VerificationFixture {
         let subject = exact(&claimed.card_uid).await?;
         conn.commit().await?;
         let query = self.system_query(state).await?;
-        let run = RunState::recover(
+        let run = recover(
             state.verification_state(),
             Arc::clone(state.bifrost.scribe_outbox()),
             self.tenant,

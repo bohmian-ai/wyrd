@@ -9,7 +9,8 @@
 //! than judging work it could not run.
 
 use async_trait::async_trait;
-use vala_verify::blocks::{AgentCardResolver, BlockError, PromptCardResolver};
+use vala_verify_agent::{AgentCardResolver, PromptCardResolver};
+use vala_verify_eval::BlockError;
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::envelope::Spec;
 use wyrd_spec::error::WyrdError;

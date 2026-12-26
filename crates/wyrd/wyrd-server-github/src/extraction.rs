@@ -18,7 +18,7 @@ use output::{
     PreviousReview, PullRequestExtraction, PullRequestFormat, PullRequestHead, PullRequestMetadata,
     PullRequestRepository, PullRequestReview, PullRequestState, ReviewMode,
 };
-use vala_verify::blocks::BlockError;
+use vala_verify_eval::BlockError;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardUid, ExecutionId, RepositoryId};

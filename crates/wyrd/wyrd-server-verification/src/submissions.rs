@@ -1,10 +1,12 @@
 //! The batched queue writer of acknowledged Verifier executions.
 //!
-//! Every queued execution, a caller's submission or a scheduled or group
-//! candidate, has its input record staged on the Scribe outbox with its
-//! [`Queued`] admission; once Scribe acknowledges that row, and only then,
-//! the Scribe sink stages it here as [`Acknowledged`] work without waiting.
-//! No queue row exists before that acknowledgement. The generic [`Outbox`]
+//! Every queued execution, a caller's submission, a scheduled or group
+//! candidate or a reserved pull-request execution, is submitted through
+//! [`vala_verify::VerificationEngine::submit`], which stages its
+//! [`QueuedInput`] on the Scribe outbox with its [`Queued`] admission; once
+//! Scribe acknowledges that row, and only then, `SubmissionQueue` stages it
+//! here as [`Acknowledged`] work without waiting. No execution is runnable
+//! before that acknowledgement. The generic [`Outbox`]
 //! owns the bounded queue, per-lane batching, retry with backoff, and
 //! shutdown; [`SubmissionSink`] is its one durable write. Each tenant's work
 //! is spread over [`SubmissionSink::LANES`] lanes that commit concurrently;
@@ -38,24 +40,32 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use uuid::Uuid;
+use vala_verify::{ClaimSettlement, Settled, VerificationQueue};
 use wyrd_runtime::outbox::{Outbox, OutboxLimits, OutboxSink, Reservation};
-use wyrd_server_outbox::QueuedHandoff;
+use wyrd_server_outbox::{QueuedHandoff, ResultRow, ScribeWrite};
 use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::Attribution;
+use wyrd_spec::error::WyrdError;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Admitted, EnqueueOutcome, SubmissionOutcome, VerifierExecutionQueue,
+    Admission, Admitted, Completion, EnqueueOutcome, SubmissionOutcome, VerifierExecutionQueue,
 };
 use wyrd_sql::{SqlError, WyrdPostgres};
 
 use super::cache::{Db, VerifierCardCache};
+use super::completions::SettleError;
+use super::control::service::staging_full;
+use super::runner::{HostedLease, LateRelease, VerifierRunner};
 use super::scheduler::InFlight;
 use wyrd_server_outbox::{ScribeOutbox, stage_cancelled};
 
 /// One queued execution whose input record Scribe acknowledged.
 ///
-/// Constructed only inside [`handoff`] once Scribe acknowledges the input row,
-/// so the queue writer admits nothing whose inputs are not durable.
+/// Constructed only by `SubmissionQueue::admit`, which the verification
+/// engine calls once Scribe acknowledges the input row, so the queue writer
+/// admits nothing whose inputs are not durable.
 #[derive(Debug, Clone)]
 pub struct Acknowledged(Queued);
 
@@ -67,14 +77,124 @@ impl Acknowledged {
     }
 }
 
-/// Bind a reserved [`SubmissionOutbox`] slot and [`Queued`] admission into a
-/// [`QueuedHandoff`] staged with `ScribeWrite::ExecutionInputs`.
-#[must_use]
-pub fn handoff(reserved: Reservation<SubmissionSink>, queued: Queued) -> QueuedHandoff {
-    let lane = SubmissionSink::admission_lane(&queued.admission);
-    QueuedHandoff::new(lane, move |tenant| {
+/// One queued execution's input record, attributed to the subject and actor
+/// its admission runs under.
+pub struct QueuedInput {
+    /// The `bifrost.verification.execution_inputs` row.
+    row: ResultRow,
+    /// Who Scribe stamps on the row.
+    attribution: Attribution,
+    /// The admission's lane, which its input shares so one key's retries are
+    /// also acknowledged in arrival order.
+    lane: u64,
+}
+
+impl QueuedInput {
+    /// The input `row` of the execution `queued` admits.
+    #[must_use]
+    pub fn new(row: ResultRow, queued: &Queued) -> Self {
+        Self {
+            row,
+            attribution: queued.admission.attribution(),
+            lane: SubmissionSink::admission_lane(&queued.admission),
+        }
+    }
+
+    /// The Scribe write of this input, which calls `acknowledged` once when
+    /// Scribe has acknowledged the row and drops it when the row is lost.
+    #[must_use]
+    pub fn into_write(
+        self,
+        acknowledged: impl FnOnce(DataTenantId) + Send + 'static,
+    ) -> ScribeWrite {
+        ScribeWrite::ExecutionInputs {
+            row: self.row,
+            attribution: self.attribution,
+            queued: Some(QueuedHandoff::new(self.lane, acknowledged)),
+        }
+    }
+}
+
+/// The verification engine's queue: the process submission outbox, and the
+/// durable queue the process's [`VerifierRunner`] claims from and settles.
+pub(crate) struct SubmissionQueue {
+    /// The writer acknowledged executions are staged on.
+    outbox: Arc<SubmissionOutbox>,
+}
+
+impl SubmissionQueue {
+    /// The queue over `outbox`.
+    pub(crate) const fn new(outbox: Arc<SubmissionOutbox>) -> Self {
+        Self { outbox }
+    }
+}
+
+impl VerificationQueue for SubmissionQueue {
+    type Reservation = Reservation<SubmissionSink>;
+    type Admission = Queued;
+    type Lease = HostedLease;
+    type Late<'a> = LateRelease<'a>;
+    type Completion = Completion;
+    type Error = SettleError;
+    type Worker = VerifierRunner;
+
+    /// Reserve one outbox slot.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationStagingFull`] when the outbox's
+    /// reserved share is full.
+    fn reserve(&self) -> Result<Reservation<SubmissionSink>, WyrdError> {
+        self.outbox.reserve(1).map_err(staging_full)
+    }
+
+    /// Stage `queued` on its reserved slot for the tenant's next batch.
+    fn admit(reserved: Reservation<SubmissionSink>, tenant: DataTenantId, queued: Queued) {
         reserved.stage(tenant, Acknowledged(queued));
-    })
+    }
+
+    /// Settle the claimed execution in one tenant transaction fenced by its
+    /// lease token.
+    ///
+    /// # Errors
+    /// Returns [`SettleError`] when the transaction, or the group commit
+    /// holding the completion, fails.
+    ///
+    /// # Panics
+    /// As [`HostedLease::settle`].
+    async fn settle(
+        lease: &mut HostedLease,
+        settlement: &ClaimSettlement<Completion>,
+    ) -> Result<Settled, SettleError> {
+        lease.settle(settlement).await
+    }
+
+    /// Drive `runner` through the shared claim loop.
+    ///
+    /// # Panics
+    /// As [`VerifierRunner::run_claims`].
+    async fn run_claims(&self, runner: &Arc<VerifierRunner>, stop: CancellationToken) {
+        runner.run_claims(stop).await;
+    }
+
+    /// Renew `runner`'s leases on the PostgreSQL clock.
+    ///
+    /// # Panics
+    /// As [`VerifierRunner::run_renewals`].
+    async fn run_renewals(&self, runner: &VerifierRunner, stop: CancellationToken) {
+        runner.run_renewals(stop).await;
+    }
+
+    /// Release the late claim in one tenant transaction fenced by its lease
+    /// token.
+    ///
+    /// # Errors
+    /// As [`Self::settle`].
+    ///
+    /// # Panics
+    /// As [`LateRelease::settle`].
+    async fn release(late: Self::Late<'_>) -> Result<Settled, SettleError> {
+        late.settle().await
+    }
 }
 
 /// Wyrd pool connections the queue writer holds at once across every

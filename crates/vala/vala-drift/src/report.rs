@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use wyrd_spec::card::drift::DriftMethod;
 use wyrd_spec::ids::FeatureName;
+use wyrd_spec::verification;
 
 use crate::psi::PsiEvidence;
 use crate::spc::SpcEvidence;
@@ -17,6 +18,17 @@ pub enum DriftVerdict {
     Drift,
     /// Insufficient target data, so the verdict cannot be computed.
     Inconclusive,
+}
+
+impl From<DriftVerdict> for verification::DriftVerdict {
+    /// The wire verdict of the same name.
+    fn from(verdict: DriftVerdict) -> Self {
+        match verdict {
+            DriftVerdict::NoDrift => Self::NoDrift,
+            DriftVerdict::Drift => Self::Drift,
+            DriftVerdict::Inconclusive => Self::Inconclusive,
+        }
+    }
 }
 
 /// One drift report per call to `score` or per method-dispatched score function.

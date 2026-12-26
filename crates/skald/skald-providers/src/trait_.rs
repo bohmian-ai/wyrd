@@ -6,6 +6,7 @@ use skald_spec::{
     OpenAiChatStreamChunk, OpenAiResponsesStreamEvent, ProviderRequest, ProviderResponse,
 };
 
+use crate::accounting::calculate_request_input_tokens;
 use crate::error::{ProviderError, ProviderResult};
 
 /// Native provider stream output variants.
@@ -43,7 +44,7 @@ pub trait ProviderClient: Send + Sync {
     /// Calculates the input-token cost of one prepared outgoing request.
     ///
     /// Defaults to the local representation-aware conservative calculator in
-    /// [`skald_spec::calculate_request_input_tokens`]. Clients with an exact
+    /// [`calculate_request_input_tokens`]. Clients with an exact
     /// provider token-counting endpoint may override this method.
     ///
     /// # Errors
@@ -54,7 +55,7 @@ pub trait ProviderClient: Send + Sync {
         &self,
         request: &ProviderRequest,
     ) -> ProviderResult<InputTokenCount> {
-        skald_spec::calculate_request_input_tokens(request).map_err(
+        calculate_request_input_tokens(request).map_err(
             |ContextAccountingError::Unsupported { dialect, reason }| {
                 ProviderError::bad_request(dialect, reason)
             },

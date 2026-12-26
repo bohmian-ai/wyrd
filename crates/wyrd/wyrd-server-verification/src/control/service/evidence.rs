@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, SubsecRound, Utc};
-use vala_verify::blocks::{EngineError, EvidenceReader as _, conform};
+use vala_verify_eval::{EngineError, EvidenceReader as _, conform};
 use wyrd_runtime::Permission;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::CardPermissionScope;

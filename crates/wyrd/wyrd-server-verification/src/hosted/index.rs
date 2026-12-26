@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 
 use futures_util::TryStreamExt as _;
-use vala_verify::blocks::BlockError;
+use vala_verify_eval::BlockError;
 use wyrd_extract::{EXTRACT_VERSION, ExtractError, ExtractLimits, Extraction};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::DataTenantId;

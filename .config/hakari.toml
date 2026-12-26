@@ -35,3 +35,9 @@ third-party = [
     { name = "sqlx-core" },
     { name = "sqlx-postgres" },
 ]
+
+# These crates' own unit tests build without the workspace's third-party
+# feature union, which would bring Arrow, DataFusion and Parquet into them.
+# Their dependencies still count toward the union.
+[final-excludes]
+workspace-members = ["vala-verify-eval", "vala-verify-history"]

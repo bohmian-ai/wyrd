@@ -49,11 +49,11 @@ use wrong_target::{assert_wrong_target_http, assert_wrong_target_mcp, mcp_call, 
 mod wrong_target;
 
 /// How long an acknowledged submission may take to become readable.
-const VISIBLE: Duration = Duration::from_secs(10);
+pub(crate) const VISIBLE: Duration = Duration::from_secs(10);
 
 /// An assertion Verifier spec whose one requirement holds when the inline
 /// `answer` slot equals `1`.
-fn answer_is_one() -> Value {
+pub(crate) fn answer_is_one() -> Value {
     json!({
         "inputs": { "answer": { "type": "json" } },
         "requirements": [{
@@ -99,13 +99,13 @@ fn psi_baseline() -> Value {
 
 /// The tenant fixture: one Service, an assertion Verifier for direct and
 /// queued executions, and a ready and an unready Drift binding.
-struct Fixture {
+pub(crate) struct Fixture {
     /// The tenant's verification fixture, which reads its queue.
-    seed: VerificationFixture,
+    pub(crate) seed: VerificationFixture,
     /// The Service owning both bindings and the subject of every execution.
-    service: CardUid,
+    pub(crate) service: CardUid,
     /// Assertion Verifier judging the `answer` slot.
-    assertion: CardUid,
+    pub(crate) assertion: CardUid,
     /// Ready Custom Drift Verifier.
     drift: CardUid,
     /// Binding of the Custom Drift Verifier.
@@ -119,7 +119,7 @@ impl Fixture {
     ///
     /// # Panics
     /// Panics when any fixture write fails.
-    async fn seed(server: &WyrdTestServer) -> Self {
+    pub(crate) async fn seed(server: &WyrdTestServer) -> Self {
         let seed = server
             .verification_fixture()
             .await
@@ -159,7 +159,7 @@ impl Fixture {
     }
 
     /// A request judging the Service with `verifier` over the inline `answer`.
-    fn request(&self, verifier: &CardUid, answer: Value) -> Value {
+    pub(crate) fn request(&self, verifier: &CardUid, answer: Value) -> Value {
         json!({
             "verifier_card_uid": verifier,
             "card_uid": self.service,
@@ -183,7 +183,7 @@ impl Fixture {
     ///
     /// # Panics
     /// Panics when the queue cannot be read.
-    async fn queued(&self) -> usize {
+    pub(crate) async fn queued(&self) -> usize {
         self.seed.executions().await.expect("executions read").len()
     }
 
@@ -201,7 +201,7 @@ impl Fixture {
     /// # Panics
     /// Panics when the sentinel is not accepted or never becomes visible, or
     /// the queue cannot be read.
-    async fn queued_before_sentinel(&self, server: &WyrdTestServer, jwt: &str) -> usize {
+    pub(crate) async fn queued_before_sentinel(&self, server: &WyrdTestServer, jwt: &str) -> usize {
         let (status, sentinel) = enqueue(
             server,
             jwt,
@@ -244,7 +244,7 @@ async fn post(
 ///
 /// # Panics
 /// Panics when the request cannot be built or the route fails to respond.
-async fn enqueue(
+pub(crate) async fn enqueue(
     server: &WyrdTestServer,
     jwt: &str,
     body: &Value,
@@ -290,7 +290,7 @@ async fn execute_in(
 ///
 /// # Panics
 /// Panics when the response carries no execution ID.
-fn execution_id(accepted: &Value) -> ExecutionId {
+pub(crate) fn execution_id(accepted: &Value) -> ExecutionId {
     serde_json::from_value(accepted["execution_id"].clone()).expect("execution_id is an ID")
 }
 
@@ -369,7 +369,7 @@ async fn decoded(response: Response<Body>) -> (StatusCode, Value) {
 ///
 /// # Panics
 /// Panics when bootstrapping fails or returns a machine principal.
-async fn user(server: &WyrdTestServer, name: &str, roles: &[&str]) -> (Uuid, String) {
+pub(crate) async fn user(server: &WyrdTestServer, name: &str, roles: &[&str]) -> (Uuid, String) {
     match server
         .bootstrap_user(name, roles)
         .await
@@ -459,7 +459,7 @@ async fn execution_identity(
 /// # Panics
 /// Panics when the Scribe outbox does not settle or retained audit history
 /// cannot be read.
-async fn decisions(
+pub(crate) async fn decisions(
     server: &WyrdTestServer,
     operation: &str,
     principal: Uuid,
@@ -490,7 +490,7 @@ async fn decisions(
 }
 
 /// One allowed or denied `verifier:run` decision.
-fn run_decision(outcome: &str) -> (String, String) {
+pub(crate) fn run_decision(outcome: &str) -> (String, String) {
     ("verifier:run".to_owned(), outcome.to_owned())
 }
 
@@ -588,7 +588,7 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
 ///
 /// # Panics
 /// Panics when staged writes do not publish or the rows cannot be read.
-async fn input_rows(server: &WyrdTestServer, execution: ExecutionId) -> (usize, usize) {
+pub(crate) async fn input_rows(server: &WyrdTestServer, execution: ExecutionId) -> (usize, usize) {
     server.flush_bifrost().await.expect("inputs publish");
     let rows = server
         .retained_records(
@@ -2169,244 +2169,12 @@ async fn verification_state_is_tenant_isolated() {
     server.shutdown().await.expect("test server shuts down");
 }
 
-/// Direct execution judges the assertion Verifier's inline evidence and
-/// returns the exact identities and verdict: a matching answer passes and a
-/// different one fails. Nothing is enqueued and each request audits exactly
-/// one allowed `verifier:run` decision.
-///
-/// It is also the warm direct-verify budget. On a bound server whose
-/// notification listeners are connected, the first request reads the
-/// caller's authority, the tenant's route key and the target; once a request
-/// is served from those caches, the next one, captured through completion,
-/// issues no PostgreSQL statement in authentication and route selection
-/// (outside the handler span) or in execution (inside it).
-///
-/// # Panics
-/// Panics when the server fails to start, a fixture write fails, a route fails
-/// to respond, the cold request's execution statements are not observed, the
-/// caches do not warm within the bound, the measured request issues a
-/// statement, or any verdict, identity, queue, or audit expectation fails.
-#[tokio::test(flavor = "current_thread")]
-async fn direct_execution_judges_inline_without_enqueueing() {
-    use tracing::Instrument as _;
-
-    let capture =
-        wyrd_testing::StatementCapture::installed(&["direct.request", "verification.handle"]);
-    let server = WyrdTestServer::builder()
-        .with_verification_runtime_for_test()
-        .start_bound()
-        .await
-        .expect("test server starts");
-    let fixture = Fixture::seed(&server).await;
-    let (caller, jwt) = user(&server, "vx-writer", &["editor"]).await;
-
-    // One request, its verdict and identities checked, with the statements it
-    // issued split into authentication and route selection, then execution.
-    let sent = std::cell::Cell::new(0);
-    let judge = async |answer: Value, verdict: &str| {
-        let body = fixture.request(&fixture.assertion, answer);
-        capture.take();
-        let (status, response) = execute(&server, &jwt, body.to_string())
-            .instrument(tracing::info_span!("direct.request"))
-            .await;
-        sent.set(sent.get() + 1);
-        assert_eq!(status, StatusCode::OK, "{body} -> {response}");
-        assert_eq!(response["outcome"]["verdict"], verdict, "{response}");
-        assert_eq!(
-            response["outcome"]["requirements"][0]["id"], "answer-is-one",
-            "{response}"
-        );
-        assert_eq!(response["verifier"]["uid"], fixture.assertion.to_string());
-        assert_eq!(response["subject"]["uid"], fixture.service.to_string());
-        assert!(response["execution_id"].is_string(), "{response}");
-        let (execution, routing): (Vec<_>, Vec<_>) = capture
-            .take()
-            .into_iter()
-            .partition(|(span, _)| span == "verification.handle");
-        (routing, execution)
-    };
-
-    let (_, cold) = judge(json!(1), "passed").await;
-    assert!(
-        cold.iter()
-            .any(|(_, sql)| sql.contains("wyrd.verification_target")),
-        "the cold execution's target read is observed: {cold:?}"
-    );
-    // The listeners connect after the server binds; until they do, every
-    // resolution reads Postgres. Warm until one request is served from memory.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let (routing, execution) = judge(json!(1), "passed").await;
-        if routing.is_empty() && execution.is_empty() {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the caches never warmed: {routing:?} {execution:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let (routing, execution) = judge(json!(2), "failed").await;
-    assert!(
-        routing.is_empty(),
-        "warm authentication and route selection add no statement: {routing:?}"
-    );
-    assert!(
-        execution.is_empty(),
-        "warm direct execution issues no PostgreSQL statement: {execution:?}"
-    );
-
-    assert_eq!(
-        decisions(&server, "verification.execute", caller).await,
-        vec![run_decision("allowed"); sent.get()],
-        "one decision per request"
-    );
-    assert_eq!(fixture.queued_before_sentinel(&server, &jwt).await, 0);
-    server.shutdown().await.expect("test server shuts down");
-}
-
-/// Scoped direct verification and a scoped Oracle query return to their
-/// callers while the recording they staged is still undelivered.
-///
-/// Every Scribe append acknowledgement on this server waits out a fixed WAL
-/// sync hold, so the process outbox cannot deliver while it lasts. The
-/// positive control stages a recording and observes it still pending after
-/// half the hold. A direct verification then returns its `passed` verdict
-/// with its own `verifier:run` decision pending, and a scoped Oracle count of
-/// verification results answers before the result it staged is delivered,
-/// all before the hold ends. Before release the outbox holds exactly the
-/// verification's recording plus the query's own read decision. Once
-/// delivery is released the outbox settles, both decisions are retained,
-/// the query's read decision under its own request id, and the result is
-/// counted.
-///
-/// # Panics
-/// Panics when the hold control does not hold, either caller waits for
-/// delivery or answers wrongly, the query stages no read decision, or the
-/// released recording is not retained.
-#[tokio::test(flavor = "multi_thread")]
-async fn scoped_callers_finish_while_recording_is_held() {
-    use wyrd_client::{Bifrost, WyrdClient, environment::Environment};
-    use wyrd_spec::vala::api::BifrostQueryRequest;
-
-    const HOLD: Duration = Duration::from_secs(3);
-    let server = WyrdTestServer::builder()
-        .with_verification_runtime_for_test()
-        .with_wal_sync_delay(HOLD)
-        .start_bound()
-        .await
-        .expect("test server starts");
-    let fixture = Fixture::seed(&server).await;
-    let (caller, jwt) = user(&server, "held-recording", &["editor"]).await;
-    let outbox = server.state().bifrost.scribe_outbox();
-    let settled = |within: Duration| outbox.settle(std::time::Instant::now() + within);
-    assert_eq!(settled(Duration::from_secs(60)).await, 0, "setup settles");
-
-    // Positive control: a staged recording is still pending halfway through
-    // the hold, so the hold delays delivery rather than dropping it.
-    let held = tokio::time::Instant::now();
-    let (status, response) = execute(
-        &server,
-        &jwt,
-        fixture.request(&fixture.assertion, json!(1)).to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["outcome"]["verdict"], "passed", "{response}");
-    assert!(
-        held.elapsed() < HOLD,
-        "the control verdict waited for delivery"
-    );
-    assert!(settled(HOLD / 2).await > 0, "the hold delays delivery");
-    assert_eq!(
-        settled(Duration::from_secs(60)).await,
-        0,
-        "the control settles"
-    );
-
-    let started = tokio::time::Instant::now();
-    let (status, response) = execute(
-        &server,
-        &jwt,
-        fixture.request(&fixture.assertion, json!(1)).to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["outcome"]["verdict"], "passed", "{response}");
-    let verification = outbox.pending();
-    assert!(
-        verification > 0,
-        "the verdict returned before its recording"
-    );
-
-    let client = WyrdClient::from_environment(Environment::from([
-        ("WYRD_SERVER_URL", server.base_url().expect("bound URL")),
-        ("WYRD_ACCESS_TOKEN", jwt.as_str()),
-    ]))
-    .expect("client");
-    let request = BifrostQueryRequest {
-        sql: "SELECT COUNT(*) AS n FROM bifrost.verification.results".to_owned(),
-        params: Vec::new(),
-        deadline_ms: Some(30000),
-        profile: false,
-        row_limit: None,
-    };
-    let count = async || {
-        let mut stream = Bifrost::query_only(&client)
-            .query(&request)
-            .await
-            .expect("scoped query");
-        let rows = stream
-            .next_batch()
-            .await
-            .expect("batch")
-            .expect("count row");
-        let counted = rows
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .expect("integer")
-            .value(0);
-        assert!(stream.next_batch().await.expect("terminal").is_none());
-        (counted, stream.request_id().to_string())
-    };
-    let (before, query) = count().await;
-    assert_eq!(
-        outbox.pending(),
-        verification + 1,
-        "the query answered with its read decision staged and nothing delivered"
-    );
-    assert!(
-        started.elapsed() < HOLD,
-        "both callers finished inside the hold: {:?}",
-        started.elapsed()
-    );
-
-    assert_eq!(settled(Duration::from_secs(60)).await, 0, "release settles");
-    server.flush_bifrost().await.expect("flush");
-    assert_eq!(count().await.0, before + 1, "the held result is retained");
-    assert_eq!(
-        server
-            .bifrost_read_decision_for_request(server.data_tenant_id(), &query)
-            .await
-            .expect("read decision reads"),
-        1,
-        "the held query's read decision is retained"
-    );
-    assert_eq!(
-        decisions(&server, "verification.execute", caller).await,
-        vec![run_decision("allowed"); 2],
-        "each verdict's decision is retained"
-    );
-    server.shutdown().await.expect("test server shuts down");
-}
-
 /// Sets the fixture tenant's own ingress budget, with `on_exhaustion`, to 10
 /// bytes and publishes 10 measured bytes, exhausting it.
 ///
 /// # Panics
 /// Panics when the usage cannot be published.
-async fn exhaust_ingress(server: &WyrdTestServer, on_exhaustion: &str) {
+pub(crate) async fn exhaust_ingress(server: &WyrdTestServer, on_exhaustion: &str) {
     let state = server.state();
     let rules = json!({ "bifrost_ingress": {
         "period": "calendar_month_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
@@ -3678,14 +3446,14 @@ fn tallied() -> Value {
     })
 }
 
-/// `details` without what only details carry: each requirement's check and
-/// provenance, the outcome's steps and evidence, and the server's read-time
+/// `details` without what only details carry: each requirement's check,
+/// provenance and tool calls, the outcome's steps and evidence, and the server's read-time
 /// review inspection.
 ///
 /// # Panics
 /// Panics when `details` has no `outcome` object or its `requirements` is
 /// not a list of objects.
-fn compacted(details: &Value) -> Value {
+pub(crate) fn compacted(details: &Value) -> Value {
     let mut compact = details.clone();
     if let Some(fields) = compact.as_object_mut() {
         fields.remove("review");
@@ -3702,6 +3470,7 @@ fn compacted(details: &Value) -> Value {
         let fields = requirement.as_object_mut().expect("a requirement object");
         fields.remove("check");
         fields.remove("provenance");
+        fields.remove("tool_calls");
     }
     compact
 }
@@ -3710,7 +3479,7 @@ fn compacted(details: &Value) -> Value {
 ///
 /// # Panics
 /// Panics when the result never becomes visible or the details read fails.
-async fn visible_details(server: &WyrdTestServer, jwt: &str, execution: &str) -> Value {
+pub(crate) async fn visible_details(server: &WyrdTestServer, jwt: &str, execution: &str) -> Value {
     let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {

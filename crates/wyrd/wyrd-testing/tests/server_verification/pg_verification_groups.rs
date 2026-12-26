@@ -314,6 +314,23 @@ impl Support {
             .expect("the pending row reads")
     }
 
+    /// Every pending row of `group`: its binding, activity generation and due
+    /// time.
+    ///
+    /// # Panics
+    /// Panics when the read fails.
+    async fn generations(&self, group: &str) -> Vec<(Uuid, Uuid, chrono::DateTime<chrono::Utc>)> {
+        let mut conn = self.conn().await;
+        sqlx::query_as(
+            "SELECT binding_id, generation, due_at
+               FROM wyrd.verification_group_pending WHERE group_id = $1",
+        )
+        .bind(group)
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("the pending generations read")
+    }
+
     /// Bring every pending group due on PostgreSQL's clock.
     ///
     /// # Panics
@@ -1364,7 +1381,9 @@ async fn scheduled<const N: usize>(support: &Support, names: [&str; N]) -> [Bind
 ///
 /// # Panics
 /// Panics when the transaction or lock cannot be taken.
-async fn block_admission(assertion: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+pub(crate) async fn block_admission(
+    assertion: &PgPool,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut blocker = assertion.begin().await.expect("blocker begins");
     sqlx::query("LOCK TABLE wyrd.verifier_executions IN SHARE MODE")
         .execute(&mut *blocker)
@@ -1378,7 +1397,7 @@ async fn block_admission(assertion: &PgPool) -> sqlx::Transaction<'static, sqlx:
 ///
 /// # Panics
 /// Panics when no writer blocks within [`VISIBLE`].
-async fn blocked_writer(assertion: &PgPool) -> i32 {
+pub(crate) async fn blocked_writer(assertion: &PgPool) -> i32 {
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
         let pid: Option<i32> = sqlx::query_scalar(
@@ -1674,6 +1693,10 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
     support.make_due().await;
     claimable(&support, binding).await;
     let due = cursor(&support, binding).await;
+    let original = support.generations("retried").await;
+    let [(group_binding, ..)] = original[..] else {
+        panic!("one binding holds the group pending: {original:?}");
+    };
     let capacity = Arc::new(Semaphore::new(4));
     let scheduler = support.scheduler(&capacity);
     let stop = CancellationToken::new();
@@ -1714,9 +1737,10 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
         "a refused input admits nothing: {executions:?}"
     );
     assert_eq!(cursor(&support, binding).await, due, "the cursor stays due");
-    assert!(
-        support.pending("retried").await.is_some(),
-        "the group stays pending"
+    assert_eq!(
+        support.generations("retried").await,
+        original,
+        "the original generation stays pending"
     );
 
     let blocker = block_admission(&assertion).await;
@@ -1763,9 +1787,10 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
         .expect("the writer's backend terminates");
     assert!(terminated, "the writer's transaction fails");
     assert_eq!(cursor(&support, binding).await, due, "the cursor stays due");
-    assert!(
-        support.pending("retried").await.is_some(),
-        "the group stays pending"
+    assert_eq!(
+        support.generations("retried").await,
+        original,
+        "the original generation stays pending"
     );
     blocker.rollback().await.expect("the writer is released");
     support
@@ -1773,10 +1798,20 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
         .settle_bifrost_outbox()
         .await
         .expect("the retried batch is admitted");
-    let executions = queued(&assertion).await;
-    assert!(
-        executions.contains(&run) && executions.contains(&grouped),
-        "the retry admits the staged identities: {executions:?}"
+    let admitted: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT binding_id, execution_id, group_id FROM wyrd.verifier_executions
+          WHERE binding_id IS NOT NULL ORDER BY origin",
+    )
+    .fetch_all(&assertion)
+    .await
+    .expect("admitted executions read");
+    assert_eq!(
+        admitted,
+        [
+            (group_binding, grouped.as_uuid(), Some("retried".to_owned())),
+            (binding.as_uuid(), run.as_uuid(), None),
+        ],
+        "each source admits exactly its one staged identity"
     );
     assert_eq!(frozen_trigger(&assertion, run).await, frozen);
     assert_ne!(
@@ -1786,8 +1821,8 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
     );
     assert_eq!(cursor(&support, binding).await, next_run_at);
     assert!(
-        support.pending("retried").await.is_none(),
-        "the admission consumed the group"
+        support.generations("retried").await.is_empty(),
+        "the admission consumed the original generation"
     );
 
     let handoff = GroupHandoff::Enqueued(grouped);

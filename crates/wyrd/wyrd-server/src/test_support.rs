@@ -160,9 +160,15 @@ pub fn shell_owners(
     bifrost: Arc<Bifrost>,
 ) -> AppStateInner {
     let operator_secrets = OperatorSecrets::default();
+    let resources = wyrd_runtime::resources::ProcessResources::new(
+        std::num::NonZeroUsize::MIN,
+        u64::MAX,
+        u64::MAX,
+    );
     let verification = Arc::new(Verification::new(
         postgres.wyrd().clone(),
         Arc::clone(bifrost.scribe_outbox()),
+        resources.workloads().clone(),
         None,
         wyrd_server_verification::RuntimeLimits::default().execution_timeout,
         wyrd_server_verification::operators::OperatorDelivery::new(
@@ -218,11 +224,7 @@ pub fn shell_owners(
             .expect("the default gateway builds"),
         ),
         tenant_policies: Arc::default(),
-        resources: wyrd_runtime::resources::ProcessResources::new(
-            std::num::NonZeroUsize::MIN,
-            u64::MAX,
-            u64::MAX,
-        ),
+        resources,
         verification,
         mcp: Arc::new(Mcp::default()),
         platform_telemetry: Arc::new(wyrd_server_platform::PlatformTelemetry::default()),

@@ -56,7 +56,8 @@ use crate::cache::exact_ref;
 use crate::github_delivery::GithubDeliveries;
 use crate::hosted::publications::published_object;
 use crate::inputs::{DirectResult, InputResolver};
-use crate::state::{RunState, StateError};
+use crate::state;
+use vala_verify::StateError;
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
 use wyrd_server_foundation::registry_db_error;
@@ -1304,7 +1305,7 @@ fn content_url(
 /// the state is recovered: retained history may outlive the row.
 ///
 /// # Errors
-/// As [`RunState::accepted`].
+/// As [`state::accepted`].
 async fn accepted(
     execution_id: ExecutionId,
     queued: Option<&ExecutionStatus>,
@@ -1313,7 +1314,7 @@ async fn accepted(
     if queued.is_some_and(|queued| !queued.claimed) {
         return Ok((0, ExecutionState::fresh()));
     }
-    RunState::accepted(execution_id, records).await
+    state::accepted(execution_id, records).await
 }
 
 #[cfg(test)]

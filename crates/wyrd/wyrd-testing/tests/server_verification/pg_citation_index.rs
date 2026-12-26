@@ -14,8 +14,8 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tracing::Instrument as _;
-use vala_verify::blocks::{
-    BlockError, CallInput, CallValue, EngineError, EvidenceReader, EvidenceReferences,
+use vala_verify_eval::{
+    BlockError, CallInput, CallValue, DriftChecks, EngineError, EvidenceReader, EvidenceReferences,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -50,13 +50,13 @@ const TOOL_ROLE: &str = "citation_index_tools";
 
 /// The text the judge searches for; the policy's marker follows it on the
 /// same page, so only a read of that page reveals the marker.
-const CLAUSE: &str = "Refund clause";
+pub(crate) const CLAUSE: &str = "Refund clause";
 
 /// A PDF whose pages show `texts`, each one line of Courier text.
 ///
 /// Written by hand with a correct cross-reference table, as any PDF writer
 /// produces, so the bytes are exactly what an SDK upload would store.
-fn policy_pdf(texts: &[&str]) -> Vec<u8> {
+pub(crate) fn policy_pdf(texts: &[&str]) -> Vec<u8> {
     let pages = texts.len();
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
@@ -221,7 +221,7 @@ fn judge_agent() -> Value {
 
 /// A Verifier whose one requirement is the judge's cited verdict over the
 /// policy `mount`ed at `/inputs/policy.pdf`, beside the JSON `claim` input.
-fn cited_policy(inputs: Value, mount: Value) -> Value {
+pub(crate) fn cited_policy(inputs: Value, mount: Value) -> Value {
     json!({
         "inputs": inputs,
         "requirements": [{
@@ -240,13 +240,13 @@ fn cited_policy(inputs: Value, mount: Value) -> Value {
 
 /// A bound server whose gateway model is [`judge`], and the identities
 /// every journey verifies with.
-struct Desk {
+pub(crate) struct Desk {
     /// The server; dropping it stops the server.
-    server: WyrdTestServer,
+    pub(crate) server: WyrdTestServer,
     /// The judge's model provider; it records every request.
     model: MockServer,
     /// A verifying editor holding the model and tool roles.
-    jwt: String,
+    pub(crate) jwt: String,
     /// The Service every execution judges.
     service: CardUid,
     /// The Verifier judging an uploaded policy File.
@@ -270,7 +270,7 @@ impl Desk {
     ///
     /// # Panics
     /// Panics when the server, deployment, bootstrap, or a declaration fails.
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         Self::start_with(judge).await
     }
 
@@ -415,7 +415,7 @@ impl Desk {
     ///
     /// # Panics
     /// Panics when the execution is refused.
-    async fn verify(&self, verifier: &CardUid, inputs: Value) -> Value {
+    pub(crate) async fn verify(&self, verifier: &CardUid, inputs: Value) -> Value {
         let (status, judged) = execute(
             &self.server,
             &self.jwt,
@@ -865,7 +865,7 @@ async fn a_selected_json_mount_confines_evidence_and_citations_to_the_selection(
 ///
 /// # Panics
 /// Panics when the load or registration fails.
-async fn register_artifact(desk: &Desk, policy: &[u8]) -> Value {
+pub(crate) async fn register_artifact(desk: &Desk, policy: &[u8]) -> Value {
     let temp = tempfile::tempdir().expect("loader workspace creates");
     std::fs::write(temp.path().join("policy.pdf"), policy).expect("policy writes");
     let card = temp.path().join("policy.yaml");
@@ -2534,8 +2534,8 @@ impl Desk {
     ///
     /// # Panics
     /// Panics if the fixture Verifier name is invalid.
-    fn highlight_engine(&self, blocks: &HostedBlocks) -> vala_verify::blocks::VerificationEngine {
-        use vala_verify::blocks::{BlockClock, DriftChecks};
+    fn highlight_engine(&self, blocks: &HostedBlocks) -> vala_verify_eval::VerificationGraph {
+        use vala_verify_eval::BlockClock;
         use wyrd_server_outbox::GatewayCallContext;
         use wyrd_server_verification::hosted::blocks::Execution;
         use wyrd_server_verification::telemetry::{Envelopes, ExecutionMode};
@@ -2563,7 +2563,7 @@ impl Desk {
                 routes: &BTreeMap::new(),
                 subject: GatewayCallContext::default(),
                 defer_unlanded_traces: false,
-                drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
+                drift: DriftChecks::default(),
                 clock: BlockClock::default(),
                 envelopes: Envelopes::default(),
                 execution: None,
@@ -3009,7 +3009,6 @@ async fn compact_source_references_fit_before_passage_expansion() {
             }
             assert!(blocks.index().counts().memory_hit > calls[2].memory_hit);
             assert_eq!(observed.count, 0, "copied payload: {observed:?}");
-            drop(engine);
             let live = memory.used();
             assert_eq!(*settled.get_or_insert(live), live, "residual charge");
         }

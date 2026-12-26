@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt as _;
 use tracing::Instrument as _;
-use vala_verify::blocks::BlockClock;
+use vala_verify_eval::BlockClock;
 
 use wyrd_server_foundation::metrics::{
     VERIFICATION_ACTIVE_RUNS, VERIFICATION_OVERHEAD_SECONDS, VERIFICATION_PHASE_DURATION_SECONDS,

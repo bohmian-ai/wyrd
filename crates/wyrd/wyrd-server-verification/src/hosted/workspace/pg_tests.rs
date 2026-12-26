@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 
 use futures_util::FutureExt;
 use serde_json::json;
-use vala_verify::blocks::{CallInput, CallValue};
+use vala_verify_eval::{CallInput, CallValue};
 
 use super::super::tools::pg_tests::with_workspace;
 use super::*;

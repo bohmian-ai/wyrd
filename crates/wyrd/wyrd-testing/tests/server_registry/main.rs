@@ -10,6 +10,7 @@ mod pg_github_delivery;
 mod pg_github_pull_request_extraction;
 mod pg_github_pull_requests;
 mod pg_observe;
+mod pg_pull_request_reservations;
 mod pg_rum_admission;
 #[cfg(feature = "storage-emulator")]
 mod storage_e2e;

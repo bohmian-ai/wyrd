@@ -48,7 +48,7 @@ pub trait Provider: Send + Sync + 'static {
     /// Calculates the input-token cost of one prepared outgoing request.
     ///
     /// Defaults to the local representation-aware conservative calculator in
-    /// [`skald_spec::calculate_request_input_tokens`].
+    /// [`skald_providers::calculate_request_input_tokens`].
     ///
     /// # Errors
     /// Returns [`ProviderError::BadRequest`] when the request dialect or any of
@@ -58,7 +58,7 @@ pub trait Provider: Send + Sync + 'static {
         &self,
         request: &ProviderRequest,
     ) -> Result<InputTokenCount, ProviderError> {
-        skald_spec::calculate_request_input_tokens(request).map_err(
+        skald_providers::calculate_request_input_tokens(request).map_err(
             |ContextAccountingError::Unsupported { dialect, reason }| {
                 ProviderError::bad_request(dialect, reason)
             },
@@ -272,4 +272,83 @@ pub fn refresh_default_registry_from_env() -> Arc<ProviderRegistry> {
         }
     }
     registry
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use serde_json::json;
+    use skald_providers::{ProviderError, ProviderStream, calculate_request_input_tokens};
+    use skald_spec::{ProviderName, ProviderRequest, ProviderResponse};
+
+    use super::{Provider, ProviderRegistry};
+
+    /// Provider that overrides nothing, so counting uses the trait default.
+    struct DefaultCounting;
+
+    #[async_trait]
+    impl Provider for DefaultCounting {
+        /// Refuses every send; counting never sends.
+        ///
+        /// # Errors
+        /// Always returns [`ProviderError`] because this test provider never
+        /// executes send requests.
+        async fn send(&self, _: &ProviderRequest) -> Result<ProviderResponse, ProviderError> {
+            Err(ProviderError::bad_request("test", "send unused"))
+        }
+
+        /// Refuses every stream; counting never streams.
+        ///
+        /// # Errors
+        /// Always returns [`ProviderError`] because this test provider never
+        /// executes stream requests.
+        async fn stream(&self, _: &ProviderRequest) -> Result<ProviderStream, ProviderError> {
+            Err(ProviderError::bad_request("test", "stream unused"))
+        }
+
+        /// Names a custom provider.
+        fn name(&self) -> ProviderName {
+            ProviderName::Custom("default-counting".to_owned())
+        }
+    }
+
+    /// The runtime trait default and a registered native client both answer
+    /// with the shared provider estimator and refuse what it cannot bound.
+    #[tokio::test]
+    async fn default_and_native_counting_use_the_provider_estimator() {
+        let native = ProviderRegistry::for_provider(
+            &ProviderName::OpenAi,
+            "http://localhost",
+            Some("sk-test"),
+        )
+        .expect("OpenAI registry builds")
+        .get(&ProviderName::OpenAi)
+        .expect("OpenAI client is registered");
+        let supported = ProviderRequest::OpenAiChatCompletion(
+            serde_json::from_value(json!({
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "Inspect run A"}]
+            }))
+            .expect("chat request decodes"),
+        );
+        let raw = ProviderRequest::RawV1 {
+            provider: ProviderName::OpenAi,
+            body: json!({"prompt": "hi"}),
+        };
+        let expected = calculate_request_input_tokens(&supported).expect("chat request accounts");
+
+        for provider in [&DefaultCounting as &dyn Provider, native.as_ref()] {
+            assert_eq!(
+                provider
+                    .count_input_tokens(&supported)
+                    .await
+                    .expect("supported request counts"),
+                expected
+            );
+            assert!(matches!(
+                provider.count_input_tokens(&raw).await,
+                Err(ProviderError::BadRequest { .. })
+            ));
+        }
+    }
 }

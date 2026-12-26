@@ -51,6 +51,9 @@ vala-sql = { path = "crates/vala/vala-sql", version = "0.4.2" }
 vala-ingest = { path = "crates/vala/vala-ingest", version = "0.4.2" }
 vala-drift = { path = "crates/vala/vala-drift", version = "0.4.2" }
 vala-verify = { path = "crates/vala/vala-verify", version = "0.4.2" }
+vala-verify-agent = { path = "crates/vala/vala-verify-agent", version = "0.4.2" }
+vala-verify-eval = { path = "crates/vala/vala-verify-eval", version = "0.4.2" }
+vala-verify-history = { path = "crates/vala/vala-verify-history" }
 wyrd-utils = { path = "crates/shared/wyrd-utils", version = "0.4.2" }
 wyrd-version = { path = "crates/shared/wyrd-version", version = "0.4.2" }
 wyrd-error-derive = { path = "crates/shared/wyrd-error-derive", version = "0.4.2" }

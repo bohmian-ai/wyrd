@@ -4,7 +4,8 @@
 //! it decodes the requirement's fitted baseline, asks Oracle for fixed
 //! server-owned aggregates over the execution's subject and frozen
 //! `created_at` window, and feeds only those aggregates to the existing
-//! `vala-drift` scorers. The reports become the engine's [`DriftChecks`]. [`ObservationWindow`] renders the fixed SQL: the
+//! `vala-drift` scorers. [`WindowScores`] turns the reports into the
+//! typed scores [`DriftChecks`] judges. [`ObservationWindow`] renders the fixed SQL: the
 //! canonical `bifrost.drift.observations` table, the exact subject/series/window
 //! filter, and one method-specific aggregate. The subject UID, feature name,
 //! fitted edges and labels, and window bounds are escaped typed literals; a
@@ -37,7 +38,6 @@
 //! transient authority, query, or registry failure retries; a missing, legacy, or
 //! mismatched fitted baseline or a malformed aggregate terminates.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,10 +50,10 @@ use tracing::Instrument as _;
 use vala_drift::psi::BinType;
 use vala_drift::{
     DriftReport, DriftScoreError, FITTED_FORMAT, FittedBaseline, PsiBaseline, SpcBaseline,
-    SpcScorer, score_custom_mean, score_psi_counts,
+    SpcScorer, WindowScores, score_custom_mean, score_psi_counts,
 };
-use vala_verify::blocks::DriftChecks;
-use wyrd_runtime::outbox::{OutboxFull, Reservation};
+use vala_verify::{EngineOutcome, SYSTEM_PRINCIPAL_MISSING};
+use vala_verify_eval::DriftChecks;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::card::drift::{DriftProfile, DriftSpec, PsiProfile};
@@ -63,19 +63,15 @@ use wyrd_spec::ids::{CardUid, FeatureName};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::verification::TaskId;
-use wyrd_spec::verification::{DriftWindow, VerificationError};
-use wyrd_sql::queries::verifier_executions::{
-    ClaimedExecution, ExecutionAuthority, TerminalStatus,
-};
+use wyrd_spec::verification::{DriftWindow, VerificationError, VerificationExecutionStatus};
+use wyrd_sql::queries::verifier_executions::{ClaimedExecution, ExecutionAuthority};
 
-use super::engines::EngineOutcome;
 use super::inputs::ScheduleSelector;
-use super::submissions::SubmissionSink;
+use super::runtime::Verification;
 use super::telemetry::{ExecutionTelemetry, Phase};
 use crate::domain_state::VerificationState;
 use wyrd_server_auth::{SystemReadAuthority, SystemReadAuthorityError};
 use wyrd_server_bifrost::AuthorizedQueryRunner;
-use wyrd_server_outbox::ScribeSink;
 
 /// Stable error code when a PSI or SPC Verifier has no ready fitted baseline.
 pub const BASELINE_NOT_READY: &str = "baseline_not_ready";
@@ -106,7 +102,7 @@ const FINITE_NUM: &str =
 /// Build a terminal `errored` outcome with `code` and `message`.
 fn terminal(code: &str, message: impl Into<String>) -> EngineOutcome {
     EngineOutcome::Terminal(
-        TerminalStatus::Errored,
+        VerificationExecutionStatus::Errored,
         VerificationError {
             code: code.to_owned(),
             message: message.into(),
@@ -769,19 +765,10 @@ impl DriftEngine {
         Ok(records)
     }
 
-    /// Reserve the Scribe outbox slot a scheduled execution's input record
-    /// is staged on and the queue slot that admits it once Scribe
-    /// acknowledges it, before its occurrence is claimed.
-    ///
-    /// # Errors
-    /// Returns [`OutboxFull`] when either outbox share is exhausted.
-    pub fn reserve(
-        &self,
-    ) -> Result<(Reservation<ScribeSink>, Reservation<SubmissionSink>), OutboxFull> {
-        Ok((
-            self.state.bifrost.scribe_outbox().reserve(1)?,
-            self.state.verification.submissions().reserve(1)?,
-        ))
+    /// The process's verification capabilities, which the scheduler submits
+    /// the executions it prepares through.
+    pub(crate) fn verification(&self) -> &Verification {
+        &self.state.verification
     }
 
     /// Score every drift requirement of `spec` over the scheduled window of
@@ -820,7 +807,7 @@ impl DriftEngine {
             telemetry,
             observations: ObservationWindow::new(&run.card_uid, window).of(&selected.record_ids),
         };
-        let mut checks = DriftChecks::new(Some(*window), BTreeMap::new(), BTreeMap::new());
+        let mut scores = WindowScores::default();
         for (requirement, check) in spec.drift_checks() {
             let report = reader
                 .score(requirement, &check.spec)
@@ -832,9 +819,9 @@ impl DriftEngine {
                     );
                     DriftReport::unscored(check.spec.method)
                 });
-            checks = checks.with_report(requirement.clone(), report);
+            scores = scores.with_report(requirement.clone(), report);
         }
-        Ok(checks)
+        Ok(DriftChecks::new(Some(*window), scores.finish(spec)))
     }
 }
 
@@ -973,7 +960,7 @@ impl Reader<'_> {
         .inspect_err(|error| tracing::warn!(%error, "drift read authority unavailable"))
         .map_err(|error| match error {
             SystemReadAuthorityError::SystemPrincipalMissing => {
-                terminal(super::runner::SYSTEM_PRINCIPAL_MISSING, error.to_string())
+                terminal(SYSTEM_PRINCIPAL_MISSING, error.to_string())
             }
             error => retry(DRIFT_QUERY_FAILED, error.to_string()),
         })?

@@ -14,6 +14,9 @@ use skald_agent::{
     RunConfig, SessionError, SessionId, SessionMemory, SessionTurn,
 };
 use skald_prompt::Prompt;
+use skald_providers::accounting::{
+    ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS, OPENAI_IMAGE_CONSERVATIVE_TOKENS,
+};
 use skald_providers::{ProviderError, ProviderStream};
 use skald_runtime::{Provider, ProviderRegistry};
 use skald_spec::wire::common::TokenUsage;
@@ -38,7 +41,7 @@ struct ScriptedProvider {
     /// FIFO queue of scripted `send` outcomes.
     send_queue: Mutex<VecDeque<Result<ProviderResponse, ProviderError>>>,
     /// FIFO queue of scripted `count_input_tokens` outcomes; falls back to
-    /// [`skald_spec::calculate_request_input_tokens`] when empty.
+    /// [`skald_providers::calculate_request_input_tokens`] when empty.
     count_queue: Mutex<VecDeque<Result<InputTokenCount, ProviderError>>>,
     /// FIFO queue of scripted native `compact` outcomes.
     compact_queue: Mutex<VecDeque<Result<Option<NativeCompactionResult>, ProviderError>>>,
@@ -176,7 +179,7 @@ impl Provider for ScriptedProvider {
         {
             return scripted;
         }
-        skald_spec::calculate_request_input_tokens(request).map_err(
+        skald_providers::calculate_request_input_tokens(request).map_err(
             |ContextAccountingError::Unsupported { dialect, reason }| {
                 ProviderError::bad_request(dialect, reason)
             },
@@ -655,7 +658,7 @@ async fn preflight_accounts_final_request_with_hooks_tools_and_media() {
     assert!(second_json.to_string().contains("data:image/png;base64,"));
     let final_usage = run.context_usage.expect("context usage recorded");
     assert!(
-        final_usage.input_tokens >= skald_spec::OPENAI_IMAGE_CONSERVATIVE_TOKENS,
+        final_usage.input_tokens >= OPENAI_IMAGE_CONSERVATIVE_TOKENS,
         "conservative count must include image ceiling, got {}",
         final_usage.input_tokens
     );
@@ -1601,11 +1604,9 @@ async fn anthropic_claude_4_7_image_uses_high_res_bound_and_rejects_over_budget(
             _ => None,
         });
     assert!(
-        accounted_input.is_some_and(
-            |tokens| tokens >= skald_spec::ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS
-        ),
-        "expected accounted input_tokens >= {}, got {accounted_input:?}",
-        skald_spec::ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS
+        accounted_input
+            .is_some_and(|tokens| tokens >= ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS),
+        "expected accounted input_tokens >= {ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS}, got {accounted_input:?}"
     );
 
     // Subcase B: `ContextOverflow::Compact` triggers compaction instead of admitting.

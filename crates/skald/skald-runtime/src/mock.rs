@@ -105,7 +105,7 @@ impl MockProvider {
     /// Queues a scripted [`InputTokenCount`] result for [`Provider::count_input_tokens`].
     ///
     /// When the queue is empty, [`Provider::count_input_tokens`] falls back to
-    /// [`skald_spec::calculate_request_input_tokens`].
+    /// [`skald_providers::calculate_request_input_tokens`].
     pub fn push_input_token_count(&self, count: InputTokenCount) {
         self.token_count_queue().push_back(Ok(count));
     }
@@ -238,7 +238,7 @@ impl Provider for MockProvider {
         if let Some(scripted) = self.token_count_queue().pop_front() {
             return scripted;
         }
-        skald_spec::calculate_request_input_tokens(request).map_err(
+        skald_providers::calculate_request_input_tokens(request).map_err(
             |ContextAccountingError::Unsupported { dialect, reason }| {
                 ProviderError::bad_request(dialect, reason)
             },
@@ -290,7 +290,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use skald_providers::ProviderError;
+    use skald_providers::{ProviderError, calculate_request_input_tokens};
     use skald_spec::{
         AccountingMethod, InputTokenCount, MessageNum, NativeCompactionResult, OpenAiChatRequest,
         OpenAiResponseItem, OpenAiResponsesRequest, ProviderName, ProviderRequest, TokenUsage,
@@ -336,8 +336,10 @@ mod tests {
         let fallback = dispatch_count_input_tokens(&registry, ProviderName::OpenAi, &request)
             .await
             .expect("unscripted fallback uses local conservative calculator");
-        assert_eq!(fallback.accounting_method, AccountingMethod::Conservative);
-        assert!(fallback.input_tokens > 0);
+        assert_eq!(
+            fallback,
+            calculate_request_input_tokens(&request).expect("chat request accounts")
+        );
     }
 
     /// `MockProvider` defaults to `Ok(None)` for `compact`, and supports

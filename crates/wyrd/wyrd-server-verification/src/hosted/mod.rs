@@ -3,8 +3,8 @@
 //! Python sandbox, and the built-in Agent tools.
 //!
 //! These are the concrete implementations behind the
-//! [`vala_verify::blocks`] executor seams. They hold no request state of their
-//! own: each execution composes them with its accepted authority and pinned
+//! [`vala_verify_eval`] executor contracts and the [`vala_verify_agent`] tool
+//! seams. They hold no request state of their own: each execution composes them with its accepted authority and pinned
 //! evidence, and every limit comes from [`HostedLimits`].
 
 use std::time::Duration;
@@ -13,10 +13,10 @@ pub mod blocks;
 pub mod evidence;
 pub mod index;
 pub(crate) mod inspection;
+pub mod journal;
 pub mod publications;
 pub mod registry;
 pub mod sandbox;
-pub mod session;
 pub mod tools;
 pub mod traces;
 pub mod worker;
@@ -75,10 +75,8 @@ pub(crate) fn hold_all(
 }
 
 /// An extractor refusal as the terminal block error it always is.
-pub(crate) fn extract_refused(
-    error: wyrd_extract::ExtractError,
-) -> vala_verify::blocks::BlockError {
-    vala_verify::blocks::BlockError::Terminal { reason: error.0 }
+pub(crate) fn extract_refused(error: wyrd_extract::ExtractError) -> vala_verify_eval::BlockError {
+    vala_verify_eval::BlockError::Terminal { reason: error.0 }
 }
 
 /// The Deployment limits the hosted capabilities enforce.

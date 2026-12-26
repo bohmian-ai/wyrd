@@ -4,65 +4,64 @@
 //! sandbox pool and one set of workspaces charged to the process ledgers
 //! only while in use, model-call permits for each [`ExecutionMode`], the
 //! direct execution permits, and the Deployment limits — and builds one
-//! [`VerificationEngine`] per execution. Direct and queued executions share
+//! [`VerificationGraph`] per execution through Vala's [`Dispatcher`], which
+//! chooses each block's operation; the server supplies the operations as an
+//! [`ExecutionScope`]. Direct and queued executions share
 //! the pool and workspaces; nothing is reserved for either, and a deployment
 //! that needs direct work isolated runs it on its own `direct` target.
-//! Each engine's executors are bound to that execution's accepted caller and
+//! Each graph's scope is bound to that execution's accepted caller and
 //! pinned evidence, so interleaved executions never share authority,
 //! evidence, or a workspace. Direct verification and the queued runner both
-//! build their engine here, which keeps one execution path for every caller.
+//! build their graph here, which keeps one execution path for every caller.
 //!
 //! The engine records every block's run interval on the execution's
 //! [`BlockClock`], so `wyrd_verification_verifier_seconds` holds the
 //! Verifier's own work and `wyrd_verification_overhead_seconds` the rest.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use monty_pool::PoolError;
-use skald_spec::PreparedSchemas;
+use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-use vala_verify::blocks::{
-    ActionExecutor, ActionOutput, AgentCardResolver, AgentExecutor, AgentToolset, BlockCall,
-    BlockClock, BlockError, CallInput, CheckExecutor, CheckOutput, DriftChecks, EvidenceReader,
-    PromptCardResolver, ToolSession, VerificationEngine,
+use vala_verify::{Dispatcher, ExecutionScope};
+use vala_verify_agent::{
+    AgentCardResolver, AgentResources, AgentToolset, EvidenceMedia, PreparedSchemas, ToolSession,
 };
-use vala_verify::{TraceSource, TraceUnavailable};
+use vala_verify_eval::{
+    ActionOutput, BlockClock, BlockError, CallInput, DriftChecks, EvidenceReader, TraceSource,
+    TraceUnavailable, VerificationGraph,
+};
 use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::card::agent::{BuiltinTool, ExecutionRoute, McpSelection};
-use wyrd_spec::card::verifier::{Action, Check};
+use wyrd_spec::card::verifier::CodeCall;
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::TaskId;
-use wyrd_spec::verification::execution::{CallProvenance, Producer};
+use wyrd_spec::verification::execution::{CallProvenance, InputDeclaration, Producer};
 
 use super::HostedLimits;
 use super::evidence::TenantEvidence;
 use super::index::{CitationIndex, RETAINED_MAX_BYTES};
+use super::journal::HostedJournal;
 use super::registry::TenantRegistry;
 use super::sandbox::{CodeExecutor, Sandbox};
-use super::session::{HostedJournal, HostedSessionStore};
 use super::tools::HostedTools;
 use super::traces::CallerTraces;
 use super::workspace::Workspaces;
 use crate::domain_state::VerificationState;
 use crate::gateway_caller::ServerWyrdGatewayCaller;
-use crate::state::RunState;
+use crate::state::HostedRunState;
 use crate::telemetry::{Envelopes, ExecutionMode};
 use wyrd_runtime::resources::{ProcessResources, Workload};
 use wyrd_server_auth::Caller;
+use wyrd_server_github::GithubExtraction;
 use wyrd_server_github::extraction::{PULL_REQUEST_EXTRACT_VERSION, PullRequestSource};
 use wyrd_server_outbox::GatewayCallContext;
-
-/// Most steps or checks one execution runs at once.
-// ponytail: fixed per-execution fan-out; the sandbox and workspace pools
-// bound process capacity, so make this a Deployment limit only if needed.
-const STEP_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).expect("4 is non-zero");
 
 /// The hosted block capacity of one server process.
 pub struct HostedBlocks {
@@ -99,7 +98,7 @@ pub struct Execution<'a> {
     /// The Card and application Run model calls are attributed to.
     pub subject: GatewayCallContext,
     /// Whether a not-yet-landed trace stops the attempt so the queue can
-    /// retry it ([`VerificationEngine::with_unlanded_traces_deferred`]),
+    /// retry it ([`VerificationGraph::with_unlanded_traces_deferred`]),
     /// rather than judging the trace check inconclusive.
     pub defer_unlanded_traces: bool,
     /// The resolved drift evidence of a scheduled window.
@@ -112,7 +111,7 @@ pub struct Execution<'a> {
     pub envelopes: Envelopes,
     /// The execution state whose accepted publications workspaces mount;
     /// `None` for an engine bound to no execution.
-    pub execution: Option<Arc<RunState>>,
+    pub execution: Option<Arc<HostedRunState>>,
     /// The accepted execution mode, which labels the execution's model
     /// calls.
     pub mode: ExecutionMode,
@@ -210,14 +209,15 @@ impl HostedBlocks {
         &self.limits
     }
 
-    /// Build the engine of one execution over `state`, with the model-call
+    /// Build the graph of one execution over `state`, with the model-call
     /// permits of `execution.mode`.
     ///
     /// Setup binds the execution once: its evidence reader, which admits the
-    /// evidence the engine run pins before any block runs, its code executor,
-    /// and an [`ExecutionBinding`] holding the accepted caller, Verifier,
-    /// attribution, route overrides, and hosted capacity. The Agent executor,
-    /// its registry, built-in tools, gateway caller, and the trace reader are
+    /// evidence the graph run pins before any block runs, and an
+    /// [`ExecutionBinding`] holding the accepted caller, Verifier,
+    /// attribution, route overrides, and hosted capacity, which one
+    /// [`Dispatcher`] routes blocks to. The Agent executor, its registry,
+    /// built-in tools, gateway caller, and the trace reader are
     /// built from that binding only when the execution first runs an Agent
     /// block, opens a tool, or reads a trace, so a Verifier that never does
     /// never builds them. Every one of them is bound to `execution.caller`:
@@ -226,11 +226,7 @@ impl HostedBlocks {
     /// of its mode's model-call permits while it goes through the in-process
     /// gateway as that caller, attributed to `execution.subject`. Every
     /// block's run interval is recorded on `execution.clock`.
-    pub fn engine(
-        &self,
-        state: &VerificationState,
-        execution: Execution<'_>,
-    ) -> VerificationEngine {
+    pub fn engine(&self, state: &VerificationState, execution: Execution<'_>) -> VerificationGraph {
         let caller = execution.caller;
         let evidence = TenantEvidence::new(
             state.clone(),
@@ -243,7 +239,7 @@ impl HostedBlocks {
             Some(state) => evidence.with_execution(Arc::clone(state)),
             None => evidence,
         });
-        let binding = Arc::new(ExecutionBinding {
+        let scope = Arc::new(ExecutionBinding {
             state: state.clone(),
             caller: caller.clone(),
             verifier: execution.verifier.clone(),
@@ -252,7 +248,8 @@ impl HostedBlocks {
             execution: execution.execution,
             mode: execution.mode,
             envelopes: execution.envelopes,
-            evidence: Arc::clone(&evidence),
+            code: CodeExecutor::new(Arc::clone(&self.sandbox), Arc::clone(&evidence)),
+            evidence,
             workspaces: Arc::clone(&self.workspaces),
             sandbox: Arc::clone(&self.sandbox),
             model_calls: Arc::clone(&self.model_calls),
@@ -262,35 +259,22 @@ impl HostedBlocks {
             traces: OnceLock::new(),
             pull_request: execution.pull_request,
         });
-        let blocks = Arc::new(Blocks {
-            code: CodeExecutor::new(Arc::clone(&self.sandbox), Arc::clone(&evidence)),
-            binding: Arc::clone(&binding),
-            agent: OnceLock::new(),
-        });
-        let engine = VerificationEngine::new(
-            Arc::clone(&blocks) as Arc<dyn ActionExecutor>,
-            blocks,
-            binding,
-            STEP_CONCURRENCY,
+        Dispatcher::graph(
+            scope,
+            execution.drift,
+            execution.clock,
+            execution.defer_unlanded_traces,
         )
-        .with_drift(execution.drift)
-        .with_evidence(evidence)
-        .with_clock(execution.clock);
-        if execution.defer_unlanded_traces {
-            engine.with_unlanded_traces_deferred()
-        } else {
-            engine
-        }
     }
 }
 
 /// One execution's accepted authority and hosted capacity, from which its
-/// Agent executor, built-in tools, and trace reader are built on first use.
+/// Agent resources, built-in tools, and trace reader are built on first use.
 ///
 /// It is bound to exactly one execution and never shared with another, so
 /// interleaved executions never exchange authority, evidence, publications,
-/// or Python budgets. It owns nothing that owns it: [`Blocks`] holds it, and
-/// the Agent executor holds it as its toolset.
+/// or Python budgets. It owns nothing that owns it: the [`Dispatcher`] holds
+/// it, and so does the Agent executor, as its toolset.
 struct ExecutionBinding {
     /// Server state every Card, evidence, query, tool, and model call uses.
     state: VerificationState,
@@ -305,7 +289,7 @@ struct ExecutionBinding {
     routes: BTreeMap<TaskId, ExecutionRoute>,
     /// The execution state `publish` accepts into; `None` for an engine
     /// bound to no execution.
-    execution: Option<Arc<RunState>>,
+    execution: Option<Arc<HostedRunState>>,
     /// The accepted execution mode, which names its model-call permits.
     mode: ExecutionMode,
     /// The execution's envelope record, on which tools and model calls are
@@ -313,6 +297,8 @@ struct ExecutionBinding {
     envelopes: Envelopes,
     /// The execution's pinned evidence.
     evidence: Arc<TenantEvidence>,
+    /// Runs `code` blocks in the process sandbox over `evidence`.
+    code: CodeExecutor,
     /// The process workspaces.
     workspaces: Arc<Workspaces>,
     /// The process Python sandbox pool.
@@ -337,137 +323,61 @@ struct ExecutionBinding {
 /// admissions all join it: their bytes count as the execution's, and under
 /// critical pressure the execution is cancelled as a whole.
 ///
-/// With `admit_by`, the execution starts only once process pressure admits
-/// new Verification work of `tenant`, waiting no later than `admit_by`; a
-/// queued execution passes the current instant, so it defers at once
-/// rather than reading its inputs into a paused process. Without it the
-/// execution starts unconditionally and its nested owners bound their own
-/// admission waits.
+/// The execution starts unconditionally and its nested owners bound their
+/// own admission waits; [`as_admitted_operation`] waits for pressure first.
+/// `run`'s output is returned untouched.
 ///
 /// Pressure choosing the execution as its victim cancels it through
-/// [`cancellable`], which refuses the running block, so the engine itself
+/// [`vala_verify::cancellable`], which refuses the running block, so the
+/// engine itself
 /// ends the attempt as a capacity refusal.
-///
-/// # Errors
-/// Returns `run`'s error, or [`EngineError::Busy`] when pressure did not
-/// admit the execution by `admit_by`.
-pub async fn as_one_operation<T>(
+pub async fn as_one_operation<F: Future>(
     state: &VerificationState,
     tenant: wyrd_spec::ids::DataTenantId,
-    admit_by: Option<tokio::time::Instant>,
-    run: impl Future<Output = Result<T, vala_verify::blocks::EngineError>>,
-) -> Result<T, vala_verify::blocks::EngineError> {
+    run: F,
+) -> F::Output {
     let victim = Some(tokio_util::sync::CancellationToken::new());
-    let workloads = state.resources.workloads();
-    let operation = match admit_by {
-        None => workloads.begin(Workload::Verification, Some(tenant), victim),
-        Some(deadline) => tokio::time::timeout_at(
-            deadline,
-            workloads.admit(Workload::Verification, Some(tenant), victim),
-        )
-        .await
-        .map_err(|_| {
-            vala_verify::blocks::EngineError::Busy(
-                "process memory pressure pauses new executions".to_owned(),
-            )
-        })?,
-    };
+    let operation = state
+        .resources
+        .workloads()
+        .begin(Workload::Verification, Some(tenant), victim);
     operation.scope(run).await
 }
 
-/// Run one block of the current execution, refused as
-/// [`BlockError::Busy`] once process pressure cancels the execution.
+/// Runs `run` as [`as_one_operation`] does, but only once process pressure
+/// admits new Verification work of `tenant`, waiting no later than
+/// `admit_by`.
 ///
-/// The refusal comes from inside the engine, so the engine settles the
-/// cancelled attempt as a capacity refusal, releasing its recorded
-/// attempt, rather than having the attempt dropped mid-call and later
-/// recovered as an interrupted one. Outside an [`as_one_operation`], or in
-/// an operation pressure may not cancel, `block` runs unwatched.
+/// A queued execution passes the current instant, so it defers at once
+/// rather than reading its inputs into a paused process.
 ///
 /// # Errors
-/// Returns `block`'s error, or [`BlockError::Busy`] once pressure cancels
-/// the execution.
-pub async fn cancellable<T>(
-    block: impl Future<Output = Result<T, BlockError>>,
-) -> Result<T, BlockError> {
-    let Some(victim) = wyrd_runtime::resources::Operation::current_cancellation() else {
-        return block.await;
-    };
-    tokio::select! {
-        biased;
-        () = victim.cancelled() => Err(BlockError::Busy {
-            reason: "process memory pressure cancelled the execution".to_owned(),
-        }),
-        ran = block => ran,
-    }
+/// Returns [`EngineError::Busy`](vala_verify_eval::EngineError::Busy)
+/// when pressure did not admit the execution by `admit_by`.
+pub async fn as_admitted_operation<F: Future>(
+    state: &VerificationState,
+    tenant: wyrd_spec::ids::DataTenantId,
+    admit_by: Instant,
+    run: F,
+) -> Result<F::Output, vala_verify_eval::EngineError> {
+    let victim = Some(tokio_util::sync::CancellationToken::new());
+    let operation = tokio::time::timeout_at(
+        admit_by,
+        state
+            .resources
+            .workloads()
+            .admit(Workload::Verification, Some(tenant), victim),
+    )
+    .await
+    .map_err(|_| {
+        vala_verify_eval::EngineError::Busy(
+            "process memory pressure pauses new executions".to_owned(),
+        )
+    })?;
+    Ok(operation.scope(run).await)
 }
 
 impl ExecutionBinding {
-    /// Extract the execution's accepted PR source as its caller's tenant;
-    /// see [`GithubConnections::extract_pull_request`].
-    ///
-    /// # Errors
-    /// Returns [`BlockError::Terminal`] before any acquisition when the
-    /// execution was not admitted from a pull request, and the extraction's
-    /// errors.
-    async fn pull_request(&self) -> Result<ActionOutput, BlockError> {
-        let source = self.pull_request.as_ref().ok_or_else(|| BlockError::Terminal {
-            reason: "the pull_request extractor reads only a queued pull request execution's accepted source".to_owned(),
-        })?;
-        let extraction = wyrd_server_github::GithubExtraction::new(self.state.github_connections())
-            .extract_pull_request(self.caller.data_tenant_id, source)
-            .await?;
-        Ok(ActionOutput {
-            output: serde_json::to_value(extraction)
-                .map_err(|error| BlockError::Terminal {
-                    reason: format!("extraction output does not serialize: {error}"),
-                })?
-                .into(),
-            provenance: Some(CallProvenance::Extract {
-                version: PULL_REQUEST_EXTRACT_VERSION.to_owned(),
-            }),
-        })
-    }
-
-    /// The Agent executor of `binding`'s execution, resolving Agent and
-    /// Prompt Cards as its caller and calling models through the gateway on
-    /// the process model-call permits, with `binding` as its toolset.
-    fn agent(binding: &Arc<Self>) -> AgentExecutor {
-        let registry = Arc::new(TenantRegistry::new(
-            binding.state.clone(),
-            Some(binding.caller.clone()),
-            binding.verifier.clone(),
-        ));
-        let executor = AgentExecutor::new(
-            Arc::default(),
-            Arc::clone(&registry) as Arc<dyn AgentCardResolver>,
-            registry as Arc<dyn PromptCardResolver>,
-        )
-        .with_evidence(Arc::clone(&binding.evidence) as Arc<dyn EvidenceReader>)
-        .with_toolset(Arc::clone(binding) as Arc<dyn AgentToolset>)
-        .with_wyrd_gateway(Arc::new(
-            ServerWyrdGatewayCaller::new(binding.state.clone(), binding.caller.clone())
-                .attributed(Some(binding.subject.clone()))
-                .admitted(binding.mode.as_str(), Arc::clone(&binding.model_calls))
-                .timed(binding.envelopes.clone()),
-        ))
-        .with_route_overrides(binding.routes.clone())
-        .with_prepared_schemas(Arc::clone(&binding.schemas))
-        .with_journal(Arc::new(HostedJournal::new(
-            binding.caller.data_tenant_id,
-            binding.execution.as_ref().map(|run| run.execution_id()),
-        )));
-        if let Some(run) = &binding.execution {
-            executor.with_session(
-                Arc::new(HostedSessionStore::for_run_state(Arc::clone(run)))
-                    as Arc<dyn skald_agent::SessionMemory>,
-                format!("{}:{}", binding.caller.data_tenant_id, run.execution_id()),
-            )
-        } else {
-            executor
-        }
-    }
-
     /// The execution's built-in tools, built on first use.
     fn tools(&self) -> &HostedTools {
         self.tools.get_or_init(|| {
@@ -528,75 +438,98 @@ impl TraceSource for ExecutionBinding {
     }
 }
 
-/// One execution's block executors, routed by block kind.
-struct Blocks {
-    /// The execution's binding; runs `extract` actions over its evidence.
-    binding: Arc<ExecutionBinding>,
-    /// Runs `code` actions and checks in the sandbox.
-    code: CodeExecutor,
-    /// Runs `agent` actions and checks; built on the first one.
-    agent: OnceLock<AgentExecutor>,
-}
+impl ExecutionScope for ExecutionBinding {
+    type PullRequest = PullRequestSource;
 
-impl Blocks {
-    /// The execution's Agent executor, built once on first use.
-    fn agent(&self) -> &AgentExecutor {
-        self.agent
-            .get_or_init(|| ExecutionBinding::agent(&self.binding))
+    /// The execution's [`TenantEvidence`].
+    fn evidence(&self) -> Arc<dyn EvidenceReader> {
+        Arc::clone(&self.evidence) as Arc<dyn EvidenceReader>
     }
-}
 
-#[async_trait]
-impl ActionExecutor for Blocks {
-    /// Route `call` to the executor of its action kind, refused once
-    /// pressure cancels the execution; see [`cancellable`].
-    ///
-    /// # Errors
-    /// Returns the routed executor's [`BlockError`], or
-    /// [`BlockError::Busy`] once pressure cancels the execution.
-    async fn execute(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
-        cancellable(self.action(call)).await
+    /// The process's shared schema preparation.
+    fn schemas(&self) -> &Arc<PreparedSchemas> {
+        &self.schemas
     }
-}
 
-impl Blocks {
-    /// Route action `call` to the executor of its kind.
-    ///
-    /// # Errors
-    /// Returns the routed executor's [`BlockError`].
-    async fn action(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
-        match call.block {
-            Action::Extract {
-                extractor: Some(_), ..
-            } => self.binding.pull_request().await,
-            Action::Extract { .. } => self.binding.evidence.execute(call).await,
-            Action::Agent(_) => ActionExecutor::execute(self.agent(), call).await,
-            Action::Code(_) => ActionExecutor::execute(&self.code, call).await,
-            Action::Approval { .. } => Err(BlockError::Terminal {
-                reason: "an approval is decided by a person, never executed".to_owned(),
-            }),
+    /// Resolve Agent and Prompt Cards as the execution's caller and call
+    /// models through the gateway on the process model-call permits, with
+    /// the binding itself as the toolset.
+    fn agent(self: &Arc<Self>) -> AgentResources {
+        let registry = Arc::new(TenantRegistry::new(
+            self.state.clone(),
+            Some(self.caller.clone()),
+            self.verifier.clone(),
+        ));
+        let tenant = self.caller.data_tenant_id;
+        AgentResources {
+            agents: Arc::clone(&registry) as Arc<dyn AgentCardResolver>,
+            prompts: registry,
+            evidence: Arc::clone(&self.evidence) as Arc<dyn EvidenceMedia>,
+            toolset: Arc::clone(self) as Arc<dyn AgentToolset>,
+            gateway: Arc::new(
+                ServerWyrdGatewayCaller::new(self.state.clone(), self.caller.clone())
+                    .attributed(Some(self.subject.clone()))
+                    .admitted(self.mode.as_str(), Arc::clone(&self.model_calls))
+                    .timed(self.envelopes.clone()),
+            ),
+            routes: self.routes.clone(),
+            journal: Arc::new(HostedJournal::new(
+                tenant,
+                self.execution.as_ref().map(|run| run.execution_id()),
+            )),
+            session: self.execution.as_ref().map(HostedRunState::agent_session),
         }
     }
-}
 
-#[async_trait]
-impl CheckExecutor for Blocks {
-    /// Route a `code` check to the sandbox and every other executor-run
-    /// check (`agent`) to the Agent executor; the engine itself judges
-    /// `assert`, `trace`, and `drift`; refused once pressure cancels the
-    /// execution, see [`cancellable`].
+    /// The accepted PR source of a queued pull request execution.
+    fn pull_request(&self) -> Option<&PullRequestSource> {
+        self.pull_request.as_ref()
+    }
+
+    /// Extract `source` as the caller's tenant; see
+    /// [`GithubExtraction::extract_pull_request`].
     ///
     /// # Errors
-    /// Returns the routed executor's [`BlockError`], or
-    /// [`BlockError::Busy`] once pressure cancels the execution.
-    async fn execute(&self, call: BlockCall<'_, Check>) -> Result<CheckOutput, BlockError> {
-        cancellable(async {
-            match call.block {
-                Check::Code(_) => CheckExecutor::execute(&self.code, call).await,
-                _ => CheckExecutor::execute(self.agent(), call).await,
-            }
+    /// Returns the extraction's errors, and [`BlockError::Terminal`] for an
+    /// output that does not serialize.
+    async fn extract_pull_request(
+        &self,
+        source: &PullRequestSource,
+    ) -> Result<ActionOutput, BlockError> {
+        let extraction = GithubExtraction::new(self.state.github_connections())
+            .extract_pull_request(self.caller.data_tenant_id, source)
+            .await?;
+        Ok(ActionOutput {
+            output: serde_json::to_value(extraction)
+                .map_err(|error| BlockError::Terminal {
+                    reason: format!("extraction output does not serialize: {error}"),
+                })?
+                .into(),
+            provenance: Some(CallProvenance::Extract {
+                version: PULL_REQUEST_EXTRACT_VERSION.to_owned(),
+            }),
         })
-        .await
+    }
+
+    /// Extract through [`TenantEvidence::extract`].
+    ///
+    /// # Errors
+    /// Returns [`TenantEvidence::extract`]'s errors.
+    async fn extract(&self, evidence: &InputDeclaration) -> Result<ActionOutput, BlockError> {
+        self.evidence.extract(evidence).await
+    }
+
+    /// Run in the process sandbox; see [`CodeExecutor::run`].
+    ///
+    /// # Errors
+    /// Returns [`CodeExecutor::run`]'s errors.
+    async fn run_code(
+        &self,
+        call: &CodeCall,
+        inputs: &BTreeMap<String, CallInput>,
+        deadline: Instant,
+    ) -> Result<(Value, CallProvenance), BlockError> {
+        self.code.run(call, inputs, deadline).await
     }
 }
 
@@ -604,7 +537,11 @@ impl CheckExecutor for Blocks {
 mod tests {
     //! Proof that hosted executor time is Verifier time, not overhead.
 
+    use std::num::NonZeroUsize;
     use std::time::Duration;
+
+    use vala_verify_eval::{ActionExecutor, BlockCall, CheckExecutor, CheckOutput};
+    use wyrd_spec::card::verifier::{Action, Check};
 
     use super::*;
     use crate::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
@@ -657,11 +594,11 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
         let telemetry = ExecutionTelemetry::start(ExecutionMode::Direct, None);
         let blocks = Arc::new(Slow(Duration::from_millis(200)));
-        let engine = VerificationEngine::new(
+        let engine = VerificationGraph::new(
             Arc::clone(&blocks) as Arc<dyn ActionExecutor>,
             blocks,
-            Arc::new(vala_verify::InMemoryTraceSource::new()),
-            STEP_CONCURRENCY,
+            Arc::new(vala_verify_eval::InMemoryTraceSource::new()),
+            NonZeroUsize::new(4).expect("4 is non-zero"),
         )
         .with_clock(telemetry.clock());
         let spec: wyrd_spec::card::verifier::VerifierSpec = serde_json::from_value(serde_json::json!({
@@ -722,11 +659,11 @@ mod tests {
         let before = timing::snapshot();
         let telemetry = ExecutionTelemetry::start(ExecutionMode::Direct, None);
         let blocks = Arc::new(Slow(Duration::from_millis(50)));
-        let engine = VerificationEngine::new(
+        let engine = VerificationGraph::new(
             Arc::clone(&blocks) as Arc<dyn ActionExecutor>,
             blocks,
-            Arc::new(vala_verify::InMemoryTraceSource::new()),
-            STEP_CONCURRENCY,
+            Arc::new(vala_verify_eval::InMemoryTraceSource::new()),
+            NonZeroUsize::new(4).expect("4 is non-zero"),
         )
         .with_clock(telemetry.clock());
         let action = serde_json::json!({"kind": "code", "entrypoint": "run", "source": {"inline": "def run(): pass"}, "inputs": {}});
@@ -816,14 +753,17 @@ mod pg_tests {
     //! selected JSON without disposable copies, and keeps one owner of a
     //! successful step's output.
 
+    use std::num::NonZeroUsize;
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Duration;
 
     use serde_json::{Value, json};
     use sha2::Digest as _;
-    use vala_verify::InMemoryTraceSource;
-    use wyrd_spec::card::verifier::VerifierSpec;
+    use vala_verify_eval::{
+        ActionExecutor, BlockCall, CheckExecutor, CheckOutput, InMemoryTraceSource,
+    };
+    use wyrd_spec::card::verifier::{Action, Check, VerifierSpec};
     use wyrd_spec::ids::SlotName;
     use wyrd_spec::verification::VerificationVerdict;
     use wyrd_spec::verification::execution::{
@@ -967,7 +907,7 @@ mod pg_tests {
                         routes: &routes,
                         subject: GatewayCallContext::default(),
                         defer_unlanded_traces: false,
-                        drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
+                        drift: DriftChecks::default(),
                         clock: BlockClock::default(),
                         envelopes: Envelopes::default(),
                         execution: None,
@@ -1000,11 +940,11 @@ mod pg_tests {
             let output = payload(bytes);
             let action = Arc::new(Prebuilt(Mutex::new(Some(output.clone()))));
             let (outcome, allocated) = CountingAllocator::measure(|| {
-                let engine = VerificationEngine::new(
+                let engine = VerificationGraph::new(
                     Arc::clone(&action) as Arc<dyn ActionExecutor>,
                     action,
                     Arc::new(InMemoryTraceSource::new()),
-                    STEP_CONCURRENCY,
+                    NonZeroUsize::new(4).expect("4 is non-zero"),
                 )
                 .with_evidence(Arc::new(TenantEvidence::new(
                     state.clone(),

@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use skald_spec::MediaFormat;
 use skald_tool::ToolError;
-use vala_verify::blocks::{BlockError, CallInput, CallValue, EvidenceReferences, tool_error};
+use vala_verify_eval::{BlockError, CallInput, CallValue, EvidenceReferences};
 use wyrd_extract::{EXTRACT_VERSION, ExtractError, Extraction, Units, lines, zip_guard};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, ProcessResources};
 use wyrd_spec::auth::Sha256Hex;
@@ -3419,7 +3419,7 @@ fn download_stage_failed(error: std::io::Error) -> ToolError {
 /// A tool call the model can repair: Validation naming the violated `rule`,
 /// the argument `field`, its `value`, and what was `expected`.
 fn invalid(rule: &str, field: &str, value: &str, message: String, expected: &str) -> ToolError {
-    tool_error(&WyrdError::Validation {
+    vala_verify_agent::tool_error(&WyrdError::Validation {
         message,
         details: json!({"rule": rule, "field": field, "value": value, "expected": expected}),
     })

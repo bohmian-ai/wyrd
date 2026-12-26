@@ -13,7 +13,7 @@
 //! stored as a verification File by the storage owner's validated
 //! server-side put, its inventory fact recorded in the background, and only
 //! then named by a manifest accepted into the
-//! execution's [`RunState`] with each file's completed descriptor, charged
+//! execution's [`HostedRunState`] with each file's completed descriptor, charged
 //! to the execution's cumulative publication budget, so a publication is
 //! never visible with partial content, a writer that lost the state accepts
 //! nothing, and readers locate its bytes without rediscovery. Every refusal is a [`ToolError`]
@@ -26,10 +26,8 @@ use skald_tool::ToolError;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::storage::StoredObjectRef;
-use wyrd_spec::verification::PublicationName;
 use wyrd_spec::verification::execution::{
-    Producer, Publication, PublicationContent, PublicationFile, PublicationKind,
-    PublicationManifest,
+    Publication, PublicationContent, PublicationFile, PublicationKind, PublicationManifest,
 };
 use wyrd_storage::service::{StorageCaller, put_file};
 use wyrd_storage::tenant_path;
@@ -39,25 +37,15 @@ use super::tools::invocation;
 use super::workspace::{Frozen, Workspace};
 use crate::control::service::VerificationControl;
 use crate::domain_state::VerificationState;
-use crate::state::{
-    PublicationAcceptance, PublicationBudget, PublicationCall, PublicationLimit, RunState,
+use crate::state::HostedRunState;
+use vala_verify::{
+    PublicationAcceptance, PublicationBudget, PublicationCall, PublicationLimit, PublishCall,
 };
-use vala_verify::blocks::tool_error;
+use vala_verify_agent::tool_error;
 use wyrd_server_auth::Caller;
 
 /// Audit operation of a `/work` publication's File decision.
 const FILES: &str = "verification.publication.files";
-
-/// One call asking to publish, as its producer attempt makes it.
-#[derive(Debug, Clone)]
-pub struct PublishCall {
-    /// The call's identity, stable across its replays.
-    pub id: String,
-    /// The invocation attempt publishing.
-    pub producer: Producer,
-    /// The logical name to publish under.
-    pub name: PublicationName,
-}
 
 /// The publication backend of one running execution.
 pub struct Publications<'a> {
@@ -66,7 +54,7 @@ pub struct Publications<'a> {
     /// The execution's accepted authority Files are completed as.
     caller: &'a Caller,
     /// The execution state every publication is accepted into.
-    run: &'a RunState,
+    run: &'a HostedRunState,
     /// The Deployment limits in force.
     limits: HostedLimits,
 }
@@ -78,7 +66,7 @@ impl<'a> Publications<'a> {
     pub const fn new(
         state: &'a VerificationState,
         caller: &'a Caller,
-        run: &'a RunState,
+        run: &'a HostedRunState,
         limits: HostedLimits,
     ) -> Self {
         Self {
@@ -94,6 +82,10 @@ impl<'a> Publications<'a> {
     /// # Errors
     /// Returns a `publication_size` refusal for a value whose serialization
     /// exceeds the tool result limit, and [`Self::accept`]'s refusals.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime when the change must start the
+    /// background flush.
     pub fn json(&self, call: &PublishCall, value: Value) -> Result<PublicationKind, ToolError> {
         // ponytail: JSON publications share the tool result bound, since an
         // Agent supplies them as tool arguments; larger JSON publishes as a file.
@@ -134,6 +126,10 @@ impl<'a> Publications<'a> {
     /// [`Workspace::freeze`]'s refusals, a `publication_size` refusal for a
     /// file over the file limit, an invocation failure when a File cannot
     /// complete, and [`Self::accept`]'s refusals.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime, which the freeze and the background
+    /// flush need.
     pub async fn path(
         &self,
         call: &PublishCall,
@@ -274,9 +270,14 @@ impl<'a> Publications<'a> {
     ///
     /// # Errors
     /// Returns a `publication_name` refusal when another call already holds
-    /// the name in this attempt, a `publication_count` or `publication_bytes`
+    /// the name in this attempt or this call was accepted with other File
+    /// `objects`, a `publication_count` or `publication_bytes`
     /// refusal when the execution's budget cannot hold it, and an invocation
     /// failure when the writer lost the state, its lease, or its deadline.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime when the change must start the
+    /// background flush.
     fn accept(
         &self,
         call: &PublishCall,
@@ -358,7 +359,7 @@ fn answer(call: &PublishCall, held: PublicationAcceptance) -> Result<Publication
         PublicationAcceptance::Conflict => Err(tool_error(&WyrdError::Validation {
             message: format!(
                 "the name {} is already published in this attempt, or this call already \
-                 published another name or value; publish under another name in a new call",
+                 published another name, value, or File; publish under another name in a new call",
                 call.name.as_str()
             ),
             details: serde_json::json!({

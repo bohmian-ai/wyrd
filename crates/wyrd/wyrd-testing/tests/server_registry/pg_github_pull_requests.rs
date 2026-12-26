@@ -90,7 +90,7 @@ impl Deployment {
     ///
     /// # Panics
     /// Panics when a step fails.
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         Self::start_with(false).await
     }
 
@@ -471,7 +471,7 @@ impl Deployment {
     /// # Panics
     /// Panics when the PR does not exist on GitHub; the task panics when
     /// the request cannot be sent.
-    fn spawn_send(
+    pub(crate) fn spawn_send(
         &self,
         number: u64,
         action: &str,
@@ -541,7 +541,7 @@ impl Deployment {
     ///
     /// # Panics
     /// Panics when the claim fails.
-    async fn claim(
+    pub(crate) async fn claim(
         &self,
         limit: u32,
     ) -> Vec<wyrd_sql::queries::verifier_executions::ClaimedExecution> {
@@ -638,7 +638,7 @@ pub(super) async fn install(
 }
 
 /// The status, code and head of `rows`.
-fn summary(rows: &[Row]) -> Vec<(&str, Option<&str>, &str)> {
+pub(crate) fn summary(rows: &[Row]) -> Vec<(&str, Option<&str>, &str)> {
     rows.iter()
         .map(|row| (row.status.as_str(), row.code.as_deref(), row.head.as_str()))
         .collect()
@@ -1369,58 +1369,6 @@ impl Deployment {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
-}
-
-/// When the declaring principal can no longer act, an open PR settles one
-/// errored execution per binding with the refusal, runs nothing, and is
-/// still answered: no work is owed.
-///
-/// # Panics
-/// Panics when the delivery is refused or work becomes runnable.
-#[tokio::test(flavor = "multi_thread")]
-async fn revoked_accountable_principal_settles_a_durable_refusal() {
-    let deployment = Deployment::start().await;
-    let pool = deployment
-        .server
-        .pg_fixture()
-        .superuser_pool()
-        .expect("superuser pool opens");
-    sqlx::query(
-        "UPDATE wyrd.auth_users SET status = 'suspended'
-          WHERE id = (SELECT o.sub_principal_id FROM wyrd.cards c
-                        JOIN wyrd.card_declaration_operations o
-                          ON o.operation_id = c.selection_occurrence
-                       WHERE c.kind = 'Repository' AND c.name = 'policy')",
-    )
-    .execute(&pool)
-    .await
-    .expect("the editor is suspended");
-    deployment
-        .mock
-        .set_pull_request(REPOSITORY, 3, PullRequest::open(REPOSITORY, "b1", "a1"));
-
-    assert_eq!(deployment.send(3, "opened").await.0, StatusCode::ACCEPTED);
-    let rows = deployment.rows(3).await;
-    assert_eq!(rows.len(), 2);
-    assert!(
-        rows.iter().all(|row| row.status == "errored"
-            && row.code.as_deref() == Some("WYRD_AUTH_401_CREDENTIAL_REVOKED")),
-        "{rows:?}"
-    );
-    let queue = VerifierExecutionQueue::default();
-    let mut conn = deployment
-        .server
-        .tenant_conn_for(deployment.server.data_tenant_id())
-        .await
-        .expect("tenant connection opens");
-    assert!(
-        queue
-            .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
-            .await
-            .expect("claim runs")
-            .is_empty(),
-        "a refusal is not runnable work"
-    );
 }
 
 /// An exhausted ingress `reject` budget settles an open PR's bindings as
@@ -2947,18 +2895,18 @@ impl Deployment {
 }
 
 /// The execution ids of `rows`.
-fn ids(rows: &[Row]) -> Vec<Uuid> {
+pub(crate) fn ids(rows: &[Row]) -> Vec<Uuid> {
     rows.iter().map(|row| row.execution_id).collect()
 }
 
 /// `ids` in ascending order, as [`Deployment::reviews`] lists members.
-fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+pub(crate) fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
     ids.sort_unstable();
     ids
 }
 
 /// The execution ids a review response accepted.
-fn accepted(response: &GithubPullRequestReviewResponse) -> Vec<Uuid> {
+pub(crate) fn accepted(response: &GithubPullRequestReviewResponse) -> Vec<Uuid> {
     response
         .executions
         .iter()

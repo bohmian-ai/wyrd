@@ -28,7 +28,7 @@ url = { workspace = true }
 utoipa = { workspace = true }
 utoipa-axum = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
-vala-verify = { workspace = true }
+vala-verify-eval = { workspace = true }
 wyrd-auth = { workspace = true }
 wyrd-auth-oidc = { workspace = true }
 wyrd-crypt = { workspace = true }

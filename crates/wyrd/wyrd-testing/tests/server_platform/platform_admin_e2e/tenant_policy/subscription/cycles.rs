@@ -98,7 +98,7 @@ async fn operator_sql(
 }
 
 /// Moves every cycle of the workspace, with any shortfall notice and unpaid
-/// renewal on it, `by` into the past.
+/// renewal on it, and the instant of every quote `by` into the past.
 ///
 /// # Panics
 /// Panics when the cycles cannot be rewritten.
@@ -123,6 +123,26 @@ pub(super) async fn age(srv: &WyrdTestServer, by: TimeDelta) {
         .bind(by.num_microseconds().expect("a short interval")),
     )
     .await;
+    // Nothing may rewrite a reserved quote, so only this transaction, which
+    // moves its clock, runs without the trigger that refuses it.
+    let pool = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    let mut tx = pool.begin().await.expect("transaction opens");
+    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers pause");
+    sqlx::query(
+        "UPDATE wyrd.subscription_operations
+            SET quote = jsonb_set(quote, '{quoted_at}', to_jsonb(
+                    (quote->>'quoted_at')::timestamptz - $2::bigint * interval '1 microsecond'))
+          WHERE data_tenant_id = $1 AND quote IS NOT NULL",
+    )
+    .bind(srv.data_tenant_id().as_uuid())
+    .bind(by.num_microseconds().expect("a short interval"))
+    .execute(&mut *tx)
+    .await
+    .expect("quotes move");
+    tx.commit().await.expect("commits");
 }
 
 /// Records `deliveries` of `bytes` each accepted at `at` with the billing meter,
@@ -535,6 +555,54 @@ async fn end_period(srv: &WyrdTestServer) {
     .await;
     // Past the length, so no moved period starts where another still does.
     age(srv, length + TimeDelta::hours(1)).await;
+}
+
+/// An upgrade quoted exactly halfway and paid fourteen minutes later still costs
+/// $17 and adds 37.5 GiB, and both count from the quote: 2 GiB accepted while the
+/// checkout was open come out of the new allowance the price already paid for,
+/// while the $5 of excess from before the quote stays.
+///
+/// # Panics
+/// Panics when the price, the grant and the moment it applies disagree.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delayed_payment_buys_exactly_the_time_it_was_quoted_for() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let admin = user(&srv, "delay-admin", &["admin"]).await;
+    let bought = subscribe(&srv, &simulator, &admin, "individual").await;
+    let term = bought.term.expect("the paid term");
+    let half = (term.ends_at - term.starts_at) / 2;
+    let quoted_at = Utc::now().trunc_subsecs(6);
+    age(&srv, term.starts_at + half - quoted_at).await;
+    let mut request = quote(&status(&srv, &admin).await, "team");
+    request["quoted_at"] = json!(quoted_at);
+    let operation = started(start(&srv, &admin, &request).await);
+
+    let open = TimeDelta::minutes(14);
+    age(&srv, open).await;
+    let quoted_at = quoted_at - open;
+    accept(&srv, quoted_at - TimeDelta::days(1), 1, 30 * GIB).await;
+    accept(&srv, quoted_at + open / 2, 1, 2 * GIB).await;
+    simulator.set_now(Utc::now().trunc_subsecs(6));
+    pay(&srv, &simulator, operation).await;
+
+    let charges = simulator.charges();
+    assert_eq!(charges.last().expect("paid").amount, "17");
+    let seen = reconciled(&srv, &admin, |seen| accepted(seen, 32 * GIB)).await;
+    let term = seen.term.expect("the term");
+    assert_eq!(term.included_bytes, 25 * GIB + 75 * GIB / 2);
+    let usage = term.usage.expect("measured");
+    assert_eq!(billed(&usage.excess_amount), "5");
+    assert!(about(usage.remaining_bytes, 71 * GIB / 2), "{usage:?}");
+    let applied: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT (segments->-1->>'effective_at')::timestamptz FROM wyrd.subscription_cycles
+          WHERE data_tenant_id = $1 ORDER BY starts_at DESC LIMIT 1",
+    )
+    .bind(srv.data_tenant_id().as_uuid())
+    .fetch_one(&srv.pg_fixture().superuser_pool().expect("superuser pool"))
+    .await
+    .expect("the terms read");
+    assert_eq!(applied, quoted_at);
 }
 
 /// An upgrade's price holds only as long as its quote. Left unpaid past that, it

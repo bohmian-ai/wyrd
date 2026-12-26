@@ -51,9 +51,9 @@ use wyrd_spec::subscription::{
     AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityPortal,
     AuthorityPortalRequest, AuthorityReceipt, AuthorityRequest, BillingPortalResponse,
     BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse, CycleCorrection,
-    CycleDelinquency, CycleUsage, DelinquencyStage, NOTICE_SIGNATURE_HEADER, PendingSubscription,
-    SubscriptionCatalog, SubscriptionChange, SubscriptionCheckout, SubscriptionNotice,
-    SubscriptionPlan, SubscriptionStatus,
+    CycleDelinquency, CycleUsage, DelinquencyStage, IssuedLine, NOTICE_SIGNATURE_HEADER,
+    PendingSubscription, SubscriptionCatalog, SubscriptionChange, SubscriptionCheckout,
+    SubscriptionNotice, SubscriptionPlan, SubscriptionStatus,
 };
 use wyrd_sql::queries::auth::contacts::billing_contacts;
 use wyrd_sql::queries::subscriptions::{
@@ -748,7 +748,7 @@ impl Subscriptions {
                 let document = AuthorityInvoice {
                     tenant_id: tenant,
                     currency: invoice.currency.clone(),
-                    lines: invoice.lines.clone(),
+                    lines: invoice.lines.iter().map(IssuedLine::view).collect(),
                     subtotal: invoice.subtotal.clone(),
                 };
                 let path = format!("/v1/invoices/{id}");
@@ -931,7 +931,7 @@ async fn read_subscription(
         quoted_at: row.read_at,
         offers: cycles::offers(catalog, &row)?,
         term: cycles::term(&row)?,
-        invoice: invoiced.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.0.clone())),
+        invoice: invoiced.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.view())),
         credits: invoiced
             .iter()
             .flat_map(|cycle| cycle.credits.iter().map(|c| c.credit.clone()))

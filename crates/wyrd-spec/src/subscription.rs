@@ -282,7 +282,8 @@ pub struct SubscriptionStatus {
 pub enum SubscriptionChange {
     /// The first paid cycle: full price and full allowance from payment.
     Start,
-    /// A dearer plan for the rest of the cycle, from payment.
+    /// A dearer plan for the rest of the cycle, counted from its quote once it is
+    /// paid.
     Upgrade,
     /// A cheaper paid plan from the end of the cycle.
     Downgrade,
@@ -528,6 +529,101 @@ pub struct CycleUndercharge {
     pub noticed_at: DateTime<Utc>,
 }
 
+/// An invoice as its cycle stores it; [`Self::view`] is what administrators see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuedInvoice {
+    /// [`CycleInvoice::invoice_id`].
+    pub invoice_id: Uuid,
+    /// [`CycleInvoice::issued_at`].
+    pub issued_at: DateTime<Utc>,
+    /// [`CycleInvoice::currency`].
+    pub currency: CurrencyCode,
+    /// [`CycleInvoice::lines`].
+    pub lines: Vec<IssuedLine>,
+    /// [`CycleInvoice::subtotal`].
+    pub subtotal: Decimal,
+    /// [`CycleInvoice::excess_withheld`].
+    pub excess_withheld: bool,
+    /// [`CycleInvoice::receipt`].
+    pub receipt: Option<BillingReceipt>,
+}
+
+impl IssuedInvoice {
+    /// The invoice as administrators see it.
+    #[must_use]
+    pub fn view(&self) -> CycleInvoice {
+        CycleInvoice {
+            invoice_id: self.invoice_id,
+            issued_at: self.issued_at,
+            currency: self.currency.clone(),
+            lines: self.lines.iter().map(IssuedLine::view).collect(),
+            subtotal: self.subtotal.clone(),
+            excess_withheld: self.excess_withheld,
+            receipt: self.receipt.clone(),
+        }
+    }
+}
+
+/// What identifies one charge, however often it is measured again and whatever
+/// plans are called or cost later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssuedCharge {
+    /// The new cycle's monthly price.
+    Renewal,
+    /// The closed cycle's excess at this rate.
+    Excess(ByteRate),
+    /// A shortfall of the invoice before.
+    PriorPeriod,
+}
+
+impl IssuedCharge {
+    /// The kind administrators see.
+    #[must_use]
+    pub const fn kind(&self) -> InvoiceLineKind {
+        match self {
+            Self::Renewal => InvoiceLineKind::Renewal,
+            Self::Excess(_) => InvoiceLineKind::Excess,
+            Self::PriorPeriod => InvoiceLineKind::PriorPeriod,
+        }
+    }
+}
+
+/// One invoice line as its cycle stores it; [`Self::view`] is what
+/// administrators see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuedLine {
+    /// What it charges for, from which [`InvoiceLine::kind`] follows.
+    pub charge: IssuedCharge,
+    /// [`InvoiceLine::from`].
+    pub from: DateTime<Utc>,
+    /// [`InvoiceLine::to`].
+    pub to: DateTime<Utc>,
+    /// [`InvoiceLine::plans`].
+    pub plans: Vec<String>,
+    /// [`InvoiceLine::bytes`].
+    pub bytes: Option<u64>,
+    /// [`InvoiceLine::amount`].
+    pub amount: Decimal,
+}
+
+impl IssuedLine {
+    /// The line as administrators see it.
+    #[must_use]
+    pub fn view(&self) -> InvoiceLine {
+        InvoiceLine {
+            kind: self.charge.kind(),
+            from: self.from,
+            to: self.to,
+            plans: self.plans.clone(),
+            bytes: self.bytes,
+            amount: self.amount.clone(),
+        }
+    }
+}
+
 /// A credit as its cycle stores it: with the one invoice line it reduces, so
 /// that no later credit returns the same charge again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,10 +651,7 @@ pub struct CycleShortfall {
 #[serde(deny_unknown_fields)]
 pub struct ShortCharge {
     /// What it is for.
-    pub kind: InvoiceLineKind,
-    /// The rate of excess, which with `kind` identifies the charge; absent on
-    /// any other.
-    pub rate: Option<ByteRate>,
+    pub charge: IssuedCharge,
     /// Amount left out, before tax.
     pub amount: Decimal,
 }
@@ -876,7 +969,8 @@ pub struct AuthorityOperation {
 pub enum AuthorityOutcome {
     /// Not paid yet.
     Pending,
-    /// Paid; the term starts at `confirmed_at`.
+    /// Paid; a first term starts at `confirmed_at`, and an upgrade at the quote
+    /// it was priced for.
     Confirmed {
         /// When payment succeeded.
         confirmed_at: DateTime<Utc>,

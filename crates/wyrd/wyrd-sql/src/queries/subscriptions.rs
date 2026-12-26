@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sqlx::types::Json;
 use sqlx::{Error, FromRow};
@@ -21,8 +21,8 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::ids::SubscriptionOperationId;
 use wyrd_spec::subscription::{
-    BillingReceipt, CycleCorrection, CycleDelinquency, CycleInvoice, CycleSegment, CycleShortfall,
-    CycleUsage, DelinquencyEnd, DelinquencyStage, ScheduledChange, SubscriptionChange,
+    BillingReceipt, CycleCorrection, CycleDelinquency, CycleSegment, CycleShortfall, CycleUsage,
+    DelinquencyEnd, DelinquencyStage, IssuedInvoice, ScheduledChange, SubscriptionChange,
     SubscriptionPlan, SubscriptionQuote,
 };
 use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
@@ -112,7 +112,7 @@ pub struct SubscriptionCycleRow {
     /// The change that applies at `ends_at`.
     pub scheduled: Option<Json<ScheduledChange>>,
     /// The invoice that closed the cycle.
-    pub invoice: Option<Json<CycleInvoice>>,
+    pub invoice: Option<Json<IssuedInvoice>>,
     /// Credits of that invoice.
     pub credits: Json<Vec<CycleCorrection>>,
     /// A shortfall the next invoice adds.
@@ -503,9 +503,10 @@ pub struct Payment {
 /// Grants the terms `operation_id` pinned in the caller's operator transaction.
 ///
 /// A first plan starts a full cycle at the payment, ending any free one there.
-/// An upgrade adds its pinned grant to the cycle it was paid in, from the
-/// payment on; learned of only after a renewal, it also raises the renewed
-/// cycle to the paid plan. The plan's default limits, a new policy revision and
+/// An upgrade adds its pinned grant to the cycle it was quoted in, from the
+/// quote on: the one instant its price and grant were both prorated from,
+/// however much later it was paid. Learned of only after a renewal, it also
+/// raises the renewed cycle to the paid plan. The plan's default limits, a new policy revision and
 /// the settled operation commit together. A first plan paid for after an unpaid
 /// workspace went to operator review is recorded as paid, but the review stands
 /// and keeps the workspace shut. Operator overrides and the workspace's own
@@ -582,16 +583,13 @@ pub async fn confirm(
         let cycle = open(conn, tenant, at, at, &segment).await?;
         (cycle.starts_at, cycle.ends_at)
     } else {
-        // The authority refuses a payment after the cycle; one it took
-        // anyway still buys what was paid for, in the cycle it was paid in.
-        let Some(cycle) = cycle_at(conn, tenant, payment.confirmed_at).await? else {
+        // The authority refuses a payment after the quote expired; one it took
+        // anyway still buys what was paid for, in the cycle it was priced in.
+        let at = quote.quoted_at;
+        segment.effective_at = at;
+        let Some(cycle) = cycle_at(conn, tenant, at).await? else {
             return Err(Error::RowNotFound);
         };
-        segment.effective_at = segment
-            .effective_at
-            .min(cycle.ends_at)
-            .max(cycle.latest()?.effective_at);
-        let at = segment.effective_at;
         let later = cycles(conn, tenant, cycle.ends_at).await?;
         let mut segments = cycle.segments.0;
         segments.push(segment);
@@ -605,7 +603,7 @@ pub async fn confirm(
             }
             save_segments(conn, tenant, renewed.starts_at, &segments).await?;
         }
-        (at, cycle.ends_at.max(at + TimeDelta::microseconds(1)))
+        (at, cycle.ends_at)
     };
     sqlx::query(CONFIRM_SQL)
         .bind(tenant.as_uuid())

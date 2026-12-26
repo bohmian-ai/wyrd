@@ -38,7 +38,7 @@ import { shownProblem } from '@spa/lib/problems';
 import { exactCardQueryOptions, verifySearchQueryOptions } from '@spa/lib/queries';
 import { fmtTimestamp, presetRange, readTimeZoneMode } from '@spa/lib/time';
 import { useTenantSession } from '@spa/routes/tenant/TenantLayout';
-import { BindingTable } from './Bindings';
+import { BindingTable } from './BindingTable';
 import { exactRef, ownBindings, serviceBindings, type DeclaredBinding } from './bindings';
 import { Band, CopyIcon, Count, Facts, NOTE, PAD } from './parts';
 import { PromptFacts, PromptMessages, ResponseSchema } from './PromptView';

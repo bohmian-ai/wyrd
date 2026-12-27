@@ -49,9 +49,9 @@ verdicts remain open.
 
 ## Integrated change review
 
-- **Revision:** `0a1da5de5` (`origin/main`, PRs #312 `a0674798c`, #313 `8966645de`, #314 `0a1da5de5`) + remediation `0a1da5de5..07aa5867e` (branch `fix/verification-replay-integrated-review`)
+- **Revision:** `0a1da5de5` (`origin/main`, PRs #312 `a0674798c`, #313 `8966645de`, #314 `0a1da5de5`), PR #315 (`65c4345fd`), and mixed-repeat summation remediation `65c4345fd..9db613f36` (branch `fix/verification-replay-mixed-repeat-sum`)
 - **Reviewer:** Codex `gpt-6.3-astra` (medium, read-only)
-- **Verdict:** Remediation **PASS** at `07aa5867e` (closing both integrated-review findings F1 and F2 from `0a1da5de5`; final `$wyrd-change-review` on post-merge `origin/main` next)
+- **Verdict:** Remediation **PASS** at `9db613f36` (`REQ-001`–`REQ-007` and `REQ-009` passed on `65c4345fd`; `REQ-008` mixed-repeat summation and Agent-check upper-bound filtering closed at `9db613f36`; final `$wyrd-change-review` on post-merge `origin/main` next)
 - **Closed findings:**
-  1. **F1 — Partial Agent budget & repeat accounting (`REQ-008`):** `account/plan.rs` preserves mandatory frozen fanout (including empty arrays and ordinary ordering dependencies), caps unavoidable Agent invocations at budget using cheapest-cost bounds, and unifies repeat iteration multiplicity via `iterations()` across `most()`, `invocations()`, and `least()`, avoiding false 413 refusals on runtime-unknown `repeat.until` predicates.
+  1. **F1 — Partial Agent budget, repeat summation & check upper bounds (`REQ-008`):** `account/plan.rs` preserves mandatory frozen fanout (including empty arrays and ordinary ordering dependencies), caps unavoidable Agent invocations at budget using cheapest-cost bounds, sums known per-member repeat counts across actions and item-filtered checks (with a 50,000-member evaluation cap), and shares item/input binding filtering across both lower and upper bounds without false 413 refusals.
   2. **F2 — Grouped recovery directory memory (`REQ-009`):** `vala-verify-history/src/reader.rs` reserves grouped directory memory before allocating `HistoryReader` (`HistoryError::Pressure` -> `Busy`) and returns a lazy consuming iterator from `finish()` holding the charge until drop with no second result directory.

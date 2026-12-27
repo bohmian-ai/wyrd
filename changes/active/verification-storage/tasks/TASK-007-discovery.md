@@ -159,6 +159,75 @@ awaits a maintainer decision, and nothing it concerns has changed.
   scoped read opens all six lifecycle files and all three history files, and the
   test fails.
 
+### Repair of F2 under revision 2
+
+Tested tree: `6f22971ed`. The three deliberate faults below ran on it and were
+reverted.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey -- server_verification 'test(pg_verify_search::) + test(selected_progress::visibility::) + test(a_claim_reads_any_history_in_one_statement)'` | 9 passed |
+| `mise run dev:journey -- server_verification` with `test(a_refused_target_settles_without_an_input)`, `test(exactly_the_committed_lifecycle_is_published)`, `test(a_held_history_never_delays_the_reply)` and `test(an_interrupted_selection_admits_its_generation_once)` | 4 passed |
+| `mise run dev:journey -- server_registry` with `test(home_counts_a_published)`, `test(home_costs_the_same)`, `test(pg_pull_request_reservations::)`, `test(a_restarted_owner_sends_only_the_missing)` and `test(a_refused_reservation_is_delivered_once)` | 11 passed |
+| `mise run dev:test -- bifrost-oracle 'test(/^oracle::verification::/) + test(/^oracle::planner::/) + test(/^oracle::tests::/) + test(/^gate::tests::/)'` | 93 passed |
+| `mise run dev:test -- vala-sql 'test(an_execution_grant_keeps_its_identity)'` | 1 passed |
+| `mise run dev:test -- wyrd-server-analytics 'test(/executions::tests/) + test(built_in_starters_are_valid_dashboards)'` | 4 passed |
+| `mise run dev:test -- wyrd-server-verification 'test(/control::(sql\|search\|reviews)/)'` | 6 passed |
+| `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server-analytics --lib -E "test(s10_revalidated_bypasses)"'`, the stream revocation test | 1 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run check:tenant-isolation`, `mise run check:deps`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+
+What changed:
+
+- **Grants.** `ExecutionGrant` in vala-sql derives one table identity for each
+  of summary, input, progress and output from the tenant. A Role names it like
+  any table. No table, migration or catalog row was added.
+- **Oracle.** One `ExecutionAccess` is resolved before anything is pinned. The
+  plan, both plan cache keys, the permission digest peers compare and a
+  recorded profile take it from there. A source with no grant is refused.
+  `execution_history` holds only the granted kinds, with or without a predicate.
+- **One selection.** `VerifySql::page` builds the page and `executed_sql` from
+  one string. Only the page adds its cursor and lookahead. Summary, facets,
+  Drift, reviews and slot reads use the same sources.
+- **Removed from the isolated path.** The discovery-only authority, its plan
+  cache bypass, status rebuilt from events, and the four older names, which no
+  longer resolve there for anyone, SYSTEM included.
+
+This supersedes the two revision 1 limits on the plan cache and Home's starters.
+
+Limits:
+
+- A Role scoped to a Card needs a grant of the records too. `viewer` at a Card
+  alone is refused.
+- A direct execution without a summary yet has no versions of its Cards in its
+  history rows. They come from its frames, which do not hold them.
+- `GET` of the catalog does not list the four identities. 008 owns how an
+  administrator finds them.
+
+Corrected during the work: two assertions that no older table is written read
+those tables by name. The name no longer resolves, so they would have passed
+whatever was written. They now count the rows Scribe published.
+
+#### Serving-only uses left for 008
+
+Each reads or writes `execution_inputs`, `execution_events`,
+`execution_outputs` or `results`, and only on an ordinary installation.
+
+| Owner | What remains |
+|---|---|
+| `bifrost-storage` | the four table definitions and their expiry and layout tests |
+| `bifrost-oracle` | Gate's registrations and `is_replaced`; codec, planner, Gate and Verify plan fixtures |
+| `wyrd-server-outbox` | `records.rs`, and the `Results`, `ExecutionInputs`, `ExecutionOutputs` and `ExecutionEvents` lanes and writes in `scribe_outbox.rs` |
+| `wyrd-server-analytics` | the four private names, the checkpoint branches and the recorded side of `execution_inputs`, `execution_outputs` and `execution_results` in `query/executions.rs`; a `floor.rs` fixture |
+| `wyrd-server-verification` | the `lifecycles` switches in `control/{sql,search,reviews}.rs`; `RECORD_TABLES` and the recorded branches of `control/service.rs` and `service/{direct,inspection}.rs`; `inputs.rs`, `state.rs`, `submissions.rs`, the older rows of `results.rs`, `select_recorded` in `groups.rs`, the claim reader in `runner.rs`, and the event rows of `github_delivery.rs` |
+| `wyrd-server`, `wyrd-server-mcp`, `wyrd-spec` | the capture peer's table list, the MCP guide, the setup prompt and doc comments |
+| SPA | `lib/plan-bounds.ts` with its test and generated contract text |
+| `wyrd-capacity`, `benchmarks` | the UI workload and the recorded UI queries |
+| `wyrd-testing`, `wyrd-mcp`, `wyrd-client` tests | `dev_seed`, ordinary fixtures and journeys |
+| `docs`, `examples`, SDK tests | public pages, diagrams and example queries |
+
+008 also switches `selects_progress` and `publishes_sources` on for ordinary
+servers. No open F2 work passes to it.
+
 ## Local verification for discovery
 
 Test window predicates, ordering and binding selection with focused
@@ -238,6 +307,26 @@ Keep cross-surface integration in 008.
    cancellation from judgments and unactivated work from discovery.
    Reuse items 1–2 for unchanged costs. A summary history scan, extra
    request or discovery privilege fails.
+
+   **Evidence.** `open_in_query_reads_what_verify_shows` runs the returned SQL
+   and binds through the public query route with the same token. Every row is
+   compared with the published ID, status, verdict and result: running work
+   whose history does not exist, waiting, passed and cancelled work, and a pull
+   request filter. The CSV export writes the rows of that same run. Page two
+   moves Verify on, returns an identical statement and binds, and Query shows
+   the first slice. Completion, then versions 2 and 1 of the running execution,
+   leave both running lists empty and one judgment. A cancelled execution is
+   never judged. An unactivated one, and another Service's, appear in neither
+   although the pull request names them. Home's
+   `home_counts_a_published_execution_on_the_day_it_finished` now also holds a
+   cancellation it must not count.
+
+   `discovery_opens_only_the_days_its_window_needs` plans the opened statement
+   beside the page's: one scan of the lifecycle, none of the history, for an
+   administrator and a scoped reader. The counts of item 2 are unchanged. Every
+   statement runs as the caller, since no other authority remains.
+
+   Dropping the page's own limit from the opened statement fails the test.
 4. **F2 · REQ-003, REQ-011.** Adapt Oracle's existing selection, grant
    and hidden-row cases in `oracle/verification/sources/tests.rs`. Check
    exactly two execution names and stable independent rights across
@@ -251,8 +340,36 @@ Keep cross-surface integration in 008.
    Reuse 004's visibility probes and the existing stream revocation test
    in analytics `query/service.rs` for unchanged behavior. Exercise only
    changed permission bindings locally. Leave real peer execution to 008.
+
+   **Evidence.**
+
+   | Check | Where |
+   |---|---|
+   | Identities fixed, distinct and per tenant, derived without a catalog | `an_execution_grant_keeps_its_identity` pins their values |
+   | Direct input and outcome before summary; queued input after activation, terminal progress, winning output; contradictions and unactivated work hidden | `each_source_follows_the_published_selection` |
+   | The same against a running server as versions are withheld and restored | `inspection_follows_the_queue_and_sql_the_publication` |
+   | An output reader counts one row with `SELECT *` and no predicate, none when naming another kind, and is refused the summary alone or joined | the same journey |
+   | A summary reader is refused the history, alone or joined | `open_in_query_reads_what_verify_shows` |
+   | A plan another reader cached gives nothing to one without the grant | the same journey |
+   | Revocation refuses the next page, the statement and the reopened profile | the same journey |
+   | Revocation stops a stream between batches | `s10_revalidated_bypasses_settled_single_batch_and_enforces_pending_revoked_and_multibatch` |
+
+   Giving an output reader progress fails the visibility journey (two rows, not
+   one). Leaving the grants out of a recorded profile lets it reopen after
+   revocation, and the Verify journey fails.
 5. **F2 · REQ-003, REQ-012.** Inspect the isolated catalog and consumer
    inventory. Fail on an obsolete execution SQL name, fallback, duplicate
    writer or bypass in the new path. Reuse focused consumer assertions
    for winner selection and F1 pruning wherever still valid. Record only
    activation-dependent removals for 008. No open F2 work passes to 008.
+
+   **Evidence.** On an isolated store the four older names are refused to a
+   tenant-wide reader (`inspection_follows_the_queue_and_sql_the_publication`),
+   and after queued work ends Scribe has published no row to any of them
+   (`exactly_the_committed_lifecycle_is_published`,
+   `a_refused_target_settles_without_an_input`). F1's pruning and its six
+   predecessors in order hold for readers of one and of two Services
+   (`discovery_opens_only_the_days_its_window_needs`). Drift shows no losing
+   score (`windows_hold_each_execution_once_across_midnight`), and Home counts
+   winners alone. The remaining uses are inventoried by owner
+   [above](#serving-only-uses-left-for-008).

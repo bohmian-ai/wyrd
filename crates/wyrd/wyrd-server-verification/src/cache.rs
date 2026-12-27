@@ -25,14 +25,16 @@
 //! [`TARGET_CHANNEL`] notification from inside the committing transaction, so
 //! it is delivered only if the write commits. A Card or baseline notification
 //! forgets every target naming that Card; a principal notification forgets
-//! every target of the tenant. The listener's absence
-//! or any lost connection forgets everything, so every resolution then reads
-//! Postgres. A notification is delivered after its commit, so a resolution
+//! every target of the tenant, and its SYSTEM principal, which record reads
+//! are made as and [`VerifierCardCache::system`] keeps beside the targets. The
+//! listener's absence or any lost connection forgets everything, so every
+//! resolution then reads Postgres. A notification is delivered after its commit, so a resolution
 //! racing a Card deletion or deprecation can still serve the old target for
 //! that delivery latency.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -50,6 +52,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::VerifierReadiness;
+use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::verification_target::{VerificationTarget, VerificationTargets};
 use wyrd_sql::queries::verifier_executions::EnqueueRefusal;
 use wyrd_sql::{CardRow, ParsedCardRow, SqlError, WyrdPostgres};
@@ -59,6 +62,9 @@ pub(crate) const TARGET_CHANNEL: &str = "wyrd_verification_target";
 
 /// Total bytes of cached targets one process keeps.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many tenants' SYSTEM principals one process keeps.
+const SYSTEMS: NonZeroUsize = NonZeroUsize::new(4096).expect("a nonzero bound");
 
 /// Which execution path a cached target serves.
 ///
@@ -178,6 +184,9 @@ struct Entries {
     targets: LruCache<TargetKey, CachedTarget>,
     /// Sum of every held target's charge.
     bytes: usize,
+    /// Each tenant's active SYSTEM principal, most recently used last. An
+    /// absent one is never kept.
+    systems: LruCache<DataTenantId, PrincipalId>,
     /// Bumped by every invalidation; a fill that began under an older value
     /// is not cached.
     generation: u64,
@@ -193,6 +202,8 @@ pub struct VerifierCardCache {
     /// Direct reads in flight, by key and the generation each began under,
     /// so a miss after an invalidation never joins a read from before it.
     loads: Flights<(TargetKey, Option<u64>), Result<Arc<Target>, WyrdError>>,
+    /// SYSTEM principal reads in flight, keyed as `loads` is.
+    system_loads: Flights<(DataTenantId, Option<u64>), Result<Option<PrincipalId>, WyrdError>>,
     /// Byte ceiling, [`CACHE_BYTES`] in production.
     capacity: usize,
 }
@@ -211,10 +222,12 @@ impl VerifierCardCache {
             entries: Mutex::new(Entries {
                 targets: LruCache::unbounded(),
                 bytes: 0,
+                systems: LruCache::new(SYSTEMS),
                 generation: 0,
                 live: false,
             }),
             loads: Flights::default(),
+            system_loads: Flights::default(),
             capacity,
         }
     }
@@ -346,6 +359,41 @@ impl VerifierCardCache {
         .await
     }
 
+    /// The active SYSTEM principal of `tenant`; `None` when it has none.
+    ///
+    /// A cached one is returned with no IO while listening. Concurrent misses
+    /// share one read, whose principal is cached unless an invalidation or
+    /// lost listener raced it.
+    ///
+    /// # Errors
+    /// Returns the retryable registry unavailability when the read fails.
+    pub(crate) async fn system(
+        &self,
+        postgres: &WyrdPostgres,
+        tenant: DataTenantId,
+    ) -> Result<Option<PrincipalId>, WyrdError> {
+        if let Some(system) = self.cached_system(tenant) {
+            return Ok(Some(system));
+        }
+        let generation = self.fill_generation();
+        let read = async {
+            let mut conn = postgres
+                .tenant_conn(tenant)
+                .await
+                .map_err(registry_db_error)?;
+            let system = system_principal_id(&mut conn)
+                .await
+                .map_err(registry_db_error)?
+                .map(PrincipalId::new);
+            conn.commit().await.map_err(registry_db_error)?;
+            if let Some(system) = system {
+                self.keep_system(tenant, generation, system);
+            }
+            Ok(system)
+        };
+        Box::pin(self.system_loads.share((tenant, generation), read)).await
+    }
+
     /// The target cached for `mode`, or the one `db` reads and `admit`
     /// admits, cached under `mode` unless an invalidation or lost listener
     /// raced the read.
@@ -384,6 +432,24 @@ impl VerifierCardCache {
         }
         .map_err(SqlError::Query)?;
         Ok(admit(Target::resolved(read)).map(|target| self.insert(key, generation, target)))
+    }
+
+    /// The SYSTEM principal cached for `tenant`, served only while listening.
+    fn cached_system(&self, tenant: DataTenantId) -> Option<PrincipalId> {
+        let mut entries = self.entries();
+        if !entries.live {
+            return None;
+        }
+        entries.systems.get(&tenant).copied()
+    }
+
+    /// Caches `system` for `tenant` unless an invalidation or lost listener
+    /// followed `generation`, which its read began under.
+    fn keep_system(&self, tenant: DataTenantId, generation: Option<u64>, system: PrincipalId) {
+        let mut entries = self.entries();
+        if entries.live && generation == Some(entries.generation) {
+            entries.systems.put(tenant, system);
+        }
     }
 
     /// The target cached for `key`, marked most recently used, served only
@@ -437,8 +503,8 @@ impl VerifierCardCache {
     }
 
     /// Forgets what a notification names: every target naming the Card for
-    /// `tenant|card_uid`, every target of the tenant for `tenant`, or every
-    /// target for any other payload.
+    /// `tenant|card_uid`, every target and the SYSTEM principal of the tenant
+    /// for `tenant`, or everything for any other payload.
     fn invalidate(&self, payload: &str) {
         tracing::debug!(payload, "verification target invalidated");
         let mut entries = self.entries();
@@ -449,10 +515,14 @@ impl VerifierCardCache {
             .and_then(|tenant| Uuid::parse_str(tenant).ok())
             .and_then(|tenant| DataTenantId::new(tenant).ok());
         let card = match (tenant, parts.next().map(Uuid::parse_str)) {
-            (Some(_), None) => None,
+            (Some(tenant), None) => {
+                entries.systems.pop(&tenant);
+                None
+            }
             (Some(_), Some(Ok(card))) => Some(card),
             _ => {
                 entries.targets.clear();
+                entries.systems.clear();
                 entries.bytes = 0;
                 return;
             }
@@ -484,11 +554,12 @@ impl VerifierCardCache {
         self.entries().generation
     }
 
-    /// Forgets every target and records whether the node is now listening.
+    /// Forgets everything and records whether the node is now listening.
     fn reset(&self, live: bool) {
         let mut entries = self.entries();
         entries.generation = entries.generation.wrapping_add(1);
         entries.targets.clear();
+        entries.systems.clear();
         entries.bytes = 0;
         entries.live = live;
     }
@@ -515,6 +586,7 @@ mod tests {
     use std::sync::Arc;
 
     use uuid::Uuid;
+    use wyrd_runtime::principal::PrincipalId;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::card::verifier::VerifierSpec;
     use wyrd_spec::reference::CardRef;
@@ -613,6 +685,34 @@ mod tests {
         cache.reset(false);
         cache.reset(true);
         assert!(cache.cached(&a).is_none(), "a lost listener forgets");
+    }
+
+    /// A tenant's SYSTEM principal is served until that tenant's own
+    /// principals change or the listener is lost, and a read that raced
+    /// either is not kept.
+    #[test]
+    fn a_system_principal_is_kept_until_its_tenants_principals_change() {
+        let cache = VerifierCardCache::default();
+        let (tenant, other) = (DataTenantId::new_v7(), DataTenantId::new_v7());
+        let system = PrincipalId::new(Uuid::now_v7());
+        cache.keep_system(tenant, cache.fill_generation(), system);
+        assert_eq!(cache.cached_system(tenant), None, "not listening");
+
+        cache.reset(true);
+        let stale = cache.fill_generation();
+        cache.keep_system(tenant, stale, system);
+        assert_eq!(cache.cached_system(tenant), Some(system));
+        assert_eq!(cache.cached_system(other), None, "never across tenants");
+        cache.invalidate(&other.as_uuid().to_string());
+        assert_eq!(cache.cached_system(tenant), Some(system));
+        cache.invalidate(&tenant.as_uuid().to_string());
+        assert_eq!(cache.cached_system(tenant), None, "it changed");
+        cache.keep_system(tenant, stale, system);
+        assert_eq!(cache.cached_system(tenant), None, "a raced read");
+
+        cache.keep_system(tenant, cache.fill_generation(), system);
+        cache.reset(true);
+        assert_eq!(cache.cached_system(tenant), None, "a lost listener");
     }
 
     /// A queued entry never answers a direct lookup, so queued-first

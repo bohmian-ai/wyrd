@@ -11,7 +11,9 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
+use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::ids::{EvidenceId, SlotName};
 use wyrd_spec::verification::execution::{
@@ -36,10 +38,25 @@ pub struct ScheduleSelector {
     pub record_ids: Vec<String>,
 }
 
-/// What Wyrd activated an execution over, frozen before it was admitted.
+/// The accepted request a caller's queued submission was made with, beside
+/// the inputs and routes its [`Admission`] already holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submitted {
+    /// The request's `Idempotency-Key`, when it carried one.
+    pub idempotency_key: Option<String>,
+    /// SHA-256 of the canonical request, when it was keyed.
+    pub request_sha256: Option<Sha256Hex>,
+    /// The caller's verified effective authority, without credentials.
+    pub authority: AcceptedAuthority,
+}
+
+/// What activated a queued execution, frozen before it was admitted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
+    /// One caller's submission.
+    Submission(Box<Submitted>),
     /// One scheduled occurrence's window and population.
     Schedule(ScheduleSelector),
     /// One pull request at its exact base and head.
@@ -58,7 +75,7 @@ pub struct Admission {
     /// Absent from the record when there are none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub routes: BTreeMap<TaskId, ExecutionRoute>,
-    /// What activated it. Absent from the record of a caller's submission.
+    /// What activated it. Absent from the record of a direct execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
 }

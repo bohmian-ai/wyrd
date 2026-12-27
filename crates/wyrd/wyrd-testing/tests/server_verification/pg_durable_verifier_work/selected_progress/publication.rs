@@ -130,7 +130,7 @@ impl Site {
         let columns = COLUMNS.map(|column| format!("CAST({column} AS VARCHAR) AS {column}_text"));
         let rows = self
             .server
-            .retained_records(
+            .retained_system_records(
                 self.server.data_tenant_id(),
                 format!(
                     "SELECT {} FROM {EXECUTIONS} WHERE execution_id = '{execution}' \
@@ -158,7 +158,7 @@ impl Site {
              WHERE {predicate} GROUP BY execution_id) AS stored"
         );
         let tenant = self.server.data_tenant_id();
-        let rows = self.server.retained_records(tenant, sql).await;
+        let rows = self.server.retained_system_records(tenant, sql).await;
         let mut rows = rows.expect("the counts read");
         let counts = rows.pop().expect("one row of counts");
         counts.try_into().expect("two counts")
@@ -169,9 +169,16 @@ impl Site {
     /// # Panics
     /// Panics when none is, or the published ones contradict each other.
     pub(super) async fn current(&self, execution: ExecutionId) -> Lifecycle {
-        latest(self.published(execution).await.iter().map(version))
+        let mut versions: Vec<_> = self
+            .published(execution)
+            .await
+            .iter()
+            .map(version)
+            .collect();
+        latest(&mut versions, |version| version)
             .expect("the published versions agree")
             .expect("a version is published")
+            .clone()
     }
 
     /// The committed version of `execution` and whether it still waits to be
@@ -501,7 +508,7 @@ async fn exactly_the_committed_lifecycle_is_published() {
     for table in ["results", "execution_outputs", "execution_events"] {
         let rows = site
             .server
-            .retained_records(
+            .retained_system_records(
                 site.server.data_tenant_id(),
                 format!("SELECT execution_id FROM bifrost.verification.{table}"),
             )
@@ -709,10 +716,10 @@ async fn one_highest_version_is_read_whatever_order_they_arrive_in() {
         late,
         "the repeated end is stored once: {stored:?}"
     );
-    let read = rows.iter().rev().chain(&rows).map(version);
+    let mut read: Vec<_> = rows.iter().rev().chain(&rows).map(version).collect();
     assert_eq!(
-        latest(read),
-        Ok(Some(end.clone())),
+        latest(&mut read, |version| version),
+        Ok(Some(&end)),
         "in any order, repeated"
     );
     let Some(Terminal {
@@ -761,8 +768,9 @@ async fn one_highest_version_is_read_whatever_order_they_arrive_in() {
     assert_eq!(site.cleared(execution).await, last + 1);
     second.stop().await;
     let rows = site.published(execution).await;
+    let mut versions: Vec<_> = rows.iter().map(version).collect();
     assert_eq!(
-        latest(rows.iter().map(version)),
+        latest(&mut versions, |version| version),
         Err(LifecycleError::AfterTerminal { version: last + 1 }),
         "two ends are no lifecycle"
     );

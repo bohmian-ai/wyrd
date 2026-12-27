@@ -47,6 +47,7 @@ mod memory;
 mod publication;
 mod reads;
 mod settlement;
+mod visibility;
 
 /// The table every recorded revision is stored in.
 const HISTORY: &str = "bifrost.verification.execution_history";
@@ -602,7 +603,8 @@ impl Site {
         self.history_within(key, ByteLedger::new(u64::MAX)).await
     }
 
-    /// As [`Self::history_of`], charging every read to `memory`.
+    /// As [`Self::history_of`], charging every read to `memory`. It may read
+    /// what was published of the execution too.
     ///
     /// # Panics
     /// Panics when the tenant has no SYSTEM principal.
@@ -621,7 +623,7 @@ impl Site {
             Leased::query_of(
                 &self.server,
                 PrincipalId::new(system),
-                ["execution_history"],
+                ["execution_history", "executions"],
             )
             .await,
             key,
@@ -1109,7 +1111,7 @@ async fn a_refused_target_settles_without_an_input() {
     for (table, stored) in [("execution_history", 1), ("execution_inputs", 0)] {
         let rows = site
             .server
-            .retained_records(
+            .retained_system_records(
                 site.server.data_tenant_id(),
                 format!(
                     "SELECT execution_id FROM bifrost.verification.{table} \

@@ -48,6 +48,7 @@ wyrd-sql = { workspace = true }
 wyrd-telemetry = { workspace = true }
 wyrd-storage = { workspace = true }
 vala-sql = { workspace = true }
+vala-verify-history = { workspace = true }
 
 async-trait = { workspace = true }
 async-stream = { workspace = true }

@@ -136,6 +136,54 @@ fn boundary_keeps_a_sorted_sibling_sorted() {
         .expect("the merge still receives sorted inputs");
 }
 
+/// A literal the leaf absorbs from the projection above it is still known to
+/// be constant, so a sort by it that was planned away stays unneeded: a
+/// `UNION ALL` ordered by the tag of its branches still plans when one
+/// branch is live.
+///
+/// # Panics
+/// Panics when the leaf refuses the projection or forgets the constant.
+#[test]
+fn an_absorbed_literal_stays_constant() {
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let live = Arc::new(LiveScribeExec::new(
+        crate::oracle::exec::tests::one_live_route(wyrd_spec::DataTenantId::new_v7()),
+        crate::catalog::TimeAxis::new(
+            crate::oracle::exec::tests::FIXTURE_TIME_COLUMN,
+            crate::catalog::TimeGranularity::Hour,
+        ),
+        "f".repeat(64),
+        vec!["v".to_owned()],
+        schema,
+        2,
+    ));
+    let projection = ProjectionExec::try_new(
+        [
+            ProjectionExpr::new(Arc::new(Literal::new(1_i64.into())), "tag"),
+            ProjectionExpr::new(Arc::new(Column::new("v", 0)), "v"),
+        ],
+        Arc::clone(&live) as Arc<dyn ExecutionPlan>,
+    )
+    .expect("the projection plans");
+    let leaf = live
+        .try_swapping_with_projection(&projection)
+        .expect("the leaf plans the outputs")
+        .expect("the leaf absorbs them");
+    let ordered = |name: &str, at| {
+        let key = PhysicalSortExpr::new_default(Arc::new(Column::new(name, at)));
+        leaf.properties()
+            .eq_properties
+            .ordering_satisfy([key])
+            .expect("the ordering is decided")
+    };
+    assert!(ordered("tag", 0), "the tag is constant");
+    assert!(!ordered("v", 1), "the rows themselves are in no order");
+}
+
 /// The installed chain rejects a union sibling whose ordering was lost.
 ///
 /// Runs every rule from the boundary onward, as the planning session

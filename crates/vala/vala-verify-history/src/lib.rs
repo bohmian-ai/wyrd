@@ -31,7 +31,7 @@ pub use chain::{
     HistoryKey, Parent, Pointer,
 };
 pub use extent::Extent;
-pub use fact::{Admission, Fact, Facts, ScheduleSelector, Source};
+pub use fact::{Admission, Fact, Facts, ScheduleSelector, Source, Submitted};
 pub use footprint::Footprint;
 pub use lifecycle::{
     Committed, Disposition, End, Lifecycle, LifecycleError, Terminal, Won, latest,

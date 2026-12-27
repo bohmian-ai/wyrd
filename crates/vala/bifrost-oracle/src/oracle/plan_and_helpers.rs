@@ -1031,6 +1031,13 @@ pub(super) fn resolved_table_scope(
 /// whose trusted parent that read reaches, so a table grant without it reads
 /// no row and execution read alone reads no other table.
 ///
+/// Where the public verification sources are answered from the two private
+/// tables, as `published` says, those are resolved beside the sources and
+/// need no grant of their own. Each verification table the statement names, a
+/// derived source or an independent one such as `evidence` and `approvals`,
+/// then needs its own table grant beside the execution read that filters its
+/// rows.
+///
 /// # Errors
 ///
 /// Returns [`BifrostError::QueryForbidden`] for the first resolved table the
@@ -1038,13 +1045,19 @@ pub(super) fn resolved_table_scope(
 pub(super) fn authorize_resolved_tables(
     context: &AuthorizedQueryContext,
     resolved: &[(TenantTableBinding, TableUid)],
+    published: bool,
 ) -> Result<(), BifrostError> {
     let parent_reader = context.principal.effective_permissions.covers_operation(
         &wyrd_runtime::Resource::Executions,
         &wyrd_runtime::Action::Read,
     );
+    let system = context.principal.kind == wyrd_runtime::PrincipalKind::System;
+    let published = published && !system;
     for (binding, table_uid) in resolved {
-        if context.principal.kind != wyrd_runtime::PrincipalKind::System
+        if published && verification::is_private(&binding.table_ref) {
+            continue;
+        }
+        if !system
             && (crate::tables::QueryProfilesTable::is(&binding.table_ref)
                 || crate::tables::DestinationTestsTable::is(&binding.table_ref)
                 || crate::tables::DeliveriesTable::is(&binding.table_ref))
@@ -1056,7 +1069,9 @@ pub(super) fn authorize_resolved_tables(
             );
             return Err(BifrostError::QueryForbidden);
         }
-        if parent_reader && is_parent_scoped_table(&binding.table_ref) {
+        let granted_alone = published
+            && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification;
+        if parent_reader && !granted_alone && is_parent_scoped_table(&binding.table_ref) {
             continue;
         }
         let required = Permission {

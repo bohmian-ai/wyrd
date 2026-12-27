@@ -44,6 +44,21 @@ pub struct LedgerRefusal {
     pub limit: u64,
 }
 
+/// One change to what a [`ByteLedger::backed`] ledger promised, passed on to
+/// the budget behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerChange {
+    /// Take this many more bytes, or refuse them.
+    Reserve(u64),
+    /// Take this many more bytes, which are already held; never refused.
+    Hold(u64),
+    /// Give this many bytes back; never refused.
+    Return(u64),
+}
+
+/// The budget behind a ledger: applies one change and reports whether it did.
+type Backing = Box<dyn Fn(LedgerChange) -> bool + Send + Sync>;
+
 /// One process budget of bytes and the bytes currently promised from it.
 ///
 /// Cloning shares the ledger. Every charge is a [`ByteCharge`] that returns
@@ -58,7 +73,6 @@ pub struct ByteLedger {
 ///
 /// `used` may exceed `limit` only through infallible charges; fallible
 /// charges never take it past `limit`.
-#[derive(Debug)]
 struct LedgerInner {
     /// The whole budget in bytes, fixed at construction.
     limit: u64,
@@ -68,18 +82,50 @@ struct LedgerInner {
     peak: AtomicU64,
     /// Woken on every release so refused callers can retry.
     changed: Notify,
+    /// The budget every byte is also taken from, when there is one.
+    backing: Option<Backing>,
+}
+
+impl std::fmt::Debug for LedgerInner {
+    /// Shows the counts and whether another budget is behind them.
+    ///
+    /// # Errors
+    /// Returns the formatter's error.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LedgerInner")
+            .field("limit", &self.limit)
+            .field("used", &self.used)
+            .field("peak", &self.peak)
+            .field("backed", &self.backing.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ByteLedger {
     /// A ledger promising at most `limit` bytes.
     #[must_use]
     pub fn new(limit: u64) -> Self {
+        Self::with(limit, None)
+    }
+
+    /// A ledger promising only what another budget grants it, such as a
+    /// query's memory pool: `backing` applies every change made here and
+    /// returns whether it did. What it granted is given back as charges drop.
+    #[must_use]
+    pub fn backed(backing: impl Fn(LedgerChange) -> bool + Send + Sync + 'static) -> Self {
+        Self::with(u64::MAX, Some(Box::new(backing)))
+    }
+
+    /// An unused ledger of `limit` bytes over `backing`.
+    fn with(limit: u64, backing: Option<Backing>) -> Self {
         Self {
             inner: Arc::new(LedgerInner {
                 limit,
                 used: AtomicU64::new(0),
                 peak: AtomicU64::new(0),
                 changed: Notify::new(),
+                backing,
             }),
         }
     }
@@ -143,13 +189,21 @@ impl ByteLedger {
     /// refuse sooner until it is returned.
     #[must_use]
     pub fn charge_infallible(&self, bytes: u64) -> ByteCharge {
-        let prev = self.inner.used.fetch_add(bytes, Ordering::AcqRel);
-        self.record_peak(prev.saturating_add(bytes));
+        self.add(bytes);
         ByteCharge {
             ledger: self.clone(),
             bytes,
             owner: None,
         }
+    }
+
+    /// Adds `bytes` already held, past the limit if they must be.
+    fn add(&self, bytes: u64) {
+        if let Some(backing) = &self.inner.backing {
+            backing(LedgerChange::Hold(bytes));
+        }
+        let prev = self.inner.used.fetch_add(bytes, Ordering::AcqRel);
+        self.record_peak(prev.saturating_add(bytes));
     }
 
     /// Updates the monotonic lifetime peak for this ledger.
@@ -167,9 +221,21 @@ impl ByteLedger {
     ///
     /// # Errors
     /// Returns [`LedgerRefusal`], leaving `used` unchanged, when `bytes`
-    /// would overflow or take `used` past the limit.
+    /// would overflow or take `used` past the limit, or the budget behind
+    /// this ledger refuses them. The latter's own size is not known here, so
+    /// the refusal names what it had granted.
     fn try_add(&self, bytes: u64) -> Result<(), LedgerRefusal> {
         let limit = self.inner.limit;
+        if let Some(backing) = &self.inner.backing
+            && bytes > 0
+            && !backing(LedgerChange::Reserve(bytes))
+        {
+            return Err(LedgerRefusal {
+                requested: bytes,
+                available: 0,
+                limit: self.used(),
+            });
+        }
         self.inner
             .used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
@@ -178,10 +244,17 @@ impl ByteLedger {
             .map(|prev| {
                 self.record_peak(prev.saturating_add(bytes));
             })
-            .map_err(|used| LedgerRefusal {
-                requested: bytes,
-                available: limit.saturating_sub(used),
-                limit,
+            .map_err(|used| {
+                if let Some(backing) = &self.inner.backing
+                    && bytes > 0
+                {
+                    backing(LedgerChange::Return(bytes));
+                }
+                LedgerRefusal {
+                    requested: bytes,
+                    available: limit.saturating_sub(used),
+                    limit,
+                }
             })
     }
 
@@ -192,6 +265,9 @@ impl ByteLedger {
         }
         let previous = self.inner.used.fetch_sub(bytes, Ordering::AcqRel);
         debug_assert!(previous >= bytes, "ledger release underflow");
+        if let Some(backing) = &self.inner.backing {
+            backing(LedgerChange::Return(bytes));
+        }
         self.inner.changed.notify_waiters();
     }
 }
@@ -235,8 +311,7 @@ impl ByteCharge {
 
     /// Grow by bytes the process already holds and cannot refuse.
     pub fn grow_infallible(&mut self, bytes: u64) {
-        let prev = self.ledger.inner.used.fetch_add(bytes, Ordering::AcqRel);
-        self.ledger.record_peak(prev.saturating_add(bytes));
+        self.ledger.add(bytes);
         self.bytes += bytes;
         if let Some(owner) = &self.owner {
             owner.add(bytes);
@@ -394,6 +469,32 @@ impl ProcessResources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A charge refused after its backing budget granted it gives the grant
+    /// back.
+    ///
+    /// # Panics
+    /// Panics when the overflowing charge is accepted or its grant is kept.
+    #[test]
+    fn a_refused_charge_returns_its_backing_grant() {
+        let granted = Arc::new(std::sync::Mutex::new(0_u128));
+        let budget = Arc::clone(&granted);
+        let ledger = ByteLedger::backed(move |change| {
+            let mut granted = budget.lock().expect("the budget");
+            match change {
+                LedgerChange::Reserve(bytes) | LedgerChange::Hold(bytes) => {
+                    *granted += u128::from(bytes);
+                }
+                LedgerChange::Return(bytes) => *granted -= u128::from(bytes),
+            }
+            true
+        });
+        let held = ledger.charge_infallible(u64::MAX);
+        assert!(ledger.try_charge(1).is_err());
+        assert_eq!(*granted.lock().expect("the budget"), u128::from(u64::MAX));
+        drop(held);
+        assert_eq!(*granted.lock().expect("the budget"), 0);
+    }
 
     /// One capability may take the whole budget while others idle, a second
     /// borrows what the first returns, transfers never charge twice, and a

@@ -620,6 +620,9 @@ impl ExecutionPlan for LiveScribeExec {
     /// every Scribe produces, so a Variant path is evaluated where its
     /// learned leaves live rather than after the whole root crosses the wire.
     ///
+    /// The leaf keeps what the projection knew of its outputs, such as that a
+    /// literal column is constant, which a sort above may already rely on.
+    ///
     /// # Errors
     /// Returns the `DataFusion` error when the projection does not plan over
     /// this leaf's outputs.
@@ -632,11 +635,10 @@ impl ExecutionPlan for LiveScribeExec {
             None => projection.projection_expr().clone(),
         };
         let mut leaf = self.clone();
-        leaf.properties = Arc::new(PlanProperties::clone(&self.properties).with_eq_properties(
-            datafusion::physical_expr::EquivalenceProperties::new(Arc::new(
-                outputs.project_schema(&self.closure)?,
-            )),
-        ));
+        leaf.properties = Arc::new(
+            PlanProperties::clone(&self.properties)
+                .with_eq_properties(projection.properties().eq_properties.clone()),
+        );
         leaf.projection = Some(outputs);
         Ok(Some(Arc::new(leaf)))
     }

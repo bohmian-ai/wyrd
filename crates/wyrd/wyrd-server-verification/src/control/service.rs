@@ -16,15 +16,13 @@ use vala_verify::DirectError;
 use vala_verify_history::HistoryKey;
 use wyrd_runtime::outbox::OutboxFull;
 use wyrd_runtime::permission::{Action, PermissionScope, Resource};
-use wyrd_runtime::principal::PrincipalId;
 use wyrd_runtime::{AcceptedAuthority, Permission};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::CardPermissionScope;
+use wyrd_spec::auth::{CardPermissionScope, Sha256Hex};
 use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::envelope::Spec;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, IdempotencyKey};
-use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::api::AuditOutcome;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::{SpanId, TraceId};
@@ -38,10 +36,9 @@ use wyrd_spec::verification::report::{
 };
 use wyrd_spec::verification::state::ExecutionIdentity;
 use wyrd_spec::verification::{
-    VerificationBindingStatus, VerificationExecutionStatus, VerifierReadiness,
+    OperatorDispatchState, VerificationBindingStatus, VerificationExecutionStatus,
+    VerifierReadiness,
 };
-use wyrd_sql::TenantConn;
-use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::cards::get_card_for_reconciliation;
 use wyrd_sql::queries::verifier_executions::{
     Admission, BindingStatus, Cause, EnqueueRefusal, Submission, SubmissionOutcome, SubmittedInput,
@@ -54,6 +51,7 @@ use crate::github_delivery::GithubDeliveries;
 use crate::history::{FrameOwner, HISTORY_TABLE};
 use crate::hosted::blocks::HostedBlocks;
 use crate::inputs::InputResolver;
+use crate::published::EXECUTIONS_TABLE;
 use crate::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
 use crate::submissions::{AdmissionReply, Queued};
 use crate::telemetry::{ExecutionMode, ExecutionTelemetry};
@@ -77,6 +75,7 @@ mod inspection;
 
 pub use direct::ScribeRecording;
 pub(crate) use direct::{CAPACITY_WAIT, HostedEngine};
+use inspection::Source;
 pub(crate) use inspection::{InputDownload, Presented};
 
 use direct::DirectCall;
@@ -110,6 +109,19 @@ const EXECUTE: &str = "verification.execute";
 
 /// Audit operation of a background submission.
 const ENQUEUE: &str = "verification.enqueue";
+
+/// Every public record table of an execution.
+const RECORD_TABLES: [&str; 6] = [
+    "execution_inputs",
+    "results",
+    "execution_outputs",
+    "execution_events",
+    "evidence",
+    "approvals",
+];
+
+/// The two tables a selected history and its published ends are stored in.
+const HISTORY_TABLES: [&str; 2] = [HISTORY_TABLE, EXECUTIONS_TABLE];
 
 /// Map an inputs or result encoding failure to its public error.
 ///
@@ -355,6 +367,7 @@ impl<'a> VerificationControl<'a> {
             .await?;
         let records = InputResolver::new(&retained.query, None);
         let identity = retained.identity();
+        let summary = retained.summary.clone().unwrap_or_default();
         let selected_result_id = retained.result_id();
         if let Some(requested) = requested_result_id {
             match selected_result_id {
@@ -367,12 +380,14 @@ impl<'a> VerificationControl<'a> {
             None => VerificationExecutionState {
                 execution_id,
                 result_id: None,
-                verifier_card_uid: identity.and_then(|identity| identity.verifier.uid.clone()),
+                verifier_card_uid: summary.verifier,
                 status: VerificationExecutionStatus::Running,
                 error: None,
                 result: None,
                 dispatches: Vec::new(),
-                group_id: identity.and_then(|identity| identity.group_id.clone()),
+                group_id: identity
+                    .and_then(|identity| identity.group_id.clone())
+                    .or(summary.group_id),
                 owner_card_uid: identity.and_then(|identity| identity.owner_card_uid.clone()),
                 group: None,
                 pull_request: None,
@@ -386,14 +401,26 @@ impl<'a> VerificationControl<'a> {
         state.waiting = retained.waiting();
         state.approvals = retained.approvals();
         state.input_waits = retained.input_waits();
+        if retained.dispatched() {
+            state.dispatches = self.dispatches(caller, execution_id).await?;
+        }
         let grouped = state.group_id.is_some() && state.owner_card_uid.is_some();
         let queue_free = retained.queued.is_none() && retained.direct.is_none();
-        let record = if grouped || queue_free {
+        let recorded = matches!(retained.source, Source::Records);
+        if let Source::History {
+            admission: Some(admission),
+            ..
+        } = &retained.source
+            && let Some(vala_verify_history::Source::PullRequest(pins)) = &admission.source
+        {
+            state.pull_request = Some(pins.clone());
+        }
+        let record = if recorded && (grouped || queue_free) {
             records.record(execution_id).await?
         } else {
             None
         };
-        if queue_free {
+        if recorded && queue_free {
             // With no queue row, the input record Scribe acknowledged before
             // queueing is the one retained source of the PR association.
             let record = record
@@ -429,19 +456,41 @@ impl<'a> VerificationControl<'a> {
             return Ok(state);
         };
         state.result_id = Some(result_id.to_string());
-        state.result =
-            records
-                .result(result_id)
-                .await?
-                .map(|(run_id, outcome)| VerificationResult {
-                    execution_id,
-                    run_id,
-                    verifier: identity.verifier.clone(),
-                    subject: identity.subject.clone(),
-                    outcome,
-                    deployment_environment: identity.deployment_environment.clone(),
-                });
+        state.result = retained
+            .outcome()
+            .await?
+            .map(|(run_id, outcome)| VerificationResult {
+                execution_id,
+                run_id,
+                verifier: identity.verifier.clone(),
+                subject: identity.subject.clone(),
+                outcome,
+                deployment_environment: identity.deployment_environment.clone(),
+            });
         Ok(state)
+    }
+
+    /// The Operator dispatches of `execution_id`, read by themselves: an
+    /// execution's own records do not hold their delivery.
+    ///
+    /// # Errors
+    /// Returns a registry error when the read fails.
+    async fn dispatches(
+        &self,
+        caller: &Caller,
+        execution_id: ExecutionId,
+    ) -> Result<Vec<OperatorDispatchState>, WyrdError> {
+        let mut conn = self
+            .state
+            .registry_tenant_conn(caller.data_tenant_id)
+            .await?;
+        let dispatches = self
+            .queue
+            .execution_dispatches(&mut conn, execution_id)
+            .await
+            .map_err(registry_db_error)?;
+        conn.commit().await.map_err(registry_db_error)?;
+        Ok(dispatches)
     }
 
     /// Read what one completed execution ran and how it judged.
@@ -482,7 +531,6 @@ impl<'a> VerificationControl<'a> {
         let retained = self
             .retained(caller, execution_id, GET_EXECUTION_DETAILS, Action::Read)
             .await?;
-        let records = InputResolver::new(&retained.query, None);
         let (Some(result_id), Some(identity)) = (retained.result_id(), retained.identity()) else {
             return Err(execution_not_found(execution_id));
         };
@@ -491,8 +539,8 @@ impl<'a> VerificationControl<'a> {
         {
             return Err(execution_not_found(execution_id));
         }
-        let (run_id, outcome) = records
-            .result::<OutcomeDetails>(result_id)
+        let (run_id, outcome) = retained
+            .outcome::<OutcomeDetails>()
             .await?
             .ok_or_else(|| execution_not_found(execution_id))?;
         Ok(VerificationDetails {
@@ -501,10 +549,7 @@ impl<'a> VerificationControl<'a> {
             verifier: identity.verifier.clone(),
             subject: identity.subject.clone(),
             deployment_environment: identity.deployment_environment.clone(),
-            review: Some(
-                self.inspect_review(caller, &identity.verifier, &outcome)
-                    .await,
-            ),
+            review: Some(self.inspect_review(caller, identity, &outcome).await),
             outcome,
         })
     }
@@ -516,10 +561,10 @@ impl<'a> VerificationControl<'a> {
     async fn inspect_review(
         &self,
         caller: &Caller,
-        verifier: &CardRef,
+        identity: &ExecutionIdentity,
         outcome: &OutcomeDetails,
     ) -> ReviewInspection {
-        let Some(selection) = self.select_review(caller, verifier, outcome).await else {
+        let Some(selection) = self.select_review(caller, identity, outcome).await else {
             return ReviewInspection::Unavailable {
                 reason: InspectionUnavailableReason::DefinitionUnavailable,
             };
@@ -547,22 +592,44 @@ impl<'a> VerificationControl<'a> {
     async fn select_review(
         &self,
         caller: &Caller,
-        verifier: &CardRef,
+        ExecutionIdentity {
+            verifier, subject, ..
+        }: &ExecutionIdentity,
         outcome: &OutcomeDetails,
     ) -> Option<ReportSelection> {
         let uid = verifier.uid.as_ref()?;
-        let read = async {
+        let definition = async {
+            // A warm target is memory only. One that no longer resolves, as
+            // when a Card was deleted, still has its retained definition.
+            if let Some(subject) = subject.uid.as_ref()
+                && let Ok(target) = self
+                    .state
+                    .verification
+                    .verifier_cards()
+                    .resolve(
+                        Db::Pool(self.state.postgres.wyrd()),
+                        caller.data_tenant_id,
+                        uid,
+                        subject,
+                    )
+                    .await
+                    .map_err(registry_db_error)?
+            {
+                return Ok(Some(Arc::clone(&target.spec)));
+            }
             let mut conn = self
                 .state
                 .registry_tenant_conn(caller.data_tenant_id)
                 .await?;
             let row = get_card_for_reconciliation(&mut conn, uid).await?;
             conn.commit().await.map_err(registry_db_error)?;
-            Ok::<_, WyrdError>(row.spec)
+            Ok::<_, WyrdError>(match row.spec {
+                Spec::Verifier(spec) => Some(Arc::new(spec)),
+                _ => None,
+            })
         };
-        match read.await {
-            Ok(Spec::Verifier(spec)) => Some(select_report(&spec, &outcome.steps)),
-            Ok(_) => None,
+        match definition.await {
+            Ok(definition) => definition.map(|spec| select_report(&spec, &outcome.steps)),
             Err(error) => {
                 tracing::warn!(%error, "the executed Verifier definition is unreadable");
                 None
@@ -902,7 +969,16 @@ impl<'a> VerificationControl<'a> {
             },
             inputs: std::mem::take(&mut request.inputs),
             routes: std::mem::take(&mut request.execution_route_overrides),
-            source: None,
+            source: Some(vala_verify_history::Source::Submission(Box::new(
+                vala_verify_history::Submitted {
+                    idempotency_key: submission.key.as_ref().map(|key| key.key.clone()),
+                    request_sha256: submission
+                        .key
+                        .as_ref()
+                        .map(|key| Sha256Hex::from(key.request_sha256)),
+                    authority: submission.authority.clone(),
+                },
+            ))),
         };
         let key = HistoryKey {
             tenant: caller.data_tenant_id,
@@ -1154,11 +1230,13 @@ impl<'a> VerificationControl<'a> {
         )
     }
 
-    /// The record reader of an execution read: `tenant`'s SYSTEM principal
-    /// granted only `bifrost.verification.execution_inputs`, `results`,
-    /// `execution_outputs`, `execution_events`, `evidence`, and `approvals`,
-    /// and `execution_history` where the queue selects progress, serving
-    /// `caller` when one reads, or no one for background delivery.
+    /// The reader of an execution's records: `tenant`'s SYSTEM principal
+    /// granted only `tables` of `bifrost.verification`, serving `caller` when
+    /// one reads, or no one for background delivery.
+    ///
+    /// With the principal and the tables' identities cached this reads
+    /// nothing. A table the tenant has not registered is never cached, so a
+    /// read asks only for the tables it needs.
     ///
     /// # Errors
     /// Returns a registry error when the SYSTEM principal cannot be read, and
@@ -1166,27 +1244,20 @@ impl<'a> VerificationControl<'a> {
     /// cannot be built.
     pub(super) async fn records(
         &self,
-        conn: &mut TenantConn<'_>,
         tenant: DataTenantId,
         caller: Option<&Caller>,
+        tables: &[&'static str],
     ) -> Result<AuthorizedQueryRunner, WyrdError> {
-        let system = system_principal_id(conn)
-            .await
-            .map_err(registry_db_error)?
-            .map(PrincipalId::new);
-        let history = self.state.postgres.wyrd().selects_progress();
-        let tables: Vec<_> = [
-            "execution_inputs",
-            "results",
-            "execution_outputs",
-            "execution_events",
-            "evidence",
-            "approvals",
-        ]
-        .into_iter()
-        .chain(history.then_some(HISTORY_TABLE))
-        .map(|name| TableRef::new(BifrostNamespace::Verification, name))
-        .collect();
+        let system = self
+            .state
+            .verification
+            .verifier_cards()
+            .system(self.state.postgres.wyrd(), tenant)
+            .await?;
+        let tables: Vec<_> = tables
+            .iter()
+            .map(|name| TableRef::new(BifrostNamespace::Verification, *name))
+            .collect();
         let mut read = SystemReadAuthority::resolve(
             &self.state.bifrost,
             &self.state.postgres,

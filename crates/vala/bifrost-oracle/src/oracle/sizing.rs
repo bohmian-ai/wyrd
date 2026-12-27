@@ -11,13 +11,14 @@
 
 use std::sync::Arc;
 
-use datafusion::catalog::Session;
+use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, LogicalPlan, TableScan};
 
 use super::exec::OracleTableProvider;
+use super::verification::PublishedProvider;
 use crate::scan_sizing::ScanScope;
 
 /// One Oracle table scan in an optimized logical plan.
@@ -85,11 +86,30 @@ impl OracleScans {
         Self { scans }
     }
 
-    /// Builds one scan's entry, or `None` when it reads no Oracle provider.
-    fn scan(scan: &TableScan, above: Vec<&Expr>) -> Option<OracleScan> {
-        let provider: Arc<dyn std::any::Any + Send + Sync> =
-            source_as_provider(&scan.source).ok()?;
-        let provider = provider.downcast::<OracleTableProvider>().ok()?;
+    /// Builds one scan's entries: none when it reads no Oracle provider, and
+    /// the inner ones of a published verification source.
+    fn scan(scan: &TableScan, above: Vec<&Expr>) -> Vec<OracleScan> {
+        let Ok(source) = source_as_provider(&scan.source) else {
+            return Vec::new();
+        };
+        if let Some(published) =
+            (source.as_ref() as &dyn std::any::Any).downcast_ref::<PublishedProvider>()
+        {
+            return published
+                .inner_scans(&scan.filters)
+                .into_iter()
+                .filter_map(|(provider, columns, filters)| {
+                    Some(OracleScan {
+                        provider: Self::oracle(provider)?,
+                        pushed: filters.clone(),
+                        scope: ScanScope { columns, filters },
+                    })
+                })
+                .collect();
+        }
+        let Some(provider) = Self::oracle(source) else {
+            return Vec::new();
+        };
         let columns = scan
             .projected_schema
             .fields()
@@ -103,11 +123,17 @@ impl OracleScans {
             .chain(above)
             .cloned()
             .collect();
-        Some(OracleScan {
+        vec![OracleScan {
             provider,
             pushed: scan.filters.clone(),
             scope: ScanScope { columns, filters },
-        })
+        }]
+    }
+
+    /// `provider` as Oracle's own, when it is.
+    fn oracle(provider: Arc<dyn TableProvider>) -> Option<Arc<OracleTableProvider>> {
+        let provider: Arc<dyn std::any::Any + Send + Sync> = provider;
+        provider.downcast().ok()
     }
 
     /// Returns the scope a live listing of `table` reports bytes for.

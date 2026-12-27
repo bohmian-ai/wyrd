@@ -21,7 +21,7 @@ use arrow::util::display::array_value_to_string;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use wyrd_spec::auth::PrincipalId;
+use wyrd_spec::auth::{CardPermissionScope, PrincipalId};
 use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::card::verifier::{SourceField, SourceText};
 use wyrd_spec::error::WyrdError;
@@ -324,7 +324,7 @@ impl<'q> InputResolver<'q> {
     pub(crate) async fn parent(
         &self,
         execution: ExecutionId,
-    ) -> Result<Option<wyrd_spec::auth::CardPermissionScope>, WyrdError> {
+    ) -> Result<Option<CardPermissionScope>, WyrdError> {
         let batches = self
             .rows(&format!(
                 "SELECT subject_card_uid, subject_kind, subject_name \
@@ -335,18 +335,7 @@ impl<'q> InputResolver<'q> {
         let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
             return Ok(None);
         };
-        if column(batch, "subject_kind")?.is_null(0) || column(batch, "subject_name")?.is_null(0) {
-            return Ok(None);
-        }
-        let kind = serde_json::from_value(Value::String(text(batch, "subject_kind", 0)?))
-            .map_err(|error| invalid(error.to_string()))?;
-        let name = CardName::new(text(batch, "subject_name", 0)?)
-            .map_err(|error| invalid(error.to_string()))?;
-        let uid = CardUid::new(text(batch, "subject_card_uid", 0)?)
-            .map_err(|error| invalid(error.to_string()))?;
-        Ok(Some(wyrd_spec::auth::CardPermissionScope::version(
-            kind, name, uid,
-        )))
+        parent(batch, 0)
     }
 
     /// The newest lifecycle status `execution`'s queue owners recorded, by
@@ -885,6 +874,45 @@ fn list(values: impl Iterator<Item = String>) -> String {
 /// `value` as an escaped SQL string literal.
 fn quote(value: &str) -> String {
     ObservationWindow::text(value)
+}
+
+/// The read parent row `row` of `batch` retains: its subject's exact scope;
+/// `None` when the row does not name all of it.
+///
+/// # Errors
+/// Returns an internal error when a column is absent or an identity is
+/// malformed.
+pub(crate) fn parent(
+    batch: &RecordBatch,
+    row: usize,
+) -> Result<Option<CardPermissionScope>, WyrdError> {
+    let (Some(kind), Some(name), Some(uid)) = (
+        optional(batch, "subject_kind", row)?,
+        optional(batch, "subject_name", row)?,
+        optional(batch, "subject_card_uid", row)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(CardPermissionScope::version(
+        decode(Value::String(kind))?,
+        CardName::new(name).map_err(|error| invalid(error.to_string()))?,
+        CardUid::new(uid).map_err(|error| invalid(error.to_string()))?,
+    )))
+}
+
+/// Text cell `row` of column `name`, unless null.
+///
+/// # Errors
+/// Returns an internal error when the column is absent or the cell cannot be
+/// displayed.
+pub(crate) fn optional(
+    batch: &RecordBatch,
+    name: &str,
+    row: usize,
+) -> Result<Option<String>, WyrdError> {
+    (!column(batch, name)?.is_null(row))
+        .then(|| text(batch, name, row))
+        .transpose()
 }
 
 /// Decode a stored JSON value as `T`.

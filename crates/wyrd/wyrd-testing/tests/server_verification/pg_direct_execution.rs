@@ -591,6 +591,155 @@ async fn scoped_callers_finish_while_recording_is_held() {
     server.shutdown().await.expect("test server shuts down");
 }
 
+/// A warm direct verification that records its execution as history and a
+/// published lifecycle returns before either is stored. It issues no
+/// PostgreSQL or Bifrost statement, so it takes no lease, writes no checkpoint
+/// and recovers nothing, and it queues nothing.
+///
+/// Every Scribe append acknowledgement waits out a WAL sync hold; a settle
+/// that ends inside the hold with the recording still pending shows the hold
+/// works, and the detail read at the end shows the capture observes Bifrost.
+/// Once delivered, the stored rows are one input revision, one outcome
+/// revision that follows it and one summary that selects the outcome, all
+/// under one execution and one admission instant. Nothing goes to the older
+/// tables, and the details read back are the reply.
+///
+/// # Panics
+/// Panics when the caches never warm, the reply waits for delivery or issues a
+/// statement, the hold does not delay delivery, or a stored row is missing,
+/// repeated or disagrees with another or with the reply.
+#[tokio::test(flavor = "current_thread")]
+async fn a_held_history_never_delays_the_reply() {
+    /// How long every WAL sync waits, far past any warm reply.
+    const HOLD: Duration = Duration::from_secs(3);
+    let capture = StatementCapture::installed(&["direct.request", "verification.handle"]);
+    let server = WyrdTestServer::builder()
+        .with_selected_progress_for_test()
+        .with_wal_sync_delay(HOLD)
+        .start_bound()
+        .await
+        .expect("test server starts");
+    let tenant = server.data_tenant_id();
+    for table in ["execution_history", "executions"] {
+        server
+            .ensure_builtin_table_for_test(tenant, "verification", table)
+            .await
+            .expect("the history tables exist");
+    }
+    let fixture = Fixture::seed(&server).await;
+    let (_, jwt) = user(&server, "held-history", &["editor"]).await;
+    let outbox = server.state().bifrost.scribe_outbox();
+    let settled = |within: Duration| outbox.settle(std::time::Instant::now() + within);
+    let body = fixture.request(&fixture.assertion, json!(1));
+    let judge = async || {
+        let _ = (capture.take(), capture.take_submissions());
+        let (status, reply) = execute(&server, &jwt, body.to_string())
+            .instrument(tracing::info_span!("direct.request"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        (reply, capture.take(), capture.take_submissions())
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut cold = Vec::new();
+    loop {
+        let (_, statements, _) = judge().await;
+        if statements.is_empty() {
+            break;
+        }
+        cold = statements;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the caches never warmed: {cold:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!cold.is_empty(), "the capture sees a cold request's reads");
+    assert_eq!(settled(Duration::from_secs(60)).await, 0, "setup settles");
+
+    let started = tokio::time::Instant::now();
+    let (reply, statements, submissions) = judge().await;
+    let answered = started.elapsed();
+    assert!(outbox.pending() > 0, "the reply left before its recording");
+    assert!(settled(HOLD / 2).await > 0, "the hold delays delivery");
+    assert!(answered < HOLD / 2, "the reply took {answered:?}");
+    assert_eq!(statements, [], "a warm request reads no database");
+    assert_eq!(submissions, 0, "a warm request reads no Bifrost");
+    assert_eq!(reply["outcome"]["verdict"], "passed", "{reply}");
+    let pool = server.pg_fixture().superuser_pool().expect("a pool opens");
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM wyrd.verification_queue")
+        .fetch_one(&pool)
+        .await
+        .expect("the queue reads");
+    assert_eq!(queued, 0, "nothing is queued");
+
+    assert_eq!(settled(Duration::from_secs(60)).await, 0, "it is delivered");
+    server.flush_bifrost().await.expect("Scribe flushes");
+    let execution = reply["execution_id"].as_str().expect("an ID");
+    let stored = async |columns: &str, table: &str, order: &str| {
+        let columns = columns
+            .split(' ')
+            .map(|column| format!("CAST({column} AS VARCHAR) AS {column}_text"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {columns} FROM bifrost.verification.{table} \
+             WHERE execution_id = '{execution}' ORDER BY {order}"
+        );
+        let rows = server.retained_system_records(tenant, sql).await;
+        rows.expect("the stored rows read")
+    };
+    let history = stored(
+        "sequence digest predecessor_digest input_digest admission_at",
+        "execution_history",
+        "sequence",
+    )
+    .await;
+    let [input, outcome] = &history[..] else {
+        panic!("one input and one outcome: {history:?}");
+    };
+    let digest = &input[1];
+    assert!(digest.is_some() && outcome[1].is_some() && *digest != outcome[1]);
+    assert_eq!(input[0].as_deref(), Some("0"));
+    assert_eq!(input[2..4], [None, None], "the input follows nothing");
+    assert_eq!(outcome[0].as_deref(), Some("1"));
+    assert_eq!(outcome[2..4], [digest.clone(), digest.clone()]);
+    assert_eq!(input[4], outcome[4], "one admission instant");
+    let summary = stored(
+        "input_digest accepted_digest admission_at lifecycle_version accepted_revision origin \
+         status verdict subject_card_uid verifier_card_uid binding_id",
+        "executions",
+        "lifecycle_version",
+    )
+    .await;
+    let (service, verifier) = (fixture.service.to_string(), fixture.assertion.to_string());
+    let told = |value: &str| Some(value.to_owned());
+    assert_eq!(
+        summary,
+        [vec![
+            digest.clone(),
+            outcome[1].clone(),
+            input[4].clone(),
+            told("1"),
+            told("1"),
+            told("direct"),
+            told("completed"),
+            told("passed"),
+            told(&service),
+            told(&verifier),
+            None,
+        ]]
+    );
+
+    let _ = capture.take_submissions();
+    let details = visible_details(&server, &jwt, execution)
+        .instrument(tracing::info_span!("direct.request"))
+        .await;
+    assert_eq!(compacted(&details), reply, "the reply is what is recorded");
+    assert_eq!(details["outcome"]["evidence"], body["inputs"]);
+    assert!(capture.take_submissions() > 0, "a Bifrost read is observed");
+    server.shutdown().await.expect("test server shuts down");
+}
+
 /// A direct execution whose recording cannot be delivered still answers, and
 /// once delivery recovers, its declared inputs, its detail with the evidence
 /// the engine added, and its summary are each recorded exactly once, each in

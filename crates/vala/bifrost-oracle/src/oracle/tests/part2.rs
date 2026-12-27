@@ -419,25 +419,26 @@ fn execution_read_admits_only_managed_verification_tables() {
     );
     let results = resolved(BifrostNamespace::Verification, "results");
     let logs = resolved(BifrostNamespace::Logs, "records");
-    authorize_resolved_tables(&family, &results)
+    authorize_resolved_tables(&family, &results, false)
         .expect("execution read admits the verification table");
     authorize_resolved_tables(
         &family,
         &resolved(BifrostNamespace::Github, "pull_request_reviews"),
+        false,
     )
     .expect("execution read admits the PR review generations");
     for denied in [logs.clone(), resolved(BifrostNamespace::Github, "other")] {
         assert!(matches!(
-            authorize_resolved_tables(&family, &denied),
+            authorize_resolved_tables(&family, &denied, false),
             Err(BifrostError::QueryForbidden)
         ));
     }
     let table = context(&[Permission::bifrost_query_read()]);
-    authorize_resolved_tables(&table, &logs).expect("the query grant admits its table");
-    authorize_resolved_tables(&table, &results)
+    authorize_resolved_tables(&table, &logs, false).expect("the query grant admits its table");
+    authorize_resolved_tables(&table, &results, false)
         .expect("the query grant admits the table, whose rows stay filtered");
     assert!(matches!(
-        authorize_resolved_tables(&context(&[]), &results),
+        authorize_resolved_tables(&context(&[]), &results, false),
         Err(BifrostError::QueryForbidden)
     ));
 }
@@ -473,13 +474,13 @@ fn system_only_tables_admit_only_the_system_principal() {
 
         assert!(
             matches!(
-                authorize_resolved_tables(&context, &resolved),
+                authorize_resolved_tables(&context, &resolved, false),
                 Err(BifrostError::QueryForbidden)
             ),
             "{name}"
         );
         context.principal.kind = PrincipalKind::System;
-        authorize_resolved_tables(&context, &resolved)
+        authorize_resolved_tables(&context, &resolved, false)
             .unwrap_or_else(|error| panic!("SYSTEM reads {name}: {error}"));
     }
 }

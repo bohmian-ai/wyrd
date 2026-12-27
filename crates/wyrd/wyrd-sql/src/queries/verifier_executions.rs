@@ -681,7 +681,7 @@ const INACTIVE_PRINCIPALS_SQL: &str = r"
 const STATUS_SQL: &str = r"
     SELECT e.execution_id, e.status, e.sub_principal_id, e.act_principal_id,
            e.verifier_card_uid, e.card_uid, e.result_id, e.error,
-           e.group_id, e.owner_card_uid, e.deployment_environment, e.pull_request,
+           e.group_id, e.owner_card_uid, e.deployment_environment, e.pull_request, e.run_id,
            e.lease_token IS NOT NULL AS claimed,
            CASE WHEN v.card_uid IS NOT NULL THEN jsonb_build_object('version',
                 jsonb_build_object('kind', v.kind, 'name', v.name, 'uid', v.card_uid))
@@ -1906,6 +1906,8 @@ pub struct ExecutionStatus {
     /// The deployment environment tag the execution was accepted with;
     /// `None` when the invocation carried none.
     pub deployment_environment: Option<String>,
+    /// The application Run the execution judges, when it named one.
+    pub run_id: Option<RunId>,
     /// Whether any claim ever leased the execution; `false` proves it holds
     /// no execution state.
     pub claimed: bool,
@@ -3553,6 +3555,44 @@ impl VerifierExecutionQueue {
         conn: &mut TenantConn<'_>,
         execution_id: ExecutionId,
     ) -> Result<Option<ExecutionStatus>, SqlxError> {
+        let Some(mut status) = self.execution_row(conn, execution_id).await? else {
+            return Ok(None);
+        };
+        status.state.dispatches = self.execution_dispatches(conn, execution_id).await?;
+        Ok(Some(status))
+    }
+
+    /// Read every dispatch of one execution in identity order; none for an
+    /// unknown or other-tenant execution.
+    ///
+    /// # Errors
+    /// Returns the database error when the read fails, or a decode error when
+    /// a stored identity, status, or error is malformed.
+    pub async fn execution_dispatches(
+        &self,
+        conn: &mut TenantConn<'_>,
+        execution_id: ExecutionId,
+    ) -> Result<Vec<OperatorDispatchState>, SqlxError> {
+        timed("execution_dispatches", async {
+            let rows: Vec<DispatchRow> = sqlx::query_as(DISPATCHES_SQL)
+                .bind(execution_id.as_uuid())
+                .fetch_all(&mut **conn.transaction())
+                .await?;
+            rows.into_iter().map(DispatchRow::into_state).collect()
+        })
+        .await
+    }
+
+    /// Read one execution's queue row in one statement: what
+    /// [`Self::execution_status`] returns, with no dispatch read.
+    ///
+    /// # Errors
+    /// As [`Self::execution_status`].
+    pub async fn execution_row(
+        &self,
+        conn: &mut TenantConn<'_>,
+        execution_id: ExecutionId,
+    ) -> Result<Option<ExecutionStatus>, SqlxError> {
         timed("execution_status", async {
             let row: Option<StatusRow> =
                 sqlx::query_as(progress::progress_sql(conn, STATUS_SQL, "SELECT "))
@@ -3562,10 +3602,6 @@ impl VerifierExecutionQueue {
             let Some(row) = row else {
                 return Ok(None);
             };
-            let dispatches: Vec<DispatchRow> = sqlx::query_as(DISPATCHES_SQL)
-                .bind(execution_id.as_uuid())
-                .fetch_all(&mut **conn.transaction())
-                .await?;
             let verifier_uid = stored(CardUid::from_uuid(row.verifier_card_uid))?;
             Ok(Some(ExecutionStatus {
                 state: VerificationExecutionState {
@@ -3575,10 +3611,7 @@ impl VerifierExecutionQueue {
                     status: stored(row.status.parse())?,
                     error: row.error.map(|Json(error)| error),
                     result: None,
-                    dispatches: dispatches
-                        .into_iter()
-                        .map(DispatchRow::into_state)
-                        .collect::<Result<_, _>>()?,
+                    dispatches: Vec::new(),
                     group_id: row
                         .group_id
                         .map(|id| stored(GroupId::new(id)))
@@ -3607,6 +3640,7 @@ impl VerifierExecutionQueue {
                     .map(|id| stored(VerificationResultId::new(id)))
                     .transpose()?,
                 deployment_environment: row.deployment_environment,
+                run_id: row.run_id.map(RunId::from_string),
                 claimed: row.claimed,
                 progress: row.progress.decode()?,
             }))
@@ -4148,6 +4182,8 @@ struct StatusRow {
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
     pull_request: Option<Json<PullRequestPins>>,
+    /// Application Run judged.
+    run_id: Option<String>,
     /// Whether any claim ever set the lease token.
     claimed: bool,
     /// The Verifier's exact registered scope; `None` once its Card is gone.

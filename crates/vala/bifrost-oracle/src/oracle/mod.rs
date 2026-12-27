@@ -327,6 +327,7 @@ mod tail_discovery;
 pub mod telemetry;
 #[cfg(test)]
 mod two_pass_topk_tests;
+pub mod verification;
 #[cfg(feature = "test-support")]
 pub use bifrost_execution::vortex_engine;
 #[cfg(not(feature = "test-support"))]

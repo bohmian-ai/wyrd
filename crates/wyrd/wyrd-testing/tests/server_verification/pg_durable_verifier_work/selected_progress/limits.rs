@@ -120,7 +120,7 @@ impl Site {
             .expect("history publishes");
         let sql = "SELECT digest FROM bifrost.verification.execution_history".to_owned();
         let tenant = self.server.data_tenant_id();
-        let frames = self.server.retained_records(tenant, sql).await;
+        let frames = self.server.retained_system_records(tenant, sql).await;
         frames.expect("history reads").len()
     }
 

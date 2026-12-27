@@ -20,7 +20,7 @@ use wyrd_spec::verification::execution::{
 use wyrd_sql::queries::cards::{repository_family_name, selected_repository};
 use wyrd_sql::queries::verifier_executions::VerifierExecutionQueue;
 
-use super::{PUBLISH_EVIDENCE, VerificationControl};
+use super::{PUBLISH_EVIDENCE, RECORD_TABLES, VerificationControl};
 use crate::cache::Db;
 use crate::evidence::{Accepted, DeferredEvidence, EvidenceSource, full_commit};
 use crate::hosted::evidence::TenantEvidence;
@@ -114,17 +114,7 @@ impl VerificationControl<'_> {
         }
         let published = DeferredEvidence::publish(source, &request.input, request.value.clone())?;
         let custody = DeferredEvidence::new(self.state, tenant);
-        let mut conn = self
-            .state
-            .postgres
-            .wyrd()
-            .tenant_conn(tenant)
-            .await
-            .map_err(registry_db_error)?;
-        let query = self
-            .records(&mut conn, caller.data_tenant_id, Some(caller))
-            .await?;
-        conn.commit().await.map_err(registry_db_error)?;
+        let query = self.records(tenant, Some(caller), &RECORD_TABLES).await?;
         let records = InputResolver::new(&query, None);
         let held = custody
             .accepted(&records, source, &request.input, &subscribers)

@@ -712,6 +712,10 @@ pub struct OraclePlanner {
     /// exclusive guard while it drains, so no operation can queue a strong
     /// reference to a charged entry after the drain.
     retired: Arc<RwLock<bool>>,
+    /// Whether the public verification sources read the published lifecycle,
+    /// which only an isolated store's tables hold. Shared by every clone.
+    #[cfg(feature = "test-support")]
+    pub(super) published_sources: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for OraclePlanner {
@@ -770,7 +774,21 @@ impl OraclePlanner {
             optimized_logical_cache,
             physical_cache,
             retired: Arc::new(RwLock::new(false)),
+            #[cfg(feature = "test-support")]
+            published_sources: Arc::default(),
         }
+    }
+
+    /// Whether the public verification sources are answered from the private
+    /// tables, which makes every managed verification table need its own
+    /// grant.
+    pub(super) fn publishes_sources(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        return self
+            .published_sources
+            .load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(feature = "test-support"))]
+        false
     }
 
     /// Permanently fences all four caches and releases every entry they hold.
@@ -1115,7 +1133,8 @@ impl OraclePlanner {
     /// Only an object-store `NotFound` on a selected document — a catalog move
     /// that already deleted it — rereads, and only once. The first read may
     /// come from the node's cut cache, bounded by `not_before`; the reread
-    /// always reads Postgres.
+    /// always reads Postgres. `published` says whether the store answers the
+    /// public verification sources from the private tables.
     ///
     /// # Errors
     /// Returns [`BifrostError::QueryForbidden`] when the caller's grants do not
@@ -1128,6 +1147,7 @@ impl OraclePlanner {
         catalog: &BifrostCatalog,
         profile: &super::profile::QueryProfile,
         not_before: Option<Instant>,
+        published: bool,
     ) -> Result<Vec<PinnedSealedTable>, BifrostError> {
         let tenant = context.data_tenant_id;
         let bindings = tables
@@ -1166,8 +1186,8 @@ impl OraclePlanner {
             // Authorized on the resolved identities, before any metadata,
             // manifest, or data object is opened: the first point at which
             // every table has its registered UID.
-            super::authorize_resolved_tables(context, &identities)?;
-            profile.record_sources(context, &identities);
+            super::authorize_resolved_tables(context, &identities, published)?;
+            profile.record_sources(context, &identities, published);
             let materialize = profile.cut_materialize.timer();
             let materialized = futures_util::future::try_join_all(
                 cut.into_iter()
@@ -1223,6 +1243,7 @@ impl OraclePlanner {
                 catalog,
                 &profile,
                 deadline.checked_sub(self.config.max_deadline),
+                self.publishes_sources(),
             ),
         )
         .await

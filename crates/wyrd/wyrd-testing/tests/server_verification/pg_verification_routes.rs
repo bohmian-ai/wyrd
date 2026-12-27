@@ -306,7 +306,7 @@ async fn get(server: &WyrdTestServer, jwt: &str, uri: &str) -> (StatusCode, Valu
 ///
 /// # Panics
 /// Panics if the request cannot be built or the server fails to respond.
-async fn read_response(server: &WyrdTestServer, jwt: &str, uri: &str) -> Response<Body> {
+pub(crate) async fn read_response(server: &WyrdTestServer, jwt: &str, uri: &str) -> Response<Body> {
     server
         .oneshot_authenticated(
             jwt,
@@ -381,7 +381,7 @@ pub(crate) async fn user(server: &WyrdTestServer, name: &str, roles: &[&str]) ->
 }
 
 /// `id` as a bound account, for [`bind_at`].
-fn as_user(id: Uuid, jwt: &str) -> Bootstrap {
+pub(crate) fn as_user(id: Uuid, jwt: &str) -> Bootstrap {
     Bootstrap::User {
         id: PrincipalId::new(id),
         jwt: jwt.to_owned(),
@@ -392,7 +392,12 @@ fn as_user(id: Uuid, jwt: &str) -> Bootstrap {
 ///
 /// # Panics
 /// Panics when `card` is not registered or the binding fails.
-async fn bind_at(server: &WyrdTestServer, principal: &Bootstrap, role: &str, card: &CardUid) {
+pub(crate) async fn bind_at(
+    server: &WyrdTestServer,
+    principal: &Bootstrap,
+    role: &str,
+    card: &CardUid,
+) {
     let mut conn = server
         .tenant_conn_for(server.data_tenant_id())
         .await

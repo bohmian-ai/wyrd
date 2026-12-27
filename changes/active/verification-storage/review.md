@@ -47,9 +47,8 @@ acceptance remain open.
 
 ## TASK-004
 
-- **Candidate:** `246d29fa8` (repairs of `10ad01888`, `a878e3c91`, `ebe1c570b`, `4e3aec8eb`, `197b2e971`; base `913452c13`, `main` `e938319b4`)
+- **Candidate:** `3973e64c9` (repairs of `10ad01888`, `a878e3c91`, `ebe1c570b`, `4e3aec8eb`, `197b2e971`, `246d29fa8`; base `913452c13`, `main` `e938319b4`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 5)
-- **Closed findings:** F1, F2, F3, F4, F5, F6, F7, F8, F9.
-- **Open findings:**
-  - **F10 (`AGENTS.md` test integrity):** `reads.rs:76-79` strips `instance` from every response including successful ones; restrict normalization to non-success/problem-json refusals (`if !status.is_success()`) and preserve successful bodies intact.
+- **Verdict:** `PASS` (Round 6)
+- **Closed findings:** F1, F2, F3, F4, F5, F6, F7, F8, F9, F10.
+- **Summary:** Direct two-slot reservation & nonblocking recording with delivery-loss accounting, dedicated live (`1 PG / 1 Bifrost / 2 waves`, streaming across >32 MiB physical duplicates/losers and incomplete history) and published (`0 PG / 1 Bifrost / 1 wave`) authorized reads hiding unprovable parents, exact publication custody, and Oracle 4-grant + independent `evidence`/`approvals` managed sources with governed pool accounting, `admission_at`/parent validation, public-only event projection, approved submitted activation fields, and `design/sql-grants.md` verified clean.

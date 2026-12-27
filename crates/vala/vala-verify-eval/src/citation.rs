@@ -9,7 +9,9 @@ use wyrd_spec::card::verifier::InputSlot;
 use wyrd_spec::card::verifier::pull_request::PULL_REQUEST_SOURCE;
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::CardRef;
-use wyrd_spec::verification::execution::{Citation, InputDeclaration, Locator, RejectedCitation};
+use wyrd_spec::verification::execution::{
+    Citation, InputDeclaration, Locator, Producer, RejectedCitation,
+};
 
 use crate::error::{BlockError, EngineError};
 
@@ -88,6 +90,17 @@ pub trait EvidenceReader: Send + Sync {
     /// original. The default reads none.
     fn consumed(&self) -> BTreeMap<SlotName, InputDeclaration> {
         BTreeMap::new()
+    }
+
+    /// The part of [`Self::consumed`] the tools of the attempt `producer`
+    /// read, each source only for the first attempt that read it.
+    ///
+    /// The graph charges it against what that attempt was admitted with, so
+    /// a source read by nobody the reader can name belongs to every attempt.
+    /// The default names none and returns everything: it may refuse an
+    /// attempt for what another read, and never lets one exceed its maximum.
+    fn consumed_by(&self, _producer: &Producer) -> BTreeMap<SlotName, InputDeclaration> {
+        self.consumed()
     }
 }
 

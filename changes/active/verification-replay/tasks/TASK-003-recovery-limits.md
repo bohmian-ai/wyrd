@@ -40,7 +40,9 @@ hosted activation or performance sweep.
    `reader::nothing_past_a_limit_is_read` refuse one more of either, and refuse
    anything but the terminal decision in the closure reserve, in the writer and
    in the reader when another writer stored it. `extent::a_decision_is_last`
-   lets nothing follow the decision.
+   refuses any revision after the decision, an empty one included, from the
+   chain that wrote it and from the one that read it back, with room left. The
+   reader refuses one another writer stored anyway.
    `account::ordinary_work_stops_where_the_reserve_begins` accepts a fact
    ending exactly at 33,488,896 bytes or 49,999 facts and refuses one more of
    either. The failure still fits, and a decision may fill the total limit
@@ -49,7 +51,10 @@ hosted activation or performance sweep.
    `engine::work_that_can_never_fit_is_refused` stages nothing for an input
    without room for its outcome or for a fanout of 25,000. It counts every
    certain action and check: 24,999 members fill all 49,999 ordinary facts and
-   are accepted, and one whole-Verifier assertion more is refused. A graph
+   are accepted, and one whole-Verifier assertion more is refused. A supplied
+   array is frozen as one more fact that stores its items again: 24,998 items
+   are accepted and 24,999 refused, nested selections included, and one item
+   is refused once its two copies pass the ordinary bytes. A graph
    whose paths rejoin twenty times is decided in one pass. Work behind a
    condition is not counted.
 2. **REQ-006, 007, 008 — Concurrent admission.** At the real effect boundary
@@ -87,8 +92,12 @@ hosted activation or performance sweep.
    when a compaction took the last turn.
    `account::nothing_is_recorded_past_an_attempts_maximum` and
    `account::evidence_only_the_outcome_holds_is_owed` cover each kind of
-   excess, including sources that only the outcome holds. The in-memory scope
-   declares a maximum here. Hosted scopes declare none, so their effects are
+   excess, including sources that only the outcome holds. Those are charged to
+   the attempt that read them: of two running attempts, one given none or a
+   byte too little is refused while the other's allowance is unused.
+   `worker::no_step_reads_on_the_allowance_of_another` shows the same for
+   concurrent Agent steps, and that none pays for what another read. The
+   in-memory scope declares a maximum here. Hosted scopes declare none, so their effects are
    refused under these limits until hosted activation adds them.
 3. **REQ-005, 009 — Memory.** Stream an in-limit chain with enough duplicates
    and losing candidates to exceed 32 MiB of physical input. Compare next
@@ -116,7 +125,10 @@ hosted activation or performance sweep.
    decision, and returns to zero after delivery.
    `worker::a_compact_input_waits_for_the_memory_it_decodes_into` defers an
    execution whose stored input fits the free memory several times and whose
-   decoded input does not, then completes it.
+   decoded input does not. It also defers one whose input is decoded and
+   whose run has no memory for its copies: the run's copy, made where
+   `RunState::restore_admitted` allows it, is counted and never made. Then the
+   execution completes with one copy.
    `worker::a_draining_worker_renews_until_its_claims_end` returns the ledger
    to zero after a drain.
    `progress::a_waiting_attempt_goes_on_or_ends_with_its_writer` and the

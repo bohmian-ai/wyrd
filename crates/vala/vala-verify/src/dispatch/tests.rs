@@ -105,8 +105,9 @@ pub(crate) struct MemoryScope {
     consumed: Consumed,
 }
 
-/// Sources tools read, shared with the host whose tools read them.
-pub(crate) type Consumed = Arc<Mutex<BTreeMap<SlotName, InputDeclaration>>>;
+/// Sources tools read and the step attempt that read each, shared with the
+/// host whose tools read them.
+pub(crate) type Consumed = Arc<Mutex<BTreeMap<SlotName, (Option<Producer>, InputDeclaration)>>>;
 
 /// The most the block of an id records, when it has a maximum.
 type Bound = Box<dyn Fn(&TaskId) -> Option<EffectBound> + Send + Sync>;
@@ -159,6 +160,19 @@ impl TraceSource for MemoryScope {
 #[derive(Default)]
 struct NoEvidence(Consumed);
 
+impl NoEvidence {
+    /// The sources whose reader is `by`.
+    ///
+    /// # Panics
+    /// Panics when the record is poisoned.
+    fn read(&self, by: impl Fn(Option<&Producer>) -> bool) -> BTreeMap<SlotName, InputDeclaration> {
+        let sources = self.0.lock().expect("sources");
+        let read = sources.iter().filter(|(_, (at, _))| by(at.as_ref()));
+        read.map(|(slot, (_, source))| (slot.clone(), source.clone()))
+            .collect()
+    }
+}
+
 #[async_trait]
 impl EvidenceReader for NoEvidence {
     /// Accepts every citation.
@@ -174,7 +188,15 @@ impl EvidenceReader for NoEvidence {
     /// # Panics
     /// Panics when the record is poisoned.
     fn consumed(&self) -> BTreeMap<SlotName, InputDeclaration> {
-        self.0.lock().expect("sources").clone()
+        self.read(|_| true)
+    }
+
+    /// What tools read for `producer`, or for a check, which is not named.
+    ///
+    /// # Panics
+    /// Panics when the record is poisoned.
+    fn consumed_by(&self, producer: &Producer) -> BTreeMap<SlotName, InputDeclaration> {
+        self.read(|at| at.is_none_or(|at| at == producer))
     }
 }
 

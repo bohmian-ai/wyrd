@@ -70,9 +70,9 @@ pub trait Captured: Send + 'static {
     /// Account for what an outcome repeats of `spec`, which is about to run.
     fn declare(&mut self, _spec: &VerifierSpec) {}
 
-    /// Account for `evidence`, everything the outcome holds beyond the
-    /// declared inputs once `producer` returned, or before anything ran, and
-    /// return whether there was room for it.
+    /// Account for `evidence` the outcome holds beyond the declared inputs,
+    /// what `producer` read once it returned or everything before anything
+    /// ran, and return whether there was room for it.
     fn evidence(
         &mut self,
         _producer: Option<&Producer>,

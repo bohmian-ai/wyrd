@@ -327,6 +327,7 @@ impl ChainReader {
                 input: root.header.pointer.digest,
                 selected,
                 extent: self.extent,
+                closed: state.terminal.is_some() || state.failure.is_some(),
             },
             admission,
             state,

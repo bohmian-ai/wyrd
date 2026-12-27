@@ -14,8 +14,12 @@ use wyrd_spec::verification::execution::{
     InputDeclaration, InvocationSettlement, Producer, RequirementDetails, RequirementOutcome,
     RequirementResult, StepResult, StepStatus,
 };
+use wyrd_spec::verification::state::ControlRecord;
 
 use super::{declared_bytes, owed};
+
+/// The length each fact follows; the frames facts share are not counted.
+const PREFIX: u64 = size_of::<u64>() as u64;
 
 /// Whether `spec` over `input`, whose revision takes `recorded`, could
 /// complete within a history's limits if every action and check it certainly
@@ -108,7 +112,7 @@ impl<'a> Plan<'a> {
         let Some(items) = &foreach.items else {
             return Some(foreach.count.unwrap_or(0));
         };
-        let items = select(self.supplied(items)?, &items.path)?.as_array()?;
+        let items = self::items(self.supplied(items)?, &items.path)?;
         let members = u32::try_from(items.len()).ok()?;
         foreach
             .max_items
@@ -238,6 +242,27 @@ impl<'a> Plan<'a> {
             .sum()
     }
 
+    /// What freezing the items of every fanout that certainly runs over a
+    /// supplied array records, in batches others share. None is copied.
+    fn frozen(&self) -> Extent {
+        let frozen = self.steps.values().filter_map(|(step, _)| {
+            let reference = step.foreach.as_ref()?.items.as_ref()?;
+            let items = items(self.supplied(reference)?, &reference.path)?;
+            // Every item but the first follows a comma.
+            let commas = (items.len() as u64).saturating_sub(1);
+            let encoded = items.iter().filter_map(|item| Extent::encoded(item).ok());
+            let control = Extent::encoded(&Fact::Control(Cow::Owned(ControlRecord::Items {
+                step: step.id.clone(),
+                items: Vec::new(),
+            })));
+            Some(Extent {
+                bytes: PREFIX + control.unwrap_or(0) + commas + encoded.sum::<u64>(),
+                facts: 1,
+            })
+        });
+        frozen.fold(Extent::default(), Extent::plus)
+    }
+
     /// The least all of it records and has the outcome repeat.
     fn least(&self) -> Extent {
         let actions = self.steps.values().map(|&(step, members)| {
@@ -288,7 +313,7 @@ impl<'a> Plan<'a> {
             };
             invocation(&requirement.id, step, &judged).times(times.into())
         });
-        actions.chain(checks).fold(Extent::default(), Extent::plus)
+        actions.chain(checks).fold(self.frozen(), Extent::plus)
     }
 }
 
@@ -318,10 +343,8 @@ fn invocation(block: &TaskId, step: Option<&Step>, settlement: &InvocationSettle
         sequence: 1,
         settlement: Cow::Borrowed(settlement),
     });
-    // Each fact follows its length; the frames they share are not counted.
-    let prefixes = 2 * size_of::<u64>() as u64;
     Extent {
-        bytes: prefixes + began.unwrap_or(0) + 2 * settled.unwrap_or(0),
+        bytes: 2 * PREFIX + began.unwrap_or(0) + 2 * settled.unwrap_or(0),
         facts: 2,
     }
 }
@@ -341,4 +364,23 @@ fn select<'v>(value: &'v Value, path: &[PathSegment]) -> Option<&'v Value> {
             .all(|item| select(item, rest).is_some())
             .then_some(value),
     }
+}
+
+/// The items of the array `path` selects in `value`, if all of it is there: a
+/// wildcard makes one array of what the rest selects in every item, and what a
+/// later wildcard makes is flattened into it.
+fn items<'v>(value: &'v Value, path: &[PathSegment]) -> Option<Vec<&'v Value>> {
+    let wildcard = |path: &[PathSegment]| path.iter().position(|it| *it == PathSegment::Wildcard);
+    let Some(at) = wildcard(path) else {
+        return Some(select(value, path)?.as_array()?.iter().collect());
+    };
+    let (covered, rest) = (select(value, &path[..at])?.as_array()?, &path[at + 1..]);
+    if wildcard(rest).is_none() {
+        return covered.iter().map(|item| select(item, rest)).collect();
+    }
+    let mut flattened = Vec::new();
+    for item in covered {
+        flattened.extend(items(item, rest)?);
+    }
+    Some(flattened)
 }

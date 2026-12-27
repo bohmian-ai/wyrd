@@ -301,10 +301,10 @@ impl HistoryAccount {
         self.declared = declared_bytes(spec);
     }
 
-    /// Owe `evidence`, everything the outcome holds beyond the declared
-    /// inputs so far, and return whether it fits: once `producer` returned,
-    /// within what it and every other attempt still running were given for
-    /// it, and before any ran, beside everything recorded.
+    /// Owe `evidence` the outcome holds beyond the declared inputs, and
+    /// return whether it fits: what `producer` read, within what is left of
+    /// its own maximum, whatever other attempts still hold; or, before any
+    /// ran, everything there is, beside everything recorded.
     pub(crate) fn evidence(
         &mut self,
         producer: Option<&Producer>,
@@ -315,25 +315,22 @@ impl HistoryAccount {
         } else {
             Extent::encoded(evidence).unwrap_or(u64::MAX)
         };
-        let given = |sum: u64, room: &Room| sum.saturating_add(room.evidence);
         let fits = if producer.is_some() {
-            held <= self.rooms.iter().fold(self.evidence, given)
+            let own = |room: &&mut Room| room.producer.as_ref() == producer;
+            let room = self.rooms.iter_mut().find(own);
+            let given = room.map_or(0, |room| {
+                let given = std::mem::take(&mut room.evidence);
+                room.keep(room.left.less(owed(given)));
+                given
+            });
+            self.evidence = self.evidence.saturating_add(held);
+            held <= given
         } else {
-            let before = self.used().less(owed(self.evidence));
-            before.plus(owed(held)).fits(Extent::ORDINARY)
+            self.evidence = held;
+            self.used().fits(Extent::ORDINARY)
         };
-        if self.exhausted || !fits {
-            self.exhausted = true;
-            return false;
-        }
-        self.evidence = held;
-        for room in &mut self.rooms {
-            if producer.is_some() && room.producer.as_ref() == producer {
-                let reported = std::mem::take(&mut room.evidence);
-                room.keep(room.left.less(owed(reported)));
-            }
-        }
-        true
+        self.exhausted |= !fits;
+        !self.exhausted
     }
 
     /// Keep room for `need`, whose attempt is recorded as `sequence` if it
@@ -381,7 +378,7 @@ impl HistoryAccount {
 
     /// Give back what the room `id` did not use. An attempt that started and
     /// never returned may still have added evidence, so all it was given for
-    /// that stays owed until what there is is reported next.
+    /// that stays owed.
     pub(crate) fn release(&mut self, id: u64) {
         if let Some(at) = self.rooms.iter().position(|room| room.id == id) {
             let room = self.rooms.remove(at);

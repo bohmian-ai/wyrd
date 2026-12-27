@@ -76,11 +76,10 @@ pub trait Checkpoints: Send + Sync + 'static {
         growth: Growth<'_>,
     ) -> impl Future<Output = Result<Self::Room, EngineError>> + Send;
 
-    /// Account for `evidence`, everything the outcome will hold so far beyond
-    /// the declared inputs: fixed attachments, reported without a `producer`
-    /// before any block runs, and what tools read, reported once the attempt
-    /// `producer` returned. The engine tells only a
-    /// [limited](Self::LIMITED) store.
+    /// Account for `evidence` the outcome will hold beyond the declared
+    /// inputs: without a `producer`, everything there is before any block
+    /// runs, and with one, only what the tools of that attempt read, once it
+    /// returned. The engine tells only a [limited](Self::LIMITED) store.
     ///
     /// # Errors
     /// Returns a bounded reason when it is more than there was room for;

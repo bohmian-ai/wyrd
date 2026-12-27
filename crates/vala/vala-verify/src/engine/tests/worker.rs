@@ -21,7 +21,7 @@ use wyrd_spec::verification::state::{
     ApprovalOccurrence, ControlRecord, ExecutionState, InvocationRecord, RecordedApproval,
 };
 
-use vala_verify_history::{Chain, Extent, FRAME_BYTES, Fact, Facts};
+use vala_verify_history::{Chain, Extent, FRAME_BYTES, Fact, Facts, Footprint};
 use wyrd_runtime::resources::ByteCharge;
 
 use super::*;
@@ -100,6 +100,8 @@ struct Agents {
     sources: Consumed,
     /// The start of every prompt the provider only answers once permitted.
     held: Option<(&'static str, Semaphore)>,
+    /// Copies runs made of their admitted input.
+    copies: AtomicUsize,
     /// The live state of the last claim that reached them.
     live: Mutex<Option<Arc<RunState<Progress>>>>,
 }
@@ -341,7 +343,8 @@ impl AgentTool for ClaimTool {
                 let slot = SlotName::new(format!("read_{read}")).expect("slot");
                 let value = json!("x".repeat(length));
                 let mut sources = self.agents.sources.lock().expect("sources");
-                sources.insert(slot, InputDeclaration::Json { value });
+                let source = InputDeclaration::Json { value };
+                sources.insert(slot, (self.producer.clone(), source));
             }
             return Ok(args);
         }
@@ -644,17 +647,6 @@ impl ClaimHost for MemoryClaim<'_> {
     ) -> EngineOutcome {
         let _compute = self.worker.compute.acquire().await.expect("compute");
         *self.worker.agents.live.lock().expect("live state") = Some(Arc::clone(state));
-        let mut input = state.admission().inputs.clone();
-        if let Some(evidence) = self.worker.ci {
-            let ci = SlotName::new("ci").expect("slot");
-            state.accept_evidence(&ci, evidence).expect("accepted");
-            input.insert(
-                ci,
-                InputDeclaration::Json {
-                    value: json!("green"),
-                },
-            );
-        }
         let (agents, live) = (Arc::clone(&self.worker.agents), Arc::clone(state));
         let bounds = self.worker.agents.bounds.clone();
         let consumed = Arc::clone(&self.worker.agents.sources);
@@ -674,10 +666,20 @@ impl ClaimHost for MemoryClaim<'_> {
             BlockClock::default(),
             defer_unlanded_traces,
         );
-        let graph = match state.restore(graph) {
-            Ok(graph) => graph,
+        let copy = |admission: &Admission| {
+            self.worker.agents.copies.fetch_add(1, Ordering::SeqCst);
+            admission.inputs.clone()
+        };
+        let (graph, mut input) = match state.restore_admitted(graph, copy) {
+            Ok(restored) => restored,
             Err(error) => return EngineOutcome::classify(self.execution_id, error),
         };
+        if let Some(evidence) = self.worker.ci {
+            let ci = SlotName::new("ci").expect("slot");
+            state.accept_evidence(&ci, evidence).expect("accepted");
+            let value = json!("green");
+            input.insert(ci, InputDeclaration::Json { value });
+        }
         let graph = graph
             .with_approvals(self.decided())
             .with_host_work(work.clone());
@@ -1221,7 +1223,7 @@ async fn resumed(
 
 /// Run a fresh worker of `cards` until `queue` settled a claim, and assert it
 /// deferred with `code`, reached no effect and left the row as it was but for
-/// the lease.
+/// the lease. Returns what the claim would have reached.
 ///
 /// # Panics
 /// Panics when the claim ended otherwise, an effect ran, or progress, spend,
@@ -1231,7 +1233,7 @@ async fn deferred(
     code: &str,
     cards: &Cards,
     (recording, queue): &(MemoryRecording, MemoryQueue),
-) {
+) -> Arc<Agents> {
     let row = || queue.executions.lock().expect("queue").queued[0].clone();
     let (before, settled) = (row(), queue.settled().len());
     let agents = Arc::new(Agents::default());
@@ -1256,6 +1258,7 @@ async fn deferred(
     );
     assert_eq!(after.selected, before.selected, "{case}");
     assert_eq!(after.admitted, before.admitted, "{case}");
+    agents
 }
 
 /// A worker that dies after the queue selected the answer of `review`, before
@@ -2429,6 +2432,54 @@ async fn steps_that_do_not_fit_together_run_apart() {
     }
 }
 
+/// Three steps that run at once each read a source within their own maximum,
+/// and none is charged for what the others read. One admitted without any
+/// evidence ends the execution when it reads the same source, though another
+/// is still running with all of its own allowance unused.
+///
+/// # Panics
+/// Panics when a step pays for another's source or reads on another's
+/// allowance.
+#[tokio::test(start_paused = true)]
+async fn no_step_reads_on_the_allowance_of_another() {
+    let none = EffectBound {
+        evidence_bytes: 0,
+        ..BOUND
+    };
+    for (case, bound, held) in [
+        ("its own", BOUND, None),
+        ("another's", none, Some("Weigh ")),
+    ] {
+        let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
+        let agents = Arc::new(Agents {
+            bounds: [("narrow", Some(bound))].into(),
+            source: Some(900),
+            held: held.map(|prompt| (prompt, Semaphore::new(0))),
+            ..Agents::default()
+        });
+        let cards = registered(competing());
+        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+        submit(&engine, &cards);
+        let worker = MemoryWorker::new(&recording, &cards, &agents, true);
+        run_until(&engine, &worker, case, || !queue.settled().is_empty()).await;
+
+        assert_eq!(agents.calls().len(), 3, "{case}: they run together");
+        match (held, &queue.settled()[..]) {
+            (None, [ClaimSettlement::Complete(_)]) => {
+                let evidence = &recording.results.accepted()[0].outcome.evidence;
+                assert_eq!(evidence.len(), 3, "{case}");
+            }
+            (Some(_), [ClaimSettlement::Terminate(_, error)]) => {
+                assert_eq!(error.code, EXECUTION_EXHAUSTED, "{case}");
+                assert_eq!(agents.reads(), 1, "{case}");
+            }
+            (_, settled) => panic!("{case}: {settled:?}"),
+        }
+        agents.live.lock().expect("live state").take();
+        assert_eq!(recording.history.ledger.used(), 0, "{case}: memory is kept");
+    }
+}
+
 /// An execution whose next step has no maximum, or whose history already
 /// holds the most bytes or facts ordinary work may, reaches nothing and ends
 /// with one stable failure, which fits what was kept for it. A worker that
@@ -2615,12 +2666,14 @@ async fn losers_change_neither_the_next_step_nor_its_memory() {
 }
 
 /// An input that is small as stored and large as decoded is admitted by its
-/// decoded size: with memory for several of its stored copies an execution
-/// only defers, starting nothing, and with memory for it, it completes and
-/// its delivery keeps none.
+/// decoded size. With memory for several of its stored copies an execution
+/// only defers, starting nothing; so it does with memory to decode it and not
+/// for the copies its run makes, which gets it as far as dispatch. With
+/// memory for all of them it completes, and its delivery keeps none.
 ///
 /// # Panics
-/// Panics when it is decoded into memory nobody has, or memory is kept.
+/// Panics when it is decoded into memory nobody has, a refused run copied it,
+/// the second refusal comes before it was decoded, or memory is kept.
 #[tokio::test(start_paused = true)]
 async fn a_compact_input_waits_for_the_memory_it_decodes_into() {
     let cards = registered(dependent());
@@ -2628,17 +2681,31 @@ async fn a_compact_input_waits_for_the_memory_it_decodes_into() {
     let (recording, queue) = &restarted;
     let engine = VerificationEngine::new((), recording.clone(), queue.clone());
     let items = 100_000;
-    submit_over(&engine, &cards, json!({ "items": vec![0; items] }));
+    let answer = json!({ "items": vec![0; items] });
+    let decoded = Footprint::of(&answer).expect("it encodes").decoded;
+    submit_over(&engine, &cards, answer);
     let ledger = &recording.history.ledger;
-    let elsewhere = ledger.try_charge(ledger.available() - 8 * items as u64);
-    let elsewhere = elsewhere.expect("free memory");
-    deferred("no memory", RUNTIME_BUSY, &cards, &restarted).await;
-    assert!(ledger.available() >= 8 * items as u64, "memory is kept");
-    drop(elsewhere);
+    // It is decoded through buffers as large, and its run then copies it
+    // twice beside it.
+    for (case, free, dispatched) in [
+        ("not decoded", 8 * items as u64, false),
+        ("not copied", decoded * 5 / 2, true),
+    ] {
+        let elsewhere = ledger.try_charge(ledger.available() - free);
+        let elsewhere = elsewhere.expect("free memory");
+        let agents = deferred(case, RUNTIME_BUSY, &cards, &restarted).await;
+        assert_eq!(agents.copies.load(Ordering::SeqCst), 0, "{case}: copied");
+        let reached = agents.live.lock().expect("live state").take();
+        assert_eq!(reached.is_some(), dispatched, "{case}");
+        drop(reached);
+        assert_eq!(ledger.available(), free, "{case}: memory is kept");
+        drop(elsewhere);
+    }
     queue.executions.lock().expect("queue").settled.clear();
     let agents = Arc::new(Agents::default());
     let worker = MemoryWorker::new(recording, &cards, &agents, true);
     complete(&engine, &worker).await;
+    assert_eq!(agents.copies.load(Ordering::SeqCst), 1);
     agents.live.lock().expect("live state").take();
     assert_eq!(ledger.used(), 0, "a delivery keeps memory");
 }

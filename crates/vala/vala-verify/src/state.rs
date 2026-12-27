@@ -498,10 +498,19 @@ impl<W: VerificationRecording + 'static> RunState<W> {
 }
 
 impl<W: HistoryRecording, L: HistoryLease> RunState<SelectedProgress<W, L>> {
-    /// The pinned input the execution's verified history starts from.
-    #[must_use]
-    pub fn admission(&self) -> &Admission {
-        &self.origin
+    /// `engine` as [`Self::restore`] makes it, and what `copy` takes for its
+    /// run of the admission the execution started from. `copy` is called only
+    /// once the memory of a copy is charged.
+    ///
+    /// # Errors
+    /// As [`Self::restore`]; `copy` is then never called.
+    pub fn restore_admitted<T>(
+        self: &Arc<Self>,
+        engine: VerificationGraph,
+        copy: impl FnOnce(&Admission) -> T,
+    ) -> Result<(VerificationGraph<Self>, T), EngineError> {
+        let engine = self.restore(engine)?;
+        Ok((engine, copy(&self.origin)))
     }
 }
 

@@ -181,6 +181,8 @@ pub struct Candidate {
     payload: Vec<u8>,
     /// What the history takes with this revision as its end.
     extent: Extent,
+    /// Whether it ends in the terminal decision.
+    closed: bool,
     /// The payload's allocation, returned when the candidate is dropped.
     _memory: ByteCharge,
 }
@@ -220,6 +222,7 @@ impl Candidate {
     ) -> Result<Self, CandidateError> {
         let (facts, payload, memory, open) = facts.into_parts()?;
         let extent = before.plus(Extent::revision(payload.len(), facts));
+        let closed = open.is_some();
         let ordinary = open.map_or(extent, |open| before.plus(open));
         if !ordinary.fits(Extent::ORDINARY) || !extent.fits(Extent::LIMIT) {
             return Err(CandidateError::TooLarge);
@@ -240,6 +243,7 @@ impl Candidate {
             frames: frame_count(payload.len()).ok_or(CandidateError::TooLarge)?,
             payload,
             extent,
+            closed,
             _memory: memory,
         })
     }
@@ -263,6 +267,7 @@ impl Candidate {
                 .map_or(selected.digest, |parent| parent.input),
             selected,
             extent: self.extent,
+            closed: self.closed,
         }
     }
 
@@ -290,6 +295,9 @@ pub enum CandidateError {
     /// The payload or the revision exceeds what a history can hold.
     #[error("the revision exceeds what a history can hold")]
     TooLarge,
+    /// The history already ended in a terminal decision.
+    #[error("nothing follows a terminal decision")]
+    Closed,
 }
 
 /// The selected end of one execution's history, which the next revision
@@ -304,6 +312,8 @@ pub struct Chain {
     pub(crate) selected: Pointer,
     /// What every revision up to it takes.
     pub(crate) extent: Extent,
+    /// Whether it ends in the terminal decision, which nothing follows.
+    pub(crate) closed: bool,
 }
 
 impl Chain {
@@ -328,9 +338,13 @@ impl Chain {
     /// `facts` as the one revision that can follow the selected one.
     ///
     /// # Errors
-    /// Returns [`CandidateError::Encode`] when a fact did not encode, and
-    /// [`CandidateError::TooLarge`] past what a history can hold.
+    /// Returns [`CandidateError::Closed`] when the selected one holds the
+    /// terminal decision, [`CandidateError::Encode`] when a fact did not
+    /// encode, and [`CandidateError::TooLarge`] past what a history can hold.
     pub fn next(&self, facts: Facts) -> Result<Candidate, CandidateError> {
+        if self.closed {
+            return Err(CandidateError::Closed);
+        }
         let revision = self
             .selected
             .revision

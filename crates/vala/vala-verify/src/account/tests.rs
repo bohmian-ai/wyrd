@@ -235,56 +235,75 @@ fn nothing_is_recorded_past_an_attempts_maximum() {
     }
 }
 
-/// Evidence only the outcome holds is owed from the moment it may be added:
-/// it may grow by what running attempts were given for it, whichever of them
-/// read it, and no further. What an attempt that never reported may have
-/// added stays owed.
+/// Evidence only the outcome holds is owed from the moment it may be added.
+/// Of two attempts running at once each may add exactly what it was given,
+/// and not a byte of what the other still holds, in whichever order they
+/// return. What an attempt that never reported may have added stays owed.
 ///
 /// # Panics
-/// Panics when evidence is free, an allowance is given twice or refused, or
-/// an excess is accepted.
+/// Panics when evidence is free, an allowance is given twice, shared or
+/// refused, or an excess is accepted.
 #[test]
 fn evidence_only_the_outcome_holds_is_owed() {
     let read = |slot: &str, length: usize| {
         let value = json!("x".repeat(length));
-        (
-            SlotName::new(slot).expect("slot"),
-            InputDeclaration::Json { value },
-        )
+        let slot = SlotName::new(slot).expect("slot");
+        BTreeMap::from([(slot, InputDeclaration::Json { value })])
     };
     let size = |evidence: &BTreeMap<_, _>| Extent::encoded(evidence).expect("it encodes");
-    let attached = BTreeMap::from([read("file", 100)]);
-    let mut full = super::tests::account(Extent::ORDINARY.less(owed(size(&attached) - 1)));
+    let attached = read("file", 100);
+    let mut full = account(Extent::ORDINARY.less(owed(size(&attached) - 1)));
     assert!(!full.evidence(None, &attached), "it cannot fit");
-    let mut all = attached.clone();
-    all.extend([read("more", 500)]);
-    let bound = EffectBound {
-        evidence_bytes: size(&all) - size(&attached),
-        ..EffectBound::returning(0)
-    };
-    let started = || {
+
+    let (large, small) = (read("more", 500), read("less", 5));
+    let started = |allowances: [u64; 2]| {
         let mut account = account(Extent::default());
         assert!(account.evidence(None, &attached));
-        assert_eq!(account.used().bytes, owed(size(&attached)).bytes);
-        let room = account.reserve(&effect("a", Some(bound)), None);
-        assert!(account.capture(&began(1, &attempt("a"))));
-        let Reserved::Room(room) = room else {
-            panic!("it fits");
-        };
-        (account, room)
+        assert_eq!(account.used(), owed(size(&attached)));
+        let rooms = ["a", "b"].into_iter().zip(1..).zip(allowances);
+        let rooms = rooms.map(|((step, sequence), evidence_bytes)| {
+            let bound = EffectBound {
+                evidence_bytes,
+                ..EffectBound::returning(0)
+            };
+            let room = account.reserve(&effect(step, Some(bound)), None);
+            assert!(account.capture(&began(sequence, &attempt(step))));
+            let Reserved::Room(room) = room else {
+                panic!("it fits");
+            };
+            room
+        });
+        let rooms: Vec<_> = rooms.collect();
+        (account, rooms)
     };
-    let (mut account, _) = started();
-    assert!(account.evidence(Some(&attempt("a")), &all));
-    assert_eq!(account.evidence, size(&all));
-    assert!(account.evidence(Some(&attempt("a")), &all), "unchanged");
-    let mut over = all.clone();
-    over.extend([read("again", 0)]);
-    assert!(!account.evidence(Some(&attempt("a")), &over), "given twice");
-    assert!(account.exhausted());
+    let (a, b) = (attempt("a"), attempt("b"));
+    let all = size(&attached) + size(&large) + size(&small);
+    for order in [[(&a, &large), (&b, &small)], [(&b, &small), (&a, &large)]] {
+        let (mut account, _) = started([size(&large), size(&small)]);
+        let promised = account.used().plus(account.promised());
+        for (producer, evidence) in order {
+            assert!(account.evidence(Some(producer), evidence), "{producer:?}");
+        }
+        assert_eq!(account.evidence, all);
+        assert_eq!(account.used().plus(account.promised()), promised);
+        assert!(!account.evidence(Some(&b), &small), "given twice");
+        assert!(account.exhausted());
+    }
+    for tight in [0, size(&small) - 1] {
+        let (mut account, _) = started([size(&large), tight]);
+        assert!(
+            !account.evidence(Some(&b), &small),
+            "from another's: {tight}"
+        );
+        assert!(account.exhausted());
+        assert_eq!(account.rooms[0].evidence, size(&large));
+    }
 
-    let (mut account, room) = started();
-    account.release(room);
-    assert_eq!(account.evidence, size(&all), "it may have been added");
+    let (mut account, rooms) = started([size(&large), size(&small)]);
+    for room in rooms {
+        account.release(room);
+    }
+    assert_eq!(account.evidence, all, "it may have been added");
 }
 
 /// What an attempt records comes out of its own room until it is spent:

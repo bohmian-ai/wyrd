@@ -1674,8 +1674,9 @@ fn only_a_wholly_durable_input_is_selected() {
 /// A Verifier that cannot complete over its input within what an execution
 /// records is refused before anything is staged: its input alone leaves too
 /// little, or its steps and checks certainly make more invocations than fit,
-/// down to the last fact and however their paths rejoin. Work that
-/// might never run is not held against it.
+/// down to the last fact and however their paths rejoin. The items a fanout
+/// freezes before its first member are one more fact and are stored once
+/// more. Work that might never run is not held against it.
 ///
 /// # Panics
 /// Panics when impossible work is staged, possible work is refused, or a
@@ -1684,7 +1685,7 @@ fn only_a_wholly_durable_input_is_selected() {
 fn work_that_can_never_fit_is_refused() {
     let engine = hosted(MemoryResources::new(answer_is_one()));
     let target = engine.resources.target.clone().expect("a target");
-    let input = |length: usize| Admission {
+    let input = |answer: Value| Admission {
         identity: ExecutionIdentity {
             verifier: target.verifier.clone(),
             subject: target.subject.clone(),
@@ -1693,7 +1694,7 @@ fn work_that_can_never_fit_is_refused() {
             owner_card_uid: None,
         },
         inputs: serde_json::from_value(json!({
-            "answer": { "kind": "json", "value": "x".repeat(length) },
+            "answer": { "kind": "json", "value": answer },
         }))
         .expect("the input decodes"),
     };
@@ -1743,24 +1744,76 @@ fn work_that_can_never_fit_is_refused() {
         });
         serde_json::from_value::<VerifierSpec>(spec).expect("a spec")
     };
+    let over = |items: &str| {
+        let items = json!({ "items": items, "max_items": 100_000 });
+        fanout(0, json!({ "foreach": items }))
+    };
+    let (every, nested) = (over("inputs.answer"), over("inputs.answer[*][*]"));
     let ordinary = usize::try_from(Extent::ORDINARY.bytes).expect("addressable");
-    for (case, spec, length, fits) in [
-        ("a small input", &*target.spec, 1, true),
-        ("a filling input", &*target.spec, ordinary, false),
-        ("a fanout that fits", &fanout(24_000, json!({})), 1, true),
-        ("a fanout too wide", &fanout(25_000, json!({})), 1, false),
-        ("exactly every fact", &whole(24_999, json!([])), 1, true),
-        ("one check too many", &whole(24_999, checks), 1, false),
-        ("a diamond that fits", &diamond(8_333), 1, true),
-        ("a diamond too wide", &diamond(8_334), 1, false),
-        ("one that may be skipped", &fanout(25_000, when), 1, true),
+    let text = |length: usize| json!("x".repeat(length));
+    let members = |count: usize| json!(vec![0; count]);
+    // One item takes its bytes in the input and again once frozen; frame
+    // headers and what else is recorded beside them are less than `beside`.
+    let beside = 16 * 1024;
+    let item = |stored: usize| json!([text(stored / 2)]);
+    for (case, spec, answer, fits) in [
+        ("a small input", &*target.spec, text(1), true),
+        ("a filling input", &*target.spec, text(ordinary), false),
+        (
+            "a fanout that fits",
+            &fanout(24_000, json!({})),
+            text(1),
+            true,
+        ),
+        (
+            "a fanout too wide",
+            &fanout(25_000, json!({})),
+            text(1),
+            false,
+        ),
+        (
+            "exactly every fact",
+            &whole(24_999, json!([])),
+            text(1),
+            true,
+        ),
+        ("one check too many", &whole(24_999, checks), text(1), false),
+        ("items for every fact", &every, members(24_998), true),
+        ("one item too many", &every, members(24_999), false),
+        (
+            "nested items that fit",
+            &nested,
+            json!([members(24_998), []]),
+            true,
+        ),
+        (
+            "a nested item too many",
+            &nested,
+            json!([members(24_998), [0]]),
+            false,
+        ),
+        (
+            "an item stored twice",
+            &every,
+            item(ordinary - beside),
+            true,
+        ),
+        ("an item too long", &every, item(ordinary), false),
+        ("a diamond that fits", &diamond(8_333), text(1), true),
+        ("a diamond too wide", &diamond(8_334), text(1), false),
+        (
+            "one that may be skipped",
+            &fanout(25_000, when),
+            text(1),
+            true,
+        ),
     ] {
         let key = HistoryKey {
             tenant: DataTenantId::new_v7(),
             execution: ExecutionId::new_v7(),
         };
         let capacity = engine.reserve_submission().expect("capacity is free");
-        let submitted = engine.submit_history(capacity, key, spec, &input(length), "history");
+        let submitted = engine.submit_history(capacity, key, spec, &input(answer), "history");
         let staged = || engine.recording.history.staged.lock().expect("staged");
         assert_eq!(submitted.is_ok(), fits, "{case}: {submitted:?}");
         assert_eq!(staged().len(), usize::from(fits), "{case}");

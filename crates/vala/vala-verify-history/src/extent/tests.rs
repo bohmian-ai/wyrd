@@ -269,8 +269,10 @@ fn nothing_past_a_limit_is_offered() {
     assert!(matches!(early, Err(CandidateError::TooLarge)));
 }
 
-/// Nothing follows a terminal decision: not in its batch, and no later
-/// revision another writer stored, an empty one included.
+/// Nothing follows a terminal decision: not in its batch, not as a later
+/// revision offered by its writer or by one that read it back, however much
+/// of the history is left, and not as one another writer stored anyway. An
+/// empty revision is no exception.
 ///
 /// # Panics
 /// Panics when something does.
@@ -281,9 +283,23 @@ fn a_decision_is_last() {
     let mut facts = captured(&ledger, &[failed("")]);
     assert!(!facts.capture_if(&turn(""), |_, _| true));
     let ended = input.chain().next(facts).expect("fits");
-    assert_eq!(refusal(&ledger, &[&input, &ended]), None);
-    for later in [vec![], vec![turn("")]] {
-        let later = ended.chain().next(captured(&ledger, &later)).expect("fits");
-        assert!(refusal(&ledger, &[&input, &ended, &later]).is_some());
+    let mut reader = HistoryReader::new(&ledger, [(key(), ended.pointer())]);
+    for frame in [&ended, &input].into_iter().flat_map(Candidate::frames) {
+        reader.push(frame);
+    }
+    let (_, read) = reader.finish().pop().expect("one execution");
+    let read = read.expect("it reads").chain;
+    for later in [vec![], vec![turn("")], vec![failed("")]] {
+        for chain in [ended.chain(), read] {
+            let offered = chain.next(captured(&ledger, &later));
+            assert!(matches!(offered, Err(CandidateError::Closed)), "{later:?}");
+        }
+        let unaware = Chain {
+            closed: false,
+            ..ended.chain()
+        };
+        let later = unaware.next(captured(&ledger, &later)).expect("fits");
+        let refused = refusal(&ledger, &[&input, &ended, &later]);
+        assert!(refused.is_some(), "a reader accepts it");
     }
 }

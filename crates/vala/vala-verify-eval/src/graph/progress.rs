@@ -298,9 +298,9 @@ impl<C: Checkpoints> VerificationGraph<C> {
         Ok(())
     }
 
-    /// Tell a store with limits what the outcome will hold so far beyond the
-    /// declared inputs: before any block runs, or once the attempt
-    /// `producer` returned.
+    /// Tell a store with limits what the outcome will hold beyond the
+    /// declared inputs: everything so far, before any block runs, or what the
+    /// attempt `producer` added, once it returned.
     ///
     /// # Errors
     /// Returns [`EngineError::Checkpoint`] when it is more than there was
@@ -309,10 +309,15 @@ impl<C: Checkpoints> VerificationGraph<C> {
         let Some(checkpointed) = self.checkpoints.as_ref().filter(|_| C::LIMITED) else {
             return Ok(());
         };
-        let read = self.evidence.as_ref().map(|reader| reader.consumed());
+        let read = self.evidence.as_ref().map(|reader| match producer {
+            Some(producer) => reader.consumed_by(producer),
+            None => reader.consumed(),
+        });
         let mut evidence = read.unwrap_or_default();
-        let attached = self.attached.iter().flat_map(|(_, files)| files);
-        evidence.extend(attached.map(|(_, slot, file)| (slot.clone(), file.clone())));
+        if producer.is_none() {
+            let attached = self.attached.iter().flat_map(|(_, files)| files);
+            evidence.extend(attached.map(|(_, slot, file)| (slot.clone(), file.clone())));
+        }
         checkpointed
             .store
             .evidence(producer, &evidence)

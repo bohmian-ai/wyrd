@@ -1,7 +1,7 @@
 ---
 id: TASK-006
 kind: implementation
-status: review
+status: complete
 spec: SPEC-verification-storage
 spec_revision: 1
 requirements: [REQ-001, REQ-005, REQ-009, REQ-011, REQ-014, REQ-015]

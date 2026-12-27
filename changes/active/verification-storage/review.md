@@ -71,3 +71,12 @@ acceptance remain open.
 - **Verdict:** `PASS` (Round 3)
 - **Closed findings:** F1, F2, F3, F4.
 - **Summary:** Independent private `github_delivery` / `github_delivery_cancelled` outcomes in `execution_history` (leaving `accepted_revision` / `accepted_digest` unchanged), selective missing-delivery recovery on restart, first-outcome immutability & extraction reuse across re-park and receipt expiry, pre-mutation PR generation and access revalidation after each GitHub lookup, reservation identity without input, and REQ-015 `1 PG / 1 Bifrost / 2 waves` live-detail check at 1 and 50 outcomes verified clean.
+
+## TASK-007
+
+- **Candidate:** `85531a504` (base `4fa28d593`, `main` `024900da9`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Open findings:**
+  - **F1 (REQ-015):** Scoped Drift predecessors (`sql.rs:645-674`, `sources.rs:789-811`) fail to propagate the 30 selected predecessor `execution_id`s past the scoped reader's masked join key, scanning every published lifecycle/history file in the tenant; `published.rs:697-716` omits the scoped predecessor pruning check. Preserve authorization, propagate the selected predecessor identities into the output read within the same statement, and add the scoped predecessor case to `discovery_opens_only_the_days_its_window_needs`.
+  - **F2 (REQ-012 — awaiting maintainer decision):** `sql.rs:285-305` executes the private lifecycle CTE (seeing `status = 'running'`) while returning the public-table CTE in `executed_sql` (where `REQ-011` withholds non-terminal queued events, so `running` reads as `pending` or disappears under `status = 'running'`). Awaiting maintainer choice between preserving public-SQL Open-in-Query semantics, returning `executed_sql: None`, or revising `REQ-011`.

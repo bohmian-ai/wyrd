@@ -69,6 +69,9 @@ hosted activation or performance sweep.
    are accepted on a budget of 24,998 and refused on 24,999. A fanout that
    reads the output of an Agent step the budget stops is skipped and freezes
    nothing; one that reads its status, verdict or publications still does.
+   An empty array is frozen whatever the step reads. The first iteration of a
+   repeat counts even when its `until` can never be read: 25,001 such members
+   are accepted on a budget of 24,999 and refused on 25,000.
 2. **REQ-006, 007, 008 — Concurrent admission.** At the real effect boundary
    hold one admitted effect open while another fits alone but both exceed
    capacity. Exercise bytes and events independently. Observe no unauthorized

@@ -41,8 +41,10 @@ struct Plan<'a> {
     /// Which of them run is then undecided, so none is among [`Self::steps`],
     /// but it is certainly spent: only a spent budget keeps one from running.
     spent: Option<u32>,
-    /// Each step that certainly succeeds, and how many members it has.
+    /// Each step whose members certainly run, and how many it has.
     steps: BTreeMap<&'a TaskId, (&'a Step, u32)>,
+    /// The steps that certainly succeed, whose output others can read.
+    answered: BTreeSet<&'a TaskId>,
     /// What freezing the items of every fanout that certainly starts records,
     /// without frame headers.
     frozen: Extent,
@@ -57,6 +59,7 @@ impl<'a> Plan<'a> {
             input,
             spent: None,
             steps: BTreeMap::new(),
+            answered: BTreeSet::new(),
             frozen: Extent::default(),
         };
         plan.decide();
@@ -73,10 +76,12 @@ impl<'a> Plan<'a> {
 
     /// Decide every step once, each after those it follows. A fanout freezes
     /// its items before any member asks for the Agent budget, so one that
-    /// starts records them even when that is spent. One whose `until` reads a
-    /// step that might not succeed might not succeed itself.
+    /// starts records them even when that is spent. A repeat runs once before its
+    /// `until` is read, so one that reads a step that might not succeed runs
+    /// but might not succeed itself. Without a member nothing can fail.
     fn decide(&mut self) {
         self.steps.clear();
+        self.answered.clear();
         self.frozen = Extent::default();
         let declared: BTreeMap<_, _> = self.spec.steps.iter().map(|it| (&it.id, it)).collect();
         let stages = self.spec.plan().map(|plan| plan.stages).unwrap_or_default();
@@ -85,12 +90,15 @@ impl<'a> Plan<'a> {
                 && let Some(members) = self.members(step)
             {
                 self.frozen = self.frozen.plus(self.freeze(step));
+                let runs = self.spent.is_none() || !matches!(step.action, Action::Agent(_));
                 let until = step.repeat.as_ref();
                 let until = until.and_then(|repeat| repeat.until.path.step());
-                if (self.spent.is_none() || !matches!(step.action, Action::Agent(_)))
-                    && until.is_none_or(|id| *id == step.id || self.steps.contains_key(id))
-                {
+                let settles = until.is_none_or(|id| *id == step.id || self.answered.contains(id));
+                if members == 0 || runs {
                     self.steps.insert(&step.id, (step, members));
+                }
+                if members == 0 || runs && settles {
+                    self.answered.insert(&step.id);
                 }
             }
         }
@@ -99,7 +107,8 @@ impl<'a> Plan<'a> {
     /// How many members `step` certainly starts once everything before it
     /// settled, or `None` when it might not run: it has a condition or
     /// alternatives, or reads something that might not be there. The steps it
-    /// only follows need not succeed, or even run.
+    /// only follows need not succeed, or even run, and an empty fanout starts
+    /// whatever its members would read.
     fn members(&self, step: &Step) -> Option<u32> {
         if step.when.is_some() || !matches!(step.depends_on, DependsOn::After(_)) {
             return None;
@@ -115,6 +124,9 @@ impl<'a> Plan<'a> {
                 members
             }
         };
+        if members == 0 {
+            return Some(0);
+        }
         let reads = match &step.action {
             // JSON is no evidence to extract from.
             Action::Extract {
@@ -158,6 +170,12 @@ impl<'a> Plan<'a> {
         u32::try_from(items.iter().filter(has).count()).ok()
     }
 
+    /// The step `id` and how many members it has, when it certainly succeeds.
+    fn answer(&self, id: &TaskId) -> Option<(&'a Step, u32)> {
+        let step = self.steps.get(id).copied();
+        step.filter(|_| self.answered.contains(id))
+    }
+
     /// The JSON input `reference` starts from, when it was supplied.
     fn supplied(&self, reference: &Reference) -> Option<&'a Value> {
         match self.input.inputs.get(reference.slot()?)? {
@@ -184,9 +202,9 @@ impl<'a> Plan<'a> {
                 whole && (deferred || self.input.inputs.contains_key(slot))
             }
             ReferenceRoot::StepOutput(id) if own(id) => whole,
-            ReferenceRoot::StepOutput(id) => self.steps.get(id).is_some_and(|(step, members)| {
+            ReferenceRoot::StepOutput(id) => self.answer(id).is_some_and(|(step, members)| {
                 let member = match reference.path.as_slice() {
-                    [PathSegment::Index(at)] => *at < *members as usize,
+                    [PathSegment::Index(at)] => *at < members as usize,
                     [PathSegment::Wildcard] => true,
                     _ => false,
                 };
@@ -202,8 +220,8 @@ impl<'a> Plan<'a> {
                     })
             }
             ReferenceRoot::StepPublications { step: id, name } => {
-                let single = |(step, _): &(&Step, u32)| step.foreach.is_none();
-                !own(id) && (name.is_none() || self.steps.get(id).is_some_and(single))
+                let single = |(step, _): (&Step, u32)| step.foreach.is_none();
+                !own(id) && (name.is_none() || self.answer(id).is_some_and(single))
             }
             ReferenceRoot::StepStatus(_)
             | ReferenceRoot::RequirementId

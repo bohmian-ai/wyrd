@@ -1814,7 +1814,8 @@ fn work_that_can_never_fit_is_refused() {
         spec.steps[0].requirements.clear();
         spec
     };
-    let reading = |reference: &str| after(24_999, 30_000, json!({ "inputs": { "it": reference } }));
+    let reading =
+        |budget, reference: &str| after(budget, 30_000, json!({ "inputs": { "it": reference } }));
     let collected = json!({ "workspace": { "/inputs/all": "steps.first.publications" } });
     let mut skippable = fanout(25_000, json!({ "depends_on": ["first"] }));
     let mut first = fanout(1, when.clone()).steps.remove(0);
@@ -1833,6 +1834,21 @@ fn work_that_can_never_fit_is_refused() {
         "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." },
         "inputs": { "it": "steps.again.output" } } });
     unsettled.steps[0] = serde_json::from_value(each).expect("a step");
+    // Nothing can fail the same step without a member.
+    let mut vacant = unsettled.clone();
+    for step in &mut vacant.steps {
+        if step.id.as_str() == "again" {
+            step.foreach.as_mut().expect("a fanout").count = Some(0);
+        }
+    }
+    // Agents that repeat until the skippable step answers.
+    let repeated = |budget| {
+        let again = json!({ "action": agent, "repeat": { "max_iterations": 2,
+            "until": { "path": "steps.first.output", "operator": "equals", "expected": 0 } } });
+        let mut spec = fanout(25_001, again);
+        spec.steps.push(skippable.steps[1].clone());
+        budgeted(budget, spec)
+    };
     // One long item among `count`, which leaves `free` bytes once frozen.
     let long = |free: usize, count: usize| {
         let mut items = vec![json!(0); count - 1];
@@ -1991,19 +2007,19 @@ fn work_that_can_never_fit_is_refused() {
         ),
         (
             "items never frozen without an output",
-            &reading("steps.first.output"),
+            &reading(24_999, "steps.first.output"),
             members(25_001),
             true,
         ),
         (
             "items frozen beside a status",
-            &reading("steps.first.status"),
+            &reading(24_999, "steps.first.status"),
             members(25_001),
             false,
         ),
         (
             "items frozen beside a verdict",
-            &reading("steps.first.requirements.sound.outcome"),
+            &reading(24_999, "steps.first.requirements.sound.outcome"),
             members(25_001),
             false,
         ),
@@ -2024,6 +2040,36 @@ fn work_that_can_never_fit_is_refused() {
             &unsettled,
             text(1),
             true,
+        ),
+        (
+            "a fanout reading an empty one that repeats",
+            &vacant,
+            text(1),
+            false,
+        ),
+        (
+            "no items frozen without an output",
+            &reading(24_998, "steps.first.output"),
+            members(0),
+            true,
+        ),
+        (
+            "no items frozen past every fact",
+            &reading(24_999, "steps.first.output"),
+            members(0),
+            false,
+        ),
+        (
+            "first iterations for every fact",
+            &repeated(24_999),
+            text(1),
+            true,
+        ),
+        (
+            "first iterations past every fact",
+            &repeated(25_000),
+            text(1),
+            false,
         ),
         ("costly checks", &costly(&code), text(1), false),
         (

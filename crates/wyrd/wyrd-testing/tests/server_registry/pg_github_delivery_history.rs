@@ -30,7 +30,7 @@ use wyrd_testing::StatementCapture;
 use wyrd_testing::lock_waits::forget_read_cuts;
 use wyrd_testing::server_journeys::github_pr::expire_receipts;
 
-use super::pg_github_delivery::{bound_on, gated, located, outcome, user};
+use super::pg_github_delivery::{bound_on, gated, located, user};
 use super::pg_github_pull_request_extraction::{Deployment, INSTALLATION, PR, REPOSITORY, sha};
 
 /// The table outcomes and histories are stored in.
@@ -123,16 +123,23 @@ async fn inspect(deployment: &Deployment, execution: Uuid) -> Value {
 }
 
 /// The inspection of `execution` once an outcome is recorded for what it
-/// selects now.
+/// selects now. Until then a revision selected but not visible yet is
+/// refused as unavailable, and is read again.
 ///
 /// # Panics
-/// Panics when none is in time.
+/// Panics when none is in time, or the read is refused otherwise.
 async fn recorded(deployment: &Deployment, execution: Uuid) -> Value {
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        let served = inspect(deployment, execution).await;
-        if served["github_delivery"]["status"] != "pending" {
-            return served;
+        let (status, served) = deployment.answer(&uri).await;
+        if status == StatusCode::OK {
+            if served["github_delivery"]["status"] != "pending" {
+                return served;
+            }
+        } else {
+            let unavailable = "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
+            assert_eq!(served["code"], unavailable, "{served}");
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -279,7 +286,7 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
     deployment.admit(&sha('a'), "opened").await;
     let (review, _) = checked(&deployment, "wyrd/review").await;
     let (waiting, check) = checked(&deployment, "wyrd/gated").await;
-    let reviewed = outcome(&deployment, review).await;
+    let reviewed = recorded(&deployment, review).await;
     assert_eq!(reviewed["github_delivery"], json!({"status": "delivered"}));
     let parked = recorded(&deployment, waiting).await;
     assert_eq!(parked["status"], "waiting", "{parked}");
@@ -348,7 +355,7 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
 /// installation is removed, with the pull request unchanged: the stalled
 /// delivery sends nothing more, and the refusal it records beside the first
 /// outcome replaces neither that outcome, its metadata nor its reference to
-/// the report, which stays readable, and reads no source again.
+/// the report, which stays readable. Neither delivery reads a source again.
 ///
 /// # Panics
 /// Panics when anything is sent without access, or the first outcome, the
@@ -361,9 +368,10 @@ async fn the_first_github_delivery_outcome_survives_a_later_refusal() {
         .stall_next_delivery_request("POST /check-runs");
     let execution = deployment.admit(&sha('a'), "opened").await;
     held.arrived().await;
+    let reads = deployment.mock.repository_reads(REPOSITORY);
 
     let owner = Owner::start(&deployment);
-    let served = outcome(&deployment, execution).await;
+    let served = recorded(&deployment, execution).await;
     assert_eq!(served["github_delivery"], json!({"status": "delivered"}));
     owner.stop().await;
     let first = stored(&deployment, execution).await;
@@ -376,16 +384,14 @@ async fn the_first_github_delivery_outcome_survives_a_later_refusal() {
     });
     let kept = ("github_delivery".to_owned(), revision, digest, recorded);
     assert_eq!(first, std::slice::from_ref(&kept));
-    let reads = deployment.mock.repository_reads(REPOSITORY);
+    assert_eq!(
+        deployment.mock.repository_reads(REPOSITORY),
+        reads,
+        "recovery reads no source again"
+    );
 
     expire_receipts(&deployment.server, &[HISTORY]).await;
-    let deleted = json!({"action": "deleted", "installation": {"id": INSTALLATION}});
-    let base = deployment.server.base_url().expect("bound");
-    let status = deployment
-        .mock
-        .deliver(base, "installation", &deleted)
-        .await;
-    assert_eq!(status.expect("delivery sends"), StatusCode::ACCEPTED);
+    uninstall(&deployment).await;
     let seen = deployment.mock.delivery_requests().len();
     held.release();
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -425,38 +431,92 @@ async fn the_first_github_delivery_outcome_survives_a_later_refusal() {
     assert_eq!(deployment.mock.repository_reads(REPOSITORY), reads);
 }
 
-/// A new head replaces the pull request's generation while the first
-/// delivery is in flight, with access intact: nothing more is sent for the
-/// replaced execution, whose outcome is skipped, while the new one is
-/// delivered.
+/// The lookups a delivery makes before it changes GitHub, by method and path:
+/// its Check's, then its review's.
+const LOOKUPS: [&str; 2] = ["GET /commits/", "GET /pulls/"];
+
+/// Remove the App's installation, as GitHub tells Wyrd of it, leaving the
+/// pull request as it was.
+///
+/// # Panics
+/// Panics when the event is not accepted.
+async fn uninstall(deployment: &Deployment) {
+    let deleted = json!({"action": "deleted", "installation": {"id": INSTALLATION}});
+    let base = deployment.server.base_url().expect("bound");
+    let status = deployment
+        .mock
+        .deliver(base, "installation", &deleted)
+        .await;
+    assert_eq!(status.expect("delivery sends"), StatusCode::ACCEPTED);
+}
+
+/// A new head replaces the pull request's generation, with access intact,
+/// while the first delivery's create is in flight or while GitHub still holds
+/// its successful answer to a lookup. Nothing more is written for the replaced
+/// execution, whose outcome is skipped, while the new one is delivered.
 ///
 /// # Panics
 /// Panics when the replaced execution is written again or not skipped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_generation_is_sent_no_github_delivery() {
-    let deployment = selecting(&[("review", located())], true).await;
-    deployment.serve_b();
-    let held = deployment
-        .mock
-        .stall_next_delivery_request("POST /check-runs");
-    let first = deployment.admit(&sha('a'), "opened").await;
-    held.arrived().await;
-    let second = deployment.admit(&sha('b'), "synchronize").await;
-    let delivered = outcome(&deployment, second).await;
-    assert_eq!(delivered["github_delivery"], json!({"status": "delivered"}));
-    let seen = deployment.mock.delivery_requests().len();
-    held.release();
+    for request in ["POST /check-runs"].into_iter().chain(LOOKUPS) {
+        let deployment = selecting(&[("review", located())], true).await;
+        deployment.serve_b();
+        let held = if LOOKUPS.contains(&request) {
+            deployment.mock.hold_next_delivery_request(request)
+        } else {
+            deployment.mock.stall_next_delivery_request(request)
+        };
+        let first = deployment.admit(&sha('a'), "opened").await;
+        held.arrived().await;
+        let second = deployment.admit(&sha('b'), "synchronize").await;
+        let delivered = recorded(&deployment, second).await;
+        assert_eq!(
+            delivered["github_delivery"],
+            json!({"status": "delivered"}),
+            "access is intact: {request}"
+        );
+        let seen = deployment.mock.delivery_requests().len();
+        held.release();
 
-    let skipped = outcome(&deployment, first).await;
-    assert_eq!(
-        skipped["github_delivery"],
-        json!({"status": "skipped", "reason": "superseded"})
-    );
-    assert_eq!(writes(&deployment, seen), Vec::<String>::new());
-    let checks = deployment.mock.check_runs(REPOSITORY);
-    let heads: Vec<_> = checks.iter().map(|check| &check["head_sha"]).collect();
-    assert_eq!(heads, [&json!(sha('b'))], "access is intact");
-    assert_eq!(deployment.mock.reviews(REPOSITORY, PR).len(), 1);
+        let skipped = recorded(&deployment, first).await;
+        assert_eq!(
+            skipped["github_delivery"],
+            json!({"status": "skipped", "reason": "superseded"}),
+            "{request}"
+        );
+        assert_eq!(writes(&deployment, seen), Vec::<String>::new(), "{request}");
+        let reviews = deployment.mock.reviews(REPOSITORY, PR);
+        assert_eq!(reviews.len(), 1, "the new head's alone: {request}");
+    }
+}
+
+/// The installation is removed, with the pull request unchanged, while GitHub
+/// still holds its successful answer to a lookup of the first delivery.
+/// Nothing is sent once that answer arrives, and the outcome is skipped.
+///
+/// # Panics
+/// Panics when anything is sent without access or the outcome differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn access_removed_during_a_lookup_is_sent_no_github_delivery() {
+    for request in LOOKUPS {
+        let deployment = selecting(&[("review", located())], true).await;
+        let held = deployment.mock.hold_next_delivery_request(request);
+        let execution = deployment.admit(&sha('a'), "opened").await;
+        held.arrived().await;
+        uninstall(&deployment).await;
+        let seen = deployment.mock.delivery_requests().len();
+        held.release();
+
+        let skipped = recorded(&deployment, execution).await;
+        assert_eq!(
+            skipped["github_delivery"],
+            json!({"status": "skipped", "reason": "access_removed"}),
+            "{request}"
+        );
+        let requests = deployment.mock.delivery_requests();
+        assert_eq!(requests.len(), seen, "{request}: {requests:?}");
+    }
 }
 
 /// An execution refused at its reservation, because the person it acts for
@@ -530,12 +590,13 @@ async fn inspecting_a_github_delivery_costs_the_same_at_any_number_of_outcomes()
             .instrument(tracing::info_span!("detail.request"))
             .await;
         assert_eq!(capture.take().len(), 1, "the capture sees queue reads");
-        drain(capture);
-        let served = inspect(&deployment, execution)
-            .instrument(tracing::info_span!("detail.request"))
-            .await;
-        assert_eq!(served, warm);
-        one_of_each(capture, &format!("inspection at {count}"));
+        one_of_each(capture, &format!("inspection at {count}"), async || {
+            let served = inspect(&deployment, execution)
+                .instrument(tracing::info_span!("detail.request"))
+                .await;
+            assert_eq!(served, warm);
+        })
+        .await;
     })
     .await;
 }
@@ -559,9 +620,8 @@ async fn an_owners_github_delivery_check_costs_the_same_at_any_number_of_outcome
     at_one_and_fifty(&deployment, execution, 1, async |count| {
         // The first scan warms what the owner reads through.
         scan(&deployment).await;
-        drain(capture);
-        scan(&deployment).await;
-        one_of_each(capture, &format!("the owner's check at {count}"));
+        let at = format!("the owner's check at {count}");
+        one_of_each(capture, &at, async || scan(&deployment).await).await;
         assert_eq!(writes(&deployment, seen), Vec::<String>::new());
     })
     .await;
@@ -655,26 +715,35 @@ async fn at_one_and_fifty(
     }
 }
 
-/// Forget what `capture` saw so far.
-fn drain(capture: &StatementCapture) {
-    let _ = (capture.take(), capture.take_submissions());
-    let _ = capture.take_tenant_bindings();
-}
-
-/// Assert that `capture` saw exactly one Bifrost statement and one queue
-/// statement in one transaction since it was last drained, `at` some read.
+/// Assert that `capture` sees a warm `read` cost exactly one Bifrost statement
+/// and one queue statement in one transaction, `at` some size.
+///
+/// Any publication drops a cached read cut, so a read may refill one. That is
+/// all it may ever ask besides, and once warm it does not.
 ///
 /// # Panics
-/// Panics when it saw anything else.
-fn one_of_each(capture: &StatementCapture, at: &str) {
-    assert_eq!(capture.take_submissions(), 1, "{at}");
-    let mut statements = capture.take();
-    statements.retain(|(_, sql)| !sql.contains("set_config") && sql != "COMMIT");
-    assert_eq!(capture.take_tenant_bindings(), 1, "{at}: {statements:?}");
-    let [(_, only)] = &statements[..] else {
-        panic!("one statement for {at}: {statements:?}");
-    };
-    assert!(only.contains("wyrd.verification_queue"), "{at}: {only}");
+/// Panics when a read costs anything else, or ten in a row refill a cut.
+async fn one_of_each(capture: &StatementCapture, at: &str, read: impl AsyncFn()) {
+    for _ in 0..10 {
+        let _ = (capture.take(), capture.take_submissions());
+        let _ = capture.take_tenant_bindings();
+        read().await;
+        assert_eq!(capture.take_submissions(), 1, "{at}");
+        let mut asked = capture.take();
+        asked.retain(|(_, sql)| !sql.contains("set_config") && sql != "COMMIT");
+        assert_eq!(capture.take_tenant_bindings(), 1, "{at}: {asked:?}");
+        let (refills, asked): (Vec<_>, Vec<_>) = asked
+            .into_iter()
+            .partition(|(_, sql)| sql.contains("oracle_read_table_cut"));
+        let [(_, only)] = &asked[..] else {
+            panic!("one statement for {at}: {asked:?}");
+        };
+        assert!(only.contains("wyrd.verification_queue"), "{at}: {only}");
+        if refills.is_empty() {
+            return;
+        }
+    }
+    panic!("{at} always refills a read cut");
 }
 
 /// The stored history of `key`, read as the server reads one.

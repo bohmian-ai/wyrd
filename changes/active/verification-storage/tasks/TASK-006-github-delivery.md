@@ -77,6 +77,35 @@ Limits:
   and review, as on the ordinary path.
 - Rows after the first stay stored and are never served.
 
+### Repair of review round 1
+
+Tested tree: the commit that adds this section, on `6ece51a8c`.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey -- server_registry 'test(/^pg_github_delivery_history::/)'` | 7 passed, three runs in a row |
+| `mise run dev:test -- wyrd-server-verification 'test(/github_delivery/)'` | 3 passed |
+| `mise run fmt:check`, `mise run lints`, `mise exec -- git diff --check` | passed |
+
+- **F1.** Each write is now a lookup that only decides the change, then a
+  second check of access and generation with a fresh token, then the change.
+  Creating a Check, updating one and creating a review all pass through that
+  one place, on the ordinary path too. No database lock is held across a
+  GitHub request, so a change committed once the write is on its way does not
+  stop it. Each write costs one more token request and generation read.
+- **F2.** The completed-report journey counts repository reads before the
+  restarted owner starts, and compares after recovery and after the refusal.
+
+With the second check removed, both held-lookup journeys failed on the
+`POST /check-runs` sent after the change.
+
+Two timing faults in the journeys were corrected. A wait now reads again when
+a selected revision is not visible yet, which answers
+`WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE`, and still fails on any other
+refusal. A publication may drop a cached read cut, so a measured read may
+refill one. The cost checks still reject every other statement, and pass only
+on a read that refills none.
+
 ## Acceptance
 
 1. **REQ-001, REQ-009, REQ-014–015.** Withhold one outcome, observe pending,
@@ -96,7 +125,7 @@ Limits:
    and the stalled one records a different outcome. It fails unless both rows
    are stored, the first is unchanged with its result ID and report
    reference, inspection still serves it, the report still reads, and no
-   source is read again.
+   source is read again from before the owner starts to the end.
    `inspecting_a_github_delivery_costs_the_same_at_any_number_of_outcomes` and
    `an_owners_github_delivery_check_costs_the_same_at_any_number_of_outcomes`
    store 1 and 50 outcomes beside a live execution. Each fails on a second
@@ -114,9 +143,14 @@ Limits:
    identities at the same pair and reservation identity without input.
 
    **Evidence.** `a_replaced_generation_is_sent_no_github_delivery` pushes a
-   new head while the first delivery is in flight. It fails if anything more
-   is written for the replaced execution or it is not skipped as superseded.
-   The new head is delivered, so access was intact.
+   new head while the first delivery's create is in flight, and separately
+   while GitHub holds its successful answer to the Check or the review lookup.
+   It fails if anything more is written for the replaced execution or it is
+   not skipped as superseded. The new head is delivered, so access was intact.
+   `access_removed_during_a_lookup_is_sent_no_github_delivery` holds the same
+   two answers and removes the installation with the pull request unchanged.
+   It fails if any request follows the answer or the outcome is not
+   `access_removed`.
    `the_first_github_delivery_outcome_survives_a_later_refusal` removes the
    installation with the pull request unchanged. It fails if the delivery in
    flight sends any request afterwards or records anything but

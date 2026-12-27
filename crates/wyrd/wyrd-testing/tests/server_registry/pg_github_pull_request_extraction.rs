@@ -504,6 +504,16 @@ impl Deployment {
     /// # Panics
     /// Panics when the read is not `200 OK` JSON.
     pub(super) async fn get(&self, uri: &str) -> Value {
+        let (status, body) = self.answer(uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    }
+
+    /// Whatever `GET uri` answers the editor.
+    ///
+    /// # Panics
+    /// Panics when the answer is not JSON.
+    pub(super) async fn answer(&self, uri: &str) -> (StatusCode, Value) {
         let request = Request::builder()
             .uri(uri)
             .body(Body::empty())
@@ -517,9 +527,7 @@ impl Deployment {
         let bytes = to_bytes(response.into_body(), 1 << 22)
             .await
             .expect("body reads");
-        let body: Value = serde_json::from_slice(&bytes).expect("JSON");
-        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-        body
+        (status, serde_json::from_slice(&bytes).expect("JSON"))
     }
 
     /// `POST uri` with JSON `body` as the editor.

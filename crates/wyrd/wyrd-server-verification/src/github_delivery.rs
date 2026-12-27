@@ -14,9 +14,9 @@
 //! found. A waiting delivery only creates the Check and never updates an
 //! existing one, so a completed Check never returns to `in_progress`. After an unanswered write the next attempt looks up again first.
 //! A write whose answer is lost and which is not visible yet may land twice;
-//! that rare duplicate is accepted. Before each attempt the repository's
-//! current access and the PR's current generation are rechecked: an
-//! execution whose access was removed or whose generation was superseded is
+//! that rare duplicate is accepted. Before each lookup, and again
+//! between its answer and the write, the repository's current access and the
+//! PR's current generation are checked: an execution whose access was removed or whose generation was superseded is
 //! recorded `skipped` and never written again.
 //!
 //! On a queue that selects progress, one outcome is recorded per selected
@@ -144,24 +144,32 @@ enum Write<'p> {
     Review(&'p Review),
 }
 
-impl Write<'_> {
-    /// Look the write's target up with `token` and make the write unless
-    /// it is already there, for `execution_id` on PR `number` of
-    /// `repository`. A waiting Check is only created, never updated.
-    ///
-    /// Dropping the future after the write was sent does not undo it; the
-    /// next attempt's lookup finds whatever landed.
+/// The one change a [`Write`]'s lookup found GitHub still needs.
+enum Mutation<'p> {
+    /// Create the Check, which GitHub does not hold.
+    CreateCheck(&'p CheckRun),
+    /// Update the Check found under this id in place.
+    UpdateCheck(u64, &'p CheckRun),
+    /// Create the review, whose marker no review carries.
+    CreateReview(&'p Review),
+}
+
+impl<'p> Write<'p> {
+    /// Look the write's target up with `token`, for `execution_id` on PR
+    /// `number` of `repository`, and answer the change it still needs;
+    /// `None` when it is already there. A waiting Check is only created,
+    /// never updated. Changes nothing on GitHub.
     ///
     /// # Errors
-    /// Returns the [`DeliveryFailure`] of the lookup or the write.
-    async fn send(
+    /// Returns the [`DeliveryFailure`] of the lookup.
+    async fn needed(
         self,
         app: &GithubApp,
         token: &SecretString,
         execution_id: ExecutionId,
         (repository, number): (u64, u64),
-    ) -> Result<(), DeliveryFailure> {
-        match self {
+    ) -> Result<Option<Mutation<'p>>, DeliveryFailure> {
+        Ok(match self {
             Self::Check(check) => {
                 let external = execution_id.to_string();
                 let found = app
@@ -172,20 +180,44 @@ impl Write<'_> {
                 match found {
                     // Waiting only creates the Check: an update could land
                     // after a terminal one and set it back to in_progress.
-                    Some(_) if check.status != "completed" => Ok(()),
-                    Some(run) => app.update_check_run(token, repository, run.id, check).await,
-                    None => app
-                        .create_check_run(token, repository, check)
-                        .await
-                        .map(drop),
+                    Some(_) if check.status != "completed" => None,
+                    Some(run) => Some(Mutation::UpdateCheck(run.id, check)),
+                    None => Some(Mutation::CreateCheck(check)),
                 }
             }
             Self::Review(review) => {
                 let marker = review_marker(execution_id);
                 let bodies = app.review_bodies(token, repository, number).await?;
-                if bodies.iter().any(|body| body.contains(&marker)) {
-                    return Ok(());
-                }
+                (!bodies.iter().any(|body| body.contains(&marker)))
+                    .then_some(Mutation::CreateReview(review))
+            }
+        })
+    }
+}
+
+impl Mutation<'_> {
+    /// Make the change on PR `number` of `repository` with `token`.
+    ///
+    /// Dropping the future after the change was sent does not undo it; the
+    /// next attempt's lookup finds whatever landed.
+    ///
+    /// # Errors
+    /// Returns the [`DeliveryFailure`] of the change.
+    async fn send(
+        self,
+        app: &GithubApp,
+        token: &SecretString,
+        (repository, number): (u64, u64),
+    ) -> Result<(), DeliveryFailure> {
+        match self {
+            Self::CreateCheck(check) => app
+                .create_check_run(token, repository, check)
+                .await
+                .map(drop),
+            Self::UpdateCheck(id, check) => {
+                app.update_check_run(token, repository, id, check).await
+            }
+            Self::CreateReview(review) => {
                 app.create_review(token, repository, number, review).await
             }
         }
@@ -453,8 +485,7 @@ impl<'a> GithubDeliveries<'a> {
     }
 
     /// Make `write` on the PR of `activation` at most [`ATTEMPTS`] times,
-    /// with a token minted on current access, rechecking access and
-    /// generation before each attempt and waiting out each cooldown or
+    /// each through [`Self::write_once`], waiting out each cooldown or
     /// backoff between them.
     ///
     /// Dropping the future mid-attempt leaves any write already sent in
@@ -479,14 +510,10 @@ impl<'a> GithubDeliveries<'a> {
         let mut wait = BACKOFF;
         let mut last = DeliveryFailure::Unavailable;
         for _ in 0..ATTEMPTS {
-            let outcome = match self.allowed(execution_id, activation, repository).await {
-                Ok(token) => write
-                    .send(app, &token, execution_id, (repository, activation.number))
-                    .await
-                    .map_err(Halt::from),
-                Err(halt) => Err(halt),
-            };
-            let failure = match outcome {
+            let failure = match self
+                .write_once(app, execution_id, activation, repository, write)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(Halt::Again(failure)) => failure,
                 Err(halt) => return Err(halt),
@@ -502,6 +529,35 @@ impl<'a> GithubDeliveries<'a> {
             tokio::time::sleep(pause).await;
         }
         Err(Halt::Again(last))
+    }
+
+    /// Make `write` once on the PR of `activation` in `repository`, unless
+    /// its lookup finds it already there.
+    ///
+    /// Access and generation are checked before the lookup and again after
+    /// it, each time with a fresh token: GitHub may take any time to answer
+    /// a lookup, and what was allowed before it may no longer be. No database
+    /// lock is held across a GitHub request, so a change that commits once
+    /// the write is on its way does not stop it.
+    ///
+    /// # Errors
+    /// Returns the [`Halt`] of [`Self::allowed`], of the lookup or of the
+    /// write.
+    async fn write_once(
+        &self,
+        app: &GithubApp,
+        execution_id: ExecutionId,
+        activation: &PullRequestActivation,
+        repository: u64,
+        write: Write<'_>,
+    ) -> Result<(), Halt> {
+        let pull = (repository, activation.number);
+        let token = self.allowed(execution_id, activation, repository).await?;
+        let Some(mutation) = write.needed(app, &token, execution_id, pull).await? else {
+            return Ok(());
+        };
+        let token = self.allowed(execution_id, activation, repository).await?;
+        Ok(mutation.send(app, &token, pull).await?)
     }
 
     /// A token for `repository`, the repository of `activation`, minted

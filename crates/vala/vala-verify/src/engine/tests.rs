@@ -1732,6 +1732,7 @@ fn work_that_can_never_fit_is_refused() {
     let diamond = |count: u32| {
         let code =
             json!({ "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." } });
+        let none = json!({ "items": "inputs.answer", "max_items": 1 });
         let mut steps = vec![json!({ "id": "s0", "foreach": { "count": count }, "action": code })];
         for side in ["a", "b"] {
             steps.push(json!({ "id": format!("{side}0"), "depends_on": ["s0"],
@@ -1741,7 +1742,7 @@ fn work_that_can_never_fit_is_refused() {
             let after = ["a", "b"].map(|side| format!("{side}{}", at - 1));
             for side in ["a", "b"] {
                 steps.push(json!({ "id": format!("{side}{at}"), "depends_on": after,
-                    "foreach": { "count": 0 }, "action": code }));
+                    "foreach": none, "action": code }));
             }
         }
         let spec = json!({
@@ -1753,7 +1754,7 @@ fn work_that_can_never_fit_is_refused() {
         let items = json!({ "items": items, "max_items": 100_000 });
         fanout(0, json!({ "foreach": items }))
     };
-    let (every, nested) = (over("inputs.answer"), over("inputs.answer[*][*]"));
+    let (every, nested) = (over("inputs.answer"), over("inputs.answer[1]"));
     let ordinary = usize::try_from(Extent::ORDINARY.bytes).expect("addressable");
     let text = |length: usize| json!("x".repeat(length));
     let members = |count: usize| json!(vec![0; count]);
@@ -1814,9 +1815,20 @@ fn work_that_can_never_fit_is_refused() {
         spec.steps[0].requirements.clear();
         spec
     };
-    let reading =
-        |budget, reference: &str| after(budget, 30_000, json!({ "inputs": { "it": reference } }));
-    let collected = json!({ "workspace": { "/inputs/all": "steps.first.publications" } });
+    let mut weighing = agent["agent"].clone();
+    weighing["prompt"]["messages"][0]["content"] = json!("Weigh ${it}.");
+    let reads = |reference: &str| json!({ "agent": weighing, "inputs": { "it": reference } });
+    let reading = |budget, reference: &str| after(budget, 30_000, reads(reference));
+    // The budget stops the check of the one step this reads.
+    let single = |reference: &str| {
+        let mut spec = after(1, 1, reads(reference));
+        spec.steps[0].foreach = None;
+        spec
+    };
+    let mut listing = agent["agent"].clone();
+    listing["tool_names"] = json!(["fs.read"]);
+    let collected =
+        json!({ "agent": listing, "workspace": { "/inputs/all": "steps.first.publications" } });
     let mut skippable = fanout(25_000, json!({ "depends_on": ["first"] }));
     let mut first = fanout(1, when.clone()).steps.remove(0);
     first.id = TaskId::new("first").expect("task id");
@@ -1838,7 +1850,7 @@ fn work_that_can_never_fit_is_refused() {
     let mut vacant = unsettled.clone();
     for step in &mut vacant.steps {
         if step.id.as_str() == "again" {
-            step.foreach.as_mut().expect("a fanout").count = Some(0);
+            step.foreach = serde_json::from_value(items.clone()).expect("a fanout");
         }
     }
     // Agents that repeat until the skippable step answers.
@@ -1850,13 +1862,15 @@ fn work_that_can_never_fit_is_refused() {
         budgeted(budget, spec)
     };
     // Every member of the last fanout reads a step that repeats until `path`
-    // equals `expected`, after a fanout of `count`.
+    // equals `expected`, after a fanout of `count` or, for none, of the input.
     let until = |count: u32, path: &str, expected: Value| {
         let mut spec = unsettled.clone();
         for step in &mut spec.steps {
             if step.id.as_str() == "first" {
                 step.when = None;
-                step.foreach.as_mut().expect("a fanout").count = Some(count);
+                let counted = json!({ "count": count });
+                let foreach = if count == 0 { &items } else { &counted };
+                step.foreach = serde_json::from_value(foreach.clone()).expect("a fanout");
             } else if let Some(repeat) = &mut step.repeat {
                 let read = json!({ "path": path, "operator": "equals", "expected": expected });
                 repeat.until = serde_json::from_value(read).expect("a condition");
@@ -1864,16 +1878,18 @@ fn work_that_can_never_fit_is_refused() {
         }
         spec
     };
-    // Its two members repeat until their own Agent check passes.
-    let checked = |budget| {
-        let path = "steps.again.requirements.sound.outcome";
-        let mut spec = until(1, path, json!("passed"));
+    // The step that repeats is itself a fanout over `foreach`, with a check.
+    let across = |foreach: Value, path: &str, expected: Value| {
+        let mut spec = until(1, path, expected);
         let again = spec.steps.iter_mut().find(|step| step.repeat.is_some());
         let again = again.expect("a repeat");
-        again.foreach.as_mut().expect("a fanout").count = Some(2);
-        let sound = json!([{ "id": "sound", "statement": "It is sound.", "check": agent }]);
-        again.requirements = serde_json::from_value(sound).expect("requirements");
-        budgeted(budget, spec)
+        again.foreach = serde_json::from_value(foreach).expect("a fanout");
+        again.requirements = serde_json::from_value(checks.clone()).expect("requirements");
+        spec
+    };
+    let verdict = |expected: &str| {
+        let path = "steps.again.requirements.answered.outcome";
+        across(json!({ "count": 1 }), path, json!(expected))
     };
     // One long item among `count`, which leaves `free` bytes once frozen.
     let long = |free: usize, count: usize| {
@@ -1918,19 +1934,24 @@ fn work_that_can_never_fit_is_refused() {
             text(1),
             true,
         ),
-        ("one check too many", &whole(24_999, checks), text(1), false),
+        (
+            "one check too many",
+            &whole(24_999, checks.clone()),
+            text(1),
+            false,
+        ),
         ("items for every fact", &every, members(24_998), true),
         ("one item too many", &every, members(24_999), false),
         (
             "nested items that fit",
             &nested,
-            json!([members(24_998), []]),
+            json!([0, members(24_998)]),
             true,
         ),
         (
             "a nested item too many",
             &nested,
-            json!([members(24_998), [0]]),
+            json!([0, members(24_999)]),
             false,
         ),
         (
@@ -1961,8 +1982,8 @@ fn work_that_can_never_fit_is_refused() {
             titled(4_999, 15_001),
             false,
         ),
-        ("a diamond that fits", &diamond(8_333), text(1), true),
-        ("a diamond too wide", &diamond(8_334), text(1), false),
+        ("a diamond that fits", &diamond(8_326), members(0), true),
+        ("a diamond too wide", &diamond(8_327), members(0), false),
         (
             "one that may be skipped",
             &fanout(25_000, when.clone()),
@@ -2045,8 +2066,8 @@ fn work_that_can_never_fit_is_refused() {
         ),
         (
             "items frozen beside a verdict",
-            &reading(24_999, "steps.first.requirements.sound.outcome"),
-            members(25_001),
+            &single("steps.first.requirements.sound.outcome"),
+            long(0, 2),
             false,
         ),
         (
@@ -2070,7 +2091,7 @@ fn work_that_can_never_fit_is_refused() {
         (
             "a fanout reading an empty one that repeats",
             &vacant,
-            text(1),
+            members(0),
             false,
         ),
         (
@@ -2100,32 +2121,68 @@ fn work_that_can_never_fit_is_refused() {
         (
             "an index an empty output lacks",
             &until(0, "steps.first.output[0]", json!(0)),
-            text(1),
+            members(0),
             true,
-        ),
-        (
-            "an index past an output",
-            &until(1, "steps.first.output[1]", json!(0)),
-            text(1),
-            true,
-        ),
-        (
-            "an index an output has",
-            &until(1, "steps.first.output[0]", json!(0)),
-            text(1),
-            false,
         ),
         (
             "an empty output that never matches",
             &until(0, "steps.first.output", json!([0])),
-            text(1),
+            members(0),
             true,
         ),
         (
             "an empty output that matches",
             &until(0, "steps.first.output", json!([])),
-            text(1),
+            members(0),
             false,
+        ),
+        (
+            "an empty status that never matches",
+            &until(0, "steps.first.status", json!("failed")),
+            members(0),
+            true,
+        ),
+        (
+            "an empty status that matches",
+            &until(0, "steps.first.status", json!("succeeded")),
+            members(0),
+            false,
+        ),
+        (
+            "an output that is not empty",
+            &until(1, "steps.first.output", json!([])),
+            text(1),
+            true,
+        ),
+        (
+            "an output only the run knows",
+            &until(1, "steps.first.output[0]", json!(0)),
+            text(1),
+            true,
+        ),
+        (
+            "a status only the run knows",
+            &until(1, "steps.first.status", json!("succeeded")),
+            text(1),
+            true,
+        ),
+        (
+            "a verdict there is none of",
+            &verdict("impossible"),
+            text(1),
+            true,
+        ),
+        (
+            "a verdict only the run knows",
+            &verdict("passed"),
+            text(1),
+            true,
+        ),
+        (
+            "no previous output to compare",
+            &until(1, "iteration.previous", Value::Null),
+            text(1),
+            true,
         ),
         (
             "an input that never matches",
@@ -2136,18 +2193,6 @@ fn work_that_can_never_fit_is_refused() {
         (
             "an input that matches",
             &until(1, "inputs.answer", json!("x")),
-            text(1),
-            false,
-        ),
-        (
-            "a status that never matches",
-            &until(1, "steps.first.status", json!("failed")),
-            text(1),
-            true,
-        ),
-        (
-            "a status that matches",
-            &until(1, "steps.first.status", json!("succeeded")),
             text(1),
             false,
         ),
@@ -2164,19 +2209,35 @@ fn work_that_can_never_fit_is_refused() {
             false,
         ),
         (
-            "no previous output to compare",
-            &until(1, "iteration.previous", json!(0)),
-            text(1),
-            true,
-        ),
-        (
-            "an item that never matches",
+            "a member past the last",
             &until(1, "item_index", json!(1)),
             text(1),
             true,
         ),
-        ("a check the budget stops", &checked(1), text(1), true),
-        ("a check within the budget", &checked(2), text(1), false),
+        (
+            "the only member",
+            &until(1, "item_index", json!(0)),
+            text(1),
+            false,
+        ),
+        (
+            "one member of two",
+            &across(json!({ "count": 2 }), "item_index", json!(0)),
+            text(1),
+            true,
+        ),
+        (
+            "one item of two",
+            &across(items.clone(), "item", json!(0)),
+            json!([0, 1]),
+            true,
+        ),
+        (
+            "every item",
+            &across(items.clone(), "item", json!(0)),
+            members(2),
+            false,
+        ),
         ("costly checks", &costly(&code), text(1), false),
         (
             "costly checks a cheaper step may spare",
@@ -2185,6 +2246,8 @@ fn work_that_can_never_fit_is_refused() {
             true,
         ),
     ] {
+        let valid = spec.validate();
+        assert!(valid.is_ok(), "{case}: {valid:?}");
         let key = HistoryKey {
             tenant: DataTenantId::new_v7(),
             execution: ExecutionId::new_v7(),

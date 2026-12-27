@@ -16,14 +16,14 @@ Use [focused checks](TASK-001-hosted-restart.md#delivery-order-and-shared-eviden
 
 ## Execution record
 
-Tested tree: `7eed2e90b`, on `task/verification-storage/TASK-007` from
+Tested tree: `248d4a708`, on `task/verification-storage/TASK-007` from
 `4fa28d593`. Isolated journeys start a server on the renamed queue with the two
 private tables. No ordinary server selects them.
 
 | Command | Result |
 |---|---|
 | `mise run dev:journey -- server_verification` with `test(pg_verify_search::published::)`, `test(selected_progress::reads::)`, `test(selected_progress::visibility::)` and, on the ordinary path, exactly `pg_verify_search::verify_search_summary_values_and_progressive_reads` and `verify_statements_bound_every_scan_and_sort` | 10 passed |
-| `mise run dev:journey -- server_registry` with `test(home_counts_a_published)`, `test(home_costs_the_same_at_one_published)` and, on the ordinary path, `test(home_outcomes_count_each_execution)` | 3 passed |
+| `mise run dev:journey -- server_registry` with `test(/^pg_analytics::home_/)` and, as callers of the changed panel run, exactly `a_preset_refuses_every_other_selection_of_what_runs`, `a_missing_chart_pin_fails_only_its_own_panel`, `dashboard_pins_cost_constant_statements_whatever_the_panel_count`, `the_service_preset_runs_one_version_beside_its_family_or_starters` and `unsaved_definitions_run_in_one_request` | 10 passed |
 | `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-sql --test integration -E 'test(=pg_verification_activation::a_binding_names_what_it_admitted_last_whatever_ends_last)'` | 1 passed |
 | `mise run dev:test -- bifrost-oracle 'test(/^oracle::verification::/)'` | 8 passed |
 | `mise run dev:test -- wyrd-server-verification 'test(/^control::(sql\|search\|reviews)::/)'` | 6 passed |
@@ -31,8 +31,9 @@ private tables. No ordinary server selects them.
 | `mise run dev:journey -- server_verification 'test(=pg_operator_delivery::failed_verdict_fans_out_to_every_provider_independently)'`, a caller of the split fixture helper | 1 passed |
 | `mise run fmt:check`, `mise run lints`, `mise run check:tenant-isolation`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
 
-The published journeys, the Oracle tests and the static checks cover that tree.
-Every other row ran on `b7f37d868`, which differs from it only in those tests.
+The `server_registry` journeys, lints and static checks cover that tree. The
+other rows ran on `b7f37d868` or `7eed2e90b`, before Home's starters stopped
+opening a transaction, which none of them runs.
 
 What was built:
 
@@ -59,6 +60,9 @@ Failures corrected during the work:
   statement now names the execution, and the history scan takes the unmasked
   filter.
 
+- Home's starters opened and committed an empty PostgreSQL transaction, on
+  ordinary stores too. They name nothing stored there, so they no longer do.
+
 Limits:
 
 - **Open: a scoped reader's Drift predecessors.** That statement still reads
@@ -74,8 +78,6 @@ Limits:
 - Home and the Service starters stay caller SQL. After activation a reader
   needs the `results` grant that [sql-grants.md](../design/sql-grants.md)
   describes.
-- Home's route opens and commits one empty PostgreSQL transaction, as before.
-  It reads nothing there.
 
 ## Local verification for discovery
 

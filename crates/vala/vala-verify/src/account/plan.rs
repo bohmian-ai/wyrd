@@ -32,6 +32,35 @@ pub(crate) fn possible(spec: &VerifierSpec, input: &Admission, recorded: Extent)
         .fits(Extent::ORDINARY)
 }
 
+/// The iterations each member of a step runs, and whether all of them end it
+/// successfully.
+struct Iterations {
+    /// The fewest of any member.
+    least: u32,
+    /// The most of any member.
+    most: u32,
+    /// Whether every member certainly succeeds.
+    succeeds: bool,
+}
+
+impl Iterations {
+    /// Those of members that each end after so many, successfully or not.
+    fn of(members: impl IntoIterator<Item = (u32, bool)>) -> Self {
+        let none = Self {
+            least: u32::MAX,
+            most: 0,
+            succeeds: true,
+        };
+        members
+            .into_iter()
+            .fold(none, |all, (count, succeeds)| Self {
+                least: all.least.min(count),
+                most: all.most.max(count),
+                succeeds: all.succeeds && succeeds,
+            })
+    }
+}
+
 /// What an execution certainly runs when every action it starts succeeds.
 struct Plan<'a> {
     /// The Verifier.
@@ -79,8 +108,8 @@ impl<'a> Plan<'a> {
     /// Decide every step once, each after those it follows. A fanout freezes
     /// its items before any member asks for the Agent budget, so one that
     /// starts records them even when that is spent. A repeat runs once before its
-    /// `until` is read, so it runs whether or not it [`Self::stops`]. Without a
-    /// member nothing can fail.
+    /// `until` is read, so it runs however [`Self::iterations`] end it. Without
+    /// a member nothing can fail.
     fn decide(&mut self) {
         self.steps.clear();
         self.answered.clear();
@@ -96,53 +125,63 @@ impl<'a> Plan<'a> {
                 if members == 0 || runs {
                     self.steps.insert(&step.id, (step, members));
                 }
-                if members == 0 || runs && self.stops(step, members).is_some() {
+                if members == 0 || runs && self.iterations(step, members).succeeds {
                     self.answered.insert(&step.id);
                 }
             }
         }
     }
 
-    /// The iterations after which the `until` of `step`, if it repeats,
-    /// certainly ends each of its `members` successfully: its value is known
-    /// before anything runs and satisfies the condition within the iterations
-    /// there are. `None` for one the run computes, which might not, and then
-    /// what reads the output of `step` is skipped.
-    fn stops(&self, step: &Step, members: u32) -> Option<u32> {
+    /// How the `until` of `step`, if it repeats, ends its `members` when every
+    /// action succeeds: at the first iteration it holds or cannot be read, or
+    /// after the last. A value the run computes might do any of these.
+    fn iterations(&self, step: &Step, members: u32) -> Iterations {
         let Some(repeat) = &step.repeat else {
-            return Some(1);
+            return Iterations::of([(1, true)]);
         };
-        let until = &repeat.until;
+        let (until, last) = (&repeat.until, repeat.max_iterations);
         let path = &until.path.path;
-        let holds = |value: &Value| {
-            evaluate_condition(value, &until.operator, &until.expected).is_ok_and(|held| held)
+        let holds = |value: &Value| evaluate_condition(value, &until.operator, &until.expected);
+        // One value for every iteration of a member.
+        let fixed = |value: Option<&Value>| match value.map(holds) {
+            Some(Ok(true)) => (1, true),
+            Some(Ok(false)) => (last, false),
+            Some(Err(_)) | None => (1, false),
         };
         let empty = |id: &TaskId| self.answer(id).is_some_and(|(_, members)| members == 0);
         // No history holds more members or iterations than facts.
-        let indexes = |count: u32| (0..u64::from(count).min(Extent::LIMIT.facts)).map(Value::from);
-        let known = match &until.path.root {
-            ReferenceRoot::IterationIndex => {
-                let first = indexes(repeat.max_iterations).position(|at| holds(&at))?;
-                return u32::try_from(first + 1).ok();
-            }
-            ReferenceRoot::Input(_) => {
-                let value = self.supplied(&until.path);
-                value.and_then(|it| select(it, path)).is_some_and(holds)
-            }
-            ReferenceRoot::Item => self.items(step).is_some_and(|items| {
-                let mut values = items.iter().map(|item| select(item, path));
-                values.all(|value| value.is_some_and(holds))
+        let most = u32::try_from(Extent::LIMIT.facts).unwrap_or(u32::MAX);
+        let indexes = |count: u32| 0..count.min(most);
+        let unknown = Iterations {
+            least: 1,
+            most: last,
+            succeeds: false,
+        };
+        match &until.path.root {
+            ReferenceRoot::Input(_) => self.supplied(&until.path).map_or(unknown, |value| {
+                Iterations::of([fixed(select(value, path))])
             }),
-            ReferenceRoot::ItemIndex => {
-                step.foreach.is_some() && indexes(members).all(|at| holds(&at))
+            ReferenceRoot::Item => self.items(step).map_or(unknown, |items| {
+                Iterations::of(items.iter().map(|item| fixed(select(item, path))))
+            }),
+            ReferenceRoot::ItemIndex if step.foreach.is_some() => {
+                Iterations::of(indexes(members).map(|at| fixed(Some(&Value::from(at)))))
+            }
+            ReferenceRoot::IterationIndex => {
+                let ended = indexes(last).find_map(|at| match holds(&Value::from(at)) {
+                    Ok(false) => None,
+                    ended => Some((at + 1, ended.is_ok())),
+                });
+                Iterations::of([ended.unwrap_or((last, false))])
             }
             ReferenceRoot::StepOutput(id) if empty(id) => {
-                select(&Value::Array(Vec::new()), path).is_some_and(holds)
+                Iterations::of([fixed(select(&Value::Array(Vec::new()), path))])
             }
-            ReferenceRoot::StepStatus(id) if empty(id) => holds(&Value::from("succeeded")),
-            _ => false,
-        };
-        known.then_some(1)
+            ReferenceRoot::StepStatus(id) if empty(id) => {
+                Iterations::of([fixed(Some(&Value::from("succeeded")))])
+            }
+            _ => unknown,
+        }
     }
 
     /// How many members `step` certainly starts once everything before it
@@ -291,17 +330,20 @@ impl<'a> Plan<'a> {
     }
 
     /// Every check that certainly runs, with the step it belongs to and how
-    /// many times it does.
-    fn requirements(&self) -> impl Iterator<Item = (&'a Requirement, Option<&'a Step>, u32)> {
+    /// many times it does: once for each certain iteration of a member.
+    fn requirements(&self) -> impl Iterator<Item = (&'a Requirement, Option<&'a Step>, u64)> {
         self.steps
             .values()
             .flat_map(|&(step, members)| {
+                let iterations = self.iterations(step, members).least;
                 let requirements = step.requirements.iter();
-                requirements.map(move |requirement| (requirement, Some(step), members))
+                requirements.map(move |it| (it, Some(step), members, iterations))
             })
-            .chain(self.spec.requirements.iter().map(|it| (it, None, 1)))
-            .map(|(requirement, step, members)| {
-                (requirement, step, self.checks(requirement, step, members))
+            .chain(self.spec.requirements.iter().map(|it| (it, None, 1, 1)))
+            .map(|(requirement, step, members, iterations)| {
+                let members = self.checks(requirement, step, members);
+                let times = u64::from(members) * u64::from(iterations);
+                (requirement, step, times)
             })
             .filter(|(_, _, times)| *times > 0)
     }
@@ -322,8 +364,7 @@ impl<'a> Plan<'a> {
                 let declared = foreach.count.or(foreach.max_items);
                 supplied.or(declared).unwrap_or(u32::MAX)
             });
-            let repeats = step.repeat.as_ref().map_or(1, |it| it.max_iterations);
-            let iterations = self.stops(step, members).unwrap_or(repeats);
+            let iterations = self.iterations(step, members).most;
             let action = match step.action {
                 Action::Agent(_) => 1 + u64::from(step.retries),
                 _ => 0,
@@ -334,16 +375,26 @@ impl<'a> Plan<'a> {
         steps.fold(checks(&self.spec.requirements), u64::saturating_add)
     }
 
+    /// Every step whose action certainly runs, and how many times it does: once
+    /// for each certain iteration of a member.
+    fn actions(&self) -> impl Iterator<Item = (&'a Step, u64)> {
+        self.steps.values().map(|&(step, members)| {
+            let iterations = self.iterations(step, members).least;
+            (step, u64::from(members) * u64::from(iterations))
+        })
+    }
+
     /// Agent invocations that certainly run.
     fn invocations(&self) -> u64 {
-        let steps = self.steps.values();
-        let actions = steps.filter(|(step, _)| matches!(step.action, Action::Agent(_)));
+        let actions = self
+            .actions()
+            .filter(|(step, _)| matches!(step.action, Action::Agent(_)));
         let checks = self.requirements();
         let checks = checks.filter(|(it, ..)| matches!(it.check, Check::Agent(_)));
         actions
-            .map(|(_, members)| u64::from(*members))
-            .chain(checks.map(|(_, _, times)| u64::from(times)))
-            .sum()
+            .map(|(_, times)| times)
+            .chain(checks.map(|(_, _, times)| times))
+            .fold(0, u64::saturating_add)
     }
 
     /// What freezing the items of `step` records, without frame headers;
@@ -391,19 +442,15 @@ impl<'a> Plan<'a> {
     /// The least all of it records and has the outcome repeat. One revision
     /// of everything takes the fewest frame headers it can be recorded with.
     fn least(&self) -> Extent {
-        let actions = self
-            .steps
-            .values()
-            .map(|&(step, members)| (action(step), members));
+        let actions = self.actions().map(|(step, times)| (action(step), times));
         let checks = self
             .requirements()
             .map(|(requirement, step, times)| (check(requirement, step), times));
-        let agents = self.spent.map(|budget| (self.cheapest(), budget));
+        let agents = self.spent.map(|count| (self.cheapest(), count.into()));
         let nothing = Extent::default();
         let (recorded, repeated) = actions.chain(checks).chain(agents).fold(
             (self.frozen, nothing),
             |(recorded, repeated), ((one, again), times)| {
-                let times = times.into();
                 (
                     recorded.plus(one.times(times)),
                     repeated.plus(again.times(times)),

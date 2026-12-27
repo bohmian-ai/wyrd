@@ -1903,9 +1903,20 @@ fn work_that_can_never_fit_is_refused() {
         spec.steps.push(again);
         budgeted(budget, spec)
     };
-    let index = |expected: u32| {
+    let ends = |path: &str, expected: Value| {
         json!({ "repeat": { "max_iterations": 2, "until": {
-            "path": "iteration.index", "operator": "equals", "expected": expected } } })
+            "path": path, "operator": "equals", "expected": expected } } })
+    };
+    let index = |expected: u32| ends("iteration.index", json!(expected));
+    let twice = |budget| {
+        let mut spec = fanout(12_501, index(1));
+        spec.steps[0].action = serde_json::from_value(agent.clone()).expect("an action");
+        budgeted(budget, spec)
+    };
+    let checked = |count: u32| {
+        let mut spec = fanout(count, index(1));
+        spec.steps[0].requirements = serde_json::from_value(checks.clone()).expect("requirements");
+        spec
     };
     let contested = |budget| {
         let mut spec = spending(budget, json!({}));
@@ -2292,6 +2303,66 @@ fn work_that_can_never_fit_is_refused() {
             true,
         ),
         ("a budget for both Agents", &contested(2), text(1), false),
+        (
+            "second iterations on a budget for every fact",
+            &twice(24_999),
+            text(1),
+            true,
+        ),
+        (
+            "second iterations on a budget past every fact",
+            &twice(25_000),
+            text(1),
+            false,
+        ),
+        (
+            "second iterations that fit",
+            &fanout(12_499, index(1)),
+            text(1),
+            true,
+        ),
+        (
+            "second iterations past every fact",
+            &fanout(12_500, index(1)),
+            text(1),
+            false,
+        ),
+        (
+            "checks of second iterations that fit",
+            &checked(6_249),
+            text(1),
+            true,
+        ),
+        (
+            "checks of second iterations past every fact",
+            &checked(6_250),
+            text(1),
+            false,
+        ),
+        (
+            "every iteration of one that never stops",
+            &fanout(12_500, ends("inputs.answer", json!("y"))),
+            text(1),
+            false,
+        ),
+        (
+            "one iteration of one that cannot be read",
+            &fanout(12_500, ends("inputs.answer", json!(0))),
+            text(1),
+            true,
+        ),
+        (
+            "one iteration of one that may stop",
+            &fanout(12_500, ends("iteration.output", json!(0))),
+            text(1),
+            true,
+        ),
+        (
+            "a second iteration of every member but one",
+            &fanout(12_500, ends("item_index", json!(0))),
+            text(1),
+            true,
+        ),
         ("costly checks", &costly(&code), text(1), false),
         (
             "costly checks a cheaper step may spare",

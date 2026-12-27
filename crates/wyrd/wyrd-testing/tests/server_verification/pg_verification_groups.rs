@@ -58,6 +58,8 @@ use wyrd_sql::queries::verifier_executions::{
 use wyrd_testing::verification::VerificationFixture;
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
+mod selected;
+
 /// How long an accepted enqueue may take to become readable.
 const VISIBLE: Duration = Duration::from_secs(30);
 
@@ -85,20 +87,29 @@ pub(crate) struct Support {
 }
 
 impl Support {
-    /// Boot a bound server, register the support Service fixture, and
-    /// credential and activate the Service.
-    ///
-    /// The fixture's group window is lengthened to [`HELD`] so a group comes
-    /// due only through [`Self::make_due`], never by elapsed wall time.
+    /// Boot a bound server and install the support Service on it, as
+    /// [`Self::install`] does.
     ///
     /// # Panics
-    /// Panics when the server, registration, credential exchange, or window
-    /// update fails.
+    /// Panics when the server does not start or [`Self::install`] fails.
     pub(crate) async fn start() -> Self {
         let server = WyrdTestServer::builder()
             .start_bound()
             .await
             .expect("bound server starts");
+        Self::install(server).await
+    }
+
+    /// Register the support Service fixture on `server`, and credential and
+    /// activate the Service.
+    ///
+    /// The fixture's group window is lengthened to [`HELD`] so a group comes
+    /// due only through [`Self::make_due`], never by elapsed wall time.
+    ///
+    /// # Panics
+    /// Panics when registration, the credential exchange, or the window
+    /// update fails.
+    async fn install(server: WyrdTestServer) -> Self {
         let Bootstrap::User { jwt: admin, .. } = server
             .bootstrap_user("group-admin", &["admin"])
             .await

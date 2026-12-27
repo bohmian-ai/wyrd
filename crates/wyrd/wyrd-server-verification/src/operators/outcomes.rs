@@ -108,6 +108,7 @@ impl DeliveryRecord<'_> {
             batch: batch(context.dispatch_id, self.attempt, outcome),
             row: StagedRow::new(Arc::clone(&SCHEMA), cells).map_err(|error| failed(&error))?,
             attribution: self.attribution,
+            activity: None,
             acked: Mutex::new(None),
         })
     }

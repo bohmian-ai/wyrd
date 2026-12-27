@@ -171,6 +171,15 @@ fn unread() -> WyrdError {
     WyrdError::internal("a published read lost its rows")
 }
 
+/// Each of the comma-separated `columns` as null, for the rows of a
+/// statement's other table.
+pub(crate) fn absent(columns: &str) -> String {
+    let columns = columns
+        .split(", ")
+        .map(|column| format!("NULL AS {}", column.trim()));
+    columns.collect::<Vec<_>>().join(", ")
+}
+
 /// The one statement reading every published version of `execution` and then
 /// every stored frame of it, newest first. A row of either table has none of
 /// the other's columns.
@@ -181,12 +190,6 @@ pub(crate) fn statement(execution: ExecutionId) -> BifrostQueryRequest {
          run_id, verifier_card_uid, group_id, binding_id, \
          subject_card_uid, subject_kind, subject_name";
     let frame = "format, sequence, digest, predecessor_digest, facts, ordinal, frames";
-    let absent = |columns: &str| {
-        let columns = columns
-            .split(", ")
-            .map(|column| format!("NULL AS {}", column.trim()));
-        columns.collect::<Vec<_>>().join(", ")
-    };
     BifrostQueryRequest {
         sql: format!(
             "SELECT 0 AS part, execution_id, admission_at, input_digest, {lifecycle}, {}, \

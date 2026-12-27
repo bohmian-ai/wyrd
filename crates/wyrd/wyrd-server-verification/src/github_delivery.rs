@@ -582,6 +582,7 @@ impl<'a> GithubDeliveries<'a> {
                 batch: key(event(presented.status), execution_id, presented.revision),
                 row,
                 attribution: presented.queued.attribution,
+                activity: None,
                 acked: Mutex::new(Some(sender)),
             },
         );

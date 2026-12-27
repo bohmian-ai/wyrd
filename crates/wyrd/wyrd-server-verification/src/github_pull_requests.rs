@@ -962,10 +962,8 @@ impl<'a> GithubPullRequests<'a> {
                 execution: execution.execution_id,
                 admission_at: generation.observed_at,
             };
-            let owner = FrameOwner {
-                parent: execution.card_uid.clone(),
-                attribution: execution.attribution,
-            };
+            let owner =
+                FrameOwner::of_input(execution.card_uid.clone(), execution.attribution, &input);
             let (reply, admitted) = AdmissionReply::channel();
             let queued = Queued {
                 admission: Admission::PullRequest(PullRequestAdmission {
@@ -1079,6 +1077,7 @@ impl<'a> GithubPullRequests<'a> {
                     batch: execution.execution_id.as_uuid(),
                     row,
                     attribution: execution.attribution,
+                    activity: None,
                     acked: Mutex::new(None),
                 },
             );

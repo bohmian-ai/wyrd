@@ -71,6 +71,47 @@ pub(super) const INSERT_SCHEDULED_SQL: &str = r"
     RETURNING execution_id
 ";
 
+/// [`super::INSERT_GROUP_SQL`] on `wyrd.verification_queue`: the admitted row
+/// also selects its acknowledged input, `$16`, as revision zero and keeps its
+/// admission instant, `$17`.
+pub(super) const INSERT_GROUP_SQL: &str = r"
+    INSERT INTO wyrd.verification_queue (
+        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
+        group_id, group_snapshot_sha256,
+        sub_principal_id, act_principal_id, authority,
+        max_attempts, next_attempt_at, created_at, updated_at,
+        accepted_revision, accepted_digest, admission_at
+    )
+    SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'group', $5, $6, $7, $8, $9,
+           $10, $11, $12, $13, $14, $15,
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           0, $16, $17
+     WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
+    ON CONFLICT DO NOTHING
+    RETURNING execution_id
+";
+
+/// [`super::INSERT_GROUP_ERROR_SQL`] on `wyrd.verification_queue`: the refused
+/// row was admitted when it was recorded and selects no input.
+pub(super) const INSERT_GROUP_ERROR_SQL: &str = r"
+    INSERT INTO wyrd.verification_queue (
+        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
+        group_id, sub_principal_id, act_principal_id, status, error, max_attempts,
+        created_at, updated_at, settled_at, admission_at
+    )
+    SELECT $1, wyrd.current_tenant(), b.verifier_card_uid, v.version, b.card_uid,
+           'group', b.owner_card_uid, b.binding_id, b.trigger_uid, b.trigger_digest,
+           b.operators, $3, $4, $5, 'errored', $6, $7,
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           statement_timestamp()
+      FROM wyrd.verification_bindings b
+      JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
+     WHERE b.binding_id = $2
+    RETURNING execution_id
+";
+
 /// The activation of reserved pull request executions on
 /// `wyrd.verification_queue`: each of `$1` becomes due and selects its
 /// acknowledged input, the digest at the same position of `$2`, as revision

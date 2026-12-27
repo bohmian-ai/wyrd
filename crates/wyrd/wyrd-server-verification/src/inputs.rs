@@ -19,11 +19,11 @@ use std::pin::Pin;
 use arrow::array::{Array, RecordBatch};
 use arrow::util::display::array_value_to_string;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use wyrd_spec::auth::{CardPermissionScope, PrincipalId};
 use wyrd_spec::card::agent::ExecutionRoute;
-use wyrd_spec::card::verifier::{SourceField, SourceText};
+use wyrd_spec::card::verifier::SourceField;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{
     ApprovalId, CardName, CardUid, EvidenceId, ExecutionId, GroupId, SlotName, VerificationResultId,
@@ -33,12 +33,11 @@ use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::verification::execution::{
     ApprovalReceipt, ApprovalStatus, GithubDelivery, InputDeclaration, PullRequestActivation,
 };
-use wyrd_spec::verification::{
-    GroupSnapshot, GroupSourceSnapshot, TaskId, VerificationError, VerificationExecutionStatus,
-};
+use wyrd_spec::verification::{TaskId, VerificationError, VerificationExecutionStatus};
 
 use super::drift::ObservationWindow;
 use vala_verify_history::ScheduleSelector;
+pub use vala_verify_history::{GroupSelector, SelectionRange, SlotSelection, SourceRef};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_sql::queries::verifier_executions::ExecutionOrigin;
 
@@ -95,73 +94,6 @@ impl InputOrigin {
         .into_iter()
         .find(|origin| origin.as_str() == stored)
     }
-}
-
-/// A group execution's settled selection: the half-open admission range it
-/// was selected over and each source slot's ordered references.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupSelector {
-    /// The admission range the membership was selected over.
-    pub range: SelectionRange,
-    /// Each source slot's ordered selection.
-    pub slots: BTreeMap<SlotName, SlotSelection>,
-}
-
-impl GroupSelector {
-    /// The public status projection: each slot's authored source and its
-    /// executions in list order.
-    #[must_use]
-    pub fn snapshot(&self) -> GroupSnapshot {
-        GroupSnapshot {
-            sources: self
-                .slots
-                .iter()
-                .map(|(slot, selection)| {
-                    (
-                        slot.clone(),
-                        GroupSourceSnapshot {
-                            reference: selection.reference.clone(),
-                            execution_ids: selection
-                                .executions
-                                .iter()
-                                .map(|source| source.execution_id)
-                                .collect(),
-                        },
-                    )
-                })
-                .collect(),
-        }
-    }
-}
-
-/// A half-open `[start, end)` range of managed `wyrd_ingested_at` admission
-/// times; `start` equals `end` when nothing was selected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SelectionRange {
-    /// The earliest selected admission time.
-    pub start: DateTime<Utc>,
-    /// The exclusive cutoff: the group's PostgreSQL due time.
-    pub end: DateTime<Utc>,
-}
-
-/// One source slot's selection: its authored source and, in list order, each
-/// source execution with its selected result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlotSelection {
-    /// The authored source declaration, naming the field the slot reads.
-    pub reference: SourceText,
-    /// Each source execution in list order.
-    pub executions: Vec<SourceRef>,
-}
-
-/// One selected source execution and its selected result, `None` when none
-/// was visible, so its outcome value is null.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceRef {
-    /// The source execution.
-    pub execution_id: ExecutionId,
-    /// The selected result revision.
-    pub result_id: Option<VerificationResultId>,
 }
 
 /// The part of a submitted record's `activation` a queued execution runs

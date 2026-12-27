@@ -1147,6 +1147,7 @@ impl Published {
         let admission = history.admission;
         let inputs = match &admission.source {
             Some(Activated::Schedule(selector)) => serde_json::to_value(selector),
+            Some(Activated::Group(selector)) => serde_json::to_value(selector),
             Some(Activated::PullRequest(pins)) => serde_json::to_value(pins),
             Some(Activated::Submission(_)) | None => serde_json::to_value(&admission.inputs),
         }

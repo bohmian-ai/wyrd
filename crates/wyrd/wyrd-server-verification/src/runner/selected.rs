@@ -56,6 +56,7 @@ impl ClaimHost for SelectedClaim<'_> {
             FrameOwner {
                 parent: self.claim.run.card_uid.clone(),
                 attribution: self.claim.run.attribution,
+                activity: None,
             },
             ProgressLease::new(
                 runner.commits.clone(),
@@ -96,8 +97,9 @@ impl ClaimHost for SelectedClaim<'_> {
     /// and a pull request supplies its deferred evidence as [`HostedClaim`]
     /// does.
     ///
-    /// An origin whose history pins no matching source, as a group's does not
-    /// yet, defers as unreadable input rather than running without it.
+    /// An origin whose history pins no source evaluated here, a group's
+    /// selection included, defers as unreadable input rather than running
+    /// without it.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime with time enabled.

@@ -358,6 +358,7 @@ fn write(
         batch: batch(tenant, row.execution_id, row.version),
         row: stored.row,
         attribution: row.attribution,
+        activity: None,
         acked: Mutex::new(Some(sender)),
     };
     Some((write, acknowledged))

@@ -36,7 +36,7 @@ use vala_verify::{
 use vala_verify_history::History;
 use vala_verify_history::{
     Admission as InputAdmission, Candidate, CandidateError, Disposition, Fact, Facts, Frame,
-    Header, HeldFrame, HistoryKey, Lifecycle, Pointer, Terminal, Won,
+    Header, HeldFrame, HistoryKey, Lifecycle, Pointer, Source, Terminal, Won,
 };
 use wyrd_runtime::outbox::Reservation;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
@@ -51,7 +51,7 @@ use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_U
 use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_spec::verification::state::TerminalSelection;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, Admission, ClaimedProgress, ExecutionLease, ProgressAdvance,
+    AcknowledgedInput, Admission, ClaimedProgress, ExecutionLease, GroupActivity, ProgressAdvance,
     ProgressPointer, SubmittedInput,
 };
 
@@ -86,6 +86,38 @@ pub struct FrameOwner {
     pub parent: CardUid,
     /// The principals the execution was accepted under.
     pub attribution: Attribution,
+    /// The group activity a supplied input makes once Scribe holds all of it;
+    /// `None` when it belongs to no owned group, and for all progress, which
+    /// may never win.
+    pub activity: Option<GroupActivity>,
+}
+
+impl FrameOwner {
+    /// Who revision zero, holding `input`, is stored for. A group's own
+    /// selection is not new source activity; its result is.
+    pub(crate) fn of_input(
+        parent: CardUid,
+        attribution: Attribution,
+        input: &InputAdmission,
+    ) -> Self {
+        let identity = &input.identity;
+        let activity = (|| {
+            if matches!(input.source, Some(Source::Group(_))) {
+                return None;
+            }
+            Some(GroupActivity {
+                owner_card_uid: identity.owner_card_uid.clone()?,
+                card_uid: parent.clone(),
+                verifier_card_uid: identity.verifier.uid.clone()?,
+                group_id: identity.group_id.clone()?,
+            })
+        })();
+        Self {
+            parent,
+            attribution,
+            activity,
+        }
+    }
 }
 
 /// Every staged frame's identity with the receiver its acknowledgement fires,
@@ -111,6 +143,11 @@ fn stage<'f>(
                 frame.id(),
                 batch(&frame),
                 row(&frame, &owner.parent)?,
+                // One activity per input, behind its last frame.
+                owner
+                    .activity
+                    .clone()
+                    .filter(|_| frame.header.parent.is_none() && frame.ordinal + 1 == frame.frames),
             ))
         })
         .collect::<Result<Vec<_>, ArrowError>>()?;
@@ -118,7 +155,7 @@ fn stage<'f>(
     Ok(writes
         .into_iter()
         .zip(slots)
-        .map(|((tenant, frame, batch, row), slot)| {
+        .map(|((tenant, frame, batch, row, activity), slot)| {
             let (sender, durable) = oneshot::channel();
             slot.stage(
                 tenant,
@@ -127,6 +164,7 @@ fn stage<'f>(
                     batch,
                     row,
                     attribution: owner.attribution,
+                    activity,
                     acked: Mutex::new(Some(sender)),
                 },
             );
@@ -376,8 +414,7 @@ impl HistoryQueue for SubmissionQueue {
             }
             Admission::Scheduled(admission) => admission.input = Some(input),
             Admission::PullRequest(admission) => admission.input = Some(input),
-            // The queue refuses a group admitted without its input.
-            Admission::Grouped(_) => {}
+            Admission::Grouped(admission) => admission.input = Some(input),
         }
         <Self as VerificationQueue>::admit(reservation, key.tenant, queued);
     }
@@ -721,6 +758,34 @@ impl HistoryLease for ProgressLease {
     }
 }
 
+/// The plan of `explained`, run to its end with `query`.
+///
+/// # Errors
+/// Returns the query's refusal.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn explain(
+    query: &AuthorizedQueryRunner,
+    mut explained: BifrostQueryRequest,
+) -> Result<String, WyrdError> {
+    use arrow::array::AsArray as _;
+    explained.sql = format!("EXPLAIN ANALYZE {}", explained.sql);
+    let mut plan = String::new();
+    query
+        .run_with(explained, |batch| {
+            for column in batch.columns() {
+                let text = arrow::compute::cast(column, &DataType::Utf8)
+                    .map_err(|error| WyrdError::internal(error.to_string()))?;
+                for line in text.as_string::<i32>().iter().flatten() {
+                    plan.push_str(line);
+                    plan.push('\n');
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(plan)
+}
+
 /// Direct access to one execution's stored frames, for tests that inspect a
 /// history, add rows no writer would, or explain the read.
 #[cfg(any(test, feature = "test-support"))]
@@ -782,7 +847,7 @@ impl StoredHistory {
     /// # Errors
     /// Returns the query's refusal.
     pub async fn plan(&self, newest: i64) -> Result<String, WyrdError> {
-        self.explain(request(self.key, newest)).await
+        explain(&self.query, request(self.key, newest)).await
     }
 
     /// As [`Self::plan`], for the statement a publisher reads the ends of
@@ -791,7 +856,7 @@ impl StoredHistory {
     /// # Errors
     /// Returns the query's refusal.
     pub async fn plan_ends(&self, selected: &[(HistoryKey, Pointer)]) -> Result<String, WyrdError> {
-        self.explain(ends(selected)).await
+        explain(&self.query, ends(selected)).await
     }
 
     /// As [`Self::plan`], for the statement a published read of this
@@ -800,32 +865,8 @@ impl StoredHistory {
     /// # Errors
     /// Returns the query's refusal.
     pub async fn plan_published(&self) -> Result<String, WyrdError> {
-        self.explain(crate::published::statement(self.key.execution))
-            .await
-    }
-
-    /// The plan of `explained`, run to its end.
-    ///
-    /// # Errors
-    /// Returns the query's refusal.
-    async fn explain(&self, mut explained: BifrostQueryRequest) -> Result<String, WyrdError> {
-        use arrow::array::AsArray as _;
-        explained.sql = format!("EXPLAIN ANALYZE {}", explained.sql);
-        let mut plan = String::new();
-        self.query
-            .run_with(explained, |batch| {
-                for column in batch.columns() {
-                    let text = arrow::compute::cast(column, &DataType::Utf8)
-                        .map_err(|error| WyrdError::internal(error.to_string()))?;
-                    for line in text.as_string::<i32>().iter().flatten() {
-                        plan.push_str(line);
-                        plan.push('\n');
-                    }
-                }
-                Ok(())
-            })
-            .await?;
-        Ok(plan)
+        let statement = crate::published::statement(self.key.execution);
+        explain(&self.query, statement).await
     }
 
     /// Store `frames` for `owner` through `outbox` as a writer stores a

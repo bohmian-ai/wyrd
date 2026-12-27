@@ -24,8 +24,8 @@ use arrow::error::ArrowError;
 use bifrost_oracle::tables::DomainTable;
 use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use bifrost_oracle::tables::verification::{
-    ACTIVATION, ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable, INPUTS, OUTPUT,
-    ResultsTable, VALUE,
+    ACTIVATION, ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable, ExecutionsTable,
+    INPUTS, OUTPUT, ResultsTable, VALUE,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -49,7 +49,7 @@ use wyrd_spec::verification::{DriftWindow, FrozenTarget};
 use wyrd_sql::queries::verifier_executions::Submission;
 
 use super::inputs::{GroupSelector, InputOrigin};
-use vala_verify_history::ScheduleSelector;
+use vala_verify_history::{Disposition, Lifecycle, ScheduleSelector};
 
 /// Why an outcome could not be mapped to result batches.
 ///
@@ -92,7 +92,7 @@ type NamedColumn = (&'static str, Cell);
 /// Each result row is staged on its own until the Scribe outbox builds a
 /// slice of them into one batch, so one shared schema lets the outbox group
 /// rows by pointer and spares every row its own field allocations.
-static SCHEMAS: LazyLock<[(TypeId, String, SchemaRef); 4]> = LazyLock::new(|| {
+static SCHEMAS: LazyLock<[(TypeId, String, SchemaRef); 5]> = LazyLock::new(|| {
     /// `T`'s name and fields followed by the correlation columns, keyed by `T`.
     fn schema<T: DomainTable + 'static>() -> (TypeId, String, SchemaRef) {
         let mut fields = T::arrow_fields();
@@ -108,6 +108,7 @@ static SCHEMAS: LazyLock<[(TypeId, String, SchemaRef); 4]> = LazyLock::new(|| {
         schema::<ExecutionOutputsTable>(),
         schema::<ExecutionInputsTable>(),
         schema::<ExecutionEventsTable>(),
+        schema::<ExecutionsTable>(),
     ]
 });
 
@@ -436,6 +437,91 @@ impl<'a> ResultPayloadBuilder<'a> {
             ("reason", none()),
             (VALUE, variant(VALUE, Some(state))?),
             ("occurred_at", time(Some(Utc::now()))),
+        ])
+    }
+
+    /// Map one published `lifecycle` version to its
+    /// `bifrost.verification.executions` row, admitted by `origin` at
+    /// `admission_at` and in effect since the builder's start.
+    ///
+    /// Only a terminal version fills the selected pair and its disposition,
+    /// only one that stopped fills the error, and only a winner fills the
+    /// result, verdict and interval.
+    ///
+    /// # Errors
+    /// Returns a JSON error when the Trigger cannot be encoded, and the
+    /// [`Self::finish`] errors.
+    pub fn lifecycle(
+        &self,
+        lifecycle: &Lifecycle,
+        origin: InputOrigin,
+        admission_at: DateTime<Utc>,
+    ) -> Result<ResultRow, ResultPayloadError> {
+        let status: &'static str = lifecycle.status.into();
+        let terminal = lifecycle.terminal.as_ref();
+        let selected = terminal.and_then(|terminal| terminal.selected);
+        let (won, error) = match terminal.map(|terminal| &terminal.disposition) {
+            Some(Disposition::Won(won)) => (Some(won), None),
+            Some(Disposition::Stopped(error)) => (None, Some(error)),
+            None => (None, None),
+        };
+        let verdict = won.map(|won| <&'static str>::from(won.verdict));
+        let window = self.run.window;
+        self.finish::<ExecutionsTable>(vec![
+            (
+                "execution_id",
+                Cell::text(Some(lifecycle.execution.to_string())),
+            ),
+            ("admission_at", time(Some(admission_at))),
+            ("lifecycle_version", Cell::Int(Some(lifecycle.version))),
+            ("origin", Cell::text(Some(origin.as_str()))),
+            ("status", Cell::text(Some(status))),
+            ("effective_at", time(Some(self.started_at))),
+            ("recorded_at", time(Some(self.started_at))),
+            (
+                "input_digest",
+                Cell::text(lifecycle.input.map(|input| input.to_string())),
+            ),
+            (
+                "verifier_card_uid",
+                Cell::text(Some(self.verifier_uid.as_str())),
+            ),
+            (
+                "verifier_version",
+                Cell::text(Some(self.run.verifier_version)),
+            ),
+            ("binding_id", Cell::text(self.binding())),
+            ("group_id", Cell::text(self.group())),
+            (
+                "trigger_identity",
+                Cell::text(self.run.trigger.map(canonical_json).transpose()?),
+            ),
+            ("window_start", time(window.map(|window| window.start))),
+            ("window_end", time(window.map(|window| window.end))),
+            (
+                "accepted_revision",
+                Cell::Int(selected.map(|selected| selected.revision)),
+            ),
+            (
+                "accepted_digest",
+                Cell::text(selected.map(|selected| selected.digest.to_string())),
+            ),
+            ("disposition", Cell::text(terminal.map(|_| status))),
+            (
+                "error_code",
+                Cell::text(error.map(|error| error.code.as_str())),
+            ),
+            (
+                "error_message",
+                Cell::text(error.map(|error| error.message.as_str())),
+            ),
+            (
+                "result_id",
+                Cell::text(won.map(|won| won.result_id.to_string())),
+            ),
+            ("verdict", Cell::text(verdict)),
+            ("started_at", time(won.map(|won| won.started_at))),
+            ("ended_at", time(won.map(|won| won.ended_at))),
         ])
     }
 

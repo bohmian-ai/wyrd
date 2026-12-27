@@ -377,6 +377,9 @@ pub struct CapabilityCrash {
     /// Armed to lose the replies of the next group commit that selects
     /// progress, after it commits.
     selection_reply: Arc<AtomicBool>,
+    /// Armed to lose the replies of the next group commit that completes
+    /// executions, after it commits.
+    completion_reply: Arc<AtomicBool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -420,6 +423,18 @@ impl CapabilityCrash {
     /// disarming it.
     pub(crate) fn loses_selection_reply(&self) -> bool {
         self.selection_reply.swap(false, Ordering::SeqCst)
+    }
+
+    /// Lose the replies of the next group commit that completes executions,
+    /// once it committed, so each of its claims must settle again.
+    pub fn lose_next_completion_reply(&self) {
+        self.completion_reply.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the replies of a group commit of completions are lost,
+    /// disarming it.
+    pub(crate) fn loses_completion_reply(&self) -> bool {
+        self.completion_reply.swap(false, Ordering::SeqCst)
     }
 }
 

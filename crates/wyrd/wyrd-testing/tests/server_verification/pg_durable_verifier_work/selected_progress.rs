@@ -17,7 +17,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_verify_history::{
-    Candidate, Chain, Fact, Facts, Frame, History, HistoryKey, HistoryReader, Pointer,
+    Candidate, Chain, Disposition, Fact, Facts, Frame, History, HistoryKey, HistoryReader, Pointer,
+    Terminal, Won,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request as ModelRequest, ResponseTemplate};
@@ -43,7 +44,9 @@ mod admission;
 mod faults;
 mod limits;
 mod memory;
+mod publication;
 mod reads;
+mod settlement;
 
 /// The table every recorded revision is stored in.
 const HISTORY: &str = "bifrost.verification.execution_history";
@@ -299,11 +302,19 @@ impl Site {
     /// # Panics
     /// Panics when the runtime does not compose.
     fn worker(&self) -> Worker {
+        self.worker_within(Harness::limits())
+    }
+
+    /// As [`Self::worker`], with the other bounds of `limits`.
+    ///
+    /// # Panics
+    /// Panics when the runtime does not compose.
+    fn worker_within(&self, limits: RuntimeLimits) -> Worker {
         let (fault, crash) = (PublicationFault::default(), CapabilityCrash::default());
         let runtime = VerificationRuntime::builder(self.server.state().verification_state())
             .limits(RuntimeLimits {
                 execution_timeout: Duration::from_mins(5),
-                ..Harness::limits()
+                ..limits
             })
             .publication_fault(fault.clone())
             .crash_switch(crash.clone())
@@ -829,25 +840,6 @@ impl Site {
         assert!(status.is_success(), "{status}: {answer}");
         assert_eq!(self.row(execution).await.status, "cancelled");
     }
-
-    /// The retained results of `execution`: identity, verdict and times.
-    ///
-    /// # Panics
-    /// Panics when the read fails.
-    async fn results(&self, execution: ExecutionId) -> Vec<Vec<Option<String>>> {
-        self.server.flush_bifrost().await.expect("results publish");
-        self.server
-            .retained_records(
-                self.server.data_tenant_id(),
-                format!(
-                    "SELECT CAST(result_id AS VARCHAR), verdict, CAST(started_at AS VARCHAR), \
-                     CAST(ended_at AS VARCHAR) FROM bifrost.verification.results \
-                     WHERE execution_id = '{execution}'"
-                ),
-            )
-            .await
-            .expect("retained results read")
-    }
 }
 
 /// A valid successor of `parent` that no worker wrote: its execution waited
@@ -1011,7 +1003,11 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
     assert_eq!(published, ["notes"], "published once");
     site.resumed_on(execution, &decided, &receipt).await;
     let terminal = decided.state.terminal.clone().expect("an outcome");
-    let delivered = site.results(execution).await;
+    let undecided = site.published(execution).await;
+    assert!(
+        undecided.iter().all(|row| row["result_id"].is_none()),
+        "an outcome nothing settled is published: {undecided:?}"
+    );
 
     site.change(execution, "lease_expires_at = statement_timestamp()")
         .await;
@@ -1020,9 +1016,21 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
     assert_eq!(settled.result_id, Some(terminal.result_id.as_uuid()));
     assert_eq!(settled.selected(), selected.selected());
     assert_eq!(site.calls().await, 4, "nothing is judged again");
-    assert_eq!(delivered.len(), 1, "{delivered:?}");
-    assert_eq!(delivered[0][0], Some(terminal.result_id.to_string()));
-    assert_eq!(site.results(execution).await, delivered, "retained once");
+    site.cleared(execution).await;
+    let published = site.current(execution).await;
+    assert_eq!(
+        published.terminal,
+        Some(Terminal {
+            selected: Some(selected.selected()),
+            disposition: Disposition::Won(Won {
+                result_id: terminal.result_id,
+                verdict: terminal.outcome.verdict,
+                started_at: terminal.started_at,
+                ended_at: terminal.ended_at,
+            }),
+        }),
+        "the recorded outcome is what is published"
+    );
     site.resumed_on(execution, &decided, &receipt).await;
 
     let uninterrupted = site.submit().await;

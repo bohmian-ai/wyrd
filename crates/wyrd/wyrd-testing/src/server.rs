@@ -1775,6 +1775,15 @@ impl WyrdTestServer {
             .set_next(QueryStreamFault::EofAfterBatch);
     }
 
+    /// End every query after its first batch frame until called with `false`.
+    pub fn fail_queries_after_batch(&self, failing: bool) {
+        self.inner
+            .state
+            .bifrost
+            .query_stream_fault()
+            .set_every(failing.then_some(QueryStreamFault::EofAfterBatch));
+    }
+
     /// Lose the next executed profile's query-history recording while the
     /// query and its terminal profile complete unchanged.
     ///

@@ -1,0 +1,359 @@
+//! What settling costs a claim and who wins it: PostgreSQL alone decides,
+//! whatever Scribe is doing.
+
+use std::time::Duration;
+
+use axum::http::Method;
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use sqlx::PgPool;
+use sqlx::postgres::PgListener;
+use uuid::Uuid;
+use vala_verify_history::{Disposition, Terminal, Won};
+use wyrd_server_outbox::keyed_lane;
+use wyrd_server_verification::RuntimeLimits;
+use wyrd_spec::ids::{CardUid, ExecutionId};
+use wyrd_spec::verification::VerificationVerdict;
+use wyrd_sql::queries::verifier_executions::{ScheduleOutcome, ScheduleTick};
+
+use super::admission::Scheduled;
+use super::publication::EXECUTIONS;
+use super::{HISTORY, PROMPT, Site, WAIT, agent_turn};
+use crate::pg_verification_routes::user;
+use crate::pg_verification_runtime::Harness;
+
+/// The digests of the two reactions every failing schedule here has.
+const REACTIONS: [&str; 2] = ["sha256:pager", "sha256:operator"];
+
+/// What ends an execution while its success waits to commit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Winner {
+    /// A person cancels it.
+    Cancel,
+    /// The principal it runs as is revoked.
+    Revoke,
+    /// Its lease passes to another claim, which settles it.
+    Takeover,
+}
+
+impl Site {
+    /// A Verifier that fails any `score` far from one.
+    ///
+    /// # Panics
+    /// Panics when it does not register.
+    async fn scored(&self) -> CardUid {
+        self.server
+            .ensure_builtin_table_for_test(self.server.data_tenant_id(), "drift", "observations")
+            .await
+            .expect("the observation table exists");
+        let seed = self.server.verification_fixture().await.expect("a fixture");
+        seed.custom_drift_verifier("settled-score", "score", 1.0, 0.5)
+            .await
+            .expect("the Verifier registers")
+    }
+
+    /// Queue one execution of `verifier` that will fail and dispatch both
+    /// [`REACTIONS`], for a new Service named `name`.
+    ///
+    /// # Panics
+    /// Panics when the schedule does not become exactly one execution.
+    async fn failing(&self, name: &str, verifier: &CardUid) -> (Scheduled, ExecutionId) {
+        let reactions = REACTIONS.map(str::to_owned).to_vec();
+        let scheduled = self.schedule(name, verifier, reactions).await;
+        scheduled.observe(self, name, 100.0).await;
+        let ticks = self.pass().await;
+        let [
+            ScheduleTick {
+                outcome: ScheduleOutcome::Enqueued(execution),
+                ..
+            },
+        ] = ticks[..]
+        else {
+            panic!("the schedule calls for one execution: {ticks:?}");
+        };
+        // Queued before any worker starts, whose own scheduler would otherwise
+        // offer the same occurrence.
+        self.until(execution, |_| true).await;
+        (scheduled, execution)
+    }
+
+    /// Every dispatch `execution` caused.
+    ///
+    /// # Panics
+    /// Panics when the read fails.
+    async fn dispatches(&self, execution: ExecutionId) -> Vec<Uuid> {
+        sqlx::query_scalar(
+            "SELECT dispatch_id FROM wyrd.operator_dispatches WHERE execution_id = $1 \
+             ORDER BY dispatch_id",
+        )
+        .bind(execution.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .expect("dispatches read")
+    }
+
+    /// The lease of `execution`: its token and when it ends.
+    ///
+    /// # Panics
+    /// Panics when it is not leased.
+    async fn lease(&self, execution: ExecutionId) -> (Uuid, DateTime<Utc>) {
+        sqlx::query_as(
+            "SELECT lease_token, lease_expires_at FROM wyrd.verification_queue \
+             WHERE execution_id = $1 AND status = 'running'",
+        )
+        .bind(execution.as_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .expect("a held lease")
+    }
+}
+
+/// A claim whose graph ended gives its compute back and keeps everything
+/// else until it settles. While Scribe holds one execution's outcome, the
+/// next one runs to its own outcome. Both then keep their lease, renewed past
+/// its first end under one token, and their claim slots, so a third that is
+/// due stays unclaimed. Each completes on its first attempt once stored.
+///
+/// # Panics
+/// Panics when a stalled write keeps the next execution from running, a
+/// lease lapses or changes hands, or a slot is given away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_outcome_keeps_its_lease_and_slot_but_no_compute() {
+    let site = Site::start(agent_turn).await;
+    // Writes of one lane keep their order, so the second execution is one
+    // written in another lane than the first; the others are never due.
+    let due = "next_attempt_at = statement_timestamp()";
+    let later = "next_attempt_at = statement_timestamp() + INTERVAL '1 hour'";
+    let first = site.submit_to(&site.assertion).await;
+    let lane = keyed_lane(&first.to_string());
+    site.change(first, later).await;
+    let second = loop {
+        let next = site.submit_to(&site.assertion).await;
+        site.change(next, later).await;
+        if keyed_lane(&next.to_string()) != lane {
+            break next;
+        }
+    };
+    let lease = Duration::from_secs(3);
+    let worker = site.worker_within(RuntimeLimits {
+        execution_slots: 2,
+        lease,
+        ..Harness::limits()
+    });
+    let mut holds = Vec::new();
+    for execution in [first, second] {
+        let hold = worker.fault.hold_next(HISTORY);
+        site.change(execution, due).await;
+        tokio::time::timeout(WAIT, hold.arrived())
+            .await
+            .expect("it runs to its outcome");
+        holds.push(hold);
+    }
+    let third = site.submit_to(&site.assertion).await;
+    let before = [site.lease(first).await, site.lease(second).await];
+    tokio::time::sleep(lease * 2).await;
+    for (execution, (token, expiry)) in [first, second].into_iter().zip(before) {
+        let (renewed, extended) = site.lease(execution).await;
+        assert_eq!(renewed, token, "one claim holds it throughout");
+        assert!(extended > expiry + lease / 2, "{extended} after {expiry}");
+        assert_eq!(site.row(execution).await.accepted_revision, 0);
+    }
+    let waiting = site.row(third).await;
+    assert_eq!((waiting.status.as_str(), waiting.attempts), ("pending", 0));
+
+    for hold in &holds {
+        hold.release();
+    }
+    for execution in [first, second, third] {
+        let done = site.until(execution, |row| row.status == "completed").await;
+        assert_eq!(done.attempts, 1, "{done:?}");
+        assert_eq!(done.accepted_revision, 1, "the held write was the outcome");
+    }
+    worker.stop().await;
+    site.server.shutdown().await.expect("the server stops");
+}
+
+/// Whoever commits first ends an execution, and nobody waits for Scribe or
+/// for the loser. An execution recorded a failed verdict and its completion
+/// is about to commit when Scribe goes away and a cancellation, a revocation
+/// or another claim takes it. That one commits at once, keeps the recorded
+/// history selected, and, when it cancels, says so. The late completion then
+/// changes nothing and dispatches nothing. What won is published once Scribe
+/// is back.
+///
+/// # Panics
+/// Panics when the winner waits, the loser changes the outcome or dispatches,
+/// a takeover dispatches other than once, or the end is never published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_success_loses_to_whatever_ended_its_execution() {
+    let site = Site::start(agent_turn).await;
+    let (_, admin) = user(&site.server, "selected-admin", &["admin"]).await;
+    let verifier = site.scored().await;
+    // Its own pool: a listener keeps a connection for as long as it listens.
+    let listening = PgPool::connect_lazy_with((*site.pool.connect_options()).clone());
+    let mut cancellations = PgListener::connect_with(&listening)
+        .await
+        .expect("a listener connects");
+    cancellations
+        .listen("wyrd_verification_cancelled")
+        .await
+        .expect("the listener subscribes");
+    for (name, winner) in [
+        ("race-cancel", Winner::Cancel),
+        ("race-revoke", Winner::Revoke),
+        ("race-takeover", Winner::Takeover),
+    ] {
+        let (scheduled, execution) = site.failing(name, &verifier).await;
+        let gate = site.hold().await;
+        let worker = site.worker();
+        site.held().await;
+        site.cleared(execution).await;
+        let recorded = site.row(execution).await;
+        let pair = recorded.selected();
+        let terminal = site.folded(execution, pair).await.state.terminal;
+        let terminal = terminal.expect("a recorded outcome");
+        assert_eq!(terminal.outcome.verdict, VerificationVerdict::Failed);
+        worker.fault.interrupt();
+
+        match winner {
+            Winner::Cancel => tokio::time::timeout(PROMPT, site.cancel(execution))
+                .await
+                .expect("cancelling waits for nothing"),
+            Winner::Revoke => {
+                let uri = format!(
+                    "/v1/tenants/test-tenant-1/principals/{}/revoke",
+                    scheduled.principal
+                );
+                let body = json!({"principal_kind": "service", "reason": "it leaked"});
+                let revoked = site.send(&admin, (Method::POST, uri), &body);
+                let (status, answer) = tokio::time::timeout(PROMPT, revoked)
+                    .await
+                    .expect("revoking waits for nothing");
+                assert!(status.is_success(), "{status}: {answer}");
+            }
+            Winner::Takeover => {
+                // The worker's own next claim: the first one's lease ended.
+                site.change(execution, "lease_expires_at = statement_timestamp()")
+                    .await;
+                site.until(execution, |row| {
+                    row.status == "running" && row.lease_token != recorded.lease_token
+                })
+                .await;
+            }
+        }
+        if winner != Winner::Takeover {
+            assert_eq!(site.row(execution).await.status, "cancelled");
+            let heard = tokio::time::timeout(PROMPT, cancellations.recv())
+                .await
+                .expect("the cancellation is announced")
+                .expect("the listener receives");
+            assert_eq!(heard.payload(), site.server.data_tenant_id().to_string());
+            assert_eq!(site.row(execution).await.selected(), pair);
+        }
+        gate.rollback().await.expect("the late success proceeds");
+        let ended = site
+            .until(execution, |row| {
+                matches!(row.status.as_str(), "completed" | "cancelled")
+            })
+            .await;
+        assert_eq!(ended.selected(), pair, "what was selected stays so");
+
+        // The outage loses nothing: the end is offered and stays pending.
+        let offers = || {
+            let sent = worker.fault.sent_so_far();
+            sent.iter()
+                .filter(|batch| batch.table == EXECUTIONS)
+                .count()
+        };
+        let (seen, deadline) = (offers(), tokio::time::Instant::now() + WAIT);
+        while offers() == seen {
+            assert!(tokio::time::Instant::now() < deadline, "nothing is offered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (version, pending) = site.lifecycle(execution).await;
+        assert!(pending, "an unstored end is not cleared");
+        worker.fault.resume();
+        assert_eq!(site.cleared(execution).await, version);
+        worker.stop().await;
+
+        // Both claims have ended, so nothing can dispatch any more.
+        let end = site.current(execution).await;
+        assert_eq!(end.version, version);
+        let end = end.terminal.expect("an end");
+        assert_eq!(end.selected, Some(pair));
+        let dispatches = site.dispatches(execution).await;
+        let code = match winner {
+            Winner::Takeover => {
+                let won = Won {
+                    result_id: terminal.result_id,
+                    verdict: VerificationVerdict::Failed,
+                    started_at: terminal.started_at,
+                    ended_at: terminal.ended_at,
+                };
+                assert_eq!(end.disposition, Disposition::Won(won));
+                assert_eq!(dispatches.len(), REACTIONS.len(), "each once");
+                continue;
+            }
+            Winner::Cancel => "cancelled",
+            Winner::Revoke => "principal_revoked",
+        };
+        assert!(dispatches.is_empty(), "{winner:?}: the loser dispatches");
+        let Disposition::Stopped(error) = end.disposition else {
+            panic!("{winner:?} leaves no result");
+        };
+        assert_eq!(error.code, code);
+    }
+    site.server.shutdown().await.expect("the server stops");
+}
+
+/// A batched completion that committed and lost its reply is settled again
+/// alone, and is still one completion: one version, one result and each
+/// reaction dispatched once.
+///
+/// # Panics
+/// Panics when the completion is not repeated, or the repeat is a second
+/// version, result or dispatch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_whose_reply_is_lost_settles_once() {
+    let site = Site::start(agent_turn).await;
+    site.log_versions().await;
+    let verifier = site.scored().await;
+    let (_, execution) = site.failing("lost-reply", &verifier).await;
+    let gate = site.hold().await;
+    let worker = site.worker();
+    site.held().await;
+    worker.crash.lose_next_completion_reply();
+    gate.rollback().await.expect("the batch commits");
+    let done = site.until(execution, |row| row.status == "completed").await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let completions = loop {
+        let mut logged = site.logged(execution).await;
+        logged.retain(|(_, status, _)| status == "completed");
+        if logged.len() > 1 {
+            break logged;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the lost reply is never settled again: {logged:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let last = site.cleared(execution).await;
+    worker.stop().await;
+    assert_eq!(completions.len(), 2, "the batch and one repeat");
+    assert!(
+        completions.iter().all(|(version, ..)| *version == last),
+        "one disposition: {completions:?}"
+    );
+    assert_eq!(site.dispatches(execution).await.len(), REACTIONS.len());
+    let Some(Terminal {
+        disposition: Disposition::Won(won),
+        ..
+    }) = site.current(execution).await.terminal
+    else {
+        panic!("a winner is published");
+    };
+    assert_eq!(done.result_id, Some(won.result_id.as_uuid()));
+    assert_eq!(site.row(execution).await.result_id, done.result_id);
+    site.server.shutdown().await.expect("the server stops");
+}

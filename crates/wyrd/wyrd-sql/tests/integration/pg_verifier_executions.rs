@@ -58,7 +58,7 @@ use wyrd_sql::queries::verifier_executions::{
 use wyrd_sql::row_types::cards::CardStatus;
 
 /// Counts every test completion freezes, matching a one-of-three drift report.
-const DRIFT_COUNTS: DriftCounts = DriftCounts {
+pub(super) const DRIFT_COUNTS: DriftCounts = DriftCounts {
     drifted_features: 1,
     total_features: 3,
 };

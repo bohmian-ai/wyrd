@@ -329,9 +329,11 @@ async fn unreadable_history_is_named_and_costs_nothing() {
         .expect("the history reads");
 
     let unavailable = "execution_state_unavailable";
-    site.server.fail_next_query_after_batch();
+    // Publication reads history too, so one lost read could be its own.
+    site.server.fail_queries_after_batch(true);
     site.refused(&logs, execution, unavailable, "state is unavailable")
         .await;
+    site.server.fail_queries_after_batch(false);
 
     let genuine = successor(&site.folded(execution, good).await.chain);
     let mut newer: Vec<_> = genuine.frames().collect();

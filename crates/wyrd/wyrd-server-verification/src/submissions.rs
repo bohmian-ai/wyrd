@@ -182,7 +182,8 @@ impl VerificationQueue for SubmissionQueue {
         runner.run_claims(stop).await;
     }
 
-    /// Renew `runner`'s leases on the PostgreSQL clock.
+    /// Renew `runner`'s leases on the PostgreSQL clock, and publish what a
+    /// progress-selecting queue committed.
     ///
     /// # Panics
     /// As [`VerifierRunner::run_renewals`].
@@ -520,7 +521,9 @@ impl OutboxSink for SubmissionSink {
         conn.commit().await?;
         #[cfg(any(test, feature = "test-support"))]
         self.wait_answers().await;
-        stage_cancelled(&self.scribe, tenant, cancelled, occurred_at);
+        if !self.postgres.selects_progress() {
+            stage_cancelled(&self.scribe, tenant, cancelled, occurred_at);
+        }
         if outcomes
             .iter()
             .any(|outcome| matches!(outcome, SubmissionOutcome::Accepted))

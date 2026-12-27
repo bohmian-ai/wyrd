@@ -7,14 +7,16 @@
 //! dropping the reader discards a partial read and returns its memory.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
+use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::verification::state::ExecutionState;
 
 use crate::chain::{FRAME_BYTES, frame_count};
+use crate::lifecycle::LastFact;
 use crate::{
-    Admission, Chain, Extent, Footprint, Frame, HISTORY_FORMAT, Header, HeldFrame, HistoryKey,
+    Admission, Chain, End, Extent, Footprint, Frame, HISTORY_FORMAT, Header, HeldFrame, HistoryKey,
     Pointer, fact,
 };
 
@@ -104,6 +106,22 @@ struct ChainReader {
 }
 
 impl ChainReader {
+    /// A reader of the history of `key` that `selected` ends, charging
+    /// `ledger`.
+    fn new(ledger: &ByteLedger, key: HistoryKey, selected: Pointer) -> Self {
+        Self {
+            key,
+            wanted: Some(selected),
+            assembly: Assembly {
+                shape: None,
+                parts: BTreeMap::new(),
+            },
+            verified: Vec::new(),
+            memory: ledger.empty_charge(),
+            extent: Extent::default(),
+        }
+    }
+
     /// The verified revision `pointer` names. Verified revisions descend
     /// without a gap, so its place follows from its number.
     fn verified(&self, pointer: Pointer) -> Option<&Verified> {
@@ -378,6 +396,115 @@ fn corrupt(revision: i64, reason: &str) -> HistoryError {
     }
 }
 
+impl Verified {
+    /// What this revision says about its execution.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::Corrupt`] when its last fact does not decode.
+    fn end(&self) -> Result<End, HistoryError> {
+        let Some(parent) = self.header.parent else {
+            return Ok(End::admitted(self.header.pointer.digest));
+        };
+        let refused = |reason: String| corrupt(self.header.pointer.revision, &reason);
+        let mut last = None;
+        fact::items(&self.payload, self.header.facts, |item| {
+            last = Some(item);
+            Ok(())
+        })
+        .map_err(refused)?;
+        // A fact other than a selection has no such member, and one without
+        // members is not a fact.
+        let last = last
+            .map(serde_json::from_slice::<LastFact>)
+            .transpose()
+            .map_err(|error| refused(error.to_string()))?;
+        Ok(End {
+            input: parent.input,
+            selected: last.and_then(LastFact::won),
+        })
+    }
+}
+
+/// The selected revisions of many executions, each verified alone.
+///
+/// It proves that a revision is the selected one and says how it ends; it
+/// does not prove that the revisions before it are readable. Each payload is
+/// released as soon as its revision is verified, so a page holds at most the
+/// revisions still arriving.
+pub struct EndReader {
+    /// Each execution's selected revision, by execution.
+    ends: HashMap<ExecutionId, Ending>,
+}
+
+/// One execution of an [`EndReader`].
+enum Ending {
+    /// Its selected revision is still being read.
+    Reading(Box<ChainReader>),
+    /// It was read, or cannot be used.
+    Read(Result<End, HistoryError>),
+}
+
+impl EndReader {
+    /// A reader of the revision each of `selected` names, charged to
+    /// `ledger`.
+    #[must_use]
+    pub fn new(ledger: &ByteLedger, selected: &[(HistoryKey, Pointer)]) -> Self {
+        let ends = selected
+            .iter()
+            .map(|&(key, pointer)| {
+                let chain = ChainReader::new(ledger, key, pointer);
+                (key.execution, Ending::Reading(Box::new(chain)))
+            })
+            .collect();
+        Self { ends }
+    }
+
+    /// Take `held` when it belongs to a revision still being read and drop
+    /// it otherwise. A revision it makes unusable leaves the others as they
+    /// were.
+    ///
+    /// # Panics
+    /// Panics when it is charged to another ledger than this reader.
+    pub fn take(&mut self, held: HeldFrame) {
+        let HeldFrame { frame, memory } = held;
+        let Some(slot) = self.ends.get_mut(&frame.header.key.execution) else {
+            return;
+        };
+        let Ending::Reading(chain) = slot else {
+            return;
+        };
+        if chain.key != frame.header.key {
+            return;
+        }
+        let read = match chain.push(frame, memory) {
+            Ok(()) => chain.verified.first().map(Verified::end),
+            Err(error) => Some(Err(error)),
+        };
+        if let Some(read) = read {
+            *slot = Ending::Read(read);
+        }
+    }
+
+    /// Each execution's end once the read ended successfully, or its own
+    /// [`HistoryError`]: [`HistoryError::Missing`] when its selected revision
+    /// was not fully returned.
+    #[must_use]
+    pub fn finish(self) -> HashMap<ExecutionId, Result<End, HistoryError>> {
+        self.ends
+            .into_iter()
+            .map(|(execution, ending)| {
+                let read = match ending {
+                    Ending::Read(read) => read,
+                    Ending::Reading(chain) => Err(HistoryError::Missing {
+                        revision: chain.wanted.map_or(0, |wanted| wanted.revision),
+                    }),
+                };
+                (execution, read)
+            })
+            .collect()
+    }
+}
+
 /// The selected chains of one read, each validated on its own.
 ///
 /// The read must return an execution's frames by descending revision; within
@@ -407,20 +534,7 @@ impl HistoryReader {
         let memory = ledger.try_charge(size_of::<Slot>() as u64 * selected.len() as u64)?;
         let chains = selected
             .iter()
-            .map(|&(key, pointer)| {
-                let chain = ChainReader {
-                    key,
-                    wanted: Some(pointer),
-                    assembly: Assembly {
-                        shape: None,
-                        parts: BTreeMap::new(),
-                    },
-                    verified: Vec::new(),
-                    memory: ledger.empty_charge(),
-                    extent: Extent::default(),
-                };
-                (key, Ok(chain))
-            })
+            .map(|&(key, pointer)| (key, Ok(ChainReader::new(ledger, key, pointer))))
             .collect();
         Ok(Self { chains, memory })
     }

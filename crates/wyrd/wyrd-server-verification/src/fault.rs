@@ -5,6 +5,7 @@
 //! the acknowledgement of one table's batch, settle the outbox, and observe
 //! every batch it submitted.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -23,9 +24,11 @@ use wyrd_server_outbox::{ScribeOutbox, ScribeSink, payload_ipc};
 /// reports it busy, so the outbox must resend the identical batch;
 /// `reject_next` refuses one table's next batch terminally without
 /// forwarding it; `hold_next` keeps one table's next batch from Scribe until
-/// released. Each of those fires once. `withhold_after` acknowledges one
-/// table's later batches without storing them, as storage that lost sight of
-/// durable rows does, until `restore`.
+/// released, and `hold_reply_next` keeps its acknowledgement instead, once
+/// Scribe stored it. Each of those fires once. `withhold_after` acknowledges
+/// one table's later batches without storing them, as storage that lost sight
+/// of durable rows does, until `restore`. `interrupt` makes Scribe unavailable
+/// for every table until `resume`.
 #[derive(Clone, Default)]
 pub struct PublicationFault {
     /// One-shot lost acknowledgement after this table's durable batch.
@@ -34,6 +37,10 @@ pub struct PublicationFault {
     reject_on: Arc<Mutex<Option<String>>>,
     /// One-shot hold before this table's next batch reaches Scribe.
     hold_on: Arc<Mutex<Option<(String, Hold)>>>,
+    /// One-shot hold of the acknowledgement of this table's next stored batch.
+    hold_reply_on: Arc<Mutex<Option<(String, Hold)>>>,
+    /// Whether every batch is refused as busy, unforwarded.
+    interrupted: Arc<AtomicBool>,
     /// The table whose batches are withheld, and those batches.
     withheld: Arc<Mutex<Withheld>>,
     /// Every batch submitted, in submission order.
@@ -90,6 +97,27 @@ impl PublicationFault {
         let hold = Hold::default();
         *self.hold_on.lock().expect("fault lock") = Some((table.to_owned(), hold.clone()));
         hold
+    }
+
+    /// Hold the acknowledgement of the next batch for `table`, once Scribe
+    /// stored it, until the returned [`Hold`] is released.
+    ///
+    /// # Panics
+    /// Panics when the fault lock is poisoned.
+    pub fn hold_reply_next(&self, table: &str) -> Hold {
+        let hold = Hold::default();
+        *self.hold_reply_on.lock().expect("fault lock") = Some((table.to_owned(), hold.clone()));
+        hold
+    }
+
+    /// Refuse every batch as busy, storing none, until [`Self::resume`].
+    pub fn interrupt(&self) {
+        self.interrupted.store(true, Ordering::SeqCst);
+    }
+
+    /// Accept batches again after [`Self::interrupt`].
+    pub fn resume(&self) {
+        self.interrupted.store(false, Ordering::SeqCst);
     }
 
     /// Forward the next `forwarded` batches of `table`, then acknowledge its
@@ -172,6 +200,16 @@ impl PublicationFault {
                 .await;
             assert_eq!(left, 0, "staged results are written");
         }
+        self.sent_so_far()
+    }
+
+    /// Every batch submitted so far, in submission order, whatever is still
+    /// staged, held or refused.
+    ///
+    /// # Panics
+    /// Panics when the fault lock is poisoned.
+    #[must_use]
+    pub fn sent_so_far(&self) -> Vec<SentBatch> {
         self.sent.lock().expect("fault lock").clone()
     }
 
@@ -243,12 +281,12 @@ impl Scribe for FaultScribe {
     }
 
     /// Record and forward `frame`, rejecting, withholding or holding it, or
-    /// losing its acknowledgement when armed.
+    /// holding or losing its acknowledgement when armed.
     ///
     /// # Errors
     /// Returns `FingerprintMismatch` for an armed rejection, `IngestBusy` for
-    /// an armed lost acknowledgement, and otherwise
-    /// the real Scribe's outcome.
+    /// an armed lost acknowledgement or while interrupted, and otherwise the
+    /// real Scribe's outcome.
     ///
     /// # Panics
     /// Panics when the fault lock is poisoned.
@@ -259,26 +297,22 @@ impl Scribe for FaultScribe {
             batch_id: frame.batch_id,
             bytes: payload_ipc(&frame.payload).to_vec(),
         });
+        if self.fault.interrupted.load(Ordering::SeqCst) {
+            return Err(ScribeError::IngestBusy { table });
+        }
         if take_if(&self.fault.reject_on, &table) {
             return Err(ScribeError::FingerprintMismatch { table });
         }
         if self.fault.withholds(&table) {
             return Ok(self.fault.keep(frame));
         }
-        let held = {
-            let mut armed = self.fault.hold_on.lock().expect("fault lock");
-            match armed.take() {
-                Some((held, hold)) if held == table => Some(hold),
-                other => {
-                    *armed = other;
-                    None
-                }
-            }
-        };
-        if let Some(hold) = held {
+        if let Some(hold) = take_hold(&self.fault.hold_on, &table) {
             hold.wait().await;
         }
         let admission = self.inner.ingest_frame(frame).await?;
+        if let Some(hold) = take_hold(&self.fault.hold_reply_on, &table) {
+            hold.wait().await;
+        }
         if take_if(&self.fault.lose_ack_on, &table) {
             return Err(ScribeError::IngestBusy { table });
         }
@@ -296,6 +330,17 @@ impl Scribe for FaultScribe {
     ) -> Result<TableUid, ScribeError> {
         self.inner.resolve_write_table(tenant, table).await
     }
+}
+
+/// Clear `slot` and return its hold when it names `table`.
+///
+/// # Panics
+/// Panics when the fault lock is poisoned.
+fn take_hold(slot: &Mutex<Option<(String, Hold)>>, table: &str) -> Option<Hold> {
+    let mut armed = slot.lock().expect("fault lock");
+    armed
+        .take_if(|(held, _)| held == table)
+        .map(|(_, hold)| hold)
 }
 
 /// Clear `slot` and return true when it names `table`.

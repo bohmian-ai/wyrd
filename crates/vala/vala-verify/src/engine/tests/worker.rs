@@ -717,13 +717,15 @@ impl ClaimHost for MemoryClaim<'_> {
         std::future::ready(Ok(self.decided()))
     }
 
-    /// The selection itself, completing by its result identity.
+    /// Complete by the selection's result identity, noting the selection the
+    /// claim settles with. Nothing else records it.
     fn result(
         &self,
         selected: &TerminalSelection,
         _attribution: Attribution,
-    ) -> Option<(VerificationResultId, TerminalSelection)> {
-        Some((selected.result_id, selected.clone()))
+    ) -> Option<(VerificationResultId, ())> {
+        self.worker.recording.results.note(selected.clone());
+        Some((selected.result_id, ()))
     }
 }
 
@@ -904,12 +906,8 @@ fn answering(frames: Vec<Frame<'static>>) -> MemoryRecording {
         }),
         ..MemoryRecording::default()
     };
-    for release in [
-        &recording.history.appends.release,
-        &recording.results.release,
-    ] {
-        release.add_permits(Semaphore::MAX_PERMITS);
-    }
+    let release = &recording.history.appends.release;
+    release.add_permits(Semaphore::MAX_PERMITS);
     recording
 }
 

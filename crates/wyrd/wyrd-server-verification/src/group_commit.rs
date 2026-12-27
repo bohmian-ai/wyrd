@@ -18,13 +18,17 @@
 //! whose flush task took it and ended without answering may have applied: a
 //! selection reports [`CommitError::Unanswered`] and its claim reconciles
 //! before any other write, while a completion, which replays, writes alone.
+//!
+//! The publisher clears acknowledged lifecycle versions here too, so many
+//! clears share one transaction. An unanswered or failed clear leaves its
+//! version pending or cleared; the next sweep finds which.
 
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 use wyrd_spec::DataTenantId;
 use wyrd_sql::queries::verifier_executions::{
-    Completion, ExecutionLease, ObservedProgress, ProgressAdvance, Settlement,
+    Completion, ExecutionLease, ObservedProgress, ProgressAdvance, PublishedLifecycle, Settlement,
     VerifierExecutionQueue,
 };
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
@@ -150,6 +154,29 @@ impl Grouped for ExecutionLease {
     }
 }
 
+impl Grouped for PublishedLifecycle {
+    type Answer = bool;
+
+    const OPERATION: &'static str = "verification.publication.clear";
+
+    /// Among the clears.
+    fn queue(waiting: Waiting<Self>) -> Write {
+        Write::Clear(waiting)
+    }
+
+    /// See [`VerifierExecutionQueue::clear_publications`].
+    ///
+    /// # Errors
+    /// As [`VerifierExecutionQueue::clear_publications`].
+    async fn apply(
+        queue: &VerifierExecutionQueue,
+        conn: &mut TenantConn<'_>,
+        writes: &[Self],
+    ) -> Result<Vec<bool>, sqlx::Error> {
+        queue.clear_publications(conn, writes).await
+    }
+}
+
 /// One write waiting for a flush to apply it.
 pub(super) struct Waiting<T: Grouped> {
     /// The write.
@@ -177,6 +204,8 @@ pub(super) enum Write {
     Select(Waiting<ProgressAdvance>),
     /// A reconciliation of an advance whose outcome is unknown.
     Observe(Waiting<ExecutionLease>),
+    /// A clear of an acknowledged lifecycle version.
+    Clear(Waiting<PublishedLifecycle>),
 }
 
 /// Handle every claim queues its writes on.
@@ -187,7 +216,8 @@ pub(super) enum Write {
 pub(super) struct GroupCommit {
     /// Queue the flush tasks drain, each write with its tenant. Its length is
     /// bounded by the runner's execution slots, since each claim holds one
-    /// and queues one write of a kind at a time.
+    /// and queues one write of a kind at a time, and by the publisher's
+    /// unacknowledged versions.
     queue: mpsc::UnboundedSender<(DataTenantId, Write)>,
     /// Applies the writes the closed queue refused.
     writer: Writer,
@@ -358,18 +388,20 @@ impl Flusher {
             batch.sort_by_key(|(tenant, _)| *tenant);
             while let Some(tenant) = batch.last().map(|(tenant, _)| *tenant) {
                 let first = batch.partition_point(|(other, _)| *other < tenant);
-                let (mut advances, mut leases, mut completions) =
-                    (Vec::new(), Vec::new(), Vec::new());
+                let (mut advances, mut leases, mut completions, mut clears) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for (_, write) in batch.drain(first..) {
                     match write {
                         Write::Select(waiting) => advances.push(waiting),
                         Write::Observe(waiting) => leases.push(waiting),
                         Write::Complete(waiting) => completions.push(waiting),
+                        Write::Clear(waiting) => clears.push(waiting),
                     }
                 }
                 self.flush(tenant, advances).await;
                 self.flush(tenant, leases).await;
                 self.flush(tenant, completions).await;
+                self.flush(tenant, clears).await;
             }
         }
     }
@@ -392,8 +424,10 @@ impl Flusher {
             Ok((answers, statement_us)) => {
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(crash) = self.crash.get()
-                    && T::OPERATION == ProgressAdvance::OPERATION
-                    && crash.loses_selection_reply()
+                    && ((T::OPERATION == ProgressAdvance::OPERATION
+                        && crash.loses_selection_reply())
+                        || (T::OPERATION == Completion::OPERATION
+                            && crash.loses_completion_reply()))
                 {
                     return;
                 }

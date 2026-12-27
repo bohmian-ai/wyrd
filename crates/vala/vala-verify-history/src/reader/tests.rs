@@ -4,18 +4,21 @@
 use std::borrow::Cow;
 
 use serde_json::json;
+use uuid::Uuid;
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
+use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
-use wyrd_spec::verification::state::{ExecutionState, InvocationRecord};
+use wyrd_spec::verification::state::{ExecutionState, InvocationRecord, TerminalSelection};
 
-use super::{History, HistoryError, HistoryReader, TOO_LARGE};
+use super::{EndReader, HeldFrame, History, HistoryError, HistoryReader, TOO_LARGE};
 use crate::chain::tests::{admission, began, captured, key, released, revisions, turn};
 use crate::extent::tests::{failed, turn as small};
 use crate::{
-    Candidate, Extent, FRAME_BYTES, Fact, Frame, HISTORY_FORMAT, HistoryKey, Parent, Pointer,
+    Candidate, End, Extent, FRAME_BYTES, Fact, Frame, HISTORY_FORMAT, HistoryKey, Parent, Pointer,
+    Won,
 };
 
 /// Every frame of `candidate`, owned.
@@ -563,4 +566,112 @@ fn values_read_back_exactly() {
         .expect("it reads")
         .state;
     assert_eq!(state.agent_sessions["s"][0].to_string(), value.to_string());
+}
+
+/// The end of each execution is read from its selected revision alone: the
+/// exact outcome when that revision selects one, none otherwise, and the
+/// input it names. The revisions before it, another candidate and another
+/// admission's frames change nothing, and a revision that is missing, partial
+/// or altered fails only its own execution.
+///
+/// # Panics
+/// Panics when an end is read differently, a defect is accepted or spreads,
+/// or memory is kept.
+#[test]
+fn an_end_is_read_from_its_selected_revision_alone() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let input = admission();
+    let selected: TerminalSelection = serde_json::from_value(json!({
+        "result_id": "01890000-0000-7000-8000-00000000000d",
+        "started_at": "2026-01-01T00:00:00Z",
+        "ended_at": "2026-01-01T00:00:01Z",
+        "outcome": { "verdict": "failed", "requirements": [], "steps": [], "evidence": {} },
+    }))
+    .expect("the static selection decodes");
+    let won = Won {
+        result_id: selected.result_id,
+        verdict: selected.outcome.verdict,
+        started_at: selected.started_at,
+        ended_at: selected.ended_at,
+    };
+    let selection = Fact::Selected(Cow::Owned(selected));
+    let execution = |last: u128| HistoryKey {
+        execution: ExecutionId::new(Uuid::from_u128(
+            0x0189_0000_0000_7000_8000_0000_0000_0100 + last,
+        ))
+        .expect("an execution id"),
+        ..key()
+    };
+    let history = |key: HistoryKey, facts: &[Fact<'_>]| {
+        let zero = Candidate::input(key, &input, &ledger).expect("the input fits");
+        let one = zero
+            .chain()
+            .next(captured(&ledger, &[began(1), released(1)]));
+        let one = one.expect("a batch fits");
+        let two = one.chain().next(captured(&ledger, facts)).expect("it fits");
+        (zero, one, two)
+    };
+    let end = |zero: &Candidate, selected| End {
+        input: zero.pointer().digest,
+        selected,
+    };
+
+    let mut wanted = Vec::new();
+    let mut stored = Vec::new();
+    let mut expected = Vec::new();
+    let cases = [
+        ("won", vec![turn(), selection.clone()], Some(won)),
+        ("failed", vec![failed("stopped")], None),
+        ("open", vec![turn()], None),
+    ];
+    for (at, (case, facts, selected)) in (0..).zip(&cases) {
+        let key = execution(at);
+        let (zero, one, two) = history(key, facts);
+        let sibling = one.chain().next(captured(&ledger, &[began(2)]));
+        for candidate in [&two, &sibling.expect("it fits"), &one, &two] {
+            stored.extend(frames(candidate).into_iter().rev());
+        }
+        stored.extend(frames(&two).into_iter().map(|mut frame| {
+            frame.header.key.admission_at += chrono::TimeDelta::seconds(1);
+            frame
+        }));
+        wanted.push((key, two.pointer()));
+        expected.push((key.execution, *case, Some(end(&zero, *selected))));
+    }
+    for (at, case) in (10..).zip(["missing", "partial", "altered"]) {
+        let key = execution(at);
+        let (_, one, two) = history(key, &[turn(), selection.clone()]);
+        let mut own = frames(&two);
+        match case {
+            "missing" => own = frames(&one),
+            "partial" => drop(own.pop()),
+            _ => own[0].bytes.to_mut()[20] ^= 1,
+        }
+        stored.extend(own);
+        wanted.push((key, two.pointer()));
+        expected.push((key.execution, case, None));
+    }
+
+    let mut reader = EndReader::new(&ledger, &wanted);
+    for frame in stored {
+        let charge = ledger.try_charge(frame.bytes.len() as u64).expect("room");
+        reader.take(HeldFrame::new(frame, charge));
+    }
+    let mut read = reader.finish();
+    assert_eq!(ledger.used(), 0, "no payload outlives its revision");
+    assert_eq!(read.len(), expected.len());
+    for (execution, case, end) in expected {
+        let read = read.remove(&execution).expect("one answer each");
+        match (case, end) {
+            (_, Some(end)) => assert_eq!(read.expect(case), end, "{case}"),
+            ("altered", None) => assert!(
+                matches!(read, Err(HistoryError::Corrupt { revision: 2, .. })),
+                "{case}: {read:?}"
+            ),
+            (_, None) => assert!(
+                matches!(read, Err(HistoryError::Missing { revision: 2 })),
+                "{case}: {read:?}"
+            ),
+        }
+    }
 }

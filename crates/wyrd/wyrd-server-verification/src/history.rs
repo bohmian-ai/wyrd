@@ -10,6 +10,7 @@
 //! tenant transaction fenced by the claim's lease token.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
@@ -304,7 +305,7 @@ impl HistoryQueue for SubmissionQueue {
 /// The read of [`ScribeFrames`], which sends each frame it decodes.
 type Read = Pin<Box<dyn Future<Output = Result<(), StateError>> + Send>>;
 
-/// One read of an execution's stored frames, holding a bounded window of
+/// One read of stored history frames, holding a bounded window of
 /// them however many are stored.
 ///
 /// Everything it buffers is charged before it is allocated: its window of the
@@ -337,7 +338,33 @@ impl ScribeFrames {
         newest: i64,
         ledger: &ByteLedger,
     ) -> Self {
+        Self::of(query, request(key, newest), &[key], ledger)
+    }
+
+    /// Read only the revision each of `selected` names with `query`, in one
+    /// statement on their admission instants, charging every buffer to
+    /// `ledger`.
+    pub(crate) fn ends(
+        query: AuthorizedQueryRunner,
+        selected: &[(HistoryKey, Pointer)],
+        ledger: &ByteLedger,
+    ) -> Self {
+        let keys: Vec<_> = selected.iter().map(|&(key, _)| key).collect();
+        Self::of(query, ends(selected), &keys, ledger)
+    }
+
+    /// Read the frames of `keys` that `statement` returns.
+    fn of(
+        query: AuthorizedQueryRunner,
+        statement: BifrostQueryRequest,
+        keys: &[HistoryKey],
+        ledger: &ByteLedger,
+    ) -> Self {
         let (frames, decoded) = mpsc::channel(1);
+        let keys: HashMap<String, HistoryKey> = keys
+            .iter()
+            .map(|key| (key.execution.to_string(), *key))
+            .collect();
         let ledger = ledger.clone();
         let read = async move {
             // Declared before the query, so its buffers are gone first.
@@ -349,15 +376,15 @@ impl ScribeFrames {
                 public
             };
             let read = query.run_paced(
-                request(key, newest),
+                statement,
                 |encoded| {
                     let needed = WINDOW_COPIES.saturating_mul(encoded as u64);
                     let more = needed.saturating_sub(window.bytes());
                     window.try_grow(more).map_err(refused).map_err(refuse)
                 },
                 |batch| {
-                    let (frames, ledger, refuse) = (&frames, &ledger, &refuse);
-                    async move { send(key, &batch, ledger, frames).await.map_err(refuse) }
+                    let (keys, frames, ledger, refuse) = (&keys, &frames, &ledger, &refuse);
+                    async move { send(keys, &batch, ledger, frames).await.map_err(refuse) }
                 },
             );
             let read = read.await;
@@ -417,7 +444,7 @@ impl HistoryFrames for ScribeFrames {
     }
 }
 
-/// Send each frame of `key` in `batch`, waiting for the reader before the
+/// Send each frame of one of `keys` in `batch`, waiting for the reader before the
 /// next is copied out of it, and charging each copy to `ledger` before it is
 /// made.
 ///
@@ -425,7 +452,7 @@ impl HistoryFrames for ScribeFrames {
 /// Returns [`StateError::Busy`] when a buffer does not fit its ledger, and
 /// [`StateError::Unavailable`] when a column is absent or not of its type.
 async fn send(
-    key: HistoryKey,
+    keys: &HashMap<String, HistoryKey>,
     batch: &RecordBatch,
     ledger: &ByteLedger,
     frames: &mpsc::Sender<HeldFrame>,
@@ -435,6 +462,10 @@ async fn send(
     };
     for row in 0..batch.num_rows() {
         let row = batch.slice(row, 1);
+        let execution = typed(&row, "execution_id", &DataType::Utf8).map_err(invalid)?;
+        let Some(&key) = keys.get(execution.as_string::<i32>().value(0)) else {
+            continue;
+        };
         let bytes = payload(&row).map_err(invalid)?;
         let charge = ledger.try_charge(bytes.len() as u64).map_err(refused)?;
         if let Some(frame) = decode(key, &row, bytes).map_err(invalid)?
@@ -454,20 +485,59 @@ fn refused(_refusal: LedgerRefusal) -> StateError {
 /// The one statement reading the frames of `key` through revision `newest`,
 /// newest first.
 fn request(key: HistoryKey, newest: i64) -> BifrostQueryRequest {
+    statement(&format!(
+        "execution_id = {} AND admission_at = {} AND sequence <= {newest} ORDER BY sequence DESC",
+        ObservationWindow::text(&key.execution.to_string()),
+        ObservationWindow::instant(key.admission_at),
+    ))
+}
+
+/// The one statement reading only the frames of the revisions `selected`
+/// names, within the admission instants they span.
+fn ends(selected: &[(HistoryKey, Pointer)]) -> BifrostQueryRequest {
+    let list = |value: fn(&(HistoryKey, Pointer)) -> String| {
+        let values = selected
+            .iter()
+            .map(|selected| ObservationWindow::text(&value(selected)));
+        values.collect::<Vec<_>>().join(", ")
+    };
+    let admitted = selected.iter().map(|(key, _)| key.admission_at);
+    let (first, last) = (admitted.clone().min(), admitted.max());
+    statement(&format!(
+        "execution_id IN ({}) AND admission_at >= {} AND admission_at <= {} AND digest IN ({})",
+        list(|(key, _)| key.execution.to_string()),
+        ObservationWindow::instant(first.unwrap_or_default()),
+        ObservationWindow::instant(last.unwrap_or_default()),
+        list(|(_, pointer)| pointer.digest.to_string()),
+    ))
+}
+
+/// The statement reading every column a frame is decoded from where
+/// `condition` holds.
+fn statement(condition: &str) -> BifrostQueryRequest {
     BifrostQueryRequest {
         sql: format!(
             "SELECT format, sequence, digest, predecessor_digest, input_digest, facts, \
-             ordinal, frames, {DATA} FROM bifrost.verification.{HISTORY_TABLE} \
-             WHERE execution_id = {} AND admission_at = {} AND sequence <= {newest} \
-             ORDER BY sequence DESC",
-            ObservationWindow::text(&key.execution.to_string()),
-            ObservationWindow::instant(key.admission_at),
+             ordinal, frames, {DATA}, execution_id FROM bifrost.verification.{HISTORY_TABLE} \
+             WHERE {condition}"
         ),
         params: Vec::new(),
         deadline_ms: None,
         profile: false,
         row_limit: None,
     }
+}
+
+/// The column `name` of `row` as `kind`.
+///
+/// # Errors
+/// Returns [`ArrowError`] when the column is absent or not of its type.
+fn typed(row: &RecordBatch, name: &str, kind: &DataType) -> Result<ArrayRef, ArrowError> {
+    let column = row.column_by_name(name);
+    cast(
+        column.ok_or_else(|| ArrowError::SchemaError(format!("no {name} column")))?,
+        kind,
+    )
 }
 
 /// The frame bytes the one row of `row` holds, not copied.
@@ -499,15 +569,8 @@ fn decode(
     row: &RecordBatch,
     payload: &[u8],
 ) -> Result<Option<Frame<'static>>, ArrowError> {
-    let typed = |name: &str, kind: &DataType| -> Result<ArrayRef, ArrowError> {
-        let column = row.column_by_name(name);
-        cast(
-            column.ok_or_else(|| ArrowError::SchemaError(format!("no {name} column")))?,
-            kind,
-        )
-    };
     let int = |name: &str| -> Result<Option<i64>, ArrowError> {
-        let column = typed(name, &DataType::Int64)?;
+        let column = typed(row, name, &DataType::Int64)?;
         let column = column.as_primitive::<Int64Type>();
         Ok(column.is_valid(0).then(|| column.value(0)))
     };
@@ -516,7 +579,7 @@ fn decode(
     };
     // `Some(None)` is an absent digest and `None` one no writer stores.
     let sha = |name: &str| -> Result<Option<Option<Sha256Hex>>, ArrowError> {
-        let column = typed(name, &DataType::Utf8)?;
+        let column = typed(row, name, &DataType::Utf8)?;
         let column = column.as_string::<i32>();
         if column.is_null(0) {
             return Ok(Some(None));
@@ -572,7 +635,7 @@ pub(crate) fn selected(
 }
 
 /// `stored` as Vala names it.
-fn pointer(stored: ProgressPointer) -> Pointer {
+pub(crate) fn pointer(stored: ProgressPointer) -> Pointer {
     Pointer {
         revision: stored.revision,
         digest: Sha256Hex::from(stored.digest),
@@ -700,7 +763,23 @@ impl StoredHistory {
     /// # Errors
     /// Returns the query's refusal.
     pub async fn plan(&self, newest: i64) -> Result<String, WyrdError> {
-        let mut explained = request(self.key, newest);
+        self.explain(request(self.key, newest)).await
+    }
+
+    /// As [`Self::plan`], for the statement a publisher reads the ends of
+    /// `selected` with.
+    ///
+    /// # Errors
+    /// Returns the query's refusal.
+    pub async fn plan_ends(&self, selected: &[(HistoryKey, Pointer)]) -> Result<String, WyrdError> {
+        self.explain(ends(selected)).await
+    }
+
+    /// The plan of `explained`, run to its end.
+    ///
+    /// # Errors
+    /// Returns the query's refusal.
+    async fn explain(&self, mut explained: BifrostQueryRequest) -> Result<String, WyrdError> {
         explained.sql = format!("EXPLAIN ANALYZE {}", explained.sql);
         let mut plan = String::new();
         self.query

@@ -1233,7 +1233,7 @@ impl<'a> VerificationControl<'a> {
     ///
     /// Unfinished work settles `cancelled` with its terminal delivery due.
     /// Once that commits, its `cancelled` status row is staged on the Scribe
-    /// outbox without waiting, and a `pull_request` execution's GitHub
+    /// outbox without waiting, unless its queue publishes the change itself, and a `pull_request` execution's GitHub
     /// delivery of the cancellation starts in the background. Settled work
     /// keeps its status, result, and publications, so a repeat answers the
     /// current status and stages nothing.
@@ -1264,7 +1264,7 @@ impl<'a> VerificationControl<'a> {
             .ok_or_else(|| execution_not_found(execution_id))?;
         let occurred_at = chrono::Utc::now();
         conn.commit().await.map_err(registry_db_error)?;
-        if cancelled {
+        if cancelled && !self.state.postgres.wyrd().selects_progress() {
             self.state.bifrost.scribe_outbox().stage(
                 caller.data_tenant_id,
                 ScribeWrite::status(

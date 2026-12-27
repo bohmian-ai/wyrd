@@ -50,6 +50,7 @@ use crate::{OperatorPool, TenantConn};
 
 mod approvals;
 mod progress;
+mod publication;
 mod pull_requests;
 
 pub(crate) use progress::queue_sql;
@@ -57,6 +58,7 @@ pub use progress::{
     AcknowledgedInput, ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer,
     SubmittedInput,
 };
+pub use publication::{PendingLifecycle, PendingPage, PublishedLifecycle};
 pub use pull_requests::{
     PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
     PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,

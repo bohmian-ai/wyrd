@@ -14,8 +14,8 @@ use wyrd_spec::ids::{ExecutionId, VerificationResultId};
 use wyrd_spec::verification::{VerificationExecutionStatus, VerificationVerdict};
 use wyrd_sql::queries::verifier_executions::{
     AcknowledgedInput, ClaimedExecution, Completion, EnqueueRefusal, ObservedProgress,
-    ProgressAdvance, ProgressPointer, RetryOutcome, Settlement, Submission, SubmittedInput,
-    VerifierExecutionQueue,
+    PendingLifecycle, ProgressAdvance, ProgressPointer, PublishedLifecycle, RetryOutcome,
+    Settlement, Submission, SubmittedInput, VerifierExecutionQueue,
 };
 use wyrd_sql::{TenantConn, WyrdPostgres};
 
@@ -394,7 +394,8 @@ async fn every_queue_transition_serves_two_tenants_on_the_renamed_relation() {
 }
 
 /// The database refuses a half or malformed pointer, runnable work without
-/// one and a reservation with one, and a submission refused at admission
+/// one, a reservation with one, another admission instant and a version a
+/// statement chose, and a submission refused at admission
 /// selects nothing though its input was acknowledged.
 ///
 /// # Panics
@@ -439,6 +440,9 @@ async fn the_queue_refuses_an_invalid_selection() {
         "accepted_digest = '\\x00'",
         "accepted_revision = NULL, accepted_digest = NULL",
         "next_attempt_at = 'infinity'",
+        "admission_at = admission_at + INTERVAL '1 microsecond'",
+        "lifecycle_version = lifecycle_version + 1",
+        "lifecycle_version = 0, status = 'cancelled'",
     ] {
         let mut conn = tenant.conn().await;
         let refusal = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -605,6 +609,298 @@ async fn progress_reads_and_advances_cost_one_statement_at_any_size() {
                                     digest: [200; 32],
                                 }
                     }))
+        );
+    }
+}
+
+/// Every unpublished version of the caller's tenant, in one page.
+///
+/// # Panics
+/// Panics when the page does not read.
+async fn pending(conn: &mut TenantConn<'_>) -> Vec<PendingLifecycle> {
+    VerifierExecutionQueue::default()
+        .pending_publications(conn, None, 100)
+        .await
+        .expect("the page reads")
+        .rows
+}
+
+/// Clear `version` of `execution`, returning whether it was the current one.
+///
+/// # Panics
+/// Panics when the clear fails.
+async fn clear(conn: &mut TenantConn<'_>, execution_id: ExecutionId, version: i64) -> bool {
+    let cleared = VerifierExecutionQueue::default()
+        .clear_publications(
+            conn,
+            &[PublishedLifecycle {
+                execution_id,
+                version,
+            }],
+        )
+        .await
+        .expect("the clear runs");
+    cleared == [true]
+}
+
+/// Only a committed admission and a committed change of status advance an
+/// execution's version and mark it for publication. A transition rolled
+/// back, a renewal, an advance of progress, a takeover and a replayed
+/// completion leave the version, its instant and its cleared mark alone. An
+/// acknowledgement clears exactly the version it names, once, and never one
+/// committed since.
+///
+/// # Panics
+/// Panics when a version, instant or mark changes otherwise.
+#[tokio::test]
+async fn only_committed_lifecycle_changes_are_published() {
+    let fixture = PgFixture::start_selecting_progress()
+        .await
+        .expect("fixture starts");
+    let queue = VerifierExecutionQueue::default();
+    let tenant = Tenant::register(fixture.wyrd_postgres(), fixture.data_tenant_id()).await;
+
+    let mut conn = tenant.conn().await;
+    tenant.admit(&mut conn, 1).await;
+    assert_eq!(pending(&mut conn).await.len(), 1);
+    conn.rollback().await.expect("the admission rolls back");
+    let mut conn = tenant.conn().await;
+    assert_eq!(pending(&mut conn).await, [], "nothing was admitted");
+    let execution = tenant.admit(&mut conn, 1).await.remove(0).execution_id;
+    conn.commit().await.expect("admission commits");
+
+    let mut conn = tenant.conn().await;
+    let admission = pending(&mut conn).await.remove(0);
+    assert_eq!(
+        (admission.execution_id, admission.version, admission.status),
+        (execution, 1, VerificationExecutionStatus::Pending)
+    );
+    assert_eq!(admission.admission_at, admitted());
+    drop(conn);
+
+    let mut conn = tenant.conn().await;
+    claims(&mut conn, 1).await;
+    assert_eq!(pending(&mut conn).await[0].version, 2);
+    conn.rollback().await.expect("the claim rolls back");
+    let mut conn = tenant.conn().await;
+    assert_eq!(
+        pending(&mut conn).await,
+        std::slice::from_ref(&admission),
+        "a rolled back claim is no change"
+    );
+    let claimed = claims(&mut conn, 1).await.remove(0);
+    conn.commit().await.expect("the claim commits");
+
+    let mut conn = tenant.conn().await;
+    assert!(
+        !clear(&mut conn, execution, 1).await,
+        "a late acknowledgement cannot clear newer work"
+    );
+    let running = pending(&mut conn).await.remove(0);
+    assert_eq!(
+        (running.version, running.status),
+        (2, VerificationExecutionStatus::Running)
+    );
+    assert!(running.effective_at > admission.effective_at);
+    assert!(clear(&mut conn, execution, 2).await);
+    assert!(!clear(&mut conn, execution, 2).await, "it clears once");
+    conn.commit().await.expect("the clear commits");
+
+    let mut conn = tenant.conn().await;
+    assert_eq!(
+        queue
+            .renew(&mut conn, &[claimed.lease.token], Duration::minutes(5))
+            .await
+            .expect("renewal runs"),
+        [claimed.lease.token]
+    );
+    assert_eq!(
+        queue
+            .select_progress(&mut conn, &[advance(&claimed, 7)])
+            .await
+            .expect("selection runs"),
+        [true]
+    );
+    expire_leases(&mut conn).await;
+    conn.commit().await.expect("progress commits");
+    let mut conn = tenant.conn().await;
+    let taken = claims(&mut conn, 1).await.remove(0);
+    assert_eq!(taken.lease.execution_id, execution);
+    conn.commit().await.expect("the takeover commits");
+    let current = async |conn: &mut TenantConn<'_>| -> (i64, bool, DateTime<Utc>) {
+        sqlx::query_as(
+            "SELECT lifecycle_version, publication_pending, updated_at
+               FROM wyrd.verification_queue WHERE execution_id = $1",
+        )
+        .bind(execution.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the row reads")
+    };
+    let mut conn = tenant.conn().await;
+    assert_eq!(
+        current(&mut conn).await,
+        (2, false, running.effective_at),
+        "renewal, progress and takeover publish nothing"
+    );
+
+    let done = Completion {
+        lease: taken.lease,
+        result_id: VerificationResultId::new_v7(),
+        verdict: VerificationVerdict::Passed,
+        summary: String::new(),
+        drift: None,
+        pr_source_extracted: false,
+    };
+    assert_eq!(
+        queue
+            .complete_many(&mut conn, std::slice::from_ref(&done))
+            .await
+            .expect("completion runs"),
+        [Settlement::Applied]
+    );
+    conn.commit().await.expect("completion commits");
+    let mut conn = tenant.conn().await;
+    let terminal = pending(&mut conn).await.remove(0);
+    assert_eq!(
+        (terminal.version, terminal.status, terminal.result_id),
+        (
+            3,
+            VerificationExecutionStatus::Completed,
+            Some(done.result_id)
+        )
+    );
+    assert_eq!(
+        terminal.selected,
+        Some(ProgressPointer {
+            revision: 1,
+            digest: [7; 32]
+        })
+    );
+    assert!(clear(&mut conn, execution, 3).await);
+    conn.commit().await.expect("the clear commits");
+    let mut conn = tenant.conn().await;
+    assert_eq!(
+        queue
+            .complete_many(&mut conn, std::slice::from_ref(&done))
+            .await
+            .expect("completion replays"),
+        [Settlement::Applied]
+    );
+    assert_eq!(
+        queue
+            .complete(&mut conn, &done)
+            .await
+            .expect("completion replays alone"),
+        Settlement::Applied
+    );
+    assert_eq!(
+        current(&mut conn).await,
+        (3, false, terminal.effective_at),
+        "a replayed settlement is the same version, and its row is kept"
+    );
+}
+
+/// A page and a clear each cost one statement at one row and at fifty. Pages
+/// follow execution order, cover every pending row of their own tenant once
+/// and none of another's, and discovery names exactly the waiting tenants.
+///
+/// # Panics
+/// Panics when a statement count grows, a page repeats, misses or leaks a
+/// row, or discovery differs.
+#[tokio::test]
+async fn pending_pages_and_clears_cost_one_statement_at_any_size() {
+    let capture = StatementCapture::installed(&["measured"]);
+    for count in [1_u8, 50] {
+        let fixture = PgFixture::start_selecting_progress()
+            .await
+            .expect("fixture starts");
+        let operator = fixture
+            .wyrd_postgres()
+            .operator_pool()
+            .expect("operator pool");
+        let queue = VerifierExecutionQueue::default();
+        let other = fixture
+            .seed_additional_tenant("other-tenant")
+            .await
+            .expect("second tenant");
+        let tenant = Tenant::register(fixture.wyrd_postgres(), fixture.data_tenant_id()).await;
+        let neighbour = Tenant::register(fixture.wyrd_postgres(), other).await;
+        for admitting in [&tenant, &neighbour] {
+            let mut conn = admitting.conn().await;
+            admitting.admit(&mut conn, count).await;
+            conn.commit().await.expect("admission commits");
+        }
+        let mut waiting = queue
+            .tenants_with_pending_publications(&operator)
+            .await
+            .expect("discovery runs");
+        waiting.sort_unstable();
+        let mut both = [tenant.id, neighbour.id];
+        both.sort_unstable();
+        assert_eq!(waiting, both);
+
+        let mut conn = tenant.conn().await;
+        capture.take();
+        let page = queue
+            .pending_publications(&mut conn, None, u32::from(count))
+            .instrument(tracing::info_span!("measured"))
+            .await
+            .expect("the page reads");
+        let page_statements = capture
+            .take_touching(&["verification_queue", "auth_service_accounts"])
+            .len();
+        assert_eq!(page.rows.len(), usize::from(count));
+        assert!(page.system.is_some(), "the page names who reads histories");
+
+        let published: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| PublishedLifecycle {
+                execution_id: row.execution_id,
+                version: row.version,
+            })
+            .collect();
+        let mut paged = Vec::new();
+        loop {
+            let next = queue
+                .pending_publications(&mut conn, paged.last().copied(), 20)
+                .await
+                .expect("the page reads");
+            if next.rows.is_empty() {
+                break;
+            }
+            paged.extend(next.rows.iter().map(|row| row.execution_id));
+        }
+        assert_eq!(
+            paged,
+            published
+                .iter()
+                .map(|version| version.execution_id)
+                .collect::<Vec<_>>(),
+            "smaller pages cover the same rows once, in order"
+        );
+        capture.take();
+        let cleared = queue
+            .clear_publications(&mut conn, &published)
+            .instrument(tracing::info_span!("measured"))
+            .await
+            .expect("the clear runs");
+        let clear_statements = capture.take_touching(&["verification_queue"]).len();
+        conn.commit().await.expect("the clear commits");
+        assert_eq!(
+            (page_statements, clear_statements),
+            (1, 1),
+            "{count} executions"
+        );
+        assert_eq!(cleared, vec![true; usize::from(count)]);
+        assert_eq!(
+            queue
+                .tenants_with_pending_publications(&operator)
+                .await
+                .expect("discovery runs"),
+            [neighbour.id],
+            "only the other tenant still waits"
         );
     }
 }

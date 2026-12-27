@@ -740,15 +740,19 @@ async fn discovery_opens_only_the_days_its_window_needs() {
         let plan = board
             .analyzed(caller, &statement.sql, &statement.params)
             .await;
-        // The versions, then the versions and history the output is read from;
-        // what came before first finds its binding's.
-        let read = scans(&plan);
-        assert!(read.len() >= 3, "{label}: {plan}");
-        let (history, versions) = read.split_last().expect("the history is read last");
-        for scan in versions {
-            assert!(unpruned(scan) <= files, "{label}: at most {files}: {plan}");
+        // The history alone holds this column; every other scan is of versions.
+        let (history, versions): (Vec<_>, Vec<_>) = scans(&plan)
+            .into_iter()
+            .partition(|scan| scan.contains("predecessor_digest"));
+        assert!(
+            !history.is_empty() && versions.len() >= 2,
+            "{label}: {plan}"
+        );
+        for (read, most) in [(versions, files), (history, kept)] {
+            for scan in read {
+                assert!(unpruned(scan) <= most, "{label}: at most {most}: {plan}");
+            }
         }
-        assert!(unpruned(history) <= kept, "{label}: at most {kept}: {plan}");
     }
 
     // All of the binding's that finished before the next day, oldest first.

@@ -2117,11 +2117,13 @@ async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
         ),
     )
     .await;
+    // Its own operation, so a file system that ignores case does not store it
+    // under the lowercase directory.
     let uppercase_uuid_bulk = seed_object(
         &promoted.fixture,
         format!(
             "{bulk_prefix}/1/{}/partition_granularity=hour/partition_start=2026-01-02T03Z/00005-{file_id}.vortex",
-            op_id.to_string().to_uppercase()
+            Uuid::now_v7().to_string().to_uppercase()
         ),
     )
     .await;

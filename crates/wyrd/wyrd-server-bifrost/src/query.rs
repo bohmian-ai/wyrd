@@ -261,10 +261,29 @@ impl AuthorizedQueryRunner {
     pub async fn run_with<F>(
         &self,
         request: BifrostQueryRequest,
-        on_batch: F,
+        mut on_batch: F,
     ) -> Result<ScheduledQueryOutcome, WyrdError>
     where
         F: FnMut(RecordBatch) -> Result<(), WyrdError>,
+    {
+        self.run_paced(request, |batch| std::future::ready(on_batch(batch)))
+            .await
+    }
+
+    /// Runs and settles one statement as [`Self::run_with`] does, taking the
+    /// next frame of the stream only once `on_batch` has resolved, so a slow
+    /// consumer holds one batch rather than the result.
+    ///
+    /// # Errors
+    /// As [`Self::run_with`]; the deadline and cancellation also end a wait
+    /// on `on_batch`.
+    pub async fn run_paced<F>(
+        &self,
+        request: BifrostQueryRequest,
+        on_batch: impl FnMut(RecordBatch) -> F,
+    ) -> Result<ScheduledQueryOutcome, WyrdError>
+    where
+        F: Future<Output = Result<(), WyrdError>>,
     {
         let requested_deadline_ms = request.deadline_ms;
         let open = pin!(dispatch_authorized_query(
@@ -280,7 +299,7 @@ impl AuthorizedQueryRunner {
     /// and deadline controls, then settles the returned stream to a validated
     /// terminal frame followed by clean EOF.
     ///
-    /// Shared by [`Self::run_with`] and authenticated scheduled callers so
+    /// Shared by [`Self::run_paced`] and authenticated scheduled callers so
     /// every scheduled execution uses one cancellable-open, fault-injection,
     /// decode, and settlement sequence.
     ///
@@ -288,7 +307,7 @@ impl AuthorizedQueryRunner {
     /// Returns `RunningQueryControlUnavailable` when this process carries no
     /// query controls, any error from `open`, stream decode/protocol/terminal
     /// errors, or any error returned by `on_batch`.
-    pub async fn open_and_settle<F, B>(
+    pub async fn open_and_settle<F, B, P>(
         &self,
         requested_deadline_ms: Option<i64>,
         open: Pin<&mut F>,
@@ -296,7 +315,8 @@ impl AuthorizedQueryRunner {
     ) -> Result<ScheduledQueryOutcome, WyrdError>
     where
         F: Future<Output = Result<OracleQueryStream, WyrdError>>,
-        B: FnMut(RecordBatch) -> Result<(), WyrdError>,
+        B: FnMut(RecordBatch) -> P,
+        P: Future<Output = Result<(), WyrdError>>,
     {
         let controls = self
             .bifrost
@@ -330,7 +350,7 @@ impl AuthorizedQueryRunner {
 ///
 /// # Errors
 /// Returns stream decode, terminal failure, protocol, or `on_batch` errors.
-async fn settle_query_stream<F>(
+async fn settle_query_stream<F, P>(
     controls: &RunningQueryControls,
     context: &AuthorizedQueryContext,
     mut stream: OracleQueryStream,
@@ -339,7 +359,8 @@ async fn settle_query_stream<F>(
     mut on_batch: F,
 ) -> Result<ScheduledQueryOutcome, WyrdError>
 where
-    F: FnMut(RecordBatch) -> Result<(), WyrdError>,
+    F: FnMut(RecordBatch) -> P,
+    P: Future<Output = Result<(), WyrdError>>,
 {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(stall) = query_stream_fault.apply(&mut stream) {
@@ -372,12 +393,13 @@ where
     }
 }
 
-/// Consumes one dispatched stream to a valid terminal followed by clean EOF.
+/// Consumes one dispatched stream to a valid terminal followed by clean EOF,
+/// dropping each frame's encoded bytes before `on_batch` is awaited.
 ///
 /// # Errors
 /// Returns the mapped terminal error, protocol failure, Arrow decode error,
 /// `on_batch` error, or `QueryStreamIncomplete` on early EOF/deadline/cancel.
-async fn consume_to_terminal<S, F>(
+async fn consume_to_terminal<S, F, P>(
     frames: &mut S,
     deadline: tokio::time::Instant,
     cancellation: &CancellationToken,
@@ -386,7 +408,8 @@ async fn consume_to_terminal<S, F>(
 ) -> Result<ScheduledQueryOutcome, WyrdError>
 where
     S: futures_util::Stream<Item = Result<QueryStreamFrame, BifrostError>> + Unpin,
-    F: FnMut(RecordBatch) -> Result<(), WyrdError>,
+    F: FnMut(RecordBatch) -> P,
+    P: Future<Output = Result<(), WyrdError>>,
 {
     let mut decoder = QueryIpcDecoder::new();
     let mut rows = 0_u64;
@@ -431,7 +454,17 @@ where
                 rows = rows
                     .checked_add(decoded_rows)
                     .ok_or_else(|| WyrdError::from(BifrostError::QueryStreamProtocol))?;
-                on_batch(decoded)?;
+                drop(batch);
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        return Err(BifrostError::QueryStreamIncomplete.into());
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        return Err(BifrostError::QueryStreamIncomplete.into());
+                    }
+                    taken = on_batch(decoded) => taken?,
+                }
             }
             QueryStreamFrame::Terminal(terminal) => {
                 terminal
@@ -654,7 +687,7 @@ mod tests {
                 deadline_instant(deadline_in(30_000)),
                 &CancellationToken::new(),
                 &mut None,
-                &mut |_| Ok(()),
+                &mut |_| std::future::ready(Ok(())),
             )
             .await
             .expect_err(label);
@@ -681,7 +714,7 @@ mod tests {
             deadline_instant(deadline_in(30_000)),
             &CancellationToken::new(),
             &mut None,
-            &mut |_| Ok(()),
+            &mut |_| std::future::ready(Ok(())),
         )
         .await
         .expect_err("a malformed end-of-stream is refused");
@@ -702,7 +735,7 @@ mod tests {
             deadline_instant(deadline_in(30_000)),
             &CancellationToken::new(),
             &mut None,
-            &mut |_| Ok(()),
+            &mut |_| std::future::ready(Ok(())),
         )
         .await
         .expect("a valid terminal followed by clean EOF settles");
@@ -716,7 +749,7 @@ mod tests {
             deadline_instant(deadline_in(-1)),
             &CancellationToken::new(),
             &mut None,
-            &mut |_| Ok(()),
+            &mut |_| std::future::ready(Ok(())),
         )
         .await
         .expect_err("an elapsed deadline is incomplete");
@@ -750,7 +783,7 @@ mod tests {
                 deadline_instant(deadline_in(30_000)),
                 &cancellation,
                 &mut None,
-                &mut sink,
+                &mut |batch| std::future::ready(sink(batch)),
             )
             .await
         }

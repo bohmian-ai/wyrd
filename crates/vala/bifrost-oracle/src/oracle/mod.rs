@@ -358,6 +358,7 @@ pub use participant_cut::{
 pub use planner::{OraclePlanner, ParsedQuery};
 pub use query_stream::OracleQueryStream;
 pub use query_stream::QueryStreamLifecycle;
+pub use query_stream::wire_batch::ORACLE_WIRE_BATCH_BYTES;
 pub use query_stream::{
     ORACLE_IPC_FRAMING_SCRATCH_BYTES, QueryIpcDecodeError, QueryIpcDecoder, QueryIpcEncoder,
 };

@@ -714,7 +714,8 @@ impl<R, W: HistoryRecording, Q: HistoryQueue> VerificationEngine<R, W, Q> {
     /// # Errors
     /// Returns [`WyrdError::VerificationInputTooLarge`] when the input cannot
     /// be recorded, or leaves no room for what `spec` records at the least,
-    /// holding nothing.
+    /// and the host's refusal when it cannot stage every frame. Either way
+    /// nothing is staged or held.
     pub fn submit_history(
         &self,
         reservation: SubmissionReservation<W, Q>,
@@ -747,8 +748,7 @@ impl<R, W: HistoryRecording, Q: HistoryQueue> VerificationEngine<R, W, Q> {
                 {
                     Q::activate(queue, key, selected, admission);
                 }
-            });
-        Ok(())
+            })
     }
 }
 

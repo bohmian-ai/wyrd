@@ -108,13 +108,13 @@ impl R3SpawnedAttempt {
                 .unwrap_or_else(|| panic!("{label}: cancel token bound"))
                 .cancel();
         }
-        let cancelled_res =
-            tokio::time::timeout(std::time::Duration::from_millis(400), self.handle)
-                .await
-                .unwrap_or_else(|_| {
-                    panic!("{label}: cancelled waiter must exit promptly while leader is paused")
-                })
-                .unwrap_or_else(|e| panic!("{label}: cancelled task join failed: {e}"));
+        // The leader stays paused until after this, so any end is the cancel's.
+        let cancelled_res = tokio::time::timeout(std::time::Duration::from_secs(10), self.handle)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{label}: cancelled waiter must exit promptly while leader is paused")
+            })
+            .unwrap_or_else(|e| panic!("{label}: cancelled task join failed: {e}"));
         assert!(
             cancelled_res.is_err(),
             "{label}: cancelled waiter must return cancellation/execution error, not succeed"

@@ -54,6 +54,7 @@ use vala_drift::{
 };
 use vala_verify::{EngineOutcome, SYSTEM_PRINCIPAL_MISSING};
 use vala_verify_eval::DriftChecks;
+use vala_verify_history::ScheduleSelector;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::card::drift::{DriftProfile, DriftSpec, PsiProfile};
@@ -66,7 +67,6 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::{DriftWindow, VerificationError, VerificationExecutionStatus};
 use wyrd_sql::queries::verifier_executions::{ClaimedExecution, ExecutionAuthority};
 
-use super::inputs::ScheduleSelector;
 use super::runtime::Verification;
 use super::telemetry::{ExecutionTelemetry, Phase};
 use crate::domain_state::VerificationState;

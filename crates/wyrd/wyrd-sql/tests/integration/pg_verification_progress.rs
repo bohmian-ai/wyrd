@@ -13,8 +13,9 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{ExecutionId, VerificationResultId};
 use wyrd_spec::verification::{VerificationExecutionStatus, VerificationVerdict};
 use wyrd_sql::queries::verifier_executions::{
-    ClaimedExecution, Completion, EnqueueRefusal, ObservedProgress, ProgressAdvance,
-    ProgressPointer, RetryOutcome, Settlement, Submission, SubmittedInput, VerifierExecutionQueue,
+    AcknowledgedInput, ClaimedExecution, Completion, EnqueueRefusal, ObservedProgress,
+    ProgressAdvance, ProgressPointer, RetryOutcome, Settlement, Submission, SubmittedInput,
+    VerifierExecutionQueue,
 };
 use wyrd_sql::{TenantConn, WyrdPostgres};
 
@@ -175,10 +176,10 @@ impl Tenant {
     fn submission(&self, n: u8) -> Submission {
         Submission {
             execution_id: ExecutionId::new_v7(),
-            input: Some(SubmittedInput::Acknowledged {
+            input: Some(SubmittedInput::Acknowledged(AcknowledgedInput {
                 digest: [n; 32],
                 admission_at: admitted(),
-            }),
+            })),
             ..self.template.clone()
         }
     }
@@ -284,7 +285,7 @@ async fn every_queue_transition_serves_two_tenants_on_the_renamed_relation() {
                 .iter()
                 .find(|submitted| submitted.execution_id == claim.lease.execution_id)
                 .and_then(|submitted| submitted.input);
-            let Some(SubmittedInput::Acknowledged { digest, .. }) = input else {
+            let Some(SubmittedInput::Acknowledged(AcknowledgedInput { digest, .. })) = input else {
                 panic!("the claimed execution was submitted with an input: {input:?}");
             };
             let progress = claim.progress.expect("a claim carries its selection");

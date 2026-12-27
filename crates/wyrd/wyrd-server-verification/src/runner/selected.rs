@@ -5,11 +5,12 @@
 //! revision the claim statement returned, and the engine runs over the
 //! admission that revision's history pins.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use vala_verify::{ClaimHost, EngineOutcome, ReadFailure, RunState, SelectedProgress, StateError};
 use vala_verify_eval::{Decisions, DriftChecks, HostWork};
-use vala_verify_history::{HistoryKey, Pointer};
+use vala_verify_history::{HistoryKey, Pointer, Source};
 use wyrd_server_outbox::ResultPayload;
 use wyrd_spec::auth::{Attribution, PrincipalId};
 use wyrd_spec::verification::state::{RecordedApproval, TerminalSelection};
@@ -84,15 +85,20 @@ impl ClaimHost for SelectedClaim<'_> {
             .reading(tenant, system, served, [HISTORY_TABLE])
             .await
             .map_err(|error| StateError::Unavailable(error.to_string()))?;
-        Ok(ScribeFrames::new(query, self.key, self.selected.revision)
-            .admitted(&runner.state, tenant))
+        let memory = runner.state.resources.memory();
+        Ok(
+            ScribeFrames::new(query, self.key, self.selected.revision, memory)
+                .admitted(&runner.state, tenant),
+        )
     }
 
-    /// Run the engine over the admission the restored history pins, which
-    /// needs no other input read.
+    /// Run the engine over the admission the restored history pins, reading
+    /// no input record: a scheduled execution scores its pinned population
+    /// and a pull request supplies its deferred evidence as [`HostedClaim`]
+    /// does.
     ///
-    /// Only a submission is admitted with its whole input today; any other
-    /// origin defers as unreadable input rather than running without it.
+    /// An origin whose history pins no matching source, as a group's does not
+    /// yet, defers as unreadable input rather than running without it.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime with time enabled.
@@ -112,9 +118,32 @@ impl ClaimHost for SelectedClaim<'_> {
             ..
         } = self.claim;
         let engine = async {
-            let ExecutionInput::Submitted { run_id } = &run.input else {
-                return ReadFailure::InputUnreadable.into();
+            let spec = &verifier.spec;
+            let (drift, run_id) = match (&run.input, &state.admission().source) {
+                (ExecutionInput::Submitted { run_id }, None) => {
+                    (DriftChecks::default(), run_id.clone())
+                }
+                (ExecutionInput::PullRequest { .. }, Some(Source::PullRequest(_))) => {
+                    (DriftChecks::default(), None)
+                }
+                (ExecutionInput::Scheduled { .. }, Some(Source::Schedule(selected))) => {
+                    let checks = runner
+                        .drift
+                        .checks(tenant, run, system, spec, selected, telemetry);
+                    match checks.await {
+                        Ok(checks) => (checks, None),
+                        Err(outcome) => return outcome,
+                    }
+                }
+                _ => return ReadFailure::InputUnreadable.into(),
             };
+            let mut deferred = BTreeMap::new();
+            if let Err(outcome) = runner
+                .deferred(tenant, run, spec, system, state, &mut deferred)
+                .await
+            {
+                return outcome;
+            }
             runner
                 .dispatch(
                     tenant,
@@ -125,12 +154,13 @@ impl ClaimHost for SelectedClaim<'_> {
                     telemetry,
                     work,
                     defer_unlanded_traces,
-                    (
-                        DriftChecks::default(),
-                        &state.admission().routes,
-                        run_id.clone(),
-                    ),
-                    |engine| state.restore_admitted(engine, |admission| admission.inputs.clone()),
+                    (drift, &state.admission().routes, run_id),
+                    |engine| {
+                        state.restore_admitted(engine, |admission| {
+                            deferred.extend(admission.inputs.clone());
+                            deferred
+                        })
+                    },
                 )
                 .await
         };

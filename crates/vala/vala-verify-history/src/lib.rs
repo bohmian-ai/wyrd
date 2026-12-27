@@ -29,7 +29,7 @@ pub use chain::{
     Parent, Pointer,
 };
 pub use extent::Extent;
-pub use fact::{Admission, Fact, Facts};
+pub use fact::{Admission, Fact, Facts, ScheduleSelector, Source};
 pub use footprint::Footprint;
 pub use reader::{History, HistoryError, HistoryReader};
 

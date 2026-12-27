@@ -11,26 +11,31 @@
 
 use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use arrow::array::{Array, ArrayRef, AsArray as _, LargeBinaryArray, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use arrow::error::ArrowError;
+use bifrost_oracle::oracle::ORACLE_WIRE_BATCH_BYTES;
 use bifrost_oracle::tables::DomainTable as _;
 use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use bifrost_oracle::tables::verification::{DATA, ExecutionHistoryTable};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+#[cfg(any(test, feature = "test-support"))]
+use vala_verify::read_history;
 use vala_verify::{
     Append, HistoryFrames, HistoryLease, HistoryQueue, HistoryRecording, Observed, Selection,
     StateError, VerificationQueue,
 };
+#[cfg(any(test, feature = "test-support"))]
+use vala_verify_history::History;
 use vala_verify_history::{Candidate, Frame, Header, HistoryKey, Parent, Pointer};
 use wyrd_runtime::outbox::Reservation;
-use wyrd_runtime::resources::ByteLedger;
+use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_server_outbox::{ScribeSink, ScribeTable, ScribeWrite};
 use wyrd_spec::DataTenantId;
@@ -40,10 +45,11 @@ use wyrd_spec::ids::{CardUid, ExecutionId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
 use wyrd_sql::queries::verifier_executions::{
-    Admission, ClaimedProgress, ExecutionLease, ProgressAdvance, ProgressPointer, SubmittedInput,
+    AcknowledgedInput, Admission, ClaimedProgress, ExecutionLease, ProgressAdvance,
+    ProgressPointer, SubmittedInput,
 };
 
-use crate::control::service::{CAPACITY_WAIT, ScribeRecording};
+use crate::control::service::{CAPACITY_WAIT, ScribeRecording, staging_full};
 use crate::domain_state::VerificationState;
 use crate::drift::ObservationWindow;
 use crate::group_commit::{CommitError, GroupCommit};
@@ -196,8 +202,11 @@ impl HistoryRecording for ScribeRecording {
     /// Stage every frame at once, or none.
     ///
     /// The submission holds one slot; an input of several frames reserves the
-    /// rest here. When the outbox lacks them, or a frame does not fit the
-    /// table, `acknowledged` is dropped, which abandons the submission.
+    /// rest here.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationStagingFull`] when the outbox lacks
+    /// them, and an internal error when a frame does not fit the table.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime.
@@ -207,22 +216,14 @@ impl HistoryRecording for ScribeRecording {
         owner: &FrameOwner,
         input: Candidate,
         mut acknowledged: impl FnMut(Uuid) + Send + 'static,
-    ) {
-        let execution_id = input.chain().key().execution;
-        let extra = match self.outbox.reserve(input.frames().skip(1).count()) {
-            Ok(extra) => extra,
-            Err(error) => {
-                tracing::warn!(%execution_id, %error, "the execution input cannot be staged");
-                return;
-            }
-        };
-        let staged = match stage(&reservation, &extra, owner, input.frames()) {
-            Ok(staged) => staged,
-            Err(error) => {
-                tracing::error!(%execution_id, %error, "the execution input cannot be encoded");
-                return;
-            }
-        };
+    ) -> Result<(), WyrdError> {
+        let extra = self
+            .outbox
+            .reserve(input.frames().skip(1).count())
+            .map_err(staging_full)?;
+        let staged = stage(&reservation, &extra, owner, input.frames()).map_err(|error| {
+            WyrdError::internal(format!("the execution input cannot be encoded: {error}"))
+        })?;
         drop(input);
         tokio::spawn(async move {
             for (frame, durable) in staged {
@@ -232,6 +233,7 @@ impl HistoryRecording for ScribeRecording {
                 acknowledged(frame);
             }
         });
+        Ok(())
     }
 
     /// Stage every frame at once and wait for Scribe to acknowledge each.
@@ -282,11 +284,18 @@ impl HistoryQueue for SubmissionQueue {
         input: Pointer,
         mut queued: Queued,
     ) {
-        if let Admission::Submitted(submission) = &mut queued.admission {
-            submission.input = Some(SubmittedInput::Acknowledged {
-                digest: *input.digest.as_bytes(),
-                admission_at: key.admission_at,
-            });
+        let input = AcknowledgedInput {
+            digest: *input.digest.as_bytes(),
+            admission_at: key.admission_at,
+        };
+        match &mut queued.admission {
+            Admission::Submitted(submission) => {
+                submission.input = Some(SubmittedInput::Acknowledged(input));
+            }
+            Admission::Scheduled(admission) => admission.input = Some(input),
+            Admission::PullRequest(admission) => admission.input = Some(input),
+            // The queue refuses a group admitted without its input.
+            Admission::Grouped(_) => {}
         }
         <Self as VerificationQueue>::admit(reservation, key.tenant, queued);
     }
@@ -295,38 +304,65 @@ impl HistoryQueue for SubmissionQueue {
 /// The read of [`ScribeFrames`], which sends each frame it decodes.
 type Read = Pin<Box<dyn Future<Output = Result<(), StateError>> + Send>>;
 
-/// One read of an execution's stored frames.
+/// One read of an execution's stored frames, holding a bounded window of
+/// them however many are stored.
+///
+/// Everything it buffers is charged: its window of the stream, one decoded
+/// frame waiting to be taken and the one last returned. Dropping it, at any
+/// point, drops the stream and those buffers before their charges.
 pub struct ScribeFrames {
-    /// The rest of the read, until it succeeds.
+    /// The rest of the read, until it ends.
     read: Option<Read>,
-    /// Frames of the batches that arrived. Unbounded, because the reader
-    /// takes them between two polls of the read.
-    decoded: mpsc::UnboundedReceiver<Frame<'static>>,
+    /// The next frame, with its charge. The read waits while one is here.
+    decoded: mpsc::Receiver<(Frame<'static>, ByteCharge)>,
+    /// The charge of the frame last returned, held until its taker, who
+    /// charges what it keeps, asks for another.
+    returned: Option<ByteCharge>,
 }
+
+/// What a read is charged for the stream itself while it runs: one batch as
+/// Oracle encoded it and as it is decoded from a copy of those bytes.
+const WINDOW_BYTES: u64 = 2 * ORACLE_WIRE_BATCH_BYTES as u64;
 
 impl ScribeFrames {
     /// Read the frames of `key` through revision `newest` with `query`, in
-    /// one statement on the execution's own admission instant.
-    pub(crate) fn new(query: AuthorizedQueryRunner, key: HistoryKey, newest: i64) -> Self {
-        let (frames, decoded) = mpsc::unbounded_channel();
+    /// one statement on the execution's own admission instant, charging
+    /// every buffer to `ledger`.
+    pub(crate) fn new(
+        query: AuthorizedQueryRunner,
+        key: HistoryKey,
+        newest: i64,
+        ledger: &ByteLedger,
+    ) -> Self {
+        let (frames, decoded) = mpsc::channel(1);
+        let ledger = ledger.clone();
         let read = async move {
-            let read = query.run_with(request(key, newest), |batch| {
-                let rows = decode(key, &batch).map_err(|error| {
-                    WyrdError::internal(format!("stored history cannot be decoded: {error}"))
-                })?;
-                rows.for_each(|frame| drop(frames.send(frame)));
-                Ok(())
+            // Declared before the query, so its buffers are gone first.
+            let window = Mutex::new(ledger.try_charge(WINDOW_BYTES).map_err(refused)?);
+            let refusal = OnceLock::new();
+            let read = query.run_paced(request(key, newest), |batch| {
+                let (frames, window, refusal) = (&frames, &window, &refusal);
+                async move {
+                    send(key, &batch, window, frames).await.map_err(|error| {
+                        let public = WyrdError::internal(error.to_string());
+                        let _ = refusal.set(error);
+                        public
+                    })
+                }
             });
-            match read.await {
-                Ok(_) => Ok(()),
+            let read = read.await;
+            match (refusal.into_inner(), read) {
+                (Some(refused), _) => Err(refused),
+                (None, Ok(_)) => Ok(()),
                 // A tenant that never recorded a history holds no frame.
-                Err(error) if error.code() == TABLE_NOT_FOUND => Ok(()),
-                Err(error) => Err(StateError::Unavailable(error.to_string())),
+                (None, Err(error)) if error.code() == TABLE_NOT_FOUND => Ok(()),
+                (None, Err(error)) => Err(StateError::Unavailable(error.to_string())),
             }
         };
         Self {
             read: Some(Box::pin(read)),
             decoded,
+            returned: None,
         }
     }
 
@@ -350,21 +386,77 @@ impl HistoryFrames for ScribeFrames {
     /// only once the stream ended cleanly after its validated terminal.
     ///
     /// # Errors
-    /// Returns [`StateError::Busy`] when pressure refuses the read, and
-    /// [`StateError::Unavailable`] when it fails or ends early.
+    /// Returns [`StateError::Busy`] when pressure refuses the read or memory
+    /// for a buffer, and [`StateError::Unavailable`] when it fails or ends
+    /// early.
     async fn next(&mut self) -> Result<Option<Frame<'static>>, StateError> {
+        self.returned = None;
+        let mut next = None;
         while let Some(read) = &mut self.read {
             tokio::select! {
                 biased;
-                Some(frame) = self.decoded.recv() => return Ok(Some(frame)),
+                Some(frame) = self.decoded.recv() => {
+                    next = Some(frame);
+                    break;
+                }
                 ended = read => {
                     self.read = None;
                     ended?;
                 }
             }
         }
-        Ok(self.decoded.try_recv().ok())
+        Ok(next
+            .or_else(|| self.decoded.try_recv().ok())
+            .map(|(frame, charge)| {
+                self.returned = Some(charge);
+                frame
+            }))
     }
+}
+
+/// Send each frame of `key` in `batch`, waiting for the reader before the
+/// next is copied out of it.
+///
+/// `window` covers a batch of one wire frame and grows for a larger one.
+///
+/// # Errors
+/// Returns [`StateError::Busy`] when a buffer does not fit its ledger, and
+/// [`StateError::Unavailable`] when a column is absent or not of its type.
+async fn send(
+    key: HistoryKey,
+    batch: &RecordBatch,
+    window: &Mutex<ByteCharge>,
+    frames: &mpsc::Sender<(Frame<'static>, ByteCharge)>,
+) -> Result<(), StateError> {
+    let invalid = |error: ArrowError| {
+        StateError::Unavailable(format!("stored history cannot be decoded: {error}"))
+    };
+    let mut held = 0;
+    for column in batch.columns() {
+        held += column.to_data().get_slice_memory_size().map_err(invalid)? as u64;
+    }
+    let ledger = {
+        let mut window = window.lock().unwrap_or_else(PoisonError::into_inner);
+        let more = (2 * held).saturating_sub(window.bytes());
+        window.try_grow(more).map_err(refused)?;
+        window.ledger().clone()
+    };
+    for row in 0..batch.num_rows() {
+        let row = batch.slice(row, 1);
+        let bytes = payload(&row).map_err(invalid)?;
+        let charge = ledger.try_charge(bytes.len() as u64).map_err(refused)?;
+        if let Some(frame) = decode(key, &row, bytes).map_err(invalid)?
+            && frames.send((frame, charge)).await.is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// A buffer the process has no memory for now, which a later claim retries.
+fn refused(_refusal: LedgerRefusal) -> StateError {
+    StateError::Busy
 }
 
 /// The one statement reading the frames of `key` through revision `newest`,
@@ -386,7 +478,24 @@ fn request(key: HistoryKey, newest: i64) -> BifrostQueryRequest {
     }
 }
 
-/// The frames of `key` in `batch`.
+/// The frame bytes the one row of `row` holds, not copied.
+///
+/// # Errors
+/// Returns [`ArrowError`] when the column is absent or not binary.
+fn payload(row: &RecordBatch) -> Result<&[u8], ArrowError> {
+    let column = row
+        .column_by_name(DATA)
+        .ok_or_else(|| ArrowError::SchemaError(format!("no {DATA} column")))?;
+    match column.data_type() {
+        DataType::Binary => Ok(column.as_binary::<i32>().value(0)),
+        DataType::LargeBinary => Ok(column.as_binary::<i64>().value(0)),
+        DataType::BinaryView => Ok(column.as_binary_view().value(0)),
+        other => Err(ArrowError::SchemaError(format!("{DATA} is {other}"))),
+    }
+}
+
+/// The frame of `key` whose header is the one row of `row` and whose bytes
+/// are `payload`, copied.
 ///
 /// A row whose header no writer could have stored is logged and left out: it
 /// is evidence of nothing, and a revision that needed it stays incomplete.
@@ -395,64 +504,64 @@ fn request(key: HistoryKey, newest: i64) -> BifrostQueryRequest {
 /// Returns [`ArrowError`] when a column is absent or not of its type.
 fn decode(
     key: HistoryKey,
-    batch: &RecordBatch,
-) -> Result<impl Iterator<Item = Frame<'static>>, ArrowError> {
+    row: &RecordBatch,
+    payload: &[u8],
+) -> Result<Option<Frame<'static>>, ArrowError> {
     let typed = |name: &str, kind: &DataType| -> Result<ArrayRef, ArrowError> {
-        let column = batch.column_by_name(name);
+        let column = row.column_by_name(name);
         cast(
             column.ok_or_else(|| ArrowError::SchemaError(format!("no {name} column")))?,
             kind,
         )
     };
-    let ints = ["format", "sequence", "facts", "ordinal", "frames"]
-        .map(|name| typed(name, &DataType::Int64));
-    let [format, sequence, facts, ordinal, count] = ints;
-    let (format, sequence, facts, ordinal, count) = (format?, sequence?, facts?, ordinal?, count?);
-    let [digest, predecessor, input] =
-        ["digest", "predecessor_digest", "input_digest"].map(|name| typed(name, &DataType::Utf8));
-    let (digest, predecessor, input) = (digest?, predecessor?, input?);
-    let data = typed(DATA, &DataType::LargeBinary)?;
-    Ok((0..batch.num_rows()).filter_map(move |row| {
-        let int = |column: &ArrayRef| {
-            let column = column.as_primitive::<Int64Type>();
-            column.is_valid(row).then(|| column.value(row))
-        };
-        let small = |column: &ArrayRef| int(column).and_then(|value| u32::try_from(value).ok());
-        let sha = |column: &ArrayRef| {
-            let column = column.as_string::<i32>();
-            let mut digest = [0; 32];
-            column.is_valid(row).then_some(())?;
-            hex::decode_to_slice(column.value(row), &mut digest).ok()?;
-            Some(Sha256Hex::from(digest))
-        };
-        let parent = match (predecessor.is_null(row), input.is_null(row)) {
-            (true, true) => Some(None),
-            _ => sha(&predecessor)
-                .zip(sha(&input))
-                .map(|(predecessor, input)| Some(Parent { predecessor, input })),
-        };
-        let frame = (|| {
-            Some(Frame {
-                header: Header {
-                    key,
-                    format: small(&format)?,
-                    pointer: Pointer {
-                        revision: int(&sequence)?,
-                        digest: sha(&digest)?,
-                    },
-                    parent: parent?,
-                    facts: small(&facts)?,
-                },
-                ordinal: small(&ordinal)?,
-                frames: small(&count)?,
-                bytes: Cow::Owned(data.as_binary::<i64>().value(row).to_vec()),
-            })
-        })();
-        if frame.is_none() {
-            tracing::warn!(execution_id = %key.execution, sequence = int(&sequence), "a stored history row has no valid header");
+    let int = |name: &str| -> Result<Option<i64>, ArrowError> {
+        let column = typed(name, &DataType::Int64)?;
+        let column = column.as_primitive::<Int64Type>();
+        Ok(column.is_valid(0).then(|| column.value(0)))
+    };
+    let small = |name: &str| -> Result<Option<u32>, ArrowError> {
+        Ok(int(name)?.and_then(|value| u32::try_from(value).ok()))
+    };
+    // `Some(None)` is an absent digest and `None` one no writer stores.
+    let sha = |name: &str| -> Result<Option<Option<Sha256Hex>>, ArrowError> {
+        let column = typed(name, &DataType::Utf8)?;
+        let column = column.as_string::<i32>();
+        if column.is_null(0) {
+            return Ok(Some(None));
         }
-        frame
-    }))
+        let mut digest = [0; 32];
+        let valid = hex::decode_to_slice(column.value(0), &mut digest).is_ok();
+        Ok(valid.then(|| Some(Sha256Hex::from(digest))))
+    };
+    let (format, sequence, facts) = (small("format")?, int("sequence")?, small("facts")?);
+    let (ordinal, count) = (small("ordinal")?, small("frames")?);
+    let digest = sha("digest")?.flatten();
+    let parent = match (sha("predecessor_digest")?, sha("input_digest")?) {
+        (Some(None), Some(None)) => Some(None),
+        (Some(Some(predecessor)), Some(Some(input))) => Some(Some(Parent { predecessor, input })),
+        _ => None,
+    };
+    let frame = (|| {
+        Some(Frame {
+            header: Header {
+                key,
+                format: format?,
+                pointer: Pointer {
+                    revision: sequence?,
+                    digest: digest?,
+                },
+                parent: parent?,
+                facts: facts?,
+            },
+            ordinal: ordinal?,
+            frames: count?,
+            bytes: Cow::Owned(payload.to_vec()),
+        })
+    })();
+    if frame.is_none() {
+        tracing::warn!(execution_id = %key.execution, sequence, "a stored history row has no valid header");
+    }
+    Ok(frame)
 }
 
 /// The history `execution` of `tenant` resumes from, as its queue row holds
@@ -546,14 +655,36 @@ pub struct StoredHistory {
     query: AuthorizedQueryRunner,
     /// The execution.
     key: HistoryKey,
+    /// Charged for everything a read holds.
+    ledger: ByteLedger,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl StoredHistory {
-    /// The stored frames of `key`, read with `query`.
+    /// The stored frames of `key`, read with `query` within `ledger`.
     #[must_use]
-    pub const fn new(query: AuthorizedQueryRunner, key: HistoryKey) -> Self {
-        Self { query, key }
+    pub const fn new(query: AuthorizedQueryRunner, key: HistoryKey, ledger: ByteLedger) -> Self {
+        Self { query, key, ledger }
+    }
+
+    /// The stream a claim selecting revision `newest` reads.
+    #[must_use]
+    pub fn read(&self, newest: i64) -> ScribeFrames {
+        ScribeFrames::new(self.query.clone(), self.key, newest, &self.ledger)
+    }
+
+    /// The history `selected` ends, recovered as a claim recovers it.
+    ///
+    /// # Errors
+    /// As [`read_history`].
+    pub async fn recover(&self, selected: Pointer) -> Result<History, StateError> {
+        read_history(
+            self.read(selected.revision),
+            &self.ledger,
+            self.key,
+            selected,
+        )
+        .await
     }
 
     /// Every stored frame through revision `newest`, newest revision first,
@@ -562,7 +693,7 @@ impl StoredHistory {
     /// # Errors
     /// Returns [`StateError::Unavailable`] when the read fails.
     pub async fn frames(&self, newest: i64) -> Result<Vec<Frame<'static>>, StateError> {
-        let mut read = ScribeFrames::new(self.query.clone(), self.key, newest);
+        let mut read = self.read(newest);
         let mut frames = Vec::new();
         while let Some(frame) = read.next().await? {
             frames.push(frame);
@@ -680,7 +811,13 @@ mod tests {
             Some(digest.as_str()),
         ]));
         let batch = RecordBatch::try_new(batch.schema(), columns).expect("the batch");
-        let read: Vec<_> = decode(key, &batch).expect("the batch decodes").collect();
+        let read: Vec<_> = (0..batch.num_rows())
+            .filter_map(|row| {
+                let row = batch.slice(row, 1);
+                let bytes = payload(&row).expect("the bytes decode");
+                decode(key, &row, bytes).expect("the row decodes")
+            })
+            .collect();
         assert_eq!(read, [input, later]);
     }
 

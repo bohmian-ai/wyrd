@@ -18,6 +18,8 @@ use super::telemetry::AnalyticalAttemptOutcome;
 
 use super::*;
 
+pub(super) mod wire_batch;
+
 /// Owned query stream handle.  Frame production remains lazy and cancellation-aware.
 pub struct OracleQueryStream {
     /// Stable fingerprint known before the first transport byte is emitted.
@@ -460,6 +462,8 @@ fn build_frames(input: FrameBuildInput) -> Pin<Box<OracleFrameStream>> {
             ).await;
             match event {
                 QueryStreamEvent::Batch(Some(Ok(batch))) => {
+                    let (batch, rest) = wire_batch::split_wire_batch(batch);
+                    next = rest.map(Ok);
                     match encode_frame(
                         &batch,
                         &mut ipc,

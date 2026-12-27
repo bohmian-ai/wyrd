@@ -30,6 +30,7 @@ use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::card::verifier::VerifierSpec;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::execution::{InputDeclaration, Producer};
@@ -391,13 +392,18 @@ pub trait HistoryRecording: VerificationRecording<CheckpointReservation: Sync> +
     /// Stage revision zero for `owner` on the capacity `reservation` holds,
     /// calling `acknowledged` with the [`Frame::id`] of each frame once that
     /// frame is durable. Dropping `acknowledged` abandons the submission.
+    ///
+    /// # Errors
+    /// Returns the host's refusal, with no frame staged and `acknowledged`
+    /// dropped, when there is no capacity for every frame or one cannot be
+    /// stored.
     fn stage_history(
         &self,
         reservation: Self::InputReservation,
         owner: &Self::Owner,
         input: Candidate,
         acknowledged: impl FnMut(Uuid) + Send + 'static,
-    );
+    ) -> Result<(), WyrdError>;
 
     /// Store every frame of `candidate` once for `owner` under its
     /// [`Frame::id`] and return what was acknowledged. A retry offers the identical frames.

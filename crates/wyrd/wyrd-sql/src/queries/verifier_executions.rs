@@ -54,7 +54,8 @@ mod pull_requests;
 
 pub(crate) use progress::queue_sql;
 pub use progress::{
-    ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer, SubmittedInput,
+    AcknowledgedInput, ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer,
+    SubmittedInput,
 };
 pub use pull_requests::{
     PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
@@ -1195,6 +1196,9 @@ pub struct ScheduledAdmission {
     cursor: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// The attempt budget frozen at preparation.
     max_attempts: i32,
+    /// Its acknowledged input, which a queue that selects progress requires;
+    /// `None` until then and on every other queue.
+    pub input: Option<AcknowledgedInput>,
 }
 
 impl ScheduledAdmission {
@@ -1272,6 +1276,8 @@ pub struct PullRequestAdmission {
     pub execution_id: ExecutionId,
     /// Who it serves and who accepted it.
     pub attribution: Attribution,
+    /// Its acknowledged input on a queue that selects progress, else `None`.
+    pub input: Option<AcknowledgedInput>,
 }
 
 impl Admission {
@@ -1477,6 +1483,9 @@ pub enum ScheduleSkip {
     /// An exhausted tenant resource budget with an explicit `reject` refused
     /// the occurrence's new work.
     BudgetRejected,
+    /// The occurrence's population, or the Verifier over it, exceeds what one
+    /// execution can record.
+    InputTooLarge,
 }
 
 /// What a claimed due occurrence calls for, decided before any authority is
@@ -2376,6 +2385,7 @@ impl VerifierExecutionQueue {
             authority: authority.clone(),
             cursor,
             max_attempts: self.retry.max_attempts,
+            input: None,
         }))
     }
 
@@ -2407,29 +2417,38 @@ impl VerifierExecutionQueue {
         timed("accept_scheduled", async {
             let target = &admission.target;
             let attribution = admission.authority.attribution();
-            let inserted: Option<Uuid> = sqlx::query_scalar(conn.queue_sql(INSERT_SCHEDULED_SQL))
-                .bind(admission.execution_id.as_uuid())
-                .bind(target.verifier_card_uid)
-                .bind(
-                    target
-                        .verifier_version
-                        .as_deref()
-                        .expect("invariant: a ready Verifier has a Card version"),
-                )
-                .bind(target.card_uid)
-                .bind(target.owner_card_uid)
-                .bind(target.binding_id)
-                .bind(target.trigger_uid)
-                .bind(target.trigger_digest.as_deref())
-                .bind(&target.operators)
-                .bind(admission.window.start)
-                .bind(admission.window.end)
-                .bind(attribution.sub_principal_id.as_uuid())
-                .bind(attribution.act_principal_id.as_uuid())
-                .bind(Json(admission.authority.authority()))
-                .bind(admission.max_attempts)
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
+            let selects_progress = conn.selects_progress();
+            let mut insert = sqlx::query_scalar::<_, Uuid>(if selects_progress {
+                progress::INSERT_SCHEDULED_SQL
+            } else {
+                INSERT_SCHEDULED_SQL
+            })
+            .bind(admission.execution_id.as_uuid())
+            .bind(target.verifier_card_uid)
+            .bind(
+                target
+                    .verifier_version
+                    .as_deref()
+                    .expect("invariant: a ready Verifier has a Card version"),
+            )
+            .bind(target.card_uid)
+            .bind(target.owner_card_uid)
+            .bind(target.binding_id)
+            .bind(target.trigger_uid)
+            .bind(target.trigger_digest.as_deref())
+            .bind(&target.operators)
+            .bind(admission.window.start)
+            .bind(admission.window.end)
+            .bind(attribution.sub_principal_id.as_uuid())
+            .bind(attribution.act_principal_id.as_uuid())
+            .bind(Json(admission.authority.authority()))
+            .bind(admission.max_attempts);
+            if selects_progress {
+                insert = insert
+                    .bind(admission.input.map(|input| input.digest.to_vec()))
+                    .bind(admission.input.map(|input| input.admission_at));
+            }
+            let inserted = insert.fetch_optional(&mut **conn.transaction()).await?;
             let mut cancelled = Vec::new();
             let outcome = match inserted {
                 Some(execution_id) => {
@@ -2447,17 +2466,46 @@ impl VerifierExecutionQueue {
                     }
                 }
             };
-            if let Some((expected, next_run_at)) = admission.cursor {
-                sqlx::query(ADVANCE_EXPECTED_CURSOR_SQL)
-                    .bind(admission.binding_id.as_uuid())
-                    .bind(next_run_at)
-                    .bind(expected)
-                    .execute(&mut **conn.transaction())
-                    .await?;
-            }
+            Self::advance_expected(conn, admission).await?;
             Ok(Admitted { outcome, cancelled })
         })
         .await
+    }
+
+    /// Settle the occurrence `admission` prepared as skipped for `skip`,
+    /// moving its cursor only while that still holds the value it was
+    /// prepared from. The caller commits.
+    ///
+    /// # Errors
+    /// Returns the database error when the update fails.
+    pub async fn skip_scheduled(
+        &self,
+        conn: &mut TenantConn<'_>,
+        admission: &ScheduledAdmission,
+        skip: ScheduleSkip,
+    ) -> Result<ScheduleTick, SqlxError> {
+        Self::advance_expected(conn, admission).await?;
+        Ok(admission.tick(ScheduleOutcome::Skipped(skip)))
+    }
+
+    /// Move the cursor `admission` was prepared from to its next value, when
+    /// the binding still holds it.
+    ///
+    /// # Errors
+    /// Returns the database error when the update fails.
+    async fn advance_expected(
+        conn: &mut TenantConn<'_>,
+        admission: &ScheduledAdmission,
+    ) -> Result<(), SqlxError> {
+        if let Some((expected, next_run_at)) = admission.cursor {
+            sqlx::query(ADVANCE_EXPECTED_CURSOR_SQL)
+                .bind(admission.binding_id.as_uuid())
+                .bind(next_run_at)
+                .bind(expected)
+                .execute(&mut **conn.transaction())
+                .await?;
+        }
+        Ok(())
     }
 
     /// Enqueue one occurrence of a scheduled binding at once: prepare it

@@ -34,11 +34,11 @@ use wyrd_spec::verification::execution::{
     ApprovalReceipt, ApprovalStatus, GithubDelivery, InputDeclaration, PullRequestActivation,
 };
 use wyrd_spec::verification::{
-    DriftWindow, GroupSnapshot, GroupSourceSnapshot, TaskId, VerificationError,
-    VerificationExecutionStatus,
+    GroupSnapshot, GroupSourceSnapshot, TaskId, VerificationError, VerificationExecutionStatus,
 };
 
 use super::drift::ObservationWindow;
+use vala_verify_history::ScheduleSelector;
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 
 /// How an execution was created, recorded as its input record's `origin`.
@@ -149,16 +149,6 @@ pub struct SourceRef {
     pub execution_id: ExecutionId,
     /// The selected result revision.
     pub result_id: Option<VerificationResultId>,
-}
-
-/// A scheduled drift execution's frozen population: its window and the
-/// observation `record_id`s selected in it at preparation, possibly none.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScheduleSelector {
-    /// The occurrence's `created_at` window.
-    pub window: DriftWindow,
-    /// The selected observations, in `record_id` order.
-    pub record_ids: Vec<String>,
 }
 
 /// The part of a submitted record's `activation` a queued execution runs

@@ -38,7 +38,7 @@ use vala_verify_eval::{
 };
 use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::card::agent::{BuiltinTool, ExecutionRoute, McpSelection};
-use wyrd_spec::card::verifier::{Action, CodeCall};
+use wyrd_spec::card::verifier::{Action, Check, CodeCall};
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::TaskId;
@@ -455,6 +455,17 @@ const fn agent_bound(limits: &HostedLimits) -> EffectBound {
     }
 }
 
+/// The most one code action or check may add to its execution's history: an
+/// answer as large as an Agent's.
+const CODE_BOUND: EffectBound = EffectBound::returning(1024 * 1024);
+
+/// The most one extraction may add to its execution's history. The extracted
+/// text is already limited to this many bytes; an output whose encoding is
+/// larger ends the execution.
+const fn extract_bound(limits: &HostedLimits) -> EffectBound {
+    EffectBound::returning(limits.extract_text_max_bytes as u64)
+}
+
 impl<W: ClaimRecording> ExecutionScope for ExecutionBinding<W> {
     type PullRequest = PullRequestSource;
 
@@ -463,9 +474,25 @@ impl<W: ClaimRecording> ExecutionScope for ExecutionBinding<W> {
         Arc::clone(&self.evidence) as Arc<dyn EvidenceReader>
     }
 
-    /// The fixed maximum of an Agent attempt; every other action has none.
+    /// The fixed maximum of an Agent, code or extraction attempt; an approval
+    /// is never executed and has none.
     fn action_bound(&self, call: &BlockCall<'_, Action>) -> Option<EffectBound> {
-        matches!(call.block, Action::Agent(_)).then(|| agent_bound(&self.limits))
+        match call.block {
+            Action::Agent(_) => Some(agent_bound(&self.limits)),
+            Action::Code(_) => Some(CODE_BOUND),
+            Action::Extract { .. } => Some(extract_bound(&self.limits)),
+            Action::Approval { .. } => None,
+        }
+    }
+
+    /// The fixed maximum of an Agent or code check; the graph judges every
+    /// other check itself.
+    fn check_bound(&self, call: &BlockCall<'_, Check>) -> Option<EffectBound> {
+        match call.block {
+            Check::Agent(_) => Some(agent_bound(&self.limits)),
+            Check::Code(_) => Some(CODE_BOUND),
+            _ => None,
+        }
     }
 
     /// The process's shared schema preparation.

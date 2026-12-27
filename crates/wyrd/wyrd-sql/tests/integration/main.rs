@@ -36,6 +36,8 @@ mod pg_subscriptions;
 /// Tenant resource policy lifecycle, refresh claims, member limit and pricing.
 mod pg_tenant_policies;
 mod pg_tenant_slug;
+/// Scheduled and pull request work selecting its acknowledged input.
+mod pg_verification_activation;
 mod pg_verification_bindings;
 /// Per-author finding feedback revisions, paging and tenant isolation.
 mod pg_verification_feedback;

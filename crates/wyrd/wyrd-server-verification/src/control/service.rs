@@ -131,7 +131,7 @@ fn payload_error(error: &ResultPayloadError) -> WyrdError {
 const STAGING_RETRY_AFTER_SECONDS: u64 = 1;
 
 /// The instant an execution is admitted at, as PostgreSQL and Bifrost keep it.
-fn admission_instant() -> DateTime<Utc> {
+pub(crate) fn admission_instant() -> DateTime<Utc> {
     Utc::now().trunc_subsecs(6)
 }
 
@@ -902,6 +902,7 @@ impl<'a> VerificationControl<'a> {
             },
             inputs: std::mem::take(&mut request.inputs),
             routes: std::mem::take(&mut request.execution_route_overrides),
+            source: None,
         };
         let key = HistoryKey {
             tenant: caller.data_tenant_id,

@@ -39,7 +39,10 @@ use crate::pg_verification_runtime::{Harness, WAIT};
 
 use super::{Leased, PrincipalId, system_principal_id};
 
+mod admission;
 mod faults;
+mod limits;
+mod memory;
 mod reads;
 
 /// The table every recorded revision is stored in.
@@ -342,6 +345,17 @@ impl Site {
         execution
     }
 
+    /// Executions queued so far.
+    ///
+    /// # Panics
+    /// Panics when the read fails.
+    async fn queued(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM wyrd.verification_queue")
+            .fetch_one(&self.pool)
+            .await
+            .expect("the queue reads")
+    }
+
     /// The queue row of `execution`, if it exists yet.
     ///
     /// # Panics
@@ -566,6 +580,14 @@ impl Site {
     /// # Panics
     /// Panics when the tenant has no SYSTEM principal.
     async fn history_of(&self, key: HistoryKey) -> StoredHistory {
+        self.history_within(key, ByteLedger::new(u64::MAX)).await
+    }
+
+    /// As [`Self::history_of`], charging every read to `memory`.
+    ///
+    /// # Panics
+    /// Panics when the tenant has no SYSTEM principal.
+    async fn history_within(&self, key: HistoryKey, memory: ByteLedger) -> StoredHistory {
         let mut conn = self
             .server
             .tenant_conn_for(key.tenant)
@@ -584,6 +606,7 @@ impl Site {
             )
             .await,
             key,
+            memory,
         )
     }
 

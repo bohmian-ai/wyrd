@@ -76,6 +76,7 @@ fn only_a_wholly_durable_input_is_selected() {
         }))
         .expect("the input decodes"),
         routes: BTreeMap::new(),
+        source: None,
     };
     for lost in [true, false] {
         let key = HistoryKey {
@@ -140,6 +141,7 @@ fn work_that_can_never_fit_is_refused() {
         }))
         .expect("the input decodes"),
         routes: BTreeMap::new(),
+        source: None,
     };
     let fanout = |count: u32, more: Value| {
         let mut step = json!({

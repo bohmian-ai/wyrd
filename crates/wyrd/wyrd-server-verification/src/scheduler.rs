@@ -14,7 +14,11 @@
 //! queue and Scribe slots reserved before the claim. Only once Scribe
 //! acknowledges that record does the queue writer admit the run and move the
 //! expected cursor in one transaction, so no run is claimable before its
-//! input is durable.
+//! input is durable. On a queue that selects progress the same handoff goes
+//! through `submit_history`: the execution's admitted input pins the window
+//! and its population as revision zero, and the admission selects it. An
+//! occurrence whose Verifier could never record its run is skipped, moving
+//! the cursor.
 //!
 //! In a process hosting Verifier blocks a separate group loop hands expired
 //! pending groups off through [`GroupPoller`]: per item it takes one permit
@@ -39,18 +43,20 @@
 //! input record stays an unreferenced row. A crash before admission loses
 //! nothing durable: the source stays due and is prepared again.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use vala_verify_history::{HistoryKey, ScheduleSelector};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{BindingId, ExecutionId, GroupId};
 use wyrd_spec::tenant_policy::BudgetedResource;
 use wyrd_spec::verification::VerificationError;
+use wyrd_spec::verification::state::ExecutionIdentity;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::verifier_executions::{
     Admission, DueBinding, DueGroup, DueSettlement, GroupedAdmission, Prepared, QueueCounts,
@@ -59,10 +65,13 @@ use wyrd_sql::queries::verifier_executions::{
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
 use super::authority::{AuthorityRefusal, BackgroundAuthority};
+use super::cache::{Db, Target};
+use super::control::service::admission_instant;
 use super::drift::DriftEngine;
 use super::groups::{GroupPollError, GroupPoller};
-use super::inputs::ScheduleSelector;
+use super::history::FrameOwner;
 use super::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
+use super::runtime::SubmissionCapacity;
 use super::submissions::Queued;
 use wyrd_server_auth::tenant_policy::TenantPolicies;
 use wyrd_server_outbox::ResultRow;
@@ -160,11 +169,75 @@ impl Drop for InFlight {
 }
 
 /// What one claimed source's transaction decided, reported as `O`.
-enum Step<'c, O> {
+enum Step<'c, O, C = (Box<Queued>, ResultRow)> {
     /// Settled without new work; the connection commits it.
     Settled(TenantConn<'c>, O),
-    /// New work and its claim, rolled back, to stage with its input row.
-    Candidate(O, Box<Queued>, ResultRow),
+    /// New work and its claim, rolled back, to stage as `C`.
+    Candidate(O, C),
+}
+
+/// One scheduled candidate ready to stage.
+enum ScheduledCandidate {
+    /// Its admission and the input row whose acknowledgement admits it.
+    Recorded(Box<Queued>, ResultRow),
+    /// Its admission and the history whose acknowledgement admits it, where
+    /// the queue selects progress.
+    Selected(Box<ScheduledHistory>),
+}
+
+/// A scheduled candidate and the first revision of its history.
+struct ScheduledHistory {
+    /// The execution to admit.
+    admission: ScheduledAdmission,
+    /// The claim on its due occurrence.
+    claim: Arc<InFlight>,
+    /// Where its history is stored, fixing its admission instant.
+    key: HistoryKey,
+    /// Who its history is stored for.
+    owner: FrameOwner,
+    /// The exact Verifier and subject it runs.
+    target: Arc<Target>,
+    /// The frozen window and population it is admitted with.
+    input: vala_verify_history::Admission,
+}
+
+impl ScheduledHistory {
+    /// `admission` of the occurrence `due`, over `selector`, admitted now.
+    fn new(
+        tenant: DataTenantId,
+        due: &DueBinding,
+        target: Arc<Target>,
+        admission: ScheduledAdmission,
+        claim: Arc<InFlight>,
+        selector: ScheduleSelector,
+    ) -> Self {
+        Self {
+            key: HistoryKey {
+                tenant,
+                execution: admission.execution_id,
+                admission_at: admission_instant(),
+            },
+            owner: FrameOwner {
+                parent: due.card_uid.clone(),
+                attribution: admission.authority().attribution(),
+            },
+            input: vala_verify_history::Admission {
+                identity: ExecutionIdentity {
+                    verifier: target.verifier.clone(),
+                    subject: target.subject.clone(),
+                    deployment_environment: None,
+                    group_id: None,
+                    owner_card_uid: admission.owner_card_uid(),
+                },
+                inputs: BTreeMap::new(),
+                routes: BTreeMap::new(),
+                source: Some(vala_verify_history::Source::Schedule(selector)),
+            },
+            admission,
+            claim,
+            target,
+        }
+    }
 }
 
 /// The group loop's snapshot reader and the shared execution capacity each
@@ -486,6 +559,24 @@ impl VerificationScheduler {
                     None => Err(ScheduleSkip::AuthorityUnavailable),
                 };
                 let prepared = due.clone();
+                let (authority, target) = match authority {
+                    Ok(authority) if self.postgres.selects_progress() => {
+                        let target = verification
+                            .verifier_cards()
+                            .resolve(
+                                Db::Conn(conn.transaction()),
+                                tenant,
+                                &due.verifier_card_uid,
+                                &due.card_uid,
+                            )
+                            .await?;
+                        match target {
+                            Ok(target) => (Ok(authority), Some(target)),
+                            Err(refusal) => (Err(ScheduleSkip::Refused(refusal)), None),
+                        }
+                    }
+                    authority => (authority, None),
+                };
                 let admission = match self.queue.settle_due(&mut conn, due, authority).await? {
                     DueSettlement::Settled(tick) => return Ok(Some(Step::Settled(conn, tick))),
                     DueSettlement::Candidate(admission) => *admission,
@@ -497,16 +588,25 @@ impl VerificationScheduler {
                     return Ok(None);
                 };
                 drop(conn);
-                match self.selector(tenant, &prepared, &admission).await {
-                    Ok(row) => Ok(Some(Step::Candidate(
-                        admission.tick(ScheduleOutcome::Enqueued(admission.execution_id)),
-                        Box::new(Queued {
+                let tick = admission.tick(ScheduleOutcome::Enqueued(admission.execution_id));
+                let candidate = async {
+                    let selector = self.selector(tenant, &prepared, &admission).await?;
+                    Ok::<_, String>(if let Some(target) = target {
+                        ScheduledCandidate::Selected(Box::new(ScheduledHistory::new(
+                            tenant, &prepared, target, admission, claim, selector,
+                        )))
+                    } else {
+                        let row = input_row(&prepared, &admission, &selector)?;
+                        let queued = Queued {
                             admission: Admission::Scheduled(admission),
                             claim: Some(claim),
                             reply: None,
-                        }),
-                        row,
-                    ))),
+                        };
+                        ScheduledCandidate::Recorded(Box::new(queued), row)
+                    })
+                };
+                match candidate.await {
+                    Ok(candidate) => Ok(Some(Step::Candidate(tick, candidate))),
                     Err(error) => {
                         tracing::warn!(%tenant, binding_id = %prepared.binding_id, %error, "scheduled population selection failed; the occurrence stays due");
                         Ok(None)
@@ -524,9 +624,18 @@ impl VerificationScheduler {
                     conn.commit().await?;
                     tick
                 }
-                Some(Step::Candidate(tick, queued, row)) => {
+                Some(Step::Candidate(tick, ScheduledCandidate::Recorded(queued, row))) => {
                     verification.submit(capacity, tenant, row, *queued);
                     tick
+                }
+                Some(Step::Candidate(tick, ScheduledCandidate::Selected(history))) => {
+                    match self
+                        .submit_history(tenant, capacity, tick, *history)
+                        .await?
+                    {
+                        Some(tick) => tick,
+                        None => return Ok(()),
+                    }
                 }
             };
             metrics::counter!(
@@ -542,46 +651,74 @@ impl VerificationScheduler {
         Ok(())
     }
 
-    /// Freeze the population of `admission`, the run prepared for `due`, as
-    /// its schedule input record.
+    /// Stage the first revision of `history` and admit it once Scribe
+    /// acknowledges every frame, returning `tick`.
+    ///
+    /// An occurrence no execution can record is skipped instead, moving its
+    /// cursor, because selecting it again would change nothing. One the
+    /// outboxes have no room for stays due and returns `None`.
     ///
     /// # Errors
-    /// Returns the selection read's failure, or the record's encoding
-    /// failure.
+    /// Returns [`SqlError`] when the skip cannot be committed; the occurrence
+    /// then stays due.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime.
+    async fn submit_history(
+        &self,
+        tenant: DataTenantId,
+        capacity: SubmissionCapacity,
+        tick: ScheduleTick,
+        history: ScheduledHistory,
+    ) -> Result<Option<ScheduleTick>, SqlError> {
+        let ScheduledHistory {
+            admission,
+            claim,
+            key,
+            owner,
+            target,
+            input,
+        } = history;
+        let queued = Queued {
+            admission: Admission::Scheduled(admission.clone()),
+            claim: Some(claim),
+            reply: None,
+        };
+        let verification = self.drift.verification();
+        let Err(error) =
+            verification.submit_history(capacity, key, &owner, &target.spec, &input, queued)
+        else {
+            return Ok(Some(tick));
+        };
+        tracing::warn!(%tenant, binding_id = %admission.binding_id, %error, "a scheduled occurrence was not staged");
+        if !matches!(error, WyrdError::VerificationInputTooLarge { .. }) {
+            return Ok(None);
+        }
+        let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let tick = self
+            .queue
+            .skip_scheduled(&mut conn, &admission, ScheduleSkip::InputTooLarge)
+            .await?;
+        conn.commit().await?;
+        Ok(Some(tick))
+    }
+
+    /// Freeze the population of `admission`, the run prepared for `due`.
+    ///
+    /// # Errors
+    /// Returns the selection read's failure.
     async fn selector(
         &self,
         tenant: DataTenantId,
         due: &DueBinding,
         admission: &ScheduledAdmission,
-    ) -> Result<ResultRow, String> {
+    ) -> Result<ScheduleSelector, String> {
         let window = admission.window;
         let record_ids = self
             .drift
             .select(tenant, admission.authority(), &due.card_uid, &window)
             .await?;
-        let selector = ScheduleSelector { window, record_ids };
-        let now = chrono::Utc::now();
-        ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id: admission.execution_id,
-                run_id: None,
-                // The inputs row records no Verifier version.
-                verifier_version: "",
-                card_uid: &due.card_uid,
-                subject: due.subject.as_ref(),
-                owner_card_uid: due.owner().map(|(_, root)| root),
-                group_id: None,
-                deployment_environment: None,
-                binding_id: Some(due.binding_id),
-                trigger: None,
-                window: Some(&window),
-            },
-            &due.verifier_card_uid,
-            now,
-            now,
-        )
-        .inputs(InputRecord::Schedule(&selector))
-        .map_err(|error: ResultPayloadError| error.to_string())
+        Ok(ScheduleSelector { window, record_ids })
     }
 
     /// Hand off up to [`TICKS_PER_TENANT`] expired pending groups of
@@ -666,12 +803,14 @@ impl VerificationScheduler {
                         conn.rollback().await?;
                         Ok(Some(Step::Candidate(
                             GroupHandoff::Enqueued(admission.execution_id),
-                            Box::new(Queued {
-                                admission: Admission::Grouped(admission),
-                                claim: Some(claim),
-                                reply: None,
-                            }),
-                            row,
+                            (
+                                Box::new(Queued {
+                                    admission: Admission::Grouped(admission),
+                                    claim: Some(claim),
+                                    reply: None,
+                                }),
+                                row,
+                            ),
                         )))
                     }
                 }
@@ -686,7 +825,7 @@ impl VerificationScheduler {
                     record_pass("group_handoff", started, conn.commit().await)?;
                     handoff
                 }
-                Ok(Some(Step::Candidate(handoff, queued, row))) => {
+                Ok(Some(Step::Candidate(handoff, (queued, row)))) => {
                     verification.submit(capacity, tenant, row, *queued);
                     record_pass("group_handoff", started, Ok(handoff))?
                 }
@@ -877,6 +1016,40 @@ impl VerificationScheduler {
     }
 }
 
+/// The schedule input record of `admission`, the run prepared for `due` over
+/// `selector`.
+///
+/// # Errors
+/// Returns the record's encoding failure.
+fn input_row(
+    due: &DueBinding,
+    admission: &ScheduledAdmission,
+    selector: &ScheduleSelector,
+) -> Result<ResultRow, String> {
+    let now = chrono::Utc::now();
+    ResultPayloadBuilder::new(
+        ResultRun {
+            execution_id: admission.execution_id,
+            run_id: None,
+            // The inputs row records no Verifier version.
+            verifier_version: "",
+            card_uid: &due.card_uid,
+            subject: due.subject.as_ref(),
+            owner_card_uid: due.owner().map(|(_, root)| root),
+            group_id: None,
+            deployment_environment: None,
+            binding_id: Some(due.binding_id),
+            trigger: None,
+            window: Some(&selector.window),
+        },
+        &due.verifier_card_uid,
+        now,
+        now,
+    )
+    .inputs(InputRecord::Schedule(selector))
+    .map_err(|error: ResultPayloadError| error.to_string())
+}
+
 /// Set the depth gauge of one queue's three non-terminal states.
 ///
 /// Counts saturate at `u32::MAX`, far above any real queue depth.
@@ -935,6 +1108,7 @@ const fn tick_label(outcome: ScheduleOutcome) -> &'static str {
         ScheduleOutcome::Skipped(ScheduleSkip::Refused(_)) => "refused",
         ScheduleOutcome::Skipped(ScheduleSkip::InvalidSchedule) => "invalid_schedule",
         ScheduleOutcome::Skipped(ScheduleSkip::BudgetRejected) => "budget_rejected",
+        ScheduleOutcome::Skipped(ScheduleSkip::InputTooLarge) => "input_too_large",
     }
 }
 

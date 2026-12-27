@@ -371,6 +371,7 @@ fn a_restart_rebuilds_the_same_account() {
         identity: row().identity,
         inputs: BTreeMap::new(),
         routes: BTreeMap::new(),
+        source: None,
     };
     let mut revisions = vec![Candidate::input(key, &input, &ledger).expect("fits")];
     let mut chain = revisions[0].chain();

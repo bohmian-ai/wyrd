@@ -73,8 +73,7 @@ type WorkerEngine = VerificationEngine<(), MemoryRecording, MemoryQueue>;
 /// asked shows in all later work.
 #[derive(Default)]
 struct Agents {
-    /// The [`label`] and attempt of every tool session opened, in order; a
-    /// check's attempt is zero.
+    /// The [`label`] and attempt of every tool session opened, in order.
     calls: Mutex<Vec<(String, u32)>>,
     /// Every request the provider received, serialized, in order.
     requests: Mutex<Vec<String>>,
@@ -275,7 +274,7 @@ struct ClaimTool {
     run: Arc<RunState<Progress>>,
     /// The [`label`] of the invocation it serves.
     label: String,
-    /// The attempt it publishes as; a check has none.
+    /// The attempt it reads and publishes as.
     producer: Option<Producer>,
 }
 
@@ -929,6 +928,7 @@ fn submit_over(engine: &WorkerEngine, cards: &Cards, answer: Value) -> HistoryKe
         }))
         .expect("the input decodes"),
         routes: BTreeMap::new(),
+        source: None,
     };
     let reservation = engine.reserve_submission().expect("capacity");
     engine

@@ -59,8 +59,10 @@ use wyrd_spec::verification::execution::{Producer, ToolCallRecord, ToolRecipient
 pub trait AgentToolset: Send + Sync {
     /// Open the tool session for `tools` and the registered servers
     /// `sources` select of the Agent call `id`, in its resolved `workspace`
-    /// and cancelled at `deadline`. `producer` is the step attempt a
-    /// `publish` call retains content for; a check has none.
+    /// and cancelled at `deadline`. `producer` is the attempt the
+    /// sources its tools read are attributed to, and the one a `publish` call
+    /// retains content for; an Agent check that declares `publish` is refused
+    /// before this.
     ///
     /// Called once per Agent step or check attempt, before the first model
     /// call. The returned session lives exactly as long as that attempt.

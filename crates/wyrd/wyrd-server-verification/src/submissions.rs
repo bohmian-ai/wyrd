@@ -21,7 +21,9 @@
 //! [`VerifierExecutionQueue::accept_grouped`], which move the expected
 //! cursor or consume the selected pending activity in the same transaction;
 //! pull-request executions, reserved before their inputs were staged, are
-//! made due through [`VerifierExecutionQueue::activate_pull_requests`].
+//! made due through [`VerifierExecutionQueue::activate_pull_requests`], or,
+//! when their acknowledged input is what the row must select, through
+//! [`VerifierExecutionQueue::select_pull_request_inputs`].
 //! Replay, idempotency conflicts, and refusals are decided there, so a
 //! repeated batch accepts nothing twice. The writer grants no authority: each
 //! execution runs under the authority accepted or frozen with it. Losses
@@ -401,6 +403,7 @@ impl OutboxSink for SubmissionSink {
         let mut replies = Vec::new();
         let mut candidates = Vec::new();
         let mut pull_requests = Vec::new();
+        let mut selected = Vec::new();
         let mut pull_request_replies = Vec::new();
         for item in items {
             match &item.queued().admission {
@@ -415,7 +418,10 @@ impl OutboxSink for SubmissionSink {
                     candidates.push((admission.binding_id, candidate));
                 }
                 Admission::PullRequest(admission) => {
-                    pull_requests.push(admission.execution_id);
+                    match admission.input {
+                        Some(input) => selected.push((admission.execution_id, input)),
+                        None => pull_requests.push(admission.execution_id),
+                    }
                     pull_request_replies.push(item.queued().reply.as_ref());
                 }
             }
@@ -468,11 +474,16 @@ impl OutboxSink for SubmissionSink {
             cancelled.extend(outcome.cancelled);
             admitted.push(outcome.outcome);
         }
-        let activated = self
-            .queue
-            .activate_pull_requests(&mut conn, &pull_requests)
-            .await
-            .map_err(SqlError::Query)?;
+        let activated = if selected.is_empty() {
+            self.queue
+                .activate_pull_requests(&mut conn, &pull_requests)
+                .await
+        } else {
+            self.queue
+                .select_pull_request_inputs(&mut conn, &selected)
+                .await
+        }
+        .map_err(SqlError::Query)?;
         let occurred_at = chrono::Utc::now();
         conn.commit().await?;
         stage_cancelled(&self.scribe, tenant, cancelled, occurred_at);

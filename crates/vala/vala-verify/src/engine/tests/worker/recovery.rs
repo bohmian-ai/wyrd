@@ -587,7 +587,7 @@ async fn a_suspended_execution_wakes_only_for_what_arrived() {
             "the approval arrived",
             Some(ci),
             true,
-            &[("publish", 1), ("cited", 0)],
+            &[("publish", 1), ("cited", 1)],
         ),
     ] {
         let row = stored.1.executions.lock().expect("queue").queued[0].clone();

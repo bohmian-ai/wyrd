@@ -265,6 +265,7 @@ impl<W: ClaimRecording> AgentToolset for HostedTools<W> {
         let invocation = Arc::new(Invocation {
             evidence: Arc::clone(&self.evidence),
             references: references.clone(),
+            producer: producer.cloned(),
             state: self.state.clone(),
             caller: self.caller.clone(),
             workspace,
@@ -356,6 +357,8 @@ struct Invocation<W: ClaimRecording> {
     /// Python time left for `code.run` in this action, shared with its
     /// other attempts.
     code_budget: Arc<Mutex<Duration>>,
+    /// The attempt the files its tools read are attributed to.
+    producer: Option<Producer>,
     /// The step attempt's publisher into its execution, when `publish` is
     /// declared.
     publisher: Option<Publisher<W>>,
@@ -853,7 +856,9 @@ impl<W: ClaimRecording> Invocation<W> {
         located: &[Locator],
         charge: &mut ByteCharge,
     ) -> Result<(), ToolError> {
-        let slot = self.evidence.consume(&original.card, &original.path);
+        let slot = self
+            .evidence
+            .consume(&original.card, &original.path, self.producer.as_ref());
         let references: Vec<&mut Option<String>> = match content {
             OpenedContent::Image(image) => vec![&mut image.reference],
             OpenedContent::Table(table) => table

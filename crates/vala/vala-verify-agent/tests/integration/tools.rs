@@ -23,8 +23,8 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{CallProvenance, Producer, ToolRecipient};
 
 use crate::support::{
-    FixedRead, FixedToolset, agent, executor, input, limits, once, openai_text_response, read_call,
-    recording, recording_as, step, step_recording, structured_prompt, text_prompt, tid,
+    FixedRead, FixedToolset, agent, check, executor, input, limits, once, openai_text_response,
+    read_call, recording, recording_as, step, step_recording, structured_prompt, text_prompt, tid,
 };
 
 /// A step Agent with a structured Prompt returns its schema-valid answer and
@@ -698,4 +698,21 @@ async fn route_override_replaces_declared_route() {
     .await
     .expect_err("the override needs a gateway");
     assert!(matches!(error, BlockError::Terminal { .. }), "{error}");
+}
+
+/// Only a step Agent publishes: a check whose Agent declares `publish` is
+/// refused before its model or any tool is reached.
+///
+/// # Panics
+/// Panics when the check runs or is refused for anything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_never_opens_publish() {
+    let publisher = agent(structured_prompt(), &["publish"]);
+    let answer = openai_text_response(r#"{"passed": true}"#);
+    let run = executor(vec![answer]).with_toolset(Arc::new(FixedToolset));
+    let refused = check(&run, &publisher, input("response", json!("ok"))).await;
+    assert!(
+        matches!(&refused, Err(BlockError::Terminal { reason }) if reason.contains("publish")),
+        "{refused:?}"
+    );
 }

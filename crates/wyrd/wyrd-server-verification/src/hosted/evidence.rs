@@ -48,7 +48,7 @@ use wyrd_spec::registry::StoredArtifactEntry;
 use wyrd_spec::storage::StoredObjectRef;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
-    CallProvenance, Citation, InputDeclaration, Locator, PublicationFile,
+    CallProvenance, Citation, InputDeclaration, Locator, Producer, PublicationFile,
 };
 use wyrd_spec::verification::state::AcceptedPublication;
 use wyrd_storage::error::StorageError;
@@ -66,6 +66,14 @@ use wyrd_server_auth::Caller;
 use wyrd_server_registry::cards::service::require_object;
 use wyrd_server_registry::cards::{authorize_card_ref, get_card_objects_by_ref_for};
 use wyrd_server_registry::storage::inventory::ObjectInventory;
+
+/// An exact Artifact file a tool read beyond the pinned evidence.
+struct Consumed {
+    /// The file.
+    source: InputDeclaration,
+    /// The attempt that first read it, when its toolset names one.
+    first: Option<Producer>,
+}
 
 /// Reads one execution's pinned evidence from its tenant's storage.
 pub struct TenantEvidence<W: ClaimRecording = ScribeRecording> {
@@ -89,8 +97,9 @@ pub struct TenantEvidence<W: ClaimRecording = ScribeRecording> {
     declared_slots: Mutex<BTreeSet<SlotName>>,
     /// Exact Artifact files this execution's tools read beyond its pinned
     /// evidence, each under the `consumed_<n>` slot its issued references
-    /// name; [`EvidenceReader::consumed`] hands them to the outcome.
-    consumed: Mutex<BTreeMap<SlotName, InputDeclaration>>,
+    /// name and with the attempt that first read it;
+    /// [`EvidenceReader::consumed`] hands them to the outcome.
+    consumed: Mutex<BTreeMap<SlotName, Consumed>>,
     /// Each File's recorded location by declared digest and size, resolved
     /// once for this execution.
     files: Mutex<HashMap<(Sha256Hex, u64), ValidatedPath>>,
@@ -836,8 +845,15 @@ impl<W: ClaimRecording> TenantEvidence<W> {
     /// the original it names.
     ///
     /// Callers pass an original they read under the caller's own audited
-    /// `card:read`; the same file always returns the same slot.
-    pub(super) fn consume(&self, card: &CardRef, path: &str) -> SlotName {
+    /// `card:read`; the same file always returns the same slot. `producer` is
+    /// the attempt whose tool read it: a file admitted now is attributed to
+    /// it, and one another attempt already read stays that attempt's.
+    pub(super) fn consume(
+        &self,
+        card: &CardRef,
+        path: &str,
+        producer: Option<&Producer>,
+    ) -> SlotName {
         let same = |pinned: &InputDeclaration| {
             matches!(pinned, InputDeclaration::Artifact { artifact, path: Some(file) }
                 if artifact.same_identity(card) && file == path)
@@ -851,7 +867,7 @@ impl<W: ClaimRecording> TenantEvidence<W> {
             return slot.clone();
         }
         let mut consumed = lock(&self.consumed);
-        if let Some((slot, _)) = consumed.iter().find(|(_, declaration)| same(declaration)) {
+        if let Some((slot, _)) = consumed.iter().find(|(_, read)| same(&read.source)) {
             return slot.clone();
         }
         let declared = lock(&self.declared_slots);
@@ -875,12 +891,27 @@ impl<W: ClaimRecording> TenantEvidence<W> {
             .expect("one more candidate than names taken holds a free slot");
         consumed.insert(
             slot.clone(),
-            InputDeclaration::Artifact {
-                artifact: card.clone(),
-                path: Some(path.to_owned()),
+            Consumed {
+                source: InputDeclaration::Artifact {
+                    artifact: card.clone(),
+                    path: Some(path.to_owned()),
+                },
+                first: producer.cloned(),
             },
         );
         slot
+    }
+
+    /// The consumed sources whose first reader `by` accepts.
+    fn consumed_where(
+        &self,
+        by: impl Fn(Option<&Producer>) -> bool,
+    ) -> BTreeMap<SlotName, InputDeclaration> {
+        lock(&self.consumed)
+            .iter()
+            .filter(|(_, read)| by(read.first.as_ref()))
+            .map(|(slot, read)| (slot.clone(), read.source.clone()))
+            .collect()
     }
 
     /// The declaration pinned under `slot` for the admitted execution, if
@@ -1238,7 +1269,13 @@ impl<W: ClaimRecording> EvidenceReader for TenantEvidence<W> {
     /// The exact Artifact files tools read beyond the pinned evidence, by
     /// the slots [`TenantEvidence::consume`] gave them.
     fn consumed(&self) -> BTreeMap<SlotName, InputDeclaration> {
-        lock(&self.consumed).clone()
+        self.consumed_where(|_| true)
+    }
+
+    /// The files the attempt `producer` was the first to read, with any whose
+    /// reader was not named.
+    fn consumed_by(&self, producer: &Producer) -> BTreeMap<SlotName, InputDeclaration> {
+        self.consumed_where(|first| first.is_none_or(|first| first == producer))
     }
 
     /// Classify each citation against its slot's pinned evidence: rejected
@@ -1256,7 +1293,7 @@ impl<W: ClaimRecording> EvidenceReader for TenantEvidence<W> {
         let mut located = BTreeMap::new();
         let mut documents = Documents::default();
         let mut reasons = Vec::with_capacity(citations.len());
-        let consumed = lock(&self.consumed).clone();
+        let consumed = self.consumed();
         for citation in citations {
             let Some(declaration) = pinned
                 .as_ref()
@@ -1515,6 +1552,89 @@ mod pg_tests {
     use vala_verify_eval::{CallInput, CallValue};
     use wyrd_runtime::resources::ProcessResources;
     use wyrd_spec::storage::{ObjectDetail, UploadId};
+
+    /// The Artifact paths of `sources`.
+    fn paths(sources: &BTreeMap<SlotName, InputDeclaration>) -> Vec<String> {
+        sources
+            .values()
+            .filter_map(|source| match source {
+                InputDeclaration::Artifact { path, .. } => path.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Attempts reading at once share the slot of a file each of them reads,
+    /// and only the first to read it is charged for it; what each reads alone
+    /// is its own. A reader nobody names is charged to every attempt.
+    ///
+    /// # Panics
+    /// Panics when a file has two slots, is attributed twice or to nobody, or
+    /// one attempt is charged for a file only another read.
+    #[test]
+    fn concurrent_attempts_are_charged_for_what_they_read_first() {
+        let evidence = wyrd_runtime::runtime().block_on(async {
+            TenantEvidence::new(
+                test_state().await,
+                test_caller([]),
+                HostedLimits::default(),
+                ByteLedger::new(u64::MAX),
+                CitationIndex::unbounded(),
+            )
+        });
+        let card: CardRef = serde_json::from_value(serde_json::json!({
+            "kind": "Artifact", "name": "files", "version": "1.0.0"
+        }))
+        .expect("an Artifact reference");
+        let attempts: Vec<Producer> = (0..8)
+            .map(|item| Producer {
+                item_index: Some(item),
+                ..Producer::plain(&TaskId::new("read").expect("task id"), 1)
+            })
+            .collect();
+        let start = std::sync::Barrier::new(attempts.len());
+        let shared: Vec<SlotName> = std::thread::scope(|scope| {
+            let running: Vec<_> = attempts
+                .iter()
+                .map(|attempt| {
+                    let (evidence, card, start) = (&evidence, &card, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let slot = evidence.consume(card, "shared", Some(attempt));
+                        let own = format!("{:?}", attempt.item_index);
+                        evidence.consume(card, &own, Some(attempt));
+                        slot
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|read| read.join().expect("the attempt reads"))
+                .collect()
+        });
+        assert!(shared.iter().all(|slot| *slot == shared[0]), "{shared:?}");
+        assert_eq!(evidence.consumed().len(), attempts.len() + 1);
+
+        let mut charged = BTreeMap::new();
+        let mut first = 0;
+        for attempt in &attempts {
+            let read = evidence.consumed_by(attempt);
+            let own = format!("{:?}", attempt.item_index);
+            let paths = paths(&read);
+            first += usize::from(paths.iter().any(|path| path == "shared"));
+            assert!(paths.contains(&own), "{own} is not in {paths:?}");
+            assert!(paths.iter().all(|path| *path == own || path == "shared"));
+            charged.extend(read);
+        }
+        assert_eq!(first, 1, "the shared file is charged once");
+        assert_eq!(charged, evidence.consumed(), "a file is charged to nobody");
+
+        evidence.consume(&card, "unattributed", None);
+        for attempt in &attempts {
+            let read = evidence.consumed_by(attempt);
+            assert!(paths(&read).contains(&"unattributed".to_owned()));
+        }
+    }
 
     /// A cancelled open cannot offer its scratch to a retry while an
     /// outstanding write still has the earlier chunks open on disk.

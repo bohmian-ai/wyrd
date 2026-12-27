@@ -36,9 +36,11 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::execution::PullRequestActivation;
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
+use super::progress::{ACTIVATE_PULL_REQUESTS_SQL, reserving_sql};
 use super::{
-    Admitted, CancelledExecution, CancelledRow, EnqueueRefusal, ExecutionAuthority,
-    VerifierExecutionQueue, resolve_binding, stored, subject_columns, subject_scope, timed,
+    AcknowledgedInput, Admitted, CancelledExecution, CancelledRow, EnqueueRefusal,
+    ExecutionAuthority, VerifierExecutionQueue, resolve_binding, stored, subject_columns,
+    subject_scope, timed,
 };
 use crate::{OperatorPool, TenantConn};
 
@@ -77,8 +79,8 @@ macro_rules! generation_columns {
                     pull_request->'verifier' AS verifier_ref,
                     pull_request->'repository' AS repository_ref, pr_observed_at,
                     pr_deactivated_at, ",
-            subject_columns!("verifier_executions"),
-            " FROM wyrd.verifier_executions WHERE "
+            subject_columns!("e"),
+            " FROM wyrd.verifier_executions e WHERE "
         )
     };
 }
@@ -297,6 +299,32 @@ const ACTIVATE_SQL: &str = "
      WHERE execution_id = ANY($1) AND origin = 'pull_request'
        AND status = 'pending' AND next_attempt_at = 'infinity'
     RETURNING execution_id
+";
+
+/// Settle each reserved execution `$1` `errored` with the error at the same
+/// position of `$2`; one already activated, cancelled or settled is left as
+/// it is. Rows are locked in `execution_id` order, each by its own key.
+pub(super) const REFUSE_RESERVED_SQL: &str = "
+    WITH reserved AS MATERIALIZED (
+        SELECT r.execution_id, r.error
+          FROM (SELECT * FROM unnest($1::uuid[], $2::jsonb[]) AS u(execution_id, error)
+                 ORDER BY u.execution_id) r
+         CROSS JOIN LATERAL (
+               SELECT q.origin, q.status, q.next_attempt_at
+                 FROM wyrd.verifier_executions q
+                WHERE q.execution_id = r.execution_id
+                LIMIT 1
+                  FOR UPDATE) q
+         WHERE q.origin = 'pull_request' AND q.status = 'pending'
+           AND q.next_attempt_at = 'infinity'
+    )
+    UPDATE wyrd.verifier_executions e
+       SET status = 'errored', error = reserved.error, next_attempt_at = NULL,
+           settled_at = statement_timestamp(), updated_at = statement_timestamp()
+      FROM reserved
+     WHERE e.execution_id = reserved.execution_id
+       AND e.execution_id = ANY($1::uuid[])
+    RETURNING e.execution_id
 ";
 
 /// The newest completed review of execution `$1`'s PR that extracted its
@@ -740,13 +768,13 @@ impl VerifierExecutionQueue {
                 ))
                 .execute(&mut **conn.transaction())
                 .await?;
-            let latest_at: Option<DateTime<Utc>> = sqlx::query_scalar(LATEST_SQL)
+            let latest_at: Option<DateTime<Utc>> = sqlx::query_scalar(conn.queue_sql(LATEST_SQL))
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(number)
                 .fetch_one(&mut **conn.transaction())
                 .await?;
-            let rows: Vec<GenerationRow> = sqlx::query_as(CURRENT_SQL)
+            let rows: Vec<GenerationRow> = sqlx::query_as(conn.queue_sql(CURRENT_SQL))
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(number)
@@ -782,7 +810,7 @@ impl VerifierExecutionQueue {
         request_key: &str,
     ) -> Result<Option<PullRequestGeneration>, SqlxError> {
         timed("pull_request_requested", async {
-            let rows: Vec<GenerationRow> = sqlx::query_as(REQUESTED_SQL)
+            let rows: Vec<GenerationRow> = sqlx::query_as(conn.queue_sql(REQUESTED_SQL))
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(key.number()?)
@@ -834,7 +862,7 @@ impl VerifierExecutionQueue {
         (host, repository_id, commit): (&str, &RepositoryId, &str),
     ) -> Result<Vec<(CardUid, CardUid)>, SqlxError> {
         timed("evidence_subscribers", async {
-            let rows = sqlx::query(SUBSCRIBERS_SQL)
+            let rows = sqlx::query(conn.queue_sql(SUBSCRIBERS_SQL))
                 .bind(selected.map(CardUid::as_uuid))
                 .bind(host)
                 .bind(repository_id.as_str())
@@ -872,7 +900,7 @@ impl VerifierExecutionQueue {
     ) -> Result<Vec<ExecutionId>, SqlxError> {
         timed("evidence_wake", async {
             let verifiers: Vec<Uuid> = verifiers.iter().map(CardUid::as_uuid).collect();
-            let rows = sqlx::query(WAKE_SQL)
+            let rows = sqlx::query(conn.queue_sql(WAKE_SQL))
                 .bind(host)
                 .bind(repository_id.as_str())
                 .bind(commit)
@@ -906,7 +934,7 @@ impl VerifierExecutionQueue {
         end: PullRequestEnd,
     ) -> Result<Vec<CancelledExecution>, SqlxError> {
         timed("pull_request_deactivate", async {
-            let rows: Vec<EndedRow> = sqlx::query_as(DEACTIVATE_SQL)
+            let rows: Vec<EndedRow> = sqlx::query_as(conn.queue_sql(DEACTIVATE_SQL))
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(key.number()?)
@@ -939,7 +967,7 @@ impl VerifierExecutionQueue {
         repositories: Option<&[String]>,
     ) -> Result<Vec<CancelledExecution>, SqlxError> {
         timed("pull_request_access_lost", async {
-            let rows: Vec<EndedRow> = sqlx::query_as(CANCEL_REPOSITORIES_SQL)
+            let rows: Vec<EndedRow> = sqlx::query_as(conn.queue_sql(CANCEL_REPOSITORIES_SQL))
                 .bind(host)
                 .bind(repositories)
                 .bind(Json(access_lost()))
@@ -982,7 +1010,7 @@ impl VerifierExecutionQueue {
                 repository_id: &activation.repository_id,
                 number: activation.number,
             };
-            let superseded_rows: Vec<CancelledRow> = sqlx::query_as(SUPERSEDE_SQL)
+            let superseded_rows: Vec<CancelledRow> = sqlx::query_as(conn.queue_sql(SUPERSEDE_SQL))
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(key.number()?)
@@ -997,7 +1025,7 @@ impl VerifierExecutionQueue {
                 let refusal = match &target.authority {
                     Ok(authority) => match resolve_binding(conn, target.binding_id).await? {
                         Ok(resolved) => {
-                            let inserted = sqlx::query(RESERVE_SQL)
+                            let inserted = sqlx::query(reserving_sql(conn, RESERVE_SQL, ", $15"))
                                 .bind(execution_id.as_uuid())
                                 .bind(resolved.verifier_card_uid)
                                 .bind(resolved.verifier_version.as_deref().unwrap_or_default())
@@ -1027,7 +1055,7 @@ impl VerifierExecutionQueue {
                     Err((attribution, error)) => (*attribution, error.clone()),
                 };
                 let (attribution, error) = refusal;
-                let inserted = sqlx::query(REFUSE_SQL)
+                let inserted = sqlx::query(reserving_sql(conn, REFUSE_SQL, ", $8"))
                     .bind(execution_id.as_uuid())
                     .bind(target.binding_id.as_uuid())
                     .bind(attribution.sub_principal_id.as_uuid())
@@ -1078,10 +1106,11 @@ impl VerifierExecutionQueue {
         execution: ExecutionId,
     ) -> Result<PullRequestBaseline, SqlxError> {
         timed("pull_request_baseline", async {
-            let row: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(BASELINE_SQL)
-                .bind(execution.as_uuid())
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
+            let row: Option<(Uuid, Option<String>, bool)> =
+                sqlx::query_as(conn.queue_sql(BASELINE_SQL))
+                    .bind(execution.as_uuid())
+                    .fetch_optional(&mut **conn.transaction())
+                    .await?;
             Ok(match row {
                 None => PullRequestBaseline::FirstReview,
                 Some((_, _, false)) => PullRequestBaseline::PolicyChanged,
@@ -1122,6 +1151,76 @@ impl VerifierExecutionQueue {
         .await
     }
 
+    /// Admit reserved PR executions as [`Self::activate_pull_requests`] does,
+    /// on a queue that selects progress: each still reserved also selects
+    /// its acknowledged input as revision zero.
+    ///
+    /// # Errors
+    /// Returns the database error when the update fails.
+    #[tracing::instrument(skip_all, fields(operation = "verification.pull_request.select", executions = inputs.len()))]
+    pub async fn select_pull_request_inputs(
+        &self,
+        conn: &mut TenantConn<'_>,
+        inputs: &[(ExecutionId, AcknowledgedInput)],
+    ) -> Result<Vec<ExecutionId>, SqlxError> {
+        timed("pull_request_activate", async {
+            let rows: Vec<Uuid> = sqlx::query_scalar(ACTIVATE_PULL_REQUESTS_SQL)
+                .bind(
+                    inputs
+                        .iter()
+                        .map(|(id, _)| id.as_uuid())
+                        .collect::<Vec<_>>(),
+                )
+                .bind(
+                    inputs
+                        .iter()
+                        .map(|(_, input)| input.digest.as_slice())
+                        .collect::<Vec<_>>(),
+                )
+                .fetch_all(&mut **conn.transaction())
+                .await?;
+            rows.into_iter()
+                .map(|id| stored(ExecutionId::new(id)))
+                .collect()
+        })
+        .await
+    }
+
+    /// Settle each reserved PR execution `errored` with its error before any
+    /// input of it was recorded, returning those this call settled. One
+    /// already activated, cancelled or settled is unchanged.
+    ///
+    /// # Errors
+    /// Returns the database error when the update fails.
+    #[tracing::instrument(skip_all, fields(operation = "verification.pull_request.refuse", executions = refused.len()))]
+    pub async fn refuse_reserved_pull_requests(
+        &self,
+        conn: &mut TenantConn<'_>,
+        refused: &[(ExecutionId, VerificationError)],
+    ) -> Result<Vec<ExecutionId>, SqlxError> {
+        timed("pull_request_refuse", async {
+            let rows: Vec<Uuid> = sqlx::query_scalar(conn.queue_sql(REFUSE_RESERVED_SQL))
+                .bind(
+                    refused
+                        .iter()
+                        .map(|(id, _)| id.as_uuid())
+                        .collect::<Vec<_>>(),
+                )
+                .bind(
+                    refused
+                        .iter()
+                        .map(|(_, error)| Json(error))
+                        .collect::<Vec<_>>(),
+                )
+                .fetch_all(&mut **conn.transaction())
+                .await?;
+            rows.into_iter()
+                .map(|id| stored(ExecutionId::new(id)))
+                .collect()
+        })
+        .await
+    }
+
     /// Every tenant holding an execution of a PR generation that is not
     /// deactivated, for delivery recovery to visit.
     ///
@@ -1134,7 +1233,7 @@ impl VerifierExecutionQueue {
         operator: &OperatorPool,
     ) -> Result<Vec<DataTenantId>, SqlxError> {
         timed("pull_request_tenants", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(PULL_REQUEST_TENANTS_SQL)
+            let rows: Vec<Uuid> = sqlx::query_scalar(operator.queue_sql(PULL_REQUEST_TENANTS_SQL))
                 .fetch_all(operator.pool())
                 .await?;
             rows.into_iter()
@@ -1156,7 +1255,7 @@ impl VerifierExecutionQueue {
         conn: &mut TenantConn<'_>,
     ) -> Result<Vec<ExecutionId>, SqlxError> {
         timed("pull_request_current", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(CURRENT_EXECUTIONS_SQL)
+            let rows: Vec<Uuid> = sqlx::query_scalar(conn.queue_sql(CURRENT_EXECUTIONS_SQL))
                 .fetch_all(&mut **conn.transaction())
                 .await?;
             rows.into_iter()

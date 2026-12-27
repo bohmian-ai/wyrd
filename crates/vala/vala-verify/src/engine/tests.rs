@@ -657,6 +657,9 @@ impl HistoryRecording for MemoryRecording {
 
     /// Hold `input` until the test acknowledges or loses it.
     ///
+    /// # Errors
+    /// Never refuses.
+    ///
     /// # Panics
     /// Panics when the storage is poisoned.
     fn stage_history(
@@ -665,13 +668,14 @@ impl HistoryRecording for MemoryRecording {
         (): &(),
         input: Candidate,
         acknowledged: impl FnMut(uuid::Uuid) + Send + 'static,
-    ) {
+    ) -> Result<(), WyrdError> {
         let mut staged = self.history.staged.lock().expect("staged inputs");
         staged.push(StagedHistory {
             frames: input.frames().map(Frame::into_owned).collect(),
             acknowledged: Box::new(acknowledged),
             _slot: slot,
         });
+        Ok(())
     }
 
     /// Keep another copy of every frame once the test releases it, and

@@ -106,6 +106,25 @@ refusal. A publication may drop a cached read cut, so a measured read may
 refill one. The cost checks still reject every other statement, and pass only
 on a read that refills none.
 
+### Repair of review round 2
+
+Tested tree: the commit that adds this section, on `7351ad4fa`. Only
+`pg_github_delivery_history.rs` changed.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey -- server_registry 'test(/^pg_github_delivery_history::/)'` | 7 passed |
+| `mise run fmt:check`, `mise exec -- git diff --check` | passed |
+
+- **F3.** Each wait names the execution status it requires: `completed`, or
+  `waiting`, `cancelled` or `errored` where the journey needs that. It reads
+  again only after HTTP 503 with
+  `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE`.
+- **F4.** The replaced-generation journey requires a Check for head `b` alone
+  when the create or the Check lookup is in flight, and head `a`'s earlier
+  Check followed by head `b`'s when the review lookup is. The one review must
+  be on head `b`.
+
 ## Acceptance
 
 1. **REQ-001, REQ-009, REQ-014–015.** Withhold one outcome, observe pending,

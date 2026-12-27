@@ -122,28 +122,32 @@ async fn inspect(deployment: &Deployment, execution: Uuid) -> Value {
     deployment.get(&uri).await
 }
 
-/// The inspection of `execution` once an outcome is recorded for what it
-/// selects now. Until then a revision selected but not visible yet is
+/// The inspection of `execution` once it is in `expected` status with an
+/// outcome recorded for what it selects then. Until then a revision selected but not visible yet is
 /// refused as unavailable, and is read again.
 ///
 /// # Panics
-/// Panics when none is in time, or the read is refused otherwise.
-async fn recorded(deployment: &Deployment, execution: Uuid) -> Value {
+/// Panics when that does not happen in time, or the read is refused otherwise.
+async fn recorded(deployment: &Deployment, execution: Uuid, expected: &str) -> Value {
     let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let (status, served) = deployment.answer(&uri).await;
         if status == StatusCode::OK {
-            if served["github_delivery"]["status"] != "pending" {
+            if served["status"] == expected && served["github_delivery"]["status"] != "pending" {
                 return served;
             }
         } else {
             let unavailable = "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
-            assert_eq!(served["code"], unavailable, "{served}");
+            assert_eq!(
+                (status, &served["code"]),
+                (StatusCode::SERVICE_UNAVAILABLE, &json!(unavailable)),
+                "{served}"
+            );
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "{execution} never recorded an outcome: {served}"
+            "{execution} never recorded an outcome while {expected}: {served}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -286,10 +290,9 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
     deployment.admit(&sha('a'), "opened").await;
     let (review, _) = checked(&deployment, "wyrd/review").await;
     let (waiting, check) = checked(&deployment, "wyrd/gated").await;
-    let reviewed = recorded(&deployment, review).await;
+    let reviewed = recorded(&deployment, review, "completed").await;
     assert_eq!(reviewed["github_delivery"], json!({"status": "delivered"}));
-    let parked = recorded(&deployment, waiting).await;
-    assert_eq!(parked["status"], "waiting", "{parked}");
+    recorded(&deployment, waiting, "waiting").await;
 
     revoke_principal(&mut deployment, waiting).await;
     let cancelled = inspect(&deployment, waiting).await;
@@ -309,7 +312,7 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
     let reads = deployment.mock.repository_reads(REPOSITORY);
 
     let owner = Owner::start(&deployment);
-    let told = recorded(&deployment, waiting).await;
+    let told = recorded(&deployment, waiting, "cancelled").await;
     owner.stop().await;
     assert_eq!(told["github_delivery"], json!({"status": "delivered"}));
     let only = [format!("PATCH /check-runs/{check}")];
@@ -371,7 +374,7 @@ async fn the_first_github_delivery_outcome_survives_a_later_refusal() {
     let reads = deployment.mock.repository_reads(REPOSITORY);
 
     let owner = Owner::start(&deployment);
-    let served = recorded(&deployment, execution).await;
+    let served = recorded(&deployment, execution, "completed").await;
     assert_eq!(served["github_delivery"], json!({"status": "delivered"}));
     owner.stop().await;
     let first = stored(&deployment, execution).await;
@@ -470,7 +473,7 @@ async fn a_replaced_generation_is_sent_no_github_delivery() {
         let first = deployment.admit(&sha('a'), "opened").await;
         held.arrived().await;
         let second = deployment.admit(&sha('b'), "synchronize").await;
-        let delivered = recorded(&deployment, second).await;
+        let delivered = recorded(&deployment, second, "completed").await;
         assert_eq!(
             delivered["github_delivery"],
             json!({"status": "delivered"}),
@@ -479,7 +482,7 @@ async fn a_replaced_generation_is_sent_no_github_delivery() {
         let seen = deployment.mock.delivery_requests().len();
         held.release();
 
-        let skipped = recorded(&deployment, first).await;
+        let skipped = recorded(&deployment, first, "completed").await;
         assert_eq!(
             skipped["github_delivery"],
             json!({"status": "skipped", "reason": "superseded"}),
@@ -487,7 +490,21 @@ async fn a_replaced_generation_is_sent_no_github_delivery() {
         );
         assert_eq!(writes(&deployment, seen), Vec::<String>::new(), "{request}");
         let reviews = deployment.mock.reviews(REPOSITORY, PR);
-        assert_eq!(reviews.len(), 1, "the new head's alone: {request}");
+        let reviewed: Vec<_> = reviews.iter().map(|review| &review["commit_id"]).collect();
+        assert_eq!(reviewed, [&json!(sha('b'))], "{request}");
+        // Only a review's lookup comes after the replaced head's own Check,
+        // created while that head was still current.
+        let expected = if request == "GET /pulls/" {
+            vec![json!(sha('a')), json!(sha('b'))]
+        } else {
+            vec![json!(sha('b'))]
+        };
+        let checks = deployment.mock.check_runs(REPOSITORY);
+        let heads: Vec<_> = checks
+            .iter()
+            .map(|check| check["head_sha"].clone())
+            .collect();
+        assert_eq!(heads, expected, "{request}");
     }
 }
 
@@ -508,7 +525,7 @@ async fn access_removed_during_a_lookup_is_sent_no_github_delivery() {
         let seen = deployment.mock.delivery_requests().len();
         held.release();
 
-        let skipped = recorded(&deployment, execution).await;
+        let skipped = recorded(&deployment, execution, "completed").await;
         assert_eq!(
             skipped["github_delivery"],
             json!({"status": "skipped", "reason": "access_removed"}),
@@ -553,7 +570,7 @@ async fn a_refused_reservation_is_delivered_once_without_an_input() {
     assert_eq!(refused["github_delivery"], json!({"status": "pending"}));
 
     let owner = Owner::start(&deployment);
-    let served = recorded(&deployment, execution).await;
+    let served = recorded(&deployment, execution, "errored").await;
     owner.stop().await;
     assert_eq!(served["github_delivery"], json!({"status": "delivered"}));
     scan(&deployment).await;
@@ -614,8 +631,7 @@ async fn an_owners_github_delivery_check_costs_the_same_at_any_number_of_outcome
     let capture = StatementCapture::installed(&["deliver"]);
     let deployment = selecting(&[("gated", gated(&["first"]))], true).await;
     let execution = deployment.admit(&sha('a'), "opened").await;
-    let parked = recorded(&deployment, execution).await;
-    assert_eq!(parked["status"], "waiting", "{parked}");
+    recorded(&deployment, execution, "waiting").await;
     let seen = deployment.mock.delivery_requests().len();
     at_one_and_fifty(&deployment, execution, 1, async |count| {
         // The first scan warms what the owner reads through.

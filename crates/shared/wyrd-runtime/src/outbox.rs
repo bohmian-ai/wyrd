@@ -2640,6 +2640,28 @@ mod tests {
         assert_eq!(memory.used(), 0, "written items return their bytes");
     }
 
+    /// A pair of items is refused whole when only one fits, taking nothing,
+    /// and dropping an unspent reservation gives its slots back.
+    ///
+    /// # Panics
+    /// Panics when the pair is admitted, its refusal reports other counts or
+    /// keeps a slot, or a dropped reservation does.
+    #[tokio::test]
+    async fn a_pair_is_refused_whole_when_one_fits() {
+        // Reservations may hold three of these four items.
+        let outbox = Outbox::new(MemorySink::default(), 4, items(4));
+        let held = outbox.reserve(2).expect("room for the first pair");
+        let refused = outbox.reserve(2).expect_err("one slot is left for two");
+        assert_eq!(
+            (refused.admitted, refused.limit, refused.unit),
+            (2, 3, "items")
+        );
+        let last = outbox.reserve(1).expect("the refusal took nothing");
+        outbox.reserve(1).expect_err("the last slot is held");
+        drop((held, last));
+        outbox.reserve(3).expect("unspent slots are given back");
+    }
+
     /// Large items shed on bytes before the item limit is reached, small ones
     /// are still admitted in the bytes left, written items release their
     /// bytes, and reservations are refused on bytes once reserved items hold

@@ -1031,6 +1031,11 @@ pub(super) fn resolved_table_scope(
 /// whose trusted parent that read reaches, so a table grant without it reads
 /// no row and execution read alone reads no other table.
 ///
+/// Where the public verification sources are answered from the two private
+/// tables, those are resolved beside them. They then need no grant of their
+/// own, and each public source needs its own table grant beside the
+/// execution read that filters its rows.
+///
 /// # Errors
 ///
 /// Returns [`BifrostError::QueryForbidden`] for the first resolved table the
@@ -1043,8 +1048,16 @@ pub(super) fn authorize_resolved_tables(
         &wyrd_runtime::Resource::Executions,
         &wyrd_runtime::Action::Read,
     );
+    let system = context.principal.kind == wyrd_runtime::PrincipalKind::System;
+    let published = !system
+        && resolved
+            .iter()
+            .any(|(binding, _)| verification::is_private(&binding.table_ref));
     for (binding, table_uid) in resolved {
-        if context.principal.kind != wyrd_runtime::PrincipalKind::System
+        if published && verification::is_private(&binding.table_ref) {
+            continue;
+        }
+        if !system
             && (crate::tables::QueryProfilesTable::is(&binding.table_ref)
                 || crate::tables::DestinationTestsTable::is(&binding.table_ref)
                 || crate::tables::DeliveriesTable::is(&binding.table_ref))
@@ -1056,7 +1069,9 @@ pub(super) fn authorize_resolved_tables(
             );
             return Err(BifrostError::QueryForbidden);
         }
-        if parent_reader && is_parent_scoped_table(&binding.table_ref) {
+        let granted_alone =
+            published && verification::PublishedSource::of(&binding.table_ref).is_some();
+        if parent_reader && !granted_alone && is_parent_scoped_table(&binding.table_ref) {
             continue;
         }
         let required = Permission {

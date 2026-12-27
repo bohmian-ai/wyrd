@@ -127,6 +127,8 @@ impl Oracle {
             tail_discovery: config.tail_discovery,
             #[cfg(feature = "test-support")]
             fail_next_analytical_plan: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            published_sources: std::sync::atomic::AtomicBool::new(false),
             audit: config.audit,
             #[cfg(feature = "test-support")]
             profiles: {
@@ -450,6 +452,7 @@ impl Oracle {
             uuid::Uuid::parse_str(context.request_id.as_str())
                 .map_err(|_| BifrostError::QueryExecutionFailed)?,
         );
+        let tables = self.pinned_tables(context, tables)?;
         let snapshot = self.cluster.snapshot();
         let profile = profile::QueryProfile::for_attempt(
             profiled.then(|| context.request_id.clone()),
@@ -1251,6 +1254,11 @@ impl Oracle {
     /// before the physical plan reads them. Returns every registered provider
     /// for that purpose.
     ///
+    /// When the cut pins the private verification tables for a reader other
+    /// than SYSTEM, they are not registered by name, and each public source
+    /// is registered as a [`verification::PublishedProvider`] over them. Its
+    /// own table is then read for nothing but its schema.
+    ///
     /// # Errors
     ///
     /// Returns a mapped `DataFusion` error when local hot sources cannot be
@@ -1263,17 +1271,8 @@ impl Oracle {
         default_catalog: &str,
         default_schema: &str,
     ) -> Result<(Vec<Arc<OracleTableProvider>>, session::QueryCatalogList), BifrostError> {
-        let mut registered = Vec::with_capacity(cuts.len());
-        let mut entries: Vec<(String, String, String, Arc<dyn TableProvider>)> =
-            Vec::with_capacity(cuts.len());
+        let mut providers = Vec::with_capacity(cuts.len());
         for cut in cuts {
-            let table_name = cut.binding.table_ref.fqn();
-            let schema_name = cut
-                .binding
-                .logical_namespace
-                .strip_prefix("bifrost.")
-                .filter(|name| !name.is_empty())
-                .ok_or(BifrostError::QueryExecutionFailed)?;
             let hot_files = self.local_hot_sources(cut)?;
             tracing::debug!(
                 target: "wyrd::oracle::planning",
@@ -1282,26 +1281,50 @@ impl Oracle {
                 hot_files = cut.hot_files.len(),
                 "oracle cut provider registration"
             );
-            let provider = Arc::new(
-                OracleTableProvider::try_new(OracleTableInputs {
-                    table: cut.iceberg_table.clone(),
-                    cached_snapshot: Some(Arc::clone(&cut.cached_snapshot)),
-                    objects: Arc::clone(self.catalog.objects()),
-                    hot_files,
-                    context: context.clone(),
-                    table_name: table_name.clone(),
-                    live: None,
-                })
-                .await
-                .map_err(|error| map_datafusion_error(&error))?,
-            );
+            let provider = OracleTableProvider::try_new(OracleTableInputs {
+                table: cut.iceberg_table.clone(),
+                cached_snapshot: Some(Arc::clone(&cut.cached_snapshot)),
+                objects: Arc::clone(self.catalog.objects()),
+                hot_files,
+                context: context.clone(),
+                table_name: cut.binding.table_ref.fqn(),
+                live: None,
+            })
+            .await
+            .map_err(|error| map_datafusion_error(&error))?;
+            providers.push((cut, Arc::new(provider)));
+        }
+        let private = verification::PrivateTables::pinned(context, &providers);
+        let mut registered = Vec::with_capacity(cuts.len());
+        let mut entries: Vec<(String, String, String, Arc<dyn TableProvider>)> =
+            Vec::with_capacity(cuts.len());
+        for (cut, provider) in providers {
+            let table = &cut.binding.table_ref;
+            let entry: Arc<dyn TableProvider> = match &private {
+                Some(_) if verification::is_private(table) => {
+                    registered.push(provider);
+                    continue;
+                }
+                Some(private) if let Some(source) = verification::PublishedSource::of(table) => {
+                    Arc::new(private.publish(source, provider.schema()))
+                }
+                _ => {
+                    registered.push(Arc::clone(&provider));
+                    provider
+                }
+            };
+            let schema_name = cut
+                .binding
+                .logical_namespace
+                .strip_prefix("bifrost.")
+                .filter(|name| !name.is_empty())
+                .ok_or(BifrostError::QueryExecutionFailed)?;
             entries.push((
                 schema_name.to_owned(),
                 cut.binding.table_name.clone(),
-                table_name,
-                Arc::clone(&provider) as Arc<dyn TableProvider>,
+                table.fqn(),
+                entry,
             ));
-            registered.push(provider);
         }
         let catalogs =
             session::QueryCatalogList::from_tables(default_catalog, default_schema, entries);

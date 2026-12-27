@@ -311,6 +311,18 @@ pub enum ScribeWrite {
         /// `None` for a direct execution.
         queued: Option<QueuedHandoff>,
     },
+    /// Some of one direct execution's own records, each with its destination:
+    /// the frames of its history ([`ScribeTable::ExecutionHistory`]) and the
+    /// one version of its lifecycle ([`ScribeTable::Executions`]).
+    ///
+    /// Nothing awaits it and it is delivered once, so its rows join their
+    /// destinations' shared frames, as an unawaited [`Self::Result`]'s do.
+    Direct {
+        /// The records.
+        rows: Vec<(ScribeTable, StagedRow)>,
+        /// The caller, which Scribe stamps on every row.
+        attribution: Attribution,
+    },
     /// One server span's tenant copy, attributed to the operation that
     /// emitted it.
     ServerSpans {
@@ -717,6 +729,14 @@ impl ScribeWrite {
                 attribution: *attribution,
                 part: Part::Row(row.row.clone()),
             }]),
+            Self::Direct { rows, attribution } => Ok(rows
+                .iter()
+                .map(|(table, row)| Rows {
+                    table: *table,
+                    attribution: *attribution,
+                    part: Part::Row(row.clone()),
+                })
+                .collect()),
             Self::ServerSpans {
                 attribution, spans, ..
             } => Ok(vec![Rows {
@@ -847,8 +867,8 @@ impl ScribeWrite {
     }
 
     /// The grouped source activity this write records: the owner, subject,
-    /// Verifier, and group of a supplied input record or a result's summary
-    /// row, or `None` when the write is no grouped Verifier evidence or names
+    /// Verifier, and group of a supplied input record, a result's summary row
+    /// or a direct execution's lifecycle, or `None` when the write is no grouped Verifier evidence or names
     /// no owner. A group execution's own selector record is not new source
     /// activity; its result is.
     fn group_activity(&self) -> Option<GroupActivity> {
@@ -864,6 +884,10 @@ impl ScribeWrite {
                 .iter()
                 .find(|row| ScribeTable::from_fqn(row.table) == Some(ScribeTable::Results))
                 .map(|row| &row.row)?,
+            Self::Direct { rows, .. } => rows
+                .iter()
+                .find(|(table, _)| *table == ScribeTable::Executions)
+                .map(|(_, row)| row)?,
             Self::Audit(_)
             | Self::QueryProfile(_)
             | Self::Capture(_)
@@ -1030,6 +1054,12 @@ impl ScribeTable {
     #[must_use]
     pub const fn is_result(self) -> bool {
         matches!(self, Self::Results | Self::ExecutionOutputs)
+    }
+
+    /// Whether this destination holds the summaries that announce an
+    /// execution's details, so its frames wait for every detail frame.
+    const fn is_summary(self) -> bool {
+        matches!(self, Self::Results | Self::Executions)
     }
 
     /// Logical Bifrost table this destination names.
@@ -1960,8 +1990,8 @@ impl ScribeSink {
     /// summary are each their own one-row frame keyed by its `result_id`, so
     /// every delivery of a selected result, in any slice, resubmits the same
     /// two batch ids and Scribe's batch-id fence keeps each row once; a direct
-    /// result, which nothing awaits, joins the shared frames. Result
-    /// summary frames are moved after every detail frame, so a visible
+    /// result, which nothing awaits, joins the shared frames. Result and
+    /// lifecycle summary frames are moved after every detail frame, so a visible
     /// summary's details were acknowledged first. A pull-request execution's
     /// input record is likewise its own frame keyed by its `execution_id`,
     /// so a redelivered webhook restaging a reserved execution resubmits
@@ -2069,7 +2099,7 @@ impl ScribeSink {
                 Frame::absorb(&mut frames, table, Part::Batch(batch), owners);
             }
         }
-        frames.sort_by_key(|frame| frame.table == ScribeTable::Results);
+        frames.sort_by_key(|frame| frame.table.is_summary());
         frames
     }
 
@@ -2647,6 +2677,9 @@ impl OutboxSink for ScribeSink {
                 ..
             } => return queued.lane() % HASHED_LANES as u64,
             ScribeWrite::ExecutionInputs { row, .. } => row.row.text("execution_id"),
+            ScribeWrite::Direct { rows, .. } => {
+                rows.first().and_then(|(_, row)| row.text("execution_id"))
+            }
             ScribeWrite::Object { row, .. } => row.text("storage_path"),
             ScribeWrite::Fenced { table, row, .. } => match table {
                 ScribeTable::PullRequestReviews => return PULL_REQUEST_HISTORY_LANE,
@@ -2691,6 +2724,7 @@ impl OutboxSink for ScribeSink {
                 payload.rows().iter().map(ResultRow::owned_bytes).sum()
             }
             ScribeWrite::ExecutionInputs { row, .. } => row.owned_bytes(),
+            ScribeWrite::Direct { rows, .. } => rows.iter().map(|(_, row)| row.owned_bytes()).sum(),
             ScribeWrite::Object { row, .. } | ScribeWrite::Fenced { row, .. } => row.owned_bytes(),
             ScribeWrite::FencedRows { rows, .. } => {
                 wyrd_queue::retained_bytes(rows).unwrap_or_else(|| rows.get_array_memory_size())
@@ -2762,7 +2796,7 @@ impl OutboxSink for ScribeSink {
         let projecting = Instant::now();
         let frames = Self::frames(items, self.frame_budget, &mut lost);
         Stage::Frames.since(projecting);
-        let split = frames.partition_point(|frame| frame.table != ScribeTable::Results);
+        let split = frames.partition_point(|frame| !frame.table.is_summary());
         let (details, summaries) = frames.split_at(split);
         for phase in [(0, details), (split, summaries)] {
             self.submit(route, tenant, (slice, items), phase, attempt, &mut lost)
@@ -2828,11 +2862,15 @@ mod unit_tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use arrow::array::LargeBinaryArray;
+    use arrow::datatypes::DataType;
     use arrow::ipc::reader::StreamReader;
     use async_trait::async_trait;
     use bifrost_oracle::catalog::{TableRef, TableUid};
     use bifrost_oracle::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
-    use wyrd_runtime::outbox::OutboxSink as _;
+    use bifrost_oracle::tables::builtin_table;
+    use bifrost_oracle::tables::staged::{Cell, StagedRow};
+    use wyrd_runtime::outbox::{OutboxLimits, OutboxSink as _};
     use wyrd_server_foundation::ServerTarget;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::{Attribution, PrincipalId, PrincipalKindTag};
@@ -2843,7 +2881,8 @@ mod unit_tests {
 
     use super::{
         EncodingHold, FRAMES_IN_FLIGHT, Part, SCRIBE_DELIVERIES, SCRIBE_WRITERS, ScribeOutbox,
-        ScribeRoute, ScribeSink, ScribeWrite, ServerSpanSink, concat_batches, payload_ipc,
+        ScribeRoute, ScribeSink, ScribeTable, ScribeWrite, ServerSpanSink, concat_batches,
+        payload_ipc,
     };
     use crate::diagnostics::DiagnosticWriter;
 
@@ -3090,6 +3129,113 @@ mod unit_tests {
         outbox
             .shutdown(Instant::now() + Duration::from_secs(5))
             .await;
+    }
+
+    /// One row of verification table `name` naming `execution`, every other
+    /// column its default.
+    ///
+    /// # Panics
+    /// Panics when no such table is declared or a column has another type.
+    fn execution_row(name: &str, execution: &str) -> StagedRow {
+        let table = builtin_table("verification", name).expect("a declared table");
+        let schema = Arc::new(arrow::datatypes::Schema::new((table.arrow_fields)()));
+        let cells = schema.fields().iter().map(|field| match field.data_type() {
+            _ if field.name() == "execution_id" => Cell::text(Some(execution)),
+            DataType::Utf8 => Cell::text(Some("")),
+            DataType::Int64 => Cell::Int(Some(0)),
+            DataType::Timestamp(..) => Cell::Micros(Some(0)),
+            DataType::LargeBinary => {
+                Cell::Nested(Arc::new(LargeBinaryArray::from_vec(vec![b"part"])))
+            }
+            other => panic!("{name}.{} is {other}", field.name()),
+        });
+        StagedRow::new(Arc::clone(&schema), cells.collect()).expect("the row fits")
+    }
+
+    /// The two writes of a direct execution: its input frame, then two
+    /// outcome frames with the lifecycle selecting them.
+    fn direct_pair() -> [ScribeWrite; 2] {
+        let execution = uuid::Uuid::now_v7().to_string();
+        let row = |table, name| (table, execution_row(name, &execution));
+        let frame = || row(ScribeTable::ExecutionHistory, "execution_history");
+        let ended = row(ScribeTable::Executions, "executions");
+        [vec![frame()], vec![ended, frame(), frame()]].map(|rows| ScribeWrite::Direct {
+            rows,
+            attribution: Attribution::unresolved(),
+        })
+    }
+
+    /// A direct execution's pair fills the reservation taken before it ran.
+    /// Its lifecycle is delivered only once every history frame was
+    /// acknowledged, through a retried refusal, and each write and its slot
+    /// is then released. A refusal no retry can cure is counted lost, reaches
+    /// no caller, and releases the slots too, as does a caller that gives up
+    /// before recording anything.
+    ///
+    /// # Panics
+    /// Panics when the lifecycle is delivered first, a row is stored twice, a
+    /// loss is uncounted, or a slot stays held.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_direct_pair_spends_its_reservation_and_is_counted_when_lost() {
+        const HISTORY: &str = "bifrost.verification.execution_history";
+        const EXECUTIONS: &str = "bifrost.verification.executions";
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let lost = || -> u64 {
+            let rendered = metrics.render();
+            let losses = rendered.lines().filter(|line| {
+                line.starts_with("outbox_events_lost_total") && line.contains("rejected")
+            });
+            losses
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum()
+        };
+        let tenant = DataTenantId::new_v7();
+        // Reservations may hold three of these four items.
+        let limits = OutboxLimits {
+            items: 4,
+            ..ScribeSink::DEFAULT_LIMITS
+        };
+        let open = |scribe: &Arc<ScriptedScribe>| {
+            ScribeSink::bounded_local_outbox(Arc::clone(scribe) as Arc<dyn Scribe>, None, limits)
+        };
+
+        let scribe = Arc::new(ScriptedScribe::with_failures(vec![
+            ScribeError::WalDiskFull,
+        ]));
+        let outbox = open(&scribe);
+        drop(outbox.reserve(2).expect("the abandoned call is admitted"));
+        let reservation = outbox.reserve(2).expect("its slots came back");
+        for write in direct_pair() {
+            reservation.stage(tenant, write);
+        }
+        drop(reservation);
+        settle(&outbox).await;
+        let received = scribe.received();
+        let (ended, frames) = received.split_last().expect("rows are delivered");
+        assert_eq!(*ended, (tenant, EXECUTIONS.to_owned(), 1));
+        assert!(frames.iter().all(|(_, table, _)| table == HISTORY));
+        assert_eq!(frames.iter().map(|(_, _, rows)| rows).sum::<usize>(), 3);
+        assert_eq!(lost(), 0, "nothing is lost");
+        outbox.reserve(3).expect("written work releases its slots");
+
+        let rejecting = Arc::new(ScriptedScribe::with_failures(vec![
+            ScribeError::InvalidFrame,
+            ScribeError::InvalidFrame,
+            ScribeError::InvalidFrame,
+            ScribeError::InvalidFrame,
+        ]));
+        let outbox = open(&rejecting);
+        let reservation = outbox.reserve(2).expect("the call is admitted");
+        for write in direct_pair() {
+            reservation.stage(tenant, write);
+        }
+        drop(reservation);
+        settle(&outbox).await;
+        assert_eq!(rejecting.received(), []);
+        assert_eq!(lost(), 2, "both writes are counted");
+        outbox.reserve(3).expect("lost work releases its slots");
     }
 
     #[tokio::test]

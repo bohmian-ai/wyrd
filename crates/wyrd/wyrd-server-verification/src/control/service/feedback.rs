@@ -25,7 +25,6 @@ use wyrd_sql::queries::verification_feedback::{
 
 use super::inspection::execution_not_found;
 use super::{READ_FEEDBACK, SAVE_FEEDBACK, VerificationControl};
-use crate::inputs::InputResolver;
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
 use wyrd_server_foundation::registry_db_error;
@@ -252,8 +251,8 @@ impl VerificationControl<'_> {
         ) else {
             return Err(not_found(execution_id, target));
         };
-        let (_, outcome) = InputResolver::new(&retained.query, None)
-            .result::<OutcomeDetails>(result_id)
+        let (_, outcome) = retained
+            .outcome::<OutcomeDetails>()
             .await?
             .ok_or_else(|| execution_not_found(execution_id))?;
         let found = match self

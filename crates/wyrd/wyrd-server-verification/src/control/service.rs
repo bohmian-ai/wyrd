@@ -54,6 +54,7 @@ use crate::github_delivery::GithubDeliveries;
 use crate::history::{FrameOwner, HISTORY_TABLE};
 use crate::hosted::blocks::HostedBlocks;
 use crate::inputs::InputResolver;
+use crate::published::EXECUTIONS_TABLE;
 use crate::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
 use crate::submissions::{AdmissionReply, Queued};
 use crate::telemetry::{ExecutionMode, ExecutionTelemetry};
@@ -77,6 +78,7 @@ mod inspection;
 
 pub use direct::ScribeRecording;
 pub(crate) use direct::{CAPACITY_WAIT, HostedEngine};
+use inspection::Source;
 pub(crate) use inspection::{InputDownload, Presented};
 
 use direct::DirectCall;
@@ -388,12 +390,21 @@ impl<'a> VerificationControl<'a> {
         state.input_waits = retained.input_waits();
         let grouped = state.group_id.is_some() && state.owner_card_uid.is_some();
         let queue_free = retained.queued.is_none() && retained.direct.is_none();
-        let record = if grouped || queue_free {
+        let recorded = matches!(retained.source, Source::Records);
+        if let Source::History {
+            admission: Some(admission),
+            ..
+        } = &retained.source
+            && let Some(vala_verify_history::Source::PullRequest(pins)) = &admission.source
+        {
+            state.pull_request = Some(pins.clone());
+        }
+        let record = if recorded && (grouped || queue_free) {
             records.record(execution_id).await?
         } else {
             None
         };
-        if queue_free {
+        if recorded && queue_free {
             // With no queue row, the input record Scribe acknowledged before
             // queueing is the one retained source of the PR association.
             let record = record
@@ -429,18 +440,17 @@ impl<'a> VerificationControl<'a> {
             return Ok(state);
         };
         state.result_id = Some(result_id.to_string());
-        state.result =
-            records
-                .result(result_id)
-                .await?
-                .map(|(run_id, outcome)| VerificationResult {
-                    execution_id,
-                    run_id,
-                    verifier: identity.verifier.clone(),
-                    subject: identity.subject.clone(),
-                    outcome,
-                    deployment_environment: identity.deployment_environment.clone(),
-                });
+        state.result = retained
+            .outcome()
+            .await?
+            .map(|(run_id, outcome)| VerificationResult {
+                execution_id,
+                run_id,
+                verifier: identity.verifier.clone(),
+                subject: identity.subject.clone(),
+                outcome,
+                deployment_environment: identity.deployment_environment.clone(),
+            });
         Ok(state)
     }
 
@@ -482,7 +492,6 @@ impl<'a> VerificationControl<'a> {
         let retained = self
             .retained(caller, execution_id, GET_EXECUTION_DETAILS, Action::Read)
             .await?;
-        let records = InputResolver::new(&retained.query, None);
         let (Some(result_id), Some(identity)) = (retained.result_id(), retained.identity()) else {
             return Err(execution_not_found(execution_id));
         };
@@ -491,8 +500,8 @@ impl<'a> VerificationControl<'a> {
         {
             return Err(execution_not_found(execution_id));
         }
-        let (run_id, outcome) = records
-            .result::<OutcomeDetails>(result_id)
+        let (run_id, outcome) = retained
+            .outcome::<OutcomeDetails>()
             .await?
             .ok_or_else(|| execution_not_found(execution_id))?;
         Ok(VerificationDetails {
@@ -1157,7 +1166,8 @@ impl<'a> VerificationControl<'a> {
     /// The record reader of an execution read: `tenant`'s SYSTEM principal
     /// granted only `bifrost.verification.execution_inputs`, `results`,
     /// `execution_outputs`, `execution_events`, `evidence`, and `approvals`,
-    /// and `execution_history` where the queue selects progress, serving
+    /// and `execution_history` and `executions` where the queue selects
+    /// progress, serving
     /// `caller` when one reads, or no one for background delivery.
     ///
     /// # Errors
@@ -1184,7 +1194,12 @@ impl<'a> VerificationControl<'a> {
             "approvals",
         ]
         .into_iter()
-        .chain(history.then_some(HISTORY_TABLE))
+        .chain(
+            history
+                .then_some([HISTORY_TABLE, EXECUTIONS_TABLE])
+                .into_iter()
+                .flatten(),
+        )
         .map(|name| TableRef::new(BifrostNamespace::Verification, name))
         .collect();
         let mut read = SystemReadAuthority::resolve(

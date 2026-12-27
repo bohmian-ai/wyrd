@@ -773,7 +773,9 @@ use provider::{
     should_admit_cache_writes_for_scan, should_admit_range_cache_writes,
 };
 pub(crate) use provider::{OracleTableInputs, OracleTableProvider};
-pub(super) use provider::{project_batch, select_schema_by_name, vortex_scan_concurrency};
+pub(super) use provider::{
+    project_batch, project_plan_by_name, select_schema_by_name, vortex_scan_concurrency,
+};
 
 pub(super) use warehouse_reads::iceberg_datafusion_error;
 #[cfg(test)]

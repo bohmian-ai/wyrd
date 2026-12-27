@@ -681,7 +681,7 @@ const INACTIVE_PRINCIPALS_SQL: &str = r"
 const STATUS_SQL: &str = r"
     SELECT e.execution_id, e.status, e.sub_principal_id, e.act_principal_id,
            e.verifier_card_uid, e.card_uid, e.result_id, e.error,
-           e.group_id, e.owner_card_uid, e.deployment_environment, e.pull_request,
+           e.group_id, e.owner_card_uid, e.deployment_environment, e.pull_request, e.run_id,
            e.lease_token IS NOT NULL AS claimed,
            CASE WHEN v.card_uid IS NOT NULL THEN jsonb_build_object('version',
                 jsonb_build_object('kind', v.kind, 'name', v.name, 'uid', v.card_uid))
@@ -1906,6 +1906,8 @@ pub struct ExecutionStatus {
     /// The deployment environment tag the execution was accepted with;
     /// `None` when the invocation carried none.
     pub deployment_environment: Option<String>,
+    /// The application Run the execution judges, when it named one.
+    pub run_id: Option<RunId>,
     /// Whether any claim ever leased the execution; `false` proves it holds
     /// no execution state.
     pub claimed: bool,
@@ -3607,6 +3609,7 @@ impl VerifierExecutionQueue {
                     .map(|id| stored(VerificationResultId::new(id)))
                     .transpose()?,
                 deployment_environment: row.deployment_environment,
+                run_id: row.run_id.map(RunId::from_string),
                 claimed: row.claimed,
                 progress: row.progress.decode()?,
             }))
@@ -4148,6 +4151,8 @@ struct StatusRow {
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
     pull_request: Option<Json<PullRequestPins>>,
+    /// Application Run judged.
+    run_id: Option<String>,
     /// Whether any claim ever set the lease token.
     claimed: bool,
     /// The Verifier's exact registered scope; `None` once its Card is gone.

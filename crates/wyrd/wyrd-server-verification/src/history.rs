@@ -15,11 +15,11 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
-use arrow::array::{Array, ArrayRef, AsArray as _, LargeBinaryArray, RecordBatch};
-use arrow::compute::cast;
-use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
+use arrow::array::{LargeBinaryArray, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use bifrost_oracle::oracle::ORACLE_WIRE_BATCH_BYTES;
+use bifrost_oracle::oracle::verification::FrameRows;
 use bifrost_oracle::tables::DomainTable as _;
 use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use bifrost_oracle::tables::verification::{DATA, ExecutionHistoryTable};
@@ -34,9 +34,12 @@ use vala_verify::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use vala_verify_history::History;
-use vala_verify_history::{Candidate, Frame, Header, HeldFrame, HistoryKey, Parent, Pointer};
+use vala_verify_history::{
+    Admission as InputAdmission, Candidate, CandidateError, Disposition, Fact, Facts, Frame,
+    Header, HeldFrame, HistoryKey, Lifecycle, Pointer, Terminal, Won,
+};
 use wyrd_runtime::outbox::Reservation;
-use wyrd_runtime::resources::{ByteLedger, LedgerRefusal};
+use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_server_outbox::{ScribeSink, ScribeTable, ScribeWrite};
 use wyrd_spec::DataTenantId;
@@ -45,6 +48,8 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardUid, ExecutionId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+use wyrd_spec::verification::VerificationExecutionStatus;
+use wyrd_spec::verification::state::TerminalSelection;
 use wyrd_sql::queries::verifier_executions::{
     AcknowledgedInput, Admission, ClaimedProgress, ExecutionLease, ProgressAdvance,
     ProgressPointer, SubmittedInput,
@@ -191,6 +196,82 @@ fn row(frame: &Frame<'_>, subject: &CardUid) -> Result<StagedRow, ArrowError> {
     StagedRow::new(Arc::clone(&SCHEMA), cells)
 }
 
+/// One completed direct execution as its records: its input, then its
+/// outcome and the one version of its lifecycle that selects it.
+///
+/// The three name one execution, admission instant, input digest and result.
+/// They are not fenced: the outbox delivers a direct execution once.
+pub(crate) struct DirectHistory {
+    /// The admitted input.
+    input: Candidate,
+    /// The outcome, following that input.
+    outcome: Candidate,
+    /// The published lifecycle, naming the outcome.
+    lifecycle: Lifecycle,
+}
+
+impl DirectHistory {
+    /// The records of `key`, which `admission` started and `selected` ended,
+    /// charged to `ledger`.
+    ///
+    /// # Errors
+    /// Returns [`CandidateError`] when either does not encode or fit a
+    /// history.
+    pub(crate) fn new(
+        key: HistoryKey,
+        admission: &InputAdmission,
+        selected: &TerminalSelection,
+        ledger: &ByteLedger,
+    ) -> Result<Self, CandidateError> {
+        let input = Candidate::input(key, admission, ledger)?;
+        let mut facts = Facts::new(ledger);
+        facts.capture_if(&Fact::Selected(Cow::Borrowed(selected)), |_, _| true);
+        let outcome = input.chain().next(facts)?;
+        let lifecycle = Lifecycle {
+            execution: key.execution,
+            version: 1,
+            status: VerificationExecutionStatus::Completed,
+            input: Some(input.pointer().digest),
+            terminal: Some(Terminal {
+                selected: Some(outcome.pointer()),
+                disposition: Disposition::Won(Won {
+                    result_id: selected.result_id,
+                    verdict: selected.outcome.verdict,
+                    started_at: selected.started_at,
+                    ended_at: selected.ended_at,
+                }),
+            }),
+        };
+        Ok(Self {
+            input,
+            outcome,
+            lifecycle,
+        })
+    }
+
+    /// The published lifecycle.
+    pub(crate) const fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
+    }
+
+    /// The input's rows and the outcome's, each readable through `subject`.
+    ///
+    /// # Errors
+    /// Returns [`ArrowError`] when a frame does not fit the table.
+    pub(crate) fn rows(
+        &self,
+        subject: &CardUid,
+    ) -> Result<[Vec<(ScribeTable, StagedRow)>; 2], ArrowError> {
+        let rows = |revision: &Candidate| {
+            revision
+                .frames()
+                .map(|frame| Ok((ScribeTable::ExecutionHistory, row(&frame, subject)?)))
+                .collect::<Result<_, ArrowError>>()
+        };
+        Ok([rows(&self.input)?, rows(&self.outcome)?])
+    }
+}
+
 impl HistoryRecording for ScribeRecording {
     type Frames = ScribeFrames;
     type Owner = FrameOwner;
@@ -328,6 +409,29 @@ const WINDOW_COPIES: u64 = 4;
 /// as large as Oracle encodes several rows, which any stored frame fits.
 const WINDOW_BYTES: u64 = WINDOW_COPIES * ORACLE_WIRE_BATCH_BYTES as u64;
 
+/// The charge of one read's window of its stream, which only grows.
+pub(crate) struct Window(ByteCharge);
+
+impl Window {
+    /// Charge `ledger` for a stream not yet opened.
+    ///
+    /// # Errors
+    /// Returns [`StateError::Busy`] when it does not fit.
+    pub(crate) fn open(ledger: &ByteLedger) -> Result<Self, StateError> {
+        ledger.try_charge(WINDOW_BYTES).map(Self).map_err(refused)
+    }
+
+    /// Charge for a batch of `encoded` bytes before it is decoded.
+    ///
+    /// # Errors
+    /// Returns [`StateError::Busy`] when it does not fit.
+    pub(crate) fn admit(&mut self, encoded: usize) -> Result<(), StateError> {
+        let needed = WINDOW_COPIES.saturating_mul(encoded as u64);
+        let more = needed.saturating_sub(self.0.bytes());
+        self.0.try_grow(more).map_err(refused)
+    }
+}
+
 impl ScribeFrames {
     /// Read the frames of `key` through revision `newest` with `query`, in
     /// one statement on the execution's own admission instant, charging
@@ -361,14 +465,11 @@ impl ScribeFrames {
         ledger: &ByteLedger,
     ) -> Self {
         let (frames, decoded) = mpsc::channel(1);
-        let keys: HashMap<String, HistoryKey> = keys
-            .iter()
-            .map(|key| (key.execution.to_string(), *key))
-            .collect();
+        let keys: HashMap<_, _> = keys.iter().map(|key| (key.execution, *key)).collect();
         let ledger = ledger.clone();
         let read = async move {
             // Declared before the query, so its buffers are gone first.
-            let mut window = ledger.try_charge(WINDOW_BYTES).map_err(refused)?;
+            let mut window = Window::open(&ledger)?;
             let refusal = OnceLock::new();
             let refuse = |error: StateError| {
                 let public = WyrdError::internal(error.to_string());
@@ -377,11 +478,7 @@ impl ScribeFrames {
             };
             let read = query.run_paced(
                 statement,
-                |encoded| {
-                    let needed = WINDOW_COPIES.saturating_mul(encoded as u64);
-                    let more = needed.saturating_sub(window.bytes());
-                    window.try_grow(more).map_err(refused).map_err(refuse)
-                },
+                |encoded| window.admit(encoded).map_err(refuse),
                 |batch| {
                     let (keys, frames, ledger, refuse) = (&keys, &frames, &ledger, &refuse);
                     async move { send(keys, &batch, ledger, frames).await.map_err(refuse) }
@@ -452,29 +549,42 @@ impl HistoryFrames for ScribeFrames {
 /// Returns [`StateError::Busy`] when a buffer does not fit its ledger, and
 /// [`StateError::Unavailable`] when a column is absent or not of its type.
 async fn send(
-    keys: &HashMap<String, HistoryKey>,
+    keys: &HashMap<ExecutionId, HistoryKey>,
     batch: &RecordBatch,
     ledger: &ByteLedger,
     frames: &mpsc::Sender<HeldFrame>,
 ) -> Result<(), StateError> {
-    let invalid = |error: ArrowError| {
-        StateError::Unavailable(format!("stored history cannot be decoded: {error}"))
-    };
+    let rows = FrameRows::new(batch, "input_digest").map_err(|error| undecoded(&error))?;
     for row in 0..batch.num_rows() {
-        let row = batch.slice(row, 1);
-        let execution = typed(&row, "execution_id", &DataType::Utf8).map_err(invalid)?;
-        let Some(&key) = keys.get(execution.as_string::<i32>().value(0)) else {
+        let Some(frame) = rows
+            .execution(row)
+            .and_then(|execution| keys.get(&execution))
+            .and_then(|key| rows.frame(*key, row))
+        else {
             continue;
         };
-        let bytes = payload(&row).map_err(invalid)?;
-        let charge = ledger.try_charge(bytes.len() as u64).map_err(refused)?;
-        if let Some(frame) = decode(key, &row, bytes).map_err(invalid)?
-            && frames.send(HeldFrame::new(frame, charge)).await.is_err()
-        {
+        if frames.send(held(frame, ledger)?).await.is_err() {
             break;
         }
     }
     Ok(())
+}
+
+/// `frame` owning its bytes, which `ledger` is charged for before they are
+/// copied.
+///
+/// # Errors
+/// Returns [`StateError::Busy`] when they do not fit.
+pub(crate) fn held(frame: Frame<'_>, ledger: &ByteLedger) -> Result<HeldFrame, StateError> {
+    let charge = ledger
+        .try_charge(frame.bytes.len() as u64)
+        .map_err(refused)?;
+    Ok(HeldFrame::new(frame.into_owned(), charge))
+}
+
+/// A stored batch whose columns are not its table's.
+pub(crate) fn undecoded(error: &ArrowError) -> StateError {
+    StateError::Unavailable(format!("stored history cannot be decoded: {error}"))
 }
 
 /// A buffer the process has no memory for now, which a later claim retries.
@@ -526,97 +636,6 @@ fn statement(condition: &str) -> BifrostQueryRequest {
         profile: false,
         row_limit: None,
     }
-}
-
-/// The column `name` of `row` as `kind`.
-///
-/// # Errors
-/// Returns [`ArrowError`] when the column is absent or not of its type.
-fn typed(row: &RecordBatch, name: &str, kind: &DataType) -> Result<ArrayRef, ArrowError> {
-    let column = row.column_by_name(name);
-    cast(
-        column.ok_or_else(|| ArrowError::SchemaError(format!("no {name} column")))?,
-        kind,
-    )
-}
-
-/// The frame bytes the one row of `row` holds, not copied.
-///
-/// # Errors
-/// Returns [`ArrowError`] when the column is absent or not binary.
-fn payload(row: &RecordBatch) -> Result<&[u8], ArrowError> {
-    let column = row
-        .column_by_name(DATA)
-        .ok_or_else(|| ArrowError::SchemaError(format!("no {DATA} column")))?;
-    match column.data_type() {
-        DataType::Binary => Ok(column.as_binary::<i32>().value(0)),
-        DataType::LargeBinary => Ok(column.as_binary::<i64>().value(0)),
-        DataType::BinaryView => Ok(column.as_binary_view().value(0)),
-        other => Err(ArrowError::SchemaError(format!("{DATA} is {other}"))),
-    }
-}
-
-/// The frame of `key` whose header is the one row of `row` and whose bytes
-/// are `payload`, copied.
-///
-/// A row whose header no writer could have stored is logged and left out: it
-/// is evidence of nothing, and a revision that needed it stays incomplete.
-///
-/// # Errors
-/// Returns [`ArrowError`] when a column is absent or not of its type.
-fn decode(
-    key: HistoryKey,
-    row: &RecordBatch,
-    payload: &[u8],
-) -> Result<Option<Frame<'static>>, ArrowError> {
-    let int = |name: &str| -> Result<Option<i64>, ArrowError> {
-        let column = typed(row, name, &DataType::Int64)?;
-        let column = column.as_primitive::<Int64Type>();
-        Ok(column.is_valid(0).then(|| column.value(0)))
-    };
-    let small = |name: &str| -> Result<Option<u32>, ArrowError> {
-        Ok(int(name)?.and_then(|value| u32::try_from(value).ok()))
-    };
-    // `Some(None)` is an absent digest and `None` one no writer stores.
-    let sha = |name: &str| -> Result<Option<Option<Sha256Hex>>, ArrowError> {
-        let column = typed(row, name, &DataType::Utf8)?;
-        let column = column.as_string::<i32>();
-        if column.is_null(0) {
-            return Ok(Some(None));
-        }
-        let mut digest = [0; 32];
-        let valid = hex::decode_to_slice(column.value(0), &mut digest).is_ok();
-        Ok(valid.then(|| Some(Sha256Hex::from(digest))))
-    };
-    let (format, sequence, facts) = (small("format")?, int("sequence")?, small("facts")?);
-    let (ordinal, count) = (small("ordinal")?, small("frames")?);
-    let digest = sha("digest")?.flatten();
-    let parent = match (sha("predecessor_digest")?, sha("input_digest")?) {
-        (Some(None), Some(None)) => Some(None),
-        (Some(Some(predecessor)), Some(Some(input))) => Some(Some(Parent { predecessor, input })),
-        _ => None,
-    };
-    let frame = (|| {
-        Some(Frame {
-            header: Header {
-                key,
-                format: format?,
-                pointer: Pointer {
-                    revision: sequence?,
-                    digest: digest?,
-                },
-                parent: parent?,
-                facts: facts?,
-            },
-            ordinal: ordinal?,
-            frames: count?,
-            bytes: Cow::Owned(payload.to_vec()),
-        })
-    })();
-    if frame.is_none() {
-        tracing::warn!(execution_id = %key.execution, sequence, "a stored history row has no valid header");
-    }
-    Ok(frame)
 }
 
 /// The history `execution` of `tenant` resumes from, as its queue row holds
@@ -775,17 +794,28 @@ impl StoredHistory {
         self.explain(ends(selected)).await
     }
 
+    /// As [`Self::plan`], for the statement a published read of this
+    /// execution makes. The query needs both history and lifecycle reads.
+    ///
+    /// # Errors
+    /// Returns the query's refusal.
+    pub async fn plan_published(&self) -> Result<String, WyrdError> {
+        self.explain(crate::published::statement(self.key.execution))
+            .await
+    }
+
     /// The plan of `explained`, run to its end.
     ///
     /// # Errors
     /// Returns the query's refusal.
     async fn explain(&self, mut explained: BifrostQueryRequest) -> Result<String, WyrdError> {
+        use arrow::array::AsArray as _;
         explained.sql = format!("EXPLAIN ANALYZE {}", explained.sql);
         let mut plan = String::new();
         self.query
             .run_with(explained, |batch| {
                 for column in batch.columns() {
-                    let text = cast(column, &DataType::Utf8)
+                    let text = arrow::compute::cast(column, &DataType::Utf8)
                         .map_err(|error| WyrdError::internal(error.to_string()))?;
                     for line in text.as_string::<i32>().iter().flatten() {
                         plan.push_str(line);
@@ -823,6 +853,7 @@ impl StoredHistory {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, TimeDelta};
+    use vala_verify_history::Parent;
 
     use super::*;
 
@@ -883,12 +914,9 @@ mod tests {
             Some(digest.as_str()),
         ]));
         let batch = RecordBatch::try_new(batch.schema(), columns).expect("the batch");
+        let rows = FrameRows::new(&batch, "input_digest").expect("the batch decodes");
         let read: Vec<_> = (0..batch.num_rows())
-            .filter_map(|row| {
-                let row = batch.slice(row, 1);
-                let bytes = payload(&row).expect("the bytes decode");
-                decode(key, &row, bytes).expect("the row decodes")
-            })
+            .filter_map(|row| rows.frame(key, row))
             .collect();
         assert_eq!(read, [input, later]);
     }

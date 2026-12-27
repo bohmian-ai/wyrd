@@ -130,7 +130,7 @@ impl Site {
         let columns = COLUMNS.map(|column| format!("CAST({column} AS VARCHAR) AS {column}_text"));
         let rows = self
             .server
-            .retained_records(
+            .retained_system_records(
                 self.server.data_tenant_id(),
                 format!(
                     "SELECT {} FROM {EXECUTIONS} WHERE execution_id = '{execution}' \
@@ -158,7 +158,7 @@ impl Site {
              WHERE {predicate} GROUP BY execution_id) AS stored"
         );
         let tenant = self.server.data_tenant_id();
-        let rows = self.server.retained_records(tenant, sql).await;
+        let rows = self.server.retained_system_records(tenant, sql).await;
         let mut rows = rows.expect("the counts read");
         let counts = rows.pop().expect("one row of counts");
         counts.try_into().expect("two counts")
@@ -501,7 +501,7 @@ async fn exactly_the_committed_lifecycle_is_published() {
     for table in ["results", "execution_outputs", "execution_events"] {
         let rows = site
             .server
-            .retained_records(
+            .retained_system_records(
                 site.server.data_tenant_id(),
                 format!("SELECT execution_id FROM bifrost.verification.{table}"),
             )

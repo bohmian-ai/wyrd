@@ -5710,7 +5710,8 @@ impl WyrdTestServerBuilder {
 
     /// Start on a fresh database holding the prospective
     /// `verification_progress` migration, so submissions and queued claims
-    /// select their Bifrost history through `wyrd.verification_queue`.
+    /// select their Bifrost history through `wyrd.verification_queue`. The
+    /// public verification SQL sources are answered from that history.
     ///
     /// Its Bifrost tables are not built in; a test creates them with
     /// [`WyrdTestServer::ensure_builtin_table_for_test`].
@@ -6589,6 +6590,11 @@ impl WyrdTestServerBuilder {
             .ok_or_else(|| start("startup composed no issuing key".to_owned()))?;
         let (forge_publisher, _forge_inbox) = staging_file_channel(16)
             .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
+        if self.selected_progress
+            && let Some(query) = state.bifrost_query()
+        {
+            query.oracle().publish_verification_sources_for_test();
+        }
         let mut router = build_router(state.clone());
         let request_gate = self.request_gate.clone();
         if let Some(gate) = self.request_gate {

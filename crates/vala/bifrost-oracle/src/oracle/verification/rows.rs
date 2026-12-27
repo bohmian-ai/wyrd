@@ -1,0 +1,341 @@
+//! Decoding of the two stored tables an execution is kept in.
+//!
+//! Every reader of `execution_history` and `executions` decodes a row here,
+//! so none disagrees about which rows a writer could have stored. Nothing
+//! here selects a revision or a version; `vala-verify-history` does.
+
+use std::borrow::Cow;
+
+use arrow::array::{Array as _, ArrayRef, AsArray as _, Int64Array, RecordBatch, StringArray};
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
+use arrow::error::ArrowError;
+use chrono::{DateTime, Utc};
+use vala_verify_history::{
+    Disposition, Frame, Header, HistoryKey, Lifecycle, Parent, Pointer, Terminal, Won,
+};
+use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::Sha256Hex;
+use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::verification::VerificationError;
+
+use crate::tables::verification::DATA;
+
+/// The columns [`FrameRows`] decodes, under their stored names.
+pub(super) const FRAME_COLUMNS: [&str; 10] = [
+    "execution_id",
+    "format",
+    "sequence",
+    "digest",
+    "predecessor_digest",
+    "input_digest",
+    "facts",
+    "ordinal",
+    "frames",
+    DATA,
+];
+
+/// The column `name` of `batch` as `kind`.
+///
+/// # Errors
+/// Returns [`ArrowError`] when the column is absent or does not convert.
+fn typed(batch: &RecordBatch, name: &str, kind: &DataType) -> Result<ArrayRef, ArrowError> {
+    let column = batch.column_by_name(name);
+    cast(
+        column.ok_or_else(|| ArrowError::SchemaError(format!("no {name} column")))?,
+        kind,
+    )
+}
+
+/// The text column `name` of `batch`.
+///
+/// # Errors
+/// As [`typed`].
+fn text(batch: &RecordBatch, name: &str) -> Result<StringArray, ArrowError> {
+    Ok(typed(batch, name, &DataType::Utf8)?
+        .as_string::<i32>()
+        .clone())
+}
+
+/// The integer column `name` of `batch`.
+///
+/// # Errors
+/// As [`typed`].
+fn int(batch: &RecordBatch, name: &str) -> Result<Int64Array, ArrowError> {
+    Ok(typed(batch, name, &DataType::Int64)?
+        .as_primitive::<Int64Type>()
+        .clone())
+}
+
+/// The instant column `name` of `batch`, as stored microseconds.
+///
+/// # Errors
+/// As [`typed`].
+fn instants(batch: &RecordBatch, name: &str) -> Result<Int64Array, ArrowError> {
+    let kind = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
+    Ok(typed(batch, name, &kind)?
+        .as_primitive::<TimestampMicrosecondType>()
+        .reinterpret_cast())
+}
+
+/// The value of `column` at `row`, unless null.
+fn at(column: &StringArray, row: usize) -> Option<&str> {
+    column.is_valid(row).then(|| column.value(row))
+}
+
+/// The value of `column` at `row`, unless null.
+fn number(column: &Int64Array, row: usize) -> Option<i64> {
+    column.is_valid(row).then(|| column.value(row))
+}
+
+/// The digest `column` holds at `row`, unless null.
+///
+/// # Errors
+/// Returns the decode failure of one no writer stores.
+fn digest(column: &StringArray, row: usize) -> Result<Option<Sha256Hex>, hex::FromHexError> {
+    let Some(stored) = at(column, row) else {
+        return Ok(None);
+    };
+    let mut digest = [0; 32];
+    hex::decode_to_slice(stored, &mut digest)?;
+    Ok(Some(Sha256Hex::from(digest)))
+}
+
+/// The instant `column` holds at `row`, unless null or out of range.
+fn instant(column: &Int64Array, row: usize) -> Option<DateTime<Utc>> {
+    number(column, row).and_then(DateTime::from_timestamp_micros)
+}
+
+/// One batch of `bifrost.verification.execution_history` rows.
+pub struct FrameRows {
+    /// Execution identities.
+    execution: StringArray,
+    /// History formats.
+    format: Int64Array,
+    /// Revisions.
+    sequence: Int64Array,
+    /// Claimed digests.
+    digest: StringArray,
+    /// Digests of the revisions before them.
+    predecessor: StringArray,
+    /// Digests of the admitted inputs.
+    input: StringArray,
+    /// Fact counts.
+    facts: Int64Array,
+    /// Places among each revision's frames.
+    ordinal: Int64Array,
+    /// Frame counts.
+    frames: Int64Array,
+    /// Payload parts, left in the encoding they were read in.
+    data: ArrayRef,
+}
+
+impl FrameRows {
+    /// The rows of `batch`, whose own input digest is the column `input`: a
+    /// join with the lifecycle, which has one too, must rename it.
+    ///
+    /// # Errors
+    /// Returns [`ArrowError`] when a column is absent or not of its type.
+    pub fn new(batch: &RecordBatch, input: &str) -> Result<Self, ArrowError> {
+        let data = batch
+            .column_by_name(DATA)
+            .ok_or_else(|| ArrowError::SchemaError(format!("no {DATA} column")))?;
+        if !matches!(
+            data.data_type(),
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        ) {
+            return Err(ArrowError::SchemaError(format!(
+                "{DATA} is {}",
+                data.data_type()
+            )));
+        }
+        Ok(Self {
+            execution: text(batch, "execution_id")?,
+            format: int(batch, "format")?,
+            sequence: int(batch, "sequence")?,
+            digest: text(batch, "digest")?,
+            predecessor: text(batch, "predecessor_digest")?,
+            input: text(batch, input)?,
+            facts: int(batch, "facts")?,
+            ordinal: int(batch, "ordinal")?,
+            frames: int(batch, "frames")?,
+            data: ArrayRef::clone(data),
+        })
+    }
+
+    /// Whether `row` holds a frame at all, which an unmatched lifecycle row
+    /// of a join does not.
+    #[must_use]
+    pub fn present(&self, row: usize) -> bool {
+        self.sequence.is_valid(row)
+    }
+
+    /// The execution `row` belongs to; `None` for an identity no writer
+    /// stores.
+    #[must_use]
+    pub fn execution(&self, row: usize) -> Option<ExecutionId> {
+        at(&self.execution, row)?.parse().ok()
+    }
+
+    /// The frame of `key` that `row` stores, borrowing its bytes.
+    ///
+    /// A row whose header no writer could have stored is logged and has none:
+    /// it is evidence of nothing, and a revision that needed it stays
+    /// incomplete.
+    #[must_use]
+    pub fn frame(&self, key: HistoryKey, row: usize) -> Option<Frame<'_>> {
+        let small = |column| number(column, row).and_then(|value| u32::try_from(value).ok());
+        let frame = (|| {
+            let parent = match (
+                digest(&self.predecessor, row).ok()?,
+                digest(&self.input, row).ok()?,
+            ) {
+                (None, None) => None,
+                (Some(predecessor), Some(input)) => Some(Parent { predecessor, input }),
+                _ => return None,
+            };
+            Some(Frame {
+                header: Header {
+                    key,
+                    format: small(&self.format)?,
+                    pointer: Pointer {
+                        revision: number(&self.sequence, row)?,
+                        digest: digest(&self.digest, row).ok()??,
+                    },
+                    parent,
+                    facts: small(&self.facts)?,
+                },
+                ordinal: small(&self.ordinal)?,
+                frames: small(&self.frames)?,
+                bytes: Cow::Borrowed(self.bytes(row)),
+            })
+        })();
+        if frame.is_none() {
+            let sequence = number(&self.sequence, row);
+            tracing::warn!(execution_id = %key.execution, sequence, "a stored history row has no valid header");
+        }
+        frame
+    }
+
+    /// The payload part `row` stores, not copied.
+    fn bytes(&self, row: usize) -> &[u8] {
+        match self.data.data_type() {
+            DataType::Binary => self.data.as_binary::<i32>().value(row),
+            DataType::LargeBinary => self.data.as_binary::<i64>().value(row),
+            _ => self.data.as_binary_view().value(row),
+        }
+    }
+}
+
+/// One batch of `bifrost.verification.executions` rows.
+pub struct LifecycleRows {
+    /// Execution identities.
+    execution: StringArray,
+    /// Admission instants.
+    admission: Int64Array,
+    /// Published versions.
+    version: Int64Array,
+    /// Statuses.
+    status: StringArray,
+    /// Digests of the activated inputs.
+    input: StringArray,
+    /// Selected revisions.
+    revision: Int64Array,
+    /// Digests of the selected revisions.
+    digest: StringArray,
+    /// Terminal dispositions.
+    disposition: StringArray,
+    /// Terminal error codes.
+    code: StringArray,
+    /// Terminal error messages.
+    message: StringArray,
+    /// Winning results.
+    result: StringArray,
+    /// Winning verdicts.
+    verdict: StringArray,
+    /// Winning starts.
+    started: Int64Array,
+    /// Winning ends.
+    ended: Int64Array,
+}
+
+impl LifecycleRows {
+    /// The rows of `batch`.
+    ///
+    /// # Errors
+    /// Returns [`ArrowError`] when a column is absent or not of its type.
+    pub fn new(batch: &RecordBatch) -> Result<Self, ArrowError> {
+        Ok(Self {
+            execution: text(batch, "execution_id")?,
+            admission: instants(batch, "admission_at")?,
+            version: int(batch, "lifecycle_version")?,
+            status: text(batch, "status")?,
+            input: text(batch, "input_digest")?,
+            revision: int(batch, "accepted_revision")?,
+            digest: text(batch, "accepted_digest")?,
+            disposition: text(batch, "disposition")?,
+            code: text(batch, "error_code")?,
+            message: text(batch, "error_message")?,
+            result: text(batch, "result_id")?,
+            verdict: text(batch, "verdict")?,
+            started: instants(batch, "started_at")?,
+            ended: instants(batch, "ended_at")?,
+        })
+    }
+
+    /// The execution `row` belongs to; `None` for an identity no writer
+    /// stores.
+    #[must_use]
+    pub fn execution(&self, row: usize) -> Option<ExecutionId> {
+        at(&self.execution, row)?.parse().ok()
+    }
+
+    /// The history of `tenant` that `row` publishes; `None` for an identity
+    /// no writer stores.
+    #[must_use]
+    pub fn key(&self, tenant: DataTenantId, row: usize) -> Option<HistoryKey> {
+        Some(HistoryKey {
+            tenant,
+            execution: self.execution(row)?,
+            admission_at: instant(&self.admission, row)?,
+        })
+    }
+
+    /// The version `row` publishes; `None` when no writer could have stored
+    /// it, which makes its execution's records unusable rather than absent.
+    #[must_use]
+    pub fn lifecycle(&self, row: usize) -> Option<Lifecycle> {
+        let selected = match (number(&self.revision, row), digest(&self.digest, row).ok()?) {
+            (None, None) => None,
+            (Some(revision), Some(digest)) => Some(Pointer { revision, digest }),
+            _ => return None,
+        };
+        let terminal = match (at(&self.disposition, row), at(&self.result, row)) {
+            (None, None) if selected.is_none() => None,
+            (Some(_), Some(result)) => Some(Terminal {
+                selected: Some(selected?),
+                disposition: Disposition::Won(Won {
+                    result_id: result.parse().ok()?,
+                    verdict: at(&self.verdict, row)?.parse().ok()?,
+                    started_at: instant(&self.started, row)?,
+                    ended_at: instant(&self.ended, row)?,
+                }),
+            }),
+            (Some(_), None) => Some(Terminal {
+                selected,
+                disposition: Disposition::Stopped(VerificationError {
+                    code: at(&self.code, row)?.to_owned(),
+                    message: at(&self.message, row)?.to_owned(),
+                }),
+            }),
+            _ => return None,
+        };
+        Some(Lifecycle {
+            execution: self.execution(row)?,
+            version: number(&self.version, row)?,
+            status: at(&self.status, row)?.parse().ok()?,
+            input: digest(&self.input, row).ok()?,
+            terminal,
+        })
+    }
+}

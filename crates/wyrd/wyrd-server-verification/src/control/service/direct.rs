@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{SubsecRound as _, Utc};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tracing::Instrument as _;
 use vala_verify::{
@@ -17,24 +17,28 @@ use vala_verify::{
     VerificationRecording,
 };
 use vala_verify_eval::{DriftChecks, VerificationGraph};
+use vala_verify_history::{Admission, HistoryKey};
 use wyrd_runtime::Permission;
-use wyrd_runtime::outbox::Reservation;
+use wyrd_runtime::outbox::{LossReason, Reservation, count_lost};
 use wyrd_runtime::resources::{Workload, WorkloadManager};
 use wyrd_server_auth::Caller;
 use wyrd_server_http::middleware::edge_timeout::EdgeTimer;
 use wyrd_server_outbox::{
-    GatewayCallContext, ResultPayload, ScribeOutbox, ScribeSink, ScribeWrite,
+    GatewayCallContext, ResultPayload, ScribeOutbox, ScribeSink, ScribeTable, ScribeWrite,
 };
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::ids::{ExecutionId, VerificationResultId};
 use wyrd_spec::tenant_policy::BudgetedResource;
 use wyrd_spec::verification::execution::VerificationRequest;
+use wyrd_spec::verification::state::{ExecutionIdentity, TerminalSelection};
 
-use super::{EXECUTE, VerificationControl, staging_full};
+use super::{EXECUTE, VerificationControl, admission_instant, staging_full};
 use crate::cache::Target;
+use crate::history::DirectHistory;
 use crate::hosted::blocks::{Execution, HostedBlocks, as_one_operation};
+use crate::inputs::InputOrigin;
 use crate::results::{InputRecord, ResultPayloadBuilder, ResultRun};
 use crate::state::{build_checkpoint, revision_batch};
 use crate::submissions::{QueuedInput, SubmissionQueue};
@@ -267,6 +271,64 @@ impl ScribeRecording {
     pub const fn new(outbox: Arc<ScribeOutbox>, workloads: WorkloadManager) -> Self {
         Self { outbox, workloads }
     }
+
+    /// The writes keeping `record`, the direct execution `run` of `caller`,
+    /// as its history and published lifecycle: its input, then its outcome
+    /// with the lifecycle selecting it.
+    ///
+    /// Both share the execution's start as their admission instant, so every
+    /// row of one execution falls in one UTC day. The outcome gets a new
+    /// result identity and ends now.
+    ///
+    /// # Errors
+    /// Returns why a record cannot be encoded; nothing is staged then.
+    fn history(
+        &self,
+        caller: &Caller,
+        run: ResultRun<'_>,
+        record: DirectRecord<'_>,
+    ) -> Result<[ScribeWrite; 2], String> {
+        let request = record.request;
+        let started_at = record.started_at.trunc_subsecs(6);
+        let ended_at = admission_instant();
+        let history = DirectHistory::new(
+            HistoryKey {
+                tenant: caller.data_tenant_id,
+                execution: record.execution_id,
+                admission_at: started_at,
+            },
+            &Admission {
+                identity: ExecutionIdentity {
+                    verifier: record.target.verifier.clone(),
+                    subject: record.target.subject.clone(),
+                    deployment_environment: request.deployment_environment.clone(),
+                    group_id: request.group_id.clone(),
+                    owner_card_uid: run.owner_card_uid.cloned(),
+                },
+                inputs: request.inputs.clone(),
+                routes: request.execution_route_overrides.clone(),
+                source: None,
+            },
+            &TerminalSelection {
+                result_id: VerificationResultId::new_v7(),
+                started_at,
+                ended_at,
+                outcome: record.outcome.clone(),
+            },
+            self.workloads.memory(),
+        )
+        .map_err(|error| error.to_string())?;
+        let summary =
+            ResultPayloadBuilder::new(run, &request.verifier_card_uid, ended_at, ended_at)
+                .lifecycle(history.lifecycle(), InputOrigin::Direct, started_at)
+                .map_err(|error| error.to_string())?;
+        let [input, mut outcome] = history
+            .rows(&request.card_uid)
+            .map_err(|error| error.to_string())?;
+        outcome.push((ScribeTable::Executions, summary.row));
+        let attribution = caller.attribution();
+        Ok([input, outcome].map(|rows| ScribeWrite::Direct { rows, attribution }))
+    }
 }
 
 impl VerificationRecording for ScribeRecording {
@@ -296,8 +358,11 @@ impl VerificationRecording for ScribeRecording {
     /// `verifier_card_uid`, are attributed to the caller, carry the caller's
     /// application Run, group, and authenticated owner Service, and have no
     /// binding or Trigger. The inputs row never queues work. The verdict is
-    /// already decided, so an unbuildable payload is logged and not
-    /// recorded.
+    /// already decided, so an unbuildable payload is logged, counted lost and
+    /// not recorded.
+    ///
+    /// Where the store keeps selected histories, the same two slots carry the
+    /// execution's own history and published lifecycle instead.
     fn record(
         &self,
         call: &DirectCall<'_>,
@@ -315,50 +380,59 @@ impl VerificationRecording for ScribeRecording {
         call.telemetry.time(Phase::Stage, || {
             let verifier_version = target.verifier.version.to_string();
             let subject = CardPermissionScope::exact(target.subject, request.card_uid.clone());
-            let builder = ResultPayloadBuilder::new(
-                ResultRun {
-                    execution_id,
-                    run_id: request.run_id.as_ref(),
-                    verifier_version: &verifier_version,
-                    card_uid: &request.card_uid,
-                    subject: Some(&subject),
-                    owner_card_uid: wyrd_runtime::owning_root(
-                        &caller.principal,
-                        &caller.delegation_chain,
-                    ),
-                    group_id: request.group_id.as_ref(),
-                    deployment_environment: request.deployment_environment.as_deref(),
-                    binding_id: None,
-                    trigger: None,
-                    window: None,
-                },
-                &request.verifier_card_uid,
-                started_at,
-                Utc::now(),
-            );
-            let built = builder
-                .inputs(InputRecord::Direct(&request.inputs))
-                .and_then(|row| Ok((row, builder.build(outcome)?)));
+            let run = ResultRun {
+                execution_id,
+                run_id: request.run_id.as_ref(),
+                verifier_version: &verifier_version,
+                card_uid: &request.card_uid,
+                subject: Some(&subject),
+                owner_card_uid: wyrd_runtime::owning_root(
+                    &caller.principal,
+                    &caller.delegation_chain,
+                ),
+                group_id: request.group_id.as_ref(),
+                deployment_environment: request.deployment_environment.as_deref(),
+                binding_id: None,
+                trigger: None,
+                window: None,
+            };
+            let attribution = caller.attribution();
+            let built = if call.control.state.postgres.wyrd().selects_progress() {
+                self.history(caller, run, record)
+            } else {
+                let builder = ResultPayloadBuilder::new(
+                    run,
+                    &request.verifier_card_uid,
+                    started_at,
+                    Utc::now(),
+                );
+                builder
+                    .inputs(InputRecord::Direct(&request.inputs))
+                    .and_then(|row| Ok((row, builder.build(outcome)?)))
+                    .map(|(row, payload)| {
+                        [
+                            ScribeWrite::ExecutionInputs {
+                                row,
+                                attribution,
+                                queued: None,
+                            },
+                            ScribeWrite::Result {
+                                payload,
+                                attribution,
+                                acked: std::sync::Mutex::new(None),
+                            },
+                        ]
+                    })
+                    .map_err(|error| error.to_string())
+            };
             match built {
-                Ok((row, payload)) => {
-                    reservation.stage(
-                        caller.data_tenant_id,
-                        ScribeWrite::ExecutionInputs {
-                            row,
-                            attribution: caller.attribution(),
-                            queued: None,
-                        },
-                    );
-                    reservation.stage(
-                        caller.data_tenant_id,
-                        ScribeWrite::Result {
-                            payload,
-                            attribution: caller.attribution(),
-                            acked: std::sync::Mutex::new(None),
-                        },
-                    );
+                Ok(writes) => {
+                    for write in writes {
+                        reservation.stage(caller.data_tenant_id, write);
+                    }
                 }
                 Err(error) => {
+                    count_lost::<ScribeSink>(2, LossReason::Rejected);
                     tracing::warn!(%execution_id, %error, "the direct result cannot be encoded; it is not recorded");
                 }
             }

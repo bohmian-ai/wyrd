@@ -1,7 +1,7 @@
 ---
 id: TASK-003
 kind: implementation
-status: review
+status: complete
 spec: SPEC-verification-replay
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009]
@@ -61,6 +61,28 @@ hosted activation or performance sweep.
    for exactly the items that have it. A graph
    whose paths rejoin twenty times is decided in one pass. Work behind a
    condition is not counted.
+   Agents past their budget count as that many of the cheapest invocations
+   any Agent of the Verifier could make: 25,001 members are accepted on a
+   budget of 24,999 and refused on 25,000. The items such a fanout freezes
+   count on any budget, in facts and in bytes, also when it follows another
+   Agent step: such a step only has to settle. After one Agent, 25,001 items
+   are accepted on a budget of 24,998 and refused on 24,999. A fanout that
+   reads the output of an Agent step the budget stops is skipped and freezes
+   nothing; one that reads its status, verdict or publications still does.
+   An empty array is frozen whatever the step reads. The first iteration of a
+   repeat counts even when its `until` can never be read: 25,001 such members
+   are accepted on a budget of 24,999 and refused on 25,000. What reads a
+   repeat's output counts only when its `until` is known before the run and
+   holds for every member: 25,000 members after one that waits for no items
+   to be `[]` are refused, and accepted when it waits for an output, status or
+   verdict the run has yet to compute. An Agent step's output counts only when
+   the budget covers every Agent the Verifier could run: 25,000 members after
+   one that stops at its second iteration are accepted on a budget of 1 and
+   refused on 2. Iterations known before the run to be needed count, with
+   their checks: 12,501 Agent members that each stop at their second are
+   accepted on a budget of 24,999 and refused on 25,000, and 12,499 such Code
+   members are accepted and 12,500 refused. One that may stop at its first
+   counts once.
 2. **REQ-006, 007, 008 — Concurrent admission.** At the real effect boundary
    hold one admitted effect open while another fits alone but both exceed
    capacity. Exercise bytes and events independently. Observe no unauthorized
@@ -121,6 +143,10 @@ hosted activation or performance sweep.
    shows the same at the reader. `reader::spare_capacity_is_charged` charges
    allocations, not lengths, for captured and arriving buffers. The reader
    charges its directories, joined copy and decoding too.
+   `reader::a_directory_is_charged_by_its_executions` charges a grouped read
+   by its executions before any frame arrives, refuses it one byte short, and
+   returns everything after refusal, cancellation and dropped results. Results
+   are folded as they are taken, so no second directory holds them.
    `reader::compact_values_are_charged_as_decoded` charges a recovered state
    by what it occupies decoded, not by its encoded length.
    `progress::copies_of_a_compact_value_are_charged_as_decoded` does the same

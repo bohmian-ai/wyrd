@@ -94,11 +94,11 @@ fn payload(before: Extent, total: u64) -> usize {
 /// Panics when the reader lost the execution.
 fn refusal(ledger: &ByteLedger, candidates: &[&Candidate]) -> Option<String> {
     let end = candidates.last().expect("a revision").pointer();
-    let mut reader = HistoryReader::new(ledger, [(key(), end)]);
+    let mut reader = HistoryReader::new(ledger, &[(key(), end)]).expect("room for its directory");
     for frame in candidates.iter().rev().flat_map(|it| it.frames()) {
         reader.push(frame);
     }
-    let (_, read) = reader.finish().pop().expect("one execution");
+    let (_, read) = reader.finish().next().expect("one execution");
     match read {
         Ok(_) => None,
         Err(HistoryError::Corrupt { reason, .. }) => Some(reason),
@@ -150,11 +150,12 @@ fn a_history_grows_only_by_what_is_added() {
 
         for candidates in [&separate[..], &coalesced[..]] {
             let end = candidates[candidates.len() - 1].chain();
-            let mut reader = HistoryReader::new(&ledger, [(key(), end.selected())]);
+            let mut reader = HistoryReader::new(&ledger, &[(key(), end.selected())])
+                .expect("room for its directory");
             for frame in candidates.iter().rev().flat_map(Candidate::frames) {
                 reader.push(frame);
             }
-            let (_, read) = reader.finish().pop().expect("one execution");
+            let (_, read) = reader.finish().next().expect("one execution");
             assert_eq!(read.expect("it reads").chain, end, "{depth}");
         }
     }
@@ -283,11 +284,12 @@ fn a_decision_is_last() {
     let mut facts = captured(&ledger, &[failed("")]);
     assert!(!facts.capture_if(&turn(""), |_, _| true));
     let ended = input.chain().next(facts).expect("fits");
-    let mut reader = HistoryReader::new(&ledger, [(key(), ended.pointer())]);
+    let mut reader =
+        HistoryReader::new(&ledger, &[(key(), ended.pointer())]).expect("room for its directory");
     for frame in [&ended, &input].into_iter().flat_map(Candidate::frames) {
         reader.push(frame);
     }
-    let (_, read) = reader.finish().pop().expect("one execution");
+    let (_, read) = reader.finish().next().expect("one execution");
     let read = read.expect("it reads").chain;
     for later in [vec![], vec![turn("")], vec![failed("")]] {
         for chain in [ended.chain(), read] {

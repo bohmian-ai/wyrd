@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use vala_verify_history::{Extent, FRAME_BYTES, Frame, History, Pointer};
 use wyrd_runtime::resources::ByteLedger;
-use wyrd_spec::card::verifier::{Action, Check};
+use wyrd_spec::card::verifier::{Action, Check, Step};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
+use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::state::{ExecutionIdentity, TerminalSelection};
 
 use super::*;
@@ -1678,7 +1679,9 @@ fn only_a_wholly_durable_input_is_selected() {
 /// freezes before its first member are one more fact and are stored once
 /// more, in frames of their own. A step or check that reads a field of its
 /// item counts only where every value is there. Work that might never run is
-/// not held against it.
+/// not held against it. Agents beyond the Agent budget count as the cheapest
+/// that could spend it, beside the items their fanout freezes regardless,
+/// also after an Agent the budget may stop, unless it reads that one's output.
 ///
 /// # Panics
 /// Panics when impossible work is staged, possible work is refused, or a
@@ -1729,6 +1732,7 @@ fn work_that_can_never_fit_is_refused() {
     let diamond = |count: u32| {
         let code =
             json!({ "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." } });
+        let none = json!({ "items": "inputs.answer", "max_items": 1 });
         let mut steps = vec![json!({ "id": "s0", "foreach": { "count": count }, "action": code })];
         for side in ["a", "b"] {
             steps.push(json!({ "id": format!("{side}0"), "depends_on": ["s0"],
@@ -1738,7 +1742,7 @@ fn work_that_can_never_fit_is_refused() {
             let after = ["a", "b"].map(|side| format!("{side}{}", at - 1));
             for side in ["a", "b"] {
                 steps.push(json!({ "id": format!("{side}{at}"), "depends_on": after,
-                    "foreach": { "count": 0 }, "action": code }));
+                    "foreach": none, "action": code }));
             }
         }
         let spec = json!({
@@ -1750,7 +1754,7 @@ fn work_that_can_never_fit_is_refused() {
         let items = json!({ "items": items, "max_items": 100_000 });
         fanout(0, json!({ "foreach": items }))
     };
-    let (every, nested) = (over("inputs.answer"), over("inputs.answer[*][*]"));
+    let (every, nested) = (over("inputs.answer"), over("inputs.answer[1]"));
     let ordinary = usize::try_from(Extent::ORDINARY.bytes).expect("addressable");
     let text = |length: usize| json!("x".repeat(length));
     let members = |count: usize| json!(vec![0; count]);
@@ -1778,6 +1782,171 @@ fn work_that_can_never_fit_is_refused() {
             "check": { "kind": "assert", "path": "item.title", "operator": "equals", "expected": 0 }
         }] }),
     );
+    let agent = json!({ "kind": "agent", "agent": {
+        "execution_route": { "kind": "wyrd_gateway", "deployment": "openai" },
+        "prompt": { "provider": "openai", "model": "gpt-4o", "response_format": "verdict",
+            "messages": [{ "role": "user", "content": "Weigh it." }] }
+    } });
+    let budgeted = |budget: u32, mut spec: VerifierSpec| {
+        let limits = json!({ "max_agent_invocations": budget });
+        spec.limits = serde_json::from_value(limits).expect("limits");
+        spec
+    };
+    let counted = |budget| budgeted(budget, fanout(25_001, json!({ "action": agent })));
+    let frozen = |budget| {
+        let fields = json!({ "foreach": items, "action": agent });
+        budgeted(budget, fanout(0, fields))
+    };
+    // The same after `count` members of another Agent step, reading `reads`.
+    let after = |budget, count: u32, reads: Value| {
+        let mut spec = frozen(budget);
+        let mut each = serde_json::to_value(&spec.steps[0]).expect("a step");
+        each["depends_on"] = json!(["first"]);
+        let action = each["action"].as_object_mut().expect("an action");
+        action.extend(reads.as_object().expect("fields").clone());
+        let first = json!({ "id": "first", "foreach": { "count": count }, "action": agent,
+            "requirements": [{ "id": "sound", "statement": "It is sound.", "check": agent }] });
+        spec.steps = serde_json::from_value(json!([first, each])).expect("steps");
+        spec
+    };
+    let ordered = |budget| {
+        let mut spec = after(budget, 1, json!({}));
+        spec.steps[0].foreach = None;
+        spec.steps[0].requirements.clear();
+        spec
+    };
+    let mut weighing = agent["agent"].clone();
+    weighing["prompt"]["messages"][0]["content"] = json!("Weigh ${it}.");
+    let reads = |reference: &str| json!({ "agent": weighing, "inputs": { "it": reference } });
+    let reading = |budget, reference: &str| after(budget, 30_000, reads(reference));
+    // The budget stops the check of the one step this reads.
+    let single = |reference: &str| {
+        let mut spec = after(1, 1, reads(reference));
+        spec.steps[0].foreach = None;
+        spec
+    };
+    let mut listing = agent["agent"].clone();
+    listing["tool_names"] = json!(["fs.read"]);
+    let collected =
+        json!({ "agent": listing, "workspace": { "/inputs/all": "steps.first.publications" } });
+    let mut skippable = fanout(25_000, json!({ "depends_on": ["first"] }));
+    let mut first = fanout(1, when.clone()).steps.remove(0);
+    first.id = TaskId::new("first").expect("task id");
+    skippable.steps.push(first);
+    // The fanout now reads a step that repeats until the skippable one answers.
+    let mut unsettled = skippable.clone();
+    let mut again = serde_json::to_value(&fanout(1, json!({})).steps[0]).expect("a step");
+    again["id"] = json!("again");
+    again["repeat"] = json!({ "max_iterations": 2,
+        "until": { "path": "steps.first.output", "operator": "equals", "expected": 0 } });
+    unsettled
+        .steps
+        .push(serde_json::from_value(again).expect("a step"));
+    let each = json!({ "id": "each", "foreach": { "count": 25_000 }, "action": {
+        "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." },
+        "inputs": { "it": "steps.again.output" } } });
+    unsettled.steps[0] = serde_json::from_value(each).expect("a step");
+    // Nothing can fail the same step without a member.
+    let mut vacant = unsettled.clone();
+    for step in &mut vacant.steps {
+        if step.id.as_str() == "again" {
+            step.foreach = serde_json::from_value(items.clone()).expect("a fanout");
+        }
+    }
+    // Agents that repeat until the skippable step answers.
+    let repeated = |budget| {
+        let again = json!({ "action": agent, "repeat": { "max_iterations": 2,
+            "until": { "path": "steps.first.output", "operator": "equals", "expected": 0 } } });
+        let mut spec = fanout(25_001, again);
+        spec.steps.push(skippable.steps[1].clone());
+        budgeted(budget, spec)
+    };
+    // Every member of the last fanout reads a step that repeats until `path`
+    // equals `expected`, after a fanout of `count` or, for none, of the input.
+    let until = |count: u32, path: &str, expected: Value| {
+        let mut spec = unsettled.clone();
+        for step in &mut spec.steps {
+            if step.id.as_str() == "first" {
+                step.when = None;
+                let counted = json!({ "count": count });
+                let foreach = if count == 0 { &items } else { &counted };
+                step.foreach = serde_json::from_value(foreach.clone()).expect("a fanout");
+            } else if let Some(repeat) = &mut step.repeat {
+                let read = json!({ "path": path, "operator": "equals", "expected": expected });
+                repeat.until = serde_json::from_value(read).expect("a condition");
+            }
+        }
+        spec
+    };
+    // The step that repeats is itself a fanout over `foreach`, with a check.
+    let across = |foreach: Value, path: &str, expected: Value| {
+        let mut spec = until(1, path, expected);
+        let again = spec.steps.iter_mut().find(|step| step.repeat.is_some());
+        let again = again.expect("a repeat");
+        again.foreach = serde_json::from_value(foreach).expect("a fanout");
+        again.requirements = serde_json::from_value(checks.clone()).expect("requirements");
+        spec
+    };
+    let verdict = |expected: &str| {
+        let path = "steps.again.requirements.answered.outcome";
+        across(json!({ "count": 1 }), path, json!(expected))
+    };
+    // Every member of the last fanout reads one Agent step with `fields`, beside
+    // another that may be skipped.
+    let spending = |budget, fields: Value| {
+        let mut spec = unsettled.clone();
+        let mut again = json!({ "id": "again", "action": agent });
+        let step = again.as_object_mut().expect("a step");
+        step.extend(fields.as_object().expect("fields").clone());
+        let again: Step = serde_json::from_value(again).expect("a step");
+        spec.steps.retain(|step| step.id != again.id);
+        spec.steps.push(again);
+        budgeted(budget, spec)
+    };
+    let ends = |path: &str, expected: Value| {
+        json!({ "repeat": { "max_iterations": 2, "until": {
+            "path": path, "operator": "equals", "expected": expected } } })
+    };
+    let index = |expected: u32| ends("iteration.index", json!(expected));
+    let twice = |budget| {
+        let mut spec = fanout(12_501, index(1));
+        spec.steps[0].action = serde_json::from_value(agent.clone()).expect("an action");
+        budgeted(budget, spec)
+    };
+    let checked = |count: u32| {
+        let mut spec = fanout(count, index(1));
+        spec.steps[0].requirements = serde_json::from_value(checks.clone()).expect("requirements");
+        spec
+    };
+    let contested = |budget| {
+        let mut spec = spending(budget, json!({}));
+        let first = spec.steps.iter_mut().find(|step| step.when.is_some());
+        first.expect("a condition").action =
+            serde_json::from_value(agent.clone()).expect("an action");
+        spec
+    };
+    // One long item among `count`, which leaves `free` bytes once frozen.
+    let long = |free: usize, count: usize| {
+        let mut items = vec![json!(0); count - 1];
+        items.push(text((ordinary - headers - free) / 2));
+        json!(items)
+    };
+    // Every certain Agent check repeats a long statement. A second step, which
+    // may be skipped, has Agents that could spend the budget for less.
+    let costly = |other: &Value| {
+        let mut spec = fanout(
+            30,
+            json!({ "requirements": [{
+                "id": "judged", "statement": "x".repeat(1 << 20), "check": agent
+            }] }),
+        );
+        let step = json!({ "id": "other", "foreach": { "count": 30 },
+            "when": when["when"], "action": other });
+        spec.steps
+            .push(serde_json::from_value(step).expect("a step"));
+        budgeted(20, spec)
+    };
+    let code = json!({ "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." } });
     for (case, spec, answer, fits) in [
         ("a small input", &*target.spec, text(1), true),
         ("a filling input", &*target.spec, text(ordinary), false),
@@ -1799,19 +1968,24 @@ fn work_that_can_never_fit_is_refused() {
             text(1),
             true,
         ),
-        ("one check too many", &whole(24_999, checks), text(1), false),
+        (
+            "one check too many",
+            &whole(24_999, checks.clone()),
+            text(1),
+            false,
+        ),
         ("items for every fact", &every, members(24_998), true),
         ("one item too many", &every, members(24_999), false),
         (
             "nested items that fit",
             &nested,
-            json!([members(24_998), []]),
+            json!([0, members(24_998)]),
             true,
         ),
         (
             "a nested item too many",
             &nested,
-            json!([members(24_998), [0]]),
+            json!([0, members(24_999)]),
             false,
         ),
         (
@@ -1842,15 +2016,363 @@ fn work_that_can_never_fit_is_refused() {
             titled(4_999, 15_001),
             false,
         ),
-        ("a diamond that fits", &diamond(8_333), text(1), true),
-        ("a diamond too wide", &diamond(8_334), text(1), false),
+        ("a diamond that fits", &diamond(8_326), members(0), true),
+        ("a diamond too wide", &diamond(8_327), members(0), false),
         (
             "one that may be skipped",
-            &fanout(25_000, when),
+            &fanout(25_000, when.clone()),
+            text(1),
+            true,
+        ),
+        ("a budget for every fact", &counted(24_999), text(1), true),
+        ("a budget past every fact", &counted(25_000), text(1), false),
+        (
+            "a budget beside frozen items",
+            &frozen(24_998),
+            members(25_001),
+            true,
+        ),
+        (
+            "a budget past frozen items",
+            &frozen(24_999),
+            members(25_001),
+            false,
+        ),
+        (
+            "a long item beside its budget",
+            &frozen(1),
+            long(8 * 1024, 2),
+            true,
+        ),
+        (
+            "a long item frozen on any budget",
+            &frozen(1),
+            long(0, 2),
+            false,
+        ),
+        (
+            "bytes for a small budget",
+            &frozen(500),
+            long(2 << 20, 10_000),
+            true,
+        ),
+        (
+            "bytes a larger budget spends",
+            &frozen(9_000),
+            long(2 << 20, 10_000),
+            false,
+        ),
+        (
+            "items frozen after an Agent",
+            &ordered(24_998),
+            members(25_001),
+            true,
+        ),
+        (
+            "items frozen after an Agent past every fact",
+            &ordered(24_999),
+            members(25_001),
+            false,
+        ),
+        (
+            "a long item after an Agent",
+            &ordered(1),
+            long(8 * 1024, 2),
+            true,
+        ),
+        (
+            "a long item frozen after an Agent",
+            &ordered(1),
+            long(0, 2),
+            false,
+        ),
+        (
+            "items never frozen without an output",
+            &reading(24_999, "steps.first.output"),
+            members(25_001),
+            true,
+        ),
+        (
+            "items frozen beside a status",
+            &reading(24_999, "steps.first.status"),
+            members(25_001),
+            false,
+        ),
+        (
+            "items frozen beside a verdict",
+            &single("steps.first.requirements.sound.outcome"),
+            long(0, 2),
+            false,
+        ),
+        (
+            "items frozen beside a collection",
+            &after(24_999, 30_000, collected),
+            members(25_001),
+            false,
+        ),
+        (
+            "a fanout after one that may be skipped",
+            &skippable,
+            text(1),
+            false,
+        ),
+        (
+            "a fanout reading one that may never settle on an answer",
+            &unsettled,
+            text(1),
+            true,
+        ),
+        (
+            "a fanout reading an empty one that repeats",
+            &vacant,
+            members(0),
+            false,
+        ),
+        (
+            "no items frozen without an output",
+            &reading(24_998, "steps.first.output"),
+            members(0),
+            true,
+        ),
+        (
+            "no items frozen past every fact",
+            &reading(24_999, "steps.first.output"),
+            members(0),
+            false,
+        ),
+        (
+            "first iterations for every fact",
+            &repeated(24_999),
+            text(1),
+            true,
+        ),
+        (
+            "first iterations past every fact",
+            &repeated(25_000),
+            text(1),
+            false,
+        ),
+        (
+            "an index an empty output lacks",
+            &until(0, "steps.first.output[0]", json!(0)),
+            members(0),
+            true,
+        ),
+        (
+            "an empty output that never matches",
+            &until(0, "steps.first.output", json!([0])),
+            members(0),
+            true,
+        ),
+        (
+            "an empty output that matches",
+            &until(0, "steps.first.output", json!([])),
+            members(0),
+            false,
+        ),
+        (
+            "an empty status that never matches",
+            &until(0, "steps.first.status", json!("failed")),
+            members(0),
+            true,
+        ),
+        (
+            "an empty status that matches",
+            &until(0, "steps.first.status", json!("succeeded")),
+            members(0),
+            false,
+        ),
+        (
+            "an output that is not empty",
+            &until(1, "steps.first.output", json!([])),
+            text(1),
+            true,
+        ),
+        (
+            "an output only the run knows",
+            &until(1, "steps.first.output[0]", json!(0)),
+            text(1),
+            true,
+        ),
+        (
+            "a status only the run knows",
+            &until(1, "steps.first.status", json!("succeeded")),
+            text(1),
+            true,
+        ),
+        (
+            "a verdict there is none of",
+            &verdict("impossible"),
+            text(1),
+            true,
+        ),
+        (
+            "a verdict only the run knows",
+            &verdict("passed"),
+            text(1),
+            true,
+        ),
+        (
+            "no previous output to compare",
+            &until(1, "iteration.previous", Value::Null),
+            text(1),
+            true,
+        ),
+        (
+            "an input that never matches",
+            &until(1, "inputs.answer", json!("y")),
+            text(1),
+            true,
+        ),
+        (
+            "an input that matches",
+            &until(1, "inputs.answer", json!("x")),
+            text(1),
+            false,
+        ),
+        (
+            "an iteration past the last",
+            &until(1, "iteration.index", json!(2)),
+            text(1),
+            true,
+        ),
+        (
+            "the last iteration",
+            &until(1, "iteration.index", json!(1)),
+            text(1),
+            false,
+        ),
+        (
+            "a member past the last",
+            &until(1, "item_index", json!(1)),
+            text(1),
+            true,
+        ),
+        (
+            "the only member",
+            &until(1, "item_index", json!(0)),
+            text(1),
+            false,
+        ),
+        (
+            "one member of two",
+            &across(json!({ "count": 2 }), "item_index", json!(0)),
+            text(1),
+            true,
+        ),
+        (
+            "one item of two",
+            &across(items.clone(), "item", json!(0)),
+            json!([0, 1]),
+            true,
+        ),
+        (
+            "every item",
+            &across(items.clone(), "item", json!(0)),
+            members(2),
+            false,
+        ),
+        (
+            "a budget short of the iteration it waits for",
+            &spending(1, index(1)),
+            text(1),
+            true,
+        ),
+        (
+            "a budget for the iteration it waits for",
+            &spending(2, index(1)),
+            text(1),
+            false,
+        ),
+        (
+            "a budget for the first iteration it stops at",
+            &spending(1, index(0)),
+            text(1),
+            false,
+        ),
+        (
+            "a budget short of a retry",
+            &spending(1, json!({ "retries": 1 })),
+            text(1),
+            true,
+        ),
+        (
+            "a budget another Agent may spend",
+            &contested(1),
+            text(1),
+            true,
+        ),
+        ("a budget for both Agents", &contested(2), text(1), false),
+        (
+            "second iterations on a budget for every fact",
+            &twice(24_999),
+            text(1),
+            true,
+        ),
+        (
+            "second iterations on a budget past every fact",
+            &twice(25_000),
+            text(1),
+            false,
+        ),
+        (
+            "second iterations that fit",
+            &fanout(12_499, index(1)),
+            text(1),
+            true,
+        ),
+        (
+            "second iterations past every fact",
+            &fanout(12_500, index(1)),
+            text(1),
+            false,
+        ),
+        (
+            "checks of second iterations that fit",
+            &checked(6_249),
+            text(1),
+            true,
+        ),
+        (
+            "checks of second iterations past every fact",
+            &checked(6_250),
+            text(1),
+            false,
+        ),
+        (
+            "every iteration of one that never stops",
+            &fanout(12_500, ends("inputs.answer", json!("y"))),
+            text(1),
+            false,
+        ),
+        (
+            "one iteration of one that cannot be read",
+            &fanout(12_500, ends("inputs.answer", json!(0))),
+            text(1),
+            true,
+        ),
+        (
+            "one iteration of one that may stop",
+            &fanout(12_500, ends("iteration.output", json!(0))),
+            text(1),
+            true,
+        ),
+        (
+            "a second iteration of every member but one",
+            &fanout(12_500, ends("item_index", json!(0))),
+            text(1),
+            true,
+        ),
+        ("costly checks", &costly(&code), text(1), false),
+        (
+            "costly checks a cheaper step may spare",
+            &costly(&agent),
             text(1),
             true,
         ),
     ] {
+        let valid = spec.validate();
+        assert!(valid.is_ok(), "{case}: {valid:?}");
         let key = HistoryKey {
             tenant: DataTenantId::new_v7(),
             execution: ExecutionId::new_v7(),

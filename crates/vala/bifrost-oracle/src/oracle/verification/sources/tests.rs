@@ -15,7 +15,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::physical_plan::{ExecutionPlan as _, displayable};
+use datafusion::physical_plan::ExecutionPlan as _;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
 use futures_util::StreamExt as _;
@@ -1040,54 +1040,6 @@ async fn a_discovery_finds_current_versions_across_midnight() {
                ORDER BY lifecycle_version";
     let rows = read(&session, &scoped(), sql).await.expect("reads");
     assert_eq!(rows, [["2"], ["3"]], "each at its greatest version");
-}
-
-/// The bounds of a discovery reach the stored rows for a reader of one
-/// subject as they do for a reader of all: an admission window filters every
-/// scan, and one over completion first names the executions it holds.
-///
-/// # Panics
-/// Panics when a window is evaluated only above the versions of every
-/// execution.
-#[tokio::test]
-async fn a_window_narrows_the_stored_versions_for_every_reader() {
-    let mut store = Store::new();
-    let day = DateTime::from_timestamp(1_700_006_400, 0).expect("a midnight");
-    around_midnight(&mut store, VISIBLE, day, "bound");
-    let session = store.session();
-    for context in [everyone(), scoped()] {
-        for (column, sought) in [("admission_at", false), ("ended_at", true)] {
-            let sql = format!(
-                "SELECT execution_id FROM bifrost.verification.executions \
-                 WHERE {column} >= TIMESTAMP '2023-11-15T00:00:00Z' \
-                   AND {column} < TIMESTAMP '2023-11-16T00:00:00Z'"
-            );
-            let plan = Oracle::plan_logical(&session, &context, &statement(&sql), &[], None)
-                .await
-                .expect("plans");
-            let plan = session
-                .state()
-                .create_physical_plan(&plan)
-                .await
-                .expect("a physical plan");
-            let plan = displayable(plan.as_ref()).indent(false).to_string();
-            let (_, stored) = plan.split_once("PublishedExec").expect("the source");
-            for bound in [" >= ", " < "] {
-                let bound = format!("{column}{bound}");
-                assert!(
-                    stored.lines().any(|line| {
-                        line.contains("FilterExec")
-                            && line
-                                .replace(char::is_numeric, "")
-                                .replace('@', "")
-                                .contains(&bound)
-                    }),
-                    "{bound}: {plan}"
-                );
-            }
-            assert_eq!(stored.contains("join_type=RightSemi"), sought, "{plan}");
-        }
-    }
 }
 
 /// Each source, and each independent table beside them, needs its own table

@@ -580,7 +580,7 @@ async fn discovery_costs_the_same_at_one_and_at_fifty() {
 /// A day long past holds executions too. An admission window opens none of its
 /// files, nor any of the other side of a midnight it stops at. A finish window
 /// opens the day its winners were admitted on, across midnight, and still none
-/// of the day long past.
+/// of the day long past. A scoped reader's windows open no more than anyone's.
 ///
 /// # Panics
 /// Panics when a read opens a file of another day, scans the table without its
@@ -656,21 +656,23 @@ async fn discovery_opens_only_the_days_its_window_needs() {
             ),
             ("facet", facet.sql, facet.params),
         ] {
-            let plan = board.analyzed(&caller, &sql, &params).await;
-            let at = format!("{label} over ({from}, {to}): {plan}");
-            let [scan] = scans(&plan)[..] else {
-                panic!("one scan: {at}");
-            };
-            assert!(scan.contains("predicate: admission_at@"), "{at}");
-            assert_eq!(opened(&plan), files, "{at}");
-            // What is not cut to its page puts one execution's versions
-            // together, once.
-            let whole: Vec<_> = plan
-                .lines()
-                .filter(|line| line.contains("SortExec:") && !line.contains("fetch="))
-                .collect();
-            assert_eq!(whole.len(), 1, "{at}");
-            assert!(whole[0].contains("expr=[execution_id@0 ASC]"), "{at}");
+            for (reads, caller) in [("anyone", &caller), ("a scoped reader", &reader)] {
+                let plan = board.analyzed(caller, &sql, &params).await;
+                let at = format!("{label} over ({from}, {to}) to {reads}: {plan}");
+                let [scan] = scans(&plan)[..] else {
+                    panic!("one scan: {at}");
+                };
+                assert!(scan.contains("predicate: admission_at@"), "{at}");
+                assert_eq!(opened(&plan), files, "{at}");
+                // What is not cut to its page puts one execution's versions
+                // together, once.
+                let whole: Vec<_> = plan
+                    .lines()
+                    .filter(|line| line.contains("SortExec:") && !line.contains("fetch="))
+                    .collect();
+                assert_eq!(whole.len(), 1, "{at}");
+                assert!(whole[0].contains("expr=[execution_id@0 ASC]"), "{at}");
+            }
         }
     }
 
@@ -680,15 +682,17 @@ async fn discovery_opens_only_the_days_its_window_needs() {
         .cte_sql();
     let sql = format!("{finished} SELECT execution_id FROM selected_results");
     let bounds = [0, 1].map(|days| QueryParam::String(day(days).to_rfc3339()));
-    let plan = board.analyzed(&caller, &sql, &bounds).await;
-    assert!(plan.contains("output_rows=6,"), "{plan}");
-    let [sought, versions] = scans(&plan)[..] else {
-        panic!("the finished, then every version of each: {plan}");
-    };
-    assert!(sought.contains("predicate: ended_at@"), "{plan}");
     let near = stored[&-1] + stored[&0];
-    assert!((1..=near).contains(&unpruned(sought)), "{near}: {plan}");
-    assert_eq!(unpruned(versions), near, "{plan}");
+    for caller in [&caller, &reader] {
+        let plan = board.analyzed(caller, &sql, &bounds).await;
+        assert!(plan.contains("output_rows=6,"), "{plan}");
+        let [sought, versions] = scans(&plan)[..] else {
+            panic!("the finished, then every version of each: {plan}");
+        };
+        assert!(sought.contains("predicate: ended_at@"), "{plan}");
+        assert!((1..=near).contains(&unpruned(sought)), "{near}: {plan}");
+        assert_eq!(unpruned(versions), near, "{plan}");
+    }
 
     // Drift reads one execution, then its binding's: neither the day another
     // binding's were admitted on, nor the history of an execution not shown.

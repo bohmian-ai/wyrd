@@ -29,9 +29,8 @@ acceptance remain open.
 
 ## TASK-002
 
-- **Candidate:** `6ea5259a9` (repairs of `f8186e578`, `cf834b099`; base `b0b62121a`, `main` `c16b21986`)
+- **Candidate:** `04a07a7e2` (repairs of `f8186e578`, `cf834b099`, `6ea5259a9`; base `b0b62121a`, `main` `c16b21986`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 3)
-- **Closed findings:** F1, F4, B1 (F2), B3 (F5), B4.
-- **Open findings:**
-  - **B2.1 (B2 / REQ-015):** `READ_MANY` in `crates/wyrd/wyrd-sql/src/queries/verification_target.rs:104-133` omits `OR c.status NOT IN ('active', 'deprecated')` from its readiness `CASE`, accepting `pending`/`failed`/`expired` Verifiers that `wyrd.verifier_readiness` refuses. Add that predicate and extend `targets_read_together_agree_with_each_alone` with `pending`, `failed`, and `expired` Verifiers expecting `verifier_unavailable`.
+- **Verdict:** `PASS` (Round 4)
+- **Closed findings:** F1, F2 (B1), F3 (B2, B2.1), F4, F5 (B3), B4.
+- **Summary:** `submit_history` admission generalized across submissions, schedules, and PR reservations with multi-frame pre-reservation, post-commit/pre-response interruption & midnight retry proof, held-ACK PR refusal/cancellation/supersession races, set-wise `VerificationTargets::read_many` with `wyrd.verifier_readiness` parity, hosted `action_bound`/`check_bound`/`TenantEvidence::consumed_by` first-consumer attribution, Oracle encoded frame splitting with deadline enforcement, and `HeldFrame` pre-allocation/ownership-bound recovery memory verified clean.

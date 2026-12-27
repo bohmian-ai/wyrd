@@ -74,6 +74,12 @@ impl<'a> VerifySearch<'a> {
         Self { state, caller }
     }
 
+    /// Whether the store publishes the lifecycle of every execution, which
+    /// these reads then discover executions through.
+    pub(super) fn lifecycles(&self) -> bool {
+        self.state.postgres.wyrd().selects_progress()
+    }
+
     /// Execute one statement as the verified caller through the shared
     /// [`BoundedQuery`] boundary, refusing more than `max_rows` rows.
     ///
@@ -89,6 +95,7 @@ impl<'a> VerifySearch<'a> {
         let mut caller = self.caller.clone();
         caller.request_id = wyrd_spec::request_id::RequestId::now_v7();
         BoundedQuery::new(self.state.analytics().clone())
+            .discovering(self.lifecycles())
             .run_keyed(
                 caller,
                 statement.sql,
@@ -152,7 +159,8 @@ impl<'a> VerifySearch<'a> {
         request: VerifySearchRequest,
     ) -> Result<VerifySearchResponse, WyrdError> {
         let tenant = self.caller.data_tenant_id.to_string();
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?
+            .over_lifecycles(self.lifecycles());
         let page = VerifyPage::new(&request)?;
         let plan = verify.page(&tenant, &page)?;
 
@@ -209,7 +217,8 @@ impl<'a> VerifySearch<'a> {
         &self,
         request: VerifySummaryRequest,
     ) -> Result<VerifySummaryResponse, WyrdError> {
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?
+            .over_lifecycles(self.lifecycles());
         let bucket = resolve_bucket_interval(request.from, request.to);
         let wants =
             |kind: VerifySeriesKind| request.series.is_empty() || request.series.contains(&kind);
@@ -334,7 +343,8 @@ impl<'a> VerifySearch<'a> {
         &self,
         request: VerifyValuesRequest,
     ) -> Result<VerifyValuesResponse, WyrdError> {
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?
+            .over_lifecycles(self.lifecycles());
         let limit = request.limit.unwrap_or(VERIFY_FACET_DEFAULT);
         let search = request.search.as_deref();
         let tenant = self.caller.data_tenant_id.to_string();
@@ -549,7 +559,11 @@ impl<'a> VerifySearch<'a> {
         query: &ExecutionDriftQuery,
     ) -> Result<ExecutionDriftHistoryResponse, WyrdError> {
         let rows = self
-            .query(VerifySql::drift_current(execution_id), 1, None)
+            .query(
+                VerifySql::drift_current(execution_id, self.lifecycles()),
+                1,
+                None,
+            )
             .await?;
         let own = rows
             .first()
@@ -572,7 +586,12 @@ impl<'a> VerifySearch<'a> {
         let history = match (opt_str(own, "binding_id")?, opt_ts(own, "ended_at")?) {
             (Some(binding_id), Some(ended_at)) => self
                 .query(
-                    VerifySql::drift_predecessors(&binding_id, ended_at, execution_id),
+                    VerifySql::drift_predecessors(
+                        &binding_id,
+                        ended_at,
+                        execution_id,
+                        self.lifecycles(),
+                    ),
                     row_count(DRIFT_HISTORY_LIMIT),
                     Some(DRIFT_HISTORY_LIMIT),
                 )

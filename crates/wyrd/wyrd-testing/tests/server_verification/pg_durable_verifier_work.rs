@@ -71,7 +71,7 @@ use wyrd_testing::server_journeys::{roomy, worker, workspaces};
 use object_storage::{exhaust_object_storage, measure_storage};
 
 mod object_storage;
-mod selected_progress;
+pub(crate) mod selected_progress;
 
 /// One leased execution of a fresh in-process server, written through the
 /// Bifrost execution state its claim holds.

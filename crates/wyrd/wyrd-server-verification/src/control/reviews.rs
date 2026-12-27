@@ -202,11 +202,14 @@ pub fn build_members_sql(
     ))
 }
 
-/// The selected lifecycle state and result of exactly `executions`.
-fn build_executions_sql(executions: &[String]) -> Statement {
+/// The selected lifecycle state and result of exactly `executions`, from the
+/// store's published `lifecycles` when it has them.
+fn build_executions_sql(executions: &[String], lifecycles: bool) -> Statement {
     let mut params = Vec::new();
     let ids = bind_in_list(&mut params, executions);
-    let cte = ExecutionSelection::exact_executions(&ids).cte_sql();
+    let cte = ExecutionSelection::exact_executions(&ids)
+        .over_lifecycles(lifecycles)
+        .cte_sql();
     Statement::new(
         format!(
             "{cte} SELECT execution_id, verifier_card_uid, status, verdict, result_id \
@@ -337,7 +340,11 @@ impl VerifySearch<'_> {
             .map(|member| member.execution_id.to_string())
             .collect();
         let mut recorded = self
-            .query(build_executions_sql(&ids), ids.len(), None)
+            .query(
+                build_executions_sql(&ids, self.lifecycles()),
+                ids.len(),
+                None,
+            )
             .await?
             .iter()
             .map(|row| {

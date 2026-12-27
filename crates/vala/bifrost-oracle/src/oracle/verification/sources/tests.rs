@@ -15,7 +15,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::physical_plan::ExecutionPlan as _;
+use datafusion::physical_plan::{ExecutionPlan as _, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
 use futures_util::StreamExt as _;
@@ -300,6 +300,16 @@ impl Store {
         }
     }
 
+    /// Record `value` in `column` of the version published last.
+    ///
+    /// # Panics
+    /// Panics when nothing was published.
+    fn set(&mut self, column: &'static str, value: ScalarValue) {
+        let row = self.executions.last_mut().expect("a published version");
+        row.retain(|(name, _)| *name != column);
+        row.push((column, value));
+    }
+
     /// Record an execution that ended in `status`, with an error a reader
     /// could recognize, before its input was activated.
     fn refused(&mut self, status: &str) {
@@ -382,14 +392,15 @@ impl Store {
         }
     }
 
-    /// The four sources over the stored rows.
+    /// The four sources, and the lifecycle a discovery reads, over the stored
+    /// rows.
     ///
     /// # Panics
     /// Panics when a source cannot be registered.
     fn session(&self) -> SessionContext {
         let private = self.private();
         let tables = MemorySchemaProvider::new();
-        for name in SOURCES {
+        for name in SOURCES.into_iter().chain(["executions"]) {
             let reference = TableRef::new(BifrostNamespace::Verification, name);
             let source = PublishedSource::of(&reference).expect("a public source");
             let published = private.publish(source, schema(name));
@@ -899,13 +910,195 @@ async fn hidden_rows_reach_no_expression_join_count_or_page() {
     }
 }
 
-/// Each source, and each independent table beside them, needs its own table
-/// grant where the sources are answered from the private tables, which are
-/// never what a caller is asked to hold.
+/// Everything published of `subject` around the midnight that starts
+/// `day`, in the order a slow writer stores it: newest version first, each
+/// admission after its end, and one of them twice.
+///
+/// Returns the execution admitted a second before midnight that ended a second
+/// after it, then the one admitted at midnight that still runs. Beside them
+/// lie an execution without an input and one with two contradicting ends, the
+/// first of them before midnight; the ID of that end comes last.
+fn around_midnight(
+    store: &mut Store,
+    subject: &'static str,
+    day: DateTime<Utc>,
+    binding: &str,
+) -> (ExecutionId, ExecutionId, VerificationResultId) {
+    let (before, after) = (day - TimeDelta::seconds(1), day + TimeDelta::seconds(1));
+    let admitted = |store: &Store, at| {
+        let mut run = store.run(subject, "submitted");
+        run.key.admission_at = at;
+        run
+    };
+
+    let crossing = admitted(store, before);
+    let input = store.input(crossing, "crossing");
+    let (outcome, result) = store.outcome(&input, "crossing");
+    store.keep(&[&outcome, &input]);
+    for _ in 0..2 {
+        store.end(crossing, 3, &input, outcome.pointer(), Some(result));
+        store.set("ended_at", instant(after));
+        store.set("binding_id", text(binding));
+    }
+    for (version, status) in [(1, "pending"), (2, "running")] {
+        store.version(crossing, version, status, Some(&input));
+        store.set("binding_id", text(binding));
+    }
+
+    let running = admitted(store, day);
+    let input = store.input(running, "running");
+    store.keep(&[&input]);
+    for (version, status) in [(2, "running"), (1, "pending")] {
+        store.version(running, version, status, Some(&input));
+        store.set("binding_id", text(binding));
+    }
+
+    let unactivated = admitted(store, day);
+    store.version(unactivated, 1, "pending", None);
+    store.set("binding_id", text(binding));
+
+    let torn = admitted(store, before);
+    let input = store.input(torn, "torn");
+    let (outcome, first) = store.outcome(&input, "torn");
+    let (_, second) = store.outcome(&input, "torn");
+    for (result, at) in [(first, before), (second, after)] {
+        store.end(torn, 2, &input, outcome.pointer(), Some(result));
+        store.set("ended_at", instant(at));
+        store.set("binding_id", text(binding));
+    }
+    (crossing.key.execution, running.key.execution, first)
+}
+
+/// A discovery sees each execution once, at its greatest version, whatever
+/// order its versions were stored in and whichever side of midnight it was
+/// admitted or ended on. A window over completion keeps one admitted the day
+/// before, and no filter shows a scoped reader another subject or anyone one
+/// of two contradicting ends.
 ///
 /// # Panics
-/// Panics when a grant admits another table, alone or joined, or execution
-/// read admits one.
+/// Panics when a read repeats, loses or misorders an execution, or shows an
+/// earlier version, a contradiction or a hidden subject.
+#[tokio::test]
+async fn a_discovery_finds_current_versions_across_midnight() {
+    let day = DateTime::from_timestamp(1_700_006_400, 0).expect("a midnight");
+    let mut store = Store::new();
+    let (crossing, running, torn) = around_midnight(&mut store, VISIBLE, day, "bound");
+    let hidden = around_midnight(&mut store, "hidden", day, "bound");
+    let session = store.session();
+
+    let at = |at: DateTime<Utc>| format!("TIMESTAMP '{}'", at.to_rfc3339());
+    let (yesterday, today) = (day - TimeDelta::days(1), day);
+    let tomorrow = day + TimeDelta::days(1);
+    let between =
+        |column: &str, from, to| format!("{column} >= {} AND {column} < {}", at(from), at(to));
+    let all: &[(ExecutionId, &str)] = &[(running, "running"), (crossing, "completed")];
+    let (late, early) = all.split_at(1);
+    for (table, condition, expected) in [
+        ("executions", "true".to_owned(), all),
+        (
+            "executions",
+            between("admission_at", yesterday, tomorrow),
+            all,
+        ),
+        ("executions", between("admission_at", today, tomorrow), late),
+        (
+            "executions",
+            between("admission_at", yesterday, today),
+            early,
+        ),
+        ("executions", between("ended_at", today, tomorrow), early),
+        ("executions", between("ended_at", yesterday, today), &[]),
+        ("executions", "binding_id = 'bound'".to_owned(), all),
+        ("executions", "binding_id = 'other'".to_owned(), &[]),
+        ("executions", format!("result_id = '{torn}'"), &[]),
+        ("executions", format!("execution_id = '{running}'"), late),
+        ("results", between("ended_at", today, tomorrow), early),
+        ("results", between("ended_at", yesterday, today), &[]),
+    ] {
+        let (status, order) = match table {
+            "results" => ("execution_status", "ended_at"),
+            _ => ("status", "admission_at"),
+        };
+        let sql = format!(
+            "SELECT execution_id, {status} FROM bifrost.verification.{table} \
+             WHERE {condition} ORDER BY {order} DESC, execution_id"
+        );
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(execution, status)| vec![execution.to_string(), (*status).to_owned()])
+            .collect();
+        let rows = read(&session, &scoped(), &sql).await.expect("reads");
+        assert_eq!(rows, expected, "{sql}");
+
+        let mut rows = read(&session, &everyone(), &sql).await.expect("reads");
+        let others = [hidden.0, hidden.1].map(|execution| execution.to_string());
+        rows.retain(|row| !others.contains(&row[0]));
+        assert_eq!(rows, expected, "everyone: {sql}");
+    }
+
+    let sql = "SELECT lifecycle_version FROM bifrost.verification.executions \
+               ORDER BY lifecycle_version";
+    let rows = read(&session, &scoped(), sql).await.expect("reads");
+    assert_eq!(rows, [["2"], ["3"]], "each at its greatest version");
+}
+
+/// The bounds of a discovery reach the stored rows for a reader of one
+/// subject as they do for a reader of all: an admission window filters every
+/// scan, and one over completion first names the executions it holds.
+///
+/// # Panics
+/// Panics when a window is evaluated only above the versions of every
+/// execution.
+#[tokio::test]
+async fn a_window_narrows_the_stored_versions_for_every_reader() {
+    let mut store = Store::new();
+    let day = DateTime::from_timestamp(1_700_006_400, 0).expect("a midnight");
+    around_midnight(&mut store, VISIBLE, day, "bound");
+    let session = store.session();
+    for context in [everyone(), scoped()] {
+        for (column, sought) in [("admission_at", false), ("ended_at", true)] {
+            let sql = format!(
+                "SELECT execution_id FROM bifrost.verification.executions \
+                 WHERE {column} >= TIMESTAMP '2023-11-15T00:00:00Z' \
+                   AND {column} < TIMESTAMP '2023-11-16T00:00:00Z'"
+            );
+            let plan = Oracle::plan_logical(&session, &context, &statement(&sql), &[], None)
+                .await
+                .expect("plans");
+            let plan = session
+                .state()
+                .create_physical_plan(&plan)
+                .await
+                .expect("a physical plan");
+            let plan = displayable(plan.as_ref()).indent(false).to_string();
+            let (_, stored) = plan.split_once("PublishedExec").expect("the source");
+            for bound in [" >= ", " < "] {
+                let bound = format!("{column}{bound}");
+                assert!(
+                    stored.lines().any(|line| {
+                        line.contains("FilterExec")
+                            && line
+                                .replace(char::is_numeric, "")
+                                .replace('@', "")
+                                .contains(&bound)
+                    }),
+                    "{bound}: {plan}"
+                );
+            }
+            assert_eq!(stored.contains("join_type=RightSemi"), sought, "{plan}");
+        }
+    }
+}
+
+/// Each source, and each independent table beside them, needs its own table
+/// grant where the sources are answered from the private tables, which are
+/// never what a caller is asked to hold. A statement Wyrd wrote to discover
+/// executions needs execution read alone, and that it does need.
+///
+/// # Panics
+/// Panics when a grant admits another table, alone or joined, execution read
+/// admits one, or a discovery is refused with execution read or admitted
+/// without it.
 #[test]
 fn each_source_needs_its_own_table_grant() {
     let tenant = DataTenantId::new_v7();
@@ -955,6 +1148,11 @@ fn each_source_needs_its_own_table_grant() {
         };
         let reader = context(std::slice::from_ref(&parent));
         assert!(refused(&reader, &[granted]), "{} alone", binding.table_ref);
+        let discovery = reader.clone().discovering(true);
+        authorize_resolved_tables(&discovery, &resolve(&[granted]), true)
+            .unwrap_or_else(|error| panic!("discovery of {}: {error}", binding.table_ref));
+        let stranger = context(&[]).discovering(true);
+        assert!(refused(&stranger, &[granted]), "{}", binding.table_ref);
         for other in tables.iter().filter(|other| *other != granted) {
             let name = &other.0.table_ref;
             assert!(

@@ -73,13 +73,16 @@ use wyrd_sql::queries::verifier_executions::{
 use wyrd_sql::row_types::cards::CardStatus;
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
-/// A script whose next `runs` executions each return a failed outcome whose
-/// one drift requirement scored `latency` as drifted.
+mod lifecycle;
+
+pub use lifecycle::{LOSING_SCORE, PublishedLifecycle};
+
+/// An outcome of `verdict` whose one `drift` requirement scored the `latency`
+/// feature `score` against a threshold of one.
 ///
 /// # Panics
 /// Panics when a static feature name, task id, or check is invalid.
-#[must_use]
-pub fn failing_script(runs: usize) -> EngineScript {
+fn drift_outcome(verdict: VerificationVerdict, score: f64) -> ExecutedOutcome {
     let feature = FeatureName::new("latency").expect("feature name");
     let report = DriftReport {
         method: DriftMethod::Custom,
@@ -87,7 +90,7 @@ pub fn failing_script(runs: usize) -> EngineScript {
             feature.clone(),
             FeatureDriftReport {
                 feature,
-                score: Some(3.0),
+                score: Some(score),
                 threshold: Some(1.0),
                 verdict: DriftVerdict::Drift,
                 evidence: None,
@@ -97,8 +100,8 @@ pub fn failing_script(runs: usize) -> EngineScript {
         .collect(),
         verdict: DriftVerdict::Drift,
     };
-    let outcome = ExecutedOutcome {
-        verdict: VerificationVerdict::Failed,
+    ExecutedOutcome {
+        verdict,
         requirements: vec![ExecutedRequirement {
             result: RequirementResult {
                 id: TaskId::new("drift").expect("task id"),
@@ -125,7 +128,14 @@ pub fn failing_script(runs: usize) -> EngineScript {
         }],
         steps: Vec::new(),
         evidence: BTreeMap::new(),
-    };
+    }
+}
+
+/// A script whose next `runs` executions each return a failed outcome whose
+/// one drift requirement scored `latency` as drifted.
+#[must_use]
+pub fn failing_script(runs: usize) -> EngineScript {
+    let outcome = drift_outcome(VerificationVerdict::Failed, 3.0);
     let script = EngineScript::default();
     for _ in 0..runs {
         script.push(EngineOutcome::Completed(outcome.clone().into()));

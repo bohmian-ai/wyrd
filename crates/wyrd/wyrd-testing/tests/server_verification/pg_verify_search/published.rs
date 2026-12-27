@@ -1,0 +1,715 @@
+//! Verify and Drift discovery over the published lifecycles of an isolated
+//! store: exact windows across UTC midnight, bounded cost, and plans that open
+//! only the admission days a window needs.
+
+use axum::http::Method;
+use wyrd_server_analytics::query::executions::ExecutionSelection;
+use wyrd_server_verification::control::sql::VerifyPage;
+use wyrd_testing::verification::{LOSING_SCORE, PublishedLifecycle};
+
+use super::*;
+use crate::pg_durable_verifier_work::selected_progress::reads::opened;
+use crate::pg_verification_routes::{as_user, bind_at, user};
+
+/// The verdict and score of an execution that ended, after how long.
+type Ended = (Duration, VerificationVerdict, f64);
+
+/// An isolated store and the Cards whose executions a test publishes.
+struct Board {
+    /// The server, whose database selects progress.
+    server: WyrdTestServer,
+    /// The tenant's seeded state.
+    fixture: VerificationFixture,
+    /// The Service most executions verify.
+    card: CardUid,
+    /// The Verifier judging them.
+    verifier: CardUid,
+    /// The binding they were all activated by.
+    binding: BindingId,
+    /// A caller who may read every execution.
+    admin: String,
+    /// The start of the UTC day two days ago, so whatever a test places around
+    /// it has already happened.
+    midnight: DateTime<Utc>,
+}
+
+impl Board {
+    /// Start an empty one.
+    ///
+    /// # Panics
+    /// Panics when the server or a fixture does not start.
+    async fn start() -> Self {
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_selected_progress_for_test()
+                .start_bound(),
+        )
+        .await
+        .expect("bound test server starts");
+        assert!(server.state().postgres.wyrd().selects_progress());
+        for table in ["execution_history", "executions"] {
+            server
+                .ensure_builtin_table_for_test(server.data_tenant_id(), "verification", table)
+                .await
+                .expect("the isolated table exists");
+        }
+        let admin = jwt_for(&server, "published-admin", &["admin"]).await;
+        let fixture = VerificationFixture::provision(server.state(), server.data_tenant_id())
+            .await
+            .expect("fixture provisions");
+        let (card, _) = fixture.service("published-svc").await.expect("service");
+        let verifier = fixture
+            .drift_verifier("published-verifier")
+            .await
+            .expect("verifier");
+        let today = Utc::now().date_naive().and_time(chrono::NaiveTime::MIN);
+        Self {
+            server,
+            fixture,
+            card,
+            verifier,
+            binding: BindingId::new_v7(),
+            admin,
+            midnight: today.and_utc() - Duration::days(2),
+        }
+    }
+
+    /// One execution about `card`, admitted `after` midnight, which `ended` or
+    /// still runs.
+    fn execution<'a>(
+        &'a self,
+        card: &'a CardUid,
+        after: Duration,
+        ended: Option<Ended>,
+    ) -> PublishedLifecycle<'a> {
+        let admission_at = self.midnight + after;
+        PublishedLifecycle::new(
+            &self.fixture,
+            (card, &self.verifier),
+            Some(self.binding),
+            admission_at,
+            ended.map(|(took, verdict, score)| (admission_at + took, verdict, score)),
+        )
+    }
+
+    /// The JSON answer to one request that must succeed, as `jwt`.
+    ///
+    /// # Panics
+    /// Panics when it is refused.
+    async fn read(&self, jwt: &str, path: &str, body: Option<Value>) -> Value {
+        let method = body.as_ref().map_or(Method::GET, |_| Method::POST);
+        let (status, answer) = send(&self.server, jwt, method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        answer
+    }
+
+    /// The body of a read over `[from, to)`, in days from midnight, with the
+    /// fields of `extra`.
+    ///
+    /// # Panics
+    /// Panics when `extra` is not an object.
+    fn window(&self, (from, to): (i64, i64), extra: &Value) -> Value {
+        let day = |days| self.midnight + Duration::days(days);
+        let mut body = json!({"from": day(from), "to": day(to)});
+        let fields = extra.as_object().expect("extra fields").clone();
+        body.as_object_mut().expect("a body").extend(fields);
+        body
+    }
+
+    /// The first answer `path` gives with every table cut in memory, what
+    /// PostgreSQL that cost, and its Bifrost statements. A publication is
+    /// announced after its flush returns and drops the cut, so the reads
+    /// before may look one up.
+    ///
+    /// # Panics
+    /// Panics when a read is refused or the cuts never warm.
+    async fn measured(
+        &self,
+        capture: &StatementCapture,
+        path: &str,
+        body: Option<Value>,
+    ) -> (Value, Spend, usize) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let _ = (capture.take(), capture.take_submissions());
+            let answer = self.read(&self.admin, path, body.clone()).await;
+            let spend = Spend::of(&capture.take());
+            if spend.catalog == 0 {
+                return (answer, spend, capture.take_submissions());
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the cuts never warmed: {spend:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The operators and metrics of `sql`, run to its end as Wyrd's own
+    /// discovery read.
+    ///
+    /// # Panics
+    /// Panics when it does not run or returns no plan.
+    async fn analyzed(&self, caller: &Caller, sql: &str, params: &[QueryParam]) -> String {
+        let mut caller = caller.clone();
+        caller.request_id = RequestId::now_v7();
+        let rows = BoundedQuery::new(self.server.state().analytics().clone())
+            .discovering(true)
+            .run_keyed(
+                caller,
+                format!("EXPLAIN ANALYZE {sql}"),
+                params.to_vec(),
+                16,
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the read runs: {error:?}\n{sql}"));
+        let plan = rows.iter().filter_map(|row| row.get("plan"));
+        let plan: Vec<_> = plan.filter_map(Value::as_str).collect();
+        assert!(!plan.is_empty(), "a plan is returned: {rows:?}");
+        plan.join("\n")
+    }
+
+    /// How many published lifecycle files hold admissions of the day `days`
+    /// from midnight, and how many rows all of them hold.
+    ///
+    /// # Panics
+    /// Panics when the published files cannot be read.
+    async fn stored(&self, days: i64) -> (usize, u64) {
+        let files = self
+            .server
+            .published_hot_files_for_test(
+                self.server.data_tenant_id(),
+                "bifrost.verification",
+                "executions",
+            )
+            .await
+            .expect("published files read");
+        let day = (self.midnight + Duration::days(days))
+            .format("/partition_start=%Y-%m-%dT")
+            .to_string();
+        (
+            files
+                .iter()
+                .filter(|file| file.object_key.contains(&day))
+                .count(),
+            files.iter().map(|file| file.row_count).sum(),
+        )
+    }
+}
+
+/// The execution of every row under `list` in `answer`, in order.
+///
+/// # Panics
+/// Panics when a row names none.
+fn listed(answer: &Value, list: &str) -> Vec<String> {
+    let rows = answer[list].as_array().expect("a list of rows");
+    rows.iter()
+        .map(|row| row["execution_id"].as_str().expect("an ID").to_owned())
+        .collect()
+}
+
+/// The scans of stored files in `plan`, in order.
+fn scans(plan: &str) -> Vec<&str> {
+    plan.lines()
+        .filter(|line| line.contains("DataSourceExec"))
+        .collect()
+}
+
+/// How many files the scan on this line of a plan could not rule out by the
+/// statistics the catalog holds, and so read.
+///
+/// # Panics
+/// Panics when the line does not report it.
+fn unpruned(scan: &str) -> usize {
+    let pruned = "files_ranges_pruned_statistics=";
+    let report = scan.split_once(pruned).expect("a pruning report").1;
+    let matched = report.split(" matched").next().expect("a count");
+    let count = matched.rsplit(' ').next().expect("a count");
+    count.parse().expect("a number of files")
+}
+
+/// The identities of `executions`, in the order given.
+fn ids(executions: &[&PublishedLifecycle<'_>]) -> Vec<String> {
+    let ids = executions.iter();
+    ids.map(|published| published.execution().to_string())
+        .collect()
+}
+
+/// Every Verify and Drift read holds exactly the executions its window and
+/// caller cover, once each and in order, however their versions arrive.
+///
+/// Executions lie on both sides of a UTC midnight: one admitted before it and
+/// ended after it, one admitted before the next and ended after that, two
+/// inside the day, one of them another Service's, and one still running. The
+/// newest version of each arrives first, then repeats and stale ones, and the
+/// answers must be the same after both. The private table then holds more than
+/// one row for each, and every ended execution has a losing outcome.
+///
+/// # Panics
+/// Panics when a read misses or repeats an execution, orders it elsewhere,
+/// shows a stale version or a loser, or shows a caller another Service's.
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_hold_each_execution_once_across_midnight() {
+    use VerificationVerdict::{Failed, Inconclusive, Passed};
+
+    let board = Board::start().await;
+    let (other, _) = board.fixture.service("other-svc").await.expect("service");
+    let day = Duration::days(1);
+    let second = Duration::seconds(1);
+    let crossing = board.execution(&board.card, -second, Some((second * 2, Failed, 1.0)));
+    let inside = board.execution(&board.card, day / 3, Some((second, Passed, 2.0)));
+    let foreign = board.execution(&other, day / 2, Some((second, Passed, 3.0)));
+    let running = board.execution(&board.card, day / 3 * 2, None);
+    let tail = board.execution(
+        &board.card,
+        day - second,
+        Some((second * 2, Inconclusive, 4.0)),
+    );
+    let all = [&tail, &running, &foreign, &inside, &crossing];
+
+    let (reader_id, reader) = user(&board.server, "published-reader", &[]).await;
+    let account = as_user(reader_id, &reader);
+    bind_at(&board.server, &account, "viewer", &board.card).await;
+
+    let (ended, unended) = (PublishedLifecycle::ENDED, PublishedLifecycle::RUNNING);
+    for execution in all {
+        execution.store_history().await;
+        let newest = if execution.execution() == running.execution() {
+            unended
+        } else {
+            ended
+        };
+        execution.publish(newest);
+    }
+    board.server.flush_bifrost().await.expect("Scribe flushes");
+
+    for arrived in ["newest", "stale and repeated"] {
+        if arrived == "stale and repeated" {
+            for version in [1, unended] {
+                for execution in all.iter().rev() {
+                    execution.publish(version);
+                }
+                board.server.flush_bifrost().await.expect("Scribe flushes");
+            }
+            for execution in [&crossing, &inside, &foreign, &tail] {
+                execution.publish(ended);
+            }
+            board.server.flush_bifrost().await.expect("Scribe flushes");
+            assert_eq!(board.stored(0).await.1, 19, "every version is stored");
+        }
+
+        for (jwt, window, expected) in [
+            (
+                &board.admin,
+                (0, 1),
+                vec![&tail, &running, &foreign, &inside],
+            ),
+            (&board.admin, (-1, 0), vec![&crossing]),
+            (&board.admin, (-1, 1), all.to_vec()),
+            (&board.admin, (1, 2), vec![]),
+            (&reader, (-1, 1), vec![&tail, &running, &inside, &crossing]),
+        ] {
+            let at = format!("{arrived} over {window:?}");
+            let search = "/verification/search";
+            let page = board
+                .read(jwt, search, Some(board.window(window, &json!({}))))
+                .await;
+            assert_eq!(listed(&page, "items"), ids(&expected), "{at}: {page}");
+
+            // Paged by two, the same rows in the same order.
+            let (mut paged, mut cursor) = (Vec::new(), Value::Null);
+            for _ in 0..=expected.len() / 2 {
+                let request = board.window(window, &json!({"limit": 2, "cursor": cursor}));
+                let page = board.read(jwt, search, Some(request)).await;
+                paged.extend(listed(&page, "items"));
+                cursor = page["next_cursor"].clone();
+                if cursor.is_null() {
+                    break;
+                }
+            }
+            assert_eq!((paged, cursor), (ids(&expected), Value::Null), "{at}");
+
+            let summary = board
+                .read(
+                    jwt,
+                    "/verification/summary",
+                    Some(board.window(window, &json!({}))),
+                )
+                .await;
+            assert_eq!(
+                summary["total_executions"],
+                expected.len(),
+                "{at}: {summary}"
+            );
+            let bucketed: u64 = summary["buckets"]
+                .as_array()
+                .expect("buckets")
+                .iter()
+                .filter_map(|bucket| bucket["total"].as_u64())
+                .sum();
+            assert_eq!(bucketed, expected.len() as u64, "{at}: {summary}");
+        }
+
+        let grouped = board
+            .read(
+                &board.admin,
+                "/verification/search",
+                Some(board.window((-1, 1), &json!({"group_by": "subject_name"}))),
+            )
+            .await;
+        assert_eq!(
+            listed(&grouped, "items"),
+            ids(&[&foreign, &tail, &running, &inside, &crossing]),
+            "{arrived}: {grouped}"
+        );
+        let by_end = json!({"sort": "ended_at", "direction": "asc"});
+        let by_end = board
+            .read(
+                &board.admin,
+                "/verification/search",
+                Some(board.window((-1, 1), &by_end)),
+            )
+            .await;
+        assert_eq!(
+            listed(&by_end, "items"),
+            ids(&[&crossing, &inside, &foreign, &tail, &running]),
+            "{arrived}: {by_end}"
+        );
+        let shown = &by_end["items"];
+        assert_eq!(
+            [
+                &shown[0]["verdict"],
+                &shown[3]["verdict"],
+                &shown[4]["verdict"]
+            ],
+            [&json!("failed"), &json!("inconclusive"), &Value::Null],
+            "{arrived}: {by_end}"
+        );
+        assert_eq!(shown[4]["status"], "running", "{arrived}: {by_end}");
+
+        let facets = json!({"fields": ["status", "verdict"]});
+        let facets = board
+            .read(
+                &board.admin,
+                "/verification/values",
+                Some(board.window((-1, 1), &facets)),
+            )
+            .await;
+        let counts = |facet: usize| -> BTreeMap<String, u64> {
+            let values = facets["facets"][facet]["values"].as_array();
+            let values = values.expect("facet values").iter();
+            let count = |value: &Value| value["count"].as_u64().expect("a count");
+            values
+                .map(|value| {
+                    (
+                        value["value"].as_str().unwrap_or_default().to_owned(),
+                        count(value),
+                    )
+                })
+                .collect()
+        };
+        let expected = |values: &[(&str, u64)]| -> BTreeMap<String, u64> {
+            values
+                .iter()
+                .map(|(value, count)| ((*value).to_owned(), *count))
+                .collect()
+        };
+        assert_eq!(
+            counts(0),
+            expected(&[("completed", 4), ("running", 1)]),
+            "{facets}"
+        );
+        assert_eq!(
+            counts(1),
+            expected(&[
+                ("passed", 2),
+                ("failed", 1),
+                ("inconclusive", 1),
+                ("__null__", 1)
+            ]),
+            "{facets}"
+        );
+
+        // The tail's predecessors end before it: the one admitted the day
+        // before its history began first, and nothing that lost.
+        let drift = format!(
+            "/verification/executions/{}/drift?requirement=drift",
+            tail.execution()
+        );
+        for (jwt, before, scores) in [
+            (
+                &board.admin,
+                vec![&crossing, &inside, &foreign],
+                vec![1.0, 2.0, 3.0],
+            ),
+            (&reader, vec![&crossing, &inside], vec![1.0, 2.0]),
+        ] {
+            let history = board.read(jwt, &drift, None).await;
+            assert_eq!(
+                listed(&history, "history"),
+                ids(&before),
+                "{arrived}: {history}"
+            );
+            let points = history["history"].as_array().expect("points").iter();
+            let scored: Vec<_> = points
+                .map(|point| point["scores"]["latency"].as_f64().expect("a score"))
+                .collect();
+            assert!(!scored.contains(&LOSING_SCORE), "{arrived}: {history}");
+            assert_eq!(scored, scores, "{arrived}: {history}");
+        }
+    }
+    board.server.shutdown().await.expect("the server stops");
+}
+
+/// What Verify and Drift spend does not grow with the executions a window
+/// holds: with one, and with fifty on both sides of a midnight, opening with
+/// both facets takes three requests and five Bifrost statements, two and three
+/// without, each later page, order, grouping or facet one statement, and a
+/// Drift read one for the execution and one for its predecessors. PostgreSQL is
+/// asked only for one batch of Card labels.
+///
+/// # Panics
+/// Panics when a read costs anything else at either size, does not answer for
+/// every execution, or the capture misses a known catalog lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_costs_the_same_at_one_and_at_fifty() {
+    let capture = StatementCapture::installed(HANDLERS);
+    let board = Board::start().await;
+    let nothing = Spend::default();
+    // One lookup, and what ends the tenant-bound transaction it ran in.
+    let labels = Spend {
+        framing: 1,
+        metadata: 1,
+        ..Spend::default()
+    };
+    // Grouping by pull request reads a table nothing has read yet, so its
+    // catalog lookup must show, or an empty log below would prove nothing.
+    let cold = board.window((-1, 1), &json!({"group_by": "pull_request"}));
+    let _ = capture.take();
+    board
+        .read(&board.admin, "/verification/search", Some(cold))
+        .await;
+    assert!(
+        Spend::of(&capture.take()).catalog > 0,
+        "the capture sees lookups"
+    );
+
+    let mut last = None;
+    for size in [1_usize, 50] {
+        let first = usize::from(last.is_some());
+        for index in first..size {
+            let minutes = i64::try_from(index).expect("a small index") - 25;
+            let ended = (Duration::seconds(30), VerificationVerdict::Passed, 1.0);
+            let execution = board.execution(&board.card, Duration::minutes(minutes), Some(ended));
+            execution.store_history().await;
+            execution.publish(PublishedLifecycle::ENDED);
+            execution.publish(PublishedLifecycle::RUNNING);
+            last = Some(execution.execution());
+        }
+        board.server.flush_bifrost().await.expect("Scribe flushes");
+        let last = last.expect("an execution was published");
+        let body = |extra: Value| Some(board.window((-1, 1), &extra));
+        let limit = if size == 1 { 1 } else { 20 };
+
+        let mut open = Vec::new();
+        for (path, extra) in [
+            ("search", json!({"include_labels": true})),
+            ("summary", json!({})),
+            ("values", json!({"fields": ["status", "verdict"]})),
+        ] {
+            let path = format!("/verification/{path}");
+            let (answer, spend, statements) = board.measured(capture, &path, body(extra)).await;
+            match path.rsplit('/').next() {
+                Some("search") => {
+                    assert_eq!(listed(&answer, "items").len(), size, "{answer}");
+                    assert_eq!(answer["items"][0]["verifier_name"], "published-verifier");
+                    assert_eq!(spend, labels, "at {size}");
+                }
+                Some("summary") => {
+                    assert_eq!(answer["total_executions"], size, "{answer}");
+                    assert_eq!(spend, labels, "at {size}");
+                }
+                _ => {
+                    let counted = &answer["facets"][1]["values"][0]["count"];
+                    assert_eq!(counted, size, "{answer}");
+                    assert_eq!(spend, nothing, "at {size}");
+                }
+            }
+            open.push(statements);
+        }
+        assert_eq!(open, [1, 2, 2], "both facets open at {size}");
+
+        let search = "/verification/search";
+        let page = json!({"limit": limit});
+        let (page, _, _) = board.measured(capture, search, body(page)).await;
+        assert_eq!(page["next_cursor"].is_null(), size == 1, "{page}");
+        for (path, extra) in [
+            (
+                search,
+                json!({"limit": limit, "cursor": page["next_cursor"]}),
+            ),
+            (
+                search,
+                json!({"sort": "ended_at", "direction": "asc", "limit": 50}),
+            ),
+            (search, json!({"group_by": "subject_name", "limit": 50})),
+            ("/verification/values", json!({"fields": ["service_name"]})),
+        ] {
+            let (answer, spend, statements) = board.measured(capture, path, body(extra)).await;
+            assert_eq!(
+                (spend, statements),
+                (Spend::default(), 1),
+                "at {size}: {answer}"
+            );
+        }
+
+        let drift = format!("/verification/executions/{last}/drift?requirement=drift");
+        let (history, spend, statements) = board.measured(capture, &drift, None).await;
+        let points = listed(&history, "history").len();
+        assert_eq!(points, (size - 1).min(30), "{history}");
+        assert_eq!((spend, statements), (Spend::default(), 2), "at {size}");
+    }
+    board.server.shutdown().await.expect("the server stops");
+}
+
+/// Each discovery statement takes one bounded scan of the private table per
+/// question, and opens files of the admission days its window needs alone.
+///
+/// A day long past holds executions too. An admission window opens none of its
+/// files, nor any of the other side of a midnight it stops at. A finish window
+/// opens the day its winners were admitted on, across midnight, and still none
+/// of the day long past.
+///
+/// # Panics
+/// Panics when a read opens a file of another day, scans the table without its
+/// bound, or sorts more than its page.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_opens_only_the_days_its_window_needs() {
+    let board = Board::start().await;
+    let ended = |seconds| {
+        let took = Duration::seconds(seconds);
+        Some((took, VerificationVerdict::Passed, 1.0))
+    };
+    // One file for each admission and version round, on three days.
+    let long_past = Duration::days(-9);
+    let elsewhere = BindingId::new_v7();
+    let mut executions = Vec::new();
+    for round in 0..3_i32 {
+        let apart = Duration::minutes(1) * round;
+        for (day, took) in [
+            (long_past, 30),
+            (Duration::minutes(-5), 600),
+            (Duration::hours(6), 30),
+        ] {
+            let mut execution = board.execution(&board.card, day + apart, ended(took));
+            if day == long_past {
+                execution.binding = Some(elsewhere);
+            }
+            execution.store_history().await;
+            executions.push(execution);
+        }
+    }
+    for version in [PublishedLifecycle::ENDED, PublishedLifecycle::RUNNING] {
+        for execution in &executions {
+            execution.publish(version);
+        }
+        board.server.flush_bifrost().await.expect("Scribe flushes");
+    }
+    let mut stored = BTreeMap::new();
+    for day in [-9, -1, 0] {
+        stored.insert(day, board.stored(day).await.0);
+    }
+    assert!(stored.values().all(|files| *files > 0), "{stored:?}");
+
+    let caller = resolve_caller_from_jwt(&board.server, &board.admin).await;
+    let (reader_id, reader) = user(&board.server, "published-reader", &[]).await;
+    let account = as_user(reader_id, &reader);
+    bind_at(&board.server, &account, "viewer", &board.card).await;
+    let reader = resolve_caller_from_jwt(&board.server, &reader).await;
+    let tenant = caller.data_tenant_id.to_string();
+    let day = |days| board.midnight + Duration::days(days);
+    for (from, to, files) in [
+        (-1, 0, stored[&-1]),
+        (0, 1, stored[&0]),
+        (-1, 1, stored[&-1] + stored[&0]),
+    ] {
+        let verify = VerifySql::new(day(from), day(to), &VerifyFilter::default())
+            .expect("a population")
+            .over_lifecycles(true);
+        let request: VerifySearchRequest =
+            serde_json::from_value(board.window((from, to), &json!({"limit": 50})))
+                .expect("a request");
+        let page = VerifyPage::new(&request).expect("a page");
+        let page = verify.page(&tenant, &page).expect("a statement");
+        let facet = verify
+            .facet(VerifyFacetField::Verdict, None, 10, None)
+            .expect("a facet");
+        for (label, sql, params) in [
+            ("page", page.sql, page.params),
+            ("timeline", verify.timeline().sql, verify.timeline().params),
+            (
+                "verifiers",
+                verify.top_verifiers().sql,
+                verify.top_verifiers().params,
+            ),
+            ("facet", facet.sql, facet.params),
+        ] {
+            let plan = board.analyzed(&caller, &sql, &params).await;
+            let at = format!("{label} over ({from}, {to}): {plan}");
+            let [scan] = scans(&plan)[..] else {
+                panic!("one scan: {at}");
+            };
+            assert!(scan.contains("predicate: admission_at@"), "{at}");
+            assert_eq!(opened(&plan), files, "{at}");
+            // What is not cut to its page puts one execution's versions
+            // together, once.
+            let whole: Vec<_> = plan
+                .lines()
+                .filter(|line| line.contains("SortExec:") && !line.contains("fetch="))
+                .collect();
+            assert_eq!(whole.len(), 1, "{at}");
+            assert!(whole[0].contains("expr=[execution_id@0 ASC]"), "{at}");
+        }
+    }
+
+    // Three of the six that finished on the day were admitted before it.
+    let finished = ExecutionSelection::completed_range("$1", "$2")
+        .over_lifecycles(true)
+        .cte_sql();
+    let sql = format!("{finished} SELECT execution_id FROM selected_results");
+    let bounds = [0, 1].map(|days| QueryParam::String(day(days).to_rfc3339()));
+    let plan = board.analyzed(&caller, &sql, &bounds).await;
+    assert!(plan.contains("output_rows=6,"), "{plan}");
+    let [sought, versions] = scans(&plan)[..] else {
+        panic!("the finished, then every version of each: {plan}");
+    };
+    assert!(sought.contains("predicate: ended_at@"), "{plan}");
+    let near = stored[&-1] + stored[&0];
+    assert!((1..=near).contains(&unpruned(sought)), "{near}: {plan}");
+    assert_eq!(unpruned(versions), near, "{plan}");
+
+    // Drift reads one execution, then its binding's: neither the day another
+    // binding's were admitted on, nor the history of an execution not shown.
+    let last = executions.last().expect("the last execution").execution();
+    let current = VerifySql::drift_current(last, true);
+    let before = VerifySql::drift_predecessors(&board.binding.to_string(), day(1), last, true);
+    for (label, caller, statement, files) in [
+        ("current", &caller, &current, stored[&0]),
+        ("current to a scoped reader", &reader, &current, stored[&0]),
+        ("before", &caller, &before, near),
+    ] {
+        let plan = board
+            .analyzed(caller, &statement.sql, &statement.params)
+            .await;
+        // The versions, then the versions and history the output is read from;
+        // what came before first finds its binding's.
+        let read = scans(&plan);
+        assert!(read.len() >= 3, "{label}: {plan}");
+        for scan in read {
+            assert!(unpruned(scan) <= files, "{label}: at most {files}: {plan}");
+        }
+    }
+    board.server.shutdown().await.expect("the server stops");
+}

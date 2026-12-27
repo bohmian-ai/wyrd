@@ -1255,7 +1255,8 @@ impl Oracle {
     /// When the cut pins the private verification tables for a reader other
     /// than SYSTEM, they are not registered by name, and each public source
     /// is registered as a [`verification::PublishedProvider`] over them. Its
-    /// own table is then read for nothing but its schema.
+    /// own table is then read for nothing but its schema. A discovery read
+    /// finds such a provider under `executions` too.
     ///
     /// # Errors
     ///
@@ -1298,18 +1299,23 @@ impl Oracle {
             Vec::with_capacity(cuts.len());
         for (cut, provider) in providers {
             let table = &cut.binding.table_ref;
-            let entry: Arc<dyn TableProvider> = match &private {
-                Some(_) if verification::is_private(table) => {
-                    registered.push(provider);
-                    continue;
-                }
-                Some(private) if let Some(source) = verification::PublishedSource::of(table) => {
-                    Arc::new(private.publish(source, provider.schema()))
-                }
-                _ => {
+            let entry: Arc<dyn TableProvider> = if let Some(private) = &private {
+                    let named = !verification::is_private(table);
+                    let schema = provider.schema();
+                    let source = verification::PublishedSource::of(table);
+                    if !named || source.is_none() {
+                        registered.push(Arc::clone(&provider));
+                    }
+                    match source {
+                        Some(source) if named || context.discovery => {
+                            Arc::new(private.publish(source, schema))
+                        }
+                        None if named => provider,
+                        _ => continue,
+                    }
+            } else {
                     registered.push(Arc::clone(&provider));
                     provider
-                }
             };
             let schema_name = cut
                 .binding
@@ -1771,7 +1777,9 @@ impl Oracle {
                 &planned.statement,
                 &request.params,
                 request.row_limit,
-                Some(LogicalPlanCacheContext {
+                // A cached plan rebinds each scan to the provider of its
+                // table, which for `executions` is the raw one.
+                (!context.discovery).then_some(LogicalPlanCacheContext {
                     planner: &self.planner,
                     sql: &request.sql,
                     cuts: planned.cuts.as_slice(),

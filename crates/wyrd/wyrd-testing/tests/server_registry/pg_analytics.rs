@@ -8,8 +8,13 @@
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
+use wyrd_spec::ids::CardUid;
+use wyrd_spec::verification::VerificationVerdict::{self, Failed, Passed};
+use wyrd_testing::verification::{PublishedLifecycle, VerificationFixture};
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer, WyrdTestServerBuilder};
 
 /// The analytics handler spans whose statements the counting tests keep;
@@ -3318,10 +3323,8 @@ async fn run_starters(server: &WyrdTestServer, jwt: &str, range: &Value) -> Valu
 /// Panics when seeding or the route fails, or a count differs.
 #[tokio::test(flavor = "multi_thread")]
 async fn home_outcomes_count_each_execution_by_its_winning_result() {
-    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    use chrono::{DateTime, Duration, Utc};
     use wyrd_server_outbox::Checkpoint;
     use wyrd_server_outbox::scribe_outbox::ScribeWrite;
     use wyrd_server_verification::inputs::{GroupSelector, SelectionRange};
@@ -3329,7 +3332,6 @@ async fn home_outcomes_count_each_execution_by_its_winning_result() {
     use wyrd_server_verification::state::revision_batch;
     use wyrd_spec::auth::Attribution;
     use wyrd_spec::ids::{ExecutionId, VerificationResultId};
-    use wyrd_spec::verification::VerificationVerdict::{self, Failed, Passed};
     use wyrd_spec::verification::execution::ExecutedOutcome;
 
     let server = start().await;
@@ -3466,6 +3468,198 @@ async fn home_outcomes_count_each_execution_by_its_winning_result() {
         [(&json!("failed"), &json!(1)), (&json!("passed"), &json!(1))],
         "one carried failure, then one winning pass: {outcomes}"
     );
+}
+
+/// An isolated Home: a store that selects progress and publishes lifecycles,
+/// and the Cards whose executions a test publishes.
+struct PublishedHome {
+    /// The server, whose database selects progress.
+    server: WyrdTestServer,
+    /// A caller who may read everything.
+    admin: String,
+    /// The tenant's seeded state.
+    fixture: VerificationFixture,
+    /// The Service verified.
+    card: CardUid,
+    /// The Verifier judging it.
+    verifier: CardUid,
+    /// The start of the UTC day two days ago, so whatever a test places around
+    /// it has already happened.
+    midnight: DateTime<Utc>,
+}
+
+impl PublishedHome {
+    /// Start an empty one.
+    ///
+    /// # Panics
+    /// Panics when the server, a table or a fixture is not provisioned.
+    async fn start() -> Self {
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_selected_progress_for_test()
+                .start_bound(),
+        )
+        .await
+        .expect("bound test server starts");
+        assert!(server.state().postgres.wyrd().selects_progress());
+        for (namespace, table) in [
+            ("traces", "spans"),
+            ("verification", "execution_history"),
+            ("verification", "executions"),
+        ] {
+            server
+                .ensure_builtin_table_for_test(server.data_tenant_id(), namespace, table)
+                .await
+                .expect("the table exists");
+        }
+        let (_, admin) = user(&server, "ph-admin", &["admin"]).await;
+        let fixture = VerificationFixture::provision(server.state(), server.data_tenant_id())
+            .await
+            .expect("fixture provisions");
+        let (card, _) = fixture.service("published-home").await.expect("service");
+        let verifier = fixture
+            .drift_verifier("published-home")
+            .await
+            .expect("verifier");
+        let today = Utc::now().date_naive().and_time(chrono::NaiveTime::MIN);
+        Self {
+            server,
+            admin,
+            fixture,
+            card,
+            verifier,
+            midnight: today.and_utc() - Duration::days(2),
+        }
+    }
+
+    /// One execution admitted and ended so many minutes after midnight, judged
+    /// `verdict`.
+    fn execution(
+        &self,
+        (admitted, ended): (i64, i64),
+        verdict: VerificationVerdict,
+    ) -> PublishedLifecycle<'_> {
+        let at = |minutes| self.midnight + Duration::minutes(minutes);
+        PublishedLifecycle::new(
+            &self.fixture,
+            (&self.card, &self.verifier),
+            None,
+            at(admitted),
+            Some((at(ended), verdict, 1.0)),
+        )
+    }
+
+    /// Home's outcome counts over the day after midnight, by verdict, summed
+    /// over its buckets.
+    ///
+    /// # Panics
+    /// Panics when the run is refused or the panel fails.
+    async fn outcomes(&self) -> BTreeMap<String, i64> {
+        let day = json!({"from": self.midnight, "to": self.midnight + Duration::days(1)});
+        let run = run_starters(&self.server, &self.admin, &day).await;
+        let panel = &run["panels"][1];
+        assert_eq!(panel["id"], "outcomes", "{run}");
+        assert_eq!(panel["outcome"]["state"], "populated", "{run}");
+        let mut counts = BTreeMap::new();
+        for row in panel["outcome"]["result"]["rows"].as_array().expect("rows") {
+            let verdict = row[1].as_str().expect("a verdict").to_owned();
+            *counts.entry(verdict).or_default() += row[2].as_i64().expect("a count");
+        }
+        counts
+    }
+}
+
+/// Over published lifecycles Home counts an execution on the day it finished,
+/// once. One admitted before midnight that finished after it counts, however
+/// late its versions arrive; one admitted on the day that finished the next
+/// does not. A repeated ending, and an earlier version arriving after it,
+/// count nothing more.
+///
+/// # Panics
+/// Panics when a count differs after either delivery.
+#[tokio::test(flavor = "multi_thread")]
+async fn home_counts_a_published_execution_on_the_day_it_finished() {
+    let home = PublishedHome::start().await;
+    let crossed_in = home.execution((-5, 5), Failed);
+    let within = home.execution((60, 61), Passed);
+    let crossed_out = home.execution((24 * 60 - 5, 24 * 60 + 5), Passed);
+    let before = home.execution((-60, -50), Passed);
+    let all = [&crossed_out, &within, &before, &crossed_in];
+    for execution in all {
+        execution.store_history().await;
+    }
+
+    // The one admitted before the day is still running when the others end.
+    for execution in &all[..3] {
+        execution.publish(PublishedLifecycle::ENDED);
+    }
+    crossed_in.publish(PublishedLifecycle::RUNNING);
+    home.server.flush_bifrost().await.expect("flush");
+    let passed = ("passed".to_owned(), 1);
+    assert_eq!(home.outcomes().await, BTreeMap::from([passed.clone()]));
+
+    for _ in 0..2 {
+        for execution in all {
+            execution.publish(PublishedLifecycle::ENDED);
+            execution.publish(PublishedLifecycle::RUNNING);
+        }
+        home.server.flush_bifrost().await.expect("flush");
+        assert_eq!(
+            home.outcomes().await,
+            BTreeMap::from([("failed".to_owned(), 1), passed.clone()]),
+        );
+    }
+    home.server.shutdown().await.expect("the server stops");
+}
+
+/// Each of Home's two starters is one Bifrost statement over published
+/// lifecycles, and neither reads PostgreSQL, at one execution and at fifty. A
+/// page of saved assets, which PostgreSQL holds, shows that the capture sees
+/// such a read.
+///
+/// # Panics
+/// Panics when a count or a cost differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn home_costs_the_same_at_one_published_execution_and_at_fifty() {
+    let capture = StatementLog::install();
+    let home = PublishedHome::start().await;
+    let assets = send(
+        &home.server,
+        &home.admin,
+        Method::GET,
+        "/analytics/assets",
+        None,
+    );
+    let ((status, assets), control) = StatementLog::capture(assets).await;
+    assert_eq!(status, StatusCode::OK, "{assets}");
+    assert!(control.reads() > 0, "the capture sees a read");
+
+    let mut stored = 0;
+    for size in [1, 50] {
+        for minute in stored..size {
+            let execution = home.execution((minute - 5, minute + 5), Passed);
+            execution.store_history().await;
+            execution.publish(PublishedLifecycle::ENDED);
+        }
+        stored = size;
+        home.server.flush_bifrost().await.expect("flush");
+        // A publication is announced after its flush returns and drops the
+        // cut, so the first reads after one may look it up.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let _ = capture.take_submissions();
+            let (counts, log) = StatementLog::capture(home.outcomes()).await;
+            assert_eq!(counts, BTreeMap::from([("passed".to_owned(), size)]));
+            assert_eq!(capture.take_submissions(), 2, "one for each starter");
+            if log.reads() == 0 {
+                break;
+            }
+            let late = tokio::time::Instant::now() >= deadline;
+            assert!(!late, "at {size} Home still reads: {:?}", log.0);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    home.server.shutdown().await.expect("the server stops");
 }
 
 /// A preset runs alone: with a further definition, a Service family, an exact

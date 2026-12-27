@@ -14,8 +14,9 @@ use wyrd_sql::queries::auth::provision_system_principal;
 use wyrd_sql::queries::verification::record_machine_authentication;
 use wyrd_sql::queries::verification_target::VerificationTargets;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, Completion, EnqueueOutcome, ProgressPointer, PullRequestEnd,
-    PullRequestTarget, ScheduleOutcome, ScheduleSkip, Settlement, VerifierExecutionQueue,
+    AcknowledgedInput, Completion, EnqueueOutcome, ProgressPointer, PublishedLifecycle,
+    PullRequestEnd, PullRequestTarget, ScheduleOutcome, ScheduleSkip, Settlement,
+    VerifierExecutionQueue,
 };
 
 use super::pg_verifier_executions::{
@@ -250,6 +251,99 @@ async fn a_repeated_completion_keeps_its_dispatches_and_version() {
         }
         assert_eq!(seen[0].0.len(), 2, "each reaction dispatches: {seen:?}");
         assert!(seen.iter().all(|row| *row == seen[0]), "{seen:?}");
+    }
+}
+
+/// A binding names the execution it admitted last, across midnight, whichever
+/// ends or is published first. A server whose clock lags mints a lower
+/// identity for a later admission, so the lower one is admitted later here:
+/// neither identity, nor completion, nor publication decides.
+///
+/// # Panics
+/// Panics when the binding names the execution admitted before midnight.
+#[tokio::test]
+async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
+    let fixture = PgFixture::start_selecting_progress()
+        .await
+        .expect("fixture starts");
+    let actor = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (owner, principal) = declare_service(&mut conn, &actor, "svc").await;
+    let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
+    let binding = bind(&mut conn, &owner, &verifier, Vec::new()).await;
+    record_machine_authentication(&mut conn, principal, &owner)
+        .await
+        .expect("the owner activates");
+    let due = database_now(&mut conn).await - SCHEDULE_CLAIM_DELAY;
+    let mut admitted = Vec::new();
+    for n in [1, 2] {
+        let at = due - Duration::seconds(i64::from(n));
+        set_cursor(&mut conn, binding, Some(at)).await;
+        let mut candidate = scheduled_candidate(&queue, &mut conn, principal).await;
+        candidate.input = Some(input(n));
+        let accepted = queue.accept_scheduled(&mut conn, &candidate).await;
+        let outcome = accepted.expect("admission answers").outcome;
+        assert_eq!(outcome, EnqueueOutcome::Enqueued(candidate.execution_id));
+        admitted.push(candidate.execution_id);
+    }
+    admitted.sort_by_key(ExecutionId::as_uuid);
+    let [latest, earlier] = admitted[..] else {
+        panic!("two executions");
+    };
+    let midnight = due.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
+    for (execution, at) in [
+        (latest, midnight + Duration::seconds(1)),
+        (earlier, midnight - Duration::seconds(1)),
+    ] {
+        sqlx::query("UPDATE wyrd.verification_queue SET created_at = $2 WHERE execution_id = $1")
+            .bind(execution.as_uuid())
+            .bind(at)
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("the admission is arranged");
+    }
+
+    let claimed = queue
+        .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
+        .await
+        .expect("claim runs");
+    assert_eq!(claimed.len(), 2);
+    let named = async |conn: &mut TenantConn<'_>, when: &str| {
+        let status = queue.binding_status(conn, binding).await;
+        let status = status.expect("status reads").expect("the binding exists");
+        assert_eq!(status.status.last_execution_id, Some(latest), "{when}");
+    };
+    named(&mut conn, "both running").await;
+    for execution in [latest, earlier] {
+        let claimed = claimed
+            .iter()
+            .find(|claimed| claimed.lease.execution_id == execution)
+            .expect("it was claimed");
+        let completion = Completion {
+            lease: claimed.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "no drift".into(),
+            drift: Some(DRIFT_COUNTS),
+            pr_source_extracted: false,
+        };
+        let settled = queue.complete(&mut conn, &completion).await;
+        assert_eq!(settled.expect("it settles"), Settlement::Applied);
+        named(&mut conn, "one more ended").await;
+        let page = queue.pending_publications(&mut conn, None, 10).await;
+        let page = page.expect("what is unpublished reads").rows;
+        let published: Vec<_> = page
+            .iter()
+            .filter(|pending| pending.execution_id == execution)
+            .map(|pending| PublishedLifecycle {
+                execution_id: pending.execution_id,
+                version: pending.version,
+            })
+            .collect();
+        let cleared = queue.clear_publications(&mut conn, &published).await;
+        assert_eq!(cleared.expect("it is published"), [true]);
+        named(&mut conn, "one more published").await;
     }
 }
 

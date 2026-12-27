@@ -1,4 +1,5 @@
-//! The four public verification sources, answered from the two private tables.
+//! The four public verification sources, and the current lifecycle discovery
+//! reads, answered from the two private tables.
 //!
 //! `execution_inputs`, `execution_events`, `execution_outputs` and `results`
 //! keep their registered names, schemas and grants. Their rows are derived
@@ -14,6 +15,7 @@
 //! | `execution_events` | its terminal version is published |
 //! | `execution_outputs` | that version is a winner |
 //! | `results` | that version is a winner |
+//! | `executions`, for discovery alone | a version publishes its activated input |
 //!
 //! A direct execution publishes one terminal version with its records, so
 //! its rows follow delivery. The provider sits below the reader's row
@@ -34,13 +36,17 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::DFSchema;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
+use datafusion::common::{DFSchema, JoinType, NullEquality};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType, col, lit};
+use datafusion::logical_expr::{
+    BinaryExpr, Expr, Operator, TableProviderFilterPushDown, TableType, binary_expr, col, lit,
+};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, Partitioning,
@@ -48,6 +54,10 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterDescription, FilterDescription, FilterPushdownPhase,
+};
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures_util::StreamExt as _;
@@ -58,7 +68,6 @@ use vala_verify_history::{
     Source as Activated, Submitted, latest,
 };
 use wyrd_queue::variant::EncodedVariant;
-use wyrd_runtime::PrincipalKind;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerChange};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::agent::ExecutionRoute;
@@ -111,6 +120,10 @@ const IDENTITY: [&str; 8] = [
 /// a filter on them drops no frame of an execution it keeps.
 const FRAMED: [&str; 4] = ["execution_id", SUBJECT_KIND, SUBJECT_NAME, SUBJECT_CARD_UID];
 
+/// The columns a filter on which first finds the executions having a version
+/// it is true of, so that only their versions are read.
+const SOUGHT: [&str; 3] = ["binding_id", "ended_at", "result_id"];
+
 /// Whether `table` is one of the two private tables only SYSTEM may name.
 pub(in crate::oracle) fn is_private(table: &TableRef) -> bool {
     table.namespace == BifrostNamespace::Verification
@@ -123,7 +136,7 @@ pub(in crate::oracle) fn private_tables() -> [TableRef; 2] {
         .map(|name| TableRef::new(BifrostNamespace::Verification, name))
 }
 
-/// One public source.
+/// One source derived from the private tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::oracle) enum PublishedSource {
     /// The activated input.
@@ -134,6 +147,9 @@ pub(in crate::oracle) enum PublishedSource {
     Outputs,
     /// A winner's summary.
     Results,
+    /// The current version of an execution whose input was activated, which
+    /// only a discovery read may name.
+    Lifecycle,
 }
 
 impl PublishedSource {
@@ -147,6 +163,7 @@ impl PublishedSource {
             ExecutionEventsTable::NAME => Some(Self::Events),
             ExecutionOutputsTable::NAME => Some(Self::Outputs),
             ResultsTable::NAME => Some(Self::Results),
+            ExecutionsTable::NAME => Some(Self::Lifecycle),
             _ => None,
         }
     }
@@ -166,6 +183,7 @@ impl PublishedSource {
             ),
             Self::Outputs => (ExecutionOutputsTable::arrow_fields(), &[OUTPUT]),
             Self::Results => (ResultsTable::arrow_fields(), &["execution_status"]),
+            Self::Lifecycle => (ExecutionsTable::arrow_fields(), &["status"]),
         };
         Arc::new(Schema::new(
             declared
@@ -199,12 +217,17 @@ impl PublishedSource {
                 Disposition::Won(_) => terminal?.selected,
                 Disposition::Stopped(_) => None,
             },
-            Self::Results => None,
+            Self::Results | Self::Lifecycle => None,
         }
+    }
+
+    /// Whether this source reads the histories beside the lifecycle.
+    const fn reads_history(self) -> bool {
+        !matches!(self, Self::Results | Self::Lifecycle)
     }
 }
 
-/// The two private tables one statement of a reader other than SYSTEM pinned.
+/// The two private tables one statement that may not read them raw pinned.
 pub(in crate::oracle) struct PrivateTables {
     /// The reader's tenant.
     tenant: DataTenantId,
@@ -213,13 +236,15 @@ pub(in crate::oracle) struct PrivateTables {
 }
 
 impl PrivateTables {
-    /// Those among `pinned`, unless `context` is SYSTEM's, which reads them
-    /// by name; `None` when the statement pinned neither.
+    /// Those among `pinned`, unless `context` [reads them raw]; `None` when the
+    /// statement pinned neither.
+    ///
+    /// [reads them raw]: AuthorizedQueryContext::reads_private_tables
     pub(in crate::oracle) fn pinned(
         context: &AuthorizedQueryContext,
         pinned: &[(&PinnedSealedTable, Arc<OracleTableProvider>)],
     ) -> Option<Self> {
-        if context.principal.kind == PrincipalKind::System {
+        if context.reads_private_tables() {
             return None;
         }
         let provider = |table: TableRef| {
@@ -272,48 +297,142 @@ pub(in crate::oracle) struct PublishedProvider {
 }
 
 impl PublishedProvider {
-    /// The scans a read under `filters` makes, the lifecycle first.
+    /// The scans a read under `filters` makes: the lifecycle, the histories of
+    /// a source that reads them, and the [`Self::sought`] executions.
     ///
-    /// Only a filter on the execution's identity narrows the lifecycle. Any
-    /// other could hide one of two contradicting versions and so publish the
-    /// other. The histories also take those on what each frame repeats: a
-    /// frame is used only under the parent and admission its lifecycle names.
+    /// Only a filter on the execution's identity or its admission, which is
+    /// fixed before anything of it is stored, narrows the lifecycle. Any other
+    /// could hide one of two contradicting versions and so publish the other.
+    /// The histories also take those on what each frame repeats: a frame is
+    /// used only under the parent and admission its lifecycle names.
     // ponytail: a filter on anything else reads every history of the table,
     // which holds none of its columns; storing one there would narrow it.
     pub(in crate::oracle) fn inner_scans(&self, filters: &[Expr]) -> Vec<InnerScan> {
-        let exact: Vec<Expr> = filters
-            .iter()
-            .filter(|filter| reads_only(filter, |name| name == "execution_id"))
-            .cloned()
-            .collect();
-        let columns = |schema: SchemaRef| {
-            schema
-                .fields()
-                .iter()
-                .map(|field| field.name().clone())
-                .collect()
-        };
-        let mut scans = vec![(
-            Arc::clone(&self.executions),
-            columns(self.executions.schema()),
-            exact,
-        )];
-        if self.source != PublishedSource::Results {
-            let mut filters: Vec<Expr> = filters
-                .iter()
-                .filter(|filter| self.decides_frame(filter))
-                .filter_map(|filter| self.framed(filter))
-                .collect();
-            if self.source == PublishedSource::Inputs {
-                filters.push(col("sequence").eq(lit(0_i64)));
-            }
-            scans.push((
-                Arc::clone(&self.history),
-                FRAME_COLUMNS.map(str::to_owned).to_vec(),
-                filters,
-            ));
-        }
+        let mut scans = vec![self.lifecycle(filters)];
+        scans.extend(self.histories(filters));
+        scans.extend(self.sought(filters));
         scans
+    }
+
+    /// The scan of every version `filters` leave.
+    fn lifecycle(&self, filters: &[Expr]) -> InnerScan {
+        let schema = self.executions.schema();
+        let columns = schema.fields().iter().map(|field| field.name().clone());
+        let exact = filters
+            .iter()
+            .map(|filter| self.unmasked(filter))
+            .filter(|filter| self.locates(filter))
+            .filter_map(|filter| self.stored(&filter));
+        (
+            Arc::clone(&self.executions),
+            columns.collect(),
+            exact.collect(),
+        )
+    }
+
+    /// The scan of the histories `filters` leave, for a source that reads them.
+    fn histories(&self, filters: &[Expr]) -> Option<InnerScan> {
+        if !self.source.reads_history() {
+            return None;
+        }
+        let mut filters: Vec<Expr> = filters
+            .iter()
+            .map(|filter| self.unmasked(filter))
+            .filter(|filter| self.decides_frame(filter))
+            .filter_map(|filter| self.stored(&filter))
+            .collect();
+        if self.source == PublishedSource::Inputs {
+            filters.push(col("sequence").eq(lit(0_i64)));
+        }
+        Some((
+            Arc::clone(&self.history),
+            FRAME_COLUMNS.map(str::to_owned).to_vec(),
+            filters,
+        ))
+    }
+
+    /// The scan naming the executions some version of which passes every
+    /// filter on a [`SOUGHT`] column; `None` without such a filter.
+    ///
+    /// A row repeats one version, so an execution it leaves out has no row the
+    /// filters keep. Every version of one it names is still read and judged.
+    fn sought(&self, filters: &[Expr]) -> Option<InnerScan> {
+        let seeks = |filter: &Expr| reads_only(filter, |name| SOUGHT.contains(&name));
+        let mut sought = filters
+            .iter()
+            .map(|filter| self.unmasked(filter))
+            .filter(seeks)
+            .peekable();
+        sought.peek()?;
+        let (provider, _, located) = self.lifecycle(filters);
+        Some((
+            provider,
+            vec!["execution_id".to_owned()],
+            located.into_iter().chain(sought).collect(),
+        ))
+    }
+
+    /// Whether `filter` reads only where an execution is stored.
+    fn locates(&self, filter: &Expr) -> bool {
+        reads_only(filter, |name| name == "execution_id" || self.admitted(name))
+    }
+
+    /// What `filter` implies of the stored column it compares with values,
+    /// when it compares that column as a scoped reader sees it: null on every
+    /// row hidden from it. Any other filter is returned as it is.
+    ///
+    /// The comparison is true of no null, so it can hold only where the column
+    /// itself passes. Nothing but a bare column is compared below the reader's
+    /// row filter, so no expression of a caller runs on a hidden row.
+    fn unmasked(&self, filter: &Expr) -> Expr {
+        let bare = |masked: &Expr| {
+            // The cast to the column's own type is dropped once simplified.
+            let (masked, kind) = match masked {
+                Expr::Cast(cast) => (cast.expr.as_ref(), Some(cast.field.data_type())),
+                masked => (masked, None),
+            };
+            let Expr::Case(case) = masked else {
+                return None;
+            };
+            let ([(_, shown)], None, None) =
+                (case.when_then_expr.as_slice(), &case.expr, &case.else_expr)
+            else {
+                return None;
+            };
+            let column = shown.try_as_col()?;
+            let stored = self.schema.field_with_name(&column.name).ok()?;
+            kind.is_none_or(|kind| kind == stored.data_type())
+                .then(|| Expr::clone(shown))
+        };
+        let value = |expr: &Expr| matches!(expr, Expr::Literal(..));
+        let compares = |op: &Operator| {
+            matches!(
+                op,
+                Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+            )
+        };
+        let implied = match filter {
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) if compares(op) => {
+                match (bare(left), bare(right)) {
+                    (Some(left), None) if value(right) => {
+                        Some(binary_expr(left, *op, Expr::clone(right)))
+                    }
+                    (None, Some(right)) if value(left) => {
+                        Some(binary_expr(Expr::clone(left), *op, right))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::InList(InList {
+                expr,
+                list,
+                negated: false,
+            }) if list.iter().all(value) => {
+                bare(expr).map(|expr| expr.in_list(list.clone(), false))
+            }
+            _ => None,
+        };
+        implied.unwrap_or_else(|| filter.clone())
     }
 
     /// Whether `filter` decides every frame of an execution alike.
@@ -326,9 +445,9 @@ impl PublishedProvider {
         self.source.repeated(name) == "admission_at"
     }
 
-    /// `filter` over the columns of a stored frame; `None` when it cannot be
-    /// rewritten, which only prunes less.
-    fn framed(&self, filter: &Expr) -> Option<Expr> {
+    /// `filter` over the columns the private tables store; `None` when it
+    /// cannot be rewritten, which only prunes less.
+    fn stored(&self, filter: &Expr) -> Option<Expr> {
         filter
             .clone()
             .transform(|expr| {
@@ -384,8 +503,8 @@ impl TableProvider for PublishedProvider {
         TableType::View
     }
 
-    /// Takes filters on what decides a whole execution or its frames, which
-    /// are evaluated again above.
+    /// Takes filters on what decides a whole execution or its frames, or finds
+    /// executions, all of which are evaluated again above.
     ///
     /// # Errors
     /// Never returns an error; the signature is the trait's.
@@ -396,7 +515,11 @@ impl TableProvider for PublishedProvider {
         Ok(filters
             .iter()
             .map(|filter| {
-                if decides_execution(filter) || self.decides_frame(filter) {
+                let implied = self.unmasked(filter);
+                if decides_execution(filter)
+                    || self.decides_frame(filter)
+                    || reads_only(&implied, |name| SOUGHT.contains(&name))
+                {
                     TableProviderFilterPushDown::Inexact
                 } else {
                     TableProviderFilterPushDown::Unsupported
@@ -405,7 +528,7 @@ impl TableProvider for PublishedProvider {
             .collect())
     }
 
-    /// The two inner scans under a [`PublishedExec`], projected as asked.
+    /// The inner scans under a [`PublishedExec`], projected as asked.
     /// Neither the limit nor a filter it did not take narrows them.
     ///
     /// A provider prunes files with the filters it is given but leaves rows
@@ -422,8 +545,7 @@ impl TableProvider for PublishedProvider {
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let mut inputs = Vec::with_capacity(2);
-        for (provider, columns, filters) in self.inner_scans(filters) {
+        let read = |(provider, columns, filters): InnerScan| async move {
             let schema = provider.schema();
             let mut read = columns.clone();
             for column in filters.iter().flat_map(Expr::column_refs) {
@@ -449,7 +571,15 @@ impl TableProvider for PublishedProvider {
                 let filter = state.create_physical_expr(filter, &schema)?;
                 scan = Arc::new(FilterExec::try_new(filter, scan)?);
             }
-            inputs.push(project_plan_by_name(scan, &columns)?);
+            project_plan_by_name(scan, &columns)
+        };
+        let mut lifecycle = read(self.lifecycle(filters)).await?;
+        if let Some(sought) = self.sought(filters) {
+            lifecycle = only_sought(read(sought).await?, lifecycle)?;
+        }
+        let mut inputs = vec![lifecycle];
+        if let Some(histories) = self.histories(filters) {
+            inputs.push(read(histories).await?);
         }
         let decisive = filters
             .iter()
@@ -477,6 +607,37 @@ impl TableProvider for PublishedProvider {
         };
         project_plan_by_name(Arc::new(exec), &names)
     }
+}
+
+/// The rows of `versions` whose execution `sought` names.
+///
+/// The join reads `sought` first and then has the scan of `versions` skip the
+/// files that hold none of them. An execution ID starts with its admission, so
+/// that leaves only the days they were admitted on.
+///
+/// # Errors
+/// Returns a planning error when either lacks an execution ID.
+fn only_sought(
+    sought: Arc<dyn ExecutionPlan>,
+    versions: Arc<dyn ExecutionPlan>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let id = |plan: &Arc<dyn ExecutionPlan>| -> DataFusionResult<Arc<dyn PhysicalExpr>> {
+        let name = "execution_id";
+        Ok(Arc::new(Column::new(name, plan.schema().index_of(name)?)))
+    };
+    let on = vec![(id(&sought)?, id(&versions)?)];
+    let join = HashJoinExec::try_new(
+        sought,
+        versions,
+        on,
+        None,
+        &JoinType::RightSemi,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?;
+    Ok(Arc::new(join))
 }
 
 /// Derives one source's rows from its inner scans.
@@ -616,6 +777,37 @@ impl ExecutionPlan for PublishedExec {
             children,
         )
         .map(|exec| Arc::new(exec) as Arc<dyn ExecutionPlan>)
+    }
+
+    /// Offers each input what a join above learns of the executions it needs,
+    /// so that neither is read for the others. The histories also take a
+    /// filter that reads their parent's [`FRAMED`] columns, as a scoped
+    /// reader's does.
+    ///
+    /// # Errors
+    /// Returns the error of rewriting a filter over an input.
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &ConfigOptions,
+    ) -> DataFusionResult<FilterDescription> {
+        let own = self.schema();
+        let mut description = FilterDescription::new();
+        for (input, columns) in self.inputs.iter().zip([&FRAMED[..1], &FRAMED[..]]) {
+            let schema = input.schema();
+            let places = columns
+                .iter()
+                .filter_map(|name| Some((own.index_of(name).ok()?, schema.index_of(name).ok()?)))
+                .collect();
+            description =
+                description.with_child(ChildFilterDescription::from_child_with_column_mapping(
+                    &parent_filters,
+                    places,
+                    input,
+                )?);
+        }
+        Ok(description)
     }
 
     /// Derives the source's rows one execution at a time.
@@ -1107,8 +1299,12 @@ impl Published {
             );
             return Ok(());
         }
+        let summarized = match self.source {
+            PublishedSource::Lifecycle => execution.lifecycle().input.is_some(),
+            _ => won.is_some(),
+        };
         match (self.source, history) {
-            (PublishedSource::Results, _) if won.is_some() => {
+            (PublishedSource::Results | PublishedSource::Lifecycle, _) if summarized => {
                 let status = <&'static str>::from(execution.lifecycle().status);
                 self.stage(current, vec![Cell::text(Some(status))])
             }

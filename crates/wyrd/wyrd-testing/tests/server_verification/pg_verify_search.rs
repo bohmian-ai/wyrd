@@ -46,6 +46,8 @@ use wyrd_spec::verification::search::{
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
+mod published;
+
 /// Bearer of a new user holding `roles`.
 ///
 /// # Panics

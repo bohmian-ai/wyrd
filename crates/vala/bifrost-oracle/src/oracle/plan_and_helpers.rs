@@ -1036,7 +1036,7 @@ pub(super) fn resolved_table_scope(
 /// need no grant of their own. Each verification table the statement names, a
 /// derived source or an independent one such as `evidence` and `approvals`,
 /// then needs its own table grant beside the execution read that filters its
-/// rows.
+/// rows. A discovery read, whose statement Wyrd wrote, needs only the latter.
 ///
 /// # Errors
 ///
@@ -1070,6 +1070,7 @@ pub(super) fn authorize_resolved_tables(
             return Err(BifrostError::QueryForbidden);
         }
         let granted_alone = published
+            && !context.discovery
             && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification;
         if parent_reader && !granted_alone && is_parent_scoped_table(&binding.table_ref) {
             continue;

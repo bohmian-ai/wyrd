@@ -217,12 +217,29 @@ impl QueryArguments {
 pub struct BoundedQuery {
     /// Server state whose query service and Oracle controls serve the query.
     state: AnalyticsState,
+    /// Whether the statements are Wyrd's own discovery reads.
+    discovery: bool,
 }
 
 impl BoundedQuery {
     /// Bind a query runner to `state`.
     pub fn new(state: AnalyticsState) -> Self {
-        Self { state }
+        Self {
+            state,
+            discovery: false,
+        }
+    }
+
+    /// Mark the statements this runner is given as ones Wyrd wrote to discover
+    /// verification executions; see
+    /// [`AuthorizedQueryContext::discovering`]. Never set it for a statement a
+    /// caller supplied.
+    ///
+    /// [`AuthorizedQueryContext::discovering`]: bifrost_oracle::oracle::AuthorizedQueryContext::discovering
+    #[must_use]
+    pub const fn discovering(mut self, discovery: bool) -> Self {
+        self.discovery = discovery;
+        self
     }
 
     /// Run `arguments` as `caller` and collect the complete positional result.
@@ -365,6 +382,7 @@ impl BoundedQuery {
                 spec.request,
                 None,
                 spec.population,
+                self.discovery,
             ));
             controls
                 .open_cancellable(open, tenant, &request_id, spec.deadline_ms, cancel)

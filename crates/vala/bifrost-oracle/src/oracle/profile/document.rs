@@ -134,7 +134,8 @@ impl RequestedProfileState {
 
     /// Records the permissions the pinned cut's resolved tables were read
     /// under. On a `published` store a verification table a statement names is
-    /// read under its own grant beside the execution read.
+    /// read under its own grant beside the execution read, unless the read is
+    /// discovery's.
     pub(super) fn record_sources(
         &self,
         context: &crate::oracle::AuthorizedQueryContext,
@@ -163,7 +164,7 @@ impl RequestedProfileState {
                 let named = binding.table_ref.namespace
                     == crate::namespaces::BifrostNamespace::Verification
                     && !crate::oracle::verification::is_private(&binding.table_ref);
-                if !(published && named) {
+                if !(published && named && !context.discovery) {
                     continue;
                 }
             }

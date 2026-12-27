@@ -45,7 +45,7 @@ mod faults;
 mod limits;
 mod memory;
 mod publication;
-mod reads;
+pub(crate) mod reads;
 mod settlement;
 mod visibility;
 

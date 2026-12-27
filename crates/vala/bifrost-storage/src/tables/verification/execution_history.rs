@@ -12,7 +12,7 @@ use crate::tables::{DomainTable, PayloadClass, daily_layout, sort_asc, with_shar
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 
 /// `bifrost.verification.execution_history` — one row per frame of one
-/// revision of an execution's history.
+/// revision of an execution's history, and one per recorded GitHub delivery.
 ///
 /// `kind` names the record a frame belongs to: `input` for revision zero and
 /// `progress` for every later one. `format`, `sequence`, `digest`,
@@ -25,6 +25,11 @@ use wyrd_spec::vala::api::PhysicalLayoutWire;
 /// are expected and no row proves by itself that it was ever selected.
 /// `admission_at` is fixed for all of an execution's rows, which keeps them
 /// in one partition whatever day they are written on.
+///
+/// A `github_delivery` or `github_delivery_cancelled` row is one delivery
+/// outcome and no revision: a single frame at the pair it presented, or, for
+/// an execution that selected none, at revision zero under its reservation's
+/// digest. It is never part of a selected history.
 ///
 /// The managed `subject_card_uid` and the shared subject dimensions name the
 /// execution's trusted parent, without which no principal reads a row. The

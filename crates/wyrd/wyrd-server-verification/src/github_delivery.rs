@@ -14,10 +14,15 @@
 //! found. A waiting delivery only creates the Check and never updates an
 //! existing one, so a completed Check never returns to `in_progress`. After an unanswered write the next attempt looks up again first.
 //! A write whose answer is lost and which is not visible yet may land twice;
-//! that rare duplicate is accepted. Before each attempt the repository's
-//! current access and the PR's current generation are rechecked: an
-//! execution whose access was removed or whose generation was superseded is
+//! that rare duplicate is accepted. Before each lookup, and again
+//! between its answer and the write, the repository's current access and the
+//! PR's current generation are checked: an execution whose access was removed or whose generation was superseded is
 //! recorded `skipped` and never written again.
+//!
+//! On a queue that selects progress, one outcome is recorded per selected
+//! pair in the private `bifrost.verification.execution_history`, under the
+//! identity of [`outcomes`], where it selects nothing and is read in the same
+//! statement as the history it presents. Everything below holds there too.
 //!
 //! One outcome is recorded per accepted state revision as a `github_delivery`
 //! row of `bifrost.verification.execution_events`, under a batch id derived
@@ -30,6 +35,8 @@
 //! revocation's is delivered by restart recovery. Inspection reads the
 //! outcome the current status and revision need; without one it is
 //! `pending`.
+
+pub(crate) mod outcomes;
 
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -55,12 +62,14 @@ use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_spec::verification::execution::{
     GithubDelivery, GithubDeliveryReason, GithubDeliveryStatus, PullRequestActivation, StepResult,
 };
-use wyrd_spec::verification::report::{ReportSelection, select_report};
+use wyrd_spec::verification::report::{ReportSelection, ReportSource, select_report};
 use wyrd_sql::queries::cards::get_card_by_uid;
 use wyrd_sql::queries::verifier_executions::{PullRequestKey, VerifierExecutionQueue};
 
+use self::outcomes::Outcome;
 use crate::control::service::{Presented, VerificationControl};
 use crate::domain_state::VerificationState;
+use crate::history::HISTORY_TABLE;
 use crate::inputs::InputResolver;
 use crate::state::STATE_TABLE;
 use wyrd_server_foundation::registry_db_error;
@@ -135,24 +144,32 @@ enum Write<'p> {
     Review(&'p Review),
 }
 
-impl Write<'_> {
-    /// Look the write's target up with `token` and make the write unless
-    /// it is already there, for `execution_id` on PR `number` of
-    /// `repository`. A waiting Check is only created, never updated.
-    ///
-    /// Dropping the future after the write was sent does not undo it; the
-    /// next attempt's lookup finds whatever landed.
+/// The one change a [`Write`]'s lookup found GitHub still needs.
+enum Mutation<'p> {
+    /// Create the Check, which GitHub does not hold.
+    CreateCheck(&'p CheckRun),
+    /// Update the Check found under this id in place.
+    UpdateCheck(u64, &'p CheckRun),
+    /// Create the review, whose marker no review carries.
+    CreateReview(&'p Review),
+}
+
+impl<'p> Write<'p> {
+    /// Look the write's target up with `token`, for `execution_id` on PR
+    /// `number` of `repository`, and answer the change it still needs;
+    /// `None` when it is already there. A waiting Check is only created,
+    /// never updated. Changes nothing on GitHub.
     ///
     /// # Errors
-    /// Returns the [`DeliveryFailure`] of the lookup or the write.
-    async fn send(
+    /// Returns the [`DeliveryFailure`] of the lookup.
+    async fn needed(
         self,
         app: &GithubApp,
         token: &SecretString,
         execution_id: ExecutionId,
         (repository, number): (u64, u64),
-    ) -> Result<(), DeliveryFailure> {
-        match self {
+    ) -> Result<Option<Mutation<'p>>, DeliveryFailure> {
+        Ok(match self {
             Self::Check(check) => {
                 let external = execution_id.to_string();
                 let found = app
@@ -163,20 +180,44 @@ impl Write<'_> {
                 match found {
                     // Waiting only creates the Check: an update could land
                     // after a terminal one and set it back to in_progress.
-                    Some(_) if check.status != "completed" => Ok(()),
-                    Some(run) => app.update_check_run(token, repository, run.id, check).await,
-                    None => app
-                        .create_check_run(token, repository, check)
-                        .await
-                        .map(drop),
+                    Some(_) if check.status != "completed" => None,
+                    Some(run) => Some(Mutation::UpdateCheck(run.id, check)),
+                    None => Some(Mutation::CreateCheck(check)),
                 }
             }
             Self::Review(review) => {
                 let marker = review_marker(execution_id);
                 let bodies = app.review_bodies(token, repository, number).await?;
-                if bodies.iter().any(|body| body.contains(&marker)) {
-                    return Ok(());
-                }
+                (!bodies.iter().any(|body| body.contains(&marker)))
+                    .then_some(Mutation::CreateReview(review))
+            }
+        })
+    }
+}
+
+impl Mutation<'_> {
+    /// Make the change on PR `number` of `repository` with `token`.
+    ///
+    /// Dropping the future after the change was sent does not undo it; the
+    /// next attempt's lookup finds whatever landed.
+    ///
+    /// # Errors
+    /// Returns the [`DeliveryFailure`] of the change.
+    async fn send(
+        self,
+        app: &GithubApp,
+        token: &SecretString,
+        (repository, number): (u64, u64),
+    ) -> Result<(), DeliveryFailure> {
+        match self {
+            Self::CreateCheck(check) => app
+                .create_check_run(token, repository, check)
+                .await
+                .map(drop),
+            Self::UpdateCheck(id, check) => {
+                app.update_check_run(token, repository, id, check).await
+            }
+            Self::CreateReview(review) => {
                 app.create_review(token, repository, number, review).await
             }
         }
@@ -214,48 +255,12 @@ impl<'a> GithubDeliveries<'a> {
         });
     }
 
-    /// Deliver every current PR execution of every tenant that has no
-    /// outcome for its current state, once, retrying the scan until it
-    /// succeeds, then idle until `shutdown`: a supervised worker runs until
-    /// shutdown.
-    // ponytail: one execution at a time; bound a concurrent pool if restart backlogs grow.
+    /// Deliver what [`Self::deliver_missing`] finds once, retrying the scan
+    /// until it succeeds, then idle until `shutdown`: a supervised worker runs
+    /// until shutdown.
     pub async fn recover(app: VerificationState, shutdown: CancellationToken) {
-        let Some(operator) = app.postgres.operator_pool() else {
-            shutdown.cancelled().await;
-            return;
-        };
-        let queue = VerifierExecutionQueue::default();
-        loop {
-            let scanned: Result<(), WyrdError> = async {
-                let tenants = queue
-                    .tenants_with_pull_requests(&operator)
-                    .await
-                    .map_err(registry_db_error)?;
-                for tenant in tenants {
-                    let mut conn = app.registry_tenant_conn(tenant).await?;
-                    let executions = queue
-                        .current_pull_request_executions(&mut conn)
-                        .await
-                        .map_err(registry_db_error)?;
-                    conn.commit().await.map_err(registry_db_error)?;
-                    for execution_id in executions {
-                        if shutdown.is_cancelled() {
-                            return Ok(());
-                        }
-                        GithubDeliveries::new(&app, tenant)
-                            .deliver_retried(execution_id)
-                            .await;
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            match scanned {
-                Ok(()) => break,
-                Err(error) => {
-                    tracing::warn!(%error, "GitHub delivery recovery scan failed; retrying");
-                }
-            }
+        while let Err(error) = Self::deliver_missing(&app, &shutdown).await {
+            tracing::warn!(%error, "GitHub delivery recovery scan failed; retrying");
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = tokio::time::sleep(RECOVERY_RETRY) => {}
@@ -264,11 +269,51 @@ impl<'a> GithubDeliveries<'a> {
         shutdown.cancelled().await;
     }
 
+    /// Deliver every current PR execution of every tenant that has no
+    /// outcome for its current state, and return once each was tried or
+    /// `shutdown` ended the scan between two. Does nothing without an
+    /// operator pool.
+    ///
+    /// # Errors
+    /// Returns the registry error of listing the tenants or their executions;
+    /// a delivery that fails is logged, not returned.
+    // ponytail: one execution at a time; bound a concurrent pool if restart backlogs grow.
+    pub async fn deliver_missing(
+        app: &VerificationState,
+        shutdown: &CancellationToken,
+    ) -> Result<(), WyrdError> {
+        let Some(operator) = app.postgres.operator_pool() else {
+            return Ok(());
+        };
+        let queue = VerifierExecutionQueue::default();
+        let tenants = queue
+            .tenants_with_pull_requests(&operator)
+            .await
+            .map_err(registry_db_error)?;
+        for tenant in tenants {
+            let mut conn = app.registry_tenant_conn(tenant).await?;
+            let executions = queue
+                .current_pull_request_executions(&mut conn)
+                .await
+                .map_err(registry_db_error)?;
+            conn.commit().await.map_err(registry_db_error)?;
+            for execution_id in executions {
+                if shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                GithubDeliveries::new(app, tenant)
+                    .deliver_retried(execution_id)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::deliver`], tried again with backoff while it fails.
     async fn deliver_retried(&self, execution_id: ExecutionId) {
         let mut wait = BACKOFF;
         for attempt in 1..=ATTEMPTS {
-            match self.deliver(execution_id).await {
+            match Box::pin(self.deliver(execution_id)).await {
                 Ok(()) => break,
                 Err(error) => {
                     tracing::warn!(%execution_id, attempt, %error, "GitHub delivery could not run");
@@ -306,15 +351,16 @@ impl<'a> GithubDeliveries<'a> {
         ) {
             return Ok(());
         }
-        let records = InputResolver::new(&presented.query, None);
-        if self
-            .recorded(&records, execution_id, presented.revision, presented.status)
-            .await?
-            .is_some()
-        {
-            return Ok(());
+        if presented.key.is_none() {
+            let records = InputResolver::new(&presented.query, None);
+            let recorded = self
+                .recorded(&records, execution_id, presented.revision, presented.status)
+                .await?;
+            if recorded.is_some() {
+                return Ok(());
+            }
         }
-        let presentation = self.render(execution_id, &presented).await?;
+        let (presentation, report) = self.render(execution_id, &presented).await?;
         let delivery = match self.send(execution_id, &presented, &presentation).await {
             Ok(()) => GithubDelivery {
                 status: GithubDeliveryStatus::Delivered,
@@ -338,7 +384,8 @@ impl<'a> GithubDeliveries<'a> {
             },
         };
         tracing::info!(%execution_id, status = ?delivery.status, reason = ?delivery.reason, "GitHub delivery recorded");
-        self.record(execution_id, &presented, &delivery).await
+        self.record(execution_id, &presented, delivery, report)
+            .await
     }
 
     /// The outcome recorded for `execution_id` in `status` at `revision`,
@@ -368,7 +415,8 @@ impl<'a> GithubDeliveries<'a> {
 
     /// What `presented` shows on GitHub: a completed execution's report is
     /// selected from its final step results against its Verifier and
-    /// rendered against the extraction among them.
+    /// rendered against the extraction among them. With it, which of those
+    /// results holds the report, when exactly one does.
     ///
     /// # Errors
     /// Returns a registry error when the Verifier cannot be read.
@@ -376,7 +424,7 @@ impl<'a> GithubDeliveries<'a> {
         &self,
         execution_id: ExecutionId,
         presented: &Presented,
-    ) -> Result<Presentation, WyrdError> {
+    ) -> Result<(Presentation, Option<ReportSource>), WyrdError> {
         let mut conn = self.app.registry_tenant_conn(self.tenant).await?;
         let verifier = get_card_by_uid(&mut conn, &presented.queued.verifier_card_uid).await?;
         conn.commit().await.map_err(registry_db_error)?;
@@ -390,7 +438,7 @@ impl<'a> GithubDeliveries<'a> {
             _ => ReportSelection::None,
         };
         let extraction = retained_extraction(steps).map(|(_, extraction)| extraction);
-        Ok(Presentation::render(
+        let presentation = Presentation::render(
             &name,
             execution_id,
             &presented.activation.head.sha,
@@ -403,7 +451,14 @@ impl<'a> GithubDeliveries<'a> {
                 selection: &selection,
                 extraction: extraction.as_ref(),
             }),
-        ))
+        );
+        let report = match selection {
+            ReportSelection::One { source, .. } | ReportSelection::Invalid { source, .. } => {
+                Some(source)
+            }
+            ReportSelection::None | ReportSelection::Ambiguous { .. } => None,
+        };
+        Ok((presentation, report))
     }
 
     /// Put `presentation` on GitHub: the Check, then the review when there
@@ -430,8 +485,7 @@ impl<'a> GithubDeliveries<'a> {
     }
 
     /// Make `write` on the PR of `activation` at most [`ATTEMPTS`] times,
-    /// with a token minted on current access, rechecking access and
-    /// generation before each attempt and waiting out each cooldown or
+    /// each through [`Self::write_once`], waiting out each cooldown or
     /// backoff between them.
     ///
     /// Dropping the future mid-attempt leaves any write already sent in
@@ -456,14 +510,10 @@ impl<'a> GithubDeliveries<'a> {
         let mut wait = BACKOFF;
         let mut last = DeliveryFailure::Unavailable;
         for _ in 0..ATTEMPTS {
-            let outcome = match self.allowed(execution_id, activation, repository).await {
-                Ok(token) => write
-                    .send(app, &token, execution_id, (repository, activation.number))
-                    .await
-                    .map_err(Halt::from),
-                Err(halt) => Err(halt),
-            };
-            let failure = match outcome {
+            let failure = match self
+                .write_once(app, execution_id, activation, repository, write)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(Halt::Again(failure)) => failure,
                 Err(halt) => return Err(halt),
@@ -479,6 +529,35 @@ impl<'a> GithubDeliveries<'a> {
             tokio::time::sleep(pause).await;
         }
         Err(Halt::Again(last))
+    }
+
+    /// Make `write` once on the PR of `activation` in `repository`, unless
+    /// its lookup finds it already there.
+    ///
+    /// Access and generation are checked before the lookup and again after
+    /// it, each time with a fresh token: GitHub may take any time to answer
+    /// a lookup, and what was allowed before it may no longer be. No database
+    /// lock is held across a GitHub request, so a change that commits once
+    /// the write is on its way does not stop it.
+    ///
+    /// # Errors
+    /// Returns the [`Halt`] of [`Self::allowed`], of the lookup or of the
+    /// write.
+    async fn write_once(
+        &self,
+        app: &GithubApp,
+        execution_id: ExecutionId,
+        activation: &PullRequestActivation,
+        repository: u64,
+        write: Write<'_>,
+    ) -> Result<(), Halt> {
+        let pull = (repository, activation.number);
+        let token = self.allowed(execution_id, activation, repository).await?;
+        let Some(mutation) = write.needed(app, &token, execution_id, pull).await? else {
+            return Ok(());
+        };
+        let token = self.allowed(execution_id, activation, repository).await?;
+        Ok(mutation.send(app, &token, pull).await?)
     }
 
     /// A token for `repository`, the repository of `activation`, minted
@@ -542,8 +621,8 @@ impl<'a> GithubDeliveries<'a> {
         Ok(token)
     }
 
-    /// Record `delivery` as the outcome of `presented`'s current state and
-    /// wait for its Scribe acknowledgement. A second record of the same
+    /// Record `delivery` as the outcome of `presented`'s current state, of
+    /// the report at `report`, and wait for its Scribe acknowledgement. A second record of the same
     /// revision is absorbed or refused by its batch fence; the first stays.
     ///
     /// Once staged, the row is flushed even when this future is dropped or
@@ -558,12 +637,35 @@ impl<'a> GithubDeliveries<'a> {
         &self,
         execution_id: ExecutionId,
         presented: &Presented,
-        delivery: &GithubDelivery,
+        delivery: GithubDelivery,
+        report: Option<ReportSource>,
     ) -> Result<(), WyrdError> {
-        let row = row(execution_id, presented, delivery)?;
+        let (table, name, batch, row) = if let Some(own) = presented.key {
+            let outcome = Outcome {
+                delivery,
+                result_id: presented.queued.result_id,
+                report,
+            };
+            let row = own
+                .row(&outcome, &presented.queued.card_uid)
+                .map_err(|error| WyrdError::internal(format!("delivery row: {error}")))?;
+            (
+                ScribeTable::ExecutionHistory,
+                HISTORY_TABLE,
+                own.batch(),
+                row,
+            )
+        } else {
+            (
+                ScribeTable::ExecutionEvents,
+                STATE_TABLE,
+                key(event(presented.status), execution_id, presented.revision),
+                row(execution_id, presented, &delivery)?,
+            )
+        };
         let writer = || {
             WyrdError::from(BifrostError::WriterUnavailable {
-                table: STATE_TABLE.to_owned(),
+                table: name.to_owned(),
             })
         };
         let deadline = Instant::now() + RECORD_DEADLINE;
@@ -578,8 +680,8 @@ impl<'a> GithubDeliveries<'a> {
         slot.stage(
             self.tenant,
             ScribeWrite::Fenced {
-                table: ScribeTable::ExecutionEvents,
-                batch: key(event(presented.status), execution_id, presented.revision),
+                table,
+                batch,
                 row,
                 attribution: presented.queued.attribution,
                 activity: None,
@@ -590,6 +692,15 @@ impl<'a> GithubDeliveries<'a> {
             Ok(Ok(())) => Ok(()),
             _ => Err(writer()),
         }
+    }
+}
+
+/// What inspection reports while no outcome is visible.
+pub(crate) const fn undelivered() -> GithubDelivery {
+    GithubDelivery {
+        status: GithubDeliveryStatus::Pending,
+        reason: None,
+        problems: Vec::new(),
     }
 }
 

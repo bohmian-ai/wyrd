@@ -1933,6 +1933,10 @@ pub struct ExecutionStatus {
     /// The history revision the queue has selected; `None` while the
     /// installed queue selects no progress.
     pub progress: Option<ClaimedProgress>,
+    /// When the execution was admitted, which names its reservation before
+    /// it selects any history; `None` while the installed queue selects no
+    /// progress.
+    pub admission_at: Option<DateTime<Utc>>,
 }
 
 /// Bounded retry of engine failures: attempts and exponential backoff.
@@ -3744,6 +3748,7 @@ impl VerifierExecutionQueue {
                 deployment_environment: row.deployment_environment,
                 run_id: row.run_id.map(RunId::from_string),
                 claimed: row.claimed,
+                admission_at: row.progress.admission(),
                 progress: row.progress.decode()?,
             }))
         })

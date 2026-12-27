@@ -143,7 +143,7 @@ fn stage<'f>(
                 tenant,
                 frame.id(),
                 batch(&frame),
-                row(&frame, &owner.parent)?,
+                row(kind(&frame), &frame, &owner.parent)?,
                 // One activity per input, made by all of its frames.
                 owner
                     .activity
@@ -183,7 +183,7 @@ fn stage<'f>(
 /// admission instant. A keyed submission retried before anything was
 /// admitted offers the same input under a later instant, which is a
 /// different row and so must not meet the first one's fence.
-fn batch(frame: &Frame<'_>) -> Uuid {
+pub(crate) fn batch(frame: &Frame<'_>) -> Uuid {
     let digest = Sha256::new()
         .chain_update(frame.id().as_bytes())
         .chain_update(
@@ -200,11 +200,24 @@ fn batch(frame: &Frame<'_>) -> Uuid {
     uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
-/// `frame` as its stored row, readable through `subject`.
+/// The kind of the history record `frame` is a part of.
+const fn kind(frame: &Frame<'_>) -> &'static str {
+    match frame.header.parent {
+        None => "input",
+        Some(_) => "progress",
+    }
+}
+
+/// `frame` as the stored row of a record of `kind`, readable through
+/// `subject`.
 ///
 /// # Errors
 /// Returns [`ArrowError`] when a value does not fit its column.
-fn row(frame: &Frame<'_>, subject: &CardUid) -> Result<StagedRow, ArrowError> {
+pub(crate) fn row(
+    kind: &str,
+    frame: &Frame<'_>,
+    subject: &CardUid,
+) -> Result<StagedRow, ArrowError> {
     let Header {
         key,
         format,
@@ -219,10 +232,7 @@ fn row(frame: &Frame<'_>, subject: &CardUid) -> Result<StagedRow, ArrowError> {
         .map(|field| match field.name().as_str() {
             "execution_id" => Cell::text(Some(key.execution.to_string())),
             "admission_at" => Cell::Micros(Some(key.admission_at.timestamp_micros())),
-            "kind" => Cell::text(Some(match parent {
-                None => "input",
-                Some(_) => "progress",
-            })),
+            "kind" => Cell::text(Some(kind)),
             "format" => int(*format),
             "sequence" => Cell::Int(Some(pointer.revision)),
             "digest" => Cell::text(Some(pointer.digest.to_string())),
@@ -309,7 +319,12 @@ impl DirectHistory {
         let rows = |revision: &Candidate| {
             revision
                 .frames()
-                .map(|frame| Ok((ScribeTable::ExecutionHistory, row(&frame, subject)?)))
+                .map(|frame| {
+                    Ok((
+                        ScribeTable::ExecutionHistory,
+                        row(kind(&frame), &frame, subject)?,
+                    ))
+                })
                 .collect::<Result<_, ArrowError>>()
         };
         Ok([rows(&self.input)?, rows(&self.outcome)?])
@@ -670,7 +685,7 @@ fn ends(selected: &[(HistoryKey, Pointer)]) -> BifrostQueryRequest {
 fn statement(condition: &str) -> BifrostQueryRequest {
     BifrostQueryRequest {
         sql: format!(
-            "SELECT format, sequence, digest, predecessor_digest, input_digest, facts, \
+            "SELECT kind, format, sequence, digest, predecessor_digest, input_digest, facts, \
              ordinal, frames, {DATA}, execution_id, admission_at FROM bifrost.verification.{HISTORY_TABLE} \
              WHERE {condition}"
         ),
@@ -895,6 +910,61 @@ impl StoredHistory {
             durable.await.expect("the frame is acknowledged");
         }
     }
+
+    /// Record a delivered GitHub outcome of this execution, not cancelled, at
+    /// each of `selected` for `owner` through `outbox`, as the delivery owner
+    /// records one, and wait until each is acknowledged.
+    ///
+    /// # Panics
+    /// Panics when the outbox is full, a row does not encode, or one is lost.
+    pub async fn store_deliveries(
+        &self,
+        outbox: &Arc<wyrd_server_outbox::ScribeOutbox>,
+        owner: &FrameOwner,
+        selected: &[Pointer],
+    ) {
+        use crate::github_delivery::outcomes::{Outcome, OutcomeKey};
+        use wyrd_spec::verification::execution::{GithubDelivery, GithubDeliveryStatus};
+
+        let slots = outbox
+            .reserve(selected.len())
+            .expect("the outbox has room for the outcomes");
+        let outcome = Outcome {
+            delivery: GithubDelivery {
+                status: GithubDeliveryStatus::Delivered,
+                reason: None,
+                problems: Vec::new(),
+            },
+            result_id: None,
+            report: None,
+        };
+        let mut staged = Vec::with_capacity(selected.len());
+        for pointer in selected {
+            let own = OutcomeKey::new(
+                self.key,
+                Some(*pointer),
+                VerificationExecutionStatus::Waiting,
+            );
+            let (sender, durable) = oneshot::channel();
+            slots.stage(
+                self.key.tenant,
+                ScribeWrite::Fenced {
+                    table: ScribeTable::ExecutionHistory,
+                    batch: own.batch(),
+                    row: own
+                        .row(&outcome, &owner.parent)
+                        .expect("the outcome encodes"),
+                    attribution: owner.attribution,
+                    activity: None,
+                    acked: Mutex::new(Some(sender)),
+                },
+            );
+            staged.push(durable);
+        }
+        for durable in staged {
+            durable.await.expect("the outcome is acknowledged");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -948,7 +1018,8 @@ mod tests {
         later.header.key = key;
         let mut invalid = later.clone();
         invalid.header.parent = None;
-        let stored = [&input, &invalid, &later].map(|frame| row(frame, &subject).expect("a row"));
+        let stored = [&input, &invalid, &later]
+            .map(|frame| row(kind(frame), frame, &subject).expect("a row"));
         assert_eq!(stored[0].text(SUBJECT_CARD_UID), Some(subject.as_str()));
         let batch = StagedRow::project(&stored).expect("a batch");
         // Half a parent is no parent: only the input digest is present.

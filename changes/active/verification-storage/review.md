@@ -57,7 +57,16 @@ acceptance remain open.
 ## TASK-005
 
 - **Candidate:** `5fdf6b3e5` (repair of `a43f2b152`; base `c80412203`, `main` `3d29531e3`)
+- **Landed:** PR #324 (`7ca2e2e59` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 2)
 - **Closed findings:** F1, F2, F3.
 - **Summary:** Cumulative group snapshot selection and `submit_history` activation under the existing scheduling lock (with pre-ACK/pre-commit/post-commit lost-response recovery, unpublished supplied input discovery within `0 PG / 1 Bifrost / 1 wave`, complete multi-frame input acknowledgement before group activity scheduling, visibility independent of scheduling ACK, repeated slots/cutoffs/result-ID ties, and atomic >5m `WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE` refusal) verified clean.
+
+## TASK-006
+
+- **Candidate:** `338bce044` (repairs of `19575a1b0`, `5a182a605`; base `4a5feac04`, `main` `7ca2e2e59`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `PASS` (Round 3)
+- **Closed findings:** F1, F2, F3, F4.
+- **Summary:** Independent private `github_delivery` / `github_delivery_cancelled` outcomes in `execution_history` (leaving `accepted_revision` / `accepted_digest` unchanged), selective missing-delivery recovery on restart, first-outcome immutability & extraction reuse across re-park and receipt expiry, pre-mutation PR generation and access revalidation after each GitHub lookup, reservation identity without input, and REQ-015 `1 PG / 1 Bifrost / 2 waves` live-detail check at 1 and 50 outcomes verified clean.

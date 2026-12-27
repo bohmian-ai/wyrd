@@ -157,6 +157,9 @@ pub enum DeliveryFault {
     /// Answer `429 Too Many Requests` with `Retry-After` this many seconds,
     /// applying nothing.
     RateLimit(u64),
+    /// Apply the request and answer it as usual, but hold that answer, fixed
+    /// on arrival, until released.
+    Hold(HeldAnswer),
     /// Answer `422 Unprocessable Entity`, applying nothing.
     Refuse,
     /// Hold the request until released, then answer `502 Bad Gateway`,
@@ -785,6 +788,16 @@ impl GithubAppMock {
     pub fn stall_next_delivery_request(&self, request: &str) -> HeldAnswer {
         let hold = HeldAnswer::default();
         self.fail_next_delivery_request(request, DeliveryFault::Stall(hold.clone()));
+        hold
+    }
+
+    /// Hold the ordinary answer to the next Check run or pull request review
+    /// request whose method and path start with `request`, such as
+    /// `GET /pulls/`, until released.
+    #[must_use]
+    pub fn hold_next_delivery_request(&self, request: &str) -> HeldAnswer {
+        let hold = HeldAnswer::default();
+        self.fail_next_delivery_request(request, DeliveryFault::Hold(hold.clone()));
         hold
     }
 
@@ -1429,6 +1442,7 @@ async fn delivery_request(
             .map(|index| state.delivery_faults.remove(index).1);
         match fault {
             None => (act(&mut state), None),
+            Some(DeliveryFault::Hold(hold)) => (act(&mut state), Some(hold)),
             Some(DeliveryFault::LoseAnswer) => {
                 if write {
                     drop(act(&mut state));

@@ -42,7 +42,7 @@ const LIFECYCLE: &str = "lifecycle_version, status, accepted_revision, accepted_
      verifier_card_uid, subject_card_uid, subject_kind, subject_name";
 
 /// The header columns a frame is decoded from, with the payload's.
-const FRAME: &str = "format, sequence, digest, predecessor_digest, facts, ordinal, frames";
+const FRAME: &str = "kind, format, sequence, digest, predecessor_digest, facts, ordinal, frames";
 
 /// The one statement reading `due`'s sources: every published version of its
 /// executions, then the header of every wholly stored revision of theirs and
@@ -84,11 +84,11 @@ pub(super) fn statement(sources: &Sources, due: &DueGroup) -> String {
     let header = format!(
         "SELECT 1 AS part, execution_id, admission_at, input_digest, \
          MIN(wyrd_ingested_at) AS at, {no_lifecycle}, \
-         format, sequence, digest, predecessor_digest, facts, 0 AS ordinal, frames, \
+         kind, format, sequence, digest, predecessor_digest, facts, 0 AS ordinal, frames, \
          CAST(NULL AS BYTEA) AS {DATA} FROM {history}"
     );
-    let whole = "GROUP BY execution_id, admission_at, input_digest, format, sequence, digest, \
-         predecessor_digest, facts, frames HAVING COUNT(DISTINCT ordinal) = frames";
+    let whole = "GROUP BY execution_id, admission_at, input_digest, kind, format, sequence, \
+         digest, predecessor_digest, facts, frames HAVING COUNT(DISTINCT ordinal) = frames";
     let frames = format!(
         "SELECT 2 AS part, execution_id, admission_at, input_digest, \
          wyrd_ingested_at AS at, {no_lifecycle}, {FRAME}, {DATA} FROM {history}"
@@ -495,7 +495,7 @@ mod tests {
     use super::*;
 
     /// Every text column of a read, in the order [`Rows`] fills them.
-    const COLUMNS: [&str; 24] = [
+    const COLUMNS: [&str; 25] = [
         "execution_id",
         "admission_at",
         "input_digest",
@@ -514,6 +514,7 @@ mod tests {
         "subject_card_uid",
         "subject_kind",
         "subject_name",
+        "kind",
         "format",
         "sequence",
         "digest",
@@ -649,6 +650,10 @@ mod tests {
                 let mut row = BTreeMap::from([
                     ("execution_id", header.key.execution.to_string()),
                     ("admission_at", header.key.admission_at.to_rfc3339()),
+                    (
+                        "kind",
+                        header.parent.map_or("input", |_| "progress").to_owned(),
+                    ),
                     ("format", header.format.to_string()),
                     ("sequence", header.pointer.revision.to_string()),
                     ("digest", header.pointer.digest.to_string()),

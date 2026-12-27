@@ -1072,14 +1072,16 @@ impl QueryProfile {
         }
     }
 
-    /// Records the permissions the pinned cut's resolved tables were read under.
+    /// Records the permissions the pinned cut's resolved tables were read
+    /// under, on a store that is `published` or not.
     pub(crate) fn record_sources(
         &self,
         context: &super::AuthorizedQueryContext,
         resolved: &[(crate::catalog::TenantTableBinding, crate::catalog::TableUid)],
+        published: bool,
     ) {
         if let Some(doc) = self.requested_doc.as_deref() {
-            doc.record_sources(context, resolved);
+            doc.record_sources(context, resolved, published);
         }
     }
 

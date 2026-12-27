@@ -1,8 +1,8 @@
 //! What inspection and SQL each show of an execution, to whom, and when.
 
+use arrow::array::RecordBatch;
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
-use vala_verify_history::Candidate;
 use wiremock::{Request as ModelRequest, ResponseTemplate};
 use wyrd_client::environment::Environment;
 use wyrd_client::{Bifrost, WyrdClient};
@@ -97,6 +97,38 @@ impl Site {
         }
     }
 
+    /// The answer to `sql` as `jwt` reads it, or why it is refused.
+    ///
+    /// # Panics
+    /// Panics when the client cannot be built.
+    pub(super) async fn sql(&self, jwt: &str, sql: String) -> Result<Vec<RecordBatch>, String> {
+        let client = WyrdClient::from_environment(Environment::from([
+            ("WYRD_SERVER_URL", self.server.base_url().expect("a URL")),
+            ("WYRD_ACCESS_TOKEN", jwt),
+        ]))
+        .expect("a client");
+        let request = BifrostQueryRequest {
+            sql,
+            params: Vec::new(),
+            deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
+        };
+        let mut stream = Bifrost::query_only(&client)
+            .query(&request)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut batches = Vec::new();
+        while let Some(batch) = stream
+            .next_batch()
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            batches.push(batch);
+        }
+        Ok(batches)
+    }
+
     /// How many rows of verification `table` `jwt` reads of `execution`, or
     /// why it is refused.
     ///
@@ -108,34 +140,12 @@ impl Site {
         table: &str,
         execution: ExecutionId,
     ) -> Result<usize, String> {
-        let client = WyrdClient::from_environment(Environment::from([
-            ("WYRD_SERVER_URL", self.server.base_url().expect("a URL")),
-            ("WYRD_ACCESS_TOKEN", jwt),
-        ]))
-        .expect("a client");
-        let request = BifrostQueryRequest {
-            sql: format!(
-                "SELECT execution_id FROM bifrost.verification.{table} \
-                 WHERE execution_id = '{execution}'"
-            ),
-            params: Vec::new(),
-            deadline_ms: Some(30_000),
-            profile: false,
-            row_limit: None,
-        };
-        let mut stream = Bifrost::query_only(&client)
-            .query(&request)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut rows = 0;
-        while let Some(batch) = stream
-            .next_batch()
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            rows += batch.num_rows();
-        }
-        Ok(rows)
+        let sql = format!(
+            "SELECT execution_id FROM bifrost.verification.{table} \
+             WHERE execution_id = '{execution}'"
+        );
+        let batches = self.sql(jwt, sql).await?;
+        Ok(batches.iter().map(RecordBatch::num_rows).sum())
     }
 
     /// The rows of `execution` in each of [`SOURCES`], as `jwt` reads them
@@ -316,9 +326,9 @@ async fn inspection_follows_the_queue_and_sql_the_publication() {
 /// An execution is served only from one consistent history and only to
 /// readers of its own parent, with its queue row or without it.
 ///
-/// A sibling revision changes nothing. A selected revision that is missing or
-/// holds no result, and two different published ends, are unavailable rather
-/// than guessed at. An unknown execution, one of another parent and one of
+/// A sibling revision changes nothing. Before an end is published, a queue row
+/// selecting a revision that is missing or holds no result is unavailable
+/// rather than guessed at, and so are two different published ends. An unknown execution, one of another parent and one of
 /// another tenant are the same not found. A grant on the parent still reads
 /// both after the parent Card is deleted, until it is revoked.
 ///
@@ -329,8 +339,10 @@ async fn inspection_follows_the_queue_and_sql_the_publication() {
 async fn only_a_proven_history_is_served_to_its_parents_readers() {
     let site = Site::start(agent_turn).await;
     let worker = site.worker();
+    // The first execution's end stays unpublished until its row is checked.
+    worker.fault.withhold_after(EXECUTIONS, 0);
+    let hidden = StatusCode::SERVICE_UNAVAILABLE;
     let mut executions = Vec::new();
-    let mut siblings = Vec::new();
     for _ in 0..3 {
         let execution = site.submit_to(&site.assertion).await;
         let row = site.until(execution, |row| row.status == "completed").await;
@@ -343,22 +355,24 @@ async fn only_a_proven_history_is_served_to_its_parents_readers() {
         let sibling = successor(&site.folded(execution, input).await.chain);
         site.store(&sibling.frames().collect::<Vec<_>>()).await;
         assert_eq!(site.detail(&site.editor, execution).await, detail);
-        executions.push((execution, row.selected(), detail));
-        siblings.push(sibling);
+        if executions.is_empty() {
+            let selected = row.selected();
+            let mut missing = selected;
+            missing.revision += 1;
+            for pointer in [sibling.pointer(), missing] {
+                site.repoint(execution, pointer).await;
+                site.hides(&site.editor, execution, hidden, UNAVAILABLE)
+                    .await;
+            }
+            site.repoint(execution, selected).await;
+            assert!(site.restore(&worker.fault, 0).await > 0);
+        }
+        executions.push((execution, detail));
     }
-    let [(live, selected, _), (retired, ..), (torn, ..)] = &executions[..] else {
+    let [(live, _), (retired, _), (torn, _)] = &executions[..] else {
         panic!("three executions");
     };
     let (live, retired, torn) = (*live, *retired, *torn);
-
-    site.repoint(live, Candidate::pointer(&siblings[0])).await;
-    let hidden = StatusCode::SERVICE_UNAVAILABLE;
-    site.hides(&site.editor, live, hidden, UNAVAILABLE).await;
-    let mut missing = *selected;
-    missing.revision += 1;
-    site.repoint(live, missing).await;
-    site.hides(&site.editor, live, hidden, UNAVAILABLE).await;
-    site.repoint(live, *selected).await;
 
     site.change(
         torn,
@@ -404,7 +418,7 @@ async fn only_a_proven_history_is_served_to_its_parents_readers() {
     let unknown = ExecutionId::new_v7();
     site.hides(&site.editor, unknown, not_found, NOT_FOUND)
         .await;
-    for (execution, _, detail) in &executions[..2] {
+    for (execution, detail) in &executions[..2] {
         assert_eq!(&site.detail(&exact, *execution).await, detail);
         site.hides(&elsewhere, *execution, not_found, NOT_FOUND)
             .await;
@@ -439,7 +453,7 @@ async fn only_a_proven_history_is_served_to_its_parents_readers() {
         .send(&admin, (Method::DELETE, card), &Value::Null)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    for (execution, _, detail) in &executions[..2] {
+    for (execution, detail) in &executions[..2] {
         assert_eq!(&site.detail(&exact, *execution).await, detail);
     }
     site.server

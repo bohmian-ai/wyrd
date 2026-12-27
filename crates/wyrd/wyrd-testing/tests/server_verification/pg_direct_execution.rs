@@ -610,6 +610,7 @@ async fn scoped_callers_finish_while_recording_is_held() {
 /// repeated or disagrees with another or with the reply.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_history_never_delays_the_reply() {
+    /// How long every WAL sync waits, far past any warm reply.
     const HOLD: Duration = Duration::from_secs(3);
     let capture = StatementCapture::installed(&["direct.request", "verification.handle"]);
     let server = WyrdTestServer::builder()

@@ -37,8 +37,9 @@ Keep cross-surface integration in 008.
 
 ## Execution record
 
-Tested tree: the commit that adds this record, on
-`task/verification-storage/TASK-004` from `913452c13`. Journeys on the
+Tested tree of this table: `10ad01888`, on
+`task/verification-storage/TASK-004` from `913452c13`. The
+[repair](#repair-of-review-round-1) below was tested by itself. Journeys on the
 isolated path start a server on the renamed queue with the two private
 tables. No ordinary server selects them.
 
@@ -61,10 +62,10 @@ What was built:
 - **Direct.** The two existing outbox slots carry the input revision, then
   the outcome with one narrow lifecycle version. All share the execution's
   start as `admission_at`.
-- **Dedicated reads.** The queue row decides which record answers. With a row,
-  its selected pair is read. Without one, one statement reads the published
-  versions and the history they select, and stops at the first row when its
-  recorded parent is refused.
+- **Dedicated reads.** One statement reads the published versions and the
+  stored history. A published end answers by itself, once its recorded parent
+  is authorized. Without one the queue row decides, and the history already
+  read is folded for the pair it selects.
 - **SQL.** The four registered sources are derived from the private tables
   below the reader's row filter. Only SYSTEM may name a private table.
 - **Grant reference.** [sql-grants.md](../design/sql-grants.md) is prepared
@@ -81,10 +82,12 @@ Failures corrected during the work:
 
 Limits:
 
-- The published reader costs no PostgreSQL statement. The HTTP operation
-  around it still asks the queue whether a live row exists, resolves authority,
-  and reads dispatches and approvals where there are any, as the existing
-  operations the budget leaves separate.
+- A published detail costs no PostgreSQL statement while the caller's
+  authority, the tenant's SYSTEM principal and the table definitions are
+  cached. A miss is one shared lookup each. A status read adds the approval
+  and dispatch reads the budget leaves separate, where there may be any.
+- A live read keeps at most 32 MiB of stored frames, the limit of one history.
+  Past that, or when the row advanced meanwhile, it reads the exact pair again.
 - A lane is ordered, so a stalled lifecycle batch delays the later history of
   executions in its lane. 003 chose the shared lane.
 - When a direct outcome's frames are lost but its summary is not, `results`
@@ -92,9 +95,56 @@ Limits:
 - Publications are served from their exact stored object. Declared File
   inputs name only a digest and size, and still resolve by those within the
   tenant.
-- A source queried without an execution ID scans every published history.
+- A source reads only the files and rows its execution, parent or, for inputs,
+  admission filters leave. Any other filter reads every published history the
+  caller's parents cover, since the history table holds no such column.
 - How a distributed plan carries the derived sources to a peer is unproven;
   008 owns peer execution.
+
+### Repair of review round 1
+
+Tested tree: the commit that adds this section. It repairs F1 to F8 of
+[review.md](../review.md).
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- bifrost-oracle` with `test(/^oracle::verification::/)`, `test(/^oracle::live::tests::/)`, `test(/^oracle::profile::/)` and exactly the admission, SYSTEM-only and row-scope cases of `oracle::tests` | 44 passed |
+| `mise run dev:test -- wyrd-server-verification` with `published::tests::`, `history::tests::`, `cache::tests::` and `control::service::inspection::tests::` | 9 passed |
+| `mise run dev:test -- wyrd-runtime 'test(/^resources::/)'` | 23 passed |
+| `mise run dev:journey -- server_verification` with `selected_progress::admission::` and exactly `limits::a_full_history_ends_without_starting_anything` and `limits::an_input_of_several_frames_waits_for_all_its_slots`, since a submission's stored input grew | 5 passed |
+| `mise run dev:journey -- server_verification` with `selected_progress::visibility::`, `selected_progress::reads::` and exactly `selected_progress::a_refused_target_settles_without_an_input`, `pg_direct_execution::a_held_history_never_delays_the_reply`, `pg_deferred_evidence::publication_is_matched_retained_and_resumes_the_waiting_execution`, and three `pg_verification_routes` reads: `details_preserve_retained_execution_evidence`, `details_preserve_visibility_and_read_authority`, `status_reads_audit_their_decisions` | 10 passed |
+| `mise run dev:journey -- server_registry 'test(=pg_github_delivery::a_code_review_report_becomes_one_check_and_one_comment_review)'` | 1 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run lint:bifrost:file-lines`, `mise run check:tenant-isolation`, `mise run check:deps`, `mise exec -- git diff --check` | passed |
+
+The evidence publication, GitHub and ordinary route cases cover callers of the
+record reader and review selection, whose signatures changed.
+
+- **F1.** `execution_events` shows a publication's public fields. The stored
+  object descriptors never leave the history.
+- **F2.** Where the private tables answer, every named verification table,
+  `evidence` and `approvals` included, needs its own grant. Ordinary servers
+  are unchanged.
+- **F3.** A frame is used only under the admission its lifecycle names.
+  Versions that name two parents publish nothing.
+- **F4.** An unprovable parent is logged and answered as an unknown execution,
+  for administrators too.
+- **F5.** Detail reads Bifrost first. See the budgets under Acceptance 4.
+- **F6.** Both tables are read in execution order and joined as they arrive.
+  Everything kept is charged to the query's memory pool, and a batch is
+  emitted at 1024 rows or 4 MiB. The inner scans apply the caller's valid
+  filters to rows as well as files.
+- **F7.** A submission's activation keeps its key, request digest and
+  accepted authority in the stored input, and SQL shows them.
+- **F8.** Every added item has rustdoc.
+
+The new checks found two defects that the first design would have shipped:
+
+- The managed sources pruned files with the caller's filters but never applied
+  them to rows, so a file's other executions were read and sorted. The plan
+  check for F6 failed on it.
+- A `UNION ALL` ordered by a literal tag did not plan while one branch was
+  still only in Scribe. The live leaf forgot that a literal it absorbed is
+  constant. It is fixed in `LiveScribeExec`, for every query.
 
 ## Acceptance
 
@@ -142,7 +192,9 @@ Limits:
    a hidden read is not audited, a grant is lost with the deleted Card, or
    access outlives its revocation.
    `a_winner_without_its_history_is_unavailable` fails if a summary is served
-   without its lost detail.
+   without its lost detail. `an_unprovable_parent_is_an_unknown_execution`
+   fails if a missing, malformed or contradictory published parent can be told
+   from an unknown execution, even by a reader allowed every parent.
 4. **REQ-003, REQ-011, REQ-015.** At Oracle's source boundary exercise
    disjoint input, event, output and summary grants. Direct records follow
    delivery. Queued input requires published activation, progress validated
@@ -153,16 +205,27 @@ Limits:
 
    **Evidence.** At Oracle's source, over controlled rows,
    `each_source_follows_the_published_selection` fails if a source shows an
-   execution too early or anything of an unselected revision.
+   execution too early, anything of an unselected revision, or where a
+   published File is stored.
+   `misplaced_frames_and_conflicting_parents_publish_nothing` fails if frames
+   of another admission are used or an execution with two parents is shown.
+   `a_submission_shows_the_activation_it_was_accepted_with` fails if a keyed
+   submission loses its key, digest or authority.
+   `a_read_takes_and_returns_the_pools_memory` fails if a read outgrows its
+   pool without a refusal, or keeps memory once it ends.
    `hidden_rows_reach_no_expression_join_count_or_page` gives a scoped reader
    expressions that fail on hidden rows, and fails if a join, count or page
-   sees one. `each_source_needs_its_own_table_grant` fails if one grant admits
-   another source. Through the server, the visibility journey reads
+   sees one. `each_source_needs_its_own_table_grant` fails if one grant, or
+   parent access alone, admits another source, `evidence` or `approvals`. Through the server, the visibility journey reads
    `execution_outputs` with its grant alone, and fails if that reader reaches
    another source, a full reader reaches a private table, or a reader without
    `verifier:approve` decides an approval.
    `a_detail_costs_one_statement_whatever_its_history` reads 1 and 50
-   revisions, live and then retired. It fails unless each detail costs one
-   queue lookup and one Bifrost query, both sizes issue as many PostgreSQL
-   statements, and the published plan restricts every scan to the execution
-   and returns the expected rows. The lookup is the capture's control.
+   revisions with the end withheld, published, and retired. It fails unless
+   each costs one Bifrost query, plus one queue lookup in the first state and
+   no PostgreSQL statement or tenant binding in the others, all three answers
+   are equal, and the plan restricts every scan to the execution. A separate
+   queue lookup is the capture's control.
+   `a_claim_reads_any_history_in_one_statement` also reads
+   `execution_inputs` through SQL by execution and admission. It fails if a
+   scan lacks that predicate or opens a file of another admission day.

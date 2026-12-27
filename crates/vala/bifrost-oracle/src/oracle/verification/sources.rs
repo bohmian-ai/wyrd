@@ -18,18 +18,24 @@
 //! A direct execution publishes one terminal version with its records, so
 //! its rows follow delivery. The provider sits below the reader's row
 //! filter, so rows are restricted before any caller expression sees them.
+//!
+//! Both tables are read in execution order and joined as they arrive, so a
+//! read holds the versions and the one history of the execution it is at and
+//! the rows it has yet to emit, however many executions there are. All of it
+//! is charged to the query's memory pool before it is kept.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, UInt32Array, new_null_array};
-use arrow::compute::{cast, concat_batches, take};
+use arrow::array::{Array as _, ArrayRef, AsArray as _, BooleanArray, RecordBatch, new_null_array};
+use arrow::compute::{cast, interleave};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::DFSchema;
-use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -41,20 +47,30 @@ use datafusion::physical_expr::{
     PhysicalExpr, PhysicalSortExpr,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures_util::StreamExt as _;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use vala_verify_history::{
-    Disposition, FRAME_BYTES, HeldFrame, History, HistoryError, HistoryKey, HistoryReader,
-    Lifecycle, Pointer, Source as Activated, latest,
+    Disposition, HeldFrame, History, HistoryError, HistoryKey, HistoryReader, Lifecycle, Pointer,
+    Source as Activated, Submitted, latest,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::PrincipalKind;
-use wyrd_runtime::resources::ByteLedger;
+use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerChange};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::ids::ExecutionId;
-use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+use wyrd_spec::card::agent::ExecutionRoute;
+use wyrd_spec::ids::{EvidenceId, SlotName, VerificationResultId};
+use wyrd_spec::vala::managed_columns::{
+    RUN_ID, SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME, WORKLOAD_CARD_UID,
+};
+use wyrd_spec::verification::TaskId;
+use wyrd_spec::verification::execution::{InputWait, InvocationSettlement, Producer, Publication};
+use wyrd_spec::verification::state::{
+    ControlRecord, ExecutionIdentity, ExecutionState, RecordedApproval,
+};
 
 use super::rows::{FRAME_COLUMNS, FrameRows, LifecycleRows};
 use crate::catalog::{PinnedSealedTable, TableRef};
@@ -72,16 +88,10 @@ use crate::tables::{
 const BATCH_ROWS: usize = 1024;
 
 /// Staged bytes that emit a batch early.
-const BATCH_BYTES: usize = 4 << 20;
-
-/// One published version: the history it belongs to, its record, and its row.
-type Version = (HistoryKey, Lifecycle, u32);
+const BATCH_BYTES: u64 = 4 << 20;
 
 /// The origin of an execution that never entered the queue.
 const DIRECT: &str = "direct";
-
-/// The origin of a queued caller submission.
-const SUBMITTED: &str = "submitted";
 
 /// Columns besides the shared dimensions that every version of an execution
 /// repeats, so a filter on them can drop the execution before its history is
@@ -96,6 +106,10 @@ const IDENTITY: [&str; 8] = [
     WORKLOAD_CARD_UID,
     RUN_ID,
 ];
+
+/// The columns every stored frame repeats from its execution's lifecycle, so
+/// a filter on them drops no frame of an execution it keeps.
+const FRAMED: [&str; 4] = ["execution_id", SUBJECT_KIND, SUBJECT_NAME, SUBJECT_CARD_UID];
 
 /// Whether `table` is one of the two private tables only SYSTEM may name.
 pub(in crate::oracle) fn is_private(table: &TableRef) -> bool {
@@ -259,10 +273,12 @@ pub(in crate::oracle) struct PublishedProvider {
 impl PublishedProvider {
     /// The scans a read under `filters` makes, the lifecycle first.
     ///
-    /// Only a filter on the execution's identity narrows them. Any other
-    /// could hide one of two contradicting versions and so publish the other.
-    // ponytail: a read without an execution id scans every history in the
-    // table. Admission-day pruning needs a time filter both tables share.
+    /// Only a filter on the execution's identity narrows the lifecycle. Any
+    /// other could hide one of two contradicting versions and so publish the
+    /// other. The histories also take those on what each frame repeats: a
+    /// frame is used only under the parent and admission its lifecycle names.
+    // ponytail: a filter on anything else reads every history of the table,
+    // which holds none of its columns; storing one there would narrow it.
     pub(in crate::oracle) fn inner_scans(&self, filters: &[Expr]) -> Vec<InnerScan> {
         let exact: Vec<Expr> = filters
             .iter()
@@ -279,10 +295,14 @@ impl PublishedProvider {
         let mut scans = vec![(
             Arc::clone(&self.executions),
             columns(self.executions.schema()),
-            exact.clone(),
+            exact,
         )];
         if self.source != PublishedSource::Results {
-            let mut filters = exact;
+            let mut filters: Vec<Expr> = filters
+                .iter()
+                .filter(|filter| self.decides_frame(filter))
+                .filter_map(|filter| self.framed(filter))
+                .collect();
             if self.source == PublishedSource::Inputs {
                 filters.push(col("sequence").eq(lit(0_i64)));
             }
@@ -293,6 +313,33 @@ impl PublishedProvider {
             ));
         }
         scans
+    }
+
+    /// Whether `filter` decides every frame of an execution alike.
+    fn decides_frame(&self, filter: &Expr) -> bool {
+        reads_only(filter, |name| FRAMED.contains(&name) || self.admitted(name))
+    }
+
+    /// Whether column `name` of this source is the admission instant.
+    fn admitted(&self, name: &str) -> bool {
+        self.source.repeated(name) == "admission_at"
+    }
+
+    /// `filter` over the columns of a stored frame; `None` when it cannot be
+    /// rewritten, which only prunes less.
+    fn framed(&self, filter: &Expr) -> Option<Expr> {
+        filter
+            .clone()
+            .transform(|expr| {
+                Ok(match expr {
+                    Expr::Column(column) if self.admitted(&column.name) => {
+                        Transformed::yes(col("admission_at"))
+                    }
+                    expr => Transformed::no(expr),
+                })
+            })
+            .ok()
+            .map(|rewritten| rewritten.data)
     }
 }
 
@@ -326,16 +373,18 @@ fn decides_execution(filter: &Expr) -> bool {
 
 #[async_trait]
 impl TableProvider for PublishedProvider {
+    /// The registered table's schema, which callers plan against.
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
 
+    /// A view: no row of it is stored as it is shown.
     fn table_type(&self) -> TableType {
         TableType::View
     }
 
-    /// Takes filters on an execution's identity and dimensions, which are
-    /// evaluated again above.
+    /// Takes filters on what decides a whole execution or its frames, which
+    /// are evaluated again above.
     ///
     /// # Errors
     /// Never returns an error; the signature is the trait's.
@@ -346,7 +395,7 @@ impl TableProvider for PublishedProvider {
         Ok(filters
             .iter()
             .map(|filter| {
-                if decides_execution(filter) {
+                if decides_execution(filter) || self.decides_frame(filter) {
                     TableProviderFilterPushDown::Inexact
                 } else {
                     TableProviderFilterPushDown::Unsupported
@@ -355,6 +404,13 @@ impl TableProvider for PublishedProvider {
             .collect())
     }
 
+    /// The two inner scans under a [`PublishedExec`], projected as asked.
+    /// Neither the limit nor a filter it did not take narrows them.
+    ///
+    /// A provider prunes files with the filters it is given but leaves rows
+    /// to a filter above it, so each scan gets that filter here; the
+    /// optimizer then pushes it into the files and to live readers.
+    ///
     /// # Errors
     /// Returns the planning error of either inner scan, or of a filter that
     /// does not resolve against the lifecycle.
@@ -368,19 +424,31 @@ impl TableProvider for PublishedProvider {
         let mut inputs = Vec::with_capacity(2);
         for (provider, columns, filters) in self.inner_scans(filters) {
             let schema = provider.schema();
-            let indices = columns
+            let mut read = columns.clone();
+            for column in filters.iter().flat_map(Expr::column_refs) {
+                if !read.contains(&column.name) {
+                    read.push(column.name.clone());
+                }
+            }
+            let indices = read
                 .iter()
                 .map(|name| schema.index_of(name))
                 .collect::<Result<Vec<_>, _>>()?;
             let offered: Vec<&Expr> = filters.iter().collect();
             let taken = provider.supports_filters_pushdown(&offered)?;
             let pushed: Vec<Expr> = filters
-                .into_iter()
+                .iter()
                 .zip(taken)
                 .filter(|(_, taken)| *taken != TableProviderFilterPushDown::Unsupported)
-                .map(|(filter, _)| filter)
+                .map(|(filter, _)| filter.clone())
                 .collect();
-            inputs.push(provider.scan(state, Some(&indices), &pushed, None).await?);
+            let mut scan = provider.scan(state, Some(&indices), &pushed, None).await?;
+            if let Some(filter) = conjunction(filters) {
+                let schema = DFSchema::try_from(scan.schema())?;
+                let filter = state.create_physical_expr(filter, &schema)?;
+                scan = Arc::new(FilterExec::try_new(filter, scan)?);
+            }
+            inputs.push(project_plan_by_name(scan, &columns)?);
         }
         let decisive = filters
             .iter()
@@ -421,9 +489,9 @@ struct PublishedExec {
     keep: Option<Arc<dyn PhysicalExpr>>,
     /// The lifecycle versions, then the histories a source with detail reads.
     inputs: Vec<Arc<dyn ExecutionPlan>>,
-    /// Ascending executions, newest revision first: what a history is read
-    /// in.
-    order: LexOrdering,
+    /// What each input is read in: ascending executions, and the newest
+    /// revision of a history first.
+    order: Vec<LexOrdering>,
     /// One bounded partition of the source's schema.
     properties: Arc<PlanProperties>,
 }
@@ -432,8 +500,8 @@ impl PublishedExec {
     /// `source` of `tenant` as `schema`, from `inputs`.
     ///
     /// # Errors
-    /// Returns a planning error when the histories lack the columns they are
-    /// read in order of.
+    /// Returns a planning error when an input lacks the columns it is read in
+    /// order of.
     fn new(
         source: PublishedSource,
         tenant: DataTenantId,
@@ -441,25 +509,23 @@ impl PublishedExec {
         keep: Option<Arc<dyn PhysicalExpr>>,
         inputs: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Self> {
-        let ordered = |position: usize, name: &str, descending: bool| {
-            let options = arrow::compute::SortOptions {
-                descending,
-                nulls_first: true,
-            };
-            PhysicalSortExpr::new(Arc::new(Column::new(name, position)), options)
-        };
-        let columns = match inputs.get(1) {
-            Some(history) => (
-                history.schema().index_of("execution_id")?,
-                history.schema().index_of("sequence")?,
-            ),
-            None => (0, 1),
-        };
-        let order = LexOrdering::new([
-            ordered(columns.0, "execution_id", false),
-            ordered(columns.1, "sequence", true),
-        ])
-        .ok_or_else(|| DataFusionError::Internal("a history order is empty".to_owned()))?;
+        let order = inputs
+            .iter()
+            .zip([&["execution_id"][..], &["execution_id", "sequence"]])
+            .map(|(input, names)| {
+                let columns = names.iter().map(|name| {
+                    let options = arrow::compute::SortOptions {
+                        descending: *name == "sequence",
+                        nulls_first: true,
+                    };
+                    let column = Column::new(name, input.schema().index_of(name)?);
+                    Ok(PhysicalSortExpr::new(Arc::new(column), options))
+                });
+                let columns = columns.collect::<DataFusionResult<Vec<_>>>()?;
+                LexOrdering::new(columns)
+                    .ok_or_else(|| DataFusionError::Internal("an input has no order".to_owned()))
+            })
+            .collect::<DataFusionResult<Vec<_>>>()?;
         Ok(Self {
             source,
             tenant,
@@ -491,14 +557,18 @@ impl DisplayAs for PublishedExec {
 }
 
 impl ExecutionPlan for PublishedExec {
+    /// The operator's name in a plan.
     fn name(&self) -> &'static str {
         "PublishedExec"
     }
 
+    /// One bounded partition in no declared order: rows come in execution
+    /// order, but callers are promised none.
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
     }
 
+    /// The lifecycle versions, then the histories when the source reads them.
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         self.inputs.iter().collect()
     }
@@ -516,20 +586,23 @@ impl ExecutionPlan for PublishedExec {
             .map_or(Ok(TreeNodeRecursion::Continue), visit)
     }
 
+    /// Every row of an execution must reach the one partition that judges it.
     fn required_input_distribution(&self) -> Vec<Distribution> {
         vec![Distribution::SinglePartition; self.inputs.len()]
     }
 
+    /// Both inputs in execution order, which lets them be joined as they
+    /// arrive, and each history newest revision first, which its reader needs.
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
-        let mut required = vec![None; self.inputs.len()];
-        if let Some(history) = required.get_mut(1) {
-            *history = Some(OrderingRequirements::from(self.order.clone()));
-        }
-        required
+        let order = self.order.iter().cloned();
+        order.map(|order| Some(order.into())).collect()
     }
 
+    /// The same source over `children`.
+    ///
     /// # Errors
-    /// Returns a planning error when `children` lack a history's columns.
+    /// Returns a planning error when `children` lack a column they are read
+    /// in order of.
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
@@ -544,8 +617,12 @@ impl ExecutionPlan for PublishedExec {
         .map(|exec| Arc::new(exec) as Arc<dyn ExecutionPlan>)
     }
 
+    /// Derives the source's rows one execution at a time.
+    ///
     /// # Errors
-    /// Returns the error of opening either input.
+    /// Returns the error of opening either input. The stream returns the
+    /// error of reading one, and [`DataFusionError::ResourcesExhausted`] when
+    /// the query's memory pool refuses what an execution needs.
     fn execute(
         &self,
         partition: usize,
@@ -557,55 +634,357 @@ impl ExecutionPlan for PublishedExec {
             .map(|input| input.execute(partition, Arc::clone(&context)))
             .collect::<DataFusionResult<Vec<_>>>()?
             .into_iter();
-        let mut executions = inputs
+        let executions = inputs
             .next()
             .ok_or_else(|| DataFusionError::Internal("a source has no lifecycle".to_owned()))?;
-        let history = inputs.next();
-        let schema = self.schema();
-        let (source, tenant, keep) = (self.source, self.tenant, self.keep.clone());
-        let output = Arc::clone(&schema);
         let memory = MemoryConsumer::new("PublishedExec").register(context.memory_pool());
+        let ledger = governed(memory);
+        let mut histories = inputs.next().map(|stream| Histories {
+            stream,
+            ledger: ledger.clone(),
+            current: None,
+        });
+        let mut lifecycles = Lifecycles {
+            stream: executions,
+            tenant: self.tenant,
+            keep: self.keep.clone(),
+            ledger: ledger.clone(),
+            current: None,
+        };
+        let schema = self.schema();
+        let mut published = Published::new(self.source, Arc::clone(&schema), ledger);
         let rows = async_stream::try_stream! {
-            let mut versions = Vec::new();
-            while let Some(batch) = executions.next().await {
-                let batch = batch?;
-                memory.try_grow(batch.get_array_memory_size())?;
-                versions.push(batch);
-            }
-            let versions = concat_batches(&executions.schema(), &versions)?;
-            let mut published = Published::new(source, tenant, output, versions, memory, keep)?;
-            if let Some(batch) = published.emit(true)? {
-                yield batch;
-            }
-            if let Some(mut history) = history {
-                while let Some(batch) = history.next().await {
-                    let batch = batch?;
-                    let frames = FrameRows::new(&batch, "input_digest")?;
-                    for row in 0..batch.num_rows() {
-                        published.take(&frames, row)?;
-                        if let Some(batch) = published.emit(false)? {
-                            yield batch;
-                        }
+            while let Some(execution) = lifecycles.next().await? {
+                let selected = published.source.wanted(&execution.lifecycle);
+                let history = match (selected, &mut histories) {
+                    (Some(selected), Some(histories)) => {
+                        let Some(history) = histories.read(&execution, selected).await? else {
+                            continue;
+                        };
+                        Some(history)
                     }
-                }
-                published.end()?;
-                if let Some(batch) = published.emit(true)? {
+                    _ => None,
+                };
+                published.derive(&execution, history)?;
+                if let Some(batch) = published.emit(false)? {
                     yield batch;
                 }
+            }
+            if let Some(batch) = published.emit(true)? {
+                yield batch;
             }
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
     }
 }
 
+/// A ledger promising only what the pool behind `memory` grants it.
+fn governed(memory: MemoryReservation) -> ByteLedger {
+    let size = |bytes| usize::try_from(bytes).unwrap_or(usize::MAX);
+    ByteLedger::backed(move |change| {
+        match change {
+            LedgerChange::Reserve(bytes) => return memory.try_grow(size(bytes)).is_ok(),
+            LedgerChange::Hold(bytes) => memory.grow(size(bytes)),
+            LedgerChange::Return(bytes) => memory.shrink(size(bytes)),
+        }
+        true
+    })
+}
+
+/// One batch of lifecycle rows, held as long as a row of it is needed.
+struct Versions {
+    /// The rows. Declared first, so they are gone before their charge.
+    batch: RecordBatch,
+    /// Which of them the reader's filters keep; all of them without any.
+    kept: Option<BooleanArray>,
+    /// What they occupy.
+    charge: ByteCharge,
+}
+
+/// The row of one published version.
+#[derive(Clone)]
+struct Place {
+    /// The batch it is in.
+    versions: Arc<Versions>,
+    /// Its place there.
+    row: usize,
+}
+
+impl Place {
+    /// Whether the reader's filters keep this row.
+    fn kept(&self) -> bool {
+        self.versions
+            .kept
+            .as_ref()
+            .is_none_or(|kept| kept.is_valid(self.row) && kept.value(self.row))
+    }
+
+    /// About what this row occupies of its batch.
+    fn bytes(&self) -> u64 {
+        let rows = self.versions.batch.num_rows().max(1) as u64;
+        self.versions.charge.bytes().div_ceil(rows)
+    }
+}
+
+/// One published version as it is judged.
+#[derive(PartialEq)]
+struct Version {
+    /// The history it belongs to.
+    key: HistoryKey,
+    /// The kind, name and UID of the authorization parent it retains.
+    parent: [Option<String>; 3],
+    /// Its record.
+    lifecycle: Lifecycle,
+}
+
+impl Version {
+    /// What this occupies.
+    fn bytes(&self) -> u64 {
+        let parent: usize = self.parent.iter().flatten().map(String::len).sum();
+        let error = match self.lifecycle.terminal.as_ref().map(|end| &end.disposition) {
+            Some(Disposition::Stopped(error)) => error.code.len() + error.message.len(),
+            _ => 0,
+        };
+        // A growing directory holds its entries twice while it moves them.
+        (2 * size_of::<(Self, Place)>() + parent + error) as u64
+    }
+}
+
 /// One execution whose published versions agree.
 struct Execution {
+    /// Its identity as stored, which both tables are ordered by.
+    identity: String,
     /// Its history's key.
     key: HistoryKey,
     /// Its current version.
     lifecycle: Lifecycle,
-    /// The place of each distinct version, by version, the current one last.
-    rows: Vec<(i64, u32)>,
+    /// Each distinct version with its row, in order, the current one last.
+    versions: Vec<(Version, Place)>,
+    /// What the versions occupy.
+    _charge: ByteCharge,
+}
+
+impl Execution {
+    /// The execution stored as `identity` that `versions`, which `charge`
+    /// pays for, publish; `None` when they contradict each other in what they
+    /// record, the parent they retain or the history they name.
+    fn judged(
+        identity: String,
+        mut versions: Vec<(Version, Place)>,
+        charge: ByteCharge,
+    ) -> Option<Self> {
+        let (first, _) = versions.first()?;
+        let key = first.key;
+        let agree = versions
+            .iter()
+            .all(|(version, _)| version.key == key && version.parent == first.parent);
+        if !agree || key.execution.to_string() != identity {
+            return None;
+        }
+        let lifecycles = versions
+            .iter()
+            .map(|(version, _)| version.lifecycle.clone());
+        let lifecycle = latest(lifecycles).ok()??;
+        versions.sort_by_key(|(version, _)| version.lifecycle.version);
+        Some(Self {
+            identity,
+            key,
+            lifecycle,
+            versions,
+            _charge: charge,
+        })
+    }
+}
+
+/// The published executions, one at a time out of ordered lifecycle rows.
+struct Lifecycles {
+    /// The rows, by execution.
+    stream: SendableRecordBatchStream,
+    /// The reader's tenant.
+    tenant: DataTenantId,
+    /// Keeps the executions it is true of.
+    keep: Option<Arc<dyn PhysicalExpr>>,
+    /// Charged for everything held.
+    ledger: ByteLedger,
+    /// The batch being read and the next row of it.
+    current: Option<(Arc<Versions>, LifecycleRows, usize)>,
+}
+
+impl Lifecycles {
+    /// Reach the next row, reading batches as they are needed, and return its
+    /// execution identity; `None` after the last one.
+    ///
+    /// # Errors
+    /// Returns the read's error, that of evaluating a filter, a decoding
+    /// error, and [`DataFusionError::ResourcesExhausted`] when a batch does
+    /// not fit.
+    async fn peek(&mut self) -> DataFusionResult<Option<Option<&str>>> {
+        while self
+            .current
+            .as_ref()
+            .is_none_or(|(versions, _, row)| *row >= versions.batch.num_rows())
+        {
+            self.current = None;
+            let Some(batch) = self.stream.next().await.transpose()? else {
+                return Ok(None);
+            };
+            let charge = self
+                .ledger
+                .try_charge(batch.get_array_memory_size() as u64)
+                .map_err(|refusal| pressure(&refusal))?;
+            let rows = LifecycleRows::new(&batch)?;
+            let kept = match &self.keep {
+                Some(keep) => {
+                    let kept = keep.evaluate(&batch)?.into_array(batch.num_rows())?;
+                    Some(kept.as_boolean().clone())
+                }
+                None => None,
+            };
+            let versions = Versions {
+                batch,
+                kept,
+                charge,
+            };
+            self.current = Some((Arc::new(versions), rows, 0));
+        }
+        let current = self.current.as_ref();
+        Ok(current.map(|(_, rows, row)| rows.identity(*row)))
+    }
+
+    /// Take the reached row; `None` when no writer could have stored it.
+    fn take(&mut self) -> Option<(Version, Place)> {
+        let (versions, rows, next) = self.current.as_mut()?;
+        let row = *next;
+        *next += 1;
+        let version = Version {
+            key: rows.key(self.tenant, row)?,
+            parent: rows.parent(row).map(|part| part.map(str::to_owned)),
+            lifecycle: rows.lifecycle(row)?,
+        };
+        let place = Place {
+            versions: Arc::clone(versions),
+            row,
+        };
+        Some((version, place))
+    }
+
+    /// The next execution the reader's filters keep whose records agree;
+    /// `None` after the last one. One whose records contradict each other, or
+    /// that no writer could have stored, is logged and left out.
+    ///
+    /// # Errors
+    /// As [`Self::peek`].
+    async fn next(&mut self) -> DataFusionResult<Option<Execution>> {
+        while let Some(identity) = self.peek().await? {
+            let Some(identity) = identity.map(str::to_owned) else {
+                tracing::warn!("a published version names no execution");
+                self.take();
+                continue;
+            };
+            let mut charge = self.ledger.empty_charge();
+            let mut group = Some(Vec::<(Version, Place)>::new());
+            while self.peek().await? == Some(Some(identity.as_str())) {
+                let Some((version, place)) = self.take() else {
+                    group = None;
+                    continue;
+                };
+                if let Some(group) = &mut group
+                    && !group.iter().any(|(held, _)| *held == version)
+                {
+                    charge
+                        .try_grow(version.bytes())
+                        .map_err(|refusal| pressure(&refusal))?;
+                    group.push((version, place));
+                }
+            }
+            let judged =
+                group.and_then(|versions| Execution::judged(identity.clone(), versions, charge));
+            let Some(execution) = judged else {
+                tracing::warn!(
+                    execution_id = identity,
+                    "an execution's published versions contradict each other"
+                );
+                continue;
+            };
+            if execution.versions.last().is_some_and(|(_, row)| row.kept()) {
+                return Ok(Some(execution));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The selected histories, one at a time out of ordered frames.
+struct Histories {
+    /// The frames, by execution and then newest revision first.
+    stream: SendableRecordBatchStream,
+    /// Charged for everything held.
+    ledger: ByteLedger,
+    /// The batch being read, how many rows it has, the next of them, and what
+    /// it occupies.
+    current: Option<(FrameRows, usize, usize, ByteCharge)>,
+}
+
+impl Histories {
+    /// The history of `execution` that `selected` ends, passing over every
+    /// frame before it. The caller asks in ascending order. `None`, logged,
+    /// when the selected history is absent, incomplete or corrupt.
+    ///
+    /// # Errors
+    /// Returns the read's error, a decoding error, and
+    /// [`DataFusionError::ResourcesExhausted`] when the history does not fit.
+    async fn read(
+        &mut self,
+        execution: &Execution,
+        selected: Pointer,
+    ) -> DataFusionResult<Option<History>> {
+        let mut reader = HistoryReader::new(&self.ledger, &[(execution.key, selected)])
+            .map_err(|refusal| pressure(&refusal))?;
+        loop {
+            let Some((frames, rows, next, _)) = &mut self.current else {
+                let Some(batch) = self.stream.next().await.transpose()? else {
+                    break;
+                };
+                let charge = self
+                    .ledger
+                    .try_charge(batch.get_array_memory_size() as u64)
+                    .map_err(|refusal| pressure(&refusal))?;
+                self.current = Some((FrameRows::new(&batch)?, batch.num_rows(), 0, charge));
+                continue;
+            };
+            if *next >= *rows {
+                self.current = None;
+                continue;
+            }
+            match frames.identity(*next).cmp(&Some(&execution.identity)) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    if let Some(frame) = frames.frame(execution.key, *next) {
+                        let charge = self
+                            .ledger
+                            .try_charge(frame.bytes.len() as u64)
+                            .map_err(|refusal| pressure(&refusal))?;
+                        reader.take(HeldFrame::new(frame.into_owned(), charge));
+                    }
+                }
+                Ordering::Greater => break,
+            }
+            *next += 1;
+        }
+        match reader.finish().next() {
+            Some((_, Ok(history))) => Ok(Some(history)),
+            Some((_, Err(HistoryError::Pressure(refusal)))) => Err(pressure(&refusal)),
+            Some((_, Err(error))) => {
+                tracing::warn!(
+                    execution_id = execution.identity,
+                    %error,
+                    "a published execution's selected history cannot be used"
+                );
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
 }
 
 /// The rows of one source, as they are derived.
@@ -616,216 +995,46 @@ struct Published {
     schema: SchemaRef,
     /// The computed columns.
     computed: SchemaRef,
-    /// Every lifecycle version read, whose columns rows repeat.
-    versions: RecordBatch,
-    /// The executions still to be derived from their history.
-    waiting: HashMap<ExecutionId, (Pointer, Execution)>,
-    /// The one whose frames are arriving.
-    reading: Option<(Execution, HistoryReader)>,
-    /// Derived rows not yet emitted, by the version each repeats.
-    staged: Vec<(u32, StagedRow)>,
-    /// What [`Self::staged`] holds.
-    staged_bytes: usize,
-    /// Counts what a history being read holds.
+    /// Charged for everything held.
     ledger: ByteLedger,
-    /// Bytes of `versions`, always held.
-    base: usize,
-    /// The query's memory.
-    memory: MemoryReservation,
+    /// Derived rows not yet emitted, by the version each repeats.
+    staged: Vec<(Place, StagedRow)>,
+    /// What [`Self::staged`] occupies.
+    staging: ByteCharge,
+    /// What the last batch emitted took, until its consumer asks for more.
+    emitted: ByteCharge,
 }
 
 impl Published {
-    /// Judge every version read, and stage the rows that need no history.
-    ///
-    /// # Errors
-    /// Returns a decoding error when the lifecycle's columns are not its
-    /// table's, and the evaluation error of `keep`.
-    fn new(
-        source: PublishedSource,
-        tenant: DataTenantId,
-        schema: SchemaRef,
-        versions: RecordBatch,
-        memory: MemoryReservation,
-        keep: Option<Arc<dyn PhysicalExpr>>,
-    ) -> DataFusionResult<Self> {
-        let executions = Self::judged(tenant, &versions)?;
-        let kept = keep
-            .map(|keep| {
-                keep.evaluate(&versions)?
-                    .into_array(versions.num_rows())
-                    .map(|kept| kept.as_boolean().clone())
-            })
-            .transpose()?;
-        let mut published = Self {
+    /// No rows of `source` yet, to be shown as `schema`.
+    fn new(source: PublishedSource, schema: SchemaRef, ledger: ByteLedger) -> Self {
+        Self {
             source,
             schema,
             computed: source.computed(),
-            versions,
-            waiting: HashMap::new(),
-            reading: None,
             staged: Vec::new(),
-            staged_bytes: 0,
-            ledger: ByteLedger::new(u64::MAX),
-            base: memory.size(),
-            memory,
-        };
-        for execution in executions {
-            let Some((_, current)) = execution.rows.last() else {
-                continue;
-            };
-            let current = *current as usize;
-            if kept
-                .as_ref()
-                .is_some_and(|kept| kept.is_null(current) || !kept.value(current))
-            {
-                continue;
-            }
-            if let Some(selected) = source.wanted(&execution.lifecycle) {
-                published
-                    .waiting
-                    .insert(execution.key.execution, (selected, execution));
-            } else {
-                published.derive(&execution, None)?;
-            }
-        }
-        Ok(published)
-    }
-
-    /// The executions of `versions` whose records agree. One whose records
-    /// contradict each other, or that no writer could have stored, is logged
-    /// and left out.
-    ///
-    /// # Errors
-    /// Returns a decoding error when the columns are not the table's.
-    fn judged(tenant: DataTenantId, versions: &RecordBatch) -> DataFusionResult<Vec<Execution>> {
-        let rows = LifecycleRows::new(versions)?;
-        let mut grouped: HashMap<ExecutionId, Option<Vec<Version>>> = HashMap::new();
-        for (row, place) in (0..versions.num_rows()).zip(0_u32..) {
-            let Some(execution) = rows.execution(row) else {
-                tracing::warn!("a published version names no execution");
-                continue;
-            };
-            let group = grouped.entry(execution).or_insert_with(|| Some(Vec::new()));
-            match (rows.key(tenant, row), rows.lifecycle(row)) {
-                (Some(key), Some(lifecycle)) => {
-                    if let Some(group) = group {
-                        group.push((key, lifecycle, place));
-                    }
-                }
-                _ => *group = None,
-            }
-        }
-        let mut judged = Vec::with_capacity(grouped.len());
-        for (execution_id, group) in grouped {
-            let agreed = group.and_then(|group| {
-                let key = group.first()?.0;
-                if group.iter().any(|(other, _, _)| *other != key) {
-                    return None;
-                }
-                let mut rows: Vec<_> = group
-                    .iter()
-                    .map(|(_, lifecycle, place)| (lifecycle.version, *place))
-                    .collect();
-                rows.sort_unstable();
-                rows.dedup_by_key(|(version, _)| *version);
-                let lifecycle = latest(group.into_iter().map(|(_, lifecycle, _)| lifecycle));
-                Some(Execution {
-                    key,
-                    lifecycle: lifecycle.ok()??,
-                    rows,
-                })
-            });
-            if let Some(execution) = agreed {
-                judged.push(execution);
-            } else {
-                tracing::warn!(
-                    %execution_id,
-                    "an execution's published versions contradict each other"
-                );
-            }
-        }
-        Ok(judged)
-    }
-
-    /// Take the frame `row` stores when a waiting execution selects it.
-    ///
-    /// # Errors
-    /// Returns [`DataFusionError::ResourcesExhausted`] when it does not fit.
-    fn take(&mut self, frames: &FrameRows, row: usize) -> DataFusionResult<()> {
-        let Some(execution) = frames.execution(row) else {
-            return Ok(());
-        };
-        if self
-            .reading
-            .as_ref()
-            .is_none_or(|(reading, _)| reading.key.execution != execution)
-        {
-            self.end()?;
-            let Some((selected, waiting)) = self.waiting.remove(&execution) else {
-                return Ok(());
-            };
-            let reader = HistoryReader::new(&self.ledger, &[(waiting.key, selected)])
-                .map_err(|error| pressure(&error))?;
-            self.reading = Some((waiting, reader));
-        }
-        let Some((reading, reader)) = &mut self.reading else {
-            return Ok(());
-        };
-        let Some(frame) = frames.frame(reading.key, row) else {
-            return Ok(());
-        };
-        self.memory.try_resize(
-            self.base + self.staged_bytes + held(&self.ledger) + frame.bytes.len().max(FRAME_BYTES),
-        )?;
-        let charge = self
-            .ledger
-            .try_charge(frame.bytes.len() as u64)
-            .map_err(|error| pressure(&error))?;
-        reader.take(HeldFrame::new(frame.into_owned(), charge));
-        Ok(())
-    }
-
-    /// Derive the execution being read, now that its frames all arrived. One
-    /// whose selected history is absent, incomplete or corrupt has no rows.
-    ///
-    /// # Errors
-    /// Returns [`DataFusionError::ResourcesExhausted`] when its history does
-    /// not fit, and the encoding error of a row.
-    fn end(&mut self) -> DataFusionResult<()> {
-        let Some((execution, reader)) = self.reading.take() else {
-            return Ok(());
-        };
-        let Some((_, history)) = reader.finish().next() else {
-            return Ok(());
-        };
-        match history {
-            Ok(history) => {
-                // ponytail: the pool learns of a decode after it, at most one
-                // history's; charge a footprint first if pools get that small.
-                self.memory
-                    .try_resize(self.base + self.staged_bytes + held(&self.ledger))?;
-                self.derive(&execution, Some(history))
-            }
-            Err(HistoryError::Pressure(refusal)) => Err(pressure(&refusal)),
-            Err(error) => {
-                tracing::warn!(
-                    execution_id = %execution.key.execution,
-                    %error,
-                    "a published execution's selected history cannot be used"
-                );
-                Ok(())
-            }
+            staging: ledger.empty_charge(),
+            emitted: ledger.empty_charge(),
+            ledger,
         }
     }
 
     /// Stage the rows of `execution`, from the `history` its source selects.
     ///
     /// # Errors
-    /// Returns the encoding error of a value.
+    /// Returns [`DataFusionError::ResourcesExhausted`] when they do not fit,
+    /// and the encoding error of a value.
     fn derive(&mut self, execution: &Execution, history: Option<History>) -> DataFusionResult<()> {
-        let Some(&(_, current)) = execution.rows.last() else {
+        let Some((_, current)) = execution.versions.last() else {
             return Ok(());
         };
+        // A value is built and then encoded, neither larger than what the
+        // history occupies decoded.
+        let _copies = history
+            .as_ref()
+            .map(|history| self.ledger.try_charge(2 * history.memory.bytes()))
+            .transpose()
+            .map_err(|refusal| pressure(&refusal))?;
         let won = execution
             .lifecycle
             .terminal
@@ -844,7 +1053,7 @@ impl Published {
         );
         if reads_end && won.is_some() && won != selected {
             tracing::warn!(
-                execution_id = %execution.key.execution,
+                execution_id = execution.identity,
                 "the published result is not the one its history holds"
             );
             return Ok(());
@@ -872,33 +1081,41 @@ impl Published {
         }
     }
 
-    /// Stage the activated input `history` admitted, beside version `row`.
+    /// Stage the activated input `history` admitted, beside the version at
+    /// `place`.
     ///
     /// # Errors
-    /// Returns the encoding error of a value.
-    fn input(&mut self, row: u32, history: History) -> DataFusionResult<()> {
-        let origin = self
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the row does not
+    /// fit, and the encoding error of a value.
+    fn input(&mut self, place: &Place, history: History) -> DataFusionResult<()> {
+        let origin = place
             .versions
+            .batch
             .column_by_name("origin")
-            .map(|origin| cast(origin, &DataType::Utf8))
+            .map(|origin| cast(&origin.slice(place.row, 1), &DataType::Utf8))
             .transpose()?;
-        let origin = origin
-            .as_ref()
-            .map_or("", |origin| origin.as_string::<i32>().value(row as usize));
+        let direct = origin.is_some_and(|origin| origin.as_string::<i32>().value(0) == DIRECT);
         let admission = history.admission;
         let inputs = match &admission.source {
             Some(Activated::Schedule(selector)) => serde_json::to_value(selector),
             Some(Activated::PullRequest(pins)) => serde_json::to_value(pins),
-            None => serde_json::to_value(&admission.inputs),
+            Some(Activated::Submission(_)) | None => serde_json::to_value(&admission.inputs),
         }
         .map_err(external)?;
-        let activation =
-            (origin == SUBMITTED).then(|| json!({ "route_overrides": admission.routes }));
-        let queued = Cell::Flag(origin != DIRECT);
+        let activation = match &admission.source {
+            Some(Activated::Submission(submitted)) => {
+                let activation = Activation {
+                    route_overrides: &admission.routes,
+                    submitted,
+                };
+                Some(serde_json::to_value(activation).map_err(external)?)
+            }
+            _ => None,
+        };
         self.stage(
-            row,
+            place,
             vec![
-                queued,
+                Cell::Flag(!direct),
                 variant(Some(&inputs))?,
                 variant(activation.as_ref())?,
             ],
@@ -906,58 +1123,40 @@ impl Published {
     }
 
     /// Stage one `status` row for each version of the ended `execution`, and
-    /// one `checkpoint` of the progress its `history` selected.
-    ///
-    /// The outcome is left out, which only `execution_outputs` grants, and so
-    /// is one a loser had recorded.
+    /// one `checkpoint` of the [`progress`] its `history` selected.
     ///
     /// # Errors
-    /// Returns the encoding error of a value.
+    /// Returns [`DataFusionError::ResourcesExhausted`] when a row does not
+    /// fit, and the encoding error of a value.
     fn events(
         &mut self,
         execution: &Execution,
         history: Option<History>,
         won: bool,
     ) -> DataFusionResult<()> {
-        let id = execution.key.execution;
-        let (statuses, codes) = {
-            let column = |name: &str| {
-                let column = self.versions.column_by_name(name);
-                let column =
-                    column.ok_or_else(|| ArrowError::SchemaError(format!("no {name} column")))?;
-                Ok::<_, ArrowError>(cast(column, &DataType::Utf8)?.as_string::<i32>().clone())
+        let id = &execution.identity;
+        for (Version { lifecycle, .. }, place) in &execution.versions {
+            let code = match lifecycle.terminal.as_ref().map(|end| &end.disposition) {
+                Some(Disposition::Stopped(error)) => Some(error.code.as_str()),
+                _ => None,
             };
-            (column("status")?, column("error_code")?)
-        };
-        for &(version, row) in &execution.rows {
-            let place = row as usize;
-            let code = codes.is_valid(place).then(|| codes.value(place));
             self.stage(
-                row,
+                place,
                 vec![
-                    Cell::text(Some(format!("{id}-v{version}"))),
-                    Cell::Int(Some(version)),
+                    Cell::text(Some(format!("{id}-v{}", lifecycle.version))),
+                    Cell::Int(Some(lifecycle.version)),
                     Cell::text(Some("status")),
-                    Cell::text(Some(statuses.value(place))),
+                    Cell::text(Some(<&'static str>::from(lifecycle.status))),
                     Cell::text(code),
                     Cell::Variant(None),
                 ],
             )?;
         }
-        let (Some(history), Some(&(_, current))) = (history, execution.rows.last()) else {
+        let (Some(history), Some((_, current))) = (history, execution.versions.last()) else {
             return Ok(());
         };
         let revision = history.chain.selected().revision;
-        let mut state = history.state;
-        state.failure = None;
-        let ended = state.terminal.take().filter(|_| won);
-        let mut value = serde_json::to_value(state).map_err(external)?;
-        if let (Some(ended), Value::Object(value)) = (ended, &mut value) {
-            value.insert(
-                "terminal".to_owned(),
-                json!({ "result_id": ended.result_id }),
-            );
-        }
+        let value = progress(history.state, won).map_err(external)?;
         self.stage(
             current,
             vec![
@@ -971,14 +1170,20 @@ impl Published {
         )
     }
 
-    /// Stage one row repeating version `row` beside its computed `cells`.
+    /// Stage one row repeating the version at `place` beside its computed
+    /// `cells`.
     ///
     /// # Errors
-    /// Returns [`ArrowError`] when a cell does not fit its column.
-    fn stage(&mut self, row: u32, cells: Vec<Cell>) -> DataFusionResult<()> {
+    /// Returns [`DataFusionError::ResourcesExhausted`] when it does not fit,
+    /// and the [`ArrowError`] of a cell that does not fit its column.
+    fn stage(&mut self, place: &Place, cells: Vec<Cell>) -> DataFusionResult<()> {
         let staged = StagedRow::new(Arc::clone(&self.computed), cells)?;
-        self.staged_bytes += staged.owned_bytes();
-        self.staged.push((row, staged));
+        // A growing directory holds its entries twice while it moves them.
+        let held = staged.owned_bytes() + 2 * size_of::<(Place, StagedRow)>();
+        self.staging
+            .try_grow(held as u64)
+            .map_err(|refusal| pressure(&refusal))?;
+        self.staged.push((place.clone(), staged));
         Ok(())
     }
 
@@ -989,29 +1194,45 @@ impl Published {
     /// Returns [`DataFusionError::ResourcesExhausted`] when the batch does
     /// not fit, and the Arrow error of a column that does not convert.
     fn emit(&mut self, all: bool) -> DataFusionResult<Option<RecordBatch>> {
-        let full = self.staged.len() >= BATCH_ROWS || self.staged_bytes >= BATCH_BYTES;
+        let full = self.staged.len() >= BATCH_ROWS || self.staging.bytes() >= BATCH_BYTES;
         if self.staged.is_empty() || !(all || full) {
             return Ok(None);
         }
-        self.memory
-            .try_resize(self.base + 2 * self.staged_bytes + held(&self.ledger))?;
-        let (places, rows): (Vec<u32>, Vec<StagedRow>) =
+        let repeated: u64 = self.staged.iter().map(|(place, _)| place.bytes()).sum();
+        self.emitted = self.ledger.empty_charge();
+        self.emitted
+            .try_grow(self.staging.bytes() + repeated)
+            .map_err(|refusal| pressure(&refusal))?;
+        let _staging = std::mem::replace(&mut self.staging, self.ledger.empty_charge());
+        let (places, rows): (Vec<Place>, Vec<StagedRow>) =
             std::mem::take(&mut self.staged).into_iter().unzip();
-        self.staged_bytes = 0;
-        let places = UInt32Array::from(places);
         let computed = StagedRow::project(&rows)?;
+        let mut held: Vec<&Arc<Versions>> = Vec::new();
+        let mut picked = Vec::with_capacity(places.len());
+        for Place { versions, row } in &places {
+            // Rows come in the order their batches did, so the last is likely.
+            let at = held.iter().rposition(|held| Arc::ptr_eq(held, versions));
+            let at = at.unwrap_or_else(|| {
+                held.push(versions);
+                held.len() - 1
+            });
+            picked.push((at, *row));
+        }
         let columns = self
             .schema
             .fields()
             .iter()
             .map(|field| {
                 let name = field.name();
+                let repeated = self.source.repeated(name);
+                let stored: Option<Vec<_>> = held
+                    .iter()
+                    .map(|held| held.batch.column_by_name(repeated).map(AsRef::as_ref))
+                    .collect();
                 let column: ArrayRef = if let Some(column) = computed.column_by_name(name) {
                     Arc::clone(column)
-                } else if let Some(column) =
-                    self.versions.column_by_name(self.source.repeated(name))
-                {
-                    take(column, &places, None)?
+                } else if let Some(stored) = stored {
+                    interleave(&stored, &picked)?
                 } else {
                     new_null_array(field.data_type(), places.len())
                 };
@@ -1029,14 +1250,130 @@ impl Published {
     }
 }
 
-/// What `ledger` counts, as the memory pool counts.
-fn held(ledger: &ByteLedger) -> usize {
-    usize::try_from(ledger.used()).unwrap_or(usize::MAX)
+/// The accepted request context of a submission, its `activation` value.
+#[derive(Serialize)]
+struct Activation<'a> {
+    /// Per-task Agent route overrides the submission carried.
+    route_overrides: &'a BTreeMap<TaskId, ExecutionRoute>,
+    /// Its idempotency key, request digest and accepted authority.
+    #[serde(flatten)]
+    submitted: &'a Submitted,
 }
 
-/// The refusal of memory a history needs.
-fn pressure(error: &dyn std::fmt::Display) -> DataFusionError {
-    DataFusionError::ResourcesExhausted(error.to_string())
+/// The recorded progress `execution_events` shows of an ended execution.
+#[derive(Serialize)]
+struct Progress {
+    /// What it was accepted for.
+    identity: Option<ExecutionIdentity>,
+    /// Every attempt that counts.
+    invocations: Vec<Invocation>,
+    /// Every accepted publication.
+    publications: Vec<Accepted>,
+    /// Every settled speculative disposition.
+    controls: Vec<ControlRecord>,
+    /// The deferred inputs it was parked for.
+    waiting: BTreeSet<SlotName>,
+    /// The evidence each deferred input was supplied from.
+    evidence: BTreeMap<SlotName, EvidenceId>,
+    /// Every approval occurrence it reached.
+    approvals: Vec<RecordedApproval>,
+    /// The tasks still holding for deferred inputs.
+    input_waits: Vec<InputWait>,
+    /// The result it won with, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal: Option<Ended>,
+}
+
+/// One invocation attempt.
+#[derive(Serialize)]
+struct Invocation {
+    /// Its place in commit order.
+    sequence: i64,
+    /// The step or requirement and its attempt.
+    producer: Producer,
+    /// What it settled as, once it did.
+    settlement: Option<InvocationSettlement>,
+}
+
+/// One accepted publication without its custody.
+#[derive(Serialize)]
+struct Accepted {
+    /// Its place in commit order.
+    sequence: i64,
+    /// The publication as public reads return it.
+    publication: Publication,
+}
+
+/// The outcome of a winner, by name only.
+#[derive(Serialize)]
+struct Ended {
+    /// The result.
+    result_id: VerificationResultId,
+}
+
+/// The progress of `state` a reader granted `execution_events` may see.
+///
+/// It leaves out what is kept only to recover the execution: where a
+/// publication's bytes are stored and the call that made it, frozen fanout
+/// items, Agent session turns, and the counters of unfinished attempts. It
+/// also leaves out the outcome, which only `execution_outputs` grants, and
+/// names its result only when the execution `won`, so one a loser had
+/// recorded is not mentioned.
+///
+/// # Errors
+/// Returns the JSON error of a value that does not encode.
+fn progress(state: ExecutionState, won: bool) -> Result<Value, serde_json::Error> {
+    // Named in full, so a new field is shown only once someone decides so.
+    let ExecutionState {
+        format: _,
+        identity,
+        sequence: _,
+        invocations,
+        publications,
+        controls,
+        terminal,
+        failure: _,
+        waiting,
+        evidence,
+        approvals,
+        input_waits,
+        agent_sessions: _,
+    } = state;
+    serde_json::to_value(Progress {
+        identity,
+        invocations: invocations
+            .into_iter()
+            .filter(|invocation| !invocation.released)
+            .map(|invocation| Invocation {
+                sequence: invocation.sequence,
+                producer: invocation.producer,
+                settlement: invocation.settlement,
+            })
+            .collect(),
+        publications: publications
+            .into_iter()
+            .map(|accepted| Accepted {
+                sequence: accepted.sequence,
+                publication: accepted.publication,
+            })
+            .collect(),
+        controls: controls
+            .into_iter()
+            .filter(|control| matches!(control, ControlRecord::Disposition { .. }))
+            .collect(),
+        waiting,
+        evidence,
+        approvals,
+        input_waits,
+        terminal: terminal.filter(|_| won).map(|end| Ended {
+            result_id: end.result_id,
+        }),
+    })
+}
+
+/// The refusal of memory an execution needs.
+fn pressure(refusal: &dyn std::fmt::Display) -> DataFusionError {
+    DataFusionError::ResourcesExhausted(refusal.to_string())
 }
 
 /// A value that does not encode.

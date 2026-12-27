@@ -19,7 +19,8 @@ impl Oracle {
     /// lifecycle and selected history of an isolated store.
     #[cfg(feature = "test-support")]
     pub fn publish_verification_sources_for_test(&self) {
-        self.published_sources
+        self.planner
+            .published_sources
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -48,10 +49,7 @@ impl Oracle {
             );
             return Err(BifrostError::QueryForbidden);
         }
-        #[cfg(feature = "test-support")]
-        if self
-            .published_sources
-            .load(std::sync::atomic::Ordering::Acquire)
+        if self.planner.publishes_sources()
             && tables
                 .iter()
                 .any(|table| PublishedSource::of(table).is_some())

@@ -3177,7 +3177,9 @@ mod unit_tests {
     /// loss is uncounted, or a slot stays held.
     #[tokio::test(flavor = "current_thread")]
     async fn a_direct_pair_spends_its_reservation_and_is_counted_when_lost() {
+        /// The table the input and outcome rows are delivered to.
         const HISTORY: &str = "bifrost.verification.execution_history";
+        /// The table the lifecycle summary is delivered to.
         const EXECUTIONS: &str = "bifrost.verification.executions";
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let metrics = recorder.handle();

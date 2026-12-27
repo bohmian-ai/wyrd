@@ -127,8 +127,6 @@ impl Oracle {
             tail_discovery: config.tail_discovery,
             #[cfg(feature = "test-support")]
             fail_next_analytical_plan: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "test-support")]
-            published_sources: std::sync::atomic::AtomicBool::new(false),
             audit: config.audit,
             #[cfg(feature = "test-support")]
             profiles: {

@@ -17,13 +17,15 @@ use vala_verify_history::{
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::vala::managed_columns::{SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME};
 use wyrd_spec::verification::VerificationError;
 
 use crate::tables::verification::DATA;
 
 /// The columns [`FrameRows`] decodes, under their stored names.
-pub(super) const FRAME_COLUMNS: [&str; 10] = [
+pub(super) const FRAME_COLUMNS: [&str; 11] = [
     "execution_id",
+    "admission_at",
     "format",
     "sequence",
     "digest",
@@ -110,6 +112,8 @@ fn instant(column: &Int64Array, row: usize) -> Option<DateTime<Utc>> {
 pub struct FrameRows {
     /// Execution identities.
     execution: StringArray,
+    /// Admission instants.
+    admission: Int64Array,
     /// History formats.
     format: Int64Array,
     /// Revisions.
@@ -131,12 +135,11 @@ pub struct FrameRows {
 }
 
 impl FrameRows {
-    /// The rows of `batch`, whose own input digest is the column `input`: a
-    /// join with the lifecycle, which has one too, must rename it.
+    /// The rows of `batch`.
     ///
     /// # Errors
     /// Returns [`ArrowError`] when a column is absent or not of its type.
-    pub fn new(batch: &RecordBatch, input: &str) -> Result<Self, ArrowError> {
+    pub fn new(batch: &RecordBatch) -> Result<Self, ArrowError> {
         let data = batch
             .column_by_name(DATA)
             .ok_or_else(|| ArrowError::SchemaError(format!("no {DATA} column")))?;
@@ -151,11 +154,12 @@ impl FrameRows {
         }
         Ok(Self {
             execution: text(batch, "execution_id")?,
+            admission: instants(batch, "admission_at")?,
             format: int(batch, "format")?,
             sequence: int(batch, "sequence")?,
             digest: text(batch, "digest")?,
             predecessor: text(batch, "predecessor_digest")?,
-            input: text(batch, input)?,
+            input: text(batch, "input_digest")?,
             facts: int(batch, "facts")?,
             ordinal: int(batch, "ordinal")?,
             frames: int(batch, "frames")?,
@@ -163,11 +167,16 @@ impl FrameRows {
         })
     }
 
-    /// Whether `row` holds a frame at all, which an unmatched lifecycle row
-    /// of a join does not.
+    /// Whether `row` holds a frame at all, which a lifecycle row beside the
+    /// frames of one read does not.
     #[must_use]
     pub fn present(&self, row: usize) -> bool {
         self.sequence.is_valid(row)
+    }
+
+    /// The execution identity `row` stores, as it is ordered by.
+    pub(super) fn identity(&self, row: usize) -> Option<&str> {
+        at(&self.execution, row)
     }
 
     /// The execution `row` belongs to; `None` for an identity no writer
@@ -177,13 +186,29 @@ impl FrameRows {
         at(&self.execution, row)?.parse().ok()
     }
 
-    /// The frame of `key` that `row` stores, borrowing its bytes.
+    /// The history of `tenant` that `row` belongs to; `None` for an identity
+    /// no writer stores.
+    #[must_use]
+    pub fn key(&self, tenant: DataTenantId, row: usize) -> Option<HistoryKey> {
+        Some(HistoryKey {
+            tenant,
+            execution: self.execution(row)?,
+            admission_at: instant(&self.admission, row)?,
+        })
+    }
+
+    /// The frame of `key` that `row` stores, borrowing its bytes; `None`
+    /// when `row` was stored under another admission than `key` names, which
+    /// makes it no part of that history whatever its header says.
     ///
     /// A row whose header no writer could have stored is logged and has none:
     /// it is evidence of nothing, and a revision that needed it stays
     /// incomplete.
     #[must_use]
     pub fn frame(&self, key: HistoryKey, row: usize) -> Option<Frame<'_>> {
+        if number(&self.admission, row) != Some(key.admission_at.timestamp_micros()) {
+            return None;
+        }
         let small = |column| number(column, row).and_then(|value| u32::try_from(value).ok());
         let frame = (|| {
             let parent = match (
@@ -257,6 +282,8 @@ pub struct LifecycleRows {
     started: Int64Array,
     /// Winning ends.
     ended: Int64Array,
+    /// The kind, name and UID of the retained authorization parents.
+    parent: [StringArray; 3],
 }
 
 impl LifecycleRows {
@@ -280,6 +307,11 @@ impl LifecycleRows {
             verdict: text(batch, "verdict")?,
             started: instants(batch, "started_at")?,
             ended: instants(batch, "ended_at")?,
+            parent: [
+                text(batch, SUBJECT_KIND)?,
+                text(batch, SUBJECT_NAME)?,
+                text(batch, SUBJECT_CARD_UID)?,
+            ],
         })
     }
 
@@ -288,6 +320,17 @@ impl LifecycleRows {
     #[must_use]
     pub fn execution(&self, row: usize) -> Option<ExecutionId> {
         at(&self.execution, row)?.parse().ok()
+    }
+
+    /// The execution identity `row` stores, as it is ordered by.
+    pub(super) fn identity(&self, row: usize) -> Option<&str> {
+        at(&self.execution, row)
+    }
+
+    /// The kind, name and UID of the authorization parent `row` retains,
+    /// which every version of an execution repeats.
+    pub(super) fn parent(&self, row: usize) -> [Option<&str>; 3] {
+        self.parent.each_ref().map(|column| at(column, row))
     }
 
     /// The history of `tenant` that `row` publishes; `None` for an identity

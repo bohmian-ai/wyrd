@@ -554,7 +554,7 @@ async fn send(
     ledger: &ByteLedger,
     frames: &mpsc::Sender<HeldFrame>,
 ) -> Result<(), StateError> {
-    let rows = FrameRows::new(batch, "input_digest").map_err(|error| undecoded(&error))?;
+    let rows = FrameRows::new(batch).map_err(|error| undecoded(&error))?;
     for row in 0..batch.num_rows() {
         let Some(frame) = rows
             .execution(row)
@@ -628,7 +628,7 @@ fn statement(condition: &str) -> BifrostQueryRequest {
     BifrostQueryRequest {
         sql: format!(
             "SELECT format, sequence, digest, predecessor_digest, input_digest, facts, \
-             ordinal, frames, {DATA}, execution_id FROM bifrost.verification.{HISTORY_TABLE} \
+             ordinal, frames, {DATA}, execution_id, admission_at FROM bifrost.verification.{HISTORY_TABLE} \
              WHERE {condition}"
         ),
         params: Vec::new(),
@@ -914,7 +914,7 @@ mod tests {
             Some(digest.as_str()),
         ]));
         let batch = RecordBatch::try_new(batch.schema(), columns).expect("the batch");
-        let rows = FrameRows::new(&batch, "input_digest").expect("the batch decodes");
+        let rows = FrameRows::new(&batch).expect("the batch decodes");
         let read: Vec<_> = (0..batch.num_rows())
             .filter_map(|row| rows.frame(key, row))
             .collect();

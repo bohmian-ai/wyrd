@@ -255,10 +255,7 @@ impl VerificationControl<'_> {
             .outcome::<OutcomeDetails>()
             .await?
             .ok_or_else(|| execution_not_found(execution_id))?;
-        let found = match self
-            .select_review(caller, &identity.verifier, &outcome)
-            .await
-        {
+        let found = match self.select_review(caller, &identity, &outcome).await {
             Some(ReportSelection::One { source, report }) => {
                 source.step == target.step
                     && source.item == target.item

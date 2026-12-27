@@ -1,6 +1,9 @@
 //! Inspection and cancellation of executions.
 //!
-//! Inspection reads a queued execution from its accepted state, with or
+//! Where the queue selects progress, a published end is read alone and only
+//! an execution without one asks its queue row; see
+//! [`VerificationControl::selected`]. Elsewhere,
+//! inspection reads a queued execution from its accepted state, with or
 //! without a queue row, and a direct execution, which has no state, from its
 //! published `direct` input record and result. The Verifier is the queue
 //! row's while one exists, else the one the state or the direct result
@@ -51,14 +54,14 @@ use wyrd_sql::queries::verifier_executions::ExecutionStatus;
 use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path::ValidatedPath;
 
-use super::VerificationControl;
+use super::{GET_EXECUTION, HISTORY_TABLES, RECORD_TABLES, VerificationControl};
 use crate::approvals::ApprovalDecisions;
 use crate::cache::exact_ref;
 use crate::github_delivery::GithubDeliveries;
 use crate::history::{self, ScribeFrames};
 use crate::hosted::publications::published_object;
 use crate::inputs::{DirectResult, InputOrigin, InputResolver};
-use crate::published::PublishedReader;
+use crate::published::{Found, Published, PublishedReader, Snapshot, Summary};
 use crate::state;
 use vala_verify::{StateError, read_history};
 use vala_verify_history::{Admission, Disposition, Terminal};
@@ -315,6 +318,8 @@ pub(super) struct Retained {
     pub(super) parent: Option<CardPermissionScope>,
     /// Where its input and outcome are read from.
     pub(super) source: Source,
+    /// With no queue row consulted, what its published summary says of it.
+    pub(super) summary: Option<Summary>,
 }
 
 /// Where an inspected execution's input and outcome are read from.
@@ -401,6 +406,15 @@ impl Retained {
         } else {
             Vec::new()
         }
+    }
+
+    /// Whether the execution may have Operator dispatches that were not read
+    /// with it: a queue that selects progress reads them by themselves. A
+    /// binding's execution gets them in the commit that ends it, so an
+    /// unfinished one has none.
+    pub(super) fn dispatched(&self) -> bool {
+        let bound = self.summary.as_ref().is_none_or(|summary| summary.bound);
+        matches!(self.source, Source::History { .. }) && bound && !self.open()
     }
 
     /// Whether an approval occurrence the execution recorded has no
@@ -633,6 +647,8 @@ impl<'a> VerificationControl<'a> {
     /// row Cards, the accepted identity, or the direct result's exact Cards;
     /// an unprovable one is not found.
     ///
+    /// Where the queue selects progress, [`Self::selected`] reads it instead.
+    ///
     /// An execution with neither a queue row nor accepted state is read as
     /// direct work through its published `direct` result and both exact
     /// Cards; until they are visible, or once a Card is gone, it is not found.
@@ -671,6 +687,10 @@ impl<'a> VerificationControl<'a> {
             operation,
             &read.resource,
         )?;
+        if self.state.postgres.wyrd().selects_progress() {
+            // Boxed: every record operation awaits this read.
+            return Box::pin(self.selected(&read)).await;
+        }
         let mut conn = self
             .state
             .registry_tenant_conn(caller.data_tenant_id)
@@ -680,16 +700,10 @@ impl<'a> VerificationControl<'a> {
             .execution_status(&mut conn, execution_id)
             .await
             .map_err(registry_db_error)?;
-        let query = self
-            .records(&mut conn, caller.data_tenant_id, Some(caller))
-            .await?;
         conn.commit().await.map_err(registry_db_error)?;
-        if self.state.postgres.wyrd().selects_progress() {
-            return match queued {
-                Some(queued) => self.live(&read, queued, query).await,
-                None => self.published(&read, query).await,
-            };
-        }
+        let query = self
+            .records(caller.data_tenant_id, Some(caller), &RECORD_TABLES)
+            .await?;
         let records = InputResolver::new(&query, None);
         let memory = self.state.resources.memory();
         let (revision, state) = accepted(
@@ -755,6 +769,7 @@ impl<'a> VerificationControl<'a> {
             settled,
             parent: Some(parent),
             source: Source::Records,
+            summary: None,
         })
     }
 
@@ -843,8 +858,75 @@ impl<'a> VerificationControl<'a> {
             .await
     }
 
-    /// Read an execution whose row `queued` selects its history: authorize
-    /// the row's registered Cards, then read exactly the pair it holds.
+    /// Read an execution of a queue that selects progress.
+    ///
+    /// Its published records and stored history are read first, in one
+    /// statement. A published end is final whatever the queue still holds, so
+    /// it answers by itself and, with the reader's identities cached, without
+    /// PostgreSQL. Otherwise the queue row decides, in one statement more, and
+    /// the history already read is folded for the pair it selects. Only when
+    /// that pair is not among it, as when the row advanced meanwhile, is it
+    /// read again.
+    ///
+    /// # Errors
+    /// The errors of [`Self::retained`].
+    async fn selected(&self, read: &Inspecting<'_>) -> Result<Retained, WyrdError> {
+        let tenant = read.caller.data_tenant_id;
+        let query = self
+            .records(tenant, Some(read.caller), &HISTORY_TABLES)
+            .await?;
+        let memory = self.state.resources.memory();
+        let found = PublishedReader::new(&query, tenant, memory)
+            .read(read.execution_id, |parent| {
+                self.authorize_parent(read, parent)
+            })
+            .await?;
+        let snapshot = match found {
+            Found::Ended(published) => return self.published(read, *published, query).await,
+            Found::Open(snapshot) => snapshot,
+        };
+        let mut conn = self.state.registry_tenant_conn(tenant).await?;
+        let queued = self
+            .queue
+            .execution_row(&mut conn, read.execution_id)
+            .await
+            .map_err(registry_db_error)?;
+        conn.commit().await.map_err(registry_db_error)?;
+        if let Some(queued) = queued {
+            return self.live(read, queued, snapshot, query).await;
+        }
+        let published = snapshot
+            .alone(read.execution_id, |parent| {
+                self.authorize_parent(read, parent)
+            })?
+            .ok_or_else(|| execution_not_found(read.execution_id))?;
+        self.published(read, published, query).await
+    }
+
+    /// `query`, or the reader of every record when `state` recorded an
+    /// approval or the execution is a `pull_request` one, whose decisions
+    /// and deliveries are records of their own.
+    ///
+    /// # Errors
+    /// The errors of [`Self::records`].
+    async fn beside(
+        &self,
+        read: &Inspecting<'_>,
+        query: AuthorizedQueryRunner,
+        state: &ExecutionState,
+        pull_request: bool,
+    ) -> Result<AuthorizedQueryRunner, WyrdError> {
+        if state.approvals.is_empty() && !pull_request {
+            return Ok(query);
+        }
+        let caller = read.caller;
+        self.records(caller.data_tenant_id, Some(caller), &RECORD_TABLES)
+            .await
+    }
+
+    /// Serve an execution whose row `queued` selects its history: authorize
+    /// the row's registered Cards, then fold exactly the pair it holds from
+    /// `snapshot`, or read it with `query` when it is not whole there.
     ///
     /// The status and any failure are the row's. An outcome the history
     /// selected is returned only once the row completed with it; until then,
@@ -856,6 +938,7 @@ impl<'a> VerificationControl<'a> {
         &self,
         read: &Inspecting<'_>,
         queued: ExecutionStatus,
+        mut snapshot: Box<Snapshot>,
         query: AuthorizedQueryRunner,
     ) -> Result<Retained, WyrdError> {
         let parent = queued
@@ -869,8 +952,12 @@ impl<'a> VerificationControl<'a> {
             let tenant = read.caller.data_tenant_id;
             let memory = self.state.resources.memory();
             let (key, selected) = history::selected(tenant, read.execution_id, progress);
-            let frames = ScribeFrames::new(query.clone(), key, selected.revision, memory);
-            let history = read_history(frames, memory, key, selected).await?;
+            let history = if let Some(history) = snapshot.history(memory, key, selected) {
+                history
+            } else {
+                let frames = ScribeFrames::new(query.clone(), key, selected.revision, memory);
+                read_history(frames, memory, key, selected).await?
+            };
             (revision, state, admission) =
                 (selected.revision, history.state, Some(history.admission));
         }
@@ -883,6 +970,8 @@ impl<'a> VerificationControl<'a> {
             )
             .into());
         }
+        let pull_request = queued.state.pull_request.is_some();
+        let query = self.beside(read, query, &state, pull_request).await?;
         let decisions = self.decided(read, &query, &state).await?;
         Ok(Retained {
             source: Source::History {
@@ -897,26 +986,24 @@ impl<'a> VerificationControl<'a> {
             decisions,
             settled: None,
             parent: Some(parent),
+            summary: None,
         })
     }
 
-    /// Read an execution with no queue row, direct or retired, from what was
-    /// published of it, authorizing the parent that record names first.
+    /// Serve `found`, whose recorded parent was already authorized, as it was
+    /// published, with no queue row.
+    ///
+    /// Approval decisions are records of their own, read only for a status
+    /// read, which reports them, and for a decision, which may replay one.
     ///
     /// # Errors
     /// The errors of [`Self::retained`].
     async fn published(
         &self,
         read: &Inspecting<'_>,
+        found: Published,
         query: AuthorizedQueryRunner,
     ) -> Result<Retained, WyrdError> {
-        let memory = self.state.resources.memory();
-        let found = PublishedReader::new(&query, read.caller.data_tenant_id, memory)
-            .read(read.execution_id, |parent| {
-                self.authorize_parent(read, parent)
-            })
-            .await?
-            .ok_or_else(|| execution_not_found(read.execution_id))?;
         let error = match found.lifecycle.terminal {
             Some(Terminal {
                 disposition: Disposition::Stopped(error),
@@ -950,7 +1037,14 @@ impl<'a> VerificationControl<'a> {
         } else {
             None
         };
-        let decisions = self.decided(read, &query, &state).await?;
+        let (query, decisions) = if read.operation == GET_EXECUTION || !read.reading() {
+            let pull_request = found.origin == InputOrigin::PullRequest;
+            let query = self.beside(read, query, &state, pull_request).await?;
+            let decisions = self.decided(read, &query, &state).await?;
+            (query, decisions)
+        } else {
+            (query, BTreeMap::new())
+        };
         Ok(Retained {
             queued: None,
             revision,
@@ -964,6 +1058,7 @@ impl<'a> VerificationControl<'a> {
                 admission: admission.map(Box::new),
                 run_id: found.run_id,
             },
+            summary: Some(found.summary),
         })
     }
 
@@ -989,17 +1084,22 @@ impl<'a> VerificationControl<'a> {
         let mut conn = self.state.registry_tenant_conn(tenant).await?;
         let queued = self
             .queue
-            .execution_status(&mut conn, execution_id)
+            .execution_row(&mut conn, execution_id)
             .await
             .map_err(registry_db_error)?;
+        conn.commit().await.map_err(registry_db_error)?;
         let Some(activation) = queued
             .as_ref()
             .and_then(|queued| queued.state.pull_request.clone())
         else {
             return Ok(None);
         };
-        let query = self.records(&mut conn, tenant, None).await?;
-        conn.commit().await.map_err(registry_db_error)?;
+        let query = if self.state.postgres.wyrd().selects_progress() {
+            let tables = [&RECORD_TABLES[..], &HISTORY_TABLES].concat();
+            self.records(tenant, None, &tables).await?
+        } else {
+            self.records(tenant, None, &RECORD_TABLES).await?
+        };
         let records = InputResolver::new(&query, None);
         let memory = self.state.resources.memory();
         let (revision, state) = accepted(
@@ -1027,6 +1127,7 @@ impl<'a> VerificationControl<'a> {
             settled: None,
             parent: None,
             source: Source::Records,
+            summary: None,
         };
         let status = retained.status();
         let waiting = retained

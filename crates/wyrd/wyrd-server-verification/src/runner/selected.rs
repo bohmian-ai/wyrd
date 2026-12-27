@@ -119,7 +119,7 @@ impl ClaimHost for SelectedClaim<'_> {
         let engine = async {
             let spec = &verifier.spec;
             let (drift, run_id) = match (&run.input, &state.admission().source) {
-                (ExecutionInput::Submitted { run_id }, None) => {
+                (ExecutionInput::Submitted { run_id }, Some(Source::Submission(_))) => {
                     (DriftChecks::default(), run_id.clone())
                 }
                 (ExecutionInput::PullRequest { .. }, Some(Source::PullRequest(_))) => {

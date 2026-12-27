@@ -3555,6 +3555,44 @@ impl VerifierExecutionQueue {
         conn: &mut TenantConn<'_>,
         execution_id: ExecutionId,
     ) -> Result<Option<ExecutionStatus>, SqlxError> {
+        let Some(mut status) = self.execution_row(conn, execution_id).await? else {
+            return Ok(None);
+        };
+        status.state.dispatches = self.execution_dispatches(conn, execution_id).await?;
+        Ok(Some(status))
+    }
+
+    /// Read every dispatch of one execution in identity order; none for an
+    /// unknown or other-tenant execution.
+    ///
+    /// # Errors
+    /// Returns the database error when the read fails, or a decode error when
+    /// a stored identity, status, or error is malformed.
+    pub async fn execution_dispatches(
+        &self,
+        conn: &mut TenantConn<'_>,
+        execution_id: ExecutionId,
+    ) -> Result<Vec<OperatorDispatchState>, SqlxError> {
+        timed("execution_dispatches", async {
+            let rows: Vec<DispatchRow> = sqlx::query_as(DISPATCHES_SQL)
+                .bind(execution_id.as_uuid())
+                .fetch_all(&mut **conn.transaction())
+                .await?;
+            rows.into_iter().map(DispatchRow::into_state).collect()
+        })
+        .await
+    }
+
+    /// Read one execution's queue row in one statement: what
+    /// [`Self::execution_status`] returns, with no dispatch read.
+    ///
+    /// # Errors
+    /// As [`Self::execution_status`].
+    pub async fn execution_row(
+        &self,
+        conn: &mut TenantConn<'_>,
+        execution_id: ExecutionId,
+    ) -> Result<Option<ExecutionStatus>, SqlxError> {
         timed("execution_status", async {
             let row: Option<StatusRow> =
                 sqlx::query_as(progress::progress_sql(conn, STATUS_SQL, "SELECT "))
@@ -3564,10 +3602,6 @@ impl VerifierExecutionQueue {
             let Some(row) = row else {
                 return Ok(None);
             };
-            let dispatches: Vec<DispatchRow> = sqlx::query_as(DISPATCHES_SQL)
-                .bind(execution_id.as_uuid())
-                .fetch_all(&mut **conn.transaction())
-                .await?;
             let verifier_uid = stored(CardUid::from_uuid(row.verifier_card_uid))?;
             Ok(Some(ExecutionStatus {
                 state: VerificationExecutionState {
@@ -3577,10 +3611,7 @@ impl VerifierExecutionQueue {
                     status: stored(row.status.parse())?,
                     error: row.error.map(|Json(error)| error),
                     result: None,
-                    dispatches: dispatches
-                        .into_iter()
-                        .map(DispatchRow::into_state)
-                        .collect::<Result<_, _>>()?,
+                    dispatches: Vec::new(),
                     group_id: row
                         .group_id
                         .map(|id| stored(GroupId::new(id)))

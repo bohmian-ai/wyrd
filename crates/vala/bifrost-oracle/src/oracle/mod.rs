@@ -1465,10 +1465,6 @@ pub struct Oracle {
     /// is itself the proof that validation ran first.
     #[cfg(feature = "test-support")]
     fail_next_analytical_plan: std::sync::atomic::AtomicBool,
-    /// Whether the public verification sources read the published lifecycle,
-    /// which only an isolated store's tables hold.
-    #[cfg(feature = "test-support")]
-    published_sources: std::sync::atomic::AtomicBool,
     /// Mandatory immutable read/security audit collaborator.
     audit: Arc<dyn OracleAudit>,
     /// Query-history recorder every requested profile finishes through.

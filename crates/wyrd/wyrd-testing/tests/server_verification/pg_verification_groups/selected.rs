@@ -11,10 +11,13 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tracing::Instrument as _;
-use vala_verify_history::{GroupSelector, HistoryKey, HistoryReader, Pointer, Source, SourceRef};
+use vala_verify_history::{
+    FRAME_BYTES, GroupSelector, HistoryKey, HistoryReader, Pointer, Source, SourceRef,
+};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_server_verification::StoredHistory;
 use wyrd_server_verification::fault::PublicationFault;
+use wyrd_server_verification::submissions::SubmissionSink;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::VerificationResultId;
 use wyrd_testing::StatementCapture;
@@ -201,6 +204,16 @@ impl Selecting {
         assert_eq!(resumed.rows_affected(), 1);
     }
 
+    /// The server's queue writer.
+    fn queue(&self) -> &SubmissionSink {
+        self.support
+            .server
+            .state()
+            .verification
+            .submissions()
+            .sink()
+    }
+
     /// Whether `execution` completed.
     ///
     /// # Panics
@@ -275,6 +288,16 @@ impl Selecting {
             .record_group_activity(&mut conn, &[self.support.activity(group)])
             .await
             .expect("activity records");
+        conn.commit().await.expect("the activity commits");
+        self.move_due(group, due).await;
+    }
+
+    /// Move `group`'s pending row to `due`, scheduling nothing.
+    ///
+    /// # Panics
+    /// Panics when the group does not have one pending row.
+    async fn move_due(&self, group: &str, due: DateTime<Utc>) {
+        let mut conn = self.support.conn().await;
         let changed = sqlx::query(
             "UPDATE wyrd.verification_group_pending SET due_at = $2 WHERE group_id = $1",
         )
@@ -315,9 +338,17 @@ impl Selecting {
     /// pending.
     async fn hand_off(&self, group: &str, due: DateTime<Utc>) -> ExecutionId {
         self.due_at(group, due).await;
+        self.consume(group).await
+    }
+
+    /// Hand the due `group` off and return the new execution.
+    ///
+    /// # Panics
+    /// As [`Self::hand_off`].
+    async fn consume(&self, group: &str) -> ExecutionId {
         let handed = self.pass().await;
         let [GroupHandoff::Enqueued(execution)] = handed[..] else {
-            panic!("no new execution at {due}: {handed:?}");
+            panic!("no new execution: {handed:?}");
         };
         // An acknowledged input is offered for admission just after it leaves
         // the outbox, so a settled outbox does not mean it was admitted.
@@ -502,11 +533,14 @@ fn lists(selector: &GroupSelector, sources: &[(ExecutionId, Option<VerificationR
 /// waits, a second scheduler prepares the same generation, as one that never
 /// learned of the commit would, and another turn arrives. One execution
 /// commits, holding only what was selected. The turn's newer generation
-/// survives it and hands off a cumulative second snapshot.
+/// survives it and hands off a cumulative second snapshot. Both commits lose
+/// their reply, so each admission is offered again after it was committed:
+/// neither adds an execution, and the first leaves the newer generation.
 ///
 /// # Panics
 /// Panics when anything is admitted or consumed early, the generation admits
-/// two executions, or the later activity is lost.
+/// two executions, a committed admission is never offered again, or the later
+/// activity is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_selection_admits_its_generation_once() {
     let site = Selecting::start().await;
@@ -554,6 +588,7 @@ async fn an_interrupted_selection_admits_its_generation_once() {
             site.support.generations("once").await != original
         })
         .await;
+        site.queue().lose_next_candidate_reply();
         blocker.rollback().await.expect("the admission proceeds");
     });
     until("nothing is ever admitted", async || {
@@ -561,6 +596,7 @@ async fn an_interrupted_selection_admits_its_generation_once() {
     })
     .await;
     site.settle().await;
+    assert!(!site.queue().loses_candidate_reply(), "a reply was lost");
     let admitted = site.grouped("once").await;
     let [only] = &admitted[..] else {
         panic!("one generation admits one execution: {admitted:?}");
@@ -574,7 +610,17 @@ async fn an_interrupted_selection_admits_its_generation_once() {
     );
 
     site.publish().await;
+    site.queue().lose_next_candidate_reply();
     let last = site.hand_off("once", site.now().await).await;
+    let committed = site.grouped("once").await;
+    site.settle().await;
+    assert!(!site.queue().loses_candidate_reply(), "a reply was lost");
+    assert_eq!(
+        site.grouped("once").await,
+        committed,
+        "the retry adds nothing"
+    );
+    assert_eq!(site.generation("once").await, None, "nor schedules it");
     lists(
         &site.selection("once", last).await,
         &[(first, None), (second, None)],
@@ -593,6 +639,10 @@ async fn an_interrupted_selection_admits_its_generation_once() {
 /// executions by the declared key: two that won, one that has not run, one
 /// the queue refused after its input was stored, and one whose stored end is
 /// acknowledged but not visible yet; the last three without a result.
+///
+/// Before any lifecycle of theirs is published, the refusal's included, a
+/// snapshot already lists all five inputs, by the same key and without a
+/// result.
 ///
 /// At exactly the first ingest of an end, stored twice since, that end is not
 /// selected, and a microsecond later it is, once. The hidden end is then
@@ -627,6 +677,23 @@ async fn a_snapshot_holds_what_was_ingested_before_it_was_due() {
             .await
             .expect("the row reads");
     assert_eq!(status, "errored", "refused after its input was stored");
+
+    let supplied = [first, waiting, third, hidden, refused];
+    let published = site
+        .support
+        .server
+        .retained_system_records(
+            site.support.server.data_tenant_id(),
+            format!("SELECT execution_id FROM {EXECUTIONS}"),
+        )
+        .await
+        .expect("the lifecycles read");
+    assert_eq!(published, Vec::<Vec<_>>::new(), "no refusal is published");
+    let unpublished = site.hand_off("cut", site.now().await).await;
+    lists(
+        &site.selection("cut", unpublished).await,
+        &supplied.map(|execution| (execution, None)),
+    );
 
     site.run(&[first, third]).await;
     site.resume(hidden).await;
@@ -678,8 +745,7 @@ async fn a_snapshot_holds_what_was_ingested_before_it_was_due() {
     assert!(early < late, "the ends are ingested apart");
     let mut results = BTreeMap::from([(won[0], site.result(won[0]).await)]);
     let expected = |results: &BTreeMap<ExecutionId, VerificationResultId>| {
-        [first, waiting, third, hidden, refused]
-            .map(|execution| (execution, results.get(&execution).copied()))
+        supplied.map(|execution| (execution, results.get(&execution).copied()))
     };
 
     let at = site.hand_off("cut", late).await;
@@ -710,7 +776,7 @@ async fn a_snapshot_holds_what_was_ingested_before_it_was_due() {
         [GroupHandoff::AlreadyEnqueued(joined)],
         "unchanged sources are the same snapshot at any cutoff"
     );
-    assert_eq!(site.grouped("cut").await.len(), 3);
+    assert_eq!(site.grouped("cut").await.len(), 4);
     lists(&site.selection("cut", at).await, &at_cutoff);
     lists(&site.selection("cut", after).await, &after_cutoff);
     site.support
@@ -726,9 +792,14 @@ async fn a_snapshot_holds_what_was_ingested_before_it_was_due() {
 /// even once it is stored. The admission a worker publishes and every
 /// revision it records on the way to an end schedule nothing.
 ///
+/// Selecting needs no acknowledgement: the group, already pending for its
+/// input, takes the stored summary's result while its acknowledgement is held,
+/// which schedules the group again once it comes.
+///
 /// # Panics
 /// Panics when the pending generation changes without such an
-/// acknowledgement, or does not change with one.
+/// acknowledgement, or does not change with one, or the held result is not
+/// selected.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_an_acknowledged_input_or_summary_schedules_its_group() {
     let site = Selecting::start().await;
@@ -756,14 +827,7 @@ async fn only_an_acknowledged_input_or_summary_schedules_its_group() {
     let runner = site.worker(Duration::from_hours(1));
     site.cleared().await;
     site.resume(source).await;
-    site.support
-        .server
-        .state()
-        .verification
-        .submissions()
-        .sink()
-        .accepted()
-        .notify_one();
+    site.queue().accepted().notify_one();
     until("the source never completes", async || {
         site.completed(source).await
     })
@@ -791,14 +855,19 @@ async fn only_an_acknowledged_input_or_summary_schedules_its_group() {
         .expect("the summary is stored");
     assert_eq!(site.ends(source).await.len(), 1, "its summary is stored");
     assert_eq!(site.generation("acked").await, input, "and unacknowledged");
+    site.move_due("acked", site.now().await).await;
+    let held = site.consume("acked").await;
+    let result = site.result(source).await;
+    lists(
+        &site.selection("acked", held).await,
+        &[(source, Some(result))],
+    );
+    assert_eq!(site.generation("acked").await, None, "still unacknowledged");
     summary.release();
     site.cleared().await;
     publisher.stop().await;
     let won = site.generation("acked").await;
-    assert!(
-        won.is_some() && won != input,
-        "a winning summary schedules it"
-    );
+    assert!(won.is_some(), "a winning summary schedules it");
 
     let direct = site
         .support
@@ -817,6 +886,65 @@ async fn only_an_acknowledged_input_or_summary_schedules_its_group() {
     assert!(
         answered.is_some() && answered != won,
         "a direct one does too"
+    );
+    site.support
+        .server
+        .shutdown()
+        .await
+        .expect("the server stops");
+}
+
+/// An input stored as several frames schedules its group only once Scribe
+/// acknowledged all of them. With its first frame rejected and its last one
+/// stored it is refused, and creates no pending row nor moves one another
+/// input made. The same input wholly stored does.
+///
+/// # Panics
+/// Panics when the pending generation changes with part of an input, or does
+/// not with all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_missing_a_frame_schedules_nothing() {
+    let site = Selecting::start().await;
+    let scribe = site.support.server.bifrost_scribe().expect("a Scribe");
+    let long = json!({"answer": "yes", "note": "x".repeat(FRAME_BYTES)});
+    let part = async || {
+        scribe.set_decoded_request_limit_for_test(FRAME_BYTES / 2);
+        let (status, refused) = site.ask("enqueue", "parts", &long).await;
+        site.settle().await;
+        scribe.set_decoded_request_limit_for_test(1 << 30);
+        assert!(!status.is_success(), "{refused}");
+    };
+    let stored = async || {
+        site.support
+            .server
+            .retained_system_records(
+                site.support.server.data_tenant_id(),
+                format!(
+                    "SELECT CAST(ordinal AS VARCHAR) AS ordinal FROM {HISTORY} WHERE frames = 2 \
+                     ORDER BY ordinal"
+                ),
+            )
+            .await
+            .expect("the history reads")
+    };
+    let last = || vec![Some("1".to_owned())];
+
+    part().await;
+    assert_eq!(stored().await, [last()], "only its last frame is stored");
+    assert_eq!(site.generation("parts").await, None, "nothing is scheduled");
+
+    site.turn("parts", json!({"answer": "yes"})).await;
+    let other = site.generation("parts").await;
+    assert!(other.is_some(), "a whole input schedules the group");
+    part().await;
+    assert_eq!(stored().await, [last(), last()]);
+    assert_eq!(site.generation("parts").await, other, "nothing is moved");
+
+    site.turn("parts", long.clone()).await;
+    let whole = site.generation("parts").await;
+    assert!(
+        whole.is_some() && whole != other,
+        "all of its frames schedule it"
     );
     site.support
         .server
@@ -915,8 +1043,8 @@ async fn an_incomplete_selection_is_refused_five_minutes_past_due() {
 }
 
 /// Selecting a group costs one Bifrost statement and nothing in PostgreSQL,
-/// whether it holds one source or fifty. The statement's scans read only the
-/// owner's sources.
+/// whether it holds one source or fifty. The statement's scans return only the
+/// owner's sources, and look for unpublished inputs among one subject's.
 ///
 /// # Panics
 /// Panics when a selection misses a source or costs anything else, or a scan
@@ -978,13 +1106,18 @@ async fn a_selection_costs_one_statement_at_any_size() {
         .expect("Scribe flushes");
     site.due_at("sized-50", site.now().await).await;
     let plan = site.plan().await;
-    // Every lifecycle scan reads this group alone, though the owner has
-    // others, and only the inputs' payloads leave the history.
-    let (sources, history): (Vec<_>, Vec<_>) = plan
+    // Every lifecycle row returned is of this group alone, though the owner
+    // has others, and only the inputs' payloads leave the history.
+    let (sources, others): (Vec<_>, Vec<_>) = plan
         .lines()
         .filter(|line| line.contains("DataSourceExec"))
         .partition(|line| line.contains("group_id@"));
+    // Finding the inputs no lifecycle names compares nothing but identities.
+    let (history, named): (Vec<_>, Vec<_>) = others
+        .into_iter()
+        .partition(|line| line.contains("sequence@"));
     assert!(!sources.is_empty() && !history.is_empty(), "{plan}");
+    assert!(!named.is_empty(), "{plan}");
     for scan in sources {
         for restriction in [
             "= sized-50",
@@ -997,6 +1130,14 @@ async fn a_selection_costs_one_statement_at_any_size() {
         }
     }
     let agent = site.support.agent.to_string();
+    for scan in named {
+        assert!(scan.contains(&agent), "one subject's lifecycles: {scan}");
+        assert!(scan.contains("projection=[execution_id],"), "{scan}");
+    }
+    // Of the subject's inputs, only the last group's own selection is not
+    // published, so no other payload is read to learn its group.
+    let unnamed = |scan: &&&str| scan.contains(" data,") && scan.contains("[output_rows=1,");
+    assert_eq!(history.iter().filter(unnamed).count(), 1, "{plan}");
     for scan in history {
         assert!(scan.contains(&agent), "one subject's history: {scan}");
         assert!(scan.contains("wyrd_ingested_at@"), "cut off: {scan}");

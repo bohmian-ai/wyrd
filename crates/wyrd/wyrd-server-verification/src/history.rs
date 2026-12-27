@@ -41,7 +41,7 @@ use vala_verify_history::{
 use wyrd_runtime::outbox::Reservation;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
-use wyrd_server_outbox::{ScribeSink, ScribeTable, ScribeWrite};
+use wyrd_server_outbox::{InputActivity, ScribeSink, ScribeTable, ScribeWrite};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, Sha256Hex};
 use wyrd_spec::error::WyrdError;
@@ -135,6 +135,7 @@ fn stage<'f>(
     owner: &FrameOwner,
     frames: impl Iterator<Item = Frame<'f>>,
 ) -> Result<Staged, ArrowError> {
+    let mut input = None;
     let writes = frames
         .map(|frame| {
             let tenant = frame.header.key.tenant;
@@ -143,11 +144,16 @@ fn stage<'f>(
                 frame.id(),
                 batch(&frame),
                 row(&frame, &owner.parent)?,
-                // One activity per input, behind its last frame.
+                // One activity per input, made by all of its frames.
                 owner
                     .activity
-                    .clone()
-                    .filter(|_| frame.header.parent.is_none() && frame.ordinal + 1 == frame.frames),
+                    .as_ref()
+                    .filter(|_| frame.header.parent.is_none())
+                    .map(|activity| {
+                        input
+                            .get_or_insert_with(|| InputActivity::new(activity, frame.frames))
+                            .frame(frame.ordinal)
+                    }),
             ))
         })
         .collect::<Result<Vec<_>, ArrowError>>()?;

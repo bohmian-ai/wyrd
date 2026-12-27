@@ -22,10 +22,10 @@ pub use records::{
 #[cfg(any(test, feature = "test-support"))]
 pub use scribe_outbox::{EncodingHold, keyed_lane, payload_ipc};
 pub use scribe_outbox::{
-    FRAMES_IN_FLIGHT, FramePayload, Owner, PEER_SUBMIT_TIMEOUT, PULL_REQUEST_HISTORY_LANE,
-    SCRIBE_BYTES, SCRIBE_CAPACITY, SCRIBE_DELIVERIES, SCRIBE_LANES, SCRIBE_WRITERS, ScribeBatch,
-    ScribeOutbox, ScribePeers, ScribeRefusal, ScribeRoute, ScribeSink, ScribeTable, ScribeWrite,
-    ServerSpanSink, TENANT_SPAN_PERMITS, fenced_batch_id, project_spans, revision_batch_id,
-    stage_cancelled,
+    FRAMES_IN_FLIGHT, FramePayload, InputActivity, Owner, PEER_SUBMIT_TIMEOUT,
+    PULL_REQUEST_HISTORY_LANE, SCRIBE_BYTES, SCRIBE_CAPACITY, SCRIBE_DELIVERIES, SCRIBE_LANES,
+    SCRIBE_WRITERS, ScribeBatch, ScribeOutbox, ScribePeers, ScribeRefusal, ScribeRoute, ScribeSink,
+    ScribeTable, ScribeWrite, ServerSpanSink, TENANT_SPAN_PERMITS, fenced_batch_id, project_spans,
+    revision_batch_id, stage_cancelled,
 };
 pub use usage::ScribeUsageEmitter;

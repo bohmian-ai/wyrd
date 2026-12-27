@@ -4,10 +4,14 @@
 //! The lifecycle rows discover the group's executions, whatever became of
 //! them; a history row names no group. The headers of their stored revisions
 //! follow and say, without a payload, which inputs are whole before the
-//! cutoff and whether everything a winner selected is visible. An input the
-//! queue refused later still counts. Only a declared input-key order reads
-//! payloads: the ordered source's inputs, last. A private candidate appears
-//! as nothing but a header no published version selects.
+//! cutoff and whether everything a winner selected is visible. A private
+//! candidate appears as nothing but a header no published version selects.
+//!
+//! A supplied input counts from its own ingest, whatever the queue later
+//! decides and however late that is published. So the inputs of the sources'
+//! subjects that no lifecycle names yet are read too, and only their payloads
+//! say which group each was supplied to. Otherwise only a declared input-key
+//! order reads payloads: the ordered source's inputs. Payloads come last.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +27,7 @@ use vala_verify_history::{
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::verification::state::ExecutionIdentity;
 use wyrd_sql::queries::verifier_executions::DueGroup;
 
 use super::{GroupPollError, Sources, Visible, column, instant, malformed, times};
@@ -40,12 +45,14 @@ const LIFECYCLE: &str = "lifecycle_version, status, accepted_revision, accepted_
 const FRAME: &str = "format, sequence, digest, predecessor_digest, facts, ordinal, frames";
 
 /// The one statement reading `due`'s sources: every published version of its
-/// executions, then the header of every wholly stored revision of theirs, an
-/// input's only when all of it was ingested before the cutoff, then, for an
-/// input-key order, the ordered source's input frames. `at` is the earliest
-/// ingest of a row or revision.
+/// executions, then the header of every wholly stored revision of theirs and
+/// of every input of the same subjects no lifecycle names, an input's only
+/// when all of it was ingested before the cutoff, then the frames of those
+/// unnamed inputs and, for an input-key order, of the ordered source's.
+/// `at` is the earliest ingest of a row or revision.
 // ponytail: reads every revision header of the group's history, growing with
-// it; page it if a group's one read is ever measured to matter.
+// it, and the execution IDs of its subjects' inputs and lifecycles, growing
+// with theirs; a group column on the history would leave the first alone.
 pub(super) fn statement(sources: &Sources, due: &DueGroup) -> String {
     let executions = format!("bifrost.verification.{EXECUTIONS_TABLE}");
     let history = format!("bifrost.verification.{HISTORY_TABLE}");
@@ -68,28 +75,42 @@ pub(super) fn statement(sources: &Sources, due: &DueGroup) -> String {
     } else {
         format!("subject_card_uid IN ({})", cards.join(", "))
     };
+    let supplied = format!("{parents} AND sequence = 0 AND {before}");
+    let unnamed = format!(
+        "SELECT execution_id FROM {history} WHERE {supplied} \
+         AND execution_id NOT IN (SELECT execution_id FROM {executions} WHERE {parents})"
+    );
     let (no_lifecycle, no_frame) = (absent(LIFECYCLE), absent(FRAME));
+    let header = format!(
+        "SELECT 1 AS part, execution_id, admission_at, input_digest, \
+         MIN(wyrd_ingested_at) AS at, {no_lifecycle}, \
+         format, sequence, digest, predecessor_digest, facts, 0 AS ordinal, frames, \
+         CAST(NULL AS BYTEA) AS {DATA} FROM {history}"
+    );
+    let whole = "GROUP BY execution_id, admission_at, input_digest, format, sequence, digest, \
+         predecessor_digest, facts, frames HAVING COUNT(DISTINCT ordinal) = frames";
+    let frames = format!(
+        "SELECT 2 AS part, execution_id, admission_at, input_digest, \
+         wyrd_ingested_at AS at, {no_lifecycle}, {FRAME}, {DATA} FROM {history}"
+    );
     let mut statement = format!(
         "SELECT 0 AS part, execution_id, admission_at, input_digest, wyrd_ingested_at AS at, \
          {LIFECYCLE}, {no_frame}, CAST(NULL AS BYTEA) AS {DATA} \
          FROM {executions} WHERE {eligible} AND {group} \
          UNION ALL \
-         SELECT 1 AS part, execution_id, admission_at, input_digest, \
-         MIN(wyrd_ingested_at) AS at, {no_lifecycle}, \
-         format, sequence, digest, predecessor_digest, facts, 0 AS ordinal, frames, \
-         CAST(NULL AS BYTEA) AS {DATA} \
-         FROM {history} WHERE {parents} AND (sequence > 0 OR {before}) \
+         {header} WHERE {parents} AND (sequence > 0 OR {before}) \
          AND execution_id IN (SELECT execution_id FROM {executions} WHERE {eligible} AND {group}) \
-         GROUP BY execution_id, admission_at, input_digest, format, sequence, digest, \
-         predecessor_digest, facts, frames HAVING COUNT(DISTINCT ordinal) = frames"
+         {whole} \
+         UNION ALL \
+         {header} WHERE {supplied} AND execution_id IN ({unnamed}) {whole} \
+         UNION ALL \
+         {frames} WHERE {supplied} AND execution_id IN ({unnamed})"
     );
     let ordered = sources.order.as_ref().map(|order| {
         let (card, verifier) = &sources.tuples[order.tuple];
         format!(
             " UNION ALL \
-             SELECT 2 AS part, execution_id, admission_at, input_digest, \
-             wyrd_ingested_at AS at, {no_lifecycle}, {FRAME}, {DATA} \
-             FROM {history} WHERE sequence = 0 AND {before} AND subject_card_uid = {} \
+             {frames} WHERE sequence = 0 AND {before} AND subject_card_uid = {} \
              AND execution_id IN (SELECT execution_id FROM {executions} \
              WHERE {eligible} AND {group} AND verifier_card_uid = {})",
             ObservationWindow::text(card),
@@ -131,15 +152,18 @@ pub(super) struct Evidence<'s> {
     tenant: DataTenantId,
     /// The binding's sources.
     sources: &'s Sources,
-    /// The exclusive cutoff.
-    due_at: DateTime<Utc>,
+    /// The group read, with its exclusive cutoff.
+    due: &'s DueGroup,
     /// Charged for every input payload held.
     ledger: &'s ByteLedger,
     /// The group's executions.
     named: BTreeMap<ExecutionId, Named>,
     /// Their stored revisions, siblings together.
     stored: BTreeMap<(ExecutionId, i64), Vec<Stored>>,
-    /// Folds the ordered source's inputs, from the first payload on.
+    /// The stored inputs of executions no lifecycle names, of any group, by
+    /// execution and admission instant.
+    unnamed: BTreeMap<(ExecutionId, DateTime<Utc>), Vec<Stored>>,
+    /// Folds those and the ordered source's inputs, from the first payload on.
     folding: Option<HistoryReader>,
     /// Rows taken.
     pub(super) rows: usize,
@@ -150,16 +174,17 @@ impl<'s> Evidence<'s> {
     pub(super) const fn new(
         tenant: DataTenantId,
         sources: &'s Sources,
-        due: &DueGroup,
+        due: &'s DueGroup,
         ledger: &'s ByteLedger,
     ) -> Self {
         Self {
             tenant,
             sources,
-            due_at: due.due_at,
+            due,
             ledger,
             named: BTreeMap::new(),
             stored: BTreeMap::new(),
+            unnamed: BTreeMap::new(),
             folding: None,
             rows: 0,
         }
@@ -185,7 +210,8 @@ impl<'s> Evidence<'s> {
             let Some(key) = frames.key(self.tenant, row) else {
                 continue;
             };
-            if self.named.get(&key.execution).map(|named| named.key) != Some(key) {
+            let known = self.named.get(&key.execution).map(|named| named.key);
+            if known.is_some_and(|known| known != key) {
                 continue;
             }
             let Some(frame) = frames.frame(key, row) else {
@@ -193,7 +219,7 @@ impl<'s> Evidence<'s> {
             };
             if payloads.is_valid(row) {
                 if self.folding.is_none() {
-                    let reader = HistoryReader::new(self.ledger, &self.ordered());
+                    let reader = HistoryReader::new(self.ledger, &self.folded());
                     self.folding = Some(reader.map_err(malformed)?);
                 }
                 if let Some(reader) = &mut self.folding {
@@ -201,14 +227,22 @@ impl<'s> Evidence<'s> {
                 }
                 continue;
             }
+            let stored = Stored {
+                pointer: frame.header.pointer,
+                parent: frame.header.parent,
+                at,
+            };
+            if known.is_none() {
+                if stored.parent.is_none() {
+                    let input = (key.execution, key.admission_at);
+                    self.unnamed.entry(input).or_default().push(stored);
+                }
+                continue;
+            }
             self.stored
-                .entry((key.execution, frame.header.pointer.revision))
+                .entry((key.execution, stored.pointer.revision))
                 .or_default()
-                .push(Stored {
-                    pointer: frame.header.pointer,
-                    parent: frame.header.parent,
-                    at,
-                });
+                .push(stored);
         }
         Ok(())
     }
@@ -260,14 +294,41 @@ impl<'s> Evidence<'s> {
             .min_by_key(|stored| stored.at)
     }
 
-    /// The input of each execution the declared order reads.
-    fn ordered(&self) -> Vec<(HistoryKey, Pointer)> {
+    /// The input of each execution whose payload is read: the unnamed ones
+    /// and those the declared order reads.
+    fn folded(&self) -> Vec<(HistoryKey, Pointer)> {
         let tuple = self.sources.order.as_ref().map(|order| order.tuple);
-        self.named
+        let ordered = self
+            .named
             .values()
             .filter(|named| Some(named.tuple) == tuple)
-            .filter_map(|named| Some((named.key, self.input(named)?.pointer)))
-            .collect()
+            .filter_map(|named| Some((named.key, self.input(named)?.pointer)));
+        let unnamed = self
+            .unnamed
+            .iter()
+            .filter_map(|(&(execution, admission_at), stored)| {
+                let key = HistoryKey {
+                    tenant: self.tenant,
+                    execution,
+                    admission_at,
+                };
+                Some((key, first(stored)?.pointer))
+            });
+        ordered.chain(unnamed).collect()
+    }
+
+    /// The source tuple an execution admitted with `identity` belongs to;
+    /// `None` when it is of another group, owner or source.
+    fn tuple(&self, identity: &ExecutionIdentity) -> Option<usize> {
+        if identity.group_id.as_ref() != Some(&self.due.group_id)
+            || identity.owner_card_uid.as_ref() != Some(&self.due.owner_card_uid)
+        {
+            return None;
+        }
+        let card = identity.subject.uid.as_ref()?.as_str();
+        let verifier = identity.verifier.uid.as_ref()?.as_str();
+        let mut tuples = self.sources.tuples.iter();
+        tuples.position(|(known, by)| known == card && by == verifier)
     }
 
     /// Whether every revision from `selected` down to `input` is stored.
@@ -294,7 +355,8 @@ impl<'s> Evidence<'s> {
     /// The group's visible rows and each ordered execution's declared key,
     /// once the read ended.
     ///
-    /// A winner ingested before the cutoff counts at its first ingest. One
+    /// An input no lifecycle names is listed without a result. A winner
+    /// ingested before the cutoff counts at its first ingest. One
     /// whose selected history is not all visible, and an execution whose
     /// records contradict each other, are left unfinished.
     ///
@@ -318,7 +380,7 @@ impl<'s> Evidence<'s> {
                 visible.input(named.tuple, execution, input.at, named.key.admission_at);
             }
             if let (Some((selected, result)), Some(at)) = (won(&current), named.won_at)
-                && at < self.due_at
+                && at < self.due.due_at
             {
                 visible.result(
                     result.result_id,
@@ -332,43 +394,74 @@ impl<'s> Evidence<'s> {
                 }
             }
         }
-        let keys = self.keys()?;
+        let keys = self.keys(&mut visible)?;
         Ok((visible, keys))
     }
 
     // ponytail: ordering by a value inside a chained group's list would need
     // its own sources' inputs, a second read; add it when a Verifier orders by one.
-    /// The declared key of every ordered input holding one.
+    /// The declared key of every ordered input holding one, once each
+    /// unnamed input of this group is recorded in `visible`.
     ///
+    /// An unnamed input that cannot be used names no group, so it is logged
+    /// and left out; its lifecycle will say whose it is.
     /// A source that is itself a group execution was admitted with a
     /// selection and no input, so it has none and keeps the default order.
     ///
     /// # Errors
     /// As [`Self::finish`].
-    fn keys(&mut self) -> Result<BTreeMap<ExecutionId, Value>, GroupPollError> {
-        let (Some(order), Some(reader)) = (&self.sources.order, self.folding.take()) else {
-            return Ok(BTreeMap::new());
-        };
-        let field = order.slot.1.parse().map_err(malformed)?.field;
+    fn keys(
+        &mut self,
+        visible: &mut Visible,
+    ) -> Result<BTreeMap<ExecutionId, Value>, GroupPollError> {
         let mut keys = BTreeMap::new();
+        let Some(reader) = self.folding.take() else {
+            return Ok(keys);
+        };
+        let order = match &self.sources.order {
+            Some(order) => Some((order, order.slot.1.parse().map_err(malformed)?.field)),
+            None => None,
+        };
         for (key, history) in reader.finish() {
+            let unnamed = self.unnamed.get(&(key.execution, key.admission_at));
+            let unnamed = unnamed.and_then(|stored| first(stored));
             let history = match history {
                 Ok(history) => history,
                 Err(error @ HistoryError::Pressure(_)) => return Err(malformed(error)),
                 Err(error) => {
                     tracing::warn!(execution_id = %key.execution, %error, "a group source's input cannot be used");
+                    if unnamed.is_some() {
+                        continue;
+                    }
                     return Err(GroupPollError::Incomplete(vec![key.execution]));
                 }
+            };
+            if let Some(input) = unnamed {
+                let Some(tuple) = self.tuple(&history.admission.identity) else {
+                    continue;
+                };
+                visible.input(tuple, key.execution, input.at, key.admission_at);
+                if order.as_ref().is_none_or(|(order, _)| order.tuple != tuple) {
+                    continue;
+                }
+            }
+            let Some((order, field)) = &order else {
+                continue;
             };
             let mut payloads = Payloads::default();
             let inputs = serde_json::to_value(&history.admission.inputs).map_err(malformed)?;
             payloads.inputs.insert(key.execution, inputs);
-            if let Some(found) = order.key(&payloads.value(key.execution, &field)) {
+            if let Some(found) = order.key(&payloads.value(key.execution, field)) {
                 keys.insert(key.execution, found.clone());
             }
         }
         Ok(keys)
     }
+}
+
+/// The earliest ingested of `stored`.
+fn first(stored: &[Stored]) -> Option<&Stored> {
+    stored.iter().min_by_key(|stored| stored.at)
 }
 
 /// The revision a winning `version` ended at and its result; `None` for any
@@ -398,7 +491,6 @@ mod tests {
     use wyrd_spec::ids::{BindingId, CardUid, GroupId, SlotName, VerificationResultId};
     use wyrd_spec::reference::CardRef;
     use wyrd_spec::verification::GroupEndSettings;
-    use wyrd_spec::verification::state::ExecutionIdentity;
 
     use super::*;
 
@@ -511,18 +603,27 @@ mod tests {
         /// # Panics
         /// Panics when its input does not encode.
         fn execution(&self, admitted: i64, turn: i64) -> Candidate {
-            let card = |name: &str| -> CardRef {
+            self.supplied(admitted, turn, self.due.group_id.as_str())
+        }
+
+        /// As [`Self::execution`], supplied to `group`.
+        ///
+        /// # Panics
+        /// As [`Self::execution`].
+        fn supplied(&self, admitted: i64, turn: i64, group: &str) -> Candidate {
+            let card = |name: &str, uid: &CardUid| -> CardRef {
                 serde_json::from_value(
-                    json!({"kind": "Verifier", "name": name, "version": "1.0.0"}),
+                    json!({"kind": "Verifier", "name": name, "version": "1.0.0", "uid": uid}),
                 )
                 .expect("a Card reference")
             };
+            let source = &self.due.settings.sources[&slot("turns")];
             let admission = Admission {
                 identity: ExecutionIdentity {
-                    verifier: card("chat"),
-                    subject: card("subject"),
+                    verifier: card("chat", &source.verifier_card_uid),
+                    subject: card("subject", &source.card_uid),
                     deployment_environment: None,
-                    group_id: Some(self.due.group_id.clone()),
+                    group_id: Some(GroupId::new(group).expect("a group")),
                     owner_card_uid: Some(self.due.owner_card_uid.clone()),
                 },
                 inputs: serde_json::from_value(
@@ -754,6 +855,37 @@ mod tests {
                 (id(&late), None)
             ]
         );
+    }
+
+    /// An input no lifecycle names yet is listed without a result, in the
+    /// declared order when there is one, and one supplied to another group or
+    /// stored only in part is not.
+    ///
+    /// # Panics
+    /// Panics when the lists hold anything else.
+    #[test]
+    fn an_input_counts_before_any_lifecycle_names_it() {
+        for (order, expected) in [(None, [0, 1]), (Some("inputs.turns.turn"), [1, 0])] {
+            let mut rows = Rows::new(order);
+            let inputs = [(10, 9), (20, 5)].map(|(at, turn)| rows.execution(at, turn));
+            let elsewhere = rows.supplied(15, 1, "another");
+            let partial = rows.execution(16, 1);
+            rows.admitted(&inputs[0], 40);
+            for input in inputs.iter().chain([&elsewhere]) {
+                rows.header(input, 35, false);
+            }
+            for input in [&inputs[1], &elsewhere, &partial] {
+                rows.header(input, 35, true);
+            }
+            if order.is_some() {
+                rows.header(&inputs[0], 35, true);
+            }
+            assert_eq!(
+                rows.list(),
+                expected.map(|place| (id(&inputs[place]), None)),
+                "{order:?}"
+            );
+        }
     }
 
     /// A row ingested at the due time is not before it: a result there leaves

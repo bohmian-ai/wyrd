@@ -23,13 +23,14 @@ use serde_json::Value;
 use uuid::Uuid;
 use vala_verify_eval::Retained;
 use vala_verify_history::{
-    Admission, Candidate, Chain, Fact, Facts, Frame, History, HistoryError, HistoryKey,
+    Admission, Candidate, Chain, Fact, Facts, HeldFrame, History, HistoryError, HistoryKey,
     HistoryReader, Pointer,
 };
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::card::verifier::VerifierSpec;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::execution::{InputDeclaration, Producer};
@@ -391,13 +392,18 @@ pub trait HistoryRecording: VerificationRecording<CheckpointReservation: Sync> +
     /// Stage revision zero for `owner` on the capacity `reservation` holds,
     /// calling `acknowledged` with the [`Frame::id`] of each frame once that
     /// frame is durable. Dropping `acknowledged` abandons the submission.
+    ///
+    /// # Errors
+    /// Returns the host's refusal, with no frame staged and `acknowledged`
+    /// dropped, when there is no capacity for every frame or one cannot be
+    /// stored.
     fn stage_history(
         &self,
         reservation: Self::InputReservation,
         owner: &Self::Owner,
         input: Candidate,
         acknowledged: impl FnMut(Uuid) + Send + 'static,
-    );
+    ) -> Result<(), WyrdError>;
 
     /// Store every frame of `candidate` once for `owner` under its
     /// [`Frame::id`] and return what was acknowledged. A retry offers the identical frames.
@@ -412,11 +418,12 @@ pub trait HistoryRecording: VerificationRecording<CheckpointReservation: Sync> +
 /// One execution's stored frames, newest revision first and in any order
 /// within a revision, duplicates and siblings included.
 pub trait HistoryFrames: Send {
-    /// The next frame; `None` only once the whole read succeeded.
+    /// The next frame, charged until it is dropped; `None` only once the whole
+    /// read succeeded.
     ///
     /// # Errors
     /// Returns [`StateError::Unavailable`] when the read fails or ends early.
-    fn next(&mut self) -> impl Future<Output = Result<Option<Frame<'static>>, StateError>> + Send;
+    fn next(&mut self) -> impl Future<Output = Result<Option<HeldFrame>, StateError>> + Send;
 }
 
 /// The history of `key` that `selected` ends, read from `frames` and charged
@@ -434,7 +441,7 @@ pub async fn read_history(
 ) -> Result<History, StateError> {
     let mut reader = HistoryReader::new(ledger, &[(key, selected)])?;
     while let Some(frame) = frames.next().await? {
-        reader.push(frame);
+        reader.take(frame);
     }
     let missing = HistoryError::Missing {
         revision: selected.revision,

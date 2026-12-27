@@ -75,6 +75,7 @@ impl Admitted {
             identity: row().identity,
             inputs: BTreeMap::new(),
             routes: BTreeMap::new(),
+            source: None,
         };
         let input = Candidate::input(key, &input, &recording.history.ledger).expect("it fits");
         let frames = input.frames().map(Frame::into_owned);

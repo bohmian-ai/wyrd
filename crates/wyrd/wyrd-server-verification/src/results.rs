@@ -48,7 +48,8 @@ use wyrd_spec::verification::execution::{
 use wyrd_spec::verification::{DriftWindow, FrozenTarget};
 use wyrd_sql::queries::verifier_executions::Submission;
 
-use super::inputs::{GroupSelector, InputOrigin, ScheduleSelector};
+use super::inputs::{GroupSelector, InputOrigin};
+use vala_verify_history::ScheduleSelector;
 
 /// Why an outcome could not be mapped to result batches.
 ///

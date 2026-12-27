@@ -51,6 +51,55 @@ pub(super) const INSERT_SUBMISSIONS_SQL: &str = r"
     ON CONFLICT DO NOTHING
 ";
 
+/// [`super::INSERT_SCHEDULED_SQL`] on `wyrd.verification_queue`: the admitted
+/// row also selects its acknowledged input, `$16`, as revision zero and keeps
+/// its admission instant, `$17`.
+pub(super) const INSERT_SCHEDULED_SQL: &str = r"
+    INSERT INTO wyrd.verification_queue (
+        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
+        window_start, window_end, sub_principal_id, act_principal_id, authority,
+        max_attempts, next_attempt_at, created_at, updated_at,
+        accepted_revision, accepted_digest, admission_at
+    )
+    SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'schedule', $5, $6, $7, $8, $9,
+           $10, $11, $12, $13, $14, $15,
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           0, $16, $17
+     WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
+    ON CONFLICT DO NOTHING
+    RETURNING execution_id
+";
+
+/// The activation of reserved pull request executions on
+/// `wyrd.verification_queue`: each of `$1` becomes due and selects its
+/// acknowledged input, the digest at the same position of `$2`, as revision
+/// zero. Rows are locked in `execution_id` order, as every other writer of
+/// several rows does.
+pub(super) const ACTIVATE_PULL_REQUESTS_SQL: &str = r"
+    WITH reserved AS MATERIALIZED (
+        SELECT r.execution_id, r.digest
+          FROM (SELECT * FROM unnest($1::uuid[], $2::bytea[]) AS u(execution_id, digest)
+                 ORDER BY u.execution_id) r
+         CROSS JOIN LATERAL (
+               SELECT q.origin, q.status, q.next_attempt_at
+                 FROM wyrd.verification_queue q
+                WHERE q.execution_id = r.execution_id
+                LIMIT 1
+                  FOR UPDATE) q
+         WHERE q.origin = 'pull_request' AND q.status = 'pending'
+           AND q.next_attempt_at = 'infinity'
+    )
+    UPDATE wyrd.verification_queue q
+       SET accepted_revision = 0, accepted_digest = reserved.digest,
+           next_attempt_at = statement_timestamp(), created_at = statement_timestamp(),
+           updated_at = statement_timestamp()
+      FROM reserved
+     WHERE q.execution_id = reserved.execution_id
+       AND q.execution_id = ANY($1::uuid[])
+    RETURNING q.execution_id
+";
+
 /// Advance each listed execution one revision, from exactly the predecessor
 /// its writer built on, while that writer still holds an unexpired lease.
 ///
@@ -118,18 +167,22 @@ pub struct ProgressPointer {
     pub digest: [u8; 32],
 }
 
+/// An input every frame of which Scribe acknowledged, which activates its
+/// execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcknowledgedInput {
+    /// Identity of the input, which is the history's revision zero.
+    pub digest: [u8; 32],
+    /// When the execution was admitted, fixed before its input was staged. It
+    /// buckets the execution's Bifrost rows and never moves its deadline.
+    pub admission_at: DateTime<Utc>,
+}
+
 /// What a submission enters `wyrd.verification_queue` with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmittedInput {
-    /// An acknowledged input, which activates the execution.
-    Acknowledged {
-        /// Identity of the input, which is the history's revision zero.
-        digest: [u8; 32],
-        /// When the execution was admitted, fixed before its input was
-        /// staged. It buckets the execution's Bifrost rows and never moves
-        /// its deadline.
-        admission_at: DateTime<Utc>,
-    },
+    /// An acknowledged input.
+    Acknowledged(AcknowledgedInput),
     /// No input: the target refused the submission before any was recorded,
     /// so its row settles `errored` whatever the target became since.
     Refused {
@@ -144,7 +197,7 @@ impl SubmittedInput {
     /// The acknowledged input's identity, when there is one.
     pub(super) const fn digest(&self) -> Option<&[u8; 32]> {
         match self {
-            Self::Acknowledged { digest, .. } => Some(digest),
+            Self::Acknowledged(input) => Some(&input.digest),
             Self::Refused { .. } => None,
         }
     }
@@ -152,16 +205,15 @@ impl SubmittedInput {
     /// When the execution was admitted.
     pub(super) const fn admission_at(&self) -> DateTime<Utc> {
         match self {
-            Self::Acknowledged { admission_at, .. } | Self::Refused { admission_at, .. } => {
-                *admission_at
-            }
+            Self::Acknowledged(input) => input.admission_at,
+            Self::Refused { admission_at, .. } => *admission_at,
         }
     }
 
     /// Why no input was recorded, when none was.
     pub(super) const fn refusal(&self) -> Option<EnqueueRefusal> {
         match self {
-            Self::Acknowledged { .. } => None,
+            Self::Acknowledged(_) => None,
             Self::Refused { refusal, .. } => Some(*refusal),
         }
     }
@@ -215,6 +267,23 @@ fn selecting_sql(sql: &'static str, returning: &str) -> SqlStr {
         &format!("{returning}e.accepted_revision, e.accepted_digest, e.admission_at, "),
         1,
     ))
+    .into_sql_str()
+}
+
+/// `sql`, the insert of a pull request generation's row whose last column is
+/// its observation instant `observed_at`, against the queue `conn` serves. A
+/// queue that selects progress keeps that instant, which every replay of the
+/// generation shares, as the row's admission instant too, and no input.
+pub(super) fn reserving_sql(conn: &TenantConn<'_>, sql: &'static str, observed_at: &str) -> SqlStr {
+    if !conn.selects_progress() {
+        return conn.queue_sql(sql);
+    }
+    AssertSqlSafe(
+        queue_sql(sql, true)
+            .as_str()
+            .replacen("pr_observed_at", "pr_observed_at, admission_at", 1)
+            .replacen(observed_at, &format!("{observed_at}{observed_at}"), 1),
+    )
     .into_sql_str()
 }
 
@@ -400,7 +469,8 @@ mod pg_tests {
     use wyrd_dev_fixtures::pg::{PgFixture, plan_nodes};
 
     use super::super::CLAIM_SQL;
-    use super::{OBSERVE_SQL, SELECT_SQL, selecting_sql};
+    use super::super::pull_requests::REFUSE_RESERVED_SQL;
+    use super::{ACTIVATE_PULL_REQUESTS_SQL, OBSERVE_SQL, SELECT_SQL, selecting_sql};
 
     /// Rows one tenant holds, analyzed only while the table was empty.
     const SEEDED: i32 = 100_000;
@@ -476,35 +546,116 @@ mod pg_tests {
         .await
         .expect("observation explains");
 
-        for plan in [&select, &observe] {
-            assert_eq!(
-                plan[0]["Plan"]["Actual Rows"].as_f64(),
-                Some(50.0),
-                "the group is found: {plan}"
+        reads_only_its_group(&select);
+        reads_only_its_group(&observe);
+    }
+
+    /// Activating and refusing a generation's reserved members reach each row
+    /// by its execution key and discard none, however large the tenant's
+    /// queue is and however stale its statistics.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan reads the queue other than by execution key.
+    #[tokio::test]
+    async fn activation_and_refusal_read_only_their_group() {
+        let fixture = PgFixture::start_selecting_progress()
+            .await
+            .expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.verification_queue")
+            .execute(&superuser)
+            .await
+            .expect("empty table analyzes");
+        let mut seed = superuser.begin().await.expect("seed transaction");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        sqlx::query(
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, owner_card_uid, binding_id, trigger_digest, pull_request,
+                 pr_observed_at, sub_principal_id, act_principal_id, authority, status, attempts, max_attempts, next_attempt_at,
+                 created_at, updated_at, admission_at)
+             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                    'pull_request', gen_random_uuid(), gen_random_uuid(), 'd',
+                    jsonb_build_object('host', 'github.com', 'repository_id', '42', 'number', g),
+                    now(), $2, $2, '{}', 'pending', 0, 3, 'infinity', now(), now(), now()
+               FROM generate_series(1, $3) AS g",
+        )
+        .bind(fixture.data_tenant_id().as_uuid())
+        .bind(Uuid::now_v7())
+        .bind(SEEDED)
+        .execute(&mut *seed)
+        .await
+        .expect("the queue seeds");
+        seed.commit().await.expect("seed commits");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let members: Vec<Uuid> =
+            sqlx::query_scalar("SELECT execution_id FROM wyrd.verification_queue LIMIT 100")
+                .fetch_all(&mut **conn.transaction())
+                .await
+                .expect("two groups read");
+        let (activated, refused) = members.split_at(50);
+        let (Json(activate),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {ACTIVATE_PULL_REQUESTS_SQL}"
+        )))
+        .bind(activated)
+        .bind(vec![vec![7_u8; 32]; activated.len()])
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("activation explains");
+        let refusal = super::super::queue_sql(REFUSE_RESERVED_SQL, true);
+        let (Json(refuse),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            refusal.as_str()
+        )))
+        .bind(refused)
+        .bind(vec![
+            Json(serde_json::json!({"code": "c", "message": "m"}));
+            refused.len()
+        ])
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("refusal explains");
+        reads_only_its_group(&activate);
+        reads_only_its_group(&refuse);
+    }
+
+    /// Check that `plan` found its group of fifty, reading the queue only by
+    /// execution key and discarding no row.
+    ///
+    /// # Panics
+    /// Panics when it does not.
+    fn reads_only_its_group(plan: &Value) {
+        assert_eq!(
+            plan[0]["Plan"]["Actual Rows"].as_f64(),
+            Some(50.0),
+            "the group is found: {plan}"
+        );
+        let reads: Vec<_> = plan_nodes(plan)
+            .into_iter()
+            .filter(|node| {
+                node["Relation Name"] == "verification_queue" && node["Node Type"] != "ModifyTable"
+            })
+            .collect();
+        assert!(!reads.is_empty(), "the plan reads the queue: {plan}");
+        for read in reads {
+            assert_eq!(read["Node Type"], "Index Scan", "in {plan}");
+            assert!(
+                [
+                    "verifier_runs_pkey",
+                    "verifier_runs_data_tenant_id_run_id_key"
+                ]
+                .contains(&read["Index Name"].as_str().unwrap_or_default()),
+                "in {plan}"
             );
-            let reads: Vec<_> = plan_nodes(plan)
-                .into_iter()
-                .filter(|node| {
-                    node["Relation Name"] == "verification_queue"
-                        && node["Node Type"] != "ModifyTable"
-                })
-                .collect();
-            assert!(!reads.is_empty(), "the plan reads the queue: {plan}");
-            for read in reads {
-                assert_eq!(read["Node Type"], "Index Scan", "in {plan}");
-                assert!(
-                    [
-                        "verifier_runs_pkey",
-                        "verifier_runs_data_tenant_id_run_id_key"
-                    ]
-                    .contains(&read["Index Name"].as_str().unwrap_or_default()),
-                    "in {plan}"
-                );
-                assert!(
-                    read["Rows Removed by Filter"].as_f64().unwrap_or_default() == 0.0,
-                    "in {plan}"
-                );
-            }
+            assert!(
+                read["Rows Removed by Filter"].as_f64().unwrap_or_default() == 0.0,
+                "in {plan}"
+            );
         }
     }
 

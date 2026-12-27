@@ -1338,7 +1338,7 @@ async fn accepted(
     }
     if let Some(progress) = queued.and_then(|queued| queued.progress) {
         let (key, selected) = history::selected(tenant, execution_id, progress);
-        let frames = ScribeFrames::new(query.clone(), key, selected.revision);
+        let frames = ScribeFrames::new(query.clone(), key, selected.revision, memory);
         let read = read_history(frames, memory, key, selected).await?;
         return Ok((selected.revision, read.state));
     }

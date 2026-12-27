@@ -76,6 +76,7 @@ async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation<ScribeRe
         sandbox: idle_sandbox(limits).await,
         deadline: Instant::now() + Duration::from_secs(30),
         code_budget: Arc::new(Mutex::new(limits.agent_code_budget)),
+        producer: None,
         publisher: None,
         limits,
         work: TaskTracker::new(),
@@ -1000,7 +1001,9 @@ fn citable_results_charge_their_returned_references() {
                 workspace: Some(Arc::new(workspace)),
                 ..session
             };
-            let slot = session.evidence.consume(&original.card, &original.path);
+            let slot = session
+                .evidence
+                .consume(&original.card, &original.path, None);
             let stored = (std::mem::size_of::<Citation>() + slot.as_str().len()) as u64;
             let read = || {
                 Selection {

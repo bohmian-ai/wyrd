@@ -25,11 +25,11 @@ mod footprint;
 mod reader;
 
 pub use chain::{
-    Candidate, CandidateError, Chain, FRAME_BYTES, Frame, HISTORY_FORMAT, Header, HistoryKey,
-    Parent, Pointer,
+    Candidate, CandidateError, Chain, FRAME_BYTES, Frame, HISTORY_FORMAT, Header, HeldFrame,
+    HistoryKey, Parent, Pointer,
 };
 pub use extent::Extent;
-pub use fact::{Admission, Fact, Facts};
+pub use fact::{Admission, Fact, Facts, ScheduleSelector, Source};
 pub use footprint::Footprint;
 pub use reader::{History, HistoryError, HistoryReader};
 

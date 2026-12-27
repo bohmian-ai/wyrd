@@ -91,7 +91,7 @@ impl ScheduledQueryCaller {
     pub async fn run_with<F>(
         &self,
         request: BifrostQueryRequest,
-        on_batch: F,
+        mut on_batch: F,
     ) -> Result<ScheduledQueryOutcome, WyrdError>
     where
         F: FnMut(RecordBatch) -> Result<(), WyrdError>,
@@ -104,7 +104,12 @@ impl ScheduledQueryCaller {
             None,
         ));
         self.runner
-            .open_and_settle(requested_deadline_ms, open, on_batch)
+            .open_and_settle(
+                requested_deadline_ms,
+                open,
+                |_| Ok(()),
+                |batch| std::future::ready(on_batch(batch)),
+            )
             .await
     }
 }

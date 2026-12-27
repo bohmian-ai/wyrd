@@ -18,6 +18,8 @@ use super::telemetry::AnalyticalAttemptOutcome;
 
 use super::*;
 
+pub(super) mod wire_batch;
+
 /// Owned query stream handle.  Frame production remains lazy and cancellation-aware.
 pub struct OracleQueryStream {
     /// Stable fingerprint known before the first transport byte is emitted.
@@ -336,10 +338,10 @@ struct FrameBuildInput {
 
 /// Resolves the next event one frame loop iteration acts on.
 ///
-/// Cancellation is checked before anything is taken from the plan, so a
-/// consumer that walked away is never charged for one more batch. The
-/// pre-drained `first` batch is consumed next, because it was already pulled
-/// from the plan to prove the stream opened, and only then is the plan polled.
+/// Cancellation and the deadline are checked before anything is taken, so a
+/// consumer that walked away or ran out of time is never handed one more frame,
+/// even of a batch already cut. The held `next` batch, pre-drained or the rest
+/// of a cut one, is consumed first, and only then is the plan polled.
 ///
 /// # Errors
 ///
@@ -355,13 +357,17 @@ async fn next_frame_event(
     if cancellation_requested(stream_cancellation, request_cancellation) {
         return QueryStreamEvent::Failed(BifrostError::QueryExecutionFailed);
     }
+    if std::time::Instant::now() >= deadline {
+        return QueryStreamEvent::Failed(BifrostError::QueryTimeout);
+    }
     if let Some(value) = next.take() {
         return QueryStreamEvent::Batch(Some(value));
     }
     next_query_stream_event(batches, stream_cancellation, request_cancellation, deadline).await
 }
 
-/// Encodes one batch into a wire frame and charges it to the stream's counters.
+/// Encodes the first rows of a batch into one bounded wire frame, leaving the
+/// others as `next`, and charges it to the stream's counters.
 ///
 /// The encoder buffers, so a batch may legitimately produce no frame yet; that
 /// is reported as `Ok(None)` and the caller simply pulls the next batch. Rows
@@ -372,21 +378,21 @@ async fn next_frame_event(
 ///
 /// # Errors
 ///
-/// Returns `Err(())` when the IPC encoder rejects the batch. The encoder's own
+/// Returns `Err(())` when the batch cannot be cut or encoded. The encoder's own
 /// error carries nothing the terminal can express, so the caller settles a
 /// `QueryExecutionFailed` terminal instead.
 fn encode_frame(
-    batch: &RecordBatch,
+    batch: RecordBatch,
+    next: &mut Option<Result<RecordBatch, datafusion::error::DataFusionError>>,
     ipc: &mut QueryIpcEncoder,
     admitted: Option<&super::admission::AdmittedQueryGuard>,
     query_telemetry: &mut super::QueryTelemetryGuard,
     row_count: &mut u64,
 ) -> Result<Option<QueryBatchFrame>, ()> {
+    let (batch, rest) = wire_batch::split_wire_batch(batch).map_err(drop)?;
+    *next = rest.map(Ok);
     let batch_rows = batch.num_rows() as u64;
-    let Ok(frame) = ipc.write(batch) else {
-        return Err(());
-    };
-    let Some(frame) = frame else {
+    let Some(frame) = ipc.write(&batch).map_err(drop)? else {
         return Ok(None);
     };
     query_telemetry.first_batch();
@@ -461,7 +467,8 @@ fn build_frames(input: FrameBuildInput) -> Pin<Box<OracleFrameStream>> {
             match event {
                 QueryStreamEvent::Batch(Some(Ok(batch))) => {
                     match encode_frame(
-                        &batch,
+                        batch,
+                        &mut next,
                         &mut ipc,
                         owners.admitted.as_ref(),
                         &mut query_telemetry,

@@ -14,16 +14,37 @@ use serde_json::Value;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::ids::{EvidenceId, SlotName};
-use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
-    InputDeclaration, InputWait, InvocationSettlement, Producer,
+    InputDeclaration, InputWait, InvocationSettlement, Producer, PullRequestActivation,
 };
 use wyrd_spec::verification::state::{
     AcceptedPublication, ControlRecord, ExecutionIdentity, ExecutionState, InvocationRecord,
     RecordedApproval, TerminalFailure, TerminalSelection,
 };
 
+use wyrd_spec::verification::{DriftWindow, TaskId};
+
 use crate::{Extent, Footprint};
+
+/// A scheduled drift execution's frozen population: its window and the
+/// observation `record_id`s selected in it at preparation, possibly none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleSelector {
+    /// The occurrence's `created_at` window.
+    pub window: DriftWindow,
+    /// The selected observations, in `record_id` order.
+    pub record_ids: Vec<String>,
+}
+
+/// What Wyrd activated an execution over, frozen before it was admitted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// One scheduled occurrence's window and population.
+    Schedule(ScheduleSelector),
+    /// One pull request at its exact base and head.
+    PullRequest(PullRequestActivation),
+}
 
 /// The pinned input of one execution: the only content of revision zero.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +58,9 @@ pub struct Admission {
     /// Absent from the record when there are none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub routes: BTreeMap<TaskId, ExecutionRoute>,
+    /// What activated it. Absent from the record of a caller's submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
 }
 
 impl Admission {

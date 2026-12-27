@@ -740,13 +740,13 @@ impl VerifierRunner {
     /// # Panics
     /// Panics outside a Tokio runtime when an acceptance must start the
     /// state's background flush.
-    async fn deferred(
+    async fn deferred<W: ClaimRecording>(
         &self,
         tenant: DataTenantId,
         run: &ClaimedExecution,
         spec: &VerifierSpec,
         system: PrincipalId,
-        state: &HostedRunState,
+        state: &RunState<W>,
         evidence: &mut BTreeMap<SlotName, InputDeclaration>,
     ) -> Result<(), EngineOutcome> {
         let ExecutionInput::PullRequest { pull_request } = &run.input else {

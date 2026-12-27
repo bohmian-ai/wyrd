@@ -437,8 +437,8 @@ impl AgentExecutor {
     /// provenance.
     ///
     /// The run uses `block`'s inputs, workspace, deadline, and tool-call
-    /// records. `role` carries a step's producing attempt or a check's
-    /// reachable citation slots; see [`Role`].
+    /// records. `role` carries a check's reachable
+    /// citation slots; see [`Role`].
     ///
     /// Steps and checks get exactly their declared built-ins from the
     /// toolset, which holds the attempt's workspace until the run ends. Every
@@ -454,7 +454,8 @@ impl AgentExecutor {
     /// [`BlockError`]s, [`BlockError::Busy`] when the workspace or a tool is
     /// refused process capacity, and a terminal
     /// `WYRD_VERIFICATION_422_TOOL_BUDGET_EXCEEDED` failure once a request
-    /// comes after the invocation's allowance is spent.
+    /// comes after the invocation's allowance is spent. A check whose Agent
+    /// declares `publish` is refused before any tool opens.
     ///
     /// # Panics
     /// Never panics: the loop stops before completing only once the session
@@ -487,13 +488,16 @@ impl AgentExecutor {
         if declared.is_empty() && !call.workspace.is_empty() {
             return Err(terminal("a workspace needs a filesystem or code tool"));
         }
-        let (slots, producer, verdict, required) = match role {
-            Role::Step(producer) => (&BTreeSet::new(), Some(producer), false, false),
+        if matches!(role, Role::Check { .. }) && declared.contains(&BuiltinTool::Publish) {
+            return Err(terminal("publish is available only to a step Agent"));
+        }
+        let (slots, verdict, required) = match role {
+            Role::Step => (&BTreeSet::new(), false, false),
             Role::Check {
                 slots,
                 verdict,
                 required,
-            } => (*slots, None, *verdict, *required),
+            } => (*slots, *verdict, *required),
         };
         // A named-Verdict check that searches or reads its workspace cites
         // the evidence its tools returned, by the reference issued with it;
@@ -523,7 +527,14 @@ impl AgentExecutor {
                 .as_ref()
                 .ok_or_else(|| terminal("this host provides no built-in tools"))?;
             let session = toolset
-                .open(id, workspace, *deadline, &declared, &sources, producer)
+                .open(
+                    id,
+                    workspace,
+                    *deadline,
+                    &declared,
+                    &sources,
+                    Some(&block.producer()),
+                )
                 .await?;
             session.register_with(calls);
             Some(session)
@@ -635,9 +646,7 @@ impl ActionExecutor for AgentExecutor {
         let Action::Agent(agent) = call.block else {
             return Err(terminal("the Agent executor runs only Agent actions"));
         };
-        let invoked = self
-            .invoke(&call, agent, &Role::Step(call.producer()))
-            .await?;
+        let invoked = self.invoke(&call, agent, &Role::Step).await?;
         let output = invoked
             .structured
             .map_or(Value::String(invoked.text), Value::Object);
@@ -744,8 +753,8 @@ struct Resolved<'a> {
 
 /// What one Agent call is invoked as.
 enum Role<'a> {
-    /// A step action: the attempt the toolset attributes publications to.
-    Step(Producer),
+    /// A step action, whose Agent may publish.
+    Step,
     /// A check: the citation slots its Verdict may cite, narrowed by
     /// [`AgentExecutor::bind`] when non-empty, and whether the Agent
     /// authors the Verdict rather than a `verdict_transform` deriving it.

@@ -53,7 +53,7 @@ const POLICY_EMPTY: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  
 const POLICY_RESTORED: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.3\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n    - verifier: ./z-review.yaml\n      runs_on: {kind: pull_request}\n";
 
 /// An exact queued Verifier named `name`.
-fn review_verifier(name: &str) -> String {
+pub(crate) fn review_verifier(name: &str) -> String {
     format!(
         "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: {name}\n  version: 1.0.0\nspec:\n  description: The answer is approve.\n  inputs:\n    answer: {{type: json}}\n  requirements:\n    - id: approves\n      statement: The answer is approve\n      check: {{kind: assert, path: inputs.answer, operator: equals, expected: approve}}\n"
     )
@@ -251,14 +251,19 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let rows = sqlx::query_as::<_, Row>(
+        let queue = if self.server.state().postgres.wyrd().selects_progress() {
+            "wyrd.verification_queue"
+        } else {
+            "wyrd.verifier_executions"
+        };
+        let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
             "SELECT execution_id, status, error->>'code' AS code,
                     pull_request->'head'->>'sha' AS head,
                     next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
-               FROM wyrd.verifier_executions
+               FROM {queue}
               WHERE origin = 'pull_request' AND (pull_request->>'number')::bigint = $1
-              ORDER BY pr_observed_at, binding_id",
-        )
+              ORDER BY pr_observed_at, binding_id"
+        )))
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
         .await

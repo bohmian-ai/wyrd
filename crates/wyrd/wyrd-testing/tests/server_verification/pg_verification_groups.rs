@@ -1376,36 +1376,56 @@ async fn scheduled<const N: usize>(support: &Support, names: [&str; N]) -> [Bind
     bindings.try_into().expect("every binding projects")
 }
 
-/// Hold every queue admission: a superuser transaction locking
-/// `wyrd.verifier_executions` against writes until it ends.
+/// The queue's relation, `wyrd.verification_queue` on an isolated server that
+/// selects progress.
+///
+/// # Panics
+/// Panics when the catalog cannot be read.
+async fn queue_relation(assertion: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT coalesce(to_regclass('wyrd.verification_queue'),
+                         to_regclass('wyrd.verifier_executions'))::text",
+    )
+    .fetch_one(assertion)
+    .await
+    .expect("the queue relation reads")
+}
+
+/// Hold every queue admission: a superuser transaction locking the queue
+/// against writes until it ends.
 ///
 /// # Panics
 /// Panics when the transaction or lock cannot be taken.
 pub(crate) async fn block_admission(
     assertion: &PgPool,
 ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let relation = queue_relation(assertion).await;
     let mut blocker = assertion.begin().await.expect("blocker begins");
-    sqlx::query("LOCK TABLE wyrd.verifier_executions IN SHARE MODE")
-        .execute(&mut *blocker)
-        .await
-        .expect("table locks");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {relation} IN SHARE MODE"
+    )))
+    .execute(&mut *blocker)
+    .await
+    .expect("table locks");
     blocker
 }
 
-/// Wait until the queue writer is blocked writing `wyrd.verifier_executions`
-/// and return its backend PID.
+/// Wait until the queue writer is blocked writing the queue and return its
+/// backend PID.
 ///
 /// # Panics
 /// Panics when no writer blocks within [`VISIBLE`].
 pub(crate) async fn blocked_writer(assertion: &PgPool) -> i32 {
+    let relation = queue_relation(assertion).await;
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
         let pid: Option<i32> = sqlx::query_scalar(
             "SELECT pid FROM pg_locks
-              WHERE relation = 'wyrd.verifier_executions'::regclass
+              WHERE relation = $1::regclass
                 AND mode = 'RowExclusiveLock' AND NOT granted
               LIMIT 1",
         )
+        .bind(&relation)
         .fetch_optional(assertion)
         .await
         .expect("lock waiters read");

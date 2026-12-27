@@ -120,12 +120,12 @@ pub(super) fn custom_drift() -> Value {
 }
 
 /// A PSI Verifier, never ready until its baseline is fitted.
-fn psi_drift() -> Value {
+pub(super) fn psi_drift() -> Value {
     drift("Psi")
 }
 
 /// A Verifier stored under the retired implementation contract.
-fn retired() -> Value {
+pub(super) fn retired() -> Value {
     json!({ "implementation": { "kind": "eval", "spec": { "tasks": {} } } })
 }
 
@@ -249,7 +249,7 @@ pub(super) async fn register_verifier(
 ///
 /// # Panics
 /// Panics when the projection fails.
-async fn bind(
+pub(super) async fn bind(
     conn: &mut TenantConn<'_>,
     owner: &CardUid,
     verifier: &CardUid,
@@ -279,7 +279,11 @@ async fn bind(
 ///
 /// # Panics
 /// Panics when the update fails.
-async fn set_cursor(conn: &mut TenantConn<'_>, binding: BindingId, next: Option<DateTime<Utc>>) {
+pub(super) async fn set_cursor(
+    conn: &mut TenantConn<'_>,
+    binding: BindingId,
+    next: Option<DateTime<Utc>>,
+) {
     sqlx::query("UPDATE wyrd.verification_bindings SET next_run_at = $2 WHERE binding_id = $1")
         .bind(binding.as_uuid())
         .bind(next)
@@ -292,7 +296,7 @@ async fn set_cursor(conn: &mut TenantConn<'_>, binding: BindingId, next: Option<
 ///
 /// # Panics
 /// Panics when the binding row cannot be read.
-async fn cursor(conn: &mut TenantConn<'_>, binding: BindingId) -> Option<DateTime<Utc>> {
+pub(super) async fn cursor(conn: &mut TenantConn<'_>, binding: BindingId) -> Option<DateTime<Utc>> {
     sqlx::query_scalar("SELECT next_run_at FROM wyrd.verification_bindings WHERE binding_id = $1")
         .bind(binding.as_uuid())
         .fetch_one(&mut **conn.transaction())
@@ -303,13 +307,13 @@ async fn cursor(conn: &mut TenantConn<'_>, binding: BindingId) -> Option<DateTim
 /// REQ-186's fixed wait after a scheduled window ends before its occurrence
 /// may be claimed; a cursor is due only once it is this far behind the
 /// database clock.
-const SCHEDULE_CLAIM_DELAY: Duration = Duration::seconds(30);
+pub(super) const SCHEDULE_CLAIM_DELAY: Duration = Duration::seconds(30);
 
 /// Read the database's current statement instant, the queue's only clock.
 ///
 /// # Panics
 /// Panics when the instant cannot be read.
-async fn database_now(conn: &mut TenantConn<'_>) -> DateTime<Utc> {
+pub(super) async fn database_now(conn: &mut TenantConn<'_>) -> DateTime<Utc> {
     sqlx::query_scalar("SELECT statement_timestamp()")
         .fetch_one(&mut **conn.transaction())
         .await
@@ -3870,7 +3874,7 @@ async fn a_batch_completes_many_executions_like_complete() {
 ///
 /// # Panics
 /// Panics when nothing is due or the tick settles without a candidate.
-async fn scheduled_candidate(
+pub(super) async fn scheduled_candidate(
     queue: &VerifierExecutionQueue,
     conn: &mut TenantConn<'_>,
     owner: PrincipalId,
@@ -4357,7 +4361,7 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
 ///
 /// # Panics
 /// Panics when a Card or binding write fails.
-async fn repository_with_bindings(
+pub(super) async fn repository_with_bindings(
     conn: &mut TenantConn<'_>,
     actor: &Principal,
     count: usize,
@@ -4397,7 +4401,7 @@ async fn repository_with_bindings(
 ///
 /// # Panics
 /// Panics when the fixed repository id is rejected.
-fn pins(head: &str) -> PullRequestPins {
+pub(super) fn pins(head: &str) -> PullRequestPins {
     PullRequestPins {
         source: PullRequestActivation {
             host: "github.com".to_owned(),
@@ -4423,7 +4427,7 @@ fn pins(head: &str) -> PullRequestPins {
 }
 
 /// The key of every PR these tests admit.
-fn pr_key(repository: &RepositoryId) -> PullRequestKey<'_> {
+pub(super) fn pr_key(repository: &RepositoryId) -> PullRequestKey<'_> {
     PullRequestKey {
         host: "github.com",
         repository_id: repository,
@@ -4468,7 +4472,7 @@ async fn stored_cancellations(
 ///
 /// # Panics
 /// Panics when the tenant's SYSTEM principal cannot be provisioned.
-async fn pr_targets(
+pub(super) async fn pr_targets(
     conn: &mut TenantConn<'_>,
     owner: PrincipalId,
     bindings: &[BindingId],

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use vala_verify_eval::{EffectBound, Growth};
 use vala_verify_history::{Admission, Candidate, Extent, Fact, HistoryKey, HistoryReader};
@@ -365,10 +365,12 @@ fn a_restart_rebuilds_the_same_account() {
     let key = HistoryKey {
         tenant: DataTenantId::new_v7(),
         execution: ExecutionId::new_v7(),
+        admission_at: DateTime::UNIX_EPOCH,
     };
     let input = Admission {
         identity: row().identity,
         inputs: BTreeMap::new(),
+        routes: BTreeMap::new(),
     };
     let mut revisions = vec![Candidate::input(key, &input, &ledger).expect("fits")];
     let mut chain = revisions[0].chain();

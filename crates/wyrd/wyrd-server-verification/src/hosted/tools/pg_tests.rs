@@ -1,6 +1,7 @@
 //! Every built-in call is authorized as `tool:invoke` on its exact name
 //! before it runs, and its domain owner still decides data access.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -16,7 +17,7 @@ use super::*;
 
 use crate::control::service::ScribeRecording;
 use crate::domain_state::test_support::{test_caller as caller, test_state as state, test_tenant};
-use crate::state::stand_in_identity;
+use crate::state::{HostedRunState, stand_in_identity};
 use vala_verify::{RunState, StateRow};
 
 /// Process resources with room for every test here.
@@ -48,7 +49,7 @@ async fn idle_sandbox(limits: HostedLimits) -> Arc<Sandbox> {
 /// # Panics
 /// Panics when the workspace does not materialize or the sandbox does not
 /// start.
-async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation {
+async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation<ScribeRecording> {
     let workspace = Workspace::materialize(
         vec![Staged {
             path: "/inputs/notes.txt".to_owned(),
@@ -235,7 +236,7 @@ fn tools_refuse_forged_arguments_and_spent_budgets() {
 fn reading_tools_need_a_declared_workspace() {
     wyrd_runtime::runtime().block_on(async {
         let limits = HostedLimits::default();
-        let tools = HostedTools::new(
+        let tools = HostedTools::<ScribeRecording>::new(
             state().await,
             caller([Permission::tool_invoke_any()]),
             Arc::new(TenantEvidence::new(
@@ -299,7 +300,7 @@ fn reading_tools_need_a_declared_workspace() {
 fn retries_keep_their_actions_spent_time() {
     wyrd_runtime::runtime().block_on(async {
         let limits = HostedLimits::default();
-        let tools = HostedTools::new(
+        let tools = HostedTools::<ScribeRecording>::new(
             state().await,
             caller([]),
             Arc::new(TenantEvidence::new(
@@ -1097,14 +1098,16 @@ fn citable_results_charge_their_returned_references() {
 
 tokio::task_local! {
     /// Observe only the execution under test, before any provider request.
-    static OPENED: std::cell::Cell<Option<tokio::sync::oneshot::Sender<Arc<Invocation>>>>;
+    static OPENED: std::cell::Cell<Option<tokio::sync::oneshot::Sender<Arc<dyn Any + Send + Sync>>>>;
 }
 
 /// Keep the real session live until the test cancels its hosted execution.
 ///
 /// # Panics
 /// Panics if the observer disappeared before the session opened.
-pub(super) async fn pause_at_open(invocation: Arc<Invocation>) -> Arc<Invocation> {
+pub(super) async fn pause_at_open<W: ClaimRecording>(
+    invocation: Arc<Invocation<W>>,
+) -> Arc<Invocation<W>> {
     if let Ok(Some(send)) = OPENED.try_with(std::cell::Cell::take) {
         assert!(send.send(invocation).is_ok(), "observer listening");
         return std::future::pending().await;
@@ -1120,7 +1123,7 @@ pub(super) async fn pause_at_open(invocation: Arc<Invocation>) -> Arc<Invocation
 fn with_judge<T>(
     process: &wyrd_runtime::resources::ProcessResources,
     policy: Option<Value>,
-    inspect: impl FnOnce(&Invocation) -> T,
+    inspect: impl FnOnce(&Invocation<ScribeRecording>) -> T,
 ) -> T {
     use crate::hosted::blocks::{Execution, HostedBlocks};
     use crate::telemetry::ExecutionMode;
@@ -1188,7 +1191,7 @@ fn with_judge<T>(
         };
         let engine = blocks.engine(
             &state,
-            Execution {
+            Execution::<ScribeRecording> {
                 caller: &caller,
                 verifier: &scope,
                 routes: &BTreeMap::new(),
@@ -1213,7 +1216,10 @@ fn with_judge<T>(
         ));
         let mut session = tokio::select! {
             result = &mut run => panic!("execution ended before tool admission: {result:?}"),
-            session = opened => session.expect("opened session"),
+            session = opened => session
+                .expect("opened session")
+                .downcast::<Invocation<ScribeRecording>>()
+                .expect("a session recorded in Scribe"),
         };
         if !mounted {
             // artifacts.open requests scratch even without mounts. Exercise

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use chrono::DateTime;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -68,10 +69,12 @@ impl Admitted {
         let key = HistoryKey {
             tenant: DataTenantId::new_v7(),
             execution: ExecutionId::new_v7(),
+            admission_at: DateTime::UNIX_EPOCH,
         };
         let input = Admission {
             identity: row().identity,
             inputs: BTreeMap::new(),
+            routes: BTreeMap::new(),
         };
         let input = Candidate::input(key, &input, &recording.history.ledger).expect("it fits");
         let frames = input.frames().map(Frame::into_owned);
@@ -109,7 +112,13 @@ impl Admitted {
         let history = self.history().inspect(self.key, selected);
         let history = history.expect("the selected history reads");
         let state = RunState::resume(
-            SelectedProgress::new(self.recording.clone(), lease.clone(), selected),
+            SelectedProgress::new(
+                self.recording.clone(),
+                (),
+                lease.clone(),
+                self.key,
+                selected,
+            ),
             self.key.tenant,
             crate::StateRow {
                 execution_id: self.key.execution,

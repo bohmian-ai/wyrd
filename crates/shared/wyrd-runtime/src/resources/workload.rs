@@ -490,6 +490,12 @@ impl WorkloadManager {
         self.inner.registry.usage[workload.index()].load(Ordering::Acquire)
     }
 
+    /// The process ledger every operation's memory is charged to.
+    #[must_use]
+    pub fn memory(&self) -> &super::ByteLedger {
+        &self.inner.memory
+    }
+
     /// The managed CPU lanes every workload's major CPU phases share.
     #[must_use]
     pub fn lanes(&self) -> &super::CpuLanes {

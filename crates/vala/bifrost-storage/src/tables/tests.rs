@@ -284,7 +284,7 @@ struct VerificationContract {
     blooms: &'static [&'static str],
 }
 
-/// The approved contract for all eight verification tables.
+/// The approved contract for every verification table.
 fn verification_contracts() -> Vec<VerificationContract> {
     vec![
         drift_observations_contract(),
@@ -295,6 +295,8 @@ fn verification_contracts() -> Vec<VerificationContract> {
         verification_evidence_contract(),
         verification_approvals_contract(),
         verification_deliveries_contract(),
+        verification_execution_history_contract(),
+        verification_executions_contract(),
     ]
 }
 
@@ -546,6 +548,102 @@ fn verification_deliveries_contract() -> VerificationContract {
     }
 }
 
+/// The approved contract for `verification.execution_history`.
+fn verification_execution_history_contract() -> VerificationContract {
+    VerificationContract {
+        namespace: "verification",
+        name: "execution_history",
+        columns: crate::tables::with_shared_dimensions(vec![
+            utf8("execution_id", false),
+            ts_us_utc("admission_at", false),
+            utf8("kind", false),
+            int64("format", false),
+            int64("sequence", false),
+            utf8("digest", false),
+            utf8("predecessor_digest", true),
+            utf8("input_digest", true),
+            int64("facts", false),
+            int64("ordinal", false),
+            int64("frames", false),
+            Field::new("data", DataType::LargeBinary, false),
+        ]),
+        blooms: &["execution_id"],
+    }
+}
+
+/// The approved contract for `verification.executions`.
+fn verification_executions_contract() -> VerificationContract {
+    VerificationContract {
+        namespace: "verification",
+        name: "executions",
+        columns: vec![
+            utf8("execution_id", false),
+            ts_us_utc("admission_at", false),
+            int64("lifecycle_version", false),
+            utf8("origin", false),
+            utf8("status", false),
+            ts_us_utc("effective_at", false),
+            ts_us_utc("recorded_at", false),
+            utf8("input_digest", true),
+            utf8("verifier_card_uid", false),
+            utf8("verifier_version", false),
+            utf8("binding_id", true),
+            utf8("group_id", true),
+            utf8("trigger_identity", true),
+            ts_us_utc("window_start", true),
+            ts_us_utc("window_end", true),
+            int64("accepted_revision", true),
+            utf8("accepted_digest", true),
+            utf8("disposition", true),
+            utf8("error_code", true),
+            utf8("error_message", true),
+            utf8("result_id", true),
+            utf8("verdict", true),
+            ts_us_utc("started_at", true),
+            ts_us_utc("ended_at", true),
+            utf8("service_name", true),
+            utf8("service_version", true),
+            utf8("deployment_environment", true),
+            utf8("subject_kind", true),
+            utf8("subject_name", true),
+            utf8("subject_version", true),
+        ],
+        blooms: &[
+            "execution_id",
+            "result_id",
+            "verifier_card_uid",
+            "binding_id",
+            "group_id",
+            SUBJECT_CARD_UID,
+            RUN_ID,
+        ],
+    }
+}
+
+/// The execution tables an isolated store creates are not built-ins of an
+/// ordinary one, and cluster an execution's rows inside its admission day.
+///
+/// # Panics
+/// Panics when an ordinary store would create one, or its clustering drifts.
+#[test]
+fn prospective_tables_stay_out_of_the_inventory() {
+    let clusters = [
+        ("execution_history", ["execution_id", "sequence"]),
+        ("executions", ["admission_at", "execution_id"]),
+    ];
+    for (definition, (name, cluster)) in PROSPECTIVE_TABLES.iter().zip(clusters) {
+        assert_eq!(definition.name, name);
+        assert!(!builtin_fqns().contains(&format!("bifrost.verification.{name}")));
+        let layout = (definition.physical_layout)();
+        assert_eq!(
+            layout.time_column.as_deref(),
+            Some("admission_at"),
+            "{name}"
+        );
+        assert_eq!(layout.sort_keys, cluster.map(sort_asc), "{name}");
+    }
+}
+
 /// The approved contract for `verification.results`, the payload-free
 /// result summary.
 fn verification_results_contract() -> VerificationContract {
@@ -614,7 +712,7 @@ fn verification_managed_envelope() -> Vec<Field> {
     ]
 }
 
-/// The five verification tables carry exactly their approved physical
+/// The verification tables carry exactly their approved physical
 /// contract: authored columns, the appended managed envelope, order, types,
 /// nullability, daily partition, and the resolved
 /// Bloom-column union.
@@ -1698,7 +1796,7 @@ fn every_builtin_declares_its_iceberg_form() {
         crate::schema::SchemaFingerprint::from_arrow_schema_exact(&Schema::new(vec![field.clone()]))
     };
     let mut differing = Vec::new();
-    for definition in builtin_tables() {
+    for definition in builtin_tables().iter().chain(&PROSPECTIVE_TABLES) {
         for declared in (definition.schema)().fields() {
             let stored = iceberg_form(declared).expect("every built-in column has an Iceberg type");
             if exact(declared) != exact(&stored) {

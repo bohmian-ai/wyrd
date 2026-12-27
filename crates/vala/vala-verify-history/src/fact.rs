@@ -12,7 +12,9 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
+use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::ids::{EvidenceId, SlotName};
+use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
     InputDeclaration, InputWait, InvocationSettlement, Producer,
 };
@@ -31,6 +33,10 @@ pub struct Admission {
     pub identity: ExecutionIdentity,
     /// The inputs it was admitted with.
     pub inputs: BTreeMap<SlotName, InputDeclaration>,
+    /// The Agent route overrides accepted with it, by the task each replaces.
+    /// Absent from the record when there are none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<TaskId, ExecutionRoute>,
 }
 
 impl Admission {

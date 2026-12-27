@@ -585,6 +585,8 @@ pub struct WyrdTestServerBuilder {
     forge_config: Option<ForgeConfig>,
     /// Force readiness failure after listeners are bound for rollback tests.
     readiness_failure: bool,
+    /// Start on a database whose queue selects each execution's progress.
+    selected_progress: bool,
     /// Compose the server with no token verifier configured.
     omit_token_verifier: bool,
     /// Optional non-default edge limits applied to the composed `AppState`.
@@ -759,6 +761,7 @@ impl Default for WyrdTestServerBuilder {
             forge_catalog: None,
             forge_config: None,
             readiness_failure: false,
+            selected_progress: false,
             omit_token_verifier: false,
             limits: None,
             gateway_endpoints: None,
@@ -5696,6 +5699,18 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Start on a fresh database holding the prospective
+    /// `verification_progress` migration, so submissions and queued claims
+    /// select their Bifrost history through `wyrd.verification_queue`.
+    ///
+    /// Its Bifrost tables are not built in; a test creates them with
+    /// [`WyrdTestServer::ensure_builtin_table_for_test`].
+    #[must_use]
+    pub const fn with_selected_progress_for_test(mut self) -> Self {
+        self.selected_progress = true;
+        self
+    }
+
     /// Panic the bound serve task once its production drain has returned.
     ///
     /// The panic is deferred until after `BoundServer::run` completes so bound
@@ -6150,11 +6165,13 @@ impl WyrdTestServerBuilder {
                 .ok()
                 .map(|(guard, _capture)| guard);
         }
-        let fixture = Arc::new(
-            PgFixture::start()
-                .await
-                .map_err(|error| WyrdTestServerError::Start(error.to_string()))?,
-        );
+        let fixture = if self.selected_progress {
+            PgFixture::start_selecting_progress().await
+        } else {
+            PgFixture::start().await
+        };
+        let fixture =
+            Arc::new(fixture.map_err(|error| WyrdTestServerError::Start(error.to_string()))?);
         let tenant_id = fixture.data_tenant_id();
         let mut conn = fixture.tenant_conn().await.map_err(sql)?;
         seed_builtin_roles_for_tenant(&mut conn, tenant_id)

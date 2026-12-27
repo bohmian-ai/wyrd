@@ -23,7 +23,9 @@ use wyrd_server_outbox::{ScribeOutbox, ScribeSink, payload_ipc};
 /// reports it busy, so the outbox must resend the identical batch;
 /// `reject_next` refuses one table's next batch terminally without
 /// forwarding it; `hold_next` keeps one table's next batch from Scribe until
-/// released. Each fault fires once.
+/// released. Each of those fires once. `withhold_after` acknowledges one
+/// table's later batches without storing them, as storage that lost sight of
+/// durable rows does, until `restore`.
 #[derive(Clone, Default)]
 pub struct PublicationFault {
     /// One-shot lost acknowledgement after this table's durable batch.
@@ -32,10 +34,21 @@ pub struct PublicationFault {
     reject_on: Arc<Mutex<Option<String>>>,
     /// One-shot hold before this table's next batch reaches Scribe.
     hold_on: Arc<Mutex<Option<(String, Hold)>>>,
+    /// The table whose batches are withheld, and those batches.
+    withheld: Arc<Mutex<Withheld>>,
     /// Every batch submitted, in submission order.
     sent: Arc<Mutex<Vec<SentBatch>>>,
     /// The result outbox the runtime writes through, once composed.
     outbox: Arc<OnceLock<Arc<ScribeOutbox>>>,
+}
+
+/// Batches acknowledged to their writer and kept from Scribe.
+#[derive(Default)]
+struct Withheld {
+    /// The table and how many more of its batches are still forwarded.
+    armed: Option<(String, usize)>,
+    /// The batches kept, in submission order.
+    frames: Vec<ScribeIngressFrame>,
 }
 
 /// One result batch exactly as the writer submitted it to Scribe.
@@ -77,6 +90,70 @@ impl PublicationFault {
         let hold = Hold::default();
         *self.hold_on.lock().expect("fault lock") = Some((table.to_owned(), hold.clone()));
         hold
+    }
+
+    /// Forward the next `forwarded` batches of `table`, then acknowledge its
+    /// later ones without storing them until [`Self::restore`].
+    ///
+    /// # Panics
+    /// Panics when the fault lock is poisoned.
+    pub fn withhold_after(&self, table: &str, forwarded: usize) {
+        self.withheld.lock().expect("fault lock").armed = Some((table.to_owned(), forwarded));
+    }
+
+    /// Stop withholding, store the withheld batches in `scribe` in submission
+    /// order except the last `kept`, and return how many were stored. The
+    /// kept ones are stored by a later call.
+    ///
+    /// # Errors
+    /// Returns the refusal of the first batch `scribe` does not accept.
+    ///
+    /// # Panics
+    /// Panics when the fault lock is poisoned.
+    pub async fn restore(&self, scribe: &dyn Scribe, kept: usize) -> Result<usize, ScribeError> {
+        let frames = {
+            let mut withheld = self.withheld.lock().expect("fault lock");
+            withheld.armed = None;
+            let stored = withheld.frames.len().saturating_sub(kept);
+            withheld.frames.drain(..stored).collect::<Vec<_>>()
+        };
+        let stored = frames.len();
+        for frame in frames {
+            scribe.ingest_frame(frame).await?;
+        }
+        Ok(stored)
+    }
+
+    /// Whether the next batch of `table` is withheld, counting it against
+    /// those still forwarded.
+    ///
+    /// # Panics
+    /// Panics when the fault lock is poisoned.
+    fn withholds(&self, table: &str) -> bool {
+        match &mut self.withheld.lock().expect("fault lock").armed {
+            Some((armed, 0)) => armed == table,
+            Some((armed, forwarded)) if armed == table => {
+                *forwarded -= 1;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Keep `frame` and acknowledge it as if it were stored.
+    ///
+    /// # Panics
+    /// Panics when the fault lock is poisoned.
+    fn keep(&self, frame: ScribeIngressFrame) -> FrameAdmission {
+        let admission = FrameAdmission {
+            batch_id: frame.batch_id,
+            rows_accepted: 1,
+            receipt_micros: chrono::Utc::now().timestamp_micros(),
+            first_commit: true,
+        };
+        let mut withheld = self.withheld.lock().expect("fault lock");
+        withheld.frames.push(frame);
+        admission
     }
 
     /// Every batch submitted once everything staged so far is written, in
@@ -159,8 +236,8 @@ impl Scribe for FaultScribe {
         self.inner.is_ready()
     }
 
-    /// Record and forward `frame`, rejecting it, holding it, or losing its
-    /// acknowledgement when armed.
+    /// Record and forward `frame`, rejecting, withholding or holding it, or
+    /// losing its acknowledgement when armed.
     ///
     /// # Errors
     /// Returns `FingerprintMismatch` for an armed rejection, `IngestBusy` for
@@ -178,6 +255,9 @@ impl Scribe for FaultScribe {
         });
         if take_if(&self.fault.reject_on, &table) {
             return Err(ScribeError::FingerprintMismatch { table });
+        }
+        if self.fault.withholds(&table) {
+            return Ok(self.fault.keep(frame));
         }
         let held = {
             let mut armed = self.fault.hold_on.lock().expect("fault lock");

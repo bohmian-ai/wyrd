@@ -14,12 +14,13 @@ Use 001's real claim and terminal history to close the [settlement gap](../desig
 Extend Vala's existing claim and publication decisions through runner,
 the SQL queue and Scribe outbox. Keep the candidate isolated under
 [shared checks](TASK-001-hosted-restart.md#delivery-order-and-shared-evidence).
-Use 001's submitted origin for races. 005 exercises PR and group consumers.
+Use 001's submitted origin for races. 005 covers groups and 006 covers GitHub delivery.
 
 ## Acceptance
 
 1. **REQ-008–009.** Extend pg_claim_delivery's held settlement and
-   pg_operator_delivery races. Stall persistence at graph exit. Observe
+   pg_operator_delivery races with focused queue cases only.
+   Stall persistence at graph exit. Observe
    compute available to another execution with renewal and claim slot
    retained. Race takeover, cancellation and principal revocation against
    success during Scribe outage. Check prompt SQL disposition, notification,
@@ -36,10 +37,12 @@ Use 001's submitted origin for races. 005 exercises PR and group consumers.
 3. **REQ-001, REQ-010, REQ-015.** Lose the terminal ACK and restart the publisher.
    Hold the terminal retry ACK. Deliver the older admission ACK while
    terminal publication is pending and prove it stays pending. Release
-   the matching ACK and check the clear after drain. Count zero graph retries. Replay out of order
+   the matching ACK and check the clear after drain. Count zero graph retries.
+   Replay out of order
    and check one highest version resolving to the exact private chain.
    Reject conflicting terminal identities. Exercise multiple pending pages,
-   indexed tenant separation and no locks across storage IO. Check the
+   indexed tenant separation and no publication locks across
+   storage IO. Check the
    [agreed background grouping](../../../inactive/verification-engine/spec.md#ve-20--read-and-wait-budgets)
-   of selection updates and publication clears.
+   of publication clears. 001 covers grouped selection.
    Retain settled rows.

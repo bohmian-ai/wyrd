@@ -34,6 +34,9 @@ pub const BIND_CURRENT_TENANT_SQL: &str = "SELECT set_config('app.current_tenant
 pub struct TenantConn<'a> {
     tx: Transaction<'a, Postgres>,
     data_tenant_id: DataTenantId,
+    /// Whether the database's queue selects progress.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) selects_progress: bool,
 }
 
 impl<'a> TenantConn<'a> {
@@ -54,7 +57,12 @@ impl<'a> TenantConn<'a> {
             target: "wyrd_sql::tenant_binding",
             "tenant transaction bound"
         );
-        Ok(Self { tx, data_tenant_id })
+        Ok(Self {
+            tx,
+            data_tenant_id,
+            #[cfg(any(test, feature = "test-support"))]
+            selects_progress: false,
+        })
     }
 
     /// Return the tenant isolation key bound on this transaction.
@@ -66,6 +74,23 @@ impl<'a> TenantConn<'a> {
     /// Borrow the underlying transaction for query modules.
     pub fn transaction(&mut self) -> &mut Transaction<'a, Postgres> {
         &mut self.tx
+    }
+
+    /// Whether this handle serves a database whose queue selects progress.
+    ///
+    /// Always `false` in a shipped build: only a test composition installs
+    /// `verification_progress`.
+    #[must_use]
+    pub(crate) const fn selects_progress(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        return self.selects_progress;
+        #[cfg(not(any(test, feature = "test-support")))]
+        false
+    }
+
+    /// `sql` against the queue relation this database installed.
+    pub(crate) fn queue_sql(&self, sql: &'static str) -> sqlx::SqlStr {
+        crate::queries::verifier_executions::queue_sql(sql, self.selects_progress())
     }
 
     /// Commit the transaction.

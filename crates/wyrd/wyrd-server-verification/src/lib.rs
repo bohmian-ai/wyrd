@@ -12,7 +12,6 @@ pub mod approvals;
 pub mod authority;
 pub mod cache;
 mod claims;
-mod completions;
 pub mod control;
 pub mod domain_state;
 pub mod drift;
@@ -25,8 +24,10 @@ pub mod fitter;
 pub mod gateway_caller;
 pub mod github_delivery;
 pub mod github_pull_requests;
+mod group_commit;
 pub mod groups;
 pub mod health;
+mod history;
 pub mod hosted;
 pub mod inputs;
 pub mod leases;
@@ -49,6 +50,8 @@ pub use external_mcp::ExternalMcp;
 pub use gateway_caller::ServerWyrdGatewayCaller;
 pub use github_delivery::GithubDeliveries;
 pub use github_pull_requests::GithubPullRequests;
+#[cfg(any(test, feature = "test-support"))]
+pub use history::{FrameOwner, StoredHistory};
 pub use hosted::HostedLimits;
 #[cfg(any(test, feature = "test-support"))]
 pub use runtime::CapabilityCrash;

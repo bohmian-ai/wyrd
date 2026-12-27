@@ -13,6 +13,7 @@ description = "Conversion between a Verifier execution's recoverable state and i
 path = "src/lib.rs"
 
 [dependencies]
+chrono = { workspace = true }
 serde = { workspace = true }
 # Replayed numbers must equal the recorded ones to the last bit.
 serde_json = { workspace = true, features = ["float_roundtrip"] }

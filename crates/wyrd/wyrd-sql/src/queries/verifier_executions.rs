@@ -49,8 +49,13 @@ use crate::queries::verification::{BindingSchedule, InactivityTimeout, binding_a
 use crate::{OperatorPool, TenantConn};
 
 mod approvals;
+mod progress;
 mod pull_requests;
 
+pub(crate) use progress::queue_sql;
+pub use progress::{
+    ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer, SubmittedInput,
+};
 pub use pull_requests::{
     PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
     PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
@@ -892,7 +897,7 @@ async fn insert_dispatches(
             FrozenTarget::Uid(uid) => (Some(uid.as_uuid()), None),
             FrozenTarget::Digest(digest) => (None, Some(digest.as_str())),
         };
-        sqlx::query(INSERT_DISPATCH_SQL)
+        sqlx::query(conn.queue_sql(INSERT_DISPATCH_SQL))
             .bind(OperatorDispatchId::new_v7().as_uuid())
             .bind(execution.as_uuid())
             .bind(uid)
@@ -1397,6 +1402,9 @@ pub struct Submission {
     pub cause: Option<Cause>,
     /// The request's `Idempotency-Key`, when it carried one.
     pub key: Option<RequestKey>,
+    /// What the execution enters `wyrd.verification_queue` with, which that
+    /// queue requires; `None` while the installed queue selects no progress.
+    pub input: Option<SubmittedInput>,
 }
 
 impl Submission {
@@ -1425,6 +1433,7 @@ impl Submission {
             request,
             cause,
             key,
+            input: None,
         })
     }
 }
@@ -1792,6 +1801,9 @@ pub struct ClaimedExecution {
     /// claim's execution timeout, as of this claim's PostgreSQL instant; zero
     /// once it has passed. A reclaim never replenishes it.
     pub remaining: std::time::Duration,
+    /// The history revision the claim resumes from; `None` while the
+    /// installed queue selects no progress.
+    pub progress: Option<ClaimedProgress>,
     /// The Verifier's ready fitted Drift baselines keyed by requirement ID,
     /// read in the claim transaction; empty when it has none.
     pub fitted_baselines: BTreeMap<TaskId, Value>,
@@ -1886,6 +1898,9 @@ pub struct ExecutionStatus {
     /// Whether any claim ever leased the execution; `false` proves it holds
     /// no execution state.
     pub claimed: bool,
+    /// The history revision the queue has selected; `None` while the
+    /// installed queue selects no progress.
+    pub progress: Option<ClaimedProgress>,
 }
 
 /// Bounded retry of engine failures: attempts and exponential backoff.
@@ -2017,12 +2032,13 @@ impl VerifierExecutionQueue {
                 .iter()
                 .map(|submission| submission.execution_id.as_uuid())
                 .collect();
-            let mut decided: HashSet<Uuid> = sqlx::query_scalar(EXISTING_EXECUTIONS_SQL)
-                .bind(&ids)
-                .fetch_all(&mut **conn.transaction())
-                .await?
-                .into_iter()
-                .collect();
+            let mut decided: HashSet<Uuid> =
+                sqlx::query_scalar(conn.queue_sql(EXISTING_EXECUTIONS_SQL))
+                    .bind(&ids)
+                    .fetch_all(&mut **conn.transaction())
+                    .await?
+                    .into_iter()
+                    .collect();
             let keys: Vec<_> = submissions
                 .iter()
                 .filter(|submission| !decided.contains(&submission.execution_id.as_uuid()))
@@ -2095,7 +2111,10 @@ impl VerifierExecutionQueue {
             submission.request.verifier_card_uid.as_uuid(),
             submission.request.card_uid.as_uuid(),
         );
-        let refusal = refusals.get(&target).copied();
+        let refusal = refusals
+            .get(&target)
+            .copied()
+            .or_else(|| submission.input.as_ref().and_then(SubmittedInput::refusal));
         rows.push(NewSubmission {
             submission,
             key: submission.key.as_ref(),
@@ -2132,12 +2151,13 @@ impl VerifierExecutionQueue {
             .bind(&names)
             .execute(&mut **conn.transaction())
             .await?;
-        let existing: Vec<(i64, Uuid, Option<Vec<u8>>)> = sqlx::query_as(KEYED_EXECUTIONS_SQL)
-            .bind(&subjects)
-            .bind(&actors)
-            .bind(&names)
-            .fetch_all(&mut **conn.transaction())
-            .await?;
+        let existing: Vec<(i64, Uuid, Option<Vec<u8>>)> =
+            sqlx::query_as(conn.queue_sql(KEYED_EXECUTIONS_SQL))
+                .bind(&subjects)
+                .bind(&actors)
+                .bind(&names)
+                .fetch_all(&mut **conn.transaction())
+                .await?;
         existing
             .into_iter()
             .map(|(position, execution_id, request_sha256)| {
@@ -2177,87 +2197,105 @@ impl VerifierExecutionQueue {
             .collect();
         let causes = || rows.iter().map(|row| row.submission.cause.as_ref());
         let requests = || rows.iter().map(|row| &row.submission.request);
-        sqlx::query(INSERT_SUBMISSIONS_SQL)
-            .bind(
-                rows.iter()
-                    .map(|row| row.submission.execution_id.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                requests()
-                    .map(|request| request.verifier_card_uid.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                requests()
-                    .map(|request| request.card_uid.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                requests()
-                    .map(|request| request.run_id.as_ref().map(RunId::as_str))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                attributions
-                    .iter()
-                    .map(|attribution| attribution.sub_principal_id.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                attributions
-                    .iter()
-                    .map(|attribution| attribution.act_principal_id.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                rows.iter()
-                    .map(|row| Json(&row.submission.authority))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                causes()
-                    .map(|cause| cause.map(|cause| cause.trace_id.as_bytes().as_slice()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                causes()
-                    .map(|cause| cause.map(|cause| cause.span_id.as_bytes().as_slice()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                rows.iter()
-                    .map(|row| row.key.map(|key| key.key.as_str()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                rows.iter()
-                    .map(|row| row.key.map(|key| key.request_sha256.as_slice()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                rows.iter()
-                    .map(|row| row.error.as_ref().map(Json))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                causes()
-                    .map(|cause| cause.map(|cause| cause.sampled))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                requests()
-                    .map(|request| request.group_id.as_ref().map(GroupId::as_str))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(self.retry.max_attempts)
-            .bind(
-                requests()
-                    .map(|request| request.deployment_environment.as_deref())
-                    .collect::<Vec<_>>(),
-            )
-            .execute(&mut **conn.transaction())
-            .await?;
+        let selects_progress = conn.selects_progress();
+        let mut insert = sqlx::query(if selects_progress {
+            progress::INSERT_SUBMISSIONS_SQL
+        } else {
+            INSERT_SUBMISSIONS_SQL
+        })
+        .bind(
+            rows.iter()
+                .map(|row| row.submission.execution_id.as_uuid())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            requests()
+                .map(|request| request.verifier_card_uid.as_uuid())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            requests()
+                .map(|request| request.card_uid.as_uuid())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            requests()
+                .map(|request| request.run_id.as_ref().map(RunId::as_str))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            attributions
+                .iter()
+                .map(|attribution| attribution.sub_principal_id.as_uuid())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            attributions
+                .iter()
+                .map(|attribution| attribution.act_principal_id.as_uuid())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|row| Json(&row.submission.authority))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            causes()
+                .map(|cause| cause.map(|cause| cause.trace_id.as_bytes().as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            causes()
+                .map(|cause| cause.map(|cause| cause.span_id.as_bytes().as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|row| row.key.map(|key| key.key.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|row| row.key.map(|key| key.request_sha256.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|row| row.error.as_ref().map(Json))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            causes()
+                .map(|cause| cause.map(|cause| cause.sampled))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            requests()
+                .map(|request| request.group_id.as_ref().map(GroupId::as_str))
+                .collect::<Vec<_>>(),
+        )
+        .bind(self.retry.max_attempts)
+        .bind(
+            requests()
+                .map(|request| request.deployment_environment.as_deref())
+                .collect::<Vec<_>>(),
+        );
+        if selects_progress {
+            let inputs = || rows.iter().map(|row| row.submission.input.as_ref());
+            insert = insert
+                .bind(
+                    inputs()
+                        .map(|input| Some(input?.digest()?.as_slice()))
+                        .collect::<Vec<_>>(),
+                )
+                .bind(
+                    inputs()
+                        .map(|input| input.map(SubmittedInput::admission_at))
+                        .collect::<Vec<_>>(),
+                );
+        }
+        insert.execute(&mut **conn.transaction()).await?;
         self.fence_principals(conn, attributions.iter().copied())
             .await
     }
@@ -2369,7 +2407,7 @@ impl VerifierExecutionQueue {
         timed("accept_scheduled", async {
             let target = &admission.target;
             let attribution = admission.authority.attribution();
-            let inserted: Option<Uuid> = sqlx::query_scalar(INSERT_SCHEDULED_SQL)
+            let inserted: Option<Uuid> = sqlx::query_scalar(conn.queue_sql(INSERT_SCHEDULED_SQL))
                 .bind(admission.execution_id.as_uuid())
                 .bind(target.verifier_card_uid)
                 .bind(
@@ -2461,7 +2499,7 @@ impl VerifierExecutionQueue {
         binding_id: BindingId,
         window: &DriftWindow,
     ) -> Result<Option<ExecutionId>, SqlxError> {
-        let existing: Option<Uuid> = sqlx::query_scalar(EXISTING_OCCURRENCE_SQL)
+        let existing: Option<Uuid> = sqlx::query_scalar(conn.queue_sql(EXISTING_OCCURRENCE_SQL))
             .bind(binding_id.as_uuid())
             .bind(window.end)
             .fetch_optional(&mut **conn.transaction())
@@ -2843,7 +2881,7 @@ impl VerifierExecutionQueue {
         error: &VerificationError,
     ) -> Result<ExecutionId, SqlxError> {
         timed("group_refuse", async {
-            let execution_id: Uuid = sqlx::query_scalar(INSERT_GROUP_ERROR_SQL)
+            let execution_id: Uuid = sqlx::query_scalar(conn.queue_sql(INSERT_GROUP_ERROR_SQL))
                 .bind(ExecutionId::new_v7().as_uuid())
                 .bind(due.binding_id.as_uuid())
                 .bind(due.group_id.as_str())
@@ -2932,7 +2970,7 @@ impl VerifierExecutionQueue {
         timed("accept_grouped", async {
             let target = &admission.target;
             let attribution = admission.authority.attribution();
-            let inserted: Option<Uuid> = sqlx::query_scalar(INSERT_GROUP_SQL)
+            let inserted: Option<Uuid> = sqlx::query_scalar(conn.queue_sql(INSERT_GROUP_SQL))
                 .bind(admission.execution_id.as_uuid())
                 .bind(target.verifier_card_uid)
                 .bind(
@@ -3026,7 +3064,7 @@ impl VerifierExecutionQueue {
         group_id: &GroupId,
         digest: &[u8; 32],
     ) -> Result<Option<ExecutionId>, SqlxError> {
-        let existing: Option<Uuid> = sqlx::query_scalar(EXISTING_SNAPSHOT_SQL)
+        let existing: Option<Uuid> = sqlx::query_scalar(conn.queue_sql(EXISTING_SNAPSHOT_SQL))
             .bind(binding_id.as_uuid())
             .bind(group_id.as_str())
             .bind(digest.as_slice())
@@ -3067,12 +3105,13 @@ impl VerifierExecutionQueue {
         limit: u32,
     ) -> Result<Vec<ClaimedExecution>, SqlxError> {
         timed("claim", async {
-            let rows: Vec<ClaimedRow> = sqlx::query_as(CLAIM_SQL)
-                .bind(lease_for.num_milliseconds())
-                .bind(i64::from(limit))
-                .bind(deadline_for.num_milliseconds())
-                .fetch_all(&mut **conn.transaction())
-                .await?;
+            let rows: Vec<ClaimedRow> =
+                sqlx::query_as(progress::progress_sql(conn, CLAIM_SQL, "RETURNING "))
+                    .bind(lease_for.num_milliseconds())
+                    .bind(i64::from(limit))
+                    .bind(deadline_for.num_milliseconds())
+                    .fetch_all(&mut **conn.transaction())
+                    .await?;
             rows.into_iter().map(ClaimedRow::into_claimed).collect()
         })
         .await
@@ -3156,11 +3195,11 @@ impl VerifierExecutionQueue {
         } = *completion;
         timed("complete", async {
             let verdict_text: &'static str = verdict.into();
-            sqlx::query(LOCK_GROUP_BINDING_SQL)
+            sqlx::query(conn.queue_sql(LOCK_GROUP_BINDING_SQL))
                 .bind(lease.execution_id.as_uuid())
                 .fetch_optional(&mut **conn.transaction())
                 .await?;
-            let settled: Option<SettledRow> = sqlx::query_as(COMPLETE_SQL)
+            let settled: Option<SettledRow> = sqlx::query_as(conn.queue_sql(COMPLETE_SQL))
                 .bind(lease.execution_id.as_uuid())
                 .bind(lease.token.0)
                 .bind(result_id.as_uuid())
@@ -3175,10 +3214,11 @@ impl VerifierExecutionQueue {
                 if replayed {
                     return Ok(Settlement::Applied);
                 }
-                let previous: Option<(Uuid, String)> = sqlx::query_as(PREVIOUS_GROUP_SQL)
-                    .bind(lease.execution_id.as_uuid())
-                    .fetch_optional(&mut **conn.transaction())
-                    .await?;
+                let previous: Option<(Uuid, String)> =
+                    sqlx::query_as(conn.queue_sql(PREVIOUS_GROUP_SQL))
+                        .bind(lease.execution_id.as_uuid())
+                        .fetch_optional(&mut **conn.transaction())
+                        .await?;
                 match previous {
                     Some(previous) if previous.1 != verdict_text => Some(previous),
                     _ => return Ok(Settlement::Applied),
@@ -3292,7 +3332,7 @@ impl VerifierExecutionQueue {
         error: &VerificationError,
     ) -> Result<RetryOutcome, SqlxError> {
         timed("retry", async {
-            let budget: Option<(i32, i32)> = sqlx::query_as(LEASED_ATTEMPTS_SQL)
+            let budget: Option<(i32, i32)> = sqlx::query_as(conn.queue_sql(LEASED_ATTEMPTS_SQL))
                 .bind(lease.execution_id.as_uuid())
                 .bind(lease.token.0)
                 .fetch_optional(&mut **conn.transaction())
@@ -3305,13 +3345,14 @@ impl VerifierExecutionQueue {
                     .await?;
                 return Ok(RetryOutcome::Exhausted);
             }
-            let next_attempt_at: Option<DateTime<Utc>> = sqlx::query_scalar(RETRY_SQL)
-                .bind(lease.execution_id.as_uuid())
-                .bind(lease.token.0)
-                .bind(Json(error))
-                .bind(self.retry.delay_after(attempts).num_milliseconds())
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
+            let next_attempt_at: Option<DateTime<Utc>> =
+                sqlx::query_scalar(conn.queue_sql(RETRY_SQL))
+                    .bind(lease.execution_id.as_uuid())
+                    .bind(lease.token.0)
+                    .bind(Json(error))
+                    .bind(self.retry.delay_after(attempts).num_milliseconds())
+                    .fetch_optional(&mut **conn.transaction())
+                    .await?;
             Ok(next_attempt_at.map_or(RetryOutcome::StaleLease, RetryOutcome::Scheduled))
         })
         .await
@@ -3333,7 +3374,7 @@ impl VerifierExecutionQueue {
         error: &VerificationError,
     ) -> Result<Settlement, SqlxError> {
         timed("terminate", async {
-            let result = sqlx::query(TERMINATE_SQL)
+            let result = sqlx::query(conn.queue_sql(TERMINATE_SQL))
                 .bind(lease.execution_id.as_uuid())
                 .bind(lease.token.0)
                 .bind(status.as_str())
@@ -3366,7 +3407,7 @@ impl VerifierExecutionQueue {
         delay: Duration,
     ) -> Result<Option<VerificationExecutionStatus>, SqlxError> {
         timed("release", async {
-            let status: Option<String> = sqlx::query_scalar(RELEASE_SQL)
+            let status: Option<String> = sqlx::query_scalar(conn.queue_sql(RELEASE_SQL))
                 .bind(lease.execution_id.as_uuid())
                 .bind(lease.token.0)
                 .bind(delay.num_milliseconds())
@@ -3402,7 +3443,7 @@ impl VerifierExecutionQueue {
                 code: "cancelled".to_owned(),
                 message: "the execution was cancelled".to_owned(),
             };
-            let result = sqlx::query(CANCEL_SQL)
+            let result = sqlx::query(conn.queue_sql(CANCEL_SQL))
                 .bind(execution.as_uuid())
                 .bind(Json(&error))
                 .execute(&mut **conn.transaction())
@@ -3435,7 +3476,7 @@ impl VerifierExecutionQueue {
                 code: "principal_revoked".to_owned(),
                 message: "the principal the execution acts for was revoked".to_owned(),
             };
-            sqlx::query_as::<_, CancelledRow>(CANCEL_PRINCIPAL_SQL)
+            sqlx::query_as::<_, CancelledRow>(conn.queue_sql(CANCEL_PRINCIPAL_SQL))
                 .bind(principal.as_uuid())
                 .bind(Json(&error))
                 .fetch_all(&mut **conn.transaction())
@@ -3463,10 +3504,11 @@ impl VerifierExecutionQueue {
         execution_id: ExecutionId,
     ) -> Result<Option<ExecutionStatus>, SqlxError> {
         timed("execution_status", async {
-            let row: Option<StatusRow> = sqlx::query_as(STATUS_SQL)
-                .bind(execution_id.as_uuid())
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
+            let row: Option<StatusRow> =
+                sqlx::query_as(progress::progress_sql(conn, STATUS_SQL, "SELECT "))
+                    .bind(execution_id.as_uuid())
+                    .fetch_optional(&mut **conn.transaction())
+                    .await?;
             let Some(row) = row else {
                 return Ok(None);
             };
@@ -3516,6 +3558,7 @@ impl VerifierExecutionQueue {
                     .transpose()?,
                 deployment_environment: row.deployment_environment,
                 claimed: row.claimed,
+                progress: row.progress.decode()?,
             }))
         })
         .await
@@ -3542,7 +3585,7 @@ impl VerifierExecutionQueue {
             let Some(activity) = binding_activity(conn, binding_id, self.inactivity).await? else {
                 return Ok(None);
             };
-            let targets: BindingTargetsRow = sqlx::query_as(BINDING_TARGETS_SQL)
+            let targets: BindingTargetsRow = sqlx::query_as(conn.queue_sql(BINDING_TARGETS_SQL))
                 .bind(binding_id.as_uuid())
                 .fetch_one(&mut **conn.transaction())
                 .await?;
@@ -3590,7 +3633,7 @@ impl VerifierExecutionQueue {
         operator: &OperatorPool,
     ) -> Result<Vec<DataTenantId>, SqlxError> {
         timed("runnable_scan", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(RUNNABLE_TENANTS_SQL)
+            let rows: Vec<Uuid> = sqlx::query_scalar(operator.queue_sql(RUNNABLE_TENANTS_SQL))
                 .fetch_all(operator.pool())
                 .await?;
             rows.into_iter()
@@ -3676,7 +3719,7 @@ impl VerifierExecutionQueue {
                 pending,
                 retrying,
                 running,
-            ): (i64, i64, i64, i64, i64, i64) = sqlx::query_as(QUEUE_DEPTH_SQL)
+            ): (i64, i64, i64, i64, i64, i64) = sqlx::query_as(operator.queue_sql(QUEUE_DEPTH_SQL))
                 .fetch_one(operator.pool())
                 .await?;
             Ok(QueueDepth {
@@ -3857,6 +3900,9 @@ struct ClaimedRow {
     age_ms: i64,
     /// Milliseconds left before the execution deadline.
     remaining_ms: i64,
+    /// The history revision the queue selects.
+    #[sqlx(flatten)]
+    progress: progress::ProgressColumns,
     /// The Verifier's ready fitted baselines by requirement; `None` when none.
     fitted_baselines: Option<Json<BTreeMap<TaskId, Value>>>,
 }
@@ -3971,6 +4017,7 @@ impl ClaimedRow {
             ))?),
             age: std::time::Duration::from_millis(stored(u64::try_from(self.age_ms))?),
             remaining: std::time::Duration::from_millis(stored(u64::try_from(self.remaining_ms))?),
+            progress: self.progress.decode()?,
             fitted_baselines: self
                 .fitted_baselines
                 .map(|Json(fitted)| fitted)
@@ -4057,6 +4104,9 @@ struct StatusRow {
     verifier_scope: Option<Json<CardPermissionScope>>,
     /// The verified Card's exact registered scope; `None` once it is gone.
     card_scope: Option<Json<CardPermissionScope>>,
+    /// The history revision the queue selects.
+    #[sqlx(flatten)]
+    progress: progress::ProgressColumns,
 }
 
 /// A dispatch row from [`DISPATCHES_SQL`].

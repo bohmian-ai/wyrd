@@ -1111,7 +1111,7 @@ impl VerifierExecutionQueue {
     ) -> Result<Vec<ExecutionId>, SqlxError> {
         timed("pull_request_activate", async {
             let ids: Vec<Uuid> = executions.iter().map(ExecutionId::as_uuid).collect();
-            let rows: Vec<Uuid> = sqlx::query_scalar(ACTIVATE_SQL)
+            let rows: Vec<Uuid> = sqlx::query_scalar(conn.queue_sql(ACTIVATE_SQL))
                 .bind(&ids)
                 .fetch_all(&mut **conn.transaction())
                 .await?;

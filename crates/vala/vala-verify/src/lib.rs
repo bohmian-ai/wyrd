@@ -57,7 +57,7 @@ pub use engine::{
 };
 pub use progress::{
     Append, Captured, ClaimRecording, HistoryFrames, HistoryLease, HistoryQueue, HistoryRecording,
-    Observed, Recovered, SelectedProgress, Selection,
+    Observed, Recovered, SelectedProgress, Selection, read_history,
 };
 pub use state::{
     CheckpointRecord, Decision, PublicationAcceptance, PublicationBudget, PublicationCall,

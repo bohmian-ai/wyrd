@@ -40,6 +40,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use vala_verify::ClaimRecording;
 use vala_verify_agent::{Delivery, ToolBridge};
 use vala_verify_eval::{BlockError, CallInput, CallValue};
 use wyrd_runtime::resources::{
@@ -55,6 +56,7 @@ use wyrd_spec::verification::execution::CallProvenance;
 use super::HostedLimits;
 use super::evidence::TenantEvidence;
 use super::workspace::{Workspace, WorkspaceReader, WorkspaceWriter, WriteRefusal};
+use crate::control::service::ScribeRecording;
 use crate::telemetry::{Envelope, Envelopes};
 use wyrd_server_foundation::metrics::{
     VERIFICATION_HOSTED_BYTES, VERIFICATION_HOSTED_OPERATIONS, VERIFICATION_HOSTED_REFUSALS_TOTAL,
@@ -1278,17 +1280,17 @@ fn answer(
 }
 
 /// Runs the code of one execution's `code` actions and checks.
-pub struct CodeExecutor {
+pub struct CodeExecutor<W: ClaimRecording = ScribeRecording> {
     /// The shared sandbox.
     sandbox: Arc<Sandbox>,
     /// The execution's evidence, for Artifact sources and tenancy.
-    evidence: Arc<TenantEvidence>,
+    evidence: Arc<TenantEvidence<W>>,
 }
 
-impl CodeExecutor {
+impl<W: ClaimRecording> CodeExecutor<W> {
     /// Code execution over `sandbox` reading `evidence`.
     #[must_use]
-    pub const fn new(sandbox: Arc<Sandbox>, evidence: Arc<TenantEvidence>) -> Self {
+    pub const fn new(sandbox: Arc<Sandbox>, evidence: Arc<TenantEvidence<W>>) -> Self {
         Self { sandbox, evidence }
     }
 

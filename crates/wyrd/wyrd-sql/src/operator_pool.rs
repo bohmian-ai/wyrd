@@ -32,7 +32,13 @@ use crate::{SqlError, TenantConn};
 /// `WyrdPostgres::operator_pool` returns `None` only for handles built without
 /// a platform pool (DB-free tests); production boot fails fast on `None`.
 #[derive(Clone)]
-pub struct OperatorPool(PgPool);
+pub struct OperatorPool {
+    /// Operator-session pool.
+    pool: PgPool,
+    /// Whether the database's queue selects progress.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) selects_progress: bool,
+}
 
 impl OperatorPool {
     /// Opens one operator transaction carrying the platform audit scope.
@@ -54,7 +60,7 @@ impl OperatorPool {
     /// Returns [`SqlError::Connect`] when the pool cannot begin a transaction,
     /// and [`SqlError::TxFailed`] when the tenant binding fails.
     pub async fn begin_platform_audited(&self) -> Result<TenantConn<'_>, SqlError> {
-        TenantConn::acquire(&self.0, DataTenantId::SYSTEM_OWNER).await
+        TenantConn::acquire(&self.pool, DataTenantId::SYSTEM_OWNER).await
     }
 
     /// Run `read` in one operator transaction that must finish by `deadline`,
@@ -139,7 +145,7 @@ impl OperatorPool {
         deadline: Option<Instant>,
     ) -> Result<Option<Transaction<'static, Postgres>>, SqlError> {
         let begin = async {
-            let mut tx = self.0.begin().await.map_err(SqlError::from)?;
+            let mut tx = self.pool.begin().await.map_err(SqlError::from)?;
             if let Some(deadline) = deadline {
                 // A zero timeout disables the limit, so the shortest bound is 1 ms.
                 let millis = deadline
@@ -163,13 +169,34 @@ impl OperatorPool {
     /// executor. Do not store it separately.
     #[must_use]
     pub fn pool(&self) -> &PgPool {
-        &self.0
+        &self.pool
+    }
+
+    /// Whether this handle serves a database whose queue selects progress.
+    ///
+    /// Always `false` in a shipped build: only a test composition installs
+    /// `verification_progress`.
+    #[must_use]
+    pub(crate) const fn selects_progress(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        return self.selects_progress;
+        #[cfg(not(any(test, feature = "test-support")))]
+        false
+    }
+
+    /// `sql` against the queue relation this database installed.
+    pub(crate) fn queue_sql(&self, sql: &'static str) -> sqlx::SqlStr {
+        crate::queries::verifier_executions::queue_sql(sql, self.selects_progress())
     }
 }
 
 impl From<PgPool> for OperatorPool {
     fn from(pool: PgPool) -> Self {
-        Self(pool)
+        Self {
+            pool,
+            #[cfg(any(test, feature = "test-support"))]
+            selects_progress: false,
+        }
     }
 }
 

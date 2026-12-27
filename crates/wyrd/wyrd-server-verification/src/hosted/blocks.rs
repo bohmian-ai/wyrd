@@ -28,17 +28,17 @@ use monty_pool::PoolError;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-use vala_verify::{Dispatcher, ExecutionScope};
+use vala_verify::{ClaimRecording, Dispatcher, ExecutionScope, RunState};
 use vala_verify_agent::{
     AgentCardResolver, AgentResources, AgentToolset, EvidenceMedia, PreparedSchemas, ToolSession,
 };
 use vala_verify_eval::{
-    ActionOutput, BlockClock, BlockError, CallInput, DriftChecks, EvidenceReader, TraceSource,
-    TraceUnavailable, VerificationGraph,
+    ActionOutput, BlockCall, BlockClock, BlockError, CallInput, DriftChecks, EffectBound,
+    EvidenceReader, TraceSource, TraceUnavailable, VerificationGraph,
 };
 use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::card::agent::{BuiltinTool, ExecutionRoute, McpSelection};
-use wyrd_spec::card::verifier::CodeCall;
+use wyrd_spec::card::verifier::{Action, CodeCall};
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::TaskId;
@@ -53,9 +53,9 @@ use super::sandbox::{CodeExecutor, Sandbox};
 use super::tools::HostedTools;
 use super::traces::CallerTraces;
 use super::workspace::Workspaces;
+use crate::control::service::ScribeRecording;
 use crate::domain_state::VerificationState;
 use crate::gateway_caller::ServerWyrdGatewayCaller;
-use crate::state::HostedRunState;
 use crate::telemetry::{Envelopes, ExecutionMode};
 use wyrd_runtime::resources::{ProcessResources, Workload};
 use wyrd_server_auth::Caller;
@@ -86,7 +86,7 @@ pub struct HostedBlocks {
 }
 
 /// The per-execution inputs an engine is bound to.
-pub struct Execution<'a> {
+pub struct Execution<'a, W: ClaimRecording = ScribeRecording> {
     /// The accepted authority every Card, evidence, query, tool, and model
     /// call is authorized and audited as.
     pub caller: &'a Caller,
@@ -111,7 +111,7 @@ pub struct Execution<'a> {
     pub envelopes: Envelopes,
     /// The execution state whose accepted publications workspaces mount;
     /// `None` for an engine bound to no execution.
-    pub execution: Option<Arc<HostedRunState>>,
+    pub execution: Option<Arc<RunState<W>>>,
     /// The accepted execution mode, which labels the execution's model
     /// calls.
     pub mode: ExecutionMode,
@@ -226,7 +226,11 @@ impl HostedBlocks {
     /// of its mode's model-call permits while it goes through the in-process
     /// gateway as that caller, attributed to `execution.subject`. Every
     /// block's run interval is recorded on `execution.clock`.
-    pub fn engine(&self, state: &VerificationState, execution: Execution<'_>) -> VerificationGraph {
+    pub fn engine<W: ClaimRecording>(
+        &self,
+        state: &VerificationState,
+        execution: Execution<'_, W>,
+    ) -> VerificationGraph {
         let caller = execution.caller;
         let evidence = TenantEvidence::new(
             state.clone(),
@@ -235,10 +239,7 @@ impl HostedBlocks {
             self.resources.memory().clone(),
             Arc::clone(&self.index),
         );
-        let evidence = Arc::new(match &execution.execution {
-            Some(state) => evidence.with_execution(Arc::clone(state)),
-            None => evidence,
-        });
+        let evidence = Arc::new(evidence.with_execution(execution.execution.clone()));
         let scope = Arc::new(ExecutionBinding {
             state: state.clone(),
             caller: caller.clone(),
@@ -275,7 +276,7 @@ impl HostedBlocks {
 /// interleaved executions never exchange authority, evidence, publications,
 /// or Python budgets. It owns nothing that owns it: the [`Dispatcher`] holds
 /// it, and so does the Agent executor, as its toolset.
-struct ExecutionBinding {
+struct ExecutionBinding<W: ClaimRecording> {
     /// Server state every Card, evidence, query, tool, and model call uses.
     state: VerificationState,
     /// The accepted caller every one of them is authorized and audited as.
@@ -289,16 +290,16 @@ struct ExecutionBinding {
     routes: BTreeMap<TaskId, ExecutionRoute>,
     /// The execution state `publish` accepts into; `None` for an engine
     /// bound to no execution.
-    execution: Option<Arc<HostedRunState>>,
+    execution: Option<Arc<RunState<W>>>,
     /// The accepted execution mode, which names its model-call permits.
     mode: ExecutionMode,
     /// The execution's envelope record, on which tools and model calls are
     /// timed.
     envelopes: Envelopes,
     /// The execution's pinned evidence.
-    evidence: Arc<TenantEvidence>,
+    evidence: Arc<TenantEvidence<W>>,
     /// Runs `code` blocks in the process sandbox over `evidence`.
-    code: CodeExecutor,
+    code: CodeExecutor<W>,
     /// The process workspaces.
     workspaces: Arc<Workspaces>,
     /// The process Python sandbox pool.
@@ -311,7 +312,7 @@ struct ExecutionBinding {
     schemas: Arc<PreparedSchemas>,
     /// The execution's built-in tools, built when an Agent first opens a
     /// tool session; they keep each action's Python budget across attempts.
-    tools: OnceLock<HostedTools>,
+    tools: OnceLock<HostedTools<W>>,
     /// The execution's trace reader, built on its first trace read.
     traces: OnceLock<CallerTraces>,
     /// The accepted PR source a `pull_request` extractor reads.
@@ -377,9 +378,9 @@ pub async fn as_admitted_operation<F: Future>(
     Ok(operation.scope(run).await)
 }
 
-impl ExecutionBinding {
+impl<W: ClaimRecording> ExecutionBinding<W> {
     /// The execution's built-in tools, built on first use.
-    fn tools(&self) -> &HostedTools {
+    fn tools(&self) -> &HostedTools<W> {
         self.tools.get_or_init(|| {
             let tools = HostedTools::new(
                 self.state.clone(),
@@ -399,7 +400,7 @@ impl ExecutionBinding {
 }
 
 #[async_trait]
-impl AgentToolset for ExecutionBinding {
+impl<W: ClaimRecording> AgentToolset for ExecutionBinding<W> {
     /// Open the tool session through the execution's built-in tools; see
     /// [`HostedTools`].
     ///
@@ -421,7 +422,7 @@ impl AgentToolset for ExecutionBinding {
 }
 
 #[async_trait]
-impl TraceSource for ExecutionBinding {
+impl<W: ClaimRecording> TraceSource for ExecutionBinding<W> {
     /// Read `trace_id` as the execution's caller; see [`CallerTraces`].
     ///
     /// # Errors
@@ -438,12 +439,33 @@ impl TraceSource for ExecutionBinding {
     }
 }
 
-impl ExecutionScope for ExecutionBinding {
+/// The most one Agent attempt may add to its execution's history.
+///
+/// The toolset enforces the request allowance and the execution's account
+/// enforces the rest, ending an execution whose attempt records more. The
+/// maxima leave room for several attempts in one history: about 8 MiB of
+/// turns and publications, and an answer of 1 MiB that the outcome repeats.
+const fn agent_bound(limits: &HostedLimits) -> EffectBound {
+    EffectBound {
+        result_bytes: 1024 * 1024,
+        tool_calls: limits.agent_tool_max_calls,
+        records: 32,
+        record_bytes: 256 * 1024,
+        evidence_bytes: 256 * 1024,
+    }
+}
+
+impl<W: ClaimRecording> ExecutionScope for ExecutionBinding<W> {
     type PullRequest = PullRequestSource;
 
     /// The execution's [`TenantEvidence`].
     fn evidence(&self) -> Arc<dyn EvidenceReader> {
         Arc::clone(&self.evidence) as Arc<dyn EvidenceReader>
+    }
+
+    /// The fixed maximum of an Agent attempt; every other action has none.
+    fn action_bound(&self, call: &BlockCall<'_, Action>) -> Option<EffectBound> {
+        matches!(call.block, Action::Agent(_)).then(|| agent_bound(&self.limits))
     }
 
     /// The process's shared schema preparation.
@@ -477,7 +499,7 @@ impl ExecutionScope for ExecutionBinding {
                 tenant,
                 self.execution.as_ref().map(|run| run.execution_id()),
             )),
-            session: self.execution.as_ref().map(HostedRunState::agent_session),
+            session: self.execution.as_ref().map(RunState::agent_session),
         }
     }
 
@@ -901,7 +923,7 @@ mod pg_tests {
             let (outcome, allocated) = CountingAllocator::measure(|| {
                 let engine = blocks.engine(
                     &state,
-                    Execution {
+                    Execution::<ScribeRecording> {
                         caller: &caller,
                         verifier: &uid,
                         routes: &routes,

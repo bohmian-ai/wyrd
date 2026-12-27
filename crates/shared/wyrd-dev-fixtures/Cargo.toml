@@ -44,6 +44,7 @@ pg = [
     "dep:vala-sql",
     "dep:wyrd-runtime",
     "dep:wyrd-sql",
+    "wyrd-sql/test-support",
     "dep:wyrd-spec",
 ]
 tracing = [

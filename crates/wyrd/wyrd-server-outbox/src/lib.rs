@@ -20,7 +20,7 @@ pub use records::{
     Checkpoint, QueuedHandoff, ResultPayload, ResultRow, checkpoint_schema, intake_batch_key,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use scribe_outbox::{EncodingHold, payload_ipc};
+pub use scribe_outbox::{EncodingHold, keyed_lane, payload_ipc};
 pub use scribe_outbox::{
     FRAMES_IN_FLIGHT, FramePayload, Owner, PEER_SUBMIT_TIMEOUT, PULL_REQUEST_HISTORY_LANE,
     SCRIBE_BYTES, SCRIBE_CAPACITY, SCRIBE_DELIVERIES, SCRIBE_LANES, SCRIBE_WRITERS, ScribeBatch,

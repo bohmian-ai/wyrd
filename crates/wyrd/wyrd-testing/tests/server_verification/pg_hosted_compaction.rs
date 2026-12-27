@@ -58,9 +58,7 @@ use wyrd_client::config::ClientConfig;
 use wyrd_client::experiments::{
     ExperimentRun, Experiments, Metric, Parameter, RunId, RunRecord, RunStatus, StartRun,
 };
-use wyrd_client::transport::HttpTransport;
-use wyrd_client::transport::config::HttpConfig;
-use wyrd_client::transport::credential::ResolvedCredential;
+use wyrd_client::transport::{HttpConfig, HttpTransport, ResolvedCredential};
 use wyrd_loader::{build_declaration_input, load};
 use wyrd_runtime::{
     AcceptedAuthority, BifrostPermissionScope, BifrostTableScope, Permission, PermissionScope,

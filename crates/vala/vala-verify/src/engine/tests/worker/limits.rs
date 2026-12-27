@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use vala_verify_history::{Chain, Fact, Footprint};
+use vala_verify_history::{Chain, Extent, FRAME_BYTES, Fact, Footprint};
 
 use super::*;
 use crate::claim::EXECUTION_EXHAUSTED;

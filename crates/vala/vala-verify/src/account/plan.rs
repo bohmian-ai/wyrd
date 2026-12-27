@@ -37,11 +37,15 @@ struct Plan<'a> {
     spec: &'a VerifierSpec,
     /// What it runs over.
     input: &'a Admission,
-    /// Whether every Agent it certainly runs is within its budget; none
-    /// counts otherwise, since which of them run is then undecided.
-    agents: bool,
-    /// Each step that certainly runs, and how many members it has.
+    /// The Agent budget, when the Agents it would certainly run exceed it.
+    /// Which of them run is then undecided, so none is among [`Self::steps`],
+    /// but it is certainly spent: only a spent budget keeps one from running.
+    spent: Option<u32>,
+    /// Each step that certainly succeeds, and how many members it has.
     steps: BTreeMap<&'a TaskId, (&'a Step, u32)>,
+    /// What freezing the items of every fanout that certainly starts records,
+    /// without frame headers.
+    frozen: Extent,
 }
 
 impl<'a> Plan<'a> {
@@ -51,8 +55,9 @@ impl<'a> Plan<'a> {
         let mut plan = Self {
             spec,
             input,
-            agents: true,
+            spent: None,
             steps: BTreeMap::new(),
+            frozen: Extent::default(),
         };
         plan.decide();
         let budget = spec
@@ -60,34 +65,39 @@ impl<'a> Plan<'a> {
             .as_ref()
             .and_then(|limits| limits.max_agent_invocations);
         if budget.is_some_and(|budget| plan.invocations() > u64::from(budget)) {
-            plan.agents = false;
-            plan.steps.clear();
+            plan.spent = budget;
             plan.decide();
         }
         plan
     }
 
-    /// Decide every step once, each after those it follows.
+    /// Decide every step once, each after those it follows. A fanout freezes
+    /// its items before any member asks for the Agent budget, so one that
+    /// starts records them even when that is spent.
     fn decide(&mut self) {
+        self.steps.clear();
+        self.frozen = Extent::default();
         let declared: BTreeMap<_, _> = self.spec.steps.iter().map(|it| (&it.id, it)).collect();
         let stages = self.spec.plan().map(|plan| plan.stages).unwrap_or_default();
         for id in stages.iter().flat_map(|stage| &stage.tasks) {
             if let Some(&step) = declared.get(id)
                 && let Some(members) = self.members(step)
             {
-                self.steps.insert(&step.id, (step, members));
+                self.frozen = self.frozen.plus(self.freeze(step));
+                if self.spent.is_none() || !matches!(step.action, Action::Agent(_)) {
+                    self.steps.insert(&step.id, (step, members));
+                }
             }
         }
     }
 
-    /// How many members `step` certainly runs once everything before it
+    /// How many members `step` certainly starts once everything before it
     /// succeeded, or `None` when it might not run: it has a condition or
     /// alternatives, follows a step that might not run, or reads something
     /// that might not be there.
     fn members(&self, step: &Step) -> Option<u32> {
         let runs = step.when.is_none()
             && matches!(step.depends_on, DependsOn::After(_))
-            && (self.agents || !matches!(step.action, Action::Agent(_)))
             && step
                 .prerequisites()
                 .into_iter()
@@ -207,7 +217,7 @@ impl<'a> Plan<'a> {
     /// `requirement`; one that lacks a value settles without running.
     fn checks(&self, requirement: &Requirement, step: Option<&Step>, members: u32) -> u32 {
         let reads = match &requirement.check {
-            Check::Agent(_) if !self.agents => return 0,
+            Check::Agent(_) if self.spent.is_some() => return 0,
             Check::Assert { path, each, .. } => path.iter().chain(each).collect(),
             Check::Trace(trace) => vec![&trace.on],
             Check::Agent(check) => reads(&check.call),
@@ -245,82 +255,63 @@ impl<'a> Plan<'a> {
             .sum()
     }
 
-    /// What freezing the items of every fanout that certainly runs over a
-    /// supplied array records, without frame headers. None is copied.
-    fn frozen(&self) -> Extent {
-        let frozen = self.steps.values().filter_map(|(step, _)| {
-            let items = self.items(step)?;
-            // Every item but the first follows a comma.
-            let commas = (items.len() as u64).saturating_sub(1);
-            let encoded = items.iter().filter_map(|item| Extent::encoded(item).ok());
-            let control = Extent::encoded(&Fact::Control(Cow::Owned(ControlRecord::Items {
-                step: step.id.clone(),
-                items: Vec::new(),
-            })));
-            Some(Extent {
-                bytes: PREFIX + control.unwrap_or(0) + commas + encoded.sum::<u64>(),
-                facts: 1,
-            })
-        });
-        frozen.fold(Extent::default(), Extent::plus)
+    /// What freezing the items of `step` records, without frame headers;
+    /// nothing unless it fans out over a supplied array. None is copied.
+    fn freeze(&self, step: &Step) -> Extent {
+        let Some(items) = self.items(step) else {
+            return Extent::default();
+        };
+        // Every item but the first follows a comma.
+        let commas = (items.len() as u64).saturating_sub(1);
+        let encoded = items.iter().filter_map(|item| Extent::encoded(item).ok());
+        let control = Extent::encoded(&Fact::Control(Cow::Owned(ControlRecord::Items {
+            step: step.id.clone(),
+            items: Vec::new(),
+        })));
+        Extent {
+            bytes: PREFIX + control.unwrap_or(0) + commas + encoded.sum::<u64>(),
+            facts: 1,
+        }
+    }
+
+    /// The least one Agent invocation records and has the outcome repeat,
+    /// whichever of the Verifier's Agents makes it: one that might not run
+    /// can still spend the budget of one that otherwise would.
+    fn cheapest(&self) -> (Extent, Extent) {
+        let steps = self.spec.steps.iter();
+        let actions = steps
+            .clone()
+            .filter(|step| matches!(step.action, Action::Agent(_)));
+        let checks = steps
+            .flat_map(|step| step.requirements.iter().map(move |it| (it, Some(step))))
+            .chain(self.spec.requirements.iter().map(|it| (it, None)))
+            .filter(|(it, _)| matches!(it.check, Check::Agent(_)));
+        let less = |one: Extent, other: Extent| Extent {
+            bytes: one.bytes.min(other.bytes),
+            facts: one.facts.min(other.facts),
+        };
+        actions
+            .map(action)
+            .chain(checks.map(|(requirement, step)| check(requirement, step)))
+            .reduce(|one, other| (less(one.0, other.0), less(one.1, other.1)))
+            .unwrap_or_default()
     }
 
     /// The least all of it records and has the outcome repeat. One revision
     /// of everything takes the fewest frame headers it can be recorded with.
     fn least(&self) -> Extent {
-        let actions = self.steps.values().map(|&(step, members)| {
-            let answered = InvocationSettlement::Action {
-                result: Box::new(StepResult {
-                    id: step.id.clone(),
-                    status: StepStatus::Succeeded,
-                    output: Some(Value::from(0)),
-                    attempts: 1,
-                    duration_ms: 0,
-                    reason: None,
-                    provenance: None,
-                    tool_calls: Vec::new(),
-                }),
-                sources: BTreeSet::new(),
-            };
-            // An approval is also recorded when it is reached.
-            let reached = u64::from(matches!(step.action, Action::Approval { .. }));
-            let once = invocation(&step.id, Some(step), &answered);
-            let reached = Extent {
-                bytes: 0,
-                facts: reached,
-            };
-            (once.0.plus(reached), once.1, members)
-        });
-        let checks = self.requirements().map(|(requirement, step, times)| {
-            let (item, iteration) = instance(step);
-            let judged = InvocationSettlement::Requirement {
-                result: Box::new(RequirementDetails {
-                    result: RequirementResult {
-                        id: requirement.id.clone(),
-                        step: step.map(|step| step.id.clone()),
-                        item_index: item,
-                        iteration_index: iteration,
-                        statement: requirement.statement.clone(),
-                        outcome: RequirementOutcome::Passed,
-                        reason: String::new(),
-                        actual: None,
-                        citations: Vec::new(),
-                        rejected_citations: Vec::new(),
-                        data: None,
-                        detail: None,
-                    },
-                    check: requirement.check.clone(),
-                    provenance: None,
-                    tool_calls: Vec::new(),
-                }),
-            };
-            let (recorded, repeated) = invocation(&requirement.id, step, &judged);
-            (recorded, repeated, times)
-        });
+        let actions = self
+            .steps
+            .values()
+            .map(|&(step, members)| (action(step), members));
+        let checks = self
+            .requirements()
+            .map(|(requirement, step, times)| (check(requirement, step), times));
+        let agents = self.spent.map(|budget| (self.cheapest(), budget));
         let nothing = Extent::default();
-        let (recorded, repeated) = actions.chain(checks).fold(
-            (self.frozen(), nothing),
-            |(recorded, repeated), (one, again, times)| {
+        let (recorded, repeated) = actions.chain(checks).chain(agents).fold(
+            (self.frozen, nothing),
+            |(recorded, repeated), ((one, again), times)| {
                 let times = times.into();
                 (
                     recorded.plus(one.times(times)),
@@ -338,6 +329,59 @@ impl<'a> Plan<'a> {
         };
         framed.plus(repeated)
     }
+}
+
+/// The least one member of `step` records, without frame headers, and has the
+/// outcome repeat. An approval is also recorded when it is reached.
+fn action(step: &Step) -> (Extent, Extent) {
+    let answered = InvocationSettlement::Action {
+        result: Box::new(StepResult {
+            id: step.id.clone(),
+            status: StepStatus::Succeeded,
+            output: Some(Value::from(0)),
+            attempts: 1,
+            duration_ms: 0,
+            reason: None,
+            provenance: None,
+            tool_calls: Vec::new(),
+        }),
+        sources: BTreeSet::new(),
+    };
+    let (recorded, repeated) = invocation(&step.id, Some(step), &answered);
+    let reached = Extent {
+        bytes: 0,
+        facts: u64::from(matches!(step.action, Action::Approval { .. })),
+    };
+    (recorded.plus(reached), repeated)
+}
+
+/// The least one run of the check of `requirement`, which belongs to `step`
+/// or to the whole Verifier, records, without frame headers, and has the
+/// outcome repeat.
+fn check(requirement: &Requirement, step: Option<&Step>) -> (Extent, Extent) {
+    let (item, iteration) = instance(step);
+    let judged = InvocationSettlement::Requirement {
+        result: Box::new(RequirementDetails {
+            result: RequirementResult {
+                id: requirement.id.clone(),
+                step: step.map(|step| step.id.clone()),
+                item_index: item,
+                iteration_index: iteration,
+                statement: requirement.statement.clone(),
+                outcome: RequirementOutcome::Passed,
+                reason: String::new(),
+                actual: None,
+                citations: Vec::new(),
+                rejected_citations: Vec::new(),
+                data: None,
+                detail: None,
+            },
+            check: requirement.check.clone(),
+            provenance: None,
+            tool_calls: Vec::new(),
+        }),
+    };
+    invocation(&requirement.id, step, &judged)
 }
 
 /// What an Agent call reads. A fixed Artifact is attached before anything

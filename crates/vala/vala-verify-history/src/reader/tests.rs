@@ -36,11 +36,12 @@ fn read(
     selected: Pointer,
     read: impl IntoIterator<Item = Frame<'static>>,
 ) -> Result<History, HistoryError> {
-    let mut reader = HistoryReader::new(ledger, [(key(), selected)]);
+    let mut reader =
+        HistoryReader::new(ledger, &[(key(), selected)]).expect("room for its directory");
     for frame in read {
         reader.push(frame);
     }
-    reader.finish().pop().expect("one execution").1
+    reader.finish().next().expect("one execution").1
 }
 
 /// The state after each of the three [`revisions`], written out by hand.
@@ -240,11 +241,12 @@ fn a_defect_refuses_only_its_own_history() {
     let held = ledger.used();
     for (case, stored, expected) in cases {
         let mut reader =
-            HistoryReader::new(&ledger, [(key(), selected), (peer, healthy.pointer())]);
+            HistoryReader::new(&ledger, &[(key(), selected), (peer, healthy.pointer())])
+                .expect("room for its directory");
         for frame in stored.into_iter().chain(frames(&healthy)) {
             reader.push(frame);
         }
-        let mut read = reader.finish().into_iter();
+        let mut read = reader.finish();
         let (_, refused) = read.next().expect("the defective execution");
         let error = match refused.expect_err(case) {
             HistoryError::Corrupt { revision, .. } => corrupt(revision),
@@ -254,7 +256,7 @@ fn a_defect_refuses_only_its_own_history() {
         let (_, recovered) = read.next().expect("the healthy execution");
         let recovered = recovered.expect(case);
         assert_eq!(recovered.chain.selected(), healthy.pointer(), "{case}");
-        drop(recovered);
+        drop((recovered, read));
         assert_eq!(ledger.used(), held, "{case} keeps memory");
     }
 }
@@ -333,12 +335,13 @@ fn nothing_past_a_limit_is_read() {
         // As if the history already held the rest of what the limit allows.
         let full = limit.less(taken.chain().extent());
         let read = |held| {
-            let mut reader = HistoryReader::new(&ledger, [(key(), next.pointer())]);
+            let mut reader = HistoryReader::new(&ledger, &[(key(), next.pointer())])
+                .expect("room for its directory");
             reader.chains[0].1.as_mut().expect("unread").extent = held;
             for frame in frames(&next).into_iter().chain(frames(&input)) {
                 reader.push(frame);
             }
-            reader.finish().pop().expect("one execution").1
+            reader.finish().next().expect("one execution").1
         };
         assert!(read(full).is_ok(), "{case}");
         for one in [Extent { bytes: 1, facts: 0 }, Extent { bytes: 0, facts: 1 }] {
@@ -470,6 +473,72 @@ fn compact_values_are_charged_as_decoded() {
     assert_eq!(ample.used(), history.memory.bytes());
     drop(history);
     assert_eq!(ample.used(), 0);
+}
+
+/// The directory of a grouped read is charged by how many executions were
+/// selected, before any frame arrives and until its last result is taken: one
+/// byte less refuses the read, and refusal, cancellation in the middle of a
+/// read and dropped results each return everything.
+///
+/// # Panics
+/// Panics when a directory is free or refused where it fits, or a charge
+/// outlives what it pays for.
+#[test]
+fn a_directory_is_charged_by_its_executions() {
+    let offered = ByteLedger::new(u64::MAX);
+    let input = Candidate::input(key(), &admission(), &offered).expect("fits");
+    let group = |count: usize| {
+        let peers = (1..count).map(|_| HistoryKey {
+            tenant: DataTenantId::new_v7(),
+            ..key()
+        });
+        let keys = [key()].into_iter().chain(peers);
+        keys.map(|key| (key, input.pointer())).collect::<Vec<_>>()
+    };
+    let charged = |count| {
+        let ledger = ByteLedger::new(u64::MAX);
+        let _reader = HistoryReader::new(&ledger, &group(count)).expect("it fits");
+        ledger.used()
+    };
+    let one = charged(1);
+    assert!(one >= size_of::<(HistoryKey, Pointer)>() as u64, "{one}");
+    for count in [10, 1_000] {
+        let directory = charged(count);
+        assert_eq!(directory, one * count as u64, "{count}");
+
+        let exact = ByteLedger::new(directory);
+        assert!(HistoryReader::new(&exact, &group(count)).is_ok(), "{count}");
+        for short in [0, directory - 1] {
+            let tight = ByteLedger::new(short);
+            let refused = HistoryReader::new(&tight, &group(count)).err();
+            assert!(
+                matches!(refused, Some(HistoryError::Pressure(_))),
+                "{count}: {refused:?}"
+            );
+            assert_eq!((tight.used(), tight.peak()), (0, 0), "{count}");
+        }
+
+        let ledger = ByteLedger::new(u64::MAX);
+        let begun = || {
+            let mut reader = HistoryReader::new(&ledger, &group(count)).expect("it fits");
+            for frame in frames(&input) {
+                reader.push(frame);
+            }
+            assert!(ledger.used() > directory, "{count}: the frames count too");
+            reader
+        };
+        drop(begun());
+        assert_eq!(ledger.used(), 0, "{count}: a cancelled read");
+        let mut results = begun().finish();
+        let (_, history) = results.next().expect("the execution read");
+        let history = history.expect("it is complete");
+        assert_eq!(results.by_ref().count(), count - 1);
+        assert_eq!(ledger.used(), directory + history.memory.bytes());
+        drop(results);
+        assert_eq!(ledger.used(), history.memory.bytes(), "{count}");
+        drop(history);
+        assert_eq!(ledger.used(), 0, "{count}: dropped results");
+    }
 }
 
 /// Every number and string a fact holds reads back exactly.

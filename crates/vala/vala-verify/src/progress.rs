@@ -427,14 +427,14 @@ pub(crate) async fn read_history(
     key: HistoryKey,
     selected: Pointer,
 ) -> Result<History, StateError> {
-    let mut reader = HistoryReader::new(ledger, [(key, selected)]);
+    let mut reader = HistoryReader::new(ledger, &[(key, selected)])?;
     while let Some(frame) = frames.next().await? {
         reader.push(frame);
     }
     let missing = HistoryError::Missing {
         revision: selected.revision,
     };
-    let (_, history) = reader.finish().pop().ok_or(missing)?;
+    let (_, history) = reader.finish().next().ok_or(missing)?;
     Ok(history?)
 }
 

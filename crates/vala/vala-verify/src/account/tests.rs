@@ -391,11 +391,12 @@ fn a_restart_rebuilds_the_same_account() {
         assert_eq!(live.used(), pending, "freezing changes no charge");
         assert_eq!(live.recorded, chain.extent());
 
-        let mut reader = HistoryReader::new(&ledger, [(key, chain.selected())]);
+        let mut reader = HistoryReader::new(&ledger, &[(key, chain.selected())])
+            .expect("room for its directory");
         for frame in revisions.iter().rev().flat_map(Candidate::frames) {
             reader.push(frame);
         }
-        let (_, history) = reader.finish().pop().expect("one execution");
+        let (_, history) = reader.finish().next().expect("one execution");
         let history = history.expect("it reads");
         let rebuilt = HistoryAccount::new(&ledger, history.chain.extent(), &history.state);
         assert_eq!(rebuilt.used(), live.used());

@@ -1678,7 +1678,8 @@ fn only_a_wholly_durable_input_is_selected() {
 /// freezes before its first member are one more fact and are stored once
 /// more, in frames of their own. A step or check that reads a field of its
 /// item counts only where every value is there. Work that might never run is
-/// not held against it.
+/// not held against it. Agents beyond the Agent budget count as the cheapest
+/// that could spend it, beside the items their fanout freezes regardless.
 ///
 /// # Panics
 /// Panics when impossible work is staged, possible work is refused, or a
@@ -1778,6 +1779,43 @@ fn work_that_can_never_fit_is_refused() {
             "check": { "kind": "assert", "path": "item.title", "operator": "equals", "expected": 0 }
         }] }),
     );
+    let agent = json!({ "kind": "agent", "agent": {
+        "execution_route": { "kind": "wyrd_gateway", "deployment": "openai" },
+        "prompt": { "provider": "openai", "model": "gpt-4o", "response_format": "verdict",
+            "messages": [{ "role": "user", "content": "Weigh it." }] }
+    } });
+    let budgeted = |budget: u32, mut spec: VerifierSpec| {
+        let limits = json!({ "max_agent_invocations": budget });
+        spec.limits = serde_json::from_value(limits).expect("limits");
+        spec
+    };
+    let counted = |budget| budgeted(budget, fanout(25_001, json!({ "action": agent })));
+    let frozen = |budget| {
+        let fields = json!({ "foreach": items, "action": agent });
+        budgeted(budget, fanout(0, fields))
+    };
+    // One long item among `count`, which leaves `free` bytes once frozen.
+    let long = |free: usize, count: usize| {
+        let mut items = vec![json!(0); count - 1];
+        items.push(text((ordinary - headers - free) / 2));
+        json!(items)
+    };
+    // Every certain Agent check repeats a long statement. A second step, which
+    // may be skipped, has Agents that could spend the budget for less.
+    let costly = |other: &Value| {
+        let mut spec = fanout(
+            30,
+            json!({ "requirements": [{
+                "id": "judged", "statement": "x".repeat(1 << 20), "check": agent
+            }] }),
+        );
+        let step = json!({ "id": "other", "foreach": { "count": 30 },
+            "when": when["when"], "action": other });
+        spec.steps
+            .push(serde_json::from_value(step).expect("a step"));
+        budgeted(20, spec)
+    };
+    let code = json!({ "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." } });
     for (case, spec, answer, fits) in [
         ("a small input", &*target.spec, text(1), true),
         ("a filling input", &*target.spec, text(ordinary), false),
@@ -1846,7 +1884,52 @@ fn work_that_can_never_fit_is_refused() {
         ("a diamond too wide", &diamond(8_334), text(1), false),
         (
             "one that may be skipped",
-            &fanout(25_000, when),
+            &fanout(25_000, when.clone()),
+            text(1),
+            true,
+        ),
+        ("a budget for every fact", &counted(24_999), text(1), true),
+        ("a budget past every fact", &counted(25_000), text(1), false),
+        (
+            "a budget beside frozen items",
+            &frozen(24_998),
+            members(25_001),
+            true,
+        ),
+        (
+            "a budget past frozen items",
+            &frozen(24_999),
+            members(25_001),
+            false,
+        ),
+        (
+            "a long item beside its budget",
+            &frozen(1),
+            long(8 * 1024, 2),
+            true,
+        ),
+        (
+            "a long item frozen on any budget",
+            &frozen(1),
+            long(0, 2),
+            false,
+        ),
+        (
+            "bytes for a small budget",
+            &frozen(500),
+            long(2 << 20, 10_000),
+            true,
+        ),
+        (
+            "bytes a larger budget spends",
+            &frozen(9_000),
+            long(2 << 20, 10_000),
+            false,
+        ),
+        ("costly checks", &costly(&code), text(1), false),
+        (
+            "costly checks a cheaper step may spare",
+            &costly(&agent),
             text(1),
             true,
         ),

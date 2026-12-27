@@ -377,19 +377,29 @@ fn corrupt(revision: i64, reason: &str) -> HistoryError {
 /// and other executions' frames are dropped as they come.
 pub struct HistoryReader {
     /// Each chain, or why it cannot be used.
-    chains: Vec<(HistoryKey, Result<ChainReader, HistoryError>)>,
+    chains: Vec<Slot>,
+    /// The allocation of [`Self::chains`], charged while it is held.
+    memory: ByteCharge,
 }
 
+/// One execution of a [`HistoryReader`].
+type Slot = (HistoryKey, Result<ChainReader, HistoryError>);
+
 impl HistoryReader {
-    /// A reader of the history each of `selected` ends, charged to `ledger`.
-    #[must_use]
+    /// A reader of the history each of `selected` ends, charged to `ledger`
+    /// from the directory of them on.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::Pressure`] when that directory does not fit,
+    /// before it is allocated.
     pub fn new(
         ledger: &ByteLedger,
-        selected: impl IntoIterator<Item = (HistoryKey, Pointer)>,
-    ) -> Self {
+        selected: &[(HistoryKey, Pointer)],
+    ) -> Result<Self, HistoryError> {
+        let memory = ledger.try_charge(size_of::<Slot>() as u64 * selected.len() as u64)?;
         let chains = selected
-            .into_iter()
-            .map(|(key, pointer)| {
+            .iter()
+            .map(|&(key, pointer)| {
                 let chain = ChainReader {
                     key,
                     wanted: Some(pointer),
@@ -404,7 +414,7 @@ impl HistoryReader {
                 (key, Ok(chain))
             })
             .collect();
-        Self { chains }
+        Ok(Self { chains, memory })
     }
 
     /// Take the next `frame` of the read. A chain it makes unusable releases
@@ -425,13 +435,16 @@ impl HistoryReader {
     /// Fold every complete chain, once the read ended successfully.
     ///
     /// Each execution has its own [`HistoryError`] when its chain cannot be
-    /// used.
-    #[must_use]
-    pub fn finish(self) -> Vec<(HistoryKey, Result<History, HistoryError>)> {
-        self.chains
-            .into_iter()
-            .map(|(key, chain)| (key, chain.and_then(ChainReader::finish)))
-            .collect()
+    /// used. They come in the order they were selected, each folded when it is
+    /// taken, so no second directory holds the results; this one stays charged
+    /// until the iterator is dropped.
+    pub fn finish(self) -> impl Iterator<Item = (HistoryKey, Result<History, HistoryError>)> {
+        let Self { chains, memory } = self;
+        chains.into_iter().map(move |(key, chain)| {
+            // Owned here, so it is returned after the directory it pays for.
+            let _directory = &memory;
+            (key, chain.and_then(ChainReader::finish))
+        })
     }
 }
 

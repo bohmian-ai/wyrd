@@ -38,9 +38,10 @@ struct Plan<'a> {
     spec: &'a VerifierSpec,
     /// What it runs over.
     input: &'a Admission,
-    /// The Agent budget, when the Agents it would certainly run exceed it.
-    /// Which of them run is then undecided, so none is among [`Self::steps`],
-    /// but it is certainly spent: only a spent budget keeps one from running.
+    /// How many Agents certainly run, when all that could would exceed the
+    /// budget. Which of them run is then undecided, so none is among
+    /// [`Self::steps`] or certainly succeeds, but those that otherwise would
+    /// run do, or the budget is spent: nothing else keeps one from running.
     spent: Option<u32>,
     /// Each step whose members certainly run, and how many it has.
     steps: BTreeMap<&'a TaskId, (&'a Step, u32)>,
@@ -64,12 +65,12 @@ impl<'a> Plan<'a> {
             frozen: Extent::default(),
         };
         plan.decide();
-        let budget = spec
-            .limits
-            .as_ref()
-            .and_then(|limits| limits.max_agent_invocations);
-        if budget.is_some_and(|budget| plan.invocations() > u64::from(budget)) {
-            plan.spent = budget;
+        let limits = spec.limits.as_ref();
+        if let Some(budget) = limits.and_then(|limits| limits.max_agent_invocations)
+            && plan.most() > u64::from(budget)
+        {
+            let certain = u32::try_from(plan.invocations()).unwrap_or(u32::MAX);
+            plan.spent = Some(certain.min(budget));
             plan.decide();
         }
         plan
@@ -95,20 +96,21 @@ impl<'a> Plan<'a> {
                 if members == 0 || runs {
                     self.steps.insert(&step.id, (step, members));
                 }
-                if members == 0 || runs && self.stops(step, members) {
+                if members == 0 || runs && self.stops(step, members).is_some() {
                     self.answered.insert(&step.id);
                 }
             }
         }
     }
 
-    /// Whether the `until` of `step`, if it repeats, certainly ends each of its
-    /// `members` successfully: its value is known before anything runs and
-    /// satisfies the condition within the iterations there are. One the run
-    /// computes might not, and then what reads the output of `step` is skipped.
-    fn stops(&self, step: &Step, members: u32) -> bool {
+    /// The iterations after which the `until` of `step`, if it repeats,
+    /// certainly ends each of its `members` successfully: its value is known
+    /// before anything runs and satisfies the condition within the iterations
+    /// there are. `None` for one the run computes, which might not, and then
+    /// what reads the output of `step` is skipped.
+    fn stops(&self, step: &Step, members: u32) -> Option<u32> {
         let Some(repeat) = &step.repeat else {
-            return true;
+            return Some(1);
         };
         let until = &repeat.until;
         let path = &until.path.path;
@@ -118,7 +120,11 @@ impl<'a> Plan<'a> {
         let empty = |id: &TaskId| self.answer(id).is_some_and(|(_, members)| members == 0);
         // No history holds more members or iterations than facts.
         let indexes = |count: u32| (0..u64::from(count).min(Extent::LIMIT.facts)).map(Value::from);
-        match &until.path.root {
+        let known = match &until.path.root {
+            ReferenceRoot::IterationIndex => {
+                let first = indexes(repeat.max_iterations).position(|at| holds(&at))?;
+                return u32::try_from(first + 1).ok();
+            }
             ReferenceRoot::Input(_) => {
                 let value = self.supplied(&until.path);
                 value.and_then(|it| select(it, path)).is_some_and(holds)
@@ -130,13 +136,13 @@ impl<'a> Plan<'a> {
             ReferenceRoot::ItemIndex => {
                 step.foreach.is_some() && indexes(members).all(|at| holds(&at))
             }
-            ReferenceRoot::IterationIndex => indexes(repeat.max_iterations).any(|at| holds(&at)),
             ReferenceRoot::StepOutput(id) if empty(id) => {
                 select(&Value::Array(Vec::new()), path).is_some_and(holds)
             }
             ReferenceRoot::StepStatus(id) if empty(id) => holds(&Value::from("succeeded")),
             _ => false,
-        }
+        };
+        known.then_some(1)
     }
 
     /// How many members `step` certainly starts once everything before it
@@ -298,6 +304,34 @@ impl<'a> Plan<'a> {
                 (requirement, step, self.checks(requirement, step, members))
             })
             .filter(|(_, _, times)| *times > 0)
+    }
+
+    /// The most Agent invocations the Verifier could make: every action, with
+    /// its retries, and every check of each iteration there could be.
+    fn most(&self) -> u64 {
+        let checks = |requirements: &[Requirement]| {
+            let agents = requirements
+                .iter()
+                .filter(|it| matches!(it.check, Check::Agent(_)));
+            agents.count() as u64
+        };
+        let steps = self.spec.steps.iter().map(|step| {
+            let members = step.foreach.as_ref().map_or(1, |foreach| {
+                let supplied = self.items(step).map(|items| items.len());
+                let supplied = supplied.and_then(|it| u32::try_from(it).ok());
+                let declared = foreach.count.or(foreach.max_items);
+                supplied.or(declared).unwrap_or(u32::MAX)
+            });
+            let repeats = step.repeat.as_ref().map_or(1, |it| it.max_iterations);
+            let iterations = self.stops(step, members).unwrap_or(repeats);
+            let action = match step.action {
+                Action::Agent(_) => 1 + u64::from(step.retries),
+                _ => 0,
+            };
+            (u64::from(members) * u64::from(iterations))
+                .saturating_mul(action + checks(&step.requirements))
+        });
+        steps.fold(checks(&self.spec.requirements), u64::saturating_add)
     }
 
     /// Agent invocations that certainly run.

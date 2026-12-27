@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use vala_verify_history::{Extent, FRAME_BYTES, Frame, History, Pointer};
 use wyrd_runtime::resources::ByteLedger;
-use wyrd_spec::card::verifier::{Action, Check};
+use wyrd_spec::card::verifier::{Action, Check, Step};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::state::{ExecutionIdentity, TerminalSelection};
@@ -1891,6 +1891,29 @@ fn work_that_can_never_fit_is_refused() {
         let path = "steps.again.requirements.answered.outcome";
         across(json!({ "count": 1 }), path, json!(expected))
     };
+    // Every member of the last fanout reads one Agent step with `fields`, beside
+    // another that may be skipped.
+    let spending = |budget, fields: Value| {
+        let mut spec = unsettled.clone();
+        let mut again = json!({ "id": "again", "action": agent });
+        let step = again.as_object_mut().expect("a step");
+        step.extend(fields.as_object().expect("fields").clone());
+        let again: Step = serde_json::from_value(again).expect("a step");
+        spec.steps.retain(|step| step.id != again.id);
+        spec.steps.push(again);
+        budgeted(budget, spec)
+    };
+    let index = |expected: u32| {
+        json!({ "repeat": { "max_iterations": 2, "until": {
+            "path": "iteration.index", "operator": "equals", "expected": expected } } })
+    };
+    let contested = |budget| {
+        let mut spec = spending(budget, json!({}));
+        let first = spec.steps.iter_mut().find(|step| step.when.is_some());
+        first.expect("a condition").action =
+            serde_json::from_value(agent.clone()).expect("an action");
+        spec
+    };
     // One long item among `count`, which leaves `free` bytes once frozen.
     let long = |free: usize, count: usize| {
         let mut items = vec![json!(0); count - 1];
@@ -2238,6 +2261,37 @@ fn work_that_can_never_fit_is_refused() {
             members(2),
             false,
         ),
+        (
+            "a budget short of the iteration it waits for",
+            &spending(1, index(1)),
+            text(1),
+            true,
+        ),
+        (
+            "a budget for the iteration it waits for",
+            &spending(2, index(1)),
+            text(1),
+            false,
+        ),
+        (
+            "a budget for the first iteration it stops at",
+            &spending(1, index(0)),
+            text(1),
+            false,
+        ),
+        (
+            "a budget short of a retry",
+            &spending(1, json!({ "retries": 1 })),
+            text(1),
+            true,
+        ),
+        (
+            "a budget another Agent may spend",
+            &contested(1),
+            text(1),
+            true,
+        ),
+        ("a budget for both Agents", &contested(2), text(1), false),
         ("costly checks", &costly(&code), text(1), false),
         (
             "costly checks a cheaper step may spare",

@@ -75,7 +75,10 @@ hosted activation or performance sweep.
    repeat's output counts only when its `until` is known before the run and
    holds for every member: 25,000 members after one that waits for no items
    to be `[]` are refused, and accepted when it waits for an output, status or
-   verdict the run has yet to compute.
+   verdict the run has yet to compute. An Agent step's output counts only when
+   the budget covers every Agent the Verifier could run: 25,000 members after
+   one that stops at its second iteration are accepted on a budget of 1 and
+   refused on 2.
 2. **REQ-006, 007, 008 — Concurrent admission.** At the real effect boundary
    hold one admitted effect open while another fits alone but both exceed
    capacity. Exercise bytes and events independently. Observe no unauthorized

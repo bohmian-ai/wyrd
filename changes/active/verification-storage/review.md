@@ -38,10 +38,9 @@ acceptance remain open.
 
 ## TASK-003
 
-- **Candidate:** `c5c7fce32` (base `90c2037f8`, `main` `fb7306cef`)
+- **Candidate:** `1e25841ce` (repair of `c5c7fce32`; base `90c2037f8`, `main` `fb7306cef`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Verdict:** `FIX_REQUIRED` (Round 2)
+- **Closed findings:** F1, F2, F3.
 - **Open findings:**
-  - **F1 (REQ-010, REQ-015):** `runner/publication.rs:39-44,265-274` reserves all publishable rows in a 64-row page at once, which permanently stalls on the minimum supported Scribe outbox (39 items / 29 reservable). Stage within actual reservable capacity (supporting partial-page staging) and add one focused regression with a genuinely constrained publisher outbox (> reservable share pending, eventual drain, zero graph retries).
-  - **F2 (REQ-009):** `a_completion_whose_reply_is_lost_settles_once` counts all trigger rows with `status = 'completed'`, conflating publication clears with repeated completion. Distinguish completion writes from clears and assert the injected reply loss was consumed and a retry completion reached PostgreSQL.
-  - **F3 (REQ-015):** Publication budget probes in `publication.rs:738-814` and `pg_verification_progress.rs:806-901` lack a known-lookup positive control and only lower-bound `reads.len() >= pages`. Add a known-lookup positive control, distinguish useful publication pages from subsequent polling, and pin exact PostgreSQL and Bifrost per-page bounds at 1 and 50 executions.
+  - **F4 (`AGENTS.md` rustdoc):** Add `///` rustdoc to `const EXECUTIONS_DUE: usize = 50;` at `crates/wyrd/wyrd-testing/tests/server_verification/pg_durable_verifier_work/selected_progress/publication.rs:783` explaining its purpose and relationship to the minimum reservable capacity (29) and publication page size (64).

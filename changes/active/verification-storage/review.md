@@ -20,10 +20,8 @@ acceptance remain open.
 
 ## TASK-001
 
-- **Candidate:** `f7265f106` (repair of `2becf32d1`; base `e973f851e`, `main` `efd727694`)
+- **Candidate:** `e9d117d51` (repairs of `2becf32d1`, `f7265f106`; base `e973f851e`, `main` `efd727694`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 2)
-- **Closed findings:** F1, F2, F3, F5, F6.
-- **Open findings:**
-  - **F4 (REQ-007, REQ-008):** `faults.rs:99-144` uses a 15s timeout on the first worker and 5 minutes on the replacement (`site.worker()`), extending the execution deadline; run the racing approval recheck with the same execution timeout on both workers without manually mutating `next_attempt_at`.
-  - **F7 (`AGENTS.md` rustdoc):** Add rustdoc (`///`) to `const LIMIT` and `const READ` in `crates/wyrd/wyrd-sql/src/queries/verifier_executions/progress.rs:521-524`.
+- **Verdict:** `PASS` (Round 3)
+- **Closed findings:** F1, F2, F3, F4, F5, F6, F7.
+- **Summary:** Isolated prospective `verification_progress` migration (outside automatic discovery), isolated `execution_history` and `executions` Bifrost layouts, grouped lease-fenced pointer advance with unanswered-reply reconciliation, static-dispatch `RunState` host adapters, real-worker restart/takeover/approval-recheck/corruption/terminal-restart journeys, and REQ-015 StatementCapture + seeded EXPLAIN + partition pruning proofs verified clean.

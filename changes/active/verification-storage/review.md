@@ -47,11 +47,10 @@ acceptance remain open.
 
 ## TASK-004
 
-- **Candidate:** `ebe1c570b` (repairs of `10ad01888`, `a878e3c91`; base `913452c13`, `main` `e938319b4`)
+- **Candidate:** `4e3aec8eb` (repairs of `10ad01888`, `a878e3c91`, `ebe1c570b`; base `913452c13`, `main` `e938319b4`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 2)
-- **Closed findings:** F1, F2, F3, F4, F7, F8.
+- **Verdict:** `FIX_REQUIRED` (Round 3)
+- **Closed findings:** F1, F2, F3, F4, F7, F8, F9.
 - **Open findings:**
-  - **F5 (REQ-015):** `published.rs:452` discards the buffered snapshot when physical frame bytes exceed 32 MiB, triggering a second Bifrost read in `inspection.rs:955-961` (`1 PG / 2 Bifrost / 3 waves`). Keep live reads within `1 PG / 1 Bifrost / 2 waves` even when physical duplicates/losers exceed 32 MiB (and published terminal reads at `0 PG / 1 Bifrost / 1 wave`), with a focused capture test.
-  - **F6 (REQ-015):** `sources.rs:782-788` clones retained lifecycles into `latest` (second `BTreeMap` + sort working memory) outside its governed memory charge. Eliminate extra copies or charge all simultaneous allocations through the governed pool, with a multi-version lifecycle refusal/release test.
-  - **F9 (REQ-011):** `sources.rs:1077-1079,1138-1154` emits `execution_events` status rows for unactivated terminal executions (no selected pair). Suppress those rows and extend the controlled source test with an unactivated terminal refusal or cancellation.
+  - **F5 (REQ-015):** `published.rs:477-480` + `inspection.rs:958-964` trigger a second Bifrost read on every queued `HistoryError::Missing`, including a stationary selection with a missing predecessor (`1 PG / 2 Bifrost / 3 waves`). Keep incomplete stationary live selections strictly at `1 PG / 1 Bifrost / 2 waves` (no second Bifrost read) and add a focused capture assertion.
+  - **F6 (REQ-015):** `sources.rs:926-937` calls `identity.map(str::to_owned)` before `try_charge`. Charge from the borrowed identity length before allocating its owned copy.

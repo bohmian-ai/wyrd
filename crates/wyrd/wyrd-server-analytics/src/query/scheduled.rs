@@ -104,9 +104,12 @@ impl ScheduledQueryCaller {
             None,
         ));
         self.runner
-            .open_and_settle(requested_deadline_ms, open, |batch| {
-                std::future::ready(on_batch(batch))
-            })
+            .open_and_settle(
+                requested_deadline_ms,
+                open,
+                |_| Ok(()),
+                |batch| std::future::ready(on_batch(batch)),
+            )
             .await
     }
 }

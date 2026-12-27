@@ -66,7 +66,6 @@ use wyrd_sql::queries::verifier_executions::{
 };
 
 use crate::authority::{AuthorityRefusal, BackgroundAuthority};
-use crate::cache::Db;
 use crate::domain_state::VerificationState;
 use crate::history::FrameOwner;
 use crate::results::{InputRecord, ResultPayloadBuilder, ResultRun};
@@ -915,19 +914,23 @@ impl<'a> GithubPullRequests<'a> {
         generation: &PullRequestGeneration,
     ) -> Result<Vec<oneshot::Receiver<SubmissionOutcome>>, WyrdError> {
         let verification = &self.state.verification;
+        let reserved: Vec<_> = generation
+            .executions
+            .iter()
+            .filter(|e| e.reserved)
+            .collect();
+        let pairs: Vec<_> = reserved
+            .iter()
+            .map(|e| (e.verifier_card_uid.clone(), e.card_uid.clone()))
+            .collect();
+        let targets = verification
+            .verifier_cards()
+            .resolve_all(self.state.postgres.wyrd(), tenant, &pairs)
+            .await
+            .map_err(registry_db_error)?;
         let mut runnable = Vec::new();
         let mut refused = Vec::new();
-        for execution in generation.executions.iter().filter(|e| e.reserved) {
-            let target = verification
-                .verifier_cards()
-                .resolve(
-                    Db::Pool(self.state.postgres.wyrd()),
-                    tenant,
-                    &execution.verifier_card_uid,
-                    &execution.card_uid,
-                )
-                .await
-                .map_err(registry_db_error)?;
+        for (execution, target) in reserved.into_iter().zip(targets) {
             match target {
                 Ok(target) => runnable.push((execution, target)),
                 Err(refusal) => refused.push((execution, refusal.error())),

@@ -11,7 +11,7 @@
 
 use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 use arrow::array::{Array, ArrayRef, AsArray as _, LargeBinaryArray, RecordBatch};
@@ -33,9 +33,9 @@ use vala_verify::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use vala_verify_history::History;
-use vala_verify_history::{Candidate, Frame, Header, HistoryKey, Parent, Pointer};
+use vala_verify_history::{Candidate, Frame, Header, HeldFrame, HistoryKey, Parent, Pointer};
 use wyrd_runtime::outbox::Reservation;
-use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
+use wyrd_runtime::resources::{ByteLedger, LedgerRefusal};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_server_outbox::{ScribeSink, ScribeTable, ScribeWrite};
 use wyrd_spec::DataTenantId;
@@ -307,22 +307,25 @@ type Read = Pin<Box<dyn Future<Output = Result<(), StateError>> + Send>>;
 /// One read of an execution's stored frames, holding a bounded window of
 /// them however many are stored.
 ///
-/// Everything it buffers is charged: its window of the stream, one decoded
-/// frame waiting to be taken and the one last returned. Dropping it, at any
-/// point, drops the stream and those buffers before their charges.
+/// Everything it buffers is charged before it is allocated: its window of the
+/// stream and one decoded frame waiting to be taken. Dropping it, at any
+/// point, drops the stream and those buffers before their charges. A frame it
+/// returned carries its own charge and outlives it.
 pub struct ScribeFrames {
     /// The rest of the read, until it ends.
     read: Option<Read>,
-    /// The next frame, with its charge. The read waits while one is here.
-    decoded: mpsc::Receiver<(Frame<'static>, ByteCharge)>,
-    /// The charge of the frame last returned, held until its taker, who
-    /// charges what it keeps, asks for another.
-    returned: Option<ByteCharge>,
+    /// The next frame. The read waits while one is here.
+    decoded: mpsc::Receiver<HeldFrame>,
 }
 
-/// What a read is charged for the stream itself while it runs: one batch as
-/// Oracle encoded it and as it is decoded from a copy of those bytes.
-const WINDOW_BYTES: u64 = 2 * ORACLE_WIRE_BATCH_BYTES as u64;
+/// How many times the length of an encoded batch the stream may allocate for
+/// it: the buffer Oracle encoded it into, which doubles as it grows, the copy
+/// it is decoded from, and one more of every column Arrow has to realign.
+const WINDOW_COPIES: u64 = 4;
+
+/// What a read is charged for the stream itself before it starts: one batch
+/// as large as Oracle encodes several rows, which any stored frame fits.
+const WINDOW_BYTES: u64 = WINDOW_COPIES * ORACLE_WIRE_BATCH_BYTES as u64;
 
 impl ScribeFrames {
     /// Read the frames of `key` through revision `newest` with `query`, in
@@ -338,18 +341,25 @@ impl ScribeFrames {
         let ledger = ledger.clone();
         let read = async move {
             // Declared before the query, so its buffers are gone first.
-            let window = Mutex::new(ledger.try_charge(WINDOW_BYTES).map_err(refused)?);
+            let mut window = ledger.try_charge(WINDOW_BYTES).map_err(refused)?;
             let refusal = OnceLock::new();
-            let read = query.run_paced(request(key, newest), |batch| {
-                let (frames, window, refusal) = (&frames, &window, &refusal);
-                async move {
-                    send(key, &batch, window, frames).await.map_err(|error| {
-                        let public = WyrdError::internal(error.to_string());
-                        let _ = refusal.set(error);
-                        public
-                    })
-                }
-            });
+            let refuse = |error: StateError| {
+                let public = WyrdError::internal(error.to_string());
+                let _ = refusal.set(error);
+                public
+            };
+            let read = query.run_paced(
+                request(key, newest),
+                |encoded| {
+                    let needed = WINDOW_COPIES.saturating_mul(encoded as u64);
+                    let more = needed.saturating_sub(window.bytes());
+                    window.try_grow(more).map_err(refused).map_err(refuse)
+                },
+                |batch| {
+                    let (frames, ledger, refuse) = (&frames, &ledger, &refuse);
+                    async move { send(key, &batch, ledger, frames).await.map_err(refuse) }
+                },
+            );
             let read = read.await;
             match (refusal.into_inner(), read) {
                 (Some(refused), _) => Err(refused),
@@ -362,7 +372,6 @@ impl ScribeFrames {
         Self {
             read: Some(Box::pin(read)),
             decoded,
-            returned: None,
         }
     }
 
@@ -389,8 +398,7 @@ impl HistoryFrames for ScribeFrames {
     /// Returns [`StateError::Busy`] when pressure refuses the read or memory
     /// for a buffer, and [`StateError::Unavailable`] when it fails or ends
     /// early.
-    async fn next(&mut self) -> Result<Option<Frame<'static>>, StateError> {
-        self.returned = None;
+    async fn next(&mut self) -> Result<Option<HeldFrame>, StateError> {
         let mut next = None;
         while let Some(read) = &mut self.read {
             tokio::select! {
@@ -405,19 +413,13 @@ impl HistoryFrames for ScribeFrames {
                 }
             }
         }
-        Ok(next
-            .or_else(|| self.decoded.try_recv().ok())
-            .map(|(frame, charge)| {
-                self.returned = Some(charge);
-                frame
-            }))
+        Ok(next.or_else(|| self.decoded.try_recv().ok()))
     }
 }
 
 /// Send each frame of `key` in `batch`, waiting for the reader before the
-/// next is copied out of it.
-///
-/// `window` covers a batch of one wire frame and grows for a larger one.
+/// next is copied out of it, and charging each copy to `ledger` before it is
+/// made.
 ///
 /// # Errors
 /// Returns [`StateError::Busy`] when a buffer does not fit its ledger, and
@@ -425,28 +427,18 @@ impl HistoryFrames for ScribeFrames {
 async fn send(
     key: HistoryKey,
     batch: &RecordBatch,
-    window: &Mutex<ByteCharge>,
-    frames: &mpsc::Sender<(Frame<'static>, ByteCharge)>,
+    ledger: &ByteLedger,
+    frames: &mpsc::Sender<HeldFrame>,
 ) -> Result<(), StateError> {
     let invalid = |error: ArrowError| {
         StateError::Unavailable(format!("stored history cannot be decoded: {error}"))
-    };
-    let mut held = 0;
-    for column in batch.columns() {
-        held += column.to_data().get_slice_memory_size().map_err(invalid)? as u64;
-    }
-    let ledger = {
-        let mut window = window.lock().unwrap_or_else(PoisonError::into_inner);
-        let more = (2 * held).saturating_sub(window.bytes());
-        window.try_grow(more).map_err(refused)?;
-        window.ledger().clone()
     };
     for row in 0..batch.num_rows() {
         let row = batch.slice(row, 1);
         let bytes = payload(&row).map_err(invalid)?;
         let charge = ledger.try_charge(bytes.len() as u64).map_err(refused)?;
         if let Some(frame) = decode(key, &row, bytes).map_err(invalid)?
-            && frames.send((frame, charge)).await.is_err()
+            && frames.send(HeldFrame::new(frame, charge)).await.is_err()
         {
             break;
         }
@@ -688,7 +680,8 @@ impl StoredHistory {
     }
 
     /// Every stored frame through revision `newest`, newest revision first,
-    /// as a claim selecting that revision reads them.
+    /// as a claim selecting that revision reads them, copied out of the
+    /// ledger.
     ///
     /// # Errors
     /// Returns [`StateError::Unavailable`] when the read fails.
@@ -696,7 +689,7 @@ impl StoredHistory {
         let mut read = self.read(newest);
         let mut frames = Vec::new();
         while let Some(frame) = read.next().await? {
-            frames.push(frame);
+            frames.push(Frame::clone(&frame));
         }
         Ok(frames)
     }

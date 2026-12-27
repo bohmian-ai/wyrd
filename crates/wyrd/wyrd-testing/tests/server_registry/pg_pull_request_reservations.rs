@@ -11,6 +11,24 @@ use crate::pg_github_pull_requests::{
     Deployment, REPOSITORY, accepted, ids, review_verifier, sorted, summary,
 };
 
+/// A Verifier that could never record its run, so no execution of it starts.
+const WIDE: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: z-wide\n  version: 1.0.0\nspec:\n  steps:\n    - id: large\n      foreach: {count: 25000}\n      action:\n        kind: code\n        entrypoint: f\n        source: {inline: \"def f():\\n    return 1\\n\"}\n        inputs: {}\n  requirements:\n    - id: ran\n      statement: It ran.\n      check: {kind: assert, path: steps.large.status, operator: equals, expected: succeeded}\n";
+
+/// The Repository `policy` at `version`, reviewed by each of `verifiers` from
+/// its own file.
+fn policy(version: &str, verifiers: &[&str]) -> String {
+    let bindings: Vec<_> = verifiers
+        .iter()
+        .map(|name| {
+            format!("    - verifier: ./{name}.yaml\n      runs_on: {{kind: pull_request}}\n")
+        })
+        .collect();
+    format!(
+        "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: {version}\nspec:\n  repository_id: \"4242\"\n  verified_by:\n{}",
+        bindings.concat()
+    )
+}
+
 impl Deployment {
     /// Start the deployment on an isolated queue that selects progress,
     /// running queued work when `runtime` is set.
@@ -451,14 +469,13 @@ async fn a_refused_reservation_invents_no_input_or_authority() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_impossible_member_is_refused_beside_one_that_runs() {
     let deployment = Deployment::start_selecting(true).await;
-    let wide = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: z-wide\n  version: 1.0.0\nspec:\n  steps:\n    - id: large\n      foreach: {count: 25000}\n      action:\n        kind: code\n        entrypoint: f\n        source: {inline: \"def f():\\n    return 1\\n\"}\n        inputs: {}\n  requirements:\n    - id: ran\n      statement: It ran.\n      check: {kind: assert, path: steps.large.status, operator: equals, expected: succeeded}\n";
     deployment
         .declare_files(
             &[
                 ("a-review.yaml", review_verifier("a-review")),
-                ("z-wide.yaml", wide.to_owned()),
+                ("z-wide.yaml", WIDE.to_owned()),
             ],
-            "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.1.0\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n    - verifier: ./z-wide.yaml\n      runs_on: {kind: pull_request}\n",
+            &policy("1.1.0", &["a-review", "z-wide"]),
             "wide-policy",
         )
         .await;
@@ -478,4 +495,200 @@ async fn an_impossible_member_is_refused_beside_one_that_runs() {
     assert!(selected > 0, "it recorded past its input");
     let too_large = "WYRD_VERIFICATION_413_INPUT_TOO_LARGE";
     assert_eq!(refused, ("errored", Some(too_large), "a1"));
+}
+
+/// One reserved member as stored: its Verifier, execution, refusal code,
+/// selected revision, attempts and authority.
+type Member = (
+    String,
+    Uuid,
+    Option<String>,
+    Option<i64>,
+    i32,
+    Option<serde_json::Value>,
+);
+
+/// While Scribe holds the inputs of a pull request's members, one is refused
+/// because its Verifier could never record its run and another because its
+/// Verifier was withdrawn after its input was staged. Each refusal commits at
+/// once and claims no input, no authority but what its reservation already
+/// held, no run and no delivery; the late acknowledgement changes neither. The
+/// member beside them stays reserved until its own input is acknowledged, and
+/// is then the only claimable work.
+///
+/// # Panics
+/// Panics when a refusal waits for Scribe, selects or stores an input it was
+/// never given, changes its authority or reason, or runs, or the healthy
+/// member does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_refused_before_its_acknowledgement_stays_refused() {
+    let deployment = Deployment::start_selecting(false).await;
+    deployment
+        .declare_files(
+            &[
+                ("a-review.yaml", review_verifier("a-review")),
+                ("m-review.yaml", review_verifier("m-review")),
+                ("z-wide.yaml", WIDE.to_owned()),
+            ],
+            &policy("1.1.0", &["a-review", "m-review", "z-wide"]),
+            "refused-policy",
+        )
+        .await;
+    let server = &deployment.server;
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let open = PullRequest::open(REPOSITORY, "b1", "a1");
+    deployment.mock.set_pull_request(REPOSITORY, 9, open);
+    server.flush_bifrost().await.expect("setup settles");
+    // Each member by Verifier: its ID, error, selected revision, attempts and
+    // authority.
+    let members = async || -> Vec<Member> {
+        sqlx::query_as(
+            "SELECT c.name, q.execution_id, q.error->>'code', q.accepted_revision,
+                    q.attempts, q.authority
+               FROM wyrd.verification_queue q
+               JOIN wyrd.cards c ON c.card_uid = q.verifier_card_uid
+              WHERE (q.pull_request->>'number')::bigint = 9 ORDER BY c.name",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("the members read")
+    };
+    let refusals = async |count| {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let members = members().await;
+            if members.iter().filter(|member| member.2.is_some()).count() == count {
+                return members;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{count} refusals never committed: {members:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+
+    let held = server
+        .stall_bifrost_writes_into("bifrost.verification.execution_history")
+        .expect("Scribe stalls");
+    let first = deployment.spawn_send(9, "opened");
+    held.wait_entered().await;
+    let wide = refusals(1).await;
+    assert_eq!(wide.len(), 3, "{wide:?}");
+    assert_eq!(wide[2].0, "z-wide");
+
+    let withdrawn = sqlx::query("UPDATE wyrd.cards SET status = 'deleted' WHERE name = 'm-review'")
+        .execute(&pool)
+        .await
+        .expect("the Verifier is withdrawn");
+    assert_eq!(withdrawn.rows_affected(), 1);
+    let again = deployment.spawn_send(9, "reopened");
+    let refused = refusals(2).await;
+    let codes: Vec<_> = refused.iter().map(|member| member.2.as_deref()).collect();
+    assert_eq!(
+        codes,
+        [
+            None,
+            Some("WYRD_VERIFICATION_400_INVALID_TARGET"),
+            Some("WYRD_VERIFICATION_413_INPUT_TOO_LARGE")
+        ]
+    );
+    for (before, after) in wide.iter().zip(&refused) {
+        assert_eq!((before.1, &before.5), (after.1, &after.5), "{after:?}");
+        assert_eq!((after.3, after.4), (None, 0), "{after:?}");
+    }
+    assert!(
+        !first.is_finished() && !again.is_finished(),
+        "the healthy member's input is still held"
+    );
+    assert!(deployment.claim(10).await.is_empty(), "nothing runs yet");
+
+    held.release();
+    for delivery in [first, again] {
+        assert_eq!(delivery.await.expect("it joins").0, StatusCode::ACCEPTED);
+    }
+    let after = members().await;
+    assert_eq!(after[0].3, Some(0), "the healthy member selects its input");
+    assert_eq!(after[1..], refused[1..], "a refusal changed");
+    let stored = deployment.stored().await;
+    assert!(stored.contains(&after[0].1));
+    assert!(!stored.contains(&after[2].1), "an input was invented");
+    assert_eq!(deployment.produced(9).await, 0);
+    let claimed = deployment.claim(10).await;
+    let claimed: Vec<_> = claimed
+        .iter()
+        .map(|execution| execution.lease.execution_id.as_uuid())
+        .collect();
+    assert_eq!(claimed, [after[0].1], "only the healthy member runs");
+    assert_eq!(members().await[1..], refused[1..], "a refusal ran");
+}
+
+/// Handing off a pull request whose Verifiers this process never resolved
+/// reads all their targets in one lookup after its reservation commits, and
+/// makes no other statement, for one member or fifty. Every member selects its
+/// input and is claimable.
+///
+/// # Panics
+/// Panics when the handoff's statements grow with its members, the lookup is
+/// not seen, or a member is missed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_handoff_reads_its_targets_once_at_any_size() {
+    let capture = wyrd_testing::StatementCapture::installed(&["pull_request"]);
+    let deployment = Deployment::start_selecting(false).await;
+    for (number, version, count) in [(81, "1.1.0", 1_usize), (82, "1.2.0", 50)] {
+        let names: Vec<_> = (0..count)
+            .map(|n| format!("cold-{number}-{n:02}"))
+            .collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (format!("{name}.yaml"), review_verifier(name)))
+            .collect();
+        let files: Vec<_> = files
+            .iter()
+            .map(|(file, card)| (file.as_str(), card.clone()))
+            .collect();
+        deployment
+            .declare_files(
+                &files,
+                &policy(version, &names),
+                &format!("cold-policy-{number}"),
+            )
+            .await;
+        let open = PullRequest::open(REPOSITORY, "b1", "a1");
+        deployment.mock.set_pull_request(REPOSITORY, number, open);
+        capture.take();
+        let (status, _) = deployment.send(number, "opened").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let statements = capture.take();
+        let reserved = statements
+            .iter()
+            .rposition(|(_, sql)| sql.contains("INSERT INTO wyrd.verification_queue"))
+            .expect("the reservation is captured");
+        let handoff: Vec<_> = statements[reserved..]
+            .iter()
+            .skip_while(|(_, sql)| !sql.starts_with("COMMIT"))
+            .skip(1)
+            .map(|(_, sql)| sql.as_str())
+            .collect();
+        let [lookup] = handoff[..] else {
+            panic!("{count}: one wave of one statement: {handoff:?}");
+        };
+        assert!(lookup.contains("wyrd.verification_target"), "{lookup}");
+
+        let rows = deployment.rows(number).await;
+        assert_eq!(rows.len(), count);
+        let number = i64::try_from(number).expect("small");
+        assert_eq!(deployment.selections(number).await, vec![Some(0); count]);
+        let claimed = deployment.claim(100).await;
+        let claimed = claimed
+            .iter()
+            .map(|execution| execution.lease.execution_id.as_uuid())
+            .collect();
+        assert_eq!(sorted(claimed), sorted(ids(&rows)), "{count}");
+    }
 }

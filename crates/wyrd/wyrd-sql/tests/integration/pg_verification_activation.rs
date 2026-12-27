@@ -7,11 +7,12 @@ use tracing::Instrument as _;
 use wyrd_dev_fixtures::pg::PgFixture;
 use wyrd_dev_fixtures::statements::StatementCapture;
 use wyrd_spec::auth::Attribution;
-use wyrd_spec::ids::{ExecutionId, RepositoryId};
+use wyrd_spec::ids::{CardUid, ExecutionId, RepositoryId};
 use wyrd_spec::verification::VerificationError;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::provision_system_principal;
 use wyrd_sql::queries::verification::record_machine_authentication;
+use wyrd_sql::queries::verification_target::VerificationTargets;
 use wyrd_sql::queries::verifier_executions::{
     AcknowledgedInput, EnqueueOutcome, ProgressPointer, PullRequestEnd, PullRequestTarget,
     ScheduleOutcome, ScheduleSkip, VerifierExecutionQueue,
@@ -331,6 +332,121 @@ async fn activating_a_generation_costs_one_statement_at_any_size() {
         refused.sort();
         assert_eq!(refused, members);
         assert_eq!((select_statements, refuse_statements), (1, 1), "{count}");
+    }
+}
+
+/// The targets of a generation's members are read in one statement, one or
+/// fifty of them, in the order asked, each what a read of it alone returns; a
+/// pair whose Verifier does not exist is refused in its own place. In a tenant
+/// of twenty thousand Cards every Card is found by its key.
+///
+/// # Panics
+/// Panics when the statement count grows, a target is missed, misplaced or
+/// differs, or the read sorts or scans the Cards.
+#[tokio::test]
+async fn a_generations_targets_read_in_one_statement_at_any_size() {
+    let capture = StatementCapture::installed(&["measured"]);
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let actor = actor(tenant);
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    provision_system_principal(&mut conn, Attribution::unresolved())
+        .await
+        .expect("the SYSTEM principal provisions");
+    let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
+    let mut pairs = Vec::new();
+    for index in 0..50 {
+        let name = format!("target-{index}");
+        let verifier = register_verifier(&mut conn, &actor, &name, custom_drift()).await;
+        pairs.push((verifier, owner.clone()));
+    }
+    conn.commit().await.expect("setup commits");
+    let pool = fixture.superuser_pool().expect("superuser pool opens");
+    let columns: String = sqlx::query_scalar(
+        "SELECT string_agg(quote_ident(column_name), ', ') FROM information_schema.columns
+          WHERE table_schema = 'wyrd' AND table_name = 'cards' AND is_generated = 'NEVER'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the Card columns read");
+    let selected = format!("seeded.{}", columns.replace(", ", ", seeded."));
+    let seeded = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO wyrd.cards ({columns})
+         SELECT {selected}
+           FROM wyrd.cards c, generate_series(1, 20000) n
+          CROSS JOIN LATERAL jsonb_populate_record(c, jsonb_build_object(
+                    'card_uid', gen_random_uuid(), 'name', 'seeded-' || n)) seeded
+          WHERE c.card_uid = $1"
+    )))
+    .bind(owner.as_uuid())
+    .execute(&pool)
+    .await
+    .expect("Cards seed");
+    assert_eq!(seeded.rows_affected(), 20_000);
+    sqlx::query("ANALYZE wyrd.cards")
+        .execute(&pool)
+        .await
+        .expect("Cards are analyzed");
+
+    let uid = |target: &Option<wyrd_sql::CardRow>| target.as_ref().map(|row| row.card_uid);
+    for count in [1_usize, 50] {
+        let mut asked = pairs[..count].to_vec();
+        let absent = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("a Card UID");
+        asked.insert(count / 2, (absent, owner.clone()));
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        capture.take();
+        let targets = VerificationTargets::new(conn.transaction(), tenant)
+            .read_many(&asked)
+            .instrument(tracing::info_span!("measured"))
+            .await
+            .expect("the targets read");
+        let statements = capture.take();
+        let scans: (i64, i64) = sqlx::query_as(
+            "SELECT seq_scan, idx_scan FROM pg_stat_xact_user_tables
+              WHERE schemaname = 'wyrd' AND relname = 'cards'",
+        )
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the transaction's scans read");
+        assert_eq!(scans.0, 0, "{count}: the Cards were scanned");
+        assert!(scans.1 > 0, "{count}: the scans of the read are counted");
+        assert_eq!(statements.len(), 1, "{count}: {statements:?}");
+        assert!(statements[0].1.contains("wyrd.verification_target"));
+        assert_eq!(targets.len(), asked.len());
+        for (place, ((verifier, subject), target)) in asked.iter().zip(&targets).enumerate() {
+            let known = place != count / 2;
+            assert_eq!(target.refusal().is_none(), known, "{count}: {place}");
+            let found = known.then(|| verifier.as_uuid());
+            assert_eq!(uid(&target.verifier), found, "{count}: {place}");
+            assert_eq!(uid(&target.subject), Some(subject.as_uuid()));
+            let alone = VerificationTargets::new(conn.transaction(), tenant)
+                .read(verifier, subject)
+                .await
+                .expect("one target reads");
+            assert_eq!(format!("{target:?}"), format!("{alone:?}"), "{place}");
+        }
+        let (_, sql) = &statements[0];
+        let (verifiers, subjects): (Vec<_>, Vec<_>) = asked
+            .iter()
+            .map(|(verifier, subject)| (verifier.as_uuid(), subject.as_uuid()))
+            .unzip();
+        let explain = format!("EXPLAIN {sql}");
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
+            .bind(tenant.as_uuid())
+            .bind(verifiers)
+            .bind(subjects)
+            .fetch_all(&mut **conn.transaction())
+            .await
+            .expect("the plan reads");
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("Function Scan on verification_target"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("Sort") && !plan.contains("Seq Scan"),
+            "{plan}"
+        );
     }
 }
 

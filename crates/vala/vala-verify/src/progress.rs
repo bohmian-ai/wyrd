@@ -23,7 +23,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use vala_verify_eval::Retained;
 use vala_verify_history::{
-    Admission, Candidate, Chain, Fact, Facts, Frame, History, HistoryError, HistoryKey,
+    Admission, Candidate, Chain, Fact, Facts, HeldFrame, History, HistoryError, HistoryKey,
     HistoryReader, Pointer,
 };
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
@@ -418,11 +418,12 @@ pub trait HistoryRecording: VerificationRecording<CheckpointReservation: Sync> +
 /// One execution's stored frames, newest revision first and in any order
 /// within a revision, duplicates and siblings included.
 pub trait HistoryFrames: Send {
-    /// The next frame; `None` only once the whole read succeeded.
+    /// The next frame, charged until it is dropped; `None` only once the whole
+    /// read succeeded.
     ///
     /// # Errors
     /// Returns [`StateError::Unavailable`] when the read fails or ends early.
-    fn next(&mut self) -> impl Future<Output = Result<Option<Frame<'static>>, StateError>> + Send;
+    fn next(&mut self) -> impl Future<Output = Result<Option<HeldFrame>, StateError>> + Send;
 }
 
 /// The history of `key` that `selected` ends, read from `frames` and charged
@@ -440,7 +441,7 @@ pub async fn read_history(
 ) -> Result<History, StateError> {
     let mut reader = HistoryReader::new(ledger, &[(key, selected)])?;
     while let Some(frame) = frames.next().await? {
-        reader.push(frame);
+        reader.take(frame);
     }
     let missing = HistoryError::Missing {
         revision: selected.revision,

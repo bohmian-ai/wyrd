@@ -4,8 +4,9 @@
 //! Every Verifier execution first resolves its target: the exact Verifier and
 //! its spec, the exact subject, and the tenant's SYSTEM principal, or the
 //! [`EnqueueRefusal`] that keeps it from running. [`VerifierCardCache::resolve`]
-//! (queued work) and [`VerifierCardCache::resolve_direct`] are the only ways
-//! any path does that. Both read `wyrd.verification_target`,
+//! (queued work, or [`VerifierCardCache::resolve_all`] for a whole set of it)
+//! and [`VerifierCardCache::resolve_direct`] are the only ways any path does
+//! that. All read `wyrd.verification_target`,
 //! whose `wyrd.verifier_readiness` is the one rule deciding whether a Verifier
 //! can run, and the cache keeps each resolved target by tenant, Verifier, subject,
 //! and [`Mode`]. A direct entry exists only for a target its caller admitted
@@ -30,6 +31,8 @@
 //! racing a Card deletion or deprecation can still serve the old target for
 //! that delivery latency.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -246,6 +249,61 @@ impl VerifierCardCache {
             resolved
         })
         .await
+    }
+
+    /// Resolve every (Verifier, subject) pair of `pairs` in `tenant` for
+    /// queued work, in their order.
+    ///
+    /// Each is what [`Self::resolve`] answers for it. Those not cached are
+    /// read together, each once, in one statement on one connection of
+    /// `postgres`, so the cost does not grow with their number.
+    ///
+    /// # Errors
+    /// Returns [`SqlError::Connect`] when a miss cannot get a connection and
+    /// [`SqlError::Query`] when the read fails. A refusal is an `Err` in its
+    /// pair's place.
+    pub(crate) async fn resolve_all(
+        &self,
+        postgres: &WyrdPostgres,
+        tenant: DataTenantId,
+        pairs: &[(CardUid, CardUid)],
+    ) -> Result<Vec<Result<Arc<Target>, EnqueueRefusal>>, SqlError> {
+        let key = |(verifier, subject): &(CardUid, CardUid)| {
+            (tenant, verifier.as_uuid(), subject.as_uuid(), Mode::Queued)
+        };
+        let generation = self.fill_generation();
+        let mut resolved = HashMap::with_capacity(pairs.len());
+        let mut missed = Vec::new();
+        for pair in pairs {
+            if let Entry::Vacant(vacant) = resolved.entry(key(pair)) {
+                let cached = self.cached(vacant.key());
+                if cached.is_none() {
+                    missed.push(pair.clone());
+                }
+                // A miss keeps the refusal of an absent Verifier until read.
+                vacant.insert(cached.ok_or(EnqueueRefusal::NotReady(
+                    VerifierReadiness::VerifierUnavailable,
+                )));
+            }
+        }
+        if !missed.is_empty() {
+            tracing::debug!(count = missed.len(), "verification target cache misses");
+            let mut conn = postgres.conn().await?;
+            let read = VerificationTargets::new(&mut conn, tenant)
+                .read_many(&missed)
+                .await
+                .map_err(SqlError::Query)?;
+            for (pair, target) in missed.iter().zip(read) {
+                let key = key(pair);
+                let target =
+                    Target::resolved(target).map(|target| self.insert(key, generation, target));
+                resolved.insert(key, target);
+            }
+        }
+        Ok(pairs
+            .iter()
+            .map(|pair| resolved[&key(pair)].clone())
+            .collect())
     }
 
     /// Resolve `verifier` on `subject` in `tenant` for direct verification.

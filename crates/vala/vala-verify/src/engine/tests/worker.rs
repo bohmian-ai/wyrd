@@ -93,6 +93,9 @@ struct Agents {
     /// The bytes of the source each other tool run reads beyond the supplied
     /// evidence, if it reads one.
     source: Option<usize>,
+    /// The bytes of one further source all those tool runs read, and whether
+    /// each is charged for it as if it were its own.
+    shared: Option<(usize, bool)>,
     /// Every source read so far.
     sources: Consumed,
     /// The start of every prompt the provider only answers once permitted.
@@ -337,11 +340,20 @@ impl AgentTool for ClaimTool {
         if self.tool != BuiltinTool::Publish {
             let read = self.agents.reads.fetch_add(1, Ordering::SeqCst);
             if let Some(length) = self.agents.source {
-                let slot = SlotName::new(format!("read_{read}")).expect("slot");
-                let value = json!("x".repeat(length));
                 let mut sources = self.agents.sources.lock().expect("sources");
-                let source = InputDeclaration::Json { value };
-                sources.insert(slot, (self.producer.clone(), source));
+                let mut reads = |slot: String, length| {
+                    let slot = SlotName::new(slot).expect("slot");
+                    let value = json!("x".repeat(length));
+                    let source = InputDeclaration::Json { value };
+                    let first = || (self.producer.clone(), source);
+                    sources.entry(slot).or_insert_with(first);
+                };
+                reads(format!("read_{read}"), length);
+                match self.agents.shared {
+                    Some((length, true)) => reads(format!("shared_{read}"), length),
+                    Some((length, false)) => reads("shared".to_owned(), length),
+                    None => {}
+                }
             }
             return Ok(args);
         }

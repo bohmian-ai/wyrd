@@ -11,7 +11,7 @@ use std::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use vala_verify_history::{Frame, History, Pointer};
+use vala_verify_history::{Frame, HeldFrame, History, Pointer};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
@@ -421,6 +421,7 @@ impl MemoryHistory {
         MemoryFrames {
             frames: frames.into(),
             interrupted: self.interrupted.load(Ordering::SeqCst),
+            ledger: self.ledger.clone(),
         }
     }
 
@@ -477,17 +478,24 @@ pub(crate) struct MemoryFrames {
     frames: VecDeque<Frame<'static>>,
     /// Whether it fails once it returned everything.
     interrupted: bool,
+    /// Charged for each frame it returns.
+    ledger: ByteLedger,
 }
 
 impl HistoryFrames for MemoryFrames {
     /// The next frame, or the interruption after the last one.
     ///
     /// # Errors
-    /// Returns [`StateError::Unavailable`] at the end of an interrupted read.
-    fn next(&mut self) -> impl Future<Output = Result<Option<Frame<'static>>, StateError>> {
+    /// Returns [`StateError::Unavailable`] at the end of an interrupted read,
+    /// and [`StateError::Busy`] when a frame does not fit the ledger.
+    fn next(&mut self) -> impl Future<Output = Result<Option<HeldFrame>, StateError>> {
         std::future::ready(match self.frames.pop_front() {
             None if self.interrupted => Err(StateError::Unavailable("interrupted".to_owned())),
-            next => Ok(next),
+            None => Ok(None),
+            Some(frame) => match self.ledger.try_charge(frame.bytes.len() as u64) {
+                Ok(charge) => Ok(Some(HeldFrame::new(frame, charge))),
+                Err(_) => Err(StateError::Busy),
+            },
         })
     }
 }

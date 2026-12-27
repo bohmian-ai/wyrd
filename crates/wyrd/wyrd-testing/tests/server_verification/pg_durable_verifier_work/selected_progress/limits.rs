@@ -109,6 +109,21 @@ impl Site {
             .root
     }
 
+    /// History frames stored for every execution, once everything staged is.
+    ///
+    /// # Panics
+    /// Panics when the history cannot be published or read.
+    async fn stored(&self) -> usize {
+        self.server
+            .flush_bifrost()
+            .await
+            .expect("history publishes");
+        let sql = "SELECT digest FROM bifrost.verification.execution_history".to_owned();
+        let tenant = self.server.data_tenant_id();
+        let frames = self.server.retained_records(tenant, sql).await;
+        frames.expect("history reads").len()
+    }
+
     /// Submit `spec`, registered as `name`, over one `answer`, and return the
     /// status and body.
     ///
@@ -350,8 +365,10 @@ async fn an_input_of_several_frames_waits_for_all_its_slots() {
     let (status, refused) = enqueue(&site.server, &site.editor, &large, key).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
     assert_eq!(refused["code"], "WYRD_VERIFICATION_429_STAGING_FULL");
+    assert_eq!(site.stored().await, 0, "part of a refused input is staged");
     let (status, small) = enqueue(&site.server, &site.editor, &request(1), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{small}");
+    assert_eq!(site.stored().await, 1, "a staged frame is counted");
     assert_eq!(site.queued().await, 1, "only what was staged is queued");
 
     drop(taken);

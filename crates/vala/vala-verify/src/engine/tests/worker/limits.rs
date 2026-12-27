@@ -148,6 +148,89 @@ async fn no_step_reads_on_the_allowance_of_another() {
     }
 }
 
+/// Two steps running at once both read one large source and each another of
+/// its own. The source is owed once, by the step that read it first, so what
+/// is left still has room for the step after them and the execution completes.
+/// Owed by each of them instead, the same reads leave none: the last step
+/// never starts and the execution ends exhausted.
+///
+/// # Panics
+/// Panics when the two do not run together, a shared source is owed twice, or
+/// the history has room for both copies.
+#[tokio::test(start_paused = true)]
+async fn a_source_two_steps_share_is_owed_once() {
+    const SHARED: usize = 4 * 1024 * 1024;
+    let reading = EffectBound {
+        evidence_bytes: SHARED as u64 + 4 * 1024,
+        ..BOUND
+    };
+    // Its room, twice the result it returns, leaves one and a half times the
+    // shared source for everything before it.
+    let last = EffectBound {
+        result_bytes: (Extent::ORDINARY.bytes - SHARED as u64 * 3 / 2) / 2,
+        ..BOUND
+    };
+    let spec = json!({
+        "inputs": { "answer": { "type": "json" } },
+        "steps": [
+            { "id": "wide", "action": agent(
+                "Weigh {{answer}}.", json!({ "answer": "inputs.answer" })) },
+            { "id": "broad", "action": agent(
+                "Weigh again {{answer}}.", json!({ "answer": "inputs.answer" })) },
+            { "id": "last", "action": agent("Finish {{wide}} {{broad}}.", json!({
+                "wide": "steps.wide.output", "broad": "steps.broad.output" })) }
+        ],
+        "requirements": [equals("ended", "steps.last.output.outcome", json!("passed"))]
+    });
+    for twice in [false, true] {
+        let case = format!("owed twice: {twice}");
+        let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
+        let agents = Arc::new(Agents {
+            bounds: [
+                ("wide", Some(reading)),
+                ("broad", Some(reading)),
+                ("last", Some(last)),
+            ]
+            .into(),
+            source: Some(900),
+            shared: Some((SHARED, twice)),
+            held: Some(("Weigh ", Semaphore::new(0))),
+            ..Agents::default()
+        });
+        let cards = registered(spec.clone());
+        let engine = VerificationEngine::new((), recording.clone(), queue.clone());
+        submit(&engine, &cards);
+        let worker = MemoryWorker::new(&recording, &cards, &agents, true);
+        let stop = CancellationToken::new();
+        let watched = async {
+            until("both steps to run", || agents.requests().len() == 2).await;
+            assert_eq!(agents.reads(), 0, "{case}: one read before both ran");
+            let (_, release) = agents.held.as_ref().expect("a hold");
+            release.add_permits(Semaphore::MAX_PERMITS);
+            until("the end", || !queue.settled().is_empty()).await;
+            stop.cancel();
+        };
+        tokio::join!(engine.run_worker(&worker, stop.clone()), watched);
+
+        match (twice, &queue.settled()[..]) {
+            (false, [ClaimSettlement::Complete(_)]) => {
+                assert_eq!(outcome(&recording)["verdict"], "passed", "{case}");
+                let evidence = &recording.results.accepted()[0].outcome.evidence;
+                let read: Vec<_> = evidence.keys().map(SlotName::as_str).collect();
+                assert_eq!(read, ["read_0", "read_1", "read_2", "shared"], "{case}");
+            }
+            (true, [ClaimSettlement::Terminate(_, error)]) => {
+                assert_eq!(error.code, EXECUTION_EXHAUSTED, "{case}");
+                assert_eq!(agents.reads(), 2, "{case}: both steps read");
+                assert_eq!(agents.calls().len(), 2, "{case}: the last started");
+            }
+            (_, settled) => panic!("{case}: {settled:?}"),
+        }
+        agents.live.lock().expect("live state").take();
+        assert_eq!(recording.history.ledger.used(), 0, "{case}: memory is kept");
+    }
+}
+
 /// An execution whose next step has no maximum, or whose history already
 /// holds the most bytes or facts ordinary work may, reaches nothing and ends
 /// with one stable failure, which fits what was kept for it. A worker that

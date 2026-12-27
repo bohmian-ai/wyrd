@@ -199,25 +199,31 @@ impl PublicationFault {
     }
 }
 
-/// One held batch: [`arrived`](Self::arrived) once it reaches the fault,
-/// forwarded to Scribe once [`release`](Self::release)d.
+/// One held step: [`arrived`](Self::arrived) once the work reaches it, and
+/// continued once [`release`](Self::release)d.
 #[derive(Clone, Default)]
 pub struct Hold {
-    /// Cancelled once the held batch reaches the fault.
+    /// Cancelled once the held work reaches the step.
     arrived: CancellationToken,
-    /// Cancelled to forward the held batch.
+    /// Cancelled to continue the held work.
     released: CancellationToken,
 }
 
 impl Hold {
-    /// Wait until the held batch reaches the fault.
+    /// Wait until the held work reaches the step.
     pub async fn arrived(&self) {
         self.arrived.cancelled().await;
     }
 
-    /// Forward the held batch to Scribe.
+    /// Continue the held work.
     pub fn release(&self) {
         self.released.cancel();
+    }
+
+    /// Report the held work arrived and wait until it is released.
+    pub(crate) async fn wait(&self) {
+        self.arrived.cancel();
+        self.released.cancelled().await;
     }
 }
 
@@ -270,8 +276,7 @@ impl Scribe for FaultScribe {
             }
         };
         if let Some(hold) = held {
-            hold.arrived.cancel();
-            hold.released.cancelled().await;
+            hold.wait().await;
         }
         let admission = self.inner.ingest_frame(frame).await?;
         if take_if(&self.fault.lose_ack_on, &table) {

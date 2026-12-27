@@ -6,8 +6,11 @@
 //! `wyrd.verification_target`, which binds its own tenant for RLS, so the read
 //! runs as one statement either on a plain connection with no transaction
 //! around it, like Oracle's table cut, or inside a transaction already bound
-//! to the same tenant.
+//! to the same tenant. Several targets are read by that same function in one
+//! statement too.
 // raw-query grep allowlist: the function post-dates the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
+
+use std::collections::BTreeMap;
 
 use sqlx::FromRow;
 use sqlx::types::Uuid;
@@ -56,6 +59,41 @@ impl VerificationTarget {
             .is_none()
             .then_some(EnqueueRefusal::SubjectUnavailable)
     }
+
+    /// The target of `verifier` on `subject` that `rows` hold. Pure: no IO.
+    ///
+    /// # Errors
+    /// Returns a decode error when the stored readiness is unknown.
+    fn folded(
+        verifier: &CardUid,
+        subject: &CardUid,
+        rows: Vec<TargetRow>,
+    ) -> Result<Self, sqlx::Error> {
+        let mut target = Self {
+            verifier: None,
+            readiness: VerifierReadiness::VerifierUnavailable,
+            subject: None,
+            system_principal: None,
+        };
+        for row in rows {
+            target.readiness = row
+                .readiness
+                .parse()
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            target.system_principal = row.system_principal_id;
+            let uid = row.card.card_uid;
+            if uid == verifier.as_uuid() {
+                if uid == subject.as_uuid() {
+                    // A Verifier verifying itself: the one row fills both sides.
+                    target.subject = Some(row.card.clone());
+                }
+                target.verifier = Some(row.card);
+            } else {
+                target.subject = Some(row.card);
+            }
+        }
+        Ok(target)
+    }
 }
 
 /// One `wyrd.verification_target` row: a Card and the tenant's principal.
@@ -68,6 +106,16 @@ struct TargetRow {
     readiness: String,
     /// The tenant's active SYSTEM principal, repeated on every row.
     system_principal_id: Option<Uuid>,
+}
+
+/// One [`TargetRow`] of the pair at `place` in a read of several.
+#[derive(FromRow)]
+struct PlacedRow {
+    /// The pair's position in the request, from one.
+    place: i64,
+    /// One of the pair's two Cards.
+    #[sqlx(flatten)]
+    row: TargetRow,
 }
 
 /// Reads verification targets for one tenant on one connection.
@@ -118,29 +166,49 @@ impl<'conn> VerificationTargets<'conn> {
                 .bind(subject.as_uuid())
                 .fetch_all(&mut *self.conn)
                 .await?;
-        let mut target = VerificationTarget {
-            verifier: None,
-            readiness: VerifierReadiness::VerifierUnavailable,
-            subject: None,
-            system_principal: None,
-        };
-        for row in rows {
-            target.readiness = row
-                .readiness
-                .parse()
-                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-            target.system_principal = row.system_principal_id;
-            let uid = row.card.card_uid;
-            if uid == verifier.as_uuid() {
-                if uid == subject.as_uuid() {
-                    // A Verifier verifying itself: the one row fills both sides.
-                    target.subject = Some(row.card.clone());
-                }
-                target.verifier = Some(row.card);
-            } else {
-                target.subject = Some(row.card);
-            }
+        VerificationTarget::folded(verifier, subject, rows)
+    }
+
+    /// Reads the target of each (Verifier, subject) pair of `pairs`, in their
+    /// order, in one statement; none runs for no pairs.
+    ///
+    /// Each target is exactly what [`Self::read`] returns for its pair.
+    ///
+    /// # Errors
+    /// As [`Self::read`].
+    pub async fn read_many(
+        &mut self,
+        pairs: &[(CardUid, CardUid)],
+    ) -> Result<Vec<VerificationTarget>, sqlx::Error> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(target)
+        let (verifiers, subjects): (Vec<Uuid>, Vec<Uuid>) = pairs
+            .iter()
+            .map(|(verifier, subject)| (verifier.as_uuid(), subject.as_uuid()))
+            .unzip();
+        let rows: Vec<PlacedRow> = sqlx::query_as(
+            "SELECT pair.place, target.*
+               FROM unnest($2::uuid[], $3::uuid[])
+                    WITH ORDINALITY AS pair(verifier, subject, place)
+              CROSS JOIN LATERAL
+                    wyrd.verification_target($1, pair.verifier, pair.subject) AS target",
+        )
+        .bind(self.data_tenant_id.as_uuid())
+        .bind(verifiers)
+        .bind(subjects)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        let mut placed: BTreeMap<i64, Vec<TargetRow>> = BTreeMap::new();
+        for PlacedRow { place, row } in rows {
+            placed.entry(place).or_default().push(row);
+        }
+        (1..)
+            .zip(pairs)
+            .map(|(place, (verifier, subject))| {
+                let rows = placed.remove(&place).unwrap_or_default();
+                VerificationTarget::folded(verifier, subject, rows)
+            })
+            .collect()
     }
 }

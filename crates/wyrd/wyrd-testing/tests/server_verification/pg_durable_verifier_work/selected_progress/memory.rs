@@ -33,8 +33,9 @@ fn long(parent: &Chain, session: &str, length: usize) -> Candidate {
 /// A claim recovers a small selected history stored among more than 32 MiB of
 /// repeated and losing frames within the same few MiB it needs without them,
 /// and gives every byte back with the history. A read abandoned part way
-/// gives back its window and frames at once, and one without room for them
-/// defers. A worker then resumes that same history.
+/// gives back its window, while each frame its caller still holds stays
+/// charged until that frame is dropped; one without room for them defers. A
+/// worker then resumes that same history.
 ///
 /// # Panics
 /// Panics when recovery needs memory for what was not selected, keeps any,
@@ -107,13 +108,24 @@ async fn a_history_is_recovered_in_memory_its_losers_do_not_change() {
         .history_within(key, memory.clone())
         .await
         .read(end.revision);
-    let frame = read.next().await.expect("it reads").expect("a frame");
+    let first = read.next().await.expect("it reads").expect("a frame");
+    let second = read.next().await.expect("it reads").expect("a frame");
+    let held = (first.bytes.len() + second.bytes.len()) as u64;
     assert!(
-        memory.used() > frame.bytes.len() as u64,
-        "the frame and the window it came from are charged"
+        memory.used() > held,
+        "the frames and the window they came from are charged"
     );
     drop(read);
-    assert_eq!(memory.used(), 0, "an abandoned read keeps memory");
+    assert_eq!(
+        memory.used(),
+        held,
+        "an abandoned read keeps its window or a held frame lost its charge"
+    );
+    let left = second.bytes.len() as u64;
+    drop(first);
+    assert_eq!(memory.used(), left, "only the dropped frame is given back");
+    drop(second);
+    assert_eq!(memory.used(), 0, "a drained read keeps memory");
 
     let small = ByteLedger::new(FRAME_BYTES as u64);
     let refused = site.history_within(key, small.clone()).await;

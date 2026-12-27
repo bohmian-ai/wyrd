@@ -26,11 +26,10 @@ fails them.
 
 | Command | Result |
 |---|---|
-| `mise run dev:journey -- server_verification 'all()'` | 247 passed, 1 failed, 2 skipped; the failure is the memory comparison corrected below |
-| `mise run dev:journey -- server_verification 'test(selected_progress)'` | 16 passed, after that correction, which changed only the test |
-| `mise run dev:journey -- server_registry 'all()'` | 189 passed |
-| `WYRD_TEST_PACKAGES="wyrd-server-verification wyrd-server-bifrost wyrd-server-analytics wyrd-sql" mise run test:wyrd` | 618 passed |
-| `WYRD_TEST_PACKAGES="vala-verify vala-verify-history vala-verify-eval vala-verify-agent bifrost-oracle" mise run test:vala` | 699 passed, 31 skipped by the lane |
+| `mise run dev:journey -- server_verification 'all()'` | 248 passed, 2 skipped by the lane |
+| `mise run dev:journey -- server_registry 'all()'` | 191 passed |
+| `WYRD_TEST_PACKAGES="wyrd-server-verification wyrd-server-bifrost wyrd-server-analytics wyrd-sql" mise run test:wyrd` | 620 passed |
+| `WYRD_TEST_PACKAGES="vala-verify vala-verify-history vala-verify-eval vala-verify-agent bifrost-oracle" mise run test:vala` | 701 passed, 31 skipped by the lane |
 | `WYRD_TEST_PACKAGES="wyrd-runtime wyrd-dev-fixtures" mise run test:shared` | 75 passed |
 | `fmt:check`, `lints`, `check:deps`, `check:tenant-isolation`, `lint:bifrost:file-lines`, `check:workspace-hack`, `git diff --check` | clean |
 
@@ -47,17 +46,30 @@ Failures corrected during the work:
   cancelled preparation test allowed 400 ms of wall time. Both tests are
   fixed; no production code changed for them.
 
+Corrected after the first review:
+
+- A read of stored history charges its window and each decoded copy before
+  allocating them. A returned frame carries its own charge, which passes to
+  the chain that keeps it, so dropping the read cannot release it.
+- A query past its deadline ends before it sends the rest of a batch that was
+  already cut, and the wire bound measures the encoded frame.
+- A cold handoff resolved one target per member in turn. It now makes one
+  lookup, through the same cache.
+- The lost-response, held-acknowledgement and shared-source cases were not
+  tested at the instant that matters. Each now is.
+
 Limits:
 
 - A group admission still cannot enter the selecting queue: `admission_at`
   is required there and 005 owns the group transaction.
 - An input staged for a reservation that then ends stays stored, selected by
   nothing.
-- Handing off a pull request reads one target per distinct uncached
-  Verifier, through the shared target cache. Activation and refusal are one
-  statement each at any size.
-- Oracle now cuts a plan batch of wide rows into wire frames of about 1 MiB
-  for every query. A single larger row, and a view column, is not cut.
+- Handing off a pull request reads every uncached target in one statement
+  and one wave, then activates or refuses in one statement each, at any size.
+- Oracle cuts a plan batch of several rows into wire frames of at most 1 MiB,
+  framing included, for every query. A single larger row is sent whole, as are a
+  dictionary before its first frame and the children of a union, run-end or
+  view list, which Arrow cannot slice.
 
 ## Acceptance
 
@@ -68,13 +80,15 @@ Limits:
 
    **Evidence.** `an_enqueue_interrupted_anywhere_activates_one_selected_execution`
    holds Scribe's history write, then loses the PostgreSQL commit by ending
-   its backend, then disconnects the caller during the commit. It fails if
-   an answer or row appears before the commit, or a retry changes the ID or
-   admission instant. `a_retry_the_next_day_keeps_the_accepted_execution`
+   its backend, then holds the answer after the commit, reads the committed
+   row from another connection and disconnects the caller. It fails if an
+   answer or row appears before the commit, the row is not committed while
+   its answer is held, a retry changes the ID, admission instant, authority
+   or selected input, or changed content does not conflict. `a_retry_the_next_day_keeps_the_accepted_execution`
    compares the whole row and authority across UTC midnight, then finishes
    with only the two remaining model calls.
-   `an_input_of_several_frames_waits_for_all_its_slots` fails if part of an
-   input is staged. `activation_and_refusal_read_only_their_group` pins the
+   `an_input_of_several_frames_waits_for_all_its_slots` fails if any frame of
+   the refused input is stored. `activation_and_refusal_read_only_their_group` pins the
    plans over 100,000 rows and
    `activating_a_generation_costs_one_statement_at_any_size` the count at 1
    and 50. `a_refused_target_settles_without_an_input` keeps refusals truthful.
@@ -92,7 +106,12 @@ Limits:
    refusal and `a_scheduled_occurrence_selects_its_input_once` the
    transaction. `a_late_history_selects_nothing_for_ended_reservations`
    races held histories against closure and a new head, with an open pull
-   request as control. `a_refused_reservation_invents_no_input_or_authority`
+   request as control.
+   `a_member_refused_before_its_acknowledgement_stays_refused` refuses one
+   member as impossible and one whose Verifier is withdrawn while Scribe holds
+   the acknowledgement. It fails if either selects an input, changes the
+   authority its reservation held, is claimed or dispatches after the release,
+   or its healthy sibling does not run. `a_refused_reservation_invents_no_input_or_authority`
    checks authority, history, results, attempts and dispatches.
    `an_ended_reservation_never_selects_a_late_input` covers a late input
    after refusal, closure and supersession in SQL.
@@ -107,6 +126,9 @@ Limits:
 
    **Evidence.** `concurrent_attempts_are_charged_for_what_they_read_first`
    runs eight producers over one shared and eight distinct files.
+   `a_source_two_steps_share_is_owed_once` gives two concurrent Agents one
+   source so large that charging it twice exceeds the byte maximum. It fails
+   if either Agent or the execution does not complete.
    `every_kind_of_block_runs_within_its_maximum` runs extraction, code,
    concurrent Agents and both checks; a block without a maximum never runs.
    `a_full_history_ends_without_starting_anything` fills exactly 32 MiB less
@@ -125,6 +147,12 @@ Limits:
    **Evidence.** `a_history_is_recovered_in_memory_its_losers_do_not_change`
    stores more than 32 MiB beside a 2 MiB selected chain and recovers it in a
    fixed 8 MiB ledger, which refuses any larger charge. It fails if the peak
-   grows by more than two frames over reading the chain alone, if a dropped
-   read or history keeps a byte, or if a refused read is not `Busy`.
-   `a_batch_of_wide_rows_is_cut_into_bounded_frames` bounds the wire frame.
+   grows by more than two frames over reading the chain alone, or if a refused
+   read is not `Busy`. It drops a read while its caller holds two frames and
+   fails unless exactly their bytes stay charged until each is dropped.
+   `a_batch_is_refused_by_its_length_before_it_is_decoded` fails if a batch is
+   decoded before its memory is charged.
+   `every_frame_of_several_rows_is_within_the_bound` measures whole encoded
+   frames of mixed batches, and
+   `a_cut_batch_stops_at_its_deadline_and_on_cancellation` fails if the rest
+   of a cut batch is sent after either.

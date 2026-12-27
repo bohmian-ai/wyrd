@@ -58,6 +58,8 @@ use wyrd_sql::{SqlError, WyrdPostgres};
 
 use super::cache::{Db, VerifierCardCache};
 use super::control::service::staging_full;
+#[cfg(any(test, feature = "test-support"))]
+use super::fault::Hold;
 use super::group_commit::CommitError;
 use super::runner::{HostedLease, LateRelease, VerifierRunner};
 use super::scheduler::InFlight;
@@ -279,6 +281,9 @@ pub struct SubmissionSink {
     /// The process Scribe outbox each committed batch's admission-time
     /// cancellations are recorded on.
     scribe: Arc<ScribeOutbox>,
+    /// Test-only hold of the next committed batch before anyone is answered.
+    #[cfg(any(test, feature = "test-support"))]
+    answers: Mutex<Option<Hold>>,
 }
 
 impl SubmissionSink {
@@ -297,6 +302,8 @@ impl SubmissionSink {
                 verifier_cards: Arc::default(),
                 accepted: Arc::new(Notify::new()),
                 scribe,
+                #[cfg(any(test, feature = "test-support"))]
+                answers: Mutex::default(),
             },
             SUBMISSION_WRITER_CONNECTIONS,
             OutboxLimits {
@@ -306,6 +313,31 @@ impl SubmissionSink {
                 bytes: usize::MAX,
             },
         )
+    }
+
+    /// Hold the next batch after its transaction commits and before any of its
+    /// callers is answered, until the returned [`Hold`] is released.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_next_answers(&self) -> Hold {
+        let hold = Hold::default();
+        *self
+            .answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold.clone());
+        hold
+    }
+
+    /// Wait at a [`Hold`] armed by [`Self::hold_next_answers`], disarming it.
+    #[cfg(any(test, feature = "test-support"))]
+    async fn wait_answers(&self) {
+        let armed = self
+            .answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hold) = armed {
+            hold.wait().await;
+        }
     }
 
     /// The signal notified after each commit that queued a new execution,
@@ -486,6 +518,8 @@ impl OutboxSink for SubmissionSink {
         .map_err(SqlError::Query)?;
         let occurred_at = chrono::Utc::now();
         conn.commit().await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.wait_answers().await;
         stage_cancelled(&self.scribe, tenant, cancelled, occurred_at);
         if outcomes
             .iter()

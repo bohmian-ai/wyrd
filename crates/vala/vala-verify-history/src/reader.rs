@@ -14,7 +14,8 @@ use wyrd_spec::verification::state::ExecutionState;
 
 use crate::chain::{FRAME_BYTES, frame_count};
 use crate::{
-    Admission, Chain, Extent, Footprint, Frame, HISTORY_FORMAT, Header, HistoryKey, Pointer, fact,
+    Admission, Chain, Extent, Footprint, Frame, HISTORY_FORMAT, Header, HeldFrame, HistoryKey,
+    Pointer, fact,
 };
 
 /// Why a selected history cannot be used. None of them permits an older
@@ -114,16 +115,23 @@ impl ChainReader {
     }
 
     /// Take `frame` when it belongs to the selected chain and drop it when it
-    /// does not. Its buffer is charged as long as it is here.
+    /// does not. Its buffer is charged as long as it is here, by `held` and by
+    /// this chain for what `held` lacks.
     ///
     /// # Errors
     /// Returns why the chain cannot be used.
-    fn push(&mut self, frame: Frame<'_>) -> Result<(), HistoryError> {
+    ///
+    /// # Panics
+    /// Panics when `held` is charged to another ledger than the chain.
+    fn push(&mut self, frame: Frame<'_>, held: ByteCharge) -> Result<(), HistoryError> {
         let allocated = match &frame.bytes {
             Cow::Borrowed(bytes) => bytes.len(),
             Cow::Owned(bytes) => bytes.capacity(),
         } as u64;
-        self.memory.try_grow(allocated)?;
+        self.memory
+            .try_grow(allocated.saturating_sub(held.bytes()))?;
+        let allocated = allocated.max(held.bytes());
+        self.memory.merge(held);
         let (header, frames) = (frame.header, frame.frames);
         if !self.retain(frame)? {
             self.memory.shrink(allocated);
@@ -417,16 +425,35 @@ impl HistoryReader {
         Ok(Self { chains, memory })
     }
 
-    /// Take the next `frame` of the read. A chain it makes unusable releases
-    /// what it held and leaves every other chain as it was.
+    /// Take the next `frame` of the read, which nothing charged yet. A chain
+    /// it makes unusable releases what it held and leaves every other chain as
+    /// it was.
     pub fn push(&mut self, frame: Frame<'_>) {
+        self.offer(frame, self.memory.sibling());
+    }
+
+    /// Take `held` as [`Self::push`] takes a frame, its charge passing to the
+    /// chain that keeps it.
+    ///
+    /// # Panics
+    /// Panics when it is charged to another ledger than this reader.
+    pub fn take(&mut self, held: HeldFrame) {
+        let HeldFrame { frame, memory } = held;
+        self.offer(frame, memory);
+    }
+
+    /// Offer `frame`, which `held` charges, to the chain of its execution.
+    ///
+    /// # Panics
+    /// Panics when `held` is charged to another ledger than this reader.
+    fn offer(&mut self, frame: Frame<'_>, held: ByteCharge) {
         let owner = self
             .chains
             .iter_mut()
             .find(|(key, _)| *key == frame.header.key);
         if let Some((_, slot)) = owner
             && let Ok(chain) = slot
-            && let Err(error) = chain.push(frame)
+            && let Err(error) = chain.push(frame, held)
         {
             *slot = Err(error);
         }

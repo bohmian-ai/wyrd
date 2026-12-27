@@ -140,6 +140,33 @@ pub struct Frame<'a> {
     pub bytes: Cow<'a, [u8]>,
 }
 
+/// A frame read from storage with the charge of its bytes, which its taker
+/// holds as long as the frame, whatever became of the read it came from.
+#[derive(Debug)]
+pub struct HeldFrame {
+    /// The frame. Declared first, so it is gone before its charge returns.
+    pub(crate) frame: Frame<'static>,
+    /// What its bytes occupy.
+    pub(crate) memory: ByteCharge,
+}
+
+impl HeldFrame {
+    /// `frame`, whose bytes `memory` was charged for before they were read.
+    #[must_use]
+    pub const fn new(frame: Frame<'static>, memory: ByteCharge) -> Self {
+        Self { frame, memory }
+    }
+}
+
+impl std::ops::Deref for HeldFrame {
+    type Target = Frame<'static>;
+
+    /// The frame, borrowed so that it cannot leave its charge behind.
+    fn deref(&self) -> &Self::Target {
+        &self.frame
+    }
+}
+
 impl Frame<'_> {
     /// The identity this frame is stored under: the same for every retry of
     /// its candidate, and different for any other candidate or part.

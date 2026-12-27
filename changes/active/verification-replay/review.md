@@ -38,7 +38,7 @@ verdicts remain open.
 
 - **Revision:** `8966645de..b6939046f` (branch `task/verification-replay/TASK-003`)
 - **Reviewer:** Codex `gpt-6.3-astra` (medium, read-only)
-- **Verdict:** **PASS** (after R1 `FIX_REQUIRED` at `34f708009`, R2 `FIX_REQUIRED` at `09b6cbdd3`, R3 `FIX_REQUIRED` at `131585da9`, and R4 verification at `b6939046f`)
+- **Verdict:** **PASS** (after R1 `FIX_REQUIRED` at `34f708009`, R2 `FIX_REQUIRED` at `09b6cbdd3`, R3 `FIX_REQUIRED` at `131585da9`, and R4 verification at `b6939046f`; merged in [PR #314](https://github.com/bohmian-ai/wyrd/pull/314) at `0a1da5de5`)
 - **Closed findings:**
   1. **F1 — Live memory & pre-copy reservation (`REQ-009`):** Recovered values, live state, restored graph copies, and terminal-decision copies charged at decoded footprint (`footprint.rs`) until drop/drain; `RunState::restore_admitted` reserves memory before copying decoded input (`Busy` on intermediate pressure with zero copies); charges return to baseline across recovery, cancellation, terminal delivery, and drain.
   2. **F2 — Per-attempt enforced effect bounds (`REQ-008`):** Attempts strictly bounded across session turns, turn size, results, publications, tool calls, and per-producer evidence (`EvidenceReader::consumed_by`), including post-compaction provider calls; concurrent proof confirms one attempt cannot borrow another's evidence allowance or exceed bounds.
@@ -46,3 +46,12 @@ verdicts remain open.
   4. **F4 — Plan admission feasibility (`REQ-002, REQ-008`):** Linear-pass admission counts unavoidable action/check starts, settlements, frozen fanout items, mandatory frame headers via `Extent::fact`, outcome-only evidence, and supplied item-field bindings matching evaluator semantics (`scope.rs`).
   5. **F5 — Static dispatch & hosted overhead (`REQ-001`):** Admission uses static generic dispatch with zero estimation on unlimited hosted/direct paths, and acquires history room before shared compute permits.
 - **Notes carried forward to `verification-storage`:** Hosted scopes still declare no effect maximum and use the `consumed_by` default; both must be wired before hosted incremental activation. No production host activates incremental replay in this change.
+
+## Integrated change review
+
+- **Revision:** `0a1da5de5` (`origin/main`, PRs #312 `a0674798c`, #313 `8966645de`, #314 `0a1da5de5`)
+- **Reviewer:** Codex `gpt-6.3-astra` (medium, read-only, `$wyrd-change-review`)
+- **Verdict:** **FIX_REQUIRED** (`REQ-001`–`REQ-007` PASS; 2 resource-accounting findings on `REQ-008` and `REQ-009`)
+- **Open findings:**
+  1. **F1 — Partial Agent budget erases unavoidable history costs (`REQ-008`):** `account/plan.rs:50–66` disables all Agent steps/checks when estimated invocations exceed the Agent budget, discarding both the permitted invocations (`min(needed, budget)`) and mandatory frozen fanout records. Preserve the unavoidable lower bound under partial Agent budgets (including frozen fanout) and cover over-budget Agent fanout at both fact and byte boundaries with zero staging/activation.
+  2. **F2 — Grouped recovery directory escapes memory accounting (`REQ-009`):** `vala-verify-history/src/reader.rs:378–408, 430–434` constructs the grouped `Vec<(HistoryKey, ChainReader)>` directory and grouped completion results without charging their directory allocations to the shared memory ledger. Account for grouped directory and result allocations across their lifetimes and add a pressure test varying execution count independently of frame volume (refusal, cancellation, and release).

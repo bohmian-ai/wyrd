@@ -56,10 +56,8 @@ acceptance remain open.
 
 ## TASK-005
 
-- **Candidate:** `a43f2b152` (base `c80412203`, `main` `3d29531e3`)
+- **Candidate:** `5fdf6b3e5` (repair of `a43f2b152`; base `c80412203`, `main` `3d29531e3`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 1)
-- **Open findings:**
-  - **F1 (REQ-013):** `groups/history.rs:73-97,185-190` restricts history scans to execution IDs discovered in published lifecycles, dropping visible supplied inputs whose refusal lifecycle is still unpublished. Discover eligible supplied inputs independently of lifecycle publication within the 1-Bifrost-statement budget, and test with the refusal lifecycle held unpublished through selection.
-  - **F2 (REQ-005, REQ-013):** `history.rs:143-150` + `scribe_outbox.rs:1887-1905` attach group activity to the final frame alone, scheduling activity even when an earlier frame of a multi-frame input was rejected. Couple activity to complete input acknowledgement and add a focused multi-frame test rejecting an earlier frame while accepting the last.
-  - **F3 (Acceptance 1–2):** Extend the interruption journey (`selected.rs:529-583`) to retry after a committed admission loses its response, and extend the ACK journey (`selected.rs:787-800`) to select a visible qualifying winner while its scheduling acknowledgement remains held.
+- **Verdict:** `PASS` (Round 2)
+- **Closed findings:** F1, F2, F3.
+- **Summary:** Cumulative group snapshot selection and `submit_history` activation under the existing scheduling lock (with pre-ACK/pre-commit/post-commit lost-response recovery, unpublished supplied input discovery within `0 PG / 1 Bifrost / 1 wave`, complete multi-frame input acknowledgement before group activity scheduling, visibility independent of scheduling ACK, repeated slots/cutoffs/result-ID ties, and atomic >5m `WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE` refusal) verified clean.

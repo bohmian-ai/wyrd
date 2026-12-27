@@ -65,11 +65,6 @@ Failures corrected during the work:
 
 Limits:
 
-- **Open: a scoped reader's Drift predecessors.** That statement still reads
-  every lifecycle file, and every history file its readers' filter cannot rule
-  out, to find at most 30 outputs. The mask hides the join key and the outputs
-  carry no binding. Rows and statement count are exact, but the read grows with
-  retention. An unscoped reader opens only the days needed.
 - A finish window has no admission bound, so its versions scan checks the
   statistics of every file, though it opens only the days needed.
 - Each read sorts the versions it holds by execution once, beside its page sort.
@@ -78,6 +73,31 @@ Limits:
 - Home and the Service starters stay caller SQL. After activation a reader
   needs the `results` grant that [sql-grants.md](../design/sql-grants.md)
   describes.
+
+### Repair of review round 1
+
+Tested tree: `d61d1579e`. It repairs F1 of [review.md](../review.md). F2
+awaits a maintainer decision, and nothing it concerns has changed.
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- bifrost-oracle 'test(/^oracle::verification::/)'` | 8 passed |
+| `mise run dev:journey -- server_verification 'test(pg_verify_search::published::discovery_opens_only_the_days_its_window_needs) \| test(pg_verify_search::published::discovery_costs_the_same_at_one_and_at_fifty)'` | 2 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+
+- **F1, cause.** The predecessors' join offers the identities it seeks to the
+  outputs' scans. For a scoped reader it offers them over the masked key, which
+  reads the subject columns too, so neither scan could take them.
+- **F1, repair.** The published source offers that filter over the stored
+  identity, only when it already drops every row the mask hides. The key and
+  the column then agree on every row it returns. The reader's row filter stays
+  above it, the statement is unchanged, and no other filter is rewritten.
+- **F1, proof.** `discovery_opens_only_the_days_its_window_needs` now reads the
+  predecessors as a reader of one Service and as a reader of two. Neither opens
+  a lifecycle or history file of the day long past, and both get the
+  administrator's six rows, each with its output. With the repair disabled, the
+  scoped read opens all six lifecycle files and all three history files, and the
+  test fails.
 
 ## Local verification for discovery
 
@@ -143,5 +163,5 @@ Keep cross-surface integration in 008.
    admission days, each window for an administrator and a scoped reader. An admission window is one scan opening exactly its days'
    files, with one grouping sort beside the page's. A finish window across
    midnight opens both days it needs and not one nine days earlier. Drift opens
-   no file of that day, except as listed under Limits. Home uses the same
+   no lifecycle or history file of that day, for either reader. Home uses the same
    finish-window statement. Browser traffic is left to 008.

@@ -29,12 +29,12 @@ acceptance remain open.
 
 ## TASK-002
 
-- **Candidate:** `f8186e578` (base `b0b62121a`, `main` `c16b21986`)
+- **Candidate:** `cf834b099` (repair of `f8186e578`; base `b0b62121a`, `main` `c16b21986`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Verdict:** `FIX_REQUIRED` (Round 2)
+- **Closed findings:** F1, F4.
 - **Open findings:**
-  - **F1 (REQ-006):** Reader reserves a fixed 2 MiB window that does not cover full IPC/decoded columns/framing before allocation, and `ScribeFrames` releases the last frame's charge on drop/next even while the caller still owns the frame. Reserve conservatively pre-allocation, tie returned-buffer charges to ownership/transfer, and prove charges stay live across cancellation until buffers actually drain.
-  - **F2 (REQ-001):** `bifrost-oracle/src/oracle/query_stream.rs` skips the absolute deadline check when emitting buffered split remainders (`next`). Enforce the deadline before emitting buffered remainders and test a real encoded multi-frame stream across deadline expiry and cancellation.
-  - **F3 (REQ-015):** `github_pull_requests.rs::stage_histories` awaits `resolve` per member in a loop (50 cold targets = 50 sequential queries). Reuse resolved reservation data or batch missing target resolution at its owner, and measure cold handoff at 1 and 50 distinct members (known lookup, expected results, waves).
-  - **F4 (REQ-005):** `pg_queued_admission.rs` aborts the caller before commit rather than after commit and before response delivery. Add a deterministic post-commit/pre-response barrier, observe revision zero independently, disconnect, and verify unchanged keyed retry and conflict.
-  - **F5 (REQ-005, REQ-006):** Add (a) held-ACK racing refusal of an existing PR reservation and (b) a capacity-sensitive concurrent producer test where duplicated attribution would exhaust capacity while first-consumer attribution fits.
+  - **B1 (REQ-001, F2):** `wire_batch.rs:67-112` excludes sparse-union and run-end children even though pinned Arrow slices/reconstructs them (`arrow-ipc/src/writer.rs:2705-2734`). Account for sliceable children, add regression test, and correct the execution record.
+  - **B2 (REQ-015, F3):** `verification_target.rs:190-195` uses `CROSS JOIN LATERAL wyrd.verification_target(...)`, executing the PL/pgSQL lookup per pair and hiding inner plans behind `Function Scan`. Resolve missing targets set-wise and expose actual Card index access in seeded EXPLAIN.
+  - **B3 (REQ-005, F5):** `pg_pull_request_reservations.rs:574-626` does not assert that the withdrawn member `m-review` actually received a late staged/acknowledged input after refusal. Add that assertion while keeping zero-selection, unchanged-authority, zero-dispatch, and healthy-sibling controls.
+  - **B4 (`AGENTS.md` rustdoc):** Add `///` rustdoc to `const SHARED` (`crates/vala/vala-verify/src/engine/tests/worker/limits.rs:162`) and `HeldFrame` `type Target` (`crates/vala/vala-verify-history/src/chain.rs:162`).

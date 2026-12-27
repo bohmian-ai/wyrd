@@ -194,6 +194,20 @@ and F6 of [review.md](../review.md).
 - **F6.** An execution's identity is charged from the stored row before it is
   copied.
 
+### Repair of review round 4
+
+Tested tree: the commit that adds this section. It repairs F10 of
+[review.md](../review.md) and changes only a test helper.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey -- server_verification 'test(selected_progress::reads::)'` | 3 passed |
+| `mise run fmt:check`, `mise exec -- git diff --check` | passed |
+
+- **F10.** Each measured detail read must again be answered as the warming read
+  was, in status and body. Only a refusal's `instance`, which names the
+  request, is left out of the comparison.
+
 ## Acceptance
 
 1. **REQ-001, REQ-004, REQ-015.** At the reservation boundary exhaust item

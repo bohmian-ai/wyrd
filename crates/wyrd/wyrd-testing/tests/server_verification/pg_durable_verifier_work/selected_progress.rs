@@ -53,9 +53,6 @@ const GATE: i64 = 7_120_113;
 /// How soon a wake must resume work, well inside the one-minute recheck a
 /// lost wake would wait for.
 const PROMPT: Duration = Duration::from_secs(20);
-/// An execution deadline that bounds a park well inside the recheck, yet
-/// leaves `review` time to run.
-const TIGHT: Duration = Duration::from_secs(15);
 
 /// What `review` spends of its tool budget.
 const REVIEWED: [(&str, u32, u32); 1] = [("review", 1, 1)];
@@ -293,24 +290,16 @@ impl Site {
         }
     }
 
-    /// Start a worker process whose executions have ample time.
+    /// Start a worker process. Every one gives an execution the same five
+    /// minutes from its creation.
     ///
     /// # Panics
     /// Panics when the runtime does not compose.
     fn worker(&self) -> Worker {
-        self.worker_within(Duration::from_mins(5))
-    }
-
-    /// As [`Self::worker`], giving each execution `execution_timeout` from
-    /// its creation.
-    ///
-    /// # Panics
-    /// Panics when the runtime does not compose.
-    fn worker_within(&self, execution_timeout: Duration) -> Worker {
         let (fault, crash) = (PublicationFault::default(), CapabilityCrash::default());
         let runtime = VerificationRuntime::builder(self.server.state().verification_state())
             .limits(RuntimeLimits {
-                execution_timeout,
+                execution_timeout: Duration::from_mins(5),
                 ..Harness::limits()
             })
             .publication_fault(fault.clone())

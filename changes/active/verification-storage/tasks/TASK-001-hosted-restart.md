@@ -72,7 +72,16 @@ store fails it.
 | `WYRD_TEST_PACKAGES="wyrd-runtime wyrd-dev-fixtures" mise run test:shared` | 75 passed |
 | `fmt:check`, `lints`, `check:deps`, `check:tenant-isolation`, `lint:bifrost:file-lines`, `check:workspace-hack`, `git diff --check` | clean |
 
-Two failures were corrected during the repair. Three journeys first failed
+The round-2 repair of `f7265f106` changes only tests and this record. It
+reran what it affects; the other results above are from `f7265f106`.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey -- server_verification 'test(selected_progress)'` | 8 passed; the recheck journey took 66 seconds |
+| `WYRD_TEST_PACKAGES="wyrd-sql" mise run test:wyrd` | 331 passed |
+| `fmt:check`, `lints`, `lint:bifrost:file-lines`, `git diff --check` | clean |
+
+Two failures were corrected during the round-1 repair. Three journeys first failed
 because their expected spend omitted the zero-cost `signoff` and `approved`
 records; the recorded spend was right. The claim plan test first bounded each
 index read at 21 rows; the incremental tie-break reads groups of 32, so it
@@ -93,8 +102,6 @@ Limits:
 - Only Agent actions have an effect maximum. 002 adds the others.
 - An approval that commits while its execution's park commits is found by
   the existing recheck within a minute, not by the wake.
-- The recheck journey bounds that wait by a 15 second execution deadline
-  on the first worker. The one-minute constant itself is not waited out.
 
 ## Acceptance
 
@@ -183,8 +190,10 @@ Limits:
    does not move. `selected_work_survives_a_racing_approval_and_takeover`
    covers the other order, selection before park, coalescing (at most three
    revisions) and a park fenced by a replaced lease. The approval given while
-   the park commits is found by the scheduler's own recheck, no earlier than
-   the row falls due, with no change to the row by the test. `stale_advances_lose_alone_and_a_takeover_inherits_the_selection`
+   the park commits is found by the scheduler's own one-minute recheck, waited
+   out in full. Both workers give the execution the same five minutes, the
+   row is unchanged until a second before it falls due, and the test never
+   writes to it. `stale_advances_lose_alone_and_a_takeover_inherits_the_selection`
    pins token, expiry, revision and digest in SQL. Vala's
    `a_takeover_inherits_or_fences_the_advance` and
    `a_held_batch_coalesces_and_never_repeats_old_facts` cover both orders in

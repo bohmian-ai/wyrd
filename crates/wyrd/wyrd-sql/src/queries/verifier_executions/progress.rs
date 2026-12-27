@@ -518,9 +518,15 @@ mod pg_tests {
     /// more than its candidates.
     #[tokio::test]
     async fn a_claim_reads_only_its_candidates() {
+        /// Executions one claim may take.
         const LIMIT: i64 = 20;
-        // Each index gives the time order; an incremental sort breaks ties by
-        // execution and takes the index's rows in groups of 32.
+        /// Most rows one index read or sort may handle: the claim's limit and
+        /// the 33 an incremental sort may read ahead to break ties by
+        /// execution, one group of 32 and the row that ends it.
+        ///
+        /// This holds for the seeded rows, whose times are distinct. Rows
+        /// sharing one time form one group, which is sorted whole however
+        /// large it is.
         const READ: f64 = 20.0 + 33.0;
         let fixture = PgFixture::start_selecting_progress()
             .await

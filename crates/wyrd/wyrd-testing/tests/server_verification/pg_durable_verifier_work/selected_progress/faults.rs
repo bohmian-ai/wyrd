@@ -11,7 +11,7 @@ use wyrd_testing::logs::LogCapture;
 use wyrd_testing::server_journeys::github_pr::expire_receipts;
 
 use super::{
-    HISTORY, PROMPT, QueueRow, RELEASED, REVIEWED, Site, TIGHT, WAIT, agent_turn, spent, successor,
+    HISTORY, PROMPT, QueueRow, RELEASED, REVIEWED, Site, WAIT, agent_turn, spent, successor,
 };
 
 /// An unacknowledged revision selects nothing and shows nobody an approval
@@ -86,10 +86,9 @@ async fn a_late_acknowledgement_loses_to_the_claim_that_took_over() {
 
 /// Everything done while one acknowledgement is outstanding is selected in
 /// the next revisions, before the claim parks. An approval given while that
-/// park commits wakes nobody and is found by the bounded recheck alone, here
-/// bounded by the little time its first worker allows, by a worker that
-/// replaced that one. Once another claim has replaced the lease the park
-/// changes nothing.
+/// park commits wakes nobody: a worker that replaced the first finds it by
+/// the one-minute recheck alone, within the deadline the execution already
+/// had. Once another claim has replaced the lease the park changes nothing.
 ///
 /// # Panics
 /// Panics when progress is not selected before the park, the approval is
@@ -98,7 +97,7 @@ async fn a_late_acknowledgement_loses_to_the_claim_that_took_over() {
 async fn selected_work_survives_a_racing_approval_and_takeover() {
     let site = Site::start(agent_turn).await;
     let gate = site.hold().await;
-    let first = site.worker_within(TIGHT);
+    let first = site.worker();
     let hold = first.fault.hold_next(HISTORY);
     let execution = site.submit().await;
     tokio::time::timeout(WAIT, hold.arrived())
@@ -125,19 +124,27 @@ async fn selected_work_survives_a_racing_approval_and_takeover() {
     let receipt = site.approve(execution).await;
     gate.rollback().await.expect("the gate opens");
     let parked = site.parked(execution, 0).await;
-    first.stop().await;
     let due = parked.next_attempt_at.expect("a parked row falls due");
+    let recheck = due - Utc::now();
     assert!(
-        due > Utc::now(),
-        "the park found no decision and waits: {parked:?}"
+        recheck > TimeDelta::seconds(30) && recheck <= TimeDelta::seconds(61),
+        "the park found no decision and rechecks in a minute: {parked:?}"
     );
-    assert!(
-        due <= parked.created_at + TIGHT + TimeDelta::seconds(1),
-        "and rechecks no later than its deadline: {parked:?}"
-    );
+    first.stop().await;
     let second = site.worker();
+    let idle = due - TimeDelta::seconds(1) - Utc::now();
+    tokio::time::sleep(idle.to_std().expect("the recheck is ahead")).await;
+    assert_eq!(
+        site.row(execution).await,
+        parked,
+        "nothing wakes the execution before its recheck"
+    );
     let resumed = site.until(execution, |row| row.status == "completed").await;
     assert!(Utc::now() >= due, "nothing but the recheck woke it");
+    assert_eq!(
+        resumed.created_at, parked.created_at,
+        "the deadline is kept"
+    );
     assert_eq!(resumed.attempts, 1, "the park gave its attempt back");
     let finished = site.folded(execution, resumed.selected()).await;
     assert_eq!(spent(&finished), RELEASED);

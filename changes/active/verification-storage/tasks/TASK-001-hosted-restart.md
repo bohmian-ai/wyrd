@@ -41,7 +41,9 @@ overlapping queue and scheduler edits in 002/003/005, PR edits in 002/006,
 outbox edits in 003/004 and shared fixtures. These and shared Cargo or Postgres lifecycles
 are scheduling conflicts, not extra dependencies.
 
-For every task use [approved revision 1](../spec.md) and [verification scope](../../../../TESTING.md#which-lane-do-i-run).
+Use the approved [spec](../spec.md) revision pinned by each task and
+follow [verification scope](../../../../TESTING.md#which-lane-do-i-run).
+Keep earlier evidence tied to the revision it tested.
 Record tested revision, command, observed result and limits in the numbered
 entries. Before 008 use the smallest owner tests and real-dependency checks
 that catch each failure. Only 001 needs the complete restart trigger here.

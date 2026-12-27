@@ -1,7 +1,7 @@
 ---
 id: SPEC-verification-engine
 revision: 7
-status: approved
+status: superseded
 ---
 
 # Run and recover verification independently of the server
@@ -171,14 +171,10 @@ must surface as integrity failures. Never infer the winner from arrival time.
 |---|---|---|
 | VE-15 | Preserve HTTP execution, enqueue, status, binding, details, invocation, publication, input, approval, cancellation, feedback and evidence contracts. Retain existing CLI, MCP, Rust, Python and TypeScript journeys, wait behavior, report and Operator projections. No new wire shape or tool. | Through each shipped surface against a real server exercise its supported positive and negative paths. Verify compact result versus detail, missing detail while pending, cancellation, wait timeout, latest admitted binding and independent dispatch status. Follow the [surface inventory](../../../architecture/wyrd-design.md#L2470-L2600). |
 | VE-16 | Dedicated live reads use the queue pair and fixed tenant-scoped SYSTEM statements. Check current parent and sensitive-content permissions. After retirement use the published terminal anchor. Require the exact private File association. | Read while a sibling is visible, while publication lags and after queue and Card deletion. A surviving grant on the proven retained parent permits the same selected values after deletion. Deny another tenant, revoked access, unprovable parents and a same-digest substitute File. |
-| VE-17 | Public SQL uses separate authorized input, event, output and summary projections. Enforce each grant independently. Apply [managed-row visibility](../../../architecture/bifrost-design.md#L2660-L2684) before expressions, joins, counts and paging on every tier. No arbitrary SYSTEM queries or raw candidate access. | With disjoint grants, read direct input and outcome on delivery, queued input after published activation, queued progress only after terminal selection, and output only for the result-bearing winner. A summary grant reveals no private data. An output grant does not require raw intermediate access. Check peer and local results agree. |
+| VE-17 | Public SQL independently authorizes input, progress, output and summary. Enforce each grant independently. Apply [managed-row visibility](../../../architecture/bifrost-design.md#L2660-L2684) before expressions, joins, counts and paging on every tier. No arbitrary SYSTEM queries or raw candidate access. | With disjoint grants, read direct input and outcome on delivery, queued input after published activation, queued progress only after terminal selection, and output only for the result-bearing winner. A summary grant reveals no private data. An output grant does not require raw intermediate access. Check peer and local results agree. |
 | VE-18 | Preserve cumulative group input eligibility including staged inputs later refused. Supplied input ACK and direct or winning queued summary ACK schedule activity. Use actual first ingest before the exclusive due-time cutoff and result ID as tie-breaker. Preserve the existing single selection under the scheduling lock. | A first summary ingest at or after cutoff excludes the result. Earlier ingest visible at selection qualifies even if the scheduling ACK arrives later. An invisible earlier ingest can join the next cumulative selection. ACK schedules activity and never backdates or proves visibility. Replayed summaries count once. Incomplete selected detail keeps work pending and retains the five-minute refusal rule. No activity from private candidates. |
 | VE-19 | Preserve GitHub delivery as independent private history outside the graph chain. Distinguish normal and cancelled outcomes at the same revision and digest. Use reservation identity for cancellation without input. Keep original report references and safe outcome metadata. | Recheck access and PR generation. Restart with a missing outcome and redeliver. Re-parking cannot replace a recorded outcome. Cancellation can still deliver its distinct update. Neither changes selected progress. |
 
-Expose four independently authorized logical SQL sources. `execution_inputs`
-returns the permitted input, `execution_events` authorized progress and
-delivery facts, `execution_outputs` assembled detail and `results` the
-narrow result projection. Document these sources and grants together.
 An output-only reader needs no raw progress grant. The two physical tables
 confer no combined access. Evidence and approval grants remain independent.
 

@@ -1,6 +1,6 @@
 ---
 id: SPEC-verification-storage
-revision: 1
+revision: 2
 status: approved
 ---
 
@@ -183,17 +183,25 @@ unprovable parents. Retain proven parent access after Card deletion under
 surviving grants. Preserve nonblocking audit and independent evidence and
 approval permissions.
 
-Document and test four independent SQL grants. Direct records follow
-delivery. Queued `execution_inputs` requires published activation,
-`execution_events` exposes queued progress only after validated published
-terminal selection, `execution_outputs` requires winning detail and
-`results` exposes only the narrow result projection. Output access needs
-no raw event grant. Never expose private candidates or arbitrary SYSTEM SQL.
+Expose only `bifrost.verification.executions` and
+`bifrost.verification.execution_history` for execution SQL. Remove all
+superseded execution names at activation. Oracle enforces independent
+summary, input, progress and output rights under current parent authority.
+A history reader sees only granted kinds, even when counting every row.
+Direct input and outcome follow delivery independently of the summary.
+Queued input requires published activation, progress a validated terminal
+selection and output a winning result. Output access confers no progress
+access. Never expose private candidates or arbitrary SYSTEM SQL.
 Exercise disjoint grants, another tenant and revoked access before and
 after publication. Verify [source filtering](../../../architecture/bifrost-design.md#L2660-L2684)
 before expressions, joins, counts and paging on local and peer paths.
 
-**REQ-012 — Existing journeys.** Preserve [shipped surfaces](../../../architecture/wyrd-design.md#L2470-L2600)
+**REQ-012 — Existing journeys.** Verify and Open in Query use the same
+caller-authorized selection and binds over the latest published execution
+per activated ID. Apply status filters after version selection. Only the
+page adds continuation and lookahead. Verify and Query must agree on
+running work before progress is visible. Count judgments only for rows
+with a result ID. Preserve [shipped surfaces](../../../architecture/wyrd-design.md#L2470-L2600)
 without new tools or wire changes. Exercise affected HTTP, CLI, MCP, Rust,
 Python and TypeScript journeys through the real server and repository
 PostgreSQL, including refusal and denied access. Check compact versus

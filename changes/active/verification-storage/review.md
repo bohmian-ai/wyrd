@@ -1,9 +1,26 @@
 # Verification storage review
 
-## Task readiness
+## Revision 2 task readiness
+
+**READY** for [TASK-007 F2](tasks/TASK-007-discovery.md#revision-for-f2--two-execution-sources-and-one-discovery-query)
+and [TASK-008](tasks/TASK-008-activate-storage.md). Independent read-only
+`wyrd-task-review` found no open planning blockers. Reviewed draft spec
+`705773b0e`, delivery task blobs `619946b6d` and `8fe1a3657` at
+`3cb740f31`, cross-checked against `main` at `024900da9` with 007
+blob `b605ab2d6`. The delivery copy preserves its execution record.
+
+Clarified task revision pins, reuse of stream revocation evidence and
+saved-query guidance. The reviewer reconfirmed READY on delivery blobs
+`632c0bbe6` (001), `9561a7c6a` (007) and `bb7fafbfa` (008), with
+no open findings. 007 owns isolated proof. 008 owns activation,
+peer execution, Chromium and shipped journeys. The maintainer approved
+[revision 2](spec.md#readers-and-downstream-work) for 007 and 008.
+F2 remains open for implementation and independent repair review.
+
+## Revision 1 task readiness
 
 **READY** for the [eight proposed tasks](tasks/TASK-001-hosted-restart.md#delivery-order-and-shared-evidence)
-under [approved revision 1](spec.md). Independent read-only review against
+under the then-approved revision 1. Independent read-only review against
 `main` at `efd727694` found no open readiness blockers. Reviewed task
 blob prefixes in order were `b7ba9fea6`, `98b9e31ae`, `48c15c170`,
 `e4c4a18e8`, `d043f8ee7`, `ff64cf490`, `3f5bdf668`, `6c3a354f9`.
@@ -79,4 +96,4 @@ acceptance remain open.
 - **Verdict:** `FIX_REQUIRED` (Round 1)
 - **Open findings:**
   - **F1 (REQ-015):** Scoped Drift predecessors (`sql.rs:645-674`, `sources.rs:789-811`) fail to propagate the 30 selected predecessor `execution_id`s past the scoped reader's masked join key, scanning every published lifecycle/history file in the tenant; `published.rs:697-716` omits the scoped predecessor pruning check. Preserve authorization, propagate the selected predecessor identities into the output read within the same statement, and add the scoped predecessor case to `discovery_opens_only_the_days_its_window_needs`.
-  - **F2 (REQ-012 — awaiting maintainer decision):** `sql.rs:285-305` executes the private lifecycle CTE (seeing `status = 'running'`) while returning the public-table CTE in `executed_sql` (where `REQ-011` withholds non-terminal queued events, so `running` reads as `pending` or disappears under `status = 'running'`). Awaiting maintainer choice between preserving public-SQL Open-in-Query semantics, returning `executed_sql: None`, or revising `REQ-011`.
+  - **F2 (REQ-011–012 — repair required):** `sql.rs:285-305` executes the private lifecycle CTE (seeing `status = 'running'`) while returning the public-table CTE in `executed_sql` (where `REQ-011` withholds non-terminal queued events, so `running` reads as `pending` or disappears under `status = 'running'`). Approved revision 2 requires one caller-authorized selection and binds for Verify and Open in Query. See [TASK-007 F2](tasks/TASK-007-discovery.md#revision-for-f2--two-execution-sources-and-one-discovery-query).

@@ -1,41 +1,27 @@
 # Verification SQL grants
 
-Reference text prepared for publication when this storage is activated.
-Ordinary servers still answer these tables from their current records, so
-no published page says this yet.
+At activation, [Oracle](../../../../architecture/bifrost-design.md#L2648-L2684)
+checks source authority and current `executions:read` on each trusted
+parent before expressions, joins, counts or pages, locally and on peers.
+An uncovered source refuses the query. An unprovable or unauthorized
+parent contributes no rows. No caller can address raw storage.
 
-A reader of `bifrost.verification` needs two permissions: `bifrost_query:read`
-at the table, and `executions:read` at the parent Card of each row it is to
-see. A table grant covers that table alone. Rows of other parents are removed
-before any expression, join, count or page.
+| Execution SQL under `bifrost.verification` | Logical permission (`TableUid`) | Direct visibility | Queued visibility |
+|---|---|---|---|
+| `executions` | Summary | Published summary | Latest published lifecycle after activation |
+| `execution_history` | Input | Delivered input | Exact input after published activation |
+| `execution_history` | Progress | Delivered progress | Validated selected progress after terminal publication |
+| `execution_history` | Output | Delivered outcome | Validated detail of a published winner |
 
-| Table | Shows | A direct execution appears | A queued execution appears |
-| --- | --- | --- | --- |
-| `execution_inputs` | the admitted inputs | once delivered | once its activated admission is published |
-| `execution_events` | recorded progress, without the outcome's detail or where a published File is stored | once delivered | once its end is published and the selected history is validated |
-| `execution_outputs` | the winning outcome's detail | once delivered | once a winning end is published and its detail is validated |
-| `results` | identity, verdict and times of the result | once delivered | once a winning end is published |
+Each permission has a stable tenant-scoped catalog identity independent
+of physical storage. Oracle applies existing `bifrost_query:read` scopes
+to those identities. Summary access alone permits no history. At least
+one history permission is required to query history. The caller sees only
+permitted kinds, even with `SELECT *` or `COUNT(*)`. A predicate grants
+nothing. See [selection and access](notes.md#selection-and-access).
+Output access requires no progress permission. A winning summary can
+precede detail. Cancellation carries no verdict. Conflicting terminal
+identities fail closed. Use dedicated reads for live progress.
 
-- Reading `execution_outputs` needs no grant on `execution_events`.
-- An execution that ended without a winner has no row in `execution_outputs`
-  or `results`. It has inputs and progress only if its input was activated
-  and published. One refused or cancelled before that has no row anywhere.
-- A winner whose detail is not readable still has its `results` row and no
-  `execution_outputs` row.
-- Two different published ends of one execution show nothing of it.
-- `execution_history` and `executions` are private. Naming either is refused,
-  whatever the caller holds.
-- `evidence` and `approvals` are tables of their own. Each needs its own table
-  grant, and `executions:read` at the parent of each row, like the four above.
-  A query that joins one to another table needs both grants.
-- Deciding an approval needs `verifier:approve`, which no table grant gives.
-- Live progress is not in SQL. Read the execution itself, which needs
-  `executions:read` on its parent and no table grant.
-
-## Errors
-
-| Condition | Result |
-| --- | --- |
-| No `bifrost_query:read` at a named table | the query is refused before it runs |
-| No `executions:read` at a row's parent | the row is absent, uncounted and not reported |
-| A private table is named | the query is refused before it runs |
+Evidence and approvals each require their own table and parent grants.
+Only `verifier:approve` authorizes a decision.

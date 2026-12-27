@@ -71,19 +71,6 @@ authority. Reuse these existing journeys.
 
 ## 2. Query authorized logical sources · VE-11, 14, 16, 17, 20, 25
 
-Provision four logical names under `bifrost.verification` with distinct
-stable `TableUid` values and independent grants. In
-`bifrost-storage/src/catalog/bifrost_catalog.rs` separate registration
-from physical creation under the existing lock. Retain logical metadata
-in the cached catalog, outside Iceberg creation, append and maintenance.
-
-| Granted logical source | Visible data under current parent authority |
-|---|---|
-| `execution_inputs` | Delivered direct input or exact root identified by published activation |
-| `execution_events` | Authorized lifecycle and delivery facts, queued progress only from validated terminal selection |
-| `execution_outputs` | Delivered direct outcome or assembled winning queued detail, without a separate event grant |
-| `results` | Narrow winning result projection only |
-
 Keep approval and evidence grants independent. Bind logical permissions,
 caller, tenant, parent, projection and pinned cut in
 `bifrost-oracle/src/oracle/{planner,codec,exec/provider,profile}.rs`.
@@ -114,15 +101,15 @@ Use disjoint grants and an unauthorized first row in the existing Oracle
 fixture (`tests/part2.rs`, `verify_discovery_nested.sql`). Missing grants
 fail before dispatch. Parent filtering must precede a failing expression
 on hidden data and yield the same IDs, counts and pages locally and at
-peers. Raw names stay inaccessible. Reopen an output-only profile in
+peers. Raw records stay inaccessible. Reopen an output-only profile in
 `testing/tests/bifrost/oracle/profile.rs`. Revoke source and parent
 separately to prove both checks. Share this visibility case across tiers.
 
 ### Preserve the live investigation queries
 
 Change `ExecutionSelection` in `wyrd-server-analytics/src/query/executions.rs`
-once for all four modes. Use the authorized current lifecycle projection
-and winning `results` row for each execution. Remove the checkpoint JSON
+once for all four modes. Use the latest authorized lifecycle and its
+winning summary for each execution. Remove the checkpoint JSON
 join and timestamp-based status choice. Keep unfinished inputs with null
 verdict, optional PR associations and caller grants. No per-ID follow-up,
 raw history read or direct queue lookup in analytical SQL.
@@ -208,7 +195,7 @@ Keep the existing PR membership and pagination coverage at its owner.
 
 After the last consumer moves remove the four obsolete physical
 registrations from storage, Gate, Scribe, capture and Oracle. Remove the snapshot decoder.
-Keep four logical grants and specialist owners. Verify the final inventory
+Keep independent permissions and specialist owners. Verify the final inventory
 with B1. Reuse consumer evidence where removal did not change the path.
 Give 007 the published anchor, group references and delivery receipts.
 

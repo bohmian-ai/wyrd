@@ -3,8 +3,8 @@ id: TASK-007
 kind: implementation
 status: review
 spec: SPEC-verification-storage
-spec_revision: 1
-requirements: [REQ-001, REQ-003, REQ-010, REQ-012, REQ-015]
+spec_revision: 2
+requirements: [REQ-001, REQ-003, REQ-010, REQ-011, REQ-012, REQ-015]
 depends_on: [TASK-004]
 ---
 
@@ -13,6 +13,69 @@ depends_on: [TASK-004]
 Use 004's authorized records in wyrd-server-analytics query/executions
 and the binding and Drift readers under the [consumer design](../design/notes.md#activation-and-acceptance).
 Use [focused checks](TASK-001-hosted-restart.md#delivery-order-and-shared-evidence).
+
+## Revision for F2 — two execution sources and one discovery query
+
+Implement [approved revision 2](../spec.md#readers-and-downstream-work)
+under the [finalized design](../design/notes.md#public-sql). Preserve
+revision 1 evidence at its tested revision. Keep F2 open until independent
+review verifies the repair. Finish 007 before starting 008.
+
+At `3cb740f31`, Verify reads lifecycle versions through a discovery
+exception. `VerifySql::page` separately builds `executed_sql` from records
+that withhold queued progress until terminal selection. The editor cannot
+distinguish pending from running. Fix the shared source and caller access
+first. A second SQL builder, early progress disclosure or a hidden Open in
+Query action would leave the mismatch in place.
+
+### Shared source and caller access
+
+Extend 004's catalog and Oracle readers in the isolated storage composition.
+Use the [settled mapping](../design/sql-grants.md) and existing permission
+checker. Expose only `bifrost.verification.executions` and
+`bifrost.verification.execution_history` for execution SQL. Register stable
+tenant-scoped logical `TableUid` identities for summary, input, progress and
+output independently of physical creation. They add no SQL names or stores.
+Preserve approval, evidence and destination delivery ownership.
+
+Resolve effective grants in the pinned catalog before planning or source IO.
+Summary grants cover the latest activated lifecycle, including unfinished
+and unsuccessful work. History returns only granted input, progress and
+output kinds with their typed detail. Refuse any uncovered source. Apply
+tenant, trusted-parent and sensitive controls before caller operations.
+Carry the contributing identities and visibility boundary through plans,
+peer validation, caching and paging. In Oracle's `profile/document.rs`,
+record contributing rights so reopening a profile checks them again. Never widen roles,
+expose raw records or run caller SQL as SYSTEM.
+
+Reuse selected-record assembly, lifecycle ordering and
+[visibility rules](../design/notes.md#selection-and-access). A permitted
+output may require internal assembly but confers no progress access.
+Keep dedicated live reads and both physical storage contracts intact.
+
+### Migrate consumers and remove superseded work
+
+In wyrd-server-analytics `ExecutionSelection` and wyrd-server-verification
+`control/sql.rs` and `control/search.rs`, build one authorized lifecycle
+selection and typed binds for Verify and Open in Query. Preserve filters,
+PR joins, grouping, ordering and requested limit. Only the page adds
+continuation and lookahead. Use the same source for summaries and facets.
+Remove discovery-only authority, special cache handling and independent
+status reconstruction from the new path. Reauthorize edited SQL normally.
+
+Move Home, Service starters, Drift and other execution SQL consumers in
+the new path to these sources. Filter `result_id IS NOT NULL` before
+judgment joins, counts, ordering or limits. Keep admission and finish
+windows distinct. Preserve F1's scoped predecessor pruning. Leave private
+group and GitHub selection with their existing owners.
+
+Remove obsolete registrations, providers, schemas, query builders, grants
+and fixtures from the isolated path. Update affected query producers and
+their focused assertions together. Inventory remaining serving-only uses
+by owner in the execution record. Keep only what the ordinary installation
+still needs until 008. No compatibility views, aliases, extra writes or
+production switch. 008 owns atomic removal of that serving path, rollout
+to shipped surfaces and documentation, and integrated proof.
 
 ## Execution record
 
@@ -39,12 +102,11 @@ What was built:
 
 - **Discovery source.** On a store that publishes lifecycles, a statement Wyrd
   wrote may name `executions`. Oracle answers it with the current version of
-  each execution, judged by the same rules as the four public sources and under
-  the reader's row filter. A caller's SQL still may not name it.
+  each execution, under the reader's row filter. That build still
+  restricted discovery to server-authored statements.
 - **Verify and Drift.** The shared selection reads that source, so membership,
   order and verdict come from one scan. Ordinary stores keep their statements.
-- **Home.** The outcomes starter reads `results` by finish time alone, which
-  holds only winners.
+- **Home.** The outcomes starter selected winners by finish time.
 - **Finish windows.** Oracle first finds the executions with a matching version,
   then reads every version of those. The join skips files of other days.
 - **Binding.** `last_execution_id` needed no change: PostgreSQL keeps settled
@@ -70,9 +132,7 @@ Limits:
 - Each read sorts the versions it holds by execution once, beside its page sort.
 - Discovery statements bypass the logical plan cache, which would rebind
   `executions` to the raw table.
-- Home and the Service starters stay caller SQL. After activation a reader
-  needs the `results` grant that [sql-grants.md](../design/sql-grants.md)
-  describes.
+- Home and the Service starters stay caller SQL.
 
 ### Repair of review round 1
 
@@ -165,3 +225,34 @@ Keep cross-surface integration in 008.
    midnight opens both days it needs and not one nine days earlier. Drift opens
    no lifecycle or history file of that day, for either reader. Home uses the same
    finish-window statement. Browser traffic is left to 008.
+
+3. **F2 · REQ-010–012, REQ-015.** Extend the isolated `pg_verify_search`
+   case. On fixed data execute the returned SQL and binds as the same
+   scoped caller. Check ordered IDs, status and result fields against
+   known rows for running work with no visible progress, waiting work
+   and a PR join. Check the first page and export against the same rows.
+   On continuation, expect the next slice in Verify and the unchanged
+   base query, binds and first slice in Query. Reuse summary and facet
+   assertions. Publish completion then a late older running version.
+   Both running queries must drop that ID. Count the judgment once. Exclude
+   cancellation from judgments and unactivated work from discovery.
+   Reuse items 1–2 for unchanged costs. A summary history scan, extra
+   request or discovery privilege fails.
+4. **F2 · REQ-003, REQ-011.** Adapt Oracle's existing selection, grant
+   and hidden-row cases in `oracle/verification/sources/tests.rs`. Check
+   exactly two execution names and stable independent rights across
+   catalog reopen. Verify direct input and outcome before summary, queued
+   input after activation, validated terminal progress and winning output
+   only. An output-only caller must count only outputs even without a
+   predicate. A summary-only caller cannot read history. Check that
+   editing the SQL cannot recover denied kinds or raw fields. Deny
+   a missing joined grant and revoked access on plan or profile reuse.
+   Check that revoked rights cannot return more pages or stream batches.
+   Reuse 004's visibility probes and the existing stream revocation test
+   in analytics `query/service.rs` for unchanged behavior. Exercise only
+   changed permission bindings locally. Leave real peer execution to 008.
+5. **F2 · REQ-003, REQ-012.** Inspect the isolated catalog and consumer
+   inventory. Fail on an obsolete execution SQL name, fallback, duplicate
+   writer or bypass in the new path. Reuse focused consumer assertions
+   for winner selection and F1 pruning wherever still valid. Record only
+   activation-dependent removals for 008. No open F2 work passes to 008.

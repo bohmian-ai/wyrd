@@ -67,8 +67,8 @@ What was built:
   is authorized. Without one the same statement waits, open, while the queue
   row is read and authorized. The pair it selects is then folded from the
   rest of that statement.
-- **SQL.** The four registered sources are derived from the private tables
-  below the reader's row filter. Only SYSTEM may name a private table.
+- **SQL.** Oracle applies managed visibility before caller operations.
+  Raw records remain private.
 - **Grant reference.** [sql-grants.md](../design/sql-grants.md) is prepared
   text. 008 publishes it, because ordinary servers do not behave so yet.
 
@@ -92,8 +92,8 @@ Limits:
   incomplete selected history, and the caller asks again.
 - A lane is ordered, so a stalled lifecycle batch delays the later history of
   executions in its lane. 003 chose the shared lane.
-- When a direct outcome's frames are lost but its summary is not, `results`
-  has its row, `execution_outputs` has none, and details are unavailable.
+- When a direct outcome's frames are lost but its summary is not, the summary
+  remains visible, output detail is absent, and details are unavailable.
 - Publications are served from their exact stored object. Declared File
   inputs name only a digest and size, and still resolve by those within the
   tenant.
@@ -121,7 +121,7 @@ Tested tree: the commit that adds this section. It repairs F1 to F8 of
 The evidence publication, GitHub and ordinary route cases cover callers of the
 record reader and review selection, whose signatures changed.
 
-- **F1.** `execution_events` shows a publication's public fields. The stored
+- **F1.** Authorized progress shows a publication's public fields. The stored
   object descriptors never leave the history.
 - **F2.** Where the private tables answer, every named verification table,
   `evidence` and `approvals` included, needs its own grant. Ordinary servers
@@ -168,7 +168,7 @@ Tested tree: the commit that adds this section. It repairs F5, F6 and F9 of
 - **F6.** The current version is found by sorting the group in place, with no
   second map and no copy. A version's text and the group's growing directory
   are charged to the query's pool before they are allocated.
-- **F9.** `execution_events` has rows only for an ended execution whose
+- **F9.** Queued progress is visible only for an ended execution whose
   selected history was validated. One refused or cancelled before activation
   has no row in any source; the dedicated read still reports how it ended.
 
@@ -295,8 +295,8 @@ Tested tree: the commit that adds this section. It finishes F10 of
    expressions that fail on hidden rows, and fails if a join, count or page
    sees one. `each_source_needs_its_own_table_grant` fails if one grant, or
    parent access alone, admits another source, `evidence` or `approvals`. Through the server, the visibility journey reads
-   `execution_outputs` with its grant alone, and fails if that reader reaches
-   another source, a full reader reaches a private table, or a reader without
+   output detail with its grant alone, and fails if that reader reaches
+   another source, a full reader reaches raw records, or a reader without
    `verifier:approve` decides an approval.
    `a_detail_costs_one_statement_whatever_its_history` reads 1 and 50
    revisions with the end withheld, published, and retired, and again with
@@ -311,5 +311,5 @@ Tested tree: the commit that adds this section. It finishes F10 of
    Storing the predecessor is the control: the same read then finds an
    execution that has not completed.
    `a_claim_reads_any_history_in_one_statement` also reads
-   `execution_inputs` through SQL by execution and admission. It fails if a
+   admitted inputs through SQL by execution and admission. It fails if a
    scan lacks that predicate or opens a file of another admission day.

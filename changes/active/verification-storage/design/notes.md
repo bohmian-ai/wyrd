@@ -9,6 +9,102 @@ the same execution, approvals, spend and result. A replacement can wait
 for selected work to become readable. It must never repeat that work or
 expose a competing answer. Effects before selection can still repeat.
 
+## Public SQL
+
+The maintainer approved exactly two execution names under
+`bifrost.verification`. Oracle exposes authorized rows under each name.
+Only the two [physical stores](../../../inactive/verification-engine/design/notes.md#2-physical-layout)
+receive execution writes. Neither exposes its raw records to caller SQL.
+
+| Name | What the caller can ask | Why this shape |
+|---|---|---|
+| `executions` | Which admitted executions are running, how did each end, and which produced judgments? | One latest published row per execution. Lists and aggregates read narrow lifecycle facts without decoding history or contacting the queue. |
+| `execution_history` | What was admitted, what happened, and what did the winner produce? | Many authorized records per execution. A closed `kind` distinguishes input, progress and output, with typed detail only for that kind. Progress belongs here. |
+
+At activation remove all superseded execution registrations, SQL names,
+schemas, writers, readers and grants. No aliases, compatibility views,
+data import, dual writes or additional materialization.
+
+The [initiative](../../../initiatives/verification-engine/design.md#integration-activation-and-release)
+keeps approval decisions and deferred evidence independent. Retain
+[`approvals` and `evidence`](../../../../architecture/bifrost-design.md#L622-L645).
+[Destination delivery](../../../../architecture/wyrd-design.md#L3550-L3563)
+owns reaction attempts in `deliveries` under its own access rules.
+Those attempts are distinct from GitHub delivery facts in execution history.
+The two-table count describes execution storage only.
+
+### Selection and access
+
+Follow the [original read handoff](../../../inactive/verification-engine/design/handoff.md#reads-and-grants).
+Deduplicate lifecycle versions and choose the greatest committed version
+before filters. Reject conflicting terminal identities. Exclude unactivated
+reservations and refusals from discovery. Preserve activated errors and
+cancellations without a verdict. Expose identity, attribution, origin,
+admission, published status and applicable winning summary fields only.
+Dedicated reads retain live queue status and progress. SQL can lag.
+
+For direct work, input and outcome each become readable on delivery even
+if summary publication lags. For queued work, expose the exact admitted
+input after published activation. Progress and publication facts require
+a validated terminal selection. Only a result-bearing winner yields output
+detail. A readable summary can precede detail. Exclude competing branches,
+raw frames, private File locations, digests and recovery pointers.
+
+The [security contract](../../../../architecture/wyrd-security-posture.md#L321-L334)
+requires independent input, progress, output and summary access.
+[Oracle already owns authorization](../../../../architecture/bifrost-design.md#L2648-L2684).
+Use its shared permission checker, pinned source identities, trusted parent
+filter and peer validation. Apply tenant and sensitive-content checks.
+Keep raw storage inaccessible to caller SQL, even with broad grants.
+
+Preserve the [closed grant and profile decisions](../../../inactive/verification-engine/review/acceptance-dec16-r2/domain.md#closed-decisions-and-carried-scope)
+from FIND-007-1 and FIND-007-2. The catalog assigns stable tenant-scoped
+`TableUid` identities to summary, input, progress and output. These are
+permission metadata. They create no additional SQL names, storage,
+writers or maintenance work.
+
+Oracle resolves the [grant mapping](sql-grants.md) in the pinned catalog
+before planning or reading. The summary identity authorizes `executions`.
+For `execution_history`, intersect the caller's effective grants with the
+input, progress and output identities. Refuse a source with no applicable
+grant, including in joins. A single combined history grant would expose
+unrelated data. Restrict rows to permitted kinds and trusted parents
+before caller expressions. An output-only reader counts only outputs,
+even with no predicate. Internal assembly confers no intermediate rights.
+
+Bind the contributing identities, tenant, authorization revision, ceilings,
+parent scope and pinned cut to the query. Validate them on peers before
+source access. Recheck current authority for cached plans, later pages,
+stream output and profile reopen. Revocation must prevent further disclosure.
+
+A grant on `executions` includes unfinished and unsuccessful work. Require
+explicit grants for the new surface. Never widen a winner-only role by
+default. Verify search and Query require the same source and parent rights.
+Parent-only callers keep dedicated reads.
+
+### First proof and cutover
+
+At TASK-007 candidate `3cb740f31`, Verify reads published lifecycle while
+Open in Query infers status from withheld events. A running execution
+disappears under the exported running filter. Use one caller-authorized
+selection over `executions` with the same typed binds for both. Only
+pagination and lookahead differ. Remove the discovery bypass. Reauthorize
+reruns. With no visible progress, both reads must return that ID once.
+After completion and a late older running fact, both must omit it.
+Reject denied-kind leakage through counts, revoked grants or peer reads.
+A history scan for a summary or an extra round trip fails the design.
+
+Use `result_id IS NOT NULL` before judgment counts, ordering, limits and
+joins. Preserve Verify admission windows, Home finish windows, Drift
+ordering and pruning, and group cutoff and supplied-input rules. Keep
+the serving format intact until one fresh-install cutover of registrations,
+permissions, readers, writers, Verify, Query, Home, reports, SDKs, CLI,
+MCP, examples and documentation. Update saved-query guidance explicitly.
+Prove selection and grants locally first. Reserve cross-surface journeys
+for integration. The [reference research](../../../inactive/verification-engine/design/research.md)
+supports incremental history, batching and committed selection. SQL name
+count alone establishes no throughput or latency improvement.
+
 ## Which record answers each question?
 
 - **What happened?** `bifrost.verification.execution_history` holds private,
@@ -23,7 +119,7 @@ expose a competing answer. Effects before selection can still repeat.
   the selected pair when present. After queue retirement, readers follow
   that pair into history to reconstruct detail without rerunning the graph.
 
-## Where the hosted path stops today
+## Hosted baseline before storage integration
 
 In the [PR signoff journey](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_approvals.rs#L286),
 opening PR 1 at `H1` creates a pending `signoff`. Publishing green CI
@@ -124,7 +220,7 @@ Prove the following at the hosted boundary, reusing replay's graph tests.
   discovery before and after release under disjoint grants, revocation
   and another tenant. Exercise the signoff journey above. A leaked sibling,
   duplicate approval or premature output fails acceptance.
-- Preserve [consumer semantics](../../../inactive/verification-engine/spec.md#consumers-and-access)
+- Preserve [consumer semantics](../../../initiatives/verification-engine/design.md#integration-activation-and-release)
   across Verify, Home, Drift, binding and report reads. Cross midnight
   between admission and finish. Keep repeated group slots and supplied
   inputs even after refusal. Select visible winners by actual first ingest
@@ -135,7 +231,7 @@ Prove the following at the hosted boundary, reusing replay's graph tests.
 - Exercise affected positive and negative HTTP, CLI, MCP and SDK journeys.
   Pin [read and wait budgets](../../../initiatives/verification-engine/design.md#read-and-wait-budgets)
   at 1 and 50 items with statement capture and seeded plans. Account for
-  storage waits and memory through drain. No new caller surface.
+  storage waits and memory through drain. Update the public SQL contract at activation.
 
 Keep settled rows, including published rows. [Retirement](../../../initiatives/verification-engine/design.md#integration-activation-and-release)
 owns deletion, retained retry proof and rebuild closeout. Throughput work,

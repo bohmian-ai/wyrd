@@ -85,8 +85,7 @@ Check SDK execution identity, ordered checks, Agent output and citations
 against the fixture and reconcile the counted provider sequence. Neither
 the compact response nor SDK detail exposes `result_id`. Using the
 authorized Bifrost client, page the exact credited execution IDs in
-bounded sets through `bifrost.verification.results` and
-`bifrost.verification.execution_outputs` separately. Require one distinct
+bounded sets through summary and detail separately. Require one distinct
 non-null `result_id` per execution in each source, identical across both
 and equal to the committed queue winner for queued calls. Reconcile
 against the ledger so a missing row cannot disappear in a join. Keep

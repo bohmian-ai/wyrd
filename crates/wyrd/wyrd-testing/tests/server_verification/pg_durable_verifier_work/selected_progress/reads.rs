@@ -3,14 +3,18 @@
 use arrow::array::{AsArray as _, RecordBatch};
 use arrow::datatypes::DataType;
 use chrono::{Duration, SecondsFormat};
+use serde_json::Value;
 use tracing::Instrument as _;
-use vala_verify_history::{Candidate, Chain, HistoryKey, Pointer};
+use vala_verify_history::{Candidate, Chain, Extent, HistoryKey, Pointer};
 use wyrd_runtime::Permission;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_testing::StatementCapture;
+use wyrd_testing::lock_waits::forget_read_cuts;
+use wyrd_testing::server_journeys::github_pr::expire_receipts;
 
+use super::memory::long;
 use super::publication::EXECUTIONS;
-use super::{Site, agent_turn, successor};
+use super::{HISTORY, Site, agent_turn, successor};
 use crate::pg_verification_routes::user;
 
 impl Site {
@@ -37,6 +41,57 @@ impl Site {
             self.repoint(execution, chain.selected()).await;
         }
         (chain, written)
+    }
+
+    /// One detail of `execution` read once every cache is warm, and each
+    /// statement it cost; `capture` holds the rest of its cost.
+    ///
+    /// What a flush published is announced after it returns. The announcement
+    /// made here comes behind those, so none is left to drop the cut that the
+    /// first read warms.
+    ///
+    /// # Panics
+    /// Panics when a flush or read fails, or the two reads differ.
+    async fn measured(
+        &self,
+        capture: &StatementCapture,
+        execution: ExecutionId,
+    ) -> (Value, Vec<(String, String)>) {
+        self.server.flush_bifrost().await.expect("Scribe flushes");
+        forget_read_cuts(&self.pool).await;
+        let warm = self.detail(&self.editor, execution).await;
+        let _ = (capture.take(), capture.take_submissions());
+        let _ = capture.take_tenant_bindings();
+        let detail = self
+            .detail(&self.editor, execution)
+            .instrument(tracing::info_span!("detail.request"))
+            .await;
+        assert_eq!(detail, warm);
+        (detail, capture.take())
+    }
+
+    /// Store `written`, the last revisions before `chain`'s end, once more, and
+    /// beside them losing successors of that end, more than one history may
+    /// hold.
+    ///
+    /// # Panics
+    /// Panics when a frame cannot be stored or read, or they are too few.
+    async fn bury(&self, chain: &Chain, written: &[Candidate]) {
+        expire_receipts(&self.server, &[HISTORY]).await;
+        let again: Vec<_> = written.iter().flat_map(Candidate::frames).collect();
+        self.store(&again).await;
+        for loser in 0..12 {
+            let lost = long(chain, &format!("lost-{loser}"), 3 * 1024 * 1024);
+            self.store(&lost.frames().collect::<Vec<_>>()).await;
+        }
+        let read = self.history(chain.key().execution).await;
+        let stored = read.frames(chain.selected().revision + 1).await;
+        let bytes = stored.expect("the history reads").into_iter();
+        let bytes: usize = bytes.map(|frame| frame.bytes.len()).sum();
+        assert!(
+            bytes as u64 > Extent::LIMIT.bytes,
+            "only {bytes} are stored"
+        );
     }
 
     /// The plan `jwt` is shown of the input of the execution of `key`, read
@@ -220,7 +275,8 @@ async fn a_claim_reads_any_history_in_one_statement() {
 }
 
 /// One detail read costs the same whether the execution recorded one more
-/// revision or fifty. While its end is not published, one Bifrost statement
+/// revision or fifty, or repeated and losing frames past what one history may
+/// hold are stored among them. While its end is not published, one Bifrost statement
 /// and one queue read; once it is, one Bifrost statement and nothing of
 /// PostgreSQL, with its queue row or without. The statement's scans of both
 /// tables are restricted to the execution, and it returns each frame once.
@@ -233,7 +289,7 @@ async fn a_claim_reads_any_history_in_one_statement() {
 async fn a_detail_costs_one_statement_whatever_its_history() {
     let capture = StatementCapture::installed(&["detail.request"]);
     let site = Site::start(agent_turn).await;
-    for revisions in [1_i64, 50] {
+    for (revisions, buried) in [(1_i64, false), (50, false), (1, true)] {
         let execution = site.submit_to(&site.assertion).await;
         // The same capture sees a queue read, so an empty log below means
         // none ran.
@@ -243,7 +299,10 @@ async fn a_detail_costs_one_statement_whatever_its_history() {
             .instrument(tracing::info_span!("detail.request"))
             .await;
         assert_eq!(capture.take().len(), 1, "the capture sees queue reads");
-        site.grow(execution, row.selected(), revisions).await;
+        let (chain, written) = site.grow(execution, row.selected(), revisions).await;
+        if buried {
+            site.bury(&chain, &written).await;
+        }
         let worker = site.worker();
         worker.fault.withhold_after(EXECUTIONS, 0);
         let settled = site.until(execution, |row| row.status == "completed").await;
@@ -257,18 +316,10 @@ async fn a_detail_costs_one_statement_whatever_its_history() {
                 "retired" => site.retire(execution).await,
                 _ => {}
             }
-            site.server.flush_bifrost().await.expect("Scribe flushes");
-            // The first read warms what every request shares.
-            let warm = site.detail(&site.editor, execution).await;
-            let _ = (capture.take(), capture.take_submissions());
-            let _ = capture.take_tenant_bindings();
-            let detail = site
-                .detail(&site.editor, execution)
-                .instrument(tracing::info_span!("detail.request"))
-                .await;
-            let at = format!("{state} at {revisions} revisions");
-            assert_eq!(detail, warm, "{at}");
-            assert_eq!(&detail, served.get_or_insert(warm), "{at}");
+            let (detail, mut statements) = site.measured(capture, execution).await;
+            let at = format!("{state} at {revisions} revisions, buried: {buried}");
+            let first = served.get_or_insert_with(|| detail.clone());
+            assert_eq!(&detail, first, "{at}");
             assert_eq!(
                 detail["outcome"]["evidence"]["answer"],
                 serde_json::json!({"kind": "json", "value": 1}),
@@ -277,13 +328,13 @@ async fn a_detail_costs_one_statement_whatever_its_history() {
             assert_eq!(capture.take_submissions(), 1, "{at}");
             let queries = usize::from(state == "live");
             assert_eq!(capture.take_tenant_bindings(), queries, "{at}");
-            let mut statements = capture.take();
             if state == "live" {
                 // What opens and ends the one tenant-bound transaction.
                 statements.retain(|(_, sql)| !sql.contains("set_config") && sql != "COMMIT");
-                assert!(statements[0].1.contains("wyrd.verification_queue"));
             }
             assert_eq!(statements.len(), queries, "{at}: {statements:?}");
+            let queue = |(_, sql): &(_, String)| sql.contains("wyrd.verification_queue");
+            assert!(statements.iter().all(queue), "{at}: {statements:?}");
         }
         worker.stop().await;
 

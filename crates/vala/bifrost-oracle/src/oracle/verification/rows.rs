@@ -333,6 +333,14 @@ impl LifecycleRows {
         self.parent.each_ref().map(|column| at(column, row))
     }
 
+    /// The most bytes of text [`Self::lifecycle`] and an owned
+    /// [`Self::parent`] copy out of `row`.
+    pub(super) fn copied(&self, row: usize) -> usize {
+        let parent = self.parent(row).into_iter();
+        let error = [&self.code, &self.message].map(|column| at(column, row));
+        parent.chain(error).flatten().map(str::len).sum()
+    }
+
     /// The history of `tenant` that `row` publishes; `None` for an identity
     /// no writer stores.
     #[must_use]

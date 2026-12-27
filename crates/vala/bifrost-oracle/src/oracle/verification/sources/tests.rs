@@ -12,6 +12,7 @@ use datafusion::catalog::{
     SchemaProvider as _, TableProvider,
 };
 use datafusion::error::DataFusionError;
+use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::ExecutionPlan as _;
@@ -34,7 +35,9 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
 use wyrd_spec::verification::state::{AcceptedPublication, ControlRecord, TerminalSelection};
 
-use super::{PrivateTables, PublishedExec, PublishedSource, is_private, private_tables};
+use super::{
+    Place, PrivateTables, PublishedExec, PublishedSource, Version, is_private, private_tables,
+};
 use crate::catalog::{TableRef, TableUid, TenantTableBinding};
 use crate::namespaces::BifrostNamespace;
 
@@ -294,6 +297,21 @@ impl Store {
             row.push(("error_code", text("WYRD_TEST_CANCELLED")));
             row.push(("error_message", text("cancelled")));
         }
+    }
+
+    /// Record an execution that ended in `status`, with an error a reader
+    /// could recognize, before its input was activated.
+    fn refused(&mut self, status: &str) {
+        let run = self.run(VISIBLE, "submitted");
+        let input = self.input(run, "private-refused");
+        self.keep(&[&input]);
+        self.version(run, 1, "pending", None);
+        self.version(run, 2, status, None);
+        self.executions.last_mut().into_iter().for_each(|row| {
+            row.push(("disposition", text(status)));
+            row.push(("error_code", text("WYRD_TEST_REFUSED")));
+            row.push(("error_message", text("private-refusal")));
+        });
     }
 
     /// Record a direct winner of `subject` whose content holds `marker`.
@@ -569,6 +587,38 @@ async fn a_submission_shows_the_activation_it_was_accepted_with() {
     assert_eq!(rows, Vec::<Vec<String>>::new());
 }
 
+/// The stream of source `name` over `store`, and the pool of `limit` bytes it
+/// takes its memory from.
+///
+/// # Panics
+/// Panics when `name` is no source or its read does not start.
+async fn pooled(
+    store: &Store,
+    name: &str,
+    limit: usize,
+) -> (SendableRecordBatchStream, Arc<dyn MemoryPool>) {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("a runtime");
+    let session = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+    let state = session.state();
+    let private = store.private();
+    // Stored in order already, so no sort shares the pool.
+    let mut inputs = Vec::new();
+    for provider in &private.providers {
+        let input = provider.scan(&state, None, &[], None).await;
+        inputs.push(input.expect("a scan"));
+    }
+    let source = PublishedSource::of(&TableRef::new(BifrostNamespace::Verification, name));
+    let source = source.expect("a public source");
+    let exec =
+        PublishedExec::new(source, private.tenant, schema(name), None, inputs).expect("a plan");
+    let stream = exec.execute(0, session.task_ctx()).expect("a stream");
+    (stream, pool)
+}
+
 /// A read takes what it holds from the query's memory pool: one that cannot
 /// hold an execution is refused, decoding included, and nothing stays taken
 /// after a refusal or a reader that stops early.
@@ -586,32 +636,7 @@ async fn a_read_takes_and_returns_the_pools_memory() {
     store.end(run, 1, &input, outcome.pointer(), Some(result));
     let encoded: usize = outcome.frames().map(|frame| frame.bytes.len()).sum();
 
-    let source = PublishedSource::Outputs;
-    let read = |limit: usize| {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-        let private = store.private();
-        let pooled = Arc::clone(&pool);
-        async move {
-            let runtime = RuntimeEnvBuilder::new()
-                .with_memory_pool(pooled)
-                .build_arc()
-                .expect("a runtime");
-            let session = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
-            let state = session.state();
-            // Stored in order already, so no sort shares the pool.
-            let inputs = [
-                private.providers[0].scan(&state, None, &[], None).await,
-                private.providers[1].scan(&state, None, &[], None).await,
-            ]
-            .map(|input| input.expect("a scan"));
-            let schema = schema("execution_outputs");
-            let exec = PublishedExec::new(source, private.tenant, schema, None, inputs.into())
-                .expect("a plan");
-            let stream = exec.execute(0, session.task_ctx()).expect("a stream");
-            (stream, pool)
-        }
-    };
-
+    let read = |limit| pooled(&store, "execution_outputs", limit);
     let (mut stream, pool) = read(usize::MAX).await;
     let batch = stream.next().await.expect("a batch").expect("reads");
     assert_eq!(batch.num_rows(), 1);
@@ -630,6 +655,67 @@ async fn a_read_takes_and_returns_the_pools_memory() {
         drop(stream);
         assert_eq!(pool.reserved(), 0, "{limit}");
     }
+}
+
+/// What grouping one execution's versions holds is taken from the pool before
+/// it is allocated: a pool holding the stored rows but not every version read
+/// from them refuses the read, and everything returns to it whether a read
+/// finishes, is refused or finds a contradiction in the last version.
+///
+/// # Panics
+/// Panics when versions outgrow the pool, or a read leaks from it.
+#[tokio::test]
+async fn many_versions_take_and_return_the_pools_memory() {
+    let versions = 2_000_i64;
+    let mut store = Store::new();
+    let run = store.run(VISIBLE, "submitted");
+    let input = store.input(run, "small");
+    let (outcome, result) = store.outcome(&input, "small");
+    store.keep(&[&outcome, &input]);
+    for version in 1..versions {
+        store.version(run, version, "running", Some(&input));
+    }
+    store.end(run, versions, &input, outcome.pointer(), Some(result));
+
+    // Only what the versions hold is left out of this limit.
+    let (stored, history) = {
+        let session = SessionContext::new();
+        let mut sizes = Vec::new();
+        for provider in store.private().providers {
+            let rows = session.read_table(provider).expect("a table");
+            let rows = rows.collect().await.expect("reads");
+            let bytes = rows.iter().map(RecordBatch::get_array_memory_size);
+            sizes.push(bytes.sum::<usize>());
+        }
+        (sizes[0], sizes[1])
+    };
+    let held = usize::try_from(versions).expect("a count") * size_of::<(Version, Place)>();
+    for source in ["results", "execution_events"] {
+        let (stream, pool) = pooled(&store, source, usize::MAX).await;
+        let batches: Vec<_> = stream.collect().await;
+        let rows = batches.iter().flatten().map(RecordBatch::num_rows);
+        // A status for each version and one checkpoint.
+        let expected = if source == "results" { 1 } else { 2_001 };
+        assert_eq!(rows.sum::<usize>(), expected, "{source}");
+        drop(batches);
+        assert_eq!(pool.reserved(), 0, "{source} returns it once read");
+
+        let limit = stored + history + held - 1;
+        let (mut stream, pool) = pooled(&store, source, limit).await;
+        let refused = stream.next().await.expect("an answer").err();
+        assert!(
+            matches!(refused, Some(DataFusionError::ResourcesExhausted(_))),
+            "{source}: {refused:?}"
+        );
+        drop(stream);
+        assert_eq!(pool.reserved(), 0, "{source} returns it once refused");
+    }
+
+    let (_, other) = store.outcome(&input, "small");
+    store.end(run, versions + 1, &input, outcome.pointer(), Some(other));
+    let (mut stream, pool) = pooled(&store, "results", usize::MAX).await;
+    assert!(stream.next().await.is_none(), "two ends publish nothing");
+    assert_eq!(pool.reserved(), 0, "a contradiction returns it");
 }
 
 /// Each source shows an execution only from the point its records allow, and
@@ -660,6 +746,10 @@ async fn each_source_follows_the_published_selection() {
     let input = store.input(unactivated, "private-input");
     store.keep(&[&input]);
     store.version(unactivated, 1, "pending", None);
+    // Shown by no source, as below.
+    for status in ["cancelled", "errored"] {
+        store.refused(status);
+    }
 
     let forked = store.forked();
     let lost = store.run(VISIBLE, "submitted");

@@ -61,10 +61,10 @@ use crate::github_delivery::GithubDeliveries;
 use crate::history::{self, ScribeFrames};
 use crate::hosted::publications::published_object;
 use crate::inputs::{DirectResult, InputOrigin, InputResolver};
-use crate::published::{Found, Published, PublishedReader, Snapshot, Summary};
+use crate::published::{Found, Published, PublishedReader, Summary};
 use crate::state;
 use vala_verify::{StateError, read_history};
-use vala_verify_history::{Admission, Disposition, Terminal};
+use vala_verify_history::{Admission, Disposition, History, Terminal};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
@@ -860,13 +860,11 @@ impl<'a> VerificationControl<'a> {
 
     /// Read an execution of a queue that selects progress.
     ///
-    /// Its published records and stored history are read first, in one
-    /// statement. A published end is final whatever the queue still holds, so
-    /// it answers by itself and, with the reader's identities cached, without
-    /// PostgreSQL. Otherwise the queue row decides, in one statement more, and
-    /// the history already read is folded for the pair it selects. Only when
-    /// that pair is not among it, as when the row advanced meanwhile, is it
-    /// read again.
+    /// Its published records and stored history are read in one statement. A
+    /// published end is final whatever the queue still holds, so it answers by
+    /// itself and, with the reader's identities cached, without PostgreSQL.
+    /// Otherwise the queue row decides, in one statement of its own, before
+    /// the history it selects is taken from the same read.
     ///
     /// # Errors
     /// The errors of [`Self::retained`].
@@ -875,32 +873,45 @@ impl<'a> VerificationControl<'a> {
         let query = self
             .records(tenant, Some(read.caller), &HISTORY_TABLES)
             .await?;
-        let memory = self.state.resources.memory();
-        let found = PublishedReader::new(&query, tenant, memory)
-            .read(read.execution_id, |parent| {
-                self.authorize_parent(read, parent)
-            })
+        let found = PublishedReader::new(&query, tenant, self.state.resources.memory())
+            .read(
+                read.execution_id,
+                |parent| self.authorize_parent(read, parent),
+                || self.queued(read),
+            )
             .await?;
-        let snapshot = match found {
-            Found::Ended(published) => return self.published(read, *published, query).await,
-            Found::Open(snapshot) => snapshot,
-        };
-        let mut conn = self.state.registry_tenant_conn(tenant).await?;
+        match found {
+            Some(Found::Published(published)) => self.published(read, *published, query).await,
+            Some(Found::Queued { row, history }) => self.live(read, *row, history, query).await,
+            None => Err(execution_not_found(read.execution_id)),
+        }
+    }
+
+    /// The queue row of `read`'s execution, whose registered Cards are
+    /// authorized; `None` when the queue holds none.
+    ///
+    /// # Errors
+    /// The errors of [`Self::retained`].
+    async fn queued(&self, read: &Inspecting<'_>) -> Result<Option<ExecutionStatus>, WyrdError> {
+        let mut conn = self
+            .state
+            .registry_tenant_conn(read.caller.data_tenant_id)
+            .await?;
         let queued = self
             .queue
             .execution_row(&mut conn, read.execution_id)
             .await
             .map_err(registry_db_error)?;
         conn.commit().await.map_err(registry_db_error)?;
-        if let Some(queued) = queued {
-            return self.live(read, queued, snapshot, query).await;
-        }
-        let published = snapshot
-            .alone(read.execution_id, |parent| {
-                self.authorize_parent(read, parent)
-            })?
-            .ok_or_else(|| execution_not_found(read.execution_id))?;
-        self.published(read, published, query).await
+        let Some(queued) = queued else {
+            return Ok(None);
+        };
+        let Some(parent) = &queued.card_scope else {
+            return Err(execution_not_found(read.execution_id));
+        };
+        self.authorize_action(read, queued.verifier_scope.clone())?;
+        self.authorize_parent(read, parent)?;
+        Ok(Some(queued))
     }
 
     /// `query`, or the reader of every record when `state` recorded an
@@ -924,9 +935,9 @@ impl<'a> VerificationControl<'a> {
             .await
     }
 
-    /// Serve an execution whose row `queued` selects its history: authorize
-    /// the row's registered Cards, then fold exactly the pair it holds from
-    /// `snapshot`, or read it with `query` when it is not whole there.
+    /// Serve an execution whose row `queued`, its Cards authorized, selects
+    /// `history`. Only a row that advanced after the statement began selects
+    /// one that is not whole there, which is then read by itself with `query`.
     ///
     /// The status and any failure are the row's. An outcome the history
     /// selected is returned only once the row completed with it; until then,
@@ -938,22 +949,16 @@ impl<'a> VerificationControl<'a> {
         &self,
         read: &Inspecting<'_>,
         queued: ExecutionStatus,
-        mut snapshot: Box<Snapshot>,
+        history: Option<Box<History>>,
         query: AuthorizedQueryRunner,
     ) -> Result<Retained, WyrdError> {
-        let parent = queued
-            .card_scope
-            .clone()
-            .ok_or_else(|| execution_not_found(read.execution_id))?;
-        self.authorize_action(read, queued.verifier_scope.clone())?;
-        self.authorize_parent(read, &parent)?;
         let (mut revision, mut state, mut admission) = (0, ExecutionState::fresh(), None);
         if let Some(progress) = queued.progress {
             let tenant = read.caller.data_tenant_id;
             let memory = self.state.resources.memory();
             let (key, selected) = history::selected(tenant, read.execution_id, progress);
-            let history = if let Some(history) = snapshot.history(memory, key, selected) {
-                history
+            let history = if let Some(history) = history {
+                *history
             } else {
                 let frames = ScribeFrames::new(query.clone(), key, selected.revision, memory);
                 read_history(frames, memory, key, selected).await?
@@ -978,6 +983,7 @@ impl<'a> VerificationControl<'a> {
                 admission: admission.map(Box::new),
                 run_id: queued.run_id.clone(),
             },
+            parent: queued.card_scope.clone(),
             queued: Some(queued),
             revision,
             state,
@@ -985,7 +991,6 @@ impl<'a> VerificationControl<'a> {
             direct: None,
             decisions,
             settled: None,
-            parent: Some(parent),
             summary: None,
         })
     }

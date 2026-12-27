@@ -6,9 +6,6 @@
 //! published. Versions can arrive repeated, out of order and with gaps;
 //! [`latest`] is the one rule that reads them back.
 
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use wyrd_spec::auth::Sha256Hex;
@@ -208,40 +205,38 @@ impl Lifecycle {
     }
 }
 
-/// The current version among one execution's `published` ones, in any order;
-/// `None` when there is none. An identical repeat counts once, and a missing
+/// The current one of an execution's `published` records, whose version
+/// `lifecycle` names; `None` when there is none. They may come in any order
+/// and are sorted in place by version, the current one last, so nothing is
+/// allocated or copied. An identical repeat counts once, and a missing
 /// intermediate version was coalesced.
 ///
 /// # Errors
 /// Returns [`LifecycleError::Conflict`] when a version has two contents and
 /// [`LifecycleError::AfterTerminal`] when one follows a terminal version, so
 /// two terminal identities are never resolved by choosing one.
-pub fn latest(
-    published: impl IntoIterator<Item = Lifecycle>,
-) -> Result<Option<Lifecycle>, LifecycleError> {
-    let mut versions = BTreeMap::new();
-    for record in published {
-        match versions.entry(record.version) {
-            Entry::Vacant(entry) => {
-                entry.insert(record);
-            }
-            Entry::Occupied(entry) if *entry.get() == record => {}
-            Entry::Occupied(entry) => {
-                return Err(LifecycleError::Conflict {
-                    version: *entry.key(),
-                });
-            }
+pub fn latest<T>(
+    published: &mut [T],
+    lifecycle: impl Fn(&T) -> &Lifecycle,
+) -> Result<Option<&T>, LifecycleError> {
+    published.sort_unstable_by_key(|record| lifecycle(record).version);
+    for pair in published.windows(2) {
+        let (record, next) = (lifecycle(&pair[0]), lifecycle(&pair[1]));
+        if record.version == next.version && record != next {
+            return Err(LifecycleError::Conflict {
+                version: record.version,
+            });
         }
     }
-    let newest = versions.pop_last().map(|(_, newest)| newest);
-    if let Some(newest) = &newest
-        && versions.values().any(|record| record.terminal.is_some())
-    {
-        return Err(LifecycleError::AfterTerminal {
-            version: newest.version,
-        });
+    let Some(newest) = published.last() else {
+        return Ok(None);
+    };
+    let version = lifecycle(newest).version;
+    let ended = |record: &Lifecycle| record.version < version && record.terminal.is_some();
+    if published.iter().any(|record| ended(lifecycle(record))) {
+        return Err(LifecycleError::AfterTerminal { version });
     }
-    Ok(newest)
+    Ok(Some(newest))
 }
 
 #[cfg(test)]
@@ -349,9 +344,13 @@ mod tests {
         let terminal = record(5, VerificationExecutionStatus::Completed, result);
         let other = VerificationResultId::new_v7();
 
-        assert_eq!(latest([]), Ok(None));
+        let latest = |mut published: Vec<Lifecycle>| {
+            let current = latest(&mut published, |version| version)?;
+            Ok(current.cloned())
+        };
+        assert_eq!(latest(vec![]), Ok(None));
         assert_eq!(
-            latest([
+            latest(vec![
                 terminal.clone(),
                 admitted.clone(),
                 terminal.clone(),
@@ -360,7 +359,7 @@ mod tests {
             Ok(Some(terminal.clone()))
         );
         assert_eq!(
-            latest([
+            latest(vec![
                 terminal.clone(),
                 record(5, VerificationExecutionStatus::Completed, other)
             ]),
@@ -371,7 +370,7 @@ mod tests {
             record(6, VerificationExecutionStatus::Running, result),
         ] {
             assert_eq!(
-                latest([later, terminal.clone(), admitted.clone()]),
+                latest(vec![later, terminal.clone(), admitted.clone()]),
                 Err(LifecycleError::AfterTerminal { version: 6 })
             );
         }

@@ -185,7 +185,8 @@ impl PublishedSource {
     }
 
     /// The revision of its history this source reads for an execution at
-    /// `lifecycle`; `None` when that execution has no such rows.
+    /// `lifecycle`; `None` when that execution has no such rows, as one that
+    /// ended before its input was activated has no events.
     fn wanted(self, lifecycle: &Lifecycle) -> Option<Pointer> {
         let terminal = lifecycle.terminal.as_ref();
         match self {
@@ -655,7 +656,7 @@ impl ExecutionPlan for PublishedExec {
         let mut published = Published::new(self.source, Arc::clone(&schema), ledger);
         let rows = async_stream::try_stream! {
             while let Some(execution) = lifecycles.next().await? {
-                let selected = published.source.wanted(&execution.lifecycle);
+                let selected = published.source.wanted(execution.lifecycle());
                 let history = match (selected, &mut histories) {
                     (Some(selected), Some(histories)) => {
                         let Some(history) = histories.read(&execution, selected).await? else {
@@ -737,16 +738,35 @@ struct Version {
     lifecycle: Lifecycle,
 }
 
-impl Version {
-    /// What this occupies.
-    fn bytes(&self) -> u64 {
-        let parent: usize = self.parent.iter().flatten().map(String::len).sum();
-        let error = match self.lifecycle.terminal.as_ref().map(|end| &end.disposition) {
-            Some(Disposition::Stopped(error)) => error.code.len() + error.message.len(),
-            _ => 0,
-        };
-        // A growing directory holds its entries twice while it moves them.
-        (2 * size_of::<(Self, Place)>() + parent + error) as u64
+/// The versions read of one execution, before they are judged.
+struct Group {
+    /// Each distinct version with its row.
+    versions: Vec<(Version, Place)>,
+    /// What they occupy, taken before they do.
+    charge: ByteCharge,
+}
+
+impl Group {
+    /// Keep `version`, whose text is charged, and its `place`, growing the
+    /// directory of them under its charge: the old and the new allocation
+    /// exist together while it moves.
+    ///
+    /// # Errors
+    /// Returns [`DataFusionError::ResourcesExhausted`] when a larger directory
+    /// does not fit.
+    fn hold(&mut self, version: Version, place: Place) -> DataFusionResult<()> {
+        let bytes = |entries: usize| (entries * size_of::<(Version, Place)>()) as u64;
+        let held = self.versions.capacity();
+        if self.versions.len() == held {
+            let grown = (2 * held).max(1);
+            self.charge
+                .try_grow(bytes(grown))
+                .map_err(|refusal| pressure(&refusal))?;
+            self.versions.reserve_exact(grown - held);
+            self.charge.shrink(bytes(held));
+        }
+        self.versions.push((version, place));
+        Ok(())
     }
 }
 
@@ -756,23 +776,24 @@ struct Execution {
     identity: String,
     /// Its history's key.
     key: HistoryKey,
-    /// Its current version.
-    lifecycle: Lifecycle,
-    /// Each distinct version with its row, in order, the current one last.
-    versions: Vec<(Version, Place)>,
+    /// Each distinct version before the current one with its row, in order.
+    earlier: Vec<(Version, Place)>,
+    /// Its current version with its row.
+    current: (Version, Place),
     /// What the versions occupy.
     _charge: ByteCharge,
 }
 
 impl Execution {
-    /// The execution stored as `identity` that `versions`, which `charge`
-    /// pays for, publish; `None` when they contradict each other in what they
-    /// record, the parent they retain or the history they name.
-    fn judged(
-        identity: String,
-        mut versions: Vec<(Version, Place)>,
-        charge: ByteCharge,
-    ) -> Option<Self> {
+    /// The execution stored as `identity` that the versions of `group`
+    /// publish; `None` when there are none or they contradict each other in
+    /// what they record, the parent they retain or the history they name.
+    /// They are moved, never copied.
+    fn judged(identity: String, group: Group) -> Option<Self> {
+        let Group {
+            charge,
+            mut versions,
+        } = group;
         let (first, _) = versions.first()?;
         let key = first.key;
         let agree = versions
@@ -781,18 +802,20 @@ impl Execution {
         if !agree || key.execution.to_string() != identity {
             return None;
         }
-        let lifecycles = versions
-            .iter()
-            .map(|(version, _)| version.lifecycle.clone());
-        let lifecycle = latest(lifecycles).ok()??;
-        versions.sort_by_key(|(version, _)| version.lifecycle.version);
+        latest(&mut versions, |(version, _)| &version.lifecycle).ok()?;
+        let current = versions.pop()?;
         Some(Self {
             identity,
             key,
-            lifecycle,
-            versions,
+            earlier: versions,
+            current,
             _charge: charge,
         })
+    }
+
+    /// Its current version.
+    const fn lifecycle(&self) -> &Lifecycle {
+        &self.current.0.lifecycle
     }
 }
 
@@ -851,21 +874,46 @@ impl Lifecycles {
         Ok(current.map(|(_, rows, row)| rows.identity(*row)))
     }
 
-    /// Take the reached row; `None` when no writer could have stored it.
-    fn take(&mut self) -> Option<(Version, Place)> {
-        let (versions, rows, next) = self.current.as_mut()?;
+    /// Pass over the reached row.
+    fn skip(&mut self) {
+        if let Some((_, _, next)) = &mut self.current {
+            *next += 1;
+        }
+    }
+
+    /// Take the reached row into `group`, unless it repeats one there, and
+    /// return whether a writer could have stored it. What is copied out of it
+    /// is charged before it is.
+    ///
+    /// # Errors
+    /// Returns [`DataFusionError::ResourcesExhausted`] when it does not fit.
+    fn take(&mut self, group: &mut Group) -> DataFusionResult<bool> {
+        let Some((versions, rows, next)) = &mut self.current else {
+            return Ok(false);
+        };
         let row = *next;
         *next += 1;
+        let copied = rows.copied(row) as u64;
+        group
+            .charge
+            .try_grow(copied)
+            .map_err(|refusal| pressure(&refusal))?;
+        let (Some(key), Some(lifecycle)) = (rows.key(self.tenant, row), rows.lifecycle(row)) else {
+            return Ok(false);
+        };
         let version = Version {
-            key: rows.key(self.tenant, row)?,
+            key,
             parent: rows.parent(row).map(|part| part.map(str::to_owned)),
-            lifecycle: rows.lifecycle(row)?,
+            lifecycle,
         };
-        let place = Place {
-            versions: Arc::clone(versions),
-            row,
-        };
-        Some((version, place))
+        if group.versions.iter().any(|(held, _)| *held == version) {
+            drop(version);
+            group.charge.shrink(copied);
+            return Ok(true);
+        }
+        let versions = Arc::clone(versions);
+        group.hold(version, Place { versions, row })?;
+        Ok(true)
     }
 
     /// The next execution the reader's filters keep whose records agree;
@@ -878,27 +926,29 @@ impl Lifecycles {
         while let Some(identity) = self.peek().await? {
             let Some(identity) = identity.map(str::to_owned) else {
                 tracing::warn!("a published version names no execution");
-                self.take();
+                self.skip();
                 continue;
             };
-            let mut charge = self.ledger.empty_charge();
-            let mut group = Some(Vec::<(Version, Place)>::new());
+            // The identity and the copy an execution keeps.
+            let charge = self
+                .ledger
+                .try_charge(2 * identity.len() as u64)
+                .map_err(|refusal| pressure(&refusal))?;
+            let mut group = Some(Group {
+                versions: Vec::new(),
+                charge,
+            });
             while self.peek().await? == Some(Some(identity.as_str())) {
-                let Some((version, place)) = self.take() else {
-                    group = None;
-                    continue;
-                };
-                if let Some(group) = &mut group
-                    && !group.iter().any(|(held, _)| *held == version)
-                {
-                    charge
-                        .try_grow(version.bytes())
-                        .map_err(|refusal| pressure(&refusal))?;
-                    group.push((version, place));
+                match &mut group {
+                    Some(held) => {
+                        if !self.take(held)? {
+                            group = None;
+                        }
+                    }
+                    None => self.skip(),
                 }
             }
-            let judged =
-                group.and_then(|versions| Execution::judged(identity.clone(), versions, charge));
+            let judged = group.and_then(|group| Execution::judged(identity.clone(), group));
             let Some(execution) = judged else {
                 tracing::warn!(
                     execution_id = identity,
@@ -906,7 +956,7 @@ impl Lifecycles {
                 );
                 continue;
             };
-            if execution.versions.last().is_some_and(|(_, row)| row.kept()) {
+            if execution.current.1.kept() {
                 return Ok(Some(execution));
             }
         }
@@ -1025,9 +1075,7 @@ impl Published {
     /// Returns [`DataFusionError::ResourcesExhausted`] when they do not fit,
     /// and the encoding error of a value.
     fn derive(&mut self, execution: &Execution, history: Option<History>) -> DataFusionResult<()> {
-        let Some((_, current)) = execution.versions.last() else {
-            return Ok(());
-        };
+        let (_, current) = &execution.current;
         // A value is built and then encoded, neither larger than what the
         // history occupies decoded.
         let _copies = history
@@ -1036,7 +1084,7 @@ impl Published {
             .transpose()
             .map_err(|refusal| pressure(&refusal))?;
         let won = execution
-            .lifecycle
+            .lifecycle()
             .terminal
             .as_ref()
             .and_then(|end| match &end.disposition {
@@ -1060,7 +1108,7 @@ impl Published {
         }
         match (self.source, history) {
             (PublishedSource::Results, _) if won.is_some() => {
-                let status = <&'static str>::from(execution.lifecycle.status);
+                let status = <&'static str>::from(execution.lifecycle().status);
                 self.stage(current, vec![Cell::text(Some(status))])
             }
             (PublishedSource::Inputs, Some(history)) => self.input(current, history),
@@ -1074,7 +1122,7 @@ impl Published {
                 }
                 None => Ok(()),
             },
-            (PublishedSource::Events, history) if execution.lifecycle.terminal.is_some() => {
+            (PublishedSource::Events, Some(history)) => {
                 self.events(execution, history, won.is_some())
             }
             _ => Ok(()),
@@ -1131,11 +1179,13 @@ impl Published {
     fn events(
         &mut self,
         execution: &Execution,
-        history: Option<History>,
+        history: History,
         won: bool,
     ) -> DataFusionResult<()> {
         let id = &execution.identity;
-        for (Version { lifecycle, .. }, place) in &execution.versions {
+        for (Version { lifecycle, .. }, place) in
+            execution.earlier.iter().chain([&execution.current])
+        {
             let code = match lifecycle.terminal.as_ref().map(|end| &end.disposition) {
                 Some(Disposition::Stopped(error)) => Some(error.code.as_str()),
                 _ => None,
@@ -1152,9 +1202,7 @@ impl Published {
                 ],
             )?;
         }
-        let (Some(history), Some((_, current))) = (history, execution.versions.last()) else {
-            return Ok(());
-        };
+        let (_, current) = &execution.current;
         let revision = history.chain.selected().revision;
         let value = progress(history.state, won).map_err(external)?;
         self.stage(

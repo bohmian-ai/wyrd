@@ -64,8 +64,9 @@ What was built:
   start as `admission_at`.
 - **Dedicated reads.** One statement reads the published versions and the
   stored history. A published end answers by itself, once its recorded parent
-  is authorized. Without one the queue row decides, and the history already
-  read is folded for the pair it selects.
+  is authorized. Without one the same statement waits, open, while the queue
+  row is read and authorized. The pair it selects is then folded from the
+  rest of that statement.
 - **SQL.** The four registered sources are derived from the private tables
   below the reader's row filter. Only SYSTEM may name a private table.
 - **Grant reference.** [sql-grants.md](../design/sql-grants.md) is prepared
@@ -86,8 +87,9 @@ Limits:
   authority, the tenant's SYSTEM principal and the table definitions are
   cached. A miss is one shared lookup each. A status read adds the approval
   and dispatch reads the budget leaves separate, where there may be any.
-- A live read keeps at most 32 MiB of stored frames, the limit of one history.
-  Past that, or when the row advanced meanwhile, it reads the exact pair again.
+- A row that advances after the statement began can select a revision the
+  statement does not hold. Only then is the exact pair read again, in one more
+  Bifrost statement.
 - A lane is ordered, so a stalled lifecycle batch delays the later history of
   executions in its lane. 003 chose the shared lane.
 - When a direct outcome's frames are lost but its summary is not, `results`
@@ -145,6 +147,35 @@ The new checks found two defects that the first design would have shipped:
 - A `UNION ALL` ordered by a literal tag did not plan while one branch was
   still only in Scribe. The live leaf forgot that a literal it absorbed is
   constant. It is fixed in `LiveScribeExec`, for every query.
+
+### Repair of review round 2
+
+Tested tree: the commit that adds this section. It repairs F5, F6 and F9 of
+[review.md](../review.md).
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- bifrost-oracle 'test(/^oracle::verification::sources::tests::/)'` | 7 passed |
+| `mise run dev:test -- wyrd-server-verification 'test(/published::tests::/)'` | 2 passed |
+| `mise run dev:test -- vala-verify-history` with exactly `lifecycle::tests::the_greatest_version_is_current_and_contradictions_are_refused`, since `latest` changed | 1 passed |
+| `mise run dev:journey -- server_verification` with `selected_progress::reads::` and `selected_progress::visibility::` | 4 passed |
+| `mise run dev:test -- wyrd-runtime 'test(/^resources::/)'` on `ebe1c570b`, for the `ByteLedger` overflow, with `a_refused_charge_returns_its_backing_grant` | 24 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+
+- **F5.** Stored frames are no longer buffered. The statement returns lifecycle
+  rows first and is paused while the queue is asked. Its frames then go
+  straight to the history reader, which drops repeats and losers as they come.
+- **F6.** The current version is found by sorting the group in place, with no
+  second map and no copy. A version's text and the group's growing directory
+  are charged to the query's pool before they are allocated.
+- **F9.** `execution_events` has rows only for an ended execution whose
+  selected history was validated. One refused or cancelled before activation
+  has no row in any source; the dedicated read still reports how it ended.
+
+The detail cost check failed intermittently on one Oracle table-cut lookup.
+A flush announces what it published after it returns, which could drop the
+cached cut between the warming and the measured read. The check now waits for
+those announcements before it warms the caches. Every read it measures counts.
 
 ## Acceptance
 
@@ -205,14 +236,17 @@ The new checks found two defects that the first design would have shipped:
 
    **Evidence.** At Oracle's source, over controlled rows,
    `each_source_follows_the_published_selection` fails if a source shows an
-   execution too early, anything of an unselected revision, or where a
-   published File is stored.
+   execution too early, any row of one that ended before activation, anything
+   of an unselected revision, or where a published File is stored.
    `misplaced_frames_and_conflicting_parents_publish_nothing` fails if frames
    of another admission are used or an execution with two parents is shown.
    `a_submission_shows_the_activation_it_was_accepted_with` fails if a keyed
    submission loses its key, digest or authority.
    `a_read_takes_and_returns_the_pools_memory` fails if a read outgrows its
    pool without a refusal, or keeps memory once it ends.
+   `many_versions_take_and_return_the_pools_memory` fails if 2,000 versions of
+   one execution are grouped in a pool that cannot hold them, or if a
+   finished, refused or contradictory read keeps memory.
    `hidden_rows_reach_no_expression_join_count_or_page` gives a scoped reader
    expressions that fail on hidden rows, and fails if a join, count or page
    sees one. `each_source_needs_its_own_table_grant` fails if one grant, or
@@ -221,7 +255,8 @@ The new checks found two defects that the first design would have shipped:
    another source, a full reader reaches a private table, or a reader without
    `verifier:approve` decides an approval.
    `a_detail_costs_one_statement_whatever_its_history` reads 1 and 50
-   revisions with the end withheld, published, and retired. It fails unless
+   revisions with the end withheld, published, and retired, and again with
+   more than 32 MiB of repeated and losing frames stored. It fails unless
    each costs one Bifrost query, plus one queue lookup in the first state and
    no PostgreSQL statement or tenant binding in the others, all three answers
    are equal, and the plan restricts every scan to the execution. A separate

@@ -20,7 +20,7 @@ const BUDGET: u64 = 8 * 1024 * 1024;
 ///
 /// # Panics
 /// Panics when the turn or the revision does not fit.
-fn long(parent: &Chain, session: &str, length: usize) -> Candidate {
+pub(super) fn long(parent: &Chain, session: &str, length: usize) -> Candidate {
     let mut facts = Facts::new(&ByteLedger::new(u64::MAX));
     let turn = Fact::Turn {
         session: Cow::Borrowed(session),

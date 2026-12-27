@@ -38,9 +38,8 @@ acceptance remain open.
 
 ## TASK-003
 
-- **Candidate:** `1e25841ce` (repair of `c5c7fce32`; base `90c2037f8`, `main` `fb7306cef`)
+- **Candidate:** `d82bd7d3f` (repairs of `c5c7fce32`, `1e25841ce`; base `90c2037f8`, `main` `fb7306cef`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 2)
-- **Closed findings:** F1, F2, F3.
-- **Open findings:**
-  - **F4 (`AGENTS.md` rustdoc):** Add `///` rustdoc to `const EXECUTIONS_DUE: usize = 50;` at `crates/wyrd/wyrd-testing/tests/server_verification/pg_durable_verifier_work/selected_progress/publication.rs:783` explaining its purpose and relationship to the minimum reservable capacity (29) and publication page size (64).
+- **Verdict:** `PASS` (Round 3)
+- **Closed findings:** F1, F2, F3, F4.
+- **Summary:** Token-fenced settlement with compute release, takeover/cancellation/revocation Scribe-outage races, lost-settlement-reply retry idempotency, committed lifecycle-version trigger & immutable `admission_at` enforcement, partial-page outbox publication within minimum reservable capacity, version-fenced grouped publication clears, out-of-order replay & conflicting terminal identity rejection, and REQ-015 StatementCapture (with known-lookup positive controls) + seeded EXPLAIN verified clean.

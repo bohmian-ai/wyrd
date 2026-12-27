@@ -47,10 +47,12 @@ use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{
     BinaryExpr, Expr, Operator, TableProviderFilterPushDown, TableType, binary_expr, col, lit,
 };
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{
+    CaseExpr, CastExpr, Column, DynamicFilterPhysicalExpr,
+};
 use datafusion::physical_expr::{
     Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, Partitioning,
-    PhysicalExpr, PhysicalSortExpr,
+    PhysicalExpr, PhysicalSortExpr, split_conjunction,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
@@ -702,6 +704,48 @@ impl PublishedExec {
             )),
         })
     }
+
+    /// The execution identity `key` holds as a scoped reader's join sees it:
+    /// null on every row hidden from it.
+    ///
+    /// Only the reader's own row filter is seen through. [`Self::keep`] must
+    /// already demand all that the key is shown on, so the key and the stored
+    /// column agree on every row this source returns.
+    fn unmasked(&self, key: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
+        let own = self.schema();
+        let lifecycles = self.inputs.first()?.schema();
+        // The cast to the column's own type is dropped once simplified.
+        let (masked, kind) = match key.downcast_ref::<CastExpr>() {
+            Some(cast) => (cast.expr(), Some(cast.cast_type())),
+            None => (key, None),
+        };
+        let case = masked.downcast_ref::<CaseExpr>()?;
+        let ([(visible, shown)], None, None) =
+            (case.when_then_expr(), case.expr(), case.else_expr())
+        else {
+            return None;
+        };
+        let column = shown.downcast_ref::<Column>()?;
+        let stored = own.fields().get(column.index())?;
+        if stored.name() != "execution_id" || kind.is_some_and(|kind| kind != stored.data_type()) {
+            return None;
+        }
+        // Both tables name an execution's identity alike.
+        let visible = Arc::clone(visible).transform(|expr| {
+            let Some(column) = expr.downcast_ref::<Column>() else {
+                return Ok(Transformed::no(expr));
+            };
+            let name = own.field(column.index()).name();
+            let column = Column::new(name, lifecycles.index_of(name)?);
+            Ok(Transformed::yes(Arc::new(column) as Arc<dyn PhysicalExpr>))
+        });
+        let visible = visible.ok()?.data;
+        let kept = split_conjunction(self.keep.as_ref()?);
+        split_conjunction(&visible)
+            .iter()
+            .all(|demand| kept.contains(demand))
+            .then(|| Arc::clone(shown))
+    }
 }
 
 impl DisplayAs for PublishedExec {
@@ -784,6 +828,10 @@ impl ExecutionPlan for PublishedExec {
     /// filter that reads their parent's [`FRAMED`] columns, as a scoped
     /// reader's does.
     ///
+    /// The executions a join seeks are offered over the stored identity when
+    /// the join compares it as a scoped reader sees it. A filter a caller
+    /// wrote is offered as it is.
+    ///
     /// # Errors
     /// Returns the error of rewriting a filter over an input.
     fn gather_filters_for_pushdown(
@@ -793,6 +841,19 @@ impl ExecutionPlan for PublishedExec {
         _config: &ConfigOptions,
     ) -> DataFusionResult<FilterDescription> {
         let own = self.schema();
+        let parent_filters = parent_filters
+            .into_iter()
+            .map(|filter| {
+                if !filter.is::<DynamicFilterPhysicalExpr>() {
+                    return Ok(filter);
+                }
+                let keys = filter.children().into_iter().map(|key| self.unmasked(key));
+                match keys.collect::<Option<Vec<_>>>() {
+                    Some(keys) => filter.with_new_children(keys),
+                    None => Ok(filter),
+                }
+            })
+            .collect::<DataFusionResult<Vec<_>>>()?;
         let mut description = FilterDescription::new();
         for (input, columns) in self.inputs.iter().zip([&FRAMED[..1], &FRAMED[..]]) {
             let schema = input.schema();

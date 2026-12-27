@@ -145,44 +145,58 @@ impl Board {
         }
     }
 
-    /// The operators and metrics of `sql`, run to its end as Wyrd's own
-    /// discovery read.
+    /// The rows of `sql`, run as Wyrd's own discovery read.
     ///
     /// # Panics
-    /// Panics when it does not run or returns no plan.
-    async fn analyzed(&self, caller: &Caller, sql: &str, params: &[QueryParam]) -> String {
+    /// Panics when it does not run.
+    async fn discovered(
+        &self,
+        caller: &Caller,
+        sql: &str,
+        params: &[QueryParam],
+    ) -> Vec<BTreeMap<String, Value>> {
         let mut caller = caller.clone();
         caller.request_id = RequestId::now_v7();
-        let rows = BoundedQuery::new(self.server.state().analytics().clone())
+        BoundedQuery::new(self.server.state().analytics().clone())
             .discovering(true)
             .run_keyed(
                 caller,
-                format!("EXPLAIN ANALYZE {sql}"),
+                sql.to_owned(),
                 params.to_vec(),
                 16,
                 None,
                 &CancellationToken::new(),
             )
             .await
-            .unwrap_or_else(|error| panic!("the read runs: {error:?}\n{sql}"));
+            .unwrap_or_else(|error| panic!("the read runs: {error:?}\n{sql}"))
+    }
+
+    /// The operators and metrics of `sql`, run to its end as Wyrd's own
+    /// discovery read.
+    ///
+    /// # Panics
+    /// Panics when it does not run or returns no plan.
+    async fn analyzed(&self, caller: &Caller, sql: &str, params: &[QueryParam]) -> String {
+        let explained = format!("EXPLAIN ANALYZE {sql}");
+        let rows = self.discovered(caller, &explained, params).await;
         let plan = rows.iter().filter_map(|row| row.get("plan"));
         let plan: Vec<_> = plan.filter_map(Value::as_str).collect();
         assert!(!plan.is_empty(), "a plan is returned: {rows:?}");
         plan.join("\n")
     }
 
-    /// How many published lifecycle files hold admissions of the day `days`
+    /// How many published files of `table` hold admissions of the day `days`
     /// from midnight, and how many rows all of them hold.
     ///
     /// # Panics
     /// Panics when the published files cannot be read.
-    async fn stored(&self, days: i64) -> (usize, u64) {
+    async fn stored(&self, table: &str, days: i64) -> (usize, u64) {
         let files = self
             .server
             .published_hot_files_for_test(
                 self.server.data_tenant_id(),
                 "bifrost.verification",
-                "executions",
+                table,
             )
             .await
             .expect("published files read");
@@ -297,7 +311,11 @@ async fn windows_hold_each_execution_once_across_midnight() {
                 execution.publish(ended);
             }
             board.server.flush_bifrost().await.expect("Scribe flushes");
-            assert_eq!(board.stored(0).await.1, 19, "every version is stored");
+            assert_eq!(
+                board.stored("executions", 0).await.1,
+                19,
+                "every version is stored"
+            );
         }
 
         for (jwt, window, expected) in [
@@ -580,7 +598,8 @@ async fn discovery_costs_the_same_at_one_and_at_fifty() {
 /// A day long past holds executions too. An admission window opens none of its
 /// files, nor any of the other side of a midnight it stops at. A finish window
 /// opens the day its winners were admitted on, across midnight, and still none
-/// of the day long past. A scoped reader's windows open no more than anyone's.
+/// of the day long past. A scoped reader's reads open no more than anyone's,
+/// and find the same history before an execution.
 ///
 /// # Panics
 /// Panics when a read opens a file of another day, scans the table without its
@@ -619,7 +638,7 @@ async fn discovery_opens_only_the_days_its_window_needs() {
     }
     let mut stored = BTreeMap::new();
     for day in [-9, -1, 0] {
-        stored.insert(day, board.stored(day).await.0);
+        stored.insert(day, board.stored("executions", day).await.0);
     }
     assert!(stored.values().all(|files| *files > 0), "{stored:?}");
 
@@ -628,6 +647,13 @@ async fn discovery_opens_only_the_days_its_window_needs() {
     let account = as_user(reader_id, &reader);
     bind_at(&board.server, &account, "viewer", &board.card).await;
     let reader = resolve_caller_from_jwt(&board.server, &reader).await;
+    let (other, _) = board.fixture.service("other-svc").await.expect("service");
+    let (both_id, both) = user(&board.server, "published-reader-of-two", &[]).await;
+    let account = as_user(both_id, &both);
+    for card in [&board.card, &other] {
+        bind_at(&board.server, &account, "viewer", card).await;
+    }
+    let both = resolve_caller_from_jwt(&board.server, &both).await;
     let tenant = caller.data_tenant_id.to_string();
     let day = |days| board.midnight + Duration::days(days);
     for (from, to, files) in [
@@ -699,10 +725,17 @@ async fn discovery_opens_only_the_days_its_window_needs() {
     let last = executions.last().expect("the last execution").execution();
     let current = VerifySql::drift_current(last, true);
     let before = VerifySql::drift_predecessors(&board.binding.to_string(), day(1), last, true);
+    let mut kept = 0;
+    for day in [-1, 0] {
+        kept += board.stored("execution_history", day).await.0;
+    }
+    assert!(board.stored("execution_history", -9).await.0 > 0);
     for (label, caller, statement, files) in [
         ("current", &caller, &current, stored[&0]),
         ("current to a scoped reader", &reader, &current, stored[&0]),
         ("before", &caller, &before, near),
+        ("before to a scoped reader", &reader, &before, near),
+        ("before to a reader of two", &both, &before, near),
     ] {
         let plan = board
             .analyzed(caller, &statement.sql, &statement.params)
@@ -711,9 +744,25 @@ async fn discovery_opens_only_the_days_its_window_needs() {
         // what came before first finds its binding's.
         let read = scans(&plan);
         assert!(read.len() >= 3, "{label}: {plan}");
-        for scan in read {
+        let (history, versions) = read.split_last().expect("the history is read last");
+        for scan in versions {
             assert!(unpruned(scan) <= files, "{label}: at most {files}: {plan}");
         }
+        assert!(unpruned(history) <= kept, "{label}: at most {kept}: {plan}");
+    }
+
+    // All of the binding's that finished before the next day, oldest first.
+    let earlier = [1, 4, 7, 2, 5, 8].map(|at| json!(executions[at].execution()));
+    let everyones = board.discovered(&caller, &before.sql, &before.params).await;
+    let found: Vec<_> = everyones.iter().map(|row| &row["execution_id"]).collect();
+    assert_eq!(found, earlier.each_ref());
+    assert!(
+        everyones.iter().all(|row| !row["requirements"].is_null()),
+        "each has its output: {everyones:?}"
+    );
+    for reader in [&reader, &both] {
+        let rows = board.discovered(reader, &before.sql, &before.params).await;
+        assert_eq!(rows, everyones);
     }
     board.server.shutdown().await.expect("the server stops");
 }

@@ -60,8 +60,8 @@ pub use rum::EventsTable as RumEventsTable;
 pub use storage::ObjectsTable;
 pub use traces::SpansTable;
 pub use verification::{
-    ApprovalsTable, DeliveriesTable, EvidenceTable, ExecutionEventsTable, ExecutionInputsTable,
-    ExecutionOutputsTable, ResultsTable,
+    ApprovalsTable, DeliveriesTable, EvidenceTable, ExecutionEventsTable, ExecutionHistoryTable,
+    ExecutionInputsTable, ExecutionOutputsTable, ExecutionsTable, ResultsTable,
 };
 
 /// Errors from pure table schema and projection operations.
@@ -1332,11 +1332,25 @@ pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 27] {
     &BUILTIN_TABLES
 }
 
+/// Declared system tables no ordinary store creates: a shipped server neither
+/// lists nor resolves them, and a test creates them on its own isolated store.
+#[cfg(any(test, feature = "test-support"))]
+pub static PROSPECTIVE_TABLES: [BuiltinTableDefinition; 2] = [
+    definition::<ExecutionHistoryTable>(),
+    definition::<ExecutionsTable>(),
+];
+
 /// Resolve a canonical built-in by logical namespace and table name.
+///
+/// Under `test-support` this also resolves the [`PROSPECTIVE_TABLES`], which
+/// stay out of [`builtin_tables`].
 #[must_use]
 pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTableDefinition> {
-    BUILTIN_TABLES
-        .iter()
+    let definitions = BUILTIN_TABLES.iter();
+    #[cfg(any(test, feature = "test-support"))]
+    let definitions = definitions.chain(&PROSPECTIVE_TABLES);
+    definitions
+        .into_iter()
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 

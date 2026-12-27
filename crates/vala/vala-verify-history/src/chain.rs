@@ -21,6 +21,7 @@
 
 use std::borrow::Cow;
 
+use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
@@ -46,13 +47,18 @@ const BATCH_DOMAIN: &[u8] = b"wyrd.verification.history.batch.v1";
 /// The digest domain of a frame's transport identity.
 const FRAME_DOMAIN: &[u8] = b"wyrd.verification.history.frame.v1";
 
-/// The execution a history belongs to.
+/// The execution a history belongs to, and where its frames are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryKey {
     /// Its tenant.
     pub tenant: DataTenantId,
     /// The execution.
     pub execution: ExecutionId,
+    /// When it was admitted, fixed before its input is staged. Every frame is
+    /// stored under it, so a history stays together whatever day a revision
+    /// is written on. It places a history and does not identify its content,
+    /// so no digest covers it.
+    pub admission_at: DateTime<Utc>,
 }
 
 /// One exact revision of a history.

@@ -10,9 +10,10 @@ use std::sync::Arc;
 
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
-use chrono::Utc;
+use chrono::{SubsecRound as _, Utc};
 use tokio_util::sync::CancellationToken;
 use vala_verify::DirectError;
+use vala_verify_history::HistoryKey;
 use wyrd_runtime::outbox::OutboxFull;
 use wyrd_runtime::permission::{Action, PermissionScope, Resource};
 use wyrd_runtime::principal::PrincipalId;
@@ -35,6 +36,7 @@ use wyrd_spec::verification::execution::{
 use wyrd_spec::verification::report::{
     InspectionUnavailableReason, ReportSelection, ReviewInspection, select_report,
 };
+use wyrd_spec::verification::state::ExecutionIdentity;
 use wyrd_spec::verification::{
     VerificationBindingStatus, VerificationExecutionStatus, VerifierReadiness,
 };
@@ -49,9 +51,11 @@ use wyrd_sql::queries::verifier_executions::{
 use crate::cache::{Db, Target};
 use crate::domain_state::VerificationState;
 use crate::github_delivery::GithubDeliveries;
+use crate::history::{FrameOwner, HISTORY_TABLE};
 use crate::hosted::blocks::HostedBlocks;
 use crate::inputs::InputResolver;
 use crate::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
+use crate::runtime::SubmissionCapacity;
 use crate::submissions::{AdmissionReply, Queued};
 use crate::telemetry::{ExecutionMode, ExecutionTelemetry};
 use wyrd_server_auth::Caller;
@@ -72,8 +76,8 @@ mod evidence;
 mod feedback;
 mod inspection;
 
-pub(crate) use direct::HostedEngine;
 pub use direct::ScribeRecording;
+pub(crate) use direct::{CAPACITY_WAIT, HostedEngine};
 pub(crate) use inspection::{InputDownload, Presented};
 
 use direct::DirectCall;
@@ -795,7 +799,7 @@ impl<'a> VerificationControl<'a> {
             .as_ref()
             .ok()
             .map(|target| CardPermissionScope::exact(&target.subject, request.card_uid.clone()));
-        let required = match target {
+        let required = match &target {
             Ok(target) => Permission::verifier_run(CardPermissionScope::exact(
                 &target.verifier,
                 request.verifier_card_uid.clone(),
@@ -827,6 +831,110 @@ impl<'a> VerificationControl<'a> {
         .map_err(|error| {
             WyrdError::internal(format!("the request cannot be canonicalized: {error}"))
         })?;
+        let capacity = self.state.verification.reserve_submission()?;
+        let execution_id = submission.execution_id;
+        let (reply, admitted) = AdmissionReply::channel();
+        match target {
+            Ok(target) if self.state.postgres.wyrd().selects_progress() => {
+                self.submit_selected(capacity, caller, &target, submission, reply)?;
+            }
+            _ => self.submit_recorded(capacity, caller, subject.as_ref(), submission, reply)?,
+        }
+        match admitted.await {
+            Ok(SubmissionOutcome::Accepted | SubmissionOutcome::Refused(_)) => {
+                Ok(EnqueueVerificationResponse { execution_id })
+            }
+            Ok(SubmissionOutcome::Replayed(original)) => Ok(EnqueueVerificationResponse {
+                execution_id: original,
+            }),
+            Ok(SubmissionOutcome::Conflict { original }) => {
+                Err(WyrdError::RegistryIdempotencyConflict {
+                    message: "this Idempotency-Key already names a different verification request"
+                        .to_owned(),
+                    details: serde_json::json!({ "execution_id": original }),
+                })
+            }
+            Err(_lost) => Err(WyrdError::ServiceUnavailable {
+                message: "the submission was not admitted; retry with the same Idempotency-Key"
+                    .to_owned(),
+                details: serde_json::json!({ "retry_after_seconds": STAGING_RETRY_AFTER_SECONDS }),
+            }),
+        }
+    }
+
+    /// Stage `submission`'s values as the first revision of its execution's
+    /// history, pinned to the exact `target` it resolved to, and admit it on
+    /// `capacity` with that revision selected.
+    ///
+    /// The history is the one store of the values; the handoff carries only
+    /// the submission's coordination identity. Its admission instant is fixed
+    /// here, before anything is staged.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationInputTooLarge`] when the values cannot
+    /// be recorded, or leave no room for what the Verifier records.
+    fn submit_selected(
+        &self,
+        capacity: SubmissionCapacity,
+        caller: &Caller,
+        target: &Target,
+        mut submission: Submission,
+        reply: AdmissionReply,
+    ) -> Result<(), WyrdError> {
+        let request = &mut submission.request;
+        let input = vala_verify_history::Admission {
+            identity: ExecutionIdentity {
+                verifier: target.verifier.clone(),
+                subject: target.subject.clone(),
+                deployment_environment: request.deployment_environment.clone(),
+                group_id: request.group_id.clone(),
+                owner_card_uid: wyrd_runtime::owning_root(
+                    &caller.principal,
+                    &caller.delegation_chain,
+                )
+                .cloned(),
+            },
+            inputs: std::mem::take(&mut request.inputs),
+            routes: std::mem::take(&mut request.execution_route_overrides),
+        };
+        let key = HistoryKey {
+            tenant: caller.data_tenant_id,
+            execution: submission.execution_id,
+            // PostgreSQL and Bifrost keep microseconds.
+            admission_at: Utc::now().trunc_subsecs(6),
+        };
+        let owner = FrameOwner {
+            parent: submission.request.card_uid.clone(),
+            attribution: caller.attribution(),
+        };
+        self.state.verification.submit_history(
+            capacity,
+            key,
+            &owner,
+            &target.spec,
+            &input,
+            Queued {
+                admission: Admission::Submitted(submission),
+                claim: None,
+                reply: Some(reply),
+            },
+        )
+    }
+
+    /// Stage `submission`'s values as its execution's inputs row, naming
+    /// `subject` when its Card resolved, and admit it on `capacity`.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationInputTooLarge`] for inputs past a
+    /// Variant limit, and an internal error when the row cannot be encoded.
+    fn submit_recorded(
+        &self,
+        capacity: SubmissionCapacity,
+        caller: &Caller,
+        subject: Option<&CardPermissionScope>,
+        submission: Submission,
+        reply: AdmissionReply,
+    ) -> Result<(), WyrdError> {
         let now = Utc::now();
         let row = ResultPayloadBuilder::new(
             ResultRun {
@@ -835,7 +943,7 @@ impl<'a> VerificationControl<'a> {
                 // The inputs row records no Verifier version.
                 verifier_version: "",
                 card_uid: &submission.request.card_uid,
-                subject: subject.as_ref(),
+                subject,
                 owner_card_uid: wyrd_runtime::owning_root(
                     &caller.principal,
                     &caller.delegation_chain,
@@ -857,9 +965,6 @@ impl<'a> VerificationControl<'a> {
         let mut submission = submission;
         std::mem::take(&mut submission.request.inputs);
         std::mem::take(&mut submission.request.execution_route_overrides);
-        let capacity = self.state.verification.reserve_submission()?;
-        let execution_id = submission.execution_id;
-        let (reply, admitted) = AdmissionReply::channel();
         self.state.verification.submit(
             capacity,
             caller.data_tenant_id,
@@ -870,26 +975,7 @@ impl<'a> VerificationControl<'a> {
                 reply: Some(reply),
             },
         );
-        match admitted.await {
-            Ok(SubmissionOutcome::Accepted | SubmissionOutcome::Refused(_)) => {
-                Ok(EnqueueVerificationResponse { execution_id })
-            }
-            Ok(SubmissionOutcome::Replayed(original)) => Ok(EnqueueVerificationResponse {
-                execution_id: original,
-            }),
-            Ok(SubmissionOutcome::Conflict { original }) => {
-                Err(WyrdError::RegistryIdempotencyConflict {
-                    message: "this Idempotency-Key already names a different verification request"
-                        .to_owned(),
-                    details: serde_json::json!({ "execution_id": original }),
-                })
-            }
-            Err(_lost) => Err(WyrdError::ServiceUnavailable {
-                message: "the submission was not admitted; retry with the same Idempotency-Key"
-                    .to_owned(),
-                details: serde_json::json!({ "retry_after_seconds": STAGING_RETRY_AFTER_SECONDS }),
-            }),
-        }
+        Ok(())
     }
 
     /// Resolve a direct execution's target through
@@ -1029,7 +1115,8 @@ impl<'a> VerificationControl<'a> {
     /// The record reader of an execution read: `tenant`'s SYSTEM principal
     /// granted only `bifrost.verification.execution_inputs`, `results`,
     /// `execution_outputs`, `execution_events`, `evidence`, and `approvals`,
-    /// serving `caller` when one reads, or no one for background delivery.
+    /// and `execution_history` where the queue selects progress, serving
+    /// `caller` when one reads, or no one for background delivery.
     ///
     /// # Errors
     /// Returns a registry error when the SYSTEM principal cannot be read, and
@@ -1045,7 +1132,8 @@ impl<'a> VerificationControl<'a> {
             .await
             .map_err(registry_db_error)?
             .map(PrincipalId::new);
-        let tables = [
+        let history = self.state.postgres.wyrd().selects_progress();
+        let tables: Vec<_> = [
             "execution_inputs",
             "results",
             "execution_outputs",
@@ -1053,7 +1141,10 @@ impl<'a> VerificationControl<'a> {
             "evidence",
             "approvals",
         ]
-        .map(|name| TableRef::new(BifrostNamespace::Verification, name));
+        .into_iter()
+        .chain(history.then_some(HISTORY_TABLE))
+        .map(|name| TableRef::new(BifrostNamespace::Verification, name))
+        .collect();
         let mut read = SystemReadAuthority::resolve(
             &self.state.bifrost,
             &self.state.postgres,

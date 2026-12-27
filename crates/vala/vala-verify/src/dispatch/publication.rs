@@ -8,9 +8,6 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::verification::PublicationName;
 use wyrd_spec::verification::execution::{Producer, PublicationKind};
 
-use crate::progress::ClaimRecording;
-use crate::state::RunState;
-
 /// One call asking to publish, as its producer attempt makes it.
 #[derive(Debug, Clone)]
 pub struct PublishCall {
@@ -57,9 +54,9 @@ impl PublicationSource {
 /// How a host retains published content.
 ///
 /// Both operations authorize, bound and store the content the host's own
-/// way, then accept it into the `run` they are given, which holds the
-/// execution's receipts and budget.
-pub trait PublicationHost<W: ClaimRecording> {
+/// way, then accept it into the `run` they are given, the host's handle on
+/// the live state that holds the execution's receipts and budget.
+pub trait PublicationHost<R: ?Sized> {
     /// The refusal the publishing caller reads.
     type Error;
 
@@ -73,7 +70,7 @@ pub trait PublicationHost<W: ClaimRecording> {
     /// when the accepted change must start the background flush.
     fn publish_path(
         &self,
-        run: &RunState<W>,
+        run: &R,
         call: &PublishCall,
         path: &str,
     ) -> impl Future<Output = Result<PublicationKind, Self::Error>> + Send;
@@ -88,7 +85,7 @@ pub trait PublicationHost<W: ClaimRecording> {
     /// background flush.
     fn publish_json(
         &self,
-        run: &RunState<W>,
+        run: &R,
         call: &PublishCall,
         value: Value,
     ) -> Result<PublicationKind, Self::Error>;
@@ -98,23 +95,20 @@ pub trait PublicationHost<W: ClaimRecording> {
 ///
 /// It fixes the execution whose receipts and budget a call meets and the
 /// attempt a publication is attributed to, so no caller chooses either.
-pub struct Publisher<W: ClaimRecording> {
+pub struct Publisher<R: ?Sized> {
     /// The execution's live state.
-    run: Arc<RunState<W>>,
+    run: Arc<R>,
     /// The publishing attempt.
     producer: Producer,
 }
 
-impl<W: ClaimRecording> Publisher<W> {
+impl<R: ?Sized> Publisher<R> {
     /// The publisher of attempt `producer` of the execution `run`.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] outside a recorded execution or a
     /// step, neither of which can publish.
-    pub fn bind(
-        run: Option<&Arc<RunState<W>>>,
-        producer: Option<&Producer>,
-    ) -> Result<Self, BlockError> {
+    pub fn bind(run: Option<&Arc<R>>, producer: Option<&Producer>) -> Result<Self, BlockError> {
         let (Some(run), Some(producer)) = (run, producer) else {
             return Err(super::terminal(
                 "publish is available only to a step Agent of an execution",
@@ -136,7 +130,7 @@ impl<W: ClaimRecording> Publisher<W> {
     /// Panics outside a Tokio runtime when a path publication freezes the
     /// workspace path or when the accepted change must start the background
     /// flush.
-    pub async fn publish<H: PublicationHost<W>>(
+    pub async fn publish<H: PublicationHost<R>>(
         &self,
         host: &H,
         id: &str,

@@ -42,7 +42,7 @@ use crate::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
 
 /// How long a claim's record waits for outbox capacity in one reservation
 /// before it waits again.
-const CAPACITY_WAIT: Duration = Duration::from_mins(1);
+pub(crate) const CAPACITY_WAIT: Duration = Duration::from_mins(1);
 
 /// The process's one verification engine over its resources `R`, Scribe
 /// outbox and submission queue.
@@ -254,10 +254,10 @@ impl ExecutionResources<DirectCall<'_>> for Arc<HostedBlocks> {
 pub struct ScribeRecording {
     /// The process outbox, which delivers, retries and accounts for every
     /// staged row.
-    outbox: Arc<ScribeOutbox>,
+    pub(crate) outbox: Arc<ScribeOutbox>,
     /// The process workloads whose CPU lanes prepare each state revision as
     /// its tenant's verification work.
-    workloads: WorkloadManager,
+    pub(crate) workloads: WorkloadManager,
 }
 
 impl ScribeRecording {

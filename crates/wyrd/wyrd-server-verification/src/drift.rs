@@ -181,7 +181,7 @@ impl ObservationWindow {
 
     /// Render `value` as a microsecond UTC timestamp string literal, which
     /// Oracle coerces to the `created_at` column type.
-    pub(super) fn instant(value: DateTime<Utc>) -> String {
+    pub(crate) fn instant(value: DateTime<Utc>) -> String {
         Self::text(&value.to_rfc3339_opts(SecondsFormat::Micros, true))
     }
 

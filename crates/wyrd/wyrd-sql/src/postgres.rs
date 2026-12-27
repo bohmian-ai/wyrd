@@ -73,6 +73,9 @@ pub struct WyrdPostgres {
     /// Whether both pools were built from one shared login
     /// ([`ResolvedDsns::shares_login`]), which selects the tenant-login checks.
     shared_login: bool,
+    /// Whether the database's queue selects progress.
+    #[cfg(any(test, feature = "test-support"))]
+    selects_progress: bool,
 }
 
 impl WyrdPostgres {
@@ -101,6 +104,8 @@ impl WyrdPostgres {
             app,
             platform_admin: Some(platform_admin),
             shared_login: dsns.shares_login(),
+            #[cfg(any(test, feature = "test-support"))]
+            selects_progress: false,
         })
     }
 
@@ -145,7 +150,29 @@ impl WyrdPostgres {
             app,
             platform_admin,
             shared_login: false,
+            selects_progress: false,
         }
+    }
+
+    /// Serve a database on which [`crate::migrate_verification_progress`]
+    /// ran, so every queue statement names the relation it installed.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_selected_progress(mut self) -> Self {
+        self.selects_progress = true;
+        self
+    }
+
+    /// Whether this handle serves a database whose queue selects progress.
+    ///
+    /// Always `false` in a shipped build: only a test composition installs
+    /// `verification_progress`.
+    #[must_use]
+    pub const fn selects_progress(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        return self.selects_progress;
+        #[cfg(not(any(test, feature = "test-support")))]
+        false
     }
 
     /// Borrow the RLS-scoped tenant pool.
@@ -167,7 +194,13 @@ impl WyrdPostgres {
     /// that requires cross-tenant maintenance must fail fast when this is `None`.
     #[must_use]
     pub fn operator_pool(&self) -> Option<OperatorPool> {
-        self.platform_admin.clone().map(OperatorPool::from)
+        let operator = self.platform_admin.clone().map(OperatorPool::from);
+        #[cfg(any(test, feature = "test-support"))]
+        let operator = operator.map(|mut operator| {
+            operator.selects_progress = self.selects_progress;
+            operator
+        });
+        operator
     }
 
     /// Acquire one plain connection from the app pool.
@@ -198,6 +231,11 @@ impl WyrdPostgres {
     ) -> Result<TenantConn<'_>, SqlError> {
         let mut lifecycle = PoolAcquireLifecycle::begin(&self.app);
         let result = TenantConn::acquire(&self.app, data_tenant_id).await;
+        #[cfg(any(test, feature = "test-support"))]
+        let result = result.map(|mut conn| {
+            conn.selects_progress = self.selects_progress;
+            conn
+        });
         lifecycle.finish(&result);
         result
     }

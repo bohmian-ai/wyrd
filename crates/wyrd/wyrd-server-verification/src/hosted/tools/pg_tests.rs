@@ -334,11 +334,7 @@ fn retries_keep_their_actions_spent_time() {
 ///
 /// # Panics
 /// Panics when a `UUIDv7` is not a Card UID.
-fn execution(
-    state: &VerificationState,
-    caller: &Caller,
-    verifier: &CardUid,
-) -> Arc<HostedRunState> {
+fn execution(state: &VerificationState, caller: &Caller, verifier: &CardUid) -> Arc<dyn HostedRun> {
     let subject = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("uid");
     Arc::new(RunState::new(
         ScribeRecording::new(

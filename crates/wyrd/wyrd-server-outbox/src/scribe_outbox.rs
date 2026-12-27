@@ -89,9 +89,9 @@ use bifrost_oracle::tables::storage::{INTAKE_ID, ObjectsTable};
 use bifrost_oracle::tables::traces::project_resource_spans;
 use bifrost_oracle::tables::{
     ApprovalsTable, AuditLogTable, DeliveriesTable, DestinationTestsTable, DomainTable,
-    EvidenceTable, ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable,
-    PullRequestReviewsTable, QueryProfilesTable, ResultsTable, RumEventsTable, SpansTable,
-    StorageHourlyTable, UsageHourlyTable,
+    EvidenceTable, ExecutionEventsTable, ExecutionHistoryTable, ExecutionInputsTable,
+    ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable, ResultsTable,
+    RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -156,6 +156,15 @@ pub const SCRIBE_LANES: usize = HASHED_LANES + 2;
 
 /// Lanes a tenant's keyed writes are hashed over.
 const HASHED_LANES: usize = 4;
+
+/// The lane a tenant's writes keyed by `key` are written in, in order, while
+/// writes in another lane do not wait for them.
+#[must_use]
+pub fn keyed_lane(key: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish() % HASHED_LANES as u64
+}
 
 /// The lane of every pull request review history row, apart from the
 /// hashed lanes, so a slow, refused or retried history write never holds
@@ -373,7 +382,8 @@ pub enum ScribeWrite {
     /// subscriber's acceptance of published deferred evidence
     /// ([`ScribeTable::Evidence`]), a decision of an approval occurrence
     /// ([`ScribeTable::Approvals`]), a GitHub delivery outcome
-    /// ([`ScribeTable::ExecutionEvents`]), one execution admitted for a pull
+    /// ([`ScribeTable::ExecutionEvents`]), one frame of an execution's history
+    /// ([`ScribeTable::ExecutionHistory`]), one execution admitted for a pull
     /// request review generation ([`ScribeTable::PullRequestReviews`]), one
     /// notification test send ([`ScribeTable::DestinationTests`]), or one
     /// settled delivery attempt ([`ScribeTable::Deliveries`]).
@@ -905,6 +915,9 @@ pub enum ScribeTable {
     /// `bifrost.verification.execution_events`, one row per accepted
     /// revision of an execution's recoverable state.
     ExecutionEvents,
+    /// `bifrost.verification.execution_history`, one row per frame of an
+    /// execution's private history. No ordinary store creates it.
+    ExecutionHistory,
     /// `bifrost.verification.evidence`, one row per subscriber acceptance of
     /// published deferred evidence.
     Evidence,
@@ -942,7 +955,7 @@ pub enum ScribeTable {
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -952,6 +965,7 @@ impl ScribeTable {
         Self::ExecutionInputs,
         Self::Objects,
         Self::ExecutionEvents,
+        Self::ExecutionHistory,
         Self::Evidence,
         Self::Approvals,
         Self::Deliveries,
@@ -981,6 +995,7 @@ impl ScribeTable {
             Self::ExecutionInputs => "bifrost.verification.execution_inputs",
             Self::Objects => "bifrost.storage.objects",
             Self::ExecutionEvents => "bifrost.verification.execution_events",
+            Self::ExecutionHistory => "bifrost.verification.execution_history",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
             Self::Deliveries => "bifrost.verification.deliveries",
@@ -1028,6 +1043,9 @@ impl ScribeTable {
             Self::Objects => TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME),
             Self::ExecutionEvents => {
                 TableRef::new(BifrostNamespace::Verification, ExecutionEventsTable::NAME)
+            }
+            Self::ExecutionHistory => {
+                TableRef::new(BifrostNamespace::Verification, ExecutionHistoryTable::NAME)
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
@@ -2631,11 +2649,7 @@ impl OutboxSink for ScribeSink {
             | ScribeWrite::ServerSpans { .. }
             | ScribeWrite::StorageHourly { .. } => None,
         };
-        key.map_or(0, |key| {
-            let mut hasher = DefaultHasher::new();
-            key.hash(&mut hasher);
-            hasher.finish() % HASHED_LANES as u64
-        })
+        key.map_or(0, keyed_lane)
     }
 
     /// Captured content bytes for a capture, the encoded size of a server

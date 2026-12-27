@@ -216,6 +216,7 @@ fn stage_object_denial(
 
 /// Executes and settles an already-authorized query statement against
 /// [`Bifrost`] without requiring server auth or HTTP owners.
+#[derive(Clone)]
 pub struct AuthorizedQueryRunner {
     /// Shared Bifrost runtime owning Gate, Oracle, controls, and outbox.
     bifrost: Arc<Bifrost>,

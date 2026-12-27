@@ -39,6 +39,8 @@ mod pg_tenant_slug;
 mod pg_verification_bindings;
 /// Per-author finding feedback revisions, paging and tenant isolation.
 mod pg_verification_feedback;
+/// The prospective queue migration and the selected progress it installs.
+mod pg_verification_progress;
 mod pg_verifier_executions;
 /// Workspace deletion: recovery, holds, removal and reapplied decisions.
 mod pg_workspace_deletions;

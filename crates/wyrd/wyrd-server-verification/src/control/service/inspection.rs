@@ -54,16 +54,20 @@ use super::VerificationControl;
 use crate::approvals::ApprovalDecisions;
 use crate::cache::exact_ref;
 use crate::github_delivery::GithubDeliveries;
+use crate::history::{self, ScribeFrames};
 use crate::hosted::publications::published_object;
 use crate::inputs::{DirectResult, InputResolver};
 use crate::state;
-use vala_verify::StateError;
+use vala_verify::{StateError, read_history};
+use wyrd_runtime::resources::ByteLedger;
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
+use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_foundation::registry_db_error;
 use wyrd_server_outbox::ScribeWrite;
 use wyrd_server_registry::storage::inventory::ObjectInventory;
 use wyrd_server_registry::storage::routes::minting_storage_caller;
+use wyrd_spec::DataTenantId;
 
 /// Audit operation of an invocation page read.
 const LIST_INVOCATIONS: &str = "verification.execution.invocations";
@@ -598,7 +602,14 @@ impl<'a> VerificationControl<'a> {
             .await?;
         conn.commit().await.map_err(registry_db_error)?;
         let records = InputResolver::new(&query, None);
-        let (revision, state) = accepted(execution_id, queued.as_ref(), &records).await?;
+        let memory = self.state.resources.memory();
+        let (revision, state) = accepted(
+            execution_id,
+            queued.as_ref(),
+            &records,
+            (caller.data_tenant_id, &query, memory),
+        )
+        .await?;
         let mut direct = None;
         let exact = |reference: &CardRef| {
             reference
@@ -732,7 +743,14 @@ impl<'a> VerificationControl<'a> {
         let query = self.records(&mut conn, tenant, None).await?;
         conn.commit().await.map_err(registry_db_error)?;
         let records = InputResolver::new(&query, None);
-        let (revision, state) = accepted(execution_id, queued.as_ref(), &records).await?;
+        let memory = self.state.resources.memory();
+        let (revision, state) = accepted(
+            execution_id,
+            queued.as_ref(),
+            &records,
+            (tenant, &query, memory),
+        )
+        .await?;
         let approvals: Vec<ApprovalId> = state
             .approvals
             .iter()
@@ -1304,15 +1322,25 @@ fn content_url(
 /// since only a lease holder writes execution state. Without a queue row
 /// the state is recovered: retained history may outlive the row.
 ///
+/// Where the row selects progress, that exact revision of `tenant`'s history
+/// is read with `query`, charged to `memory` while it is folded.
+///
 /// # Errors
-/// As [`state::accepted`].
+/// As [`state::accepted`] and [`read_history`].
 async fn accepted(
     execution_id: ExecutionId,
     queued: Option<&ExecutionStatus>,
     records: &InputResolver<'_>,
+    (tenant, query, memory): (DataTenantId, &AuthorizedQueryRunner, &ByteLedger),
 ) -> Result<(i64, ExecutionState), StateError> {
     if queued.is_some_and(|queued| !queued.claimed) {
         return Ok((0, ExecutionState::fresh()));
+    }
+    if let Some(progress) = queued.and_then(|queued| queued.progress) {
+        let (key, selected) = history::selected(tenant, execution_id, progress);
+        let frames = ScribeFrames::new(query.clone(), key, selected.revision);
+        let read = read_history(frames, memory, key, selected).await?;
+        return Ok((selected.revision, read.state));
     }
     state::accepted(execution_id, records).await
 }

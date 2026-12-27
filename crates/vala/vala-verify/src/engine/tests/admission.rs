@@ -75,15 +75,17 @@ fn only_a_wholly_durable_input_is_selected() {
             "answer": { "kind": "json", "value": "x".repeat(600_000) },
         }))
         .expect("the input decodes"),
+        routes: BTreeMap::new(),
     };
     for lost in [true, false] {
         let key = HistoryKey {
             tenant: DataTenantId::new_v7(),
             execution: ExecutionId::new_v7(),
+            admission_at: DateTime::UNIX_EPOCH,
         };
         let capacity = engine.reserve_submission().expect("capacity is free");
         engine
-            .submit_history(capacity, key, &target.spec, &input, "history")
+            .submit_history(capacity, key, &(), &target.spec, &input, "history")
             .expect("the input is staged");
         let history = &engine.recording.history;
         let mut staged = history.staged.lock().expect("staged").remove(0);
@@ -137,6 +139,7 @@ fn work_that_can_never_fit_is_refused() {
             "answer": { "kind": "json", "value": answer },
         }))
         .expect("the input decodes"),
+        routes: BTreeMap::new(),
     };
     let fanout = |count: u32, more: Value| {
         let mut step = json!({
@@ -900,9 +903,10 @@ fn work_that_can_never_fit_is_refused() {
         let key = HistoryKey {
             tenant: DataTenantId::new_v7(),
             execution: ExecutionId::new_v7(),
+            admission_at: DateTime::UNIX_EPOCH,
         };
         let capacity = engine.reserve_submission().expect("capacity is free");
-        let submitted = engine.submit_history(capacity, key, spec, &input(answer), "history");
+        let submitted = engine.submit_history(capacity, key, &(), spec, &input(answer), "history");
         let staged = || engine.recording.history.staged.lock().expect("staged");
         assert_eq!(submitted.is_ok(), fits, "{case}: {submitted:?}");
         assert_eq!(staged().len(), usize::from(fits), "{case}");

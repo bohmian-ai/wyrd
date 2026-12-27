@@ -498,6 +498,12 @@ impl<W: VerificationRecording + 'static> RunState<W> {
 }
 
 impl<W: HistoryRecording, L: HistoryLease> RunState<SelectedProgress<W, L>> {
+    /// What the execution was admitted with, as its selected history pins it.
+    #[must_use]
+    pub fn admission(&self) -> &Admission {
+        &self.origin
+    }
+
     /// `engine` as [`Self::restore`] makes it, and what `copy` takes for its
     /// run of the admission the execution started from. `copy` is called only
     /// once the memory of a copy is charged.

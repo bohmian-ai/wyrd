@@ -94,7 +94,7 @@ fn window() -> DriftWindow {
 ///
 /// The principal carries no permissions; persistence-level queries do not
 /// authorize.
-fn actor(tenant: DataTenantId) -> Principal {
+pub(super) fn actor(tenant: DataTenantId) -> Principal {
     Principal::new(
         PrincipalId::new(Uuid::now_v7()),
         PrincipalKind::User,
@@ -115,7 +115,7 @@ fn drift(method: &str) -> Value {
 }
 
 /// A ready Verifier whose one drift check needs no fitted baseline.
-fn custom_drift() -> Value {
+pub(super) fn custom_drift() -> Value {
     drift("Custom")
 }
 
@@ -191,7 +191,7 @@ fn service_card(name: &str) -> Card {
 ///
 /// # Panics
 /// Panics when the Card, account, or activation write fails.
-async fn declare_service(
+pub(super) async fn declare_service(
     conn: &mut TenantConn<'_>,
     actor: &Principal,
     name: &str,
@@ -226,7 +226,7 @@ async fn declare_service(
 ///
 /// # Panics
 /// Panics when the Card row fails to insert or rewrite.
-async fn register_verifier(
+pub(super) async fn register_verifier(
     conn: &mut TenantConn<'_>,
     actor: &Principal,
     name: &str,
@@ -414,7 +414,7 @@ async fn execution_count(conn: &mut TenantConn<'_>) -> i64 {
 }
 
 /// The direct accepted authority of `principal`, with no delegation chain.
-fn authority(principal: &Principal) -> AcceptedAuthority {
+pub(super) fn authority(principal: &Principal) -> AcceptedAuthority {
     AcceptedAuthority::new(principal, &[]).expect("representable")
 }
 
@@ -508,7 +508,7 @@ async fn schedule_next_due(
 }
 
 /// A request to run `verifier` on `subject` with one inline JSON input.
-fn request(verifier: &CardUid, subject: &CardUid) -> VerificationRequest {
+pub(super) fn request(verifier: &CardUid, subject: &CardUid) -> VerificationRequest {
     VerificationRequest {
         verifier_card_uid: verifier.clone(),
         card_uid: subject.clone(),
@@ -529,7 +529,7 @@ fn request(verifier: &CardUid, subject: &CardUid) -> VerificationRequest {
 ///
 /// # Panics
 /// Panics when the request cannot be canonicalized.
-fn submission(
+pub(super) fn submission(
     tenant: DataTenantId,
     authority: AcceptedAuthority,
     request: VerificationRequest,
@@ -593,7 +593,7 @@ async fn refusals(
 ///
 /// # Panics
 /// Panics when the submission is not accepted.
-async fn submitted(
+pub(super) async fn submitted(
     queue: &VerifierExecutionQueue,
     conn: &mut TenantConn<'_>,
     submission: &Submission,
@@ -609,7 +609,7 @@ async fn submitted(
 ///
 /// # Panics
 /// Panics when the read fails or the execution is not visible.
-async fn status(
+pub(super) async fn status(
     queue: &VerifierExecutionQueue,
     conn: &mut TenantConn<'_>,
     execution: ExecutionId,
@@ -622,7 +622,7 @@ async fn status(
 }
 
 /// A retryable engine error.
-fn engine_error() -> VerificationError {
+pub(super) fn engine_error() -> VerificationError {
     VerificationError {
         code: "engine_unavailable".to_owned(),
         message: "the analysis engine did not respond".to_owned(),
@@ -633,7 +633,10 @@ fn engine_error() -> VerificationError {
 ///
 /// # Panics
 /// Panics when the claim fails or nothing is runnable.
-async fn claim(queue: &VerifierExecutionQueue, conn: &mut TenantConn<'_>) -> ClaimedExecution {
+pub(super) async fn claim(
+    queue: &VerifierExecutionQueue,
+    conn: &mut TenantConn<'_>,
+) -> ClaimedExecution {
     queue
         .claim(conn, Duration::minutes(5), Duration::minutes(5), 1)
         .await

@@ -10847,6 +10847,7 @@ dependencies = [
 name = "vala-verify-history"
 version = "0.4.2"
 dependencies = [
+ "chrono",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -14131,6 +14132,7 @@ dependencies = [
  "vala-verify",
  "vala-verify-agent",
  "vala-verify-eval",
+ "vala-verify-history",
  "wiremock",
  "workspace-hack",
  "wyrd-auth",

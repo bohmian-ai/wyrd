@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use chrono::DateTime;
 use serde_json::json;
 use uuid::Uuid;
 use wyrd_runtime::resources::ByteLedger;
@@ -36,6 +37,7 @@ pub(crate) fn key() -> HistoryKey {
     HistoryKey {
         tenant: DataTenantId::new(id(0xa)).expect("a tenant id"),
         execution: ExecutionId::new(id(0xb)).expect("an execution id"),
+        admission_at: DateTime::UNIX_EPOCH,
     }
 }
 
@@ -223,4 +225,27 @@ fn every_bound_field_changes_the_identity() {
             );
         }
     }
+}
+
+/// Accepted route overrides are recorded with the input, and an input without
+/// any is stored as it always was.
+///
+/// # Panics
+/// Panics when an override is lost or an absent one is spelled out.
+#[test]
+fn accepted_routes_are_recorded_only_when_there_are_some() {
+    let mut input = admission();
+    assert_eq!(
+        serde_json::to_string(&input).expect("the input serializes"),
+        INPUT
+    );
+    let route = json!({"kind": "wyrd_gateway", "deployment": "openai"});
+    input.routes.insert(
+        TaskId::new("review").expect("task id"),
+        serde_json::from_value(route.clone()).expect("a route"),
+    );
+    let stored = serde_json::to_value(&input).expect("the input serializes");
+    assert_eq!(stored["routes"], json!({ "review": route }));
+    let read: Admission = serde_json::from_value(stored).expect("the input decodes");
+    assert_eq!(read.routes, input.routes);
 }

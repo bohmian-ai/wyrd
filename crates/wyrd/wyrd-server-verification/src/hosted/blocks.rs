@@ -33,12 +33,12 @@ use vala_verify_agent::{
     AgentCardResolver, AgentResources, AgentToolset, EvidenceMedia, PreparedSchemas, ToolSession,
 };
 use vala_verify_eval::{
-    ActionOutput, BlockClock, BlockError, CallInput, DriftChecks, EvidenceReader, TraceSource,
-    TraceUnavailable, VerificationGraph,
+    ActionOutput, BlockCall, BlockClock, BlockError, CallInput, DriftChecks, EffectBound,
+    EvidenceReader, TraceSource, TraceUnavailable, VerificationGraph,
 };
 use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::card::agent::{BuiltinTool, ExecutionRoute, McpSelection};
-use wyrd_spec::card::verifier::CodeCall;
+use wyrd_spec::card::verifier::{Action, CodeCall};
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::TaskId;
@@ -55,7 +55,7 @@ use super::traces::CallerTraces;
 use super::workspace::Workspaces;
 use crate::domain_state::VerificationState;
 use crate::gateway_caller::ServerWyrdGatewayCaller;
-use crate::state::HostedRunState;
+use crate::state::HostedRun;
 use crate::telemetry::{Envelopes, ExecutionMode};
 use wyrd_runtime::resources::{ProcessResources, Workload};
 use wyrd_server_auth::Caller;
@@ -111,7 +111,7 @@ pub struct Execution<'a> {
     pub envelopes: Envelopes,
     /// The execution state whose accepted publications workspaces mount;
     /// `None` for an engine bound to no execution.
-    pub execution: Option<Arc<HostedRunState>>,
+    pub execution: Option<Arc<dyn HostedRun>>,
     /// The accepted execution mode, which labels the execution's model
     /// calls.
     pub mode: ExecutionMode,
@@ -289,7 +289,7 @@ struct ExecutionBinding {
     routes: BTreeMap<TaskId, ExecutionRoute>,
     /// The execution state `publish` accepts into; `None` for an engine
     /// bound to no execution.
-    execution: Option<Arc<HostedRunState>>,
+    execution: Option<Arc<dyn HostedRun>>,
     /// The accepted execution mode, which names its model-call permits.
     mode: ExecutionMode,
     /// The execution's envelope record, on which tools and model calls are
@@ -438,12 +438,33 @@ impl TraceSource for ExecutionBinding {
     }
 }
 
+/// The most one Agent attempt may add to its execution's history.
+///
+/// The toolset enforces the request allowance and the execution's account
+/// enforces the rest, ending an execution whose attempt records more. The
+/// maxima leave room for several attempts in one history: about 8 MiB of
+/// turns and publications, and an answer of 1 MiB that the outcome repeats.
+const fn agent_bound(limits: &HostedLimits) -> EffectBound {
+    EffectBound {
+        result_bytes: 1024 * 1024,
+        tool_calls: limits.agent_tool_max_calls,
+        records: 32,
+        record_bytes: 256 * 1024,
+        evidence_bytes: 256 * 1024,
+    }
+}
+
 impl ExecutionScope for ExecutionBinding {
     type PullRequest = PullRequestSource;
 
     /// The execution's [`TenantEvidence`].
     fn evidence(&self) -> Arc<dyn EvidenceReader> {
         Arc::clone(&self.evidence) as Arc<dyn EvidenceReader>
+    }
+
+    /// The fixed maximum of an Agent attempt; every other action has none.
+    fn action_bound(&self, call: &BlockCall<'_, Action>) -> Option<EffectBound> {
+        matches!(call.block, Action::Agent(_)).then(|| agent_bound(&self.limits))
     }
 
     /// The process's shared schema preparation.
@@ -477,7 +498,10 @@ impl ExecutionScope for ExecutionBinding {
                 tenant,
                 self.execution.as_ref().map(|run| run.execution_id()),
             )),
-            session: self.execution.as_ref().map(HostedRunState::agent_session),
+            session: self
+                .execution
+                .as_ref()
+                .map(|run| Arc::clone(run).agent_session()),
         }
     }
 

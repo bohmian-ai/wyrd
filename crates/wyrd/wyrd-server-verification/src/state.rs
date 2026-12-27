@@ -19,15 +19,20 @@ use std::sync::Arc;
 use chrono::Utc;
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
-use vala_verify::{RunState, StateError, StateRow};
+use vala_verify::{
+    ClaimRecording, PublicationAcceptance, PublicationBudget, PublicationCall, RunState,
+    StateError, StateRow,
+};
+use vala_verify_agent::AgentSession;
 use wyrd_server_outbox::{Checkpoint, ScribeOutbox, revision_batch_id};
 use wyrd_spec::DataTenantId;
 #[cfg(any(test, feature = "test-support"))]
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::verification::TaskId;
 #[cfg(any(test, feature = "test-support"))]
 use wyrd_spec::verification::state::ExecutionIdentity;
-use wyrd_spec::verification::state::ExecutionState;
+use wyrd_spec::verification::state::{AcceptedPublication, ExecutionState};
 
 use super::inputs::InputResolver;
 use super::results::{ResultPayloadBuilder, ResultRun};
@@ -36,6 +41,68 @@ use crate::domain_state::VerificationState;
 
 /// One claim's live state, written through the process Scribe outbox.
 pub type HostedRunState = RunState<ScribeRecording>;
+
+/// What hosted blocks read from and record into the execution they serve.
+///
+/// A [`RunState`] is typed by how its claim records progress, which no block
+/// depends on; blocks therefore hold the state behind this handle.
+pub trait HostedRun: Send + Sync {
+    /// See [`RunState::execution_id`].
+    fn execution_id(&self) -> ExecutionId;
+
+    /// See [`RunState::agent_session`].
+    fn agent_session(self: Arc<Self>) -> (Arc<dyn AgentSession>, String);
+
+    /// See [`RunState::publications`].
+    fn publications(&self, step: &TaskId) -> Vec<AcceptedPublication>;
+
+    /// See [`RunState::publication_receipt`].
+    fn publication_receipt(&self, call: PublicationCall<'_>) -> Option<PublicationAcceptance>;
+
+    /// See [`RunState::accept_publication`].
+    ///
+    /// # Panics
+    /// As [`RunState::accept_publication`].
+    fn accept_publication(
+        &self,
+        call: PublicationCall<'_>,
+        budget: PublicationBudget,
+    ) -> PublicationAcceptance;
+}
+
+impl<W: ClaimRecording> HostedRun for RunState<W> {
+    /// The live state's own identifier.
+    fn execution_id(&self) -> ExecutionId {
+        self.execution_id()
+    }
+
+    /// The live state's own sessions.
+    fn agent_session(self: Arc<Self>) -> (Arc<dyn AgentSession>, String) {
+        Self::agent_session(&self)
+    }
+
+    /// The live state's own publications.
+    fn publications(&self, step: &TaskId) -> Vec<AcceptedPublication> {
+        self.publications(step)
+    }
+
+    /// The live state's own receipt.
+    fn publication_receipt(&self, call: PublicationCall<'_>) -> Option<PublicationAcceptance> {
+        self.publication_receipt(call)
+    }
+
+    /// The live state's own acceptance.
+    ///
+    /// # Panics
+    /// As [`RunState::accept_publication`].
+    fn accept_publication(
+        &self,
+        call: PublicationCall<'_>,
+        budget: PublicationBudget,
+    ) -> PublicationAcceptance {
+        self.accept_publication(call, budget)
+    }
+}
 
 /// The table every revision is a row of, and the logical table of every
 /// revision's batch fence.

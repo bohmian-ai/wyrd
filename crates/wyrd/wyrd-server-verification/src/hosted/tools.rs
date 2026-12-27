@@ -71,9 +71,8 @@ use super::inspection::{
 use super::publications::Publications;
 use super::sandbox::Sandbox;
 use super::workspace::{OpenedFile, Search, View, Workspace, Workspaces};
-use crate::control::service::ScribeRecording;
 use crate::domain_state::VerificationState;
-use crate::state::HostedRunState;
+use crate::state::HostedRun;
 use crate::telemetry::{Envelope, Envelopes};
 use wyrd_server_analytics::bifrost::service;
 use wyrd_server_analytics::mcp_tools::{DescribeTableArguments, compact_entry};
@@ -105,7 +104,7 @@ pub struct HostedTools {
     code_budgets: Mutex<BTreeMap<TaskId, Arc<Mutex<Duration>>>>,
     /// The execution state `publish` accepts into; `None` for tools bound
     /// to no execution, which cannot publish.
-    execution: Option<Arc<HostedRunState>>,
+    execution: Option<Arc<dyn HostedRun>>,
     /// Limits in force.
     limits: HostedLimits,
     /// The execution's record of workspace, tool, and sandbox time.
@@ -139,7 +138,7 @@ impl HostedTools {
 
     /// These tools, publishing into the execution state `execution` writes.
     #[must_use]
-    pub fn with_execution(mut self, execution: Arc<HostedRunState>) -> Self {
+    pub fn with_execution(mut self, execution: Arc<dyn HostedRun>) -> Self {
         self.execution = Some(execution);
         self
     }
@@ -357,7 +356,7 @@ struct Invocation {
     code_budget: Arc<Mutex<Duration>>,
     /// The step attempt's publisher into its execution, when `publish` is
     /// declared.
-    publisher: Option<Publisher<ScribeRecording>>,
+    publisher: Option<Publisher<dyn HostedRun>>,
     /// Limits in force.
     limits: HostedLimits,
     /// Blocking work the attempt's calls started; the session waits for it
@@ -1125,7 +1124,7 @@ impl Invocation {
     }
 }
 
-impl PublicationHost<ScribeRecording> for Invocation {
+impl<'r> PublicationHost<dyn HostedRun + 'r> for Invocation {
     type Error = ToolError;
 
     /// Retain `path` of the attempt's workspace; see [`Publications::path`].
@@ -1139,7 +1138,7 @@ impl PublicationHost<ScribeRecording> for Invocation {
     /// flush need.
     async fn publish_path(
         &self,
-        run: &HostedRunState,
+        run: &(dyn HostedRun + 'r),
         call: &PublishCall,
         path: &str,
     ) -> Result<PublicationKind, ToolError> {
@@ -1158,7 +1157,7 @@ impl PublicationHost<ScribeRecording> for Invocation {
     /// background flush.
     fn publish_json(
         &self,
-        run: &HostedRunState,
+        run: &(dyn HostedRun + 'r),
         call: &PublishCall,
         value: Value,
     ) -> Result<PublicationKind, ToolError> {

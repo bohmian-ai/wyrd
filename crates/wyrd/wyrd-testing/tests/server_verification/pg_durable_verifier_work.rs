@@ -71,6 +71,7 @@ use wyrd_testing::server_journeys::{roomy, worker, workspaces};
 use object_storage::{exhaust_object_storage, measure_storage};
 
 mod object_storage;
+mod selected_progress;
 
 /// One leased execution of a fresh in-process server, written through the
 /// Bifrost execution state its claim holds.
@@ -191,8 +192,20 @@ impl Leased {
     /// # Panics
     /// Panics when the SYSTEM read authority does not resolve.
     async fn query(server: &WyrdTestServer, system: PrincipalId) -> AuthorizedQueryRunner {
-        let tables = ["execution_inputs", "execution_outputs", "execution_events"]
-            .map(|name| TableRef::new(BifrostNamespace::Verification, name));
+        let tables = ["execution_inputs", "execution_outputs", "execution_events"];
+        Self::query_of(server, system, tables).await
+    }
+
+    /// A query caller reading exactly the verification `tables` as SYSTEM.
+    ///
+    /// # Panics
+    /// Panics when the SYSTEM read authority does not resolve.
+    async fn query_of<const N: usize>(
+        server: &WyrdTestServer,
+        system: PrincipalId,
+        tables: [&str; N],
+    ) -> AuthorizedQueryRunner {
+        let tables = tables.map(|name| TableRef::new(BifrostNamespace::Verification, name));
         let read = SystemReadAuthority::resolve(
             &server.state().bifrost,
             &server.state().postgres,
@@ -502,7 +515,7 @@ async fn file_and_json_publications_are_immutable() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     );
     let producer = Producer {
@@ -620,7 +633,7 @@ async fn server_produced_files_open_no_upload_session() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     );
     let producer = Producer {
@@ -715,7 +728,7 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
     Publications::new(
         server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     )
     .path(
@@ -900,7 +913,7 @@ async fn exhausted_object_capacity_refuses_new_file_publications() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     );
     let producer = Producer {
@@ -1028,7 +1041,7 @@ async fn directory_snapshot_is_complete_or_rejected() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     );
     let producer = Producer {
@@ -1229,7 +1242,7 @@ async fn publication_replay_preserves_attempt_identity() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     );
     let first = Producer {
@@ -1373,7 +1386,7 @@ async fn publication_replay_preserves_attempt_identity() {
     Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &current,
+        &*current,
         limits,
     )
     .json(&call("c5", &second, "late"), json!(null))
@@ -1422,7 +1435,7 @@ async fn publication_limits_survive_reclaim() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     );
     let producer = Producer {
@@ -1485,7 +1498,7 @@ async fn publication_limits_survive_reclaim() {
     let resumed = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &current,
+        &*current,
         limits,
     );
     resumed
@@ -1514,7 +1527,7 @@ async fn publication_limits_survive_reclaim() {
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
         wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
     )
-    .with_execution(Arc::clone(&leased.run));
+    .with_execution(leased.run.clone());
     evidence
         .read(&InputDeclaration::File {
             sha256: wyrd_spec::auth::Sha256Hex::digest(b"12345678"),
@@ -1571,7 +1584,7 @@ async fn publication_mounts_preserve_status_and_lineage() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     );
     let producer = |step: &str, attempt| Producer {
@@ -1634,7 +1647,7 @@ async fn publication_mounts_preserve_status_and_lineage() {
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
         wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
     )
-    .with_execution(Arc::clone(&leased.run));
+    .with_execution(leased.run.clone());
     let answer = BTreeSet::from([SlotName::new("answer").expect("slot")]);
     let named = |producer: &Producer, name: &str| CallInput {
         value: CallValue::Publication {
@@ -1852,7 +1865,7 @@ async fn cancelled_work_keeps_checkpoints_and_fences_stale_writes() {
     let queue = VerifierExecutionQueue::default();
     let limits = HostedLimits::default();
     let caller = leased.publisher([]);
-    let publications = Publications::new(state.verification_state(), &caller, &leased.run, limits);
+    let publications = Publications::new(state.verification_state(), &caller, &*leased.run, limits);
     let task = TaskId::new("review").expect("task");
     let producer = Producer {
         step_id: task.clone(),
@@ -1980,7 +1993,7 @@ fn agent_engine(
             wyrd_runtime::resources::ByteLedger::new(u64::MAX),
             wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
         )
-        .with_execution(Arc::clone(run)),
+        .with_execution(run.clone()),
     );
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::clone(model));
@@ -1999,7 +2012,7 @@ fn agent_engine(
                 Arc::clone(sandbox),
                 limits,
             )
-            .with_execution(Arc::clone(run)),
+            .with_execution(run.clone()),
         ))
         .with_evidence(evidence as Arc<dyn EvidenceMedia>),
     );
@@ -2320,7 +2333,7 @@ async fn agent_publications_reach_a_recovered_consumer() {
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
         wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
     )
-    .with_execution(Arc::clone(&current));
+    .with_execution(current.clone());
     let unread = evidence
         .read(&InputDeclaration::File {
             sha256: wyrd_spec::auth::Sha256Hex::digest(KEPT),
@@ -2361,7 +2374,7 @@ async fn agent_publications_reach_a_recovered_consumer() {
         let replayed = Publications::new(
             leased.server.state().verification_state(),
             &blind,
-            &current,
+            &*current,
             limits,
         )
         .path(
@@ -2517,7 +2530,7 @@ async fn publication_receipt_survives_a_lost_reply() {
         let first = Publications::new(
             leased.server.state().verification_state(),
             &caller,
-            &leased.run,
+            &*leased.run,
             limits,
         )
         .path(&publish, &workspace, "/work/report.md", &work)
@@ -2571,7 +2584,7 @@ async fn publication_receipt_survives_a_lost_reply() {
     let retried = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &current,
+        &*current,
         limits,
     )
     .path(&publish, &workspace, "/work/report.md", &work)
@@ -2861,7 +2874,7 @@ async fn publications_recover_exact_descriptors_from_run_state() {
     let first = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     );
     first
@@ -2890,7 +2903,7 @@ async fn publications_recover_exact_descriptors_from_run_state() {
     Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &current,
+        &*current,
         limits,
     )
     .path(
@@ -2919,7 +2932,7 @@ async fn publications_recover_exact_descriptors_from_run_state() {
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
         wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
     )
-    .with_execution(Arc::clone(&current));
+    .with_execution(current.clone());
     let recovered = evidence.publications(&task);
     assert_eq!(recovered, accepted);
     leased
@@ -2971,7 +2984,7 @@ async fn terminal_selection_and_inspection_use_run_state() {
     Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &leased.run,
+        &*leased.run,
         limits,
     )
     .json(&call("p1", &producer, "report"), json!({"v": 1}))
@@ -3763,7 +3776,7 @@ async fn concurrent_settlements_release_their_hosted_dependent() {
                     defer_unlanded_traces: false,
                     drift: DriftChecks::default(),
                     clock: BlockClock::default(),
-                    execution: Some(Arc::clone(state)),
+                    execution: Some(state.clone()),
                     mode: ExecutionMode::Queued,
                     pull_request: None,
                     envelopes: Envelopes::default(),

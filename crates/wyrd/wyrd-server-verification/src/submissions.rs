@@ -55,8 +55,8 @@ use wyrd_sql::queries::verifier_executions::{
 use wyrd_sql::{SqlError, WyrdPostgres};
 
 use super::cache::{Db, VerifierCardCache};
-use super::completions::SettleError;
 use super::control::service::staging_full;
+use super::group_commit::CommitError;
 use super::runner::{HostedLease, LateRelease, VerifierRunner};
 use super::scheduler::InFlight;
 use wyrd_server_outbox::{ScribeOutbox, stage_cancelled};
@@ -135,7 +135,7 @@ impl VerificationQueue for SubmissionQueue {
     type Lease = HostedLease;
     type Late<'a> = LateRelease<'a>;
     type Completion = Completion;
-    type Error = SettleError;
+    type Error = CommitError;
     type Worker = VerifierRunner;
 
     /// Reserve one outbox slot.
@@ -156,7 +156,7 @@ impl VerificationQueue for SubmissionQueue {
     /// lease token.
     ///
     /// # Errors
-    /// Returns [`SettleError`] when the transaction, or the group commit
+    /// Returns [`CommitError`] when the transaction, or the group commit
     /// holding the completion, fails.
     ///
     /// # Panics
@@ -164,7 +164,7 @@ impl VerificationQueue for SubmissionQueue {
     async fn settle(
         lease: &mut HostedLease,
         settlement: &ClaimSettlement<Completion>,
-    ) -> Result<Settled, SettleError> {
+    ) -> Result<Settled, CommitError> {
         lease.settle(settlement).await
     }
 
@@ -192,7 +192,7 @@ impl VerificationQueue for SubmissionQueue {
     ///
     /// # Panics
     /// As [`LateRelease::settle`].
-    async fn release(late: Self::Late<'_>) -> Result<Settled, SettleError> {
+    async fn release(late: Self::Late<'_>) -> Result<Settled, CommitError> {
         late.settle().await
     }
 }

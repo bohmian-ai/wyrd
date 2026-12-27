@@ -381,25 +381,30 @@ pub enum Append {
 pub trait HistoryRecording: VerificationRecording<CheckpointReservation: Sync> + 'static {
     /// One read of an execution's frames.
     type Frames: HistoryFrames;
+    /// What the host stores beside every frame of one execution, such as whose
+    /// reads may reach it. It is handed back unread and never digested.
+    type Owner: Send + Sync + 'static;
 
     /// The process ledger history buffers are charged to.
     fn ledger(&self) -> &ByteLedger;
 
-    /// Stage revision zero on the capacity `reservation` holds, calling
-    /// `acknowledged` with the [`Frame::id`] of each frame once that frame
-    /// is durable. Dropping `acknowledged` abandons the submission.
+    /// Stage revision zero for `owner` on the capacity `reservation` holds,
+    /// calling `acknowledged` with the [`Frame::id`] of each frame once that
+    /// frame is durable. Dropping `acknowledged` abandons the submission.
     fn stage_history(
         &self,
         reservation: Self::InputReservation,
+        owner: &Self::Owner,
         input: Candidate,
         acknowledged: impl FnMut(Uuid) + Send + 'static,
     );
 
-    /// Store every frame of `candidate` once under its [`Frame::id`] and
-    /// return what was acknowledged. A retry offers the identical frames.
+    /// Store every frame of `candidate` once for `owner` under its
+    /// [`Frame::id`] and return what was acknowledged. A retry offers the identical frames.
     fn append(
         &self,
         reservation: &Self::CheckpointReservation,
+        owner: &Self::Owner,
         candidate: &Candidate,
     ) -> impl Future<Output = Append> + Send;
 }
@@ -421,7 +426,7 @@ pub trait HistoryFrames: Send {
 /// # Errors
 /// Returns the read's own [`StateError`], which discards every frame it had
 /// returned, and the one each [`HistoryError`] maps to.
-pub(crate) async fn read_history(
+pub async fn read_history(
     mut frames: impl HistoryFrames,
     ledger: &ByteLedger,
     key: HistoryKey,
@@ -517,22 +522,34 @@ pub trait HistoryLease: Send + Sync + 'static {
 
 /// Incremental progress over the recording `W`, advanced under the lease
 /// `L` from the pointer the claim was taken with.
-pub struct SelectedProgress<W, L> {
+pub struct SelectedProgress<W: HistoryRecording, L> {
     /// Stores the frames and results.
     recording: W,
+    /// What is stored beside each frame.
+    owner: W::Owner,
     /// Selects under this claim's lease.
     lease: L,
+    /// The execution the lease holds.
+    key: HistoryKey,
     /// The pair the claim found selected.
     selected: Pointer,
 }
 
 impl<W: HistoryRecording, L: HistoryLease> SelectedProgress<W, L> {
-    /// The progress of the execution `lease` holds, which its claim found at
-    /// `selected`.
-    pub const fn new(recording: W, lease: L, selected: Pointer) -> Self {
+    /// The progress of the execution `key` that `lease` holds, which its
+    /// claim found at `selected`, stored for `owner`.
+    pub const fn new(
+        recording: W,
+        owner: W::Owner,
+        lease: L,
+        key: HistoryKey,
+        selected: Pointer,
+    ) -> Self {
         Self {
             recording,
+            owner,
             lease,
+            key,
             selected,
         }
     }
@@ -551,7 +568,11 @@ impl<W: HistoryRecording, L: HistoryLease> SelectedProgress<W, L> {
         let mut unacknowledged: BTreeSet<_> = candidate.frames().map(|frame| frame.id()).collect();
         let mut pause = RETRY_INITIAL;
         loop {
-            match self.recording.append(reservation, candidate).await {
+            match self
+                .recording
+                .append(reservation, &self.owner, candidate)
+                .await
+            {
                 Append::Acknowledged(frames) => {
                     for frame in frames {
                         unacknowledged.remove(&frame);
@@ -644,16 +665,13 @@ impl<W: HistoryRecording, L: HistoryLease> ClaimRecording for SelectedProgress<W
     async fn recover<H: ClaimHost<Recording = Self>>(
         &self,
         host: &H,
-        facts: &ClaimFacts<'_>,
+        _facts: &ClaimFacts<'_>,
         system: PrincipalId,
         cards: Option<(&CardRef, &CardRef)>,
     ) -> Result<Recovered<Self>, StateError> {
-        let key = HistoryKey {
-            tenant: facts.tenant,
-            execution: facts.execution_id,
-        };
         let frames = host.stored_state(system).await?;
-        let history = read_history(frames, self.recording.ledger(), key, self.selected).await?;
+        let history =
+            read_history(frames, self.recording.ledger(), self.key, self.selected).await?;
         let admitted = &history.admission.identity;
         if cards.is_some_and(|cards| cards != (&admitted.verifier, &admitted.subject)) {
             return Err(StateError::Mismatched);

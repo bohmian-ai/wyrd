@@ -60,7 +60,7 @@ use super::registry::refusal;
 use super::workspace::Staging;
 use super::{HostedLimits, extract_refused};
 use crate::domain_state::VerificationState;
-use crate::state::HostedRunState;
+use crate::state::HostedRun;
 use wyrd_server_auth::Caller;
 use wyrd_server_registry::cards::service::require_object;
 use wyrd_server_registry::cards::{authorize_card_ref, get_card_objects_by_ref_for};
@@ -101,7 +101,7 @@ pub struct TenantEvidence {
     limits: HostedLimits,
     /// The execution state whose accepted publications are readable; `None`
     /// for a reader bound to no execution.
-    execution: Option<Arc<HostedRunState>>,
+    execution: Option<Arc<dyn HostedRun>>,
     /// The process memory ledger every read is charged to before it runs.
     memory: ByteLedger,
     /// The process Citation Index, which workspaces and citation validation
@@ -233,7 +233,7 @@ impl TenantEvidence {
 
     /// This reader, bound to read the publications `execution` accepted.
     #[must_use]
-    pub fn with_execution(mut self, execution: Arc<HostedRunState>) -> Self {
+    pub fn with_execution(mut self, execution: Arc<dyn HostedRun>) -> Self {
         self.execution = Some(execution);
         self
     }

@@ -104,7 +104,7 @@ pub(crate) fn policy_pdf(texts: &[&str]) -> Vec<u8> {
 }
 
 /// One Chat Completions reply carrying `message`.
-fn completion(message: Value) -> ResponseTemplate {
+pub(crate) fn completion(message: Value) -> ResponseTemplate {
     let finish = if message.get("tool_calls").is_some() {
         "tool_calls"
     } else {
@@ -139,12 +139,12 @@ fn invoke(tool: &str, arguments: &Value) -> (&'static str, Value) {
 }
 
 /// A model turn calling built-in `tool` with `arguments`.
-fn tool_call(tool: &str, arguments: &Value) -> ResponseTemplate {
+pub(crate) fn tool_call(tool: &str, arguments: &Value) -> ResponseTemplate {
     tool_calls(&[invoke(tool, arguments)])
 }
 
 /// The tool results `body` carries, in call order, parsed as JSON.
-fn tool_results(body: &Value) -> Vec<Value> {
+pub(crate) fn tool_results(body: &Value) -> Vec<Value> {
     body["messages"]
         .as_array()
         .into_iter()

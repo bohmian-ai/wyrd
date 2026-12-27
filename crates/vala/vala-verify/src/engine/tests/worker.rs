@@ -523,7 +523,11 @@ impl MemoryWorker {
     fn host(&self, lease: &MemoryLease, queued: &Queued) -> MemoryClaim<'_> {
         MemoryClaim {
             worker: self,
-            execution_id: queued.execution_id,
+            key: HistoryKey {
+                tenant: queued.tenant,
+                execution: queued.execution_id,
+                admission_at: DateTime::UNIX_EPOCH,
+            },
             lease: lease.clone(),
             selected: queued.selected.expect("a recorded history"),
         }
@@ -575,7 +579,7 @@ struct MemoryClaim<'a> {
     /// The worker running the claim.
     worker: &'a MemoryWorker,
     /// The claimed execution.
-    execution_id: ExecutionId,
+    key: HistoryKey,
     /// The claim's access to its row.
     lease: MemoryLease,
     /// The end of the history the claim was taken with.
@@ -590,7 +594,7 @@ impl MemoryClaim<'_> {
     fn decided(&self) -> Decisions {
         let occurrence = sign_off();
         let receipt = ApprovalReceipt {
-            approval_id: approval_id(self.execution_id, &occurrence),
+            approval_id: approval_id(self.key.execution, &occurrence),
             status: ApprovalStatus::Approved,
             actor_id: None,
             decided_at: None,
@@ -612,7 +616,7 @@ impl ClaimHost for MemoryClaim<'_> {
     /// The worker's storage, advanced under this claim's lease.
     fn recording(&self) -> Progress {
         let recording = self.worker.recording.clone();
-        SelectedProgress::new(recording, self.lease.clone(), self.selected)
+        SelectedProgress::new(recording, (), self.lease.clone(), self.key, self.selected)
     }
 
     /// Every frame storage shows, once it answers.
@@ -670,7 +674,7 @@ impl ClaimHost for MemoryClaim<'_> {
         };
         let (graph, mut input) = match state.restore_admitted(graph, copy) {
             Ok(restored) => restored,
-            Err(error) => return EngineOutcome::classify(self.execution_id, error),
+            Err(error) => return EngineOutcome::classify(self.key.execution, error),
         };
         if let Some(evidence) = self.worker.ci {
             let ci = SlotName::new("ci").expect("slot");
@@ -683,7 +687,7 @@ impl ClaimHost for MemoryClaim<'_> {
             .with_host_work(work.clone());
         match graph.run(Arc::clone(spec), input, state.deadline()).await {
             Ok(outcome) => EngineOutcome::Completed(outcome),
-            Err(error) => EngineOutcome::classify(self.execution_id, error),
+            Err(error) => EngineOutcome::classify(self.key.execution, error),
         }
     }
 
@@ -916,6 +920,7 @@ fn submit_over(engine: &WorkerEngine, cards: &Cards, answer: Value) -> HistoryKe
     let key = HistoryKey {
         tenant: DataTenantId::new_v7(),
         execution: ExecutionId::new_v7(),
+        admission_at: DateTime::UNIX_EPOCH,
     };
     let input = Admission {
         identity: cards.row.identity.clone(),
@@ -923,10 +928,11 @@ fn submit_over(engine: &WorkerEngine, cards: &Cards, answer: Value) -> HistoryKe
             "answer": { "kind": "json", "value": answer }
         }))
         .expect("the input decodes"),
+        routes: BTreeMap::new(),
     };
     let reservation = engine.reserve_submission().expect("capacity");
     engine
-        .submit_history(reservation, key, &cards.spec, &input, QUEUED)
+        .submit_history(reservation, key, &(), &cards.spec, &input, QUEUED)
         .expect("the input is staged");
     engine.recording.history.acknowledge();
     key

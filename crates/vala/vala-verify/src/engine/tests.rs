@@ -648,6 +648,7 @@ impl VerificationRecording for MemoryRecording {
 
 impl HistoryRecording for MemoryRecording {
     type Frames = MemoryFrames;
+    type Owner = ();
 
     /// The storage's ledger.
     fn ledger(&self) -> &ByteLedger {
@@ -661,6 +662,7 @@ impl HistoryRecording for MemoryRecording {
     fn stage_history(
         &self,
         slot: OwnedSemaphorePermit,
+        (): &(),
         input: Candidate,
         acknowledged: impl FnMut(uuid::Uuid) + Send + 'static,
     ) {
@@ -677,7 +679,7 @@ impl HistoryRecording for MemoryRecording {
     ///
     /// # Panics
     /// Panics when the storage is poisoned.
-    async fn append(&self, _slot: &OwnedSemaphorePermit, candidate: &Candidate) -> Append {
+    async fn append(&self, _slot: &OwnedSemaphorePermit, (): &(), candidate: &Candidate) -> Append {
         let history = &self.history;
         let frames: Vec<_> = candidate.frames().map(Frame::into_owned).collect();
         if !history.appends.write(frames.clone()).await {

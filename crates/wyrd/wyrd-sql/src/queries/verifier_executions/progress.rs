@@ -1,0 +1,465 @@
+//! Selected progress: the one Bifrost history revision each execution may
+//! resume, and the fenced advance and reconciliation of it.
+//!
+//! The queue row holds only the pointer: a revision number and the digest of
+//! its history. `verification_progress` installs the columns, and the relation
+//! name, these statements use.
+// raw-query grep allowlist: verifier execution tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use sqlx::{AssertSqlSafe, Error as SqlxError, SqlSafeStr as _, SqlStr};
+use uuid::Uuid;
+
+use super::{ExecutionLease, VerifierExecutionQueue, fixed_width, timed};
+use crate::TenantConn;
+
+/// [`super::INSERT_SUBMISSIONS_SQL`] on `wyrd.verification_queue`: each
+/// admitted row also selects its acknowledged input, `$17`, as revision zero
+/// and keeps its admission instant, `$18`. A row settled `errored` here was
+/// never activated, so it selects nothing.
+pub(super) const INSERT_SUBMISSIONS_SQL: &str = r"
+    INSERT INTO wyrd.verification_queue (
+        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+        origin, run_id,
+        sub_principal_id, act_principal_id, authority, cause_trace_id, cause_span_id,
+        idempotency_key, request_sha256, status, error, max_attempts,
+        next_attempt_at, settled_at, created_at, updated_at, cause_sampled, group_id,
+        deployment_environment, accepted_revision, accepted_digest, admission_at
+    )
+    SELECT r.execution_id, wyrd.current_tenant(), v.card_uid, v.version, s.card_uid,
+           'manual', r.run_id,
+           r.sub_principal_id, r.act_principal_id, r.authority, r.cause_trace_id,
+           r.cause_span_id, r.idempotency_key, r.request_sha256,
+           CASE WHEN r.error IS NULL THEN 'pending' ELSE 'errored' END, r.error, $15,
+           CASE WHEN r.error IS NULL THEN statement_timestamp() END,
+           CASE WHEN r.error IS NOT NULL THEN statement_timestamp() END,
+           statement_timestamp(), statement_timestamp(), r.cause_sampled, r.group_id,
+           r.deployment_environment,
+           CASE WHEN r.error IS NULL THEN 0 END,
+           CASE WHEN r.error IS NULL THEN r.input_digest END, r.admission_at
+      FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::uuid[],
+                  $6::uuid[], $7::jsonb[], $8::bytea[], $9::bytea[], $10::text[],
+                  $11::bytea[], $12::jsonb[], $13::bool[], $14::text[], $16::text[],
+                  $17::bytea[], $18::timestamptz[])
+           AS r(execution_id, verifier_card_uid, card_uid, run_id, sub_principal_id, act_principal_id, authority,
+                cause_trace_id, cause_span_id, idempotency_key, request_sha256,
+                error, cause_sampled, group_id, deployment_environment, input_digest, admission_at)
+      JOIN wyrd.cards v ON v.card_uid = r.verifier_card_uid
+      JOIN wyrd.cards s ON s.card_uid = r.card_uid
+    ON CONFLICT DO NOTHING
+";
+
+/// Advance each listed execution one revision, from exactly the predecessor
+/// its writer built on, while that writer still holds an unexpired lease.
+///
+/// `$1` executions, `$2` lease tokens, `$3` and `$4` the predecessor's
+/// revision and digest, and `$5` the new digest, aligned by position. The new
+/// revision is always the predecessor's plus one. Rows are locked in
+/// `execution_id` order, the order
+/// [`RENEW_LEASES_SQL`](super::RENEW_LEASES_SQL) also locks in, so a group
+/// and a renewal sharing executions never deadlock. Each row is locked by its
+/// key alone and its fence checked on the locked version, so neither the
+/// tenant's other leases nor stale statistics can widen the read. A row that
+/// matches nothing is left alone and returns nothing.
+const SELECT_SQL: &str = r"
+    WITH held AS MATERIALIZED (
+        SELECT r.execution_id, r.next_digest
+          FROM (SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::bigint[], $4::bytea[], $5::bytea[])
+                    AS u(execution_id, lease_token, revision, digest, next_digest)
+                 ORDER BY u.execution_id) r
+         CROSS JOIN LATERAL (
+               SELECT q.status, q.lease_token, q.lease_expires_at,
+                      q.accepted_revision, q.accepted_digest
+                 FROM wyrd.verification_queue q
+                WHERE q.execution_id = r.execution_id
+                LIMIT 1
+                  FOR UPDATE) q
+         WHERE q.status = 'running'
+           AND q.lease_token = r.lease_token
+           AND q.lease_expires_at > statement_timestamp()
+           AND q.accepted_revision = r.revision
+           AND q.accepted_digest = r.digest
+    )
+    UPDATE wyrd.verification_queue q
+       SET accepted_revision = q.accepted_revision + 1,
+           accepted_digest = held.next_digest,
+           updated_at = statement_timestamp()
+      FROM held
+     WHERE q.execution_id = held.execution_id
+       AND q.execution_id = ANY($1::uuid[])
+    RETURNING q.lease_token
+";
+
+/// Read, in one statement, whether each lease `$2` still owns its execution
+/// `$1` and which revision that execution has selected, one keyed probe per
+/// execution.
+const OBSERVE_SQL: &str = r"
+    SELECT r.lease_token,
+           (q.status = 'running' AND q.lease_token = r.lease_token
+            AND q.lease_expires_at > statement_timestamp()) IS TRUE AS owned,
+           q.accepted_revision, q.accepted_digest
+      FROM unnest($1::uuid[], $2::uuid[]) AS r(execution_id, lease_token)
+     CROSS JOIN LATERAL (
+           SELECT status, lease_token, lease_expires_at, accepted_revision, accepted_digest
+             FROM wyrd.verification_queue
+            WHERE execution_id = r.execution_id
+            LIMIT 1) q
+     WHERE q.accepted_revision IS NOT NULL
+";
+
+/// One exact revision of an execution's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressPointer {
+    /// Revision number; zero is the pinned input.
+    pub revision: i64,
+    /// SHA-256 identity of the revision's history.
+    pub digest: [u8; 32],
+}
+
+/// The acknowledged input an execution is activated with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptedInput {
+    /// Identity of the input, which is the history's revision zero.
+    pub digest: [u8; 32],
+    /// When the execution was admitted, fixed before its input was staged.
+    /// It buckets the execution's Bifrost rows and never moves its deadline.
+    pub admission_at: DateTime<Utc>,
+}
+
+/// Where a claim resumes its execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimedProgress {
+    /// The revision the queue had selected when the claim took it.
+    pub selected: ProgressPointer,
+    /// The execution's [`AcceptedInput::admission_at`].
+    pub admission_at: DateTime<Utc>,
+}
+
+/// One writer's advance of its execution by one revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressAdvance {
+    /// The writer's claim.
+    pub lease: ExecutionLease,
+    /// The revision the new history was built on.
+    pub previous: ProgressPointer,
+    /// Identity of the new history, whose every frame is acknowledged.
+    pub next_digest: [u8; 32],
+}
+
+/// An execution's ownership and selection, read together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservedProgress {
+    /// Whether the asking claim still holds an unexpired lease.
+    pub owned: bool,
+    /// The revision the queue has selected.
+    pub selected: ProgressPointer,
+}
+
+/// `sql` against the queue `conn` serves, whose row alias is `e`, also
+/// returning each row's selected revision and admission instant first in its
+/// `returning` list when that queue holds them, so an execution and what it
+/// resumes are one read.
+pub(super) fn progress_sql(conn: &TenantConn<'_>, sql: &'static str, returning: &str) -> SqlStr {
+    let sql = conn.queue_sql(sql);
+    if !conn.selects_progress() {
+        return sql;
+    }
+    AssertSqlSafe(sql.as_str().replacen(
+        returning,
+        &format!("{returning}e.accepted_revision, e.accepted_digest, e.admission_at, "),
+        1,
+    ))
+    .into_sql_str()
+}
+
+/// `sql` against the installed queue relation: as written, or naming
+/// `wyrd.verification_queue` when `selects_progress`.
+pub(crate) fn queue_sql(sql: &'static str, selects_progress: bool) -> SqlStr {
+    if selects_progress {
+        AssertSqlSafe(sql.replace("wyrd.verifier_executions", "wyrd.verification_queue"))
+            .into_sql_str()
+    } else {
+        sql.into_sql_str()
+    }
+}
+
+/// The columns [`progress_sql`] adds to a row, absent, and so `None`, on a
+/// queue that selects no progress.
+#[derive(sqlx::FromRow)]
+pub(super) struct ProgressColumns {
+    /// Selected revision.
+    #[sqlx(default)]
+    accepted_revision: Option<i64>,
+    /// Selected digest.
+    #[sqlx(default)]
+    accepted_digest: Option<Vec<u8>>,
+    /// Admission instant.
+    #[sqlx(default)]
+    admission_at: Option<DateTime<Utc>>,
+}
+
+impl ProgressColumns {
+    /// What the row selects; `None` when nothing.
+    ///
+    /// # Errors
+    /// Returns [`SqlxError::Decode`] when the digest is not 32 bytes.
+    pub(super) fn decode(self) -> Result<Option<ClaimedProgress>, SqlxError> {
+        let (Some(revision), Some(digest), Some(admission_at)) = (
+            self.accepted_revision,
+            self.accepted_digest,
+            self.admission_at,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(ClaimedProgress {
+            selected: ProgressPointer {
+                revision,
+                digest: fixed_width(digest)?,
+            },
+            admission_at,
+        }))
+    }
+}
+
+impl VerifierExecutionQueue {
+    /// Select each advance's new revision in one statement, returning in
+    /// order whether each was applied.
+    ///
+    /// An advance applies only while its execution is `running` under its own
+    /// unexpired lease and still selects exactly
+    /// [`previous`](ProgressAdvance::previous); any other is left unchanged
+    /// and fails alone. The caller commits, and must not advance before
+    /// Scribe acknowledged every frame of the new history. Progress is not a
+    /// lifecycle change, so nothing is published.
+    ///
+    /// # Errors
+    /// Returns the database error when the update fails.
+    #[tracing::instrument(skip_all, fields(operation = "verification.progress.select", advances = advances.len()))]
+    pub async fn select_progress(
+        &self,
+        conn: &mut TenantConn<'_>,
+        advances: &[ProgressAdvance],
+    ) -> Result<Vec<bool>, SqlxError> {
+        timed("progress_select", async {
+            let applied: HashSet<Uuid> = sqlx::query_scalar(SELECT_SQL)
+                .bind(executions(advances.iter().map(|advance| &advance.lease)))
+                .bind(tokens(advances.iter().map(|advance| &advance.lease)))
+                .bind(
+                    advances
+                        .iter()
+                        .map(|advance| advance.previous.revision)
+                        .collect::<Vec<_>>(),
+                )
+                .bind(
+                    advances
+                        .iter()
+                        .map(|advance| advance.previous.digest.as_slice())
+                        .collect::<Vec<_>>(),
+                )
+                .bind(
+                    advances
+                        .iter()
+                        .map(|advance| advance.next_digest.as_slice())
+                        .collect::<Vec<_>>(),
+                )
+                .fetch_all(&mut **conn.transaction())
+                .await?
+                .into_iter()
+                .collect();
+            Ok(advances
+                .iter()
+                .map(|advance| applied.contains(&advance.lease.token.0))
+                .collect())
+        })
+        .await
+    }
+
+    /// Read, in one statement, whether each lease still owns its execution
+    /// and what that execution has selected, in order. `None` for an
+    /// execution the tenant does not hold.
+    ///
+    /// Both are read from one row version, so a writer whose advance has an
+    /// unknown outcome learns from one answer whether it applied and whether
+    /// it may still be retried.
+    ///
+    /// # Errors
+    /// Returns the database error when the read fails, or a decode error when
+    /// a stored digest is malformed.
+    #[tracing::instrument(skip_all, fields(operation = "verification.progress.observe", leases = leases.len()))]
+    pub async fn observe_progress(
+        &self,
+        conn: &mut TenantConn<'_>,
+        leases: &[ExecutionLease],
+    ) -> Result<Vec<Option<ObservedProgress>>, SqlxError> {
+        timed("progress_observe", async {
+            let rows: Vec<ObservedRow> = sqlx::query_as(OBSERVE_SQL)
+                .bind(executions(leases.iter()))
+                .bind(tokens(leases.iter()))
+                .fetch_all(&mut **conn.transaction())
+                .await?;
+            let observed: HashMap<Uuid, ObservedProgress> = rows
+                .into_iter()
+                .map(|row| {
+                    Ok((
+                        row.lease_token,
+                        ObservedProgress {
+                            owned: row.owned,
+                            selected: ProgressPointer {
+                                revision: row.accepted_revision,
+                                digest: fixed_width(row.accepted_digest)?,
+                            },
+                        },
+                    ))
+                })
+                .collect::<Result<_, SqlxError>>()?;
+            Ok(leases
+                .iter()
+                .map(|lease| observed.get(&lease.token.0).copied())
+                .collect())
+        })
+        .await
+    }
+}
+
+/// One row of [`OBSERVE_SQL`].
+#[derive(sqlx::FromRow)]
+struct ObservedRow {
+    /// The asking claim.
+    lease_token: Uuid,
+    /// Whether it still holds an unexpired lease.
+    owned: bool,
+    /// Selected revision.
+    accepted_revision: i64,
+    /// Selected digest.
+    accepted_digest: Vec<u8>,
+}
+
+/// The executions of `leases`, in order.
+fn executions<'l>(leases: impl Iterator<Item = &'l ExecutionLease>) -> Vec<Uuid> {
+    leases.map(|lease| lease.execution_id.as_uuid()).collect()
+}
+
+/// The tokens of `leases`, in order.
+fn tokens<'l>(leases: impl Iterator<Item = &'l ExecutionLease>) -> Vec<Uuid> {
+    leases.map(|lease| lease.token.0).collect()
+}
+
+/// Postgres-backed plan checks, skipped by the fast lanes.
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_nodes};
+
+    use super::{OBSERVE_SQL, SELECT_SQL};
+
+    /// Rows one tenant holds, analyzed only while the table was empty.
+    const SEEDED: i32 = 100_000;
+
+    /// The grouped advance and reconciliation reach each row by its execution
+    /// key and discard none, however large the tenant's queue is and however
+    /// stale its statistics.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan reads the queue other than by execution key.
+    #[tokio::test]
+    async fn selection_and_reconciliation_read_only_their_group() {
+        let fixture = PgFixture::start_selecting_progress()
+            .await
+            .expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.verification_queue")
+            .execute(&superuser)
+            .await
+            .expect("empty table analyzes");
+        let mut seed = superuser.begin().await.expect("seed transaction");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        sqlx::query(
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, status, attempts,
+                 max_attempts, lease_token, lease_expires_at, created_at, updated_at,
+                 accepted_revision, accepted_digest, admission_at)
+             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                    'manual', $2, $2, '{}', 'running', 1, 3, gen_random_uuid(),
+                    now() + INTERVAL '1 hour', now(), now(), 0, sha256(g::text::bytea), now()
+               FROM generate_series(1, $3) AS g",
+        )
+        .bind(fixture.data_tenant_id().as_uuid())
+        .bind(Uuid::now_v7())
+        .bind(SEEDED)
+        .execute(&mut *seed)
+        .await
+        .expect("the queue seeds");
+        seed.commit().await.expect("seed commits");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let held: Vec<(Uuid, Uuid, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT execution_id, lease_token, accepted_revision, accepted_digest
+               FROM wyrd.verification_queue LIMIT 50",
+        )
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("a group reads");
+        let executions: Vec<Uuid> = held.iter().map(|row| row.0).collect();
+        let tokens: Vec<Uuid> = held.iter().map(|row| row.1).collect();
+        let (Json(select),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {SELECT_SQL}"
+        )))
+        .bind(&executions)
+        .bind(&tokens)
+        .bind(held.iter().map(|row| row.2).collect::<Vec<_>>())
+        .bind(held.iter().map(|row| row.3.clone()).collect::<Vec<_>>())
+        .bind(held.iter().map(|row| row.3.clone()).collect::<Vec<_>>())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("selection explains");
+        let (Json(observe),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {OBSERVE_SQL}"
+        )))
+        .bind(&executions)
+        .bind(&tokens)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("observation explains");
+
+        for plan in [&select, &observe] {
+            assert_eq!(
+                plan[0]["Plan"]["Actual Rows"].as_f64(),
+                Some(50.0),
+                "the group is found: {plan}"
+            );
+            let reads: Vec<_> = plan_nodes(plan)
+                .into_iter()
+                .filter(|node| {
+                    node["Relation Name"] == "verification_queue"
+                        && node["Node Type"] != "ModifyTable"
+                })
+                .collect();
+            assert!(!reads.is_empty(), "the plan reads the queue: {plan}");
+            for read in reads {
+                assert_eq!(read["Node Type"], "Index Scan", "in {plan}");
+                assert!(
+                    [
+                        "verifier_runs_pkey",
+                        "verifier_runs_data_tenant_id_run_id_key"
+                    ]
+                    .contains(&read["Index Name"].as_str().unwrap_or_default()),
+                    "in {plan}"
+                );
+                assert!(
+                    read["Rows Removed by Filter"].as_f64().unwrap_or_default() == 0.0,
+                    "in {plan}"
+                );
+            }
+        }
+    }
+}

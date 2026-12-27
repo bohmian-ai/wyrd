@@ -18,12 +18,15 @@ use tokio::sync::Semaphore;
 use tokio::task::{Id, JoinSet};
 use tokio_util::sync::CancellationToken;
 use vala_verify::SubmissionReservation;
+use vala_verify_history::{Admission, HistoryKey};
 use wyrd_runtime::resources::WorkloadManager;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::error::WyrdError;
 use wyrd_sql::queries::verifier_executions::VerifierExecutionQueue;
 
 use crate::domain_state::VerificationState;
+use crate::history::FrameOwner;
 #[cfg(any(test, feature = "test-support"))]
 use wyrd_server_auth::operators::OperatorSecrets;
 use wyrd_server_foundation::EngineWorker;
@@ -168,6 +171,35 @@ impl Verification {
         match &self.engine {
             Engine::Hosting(engine) => engine.submit(capacity, tenant, input, queued),
             Engine::QueueOnly(engine) => engine.submit(capacity, tenant, input, queued),
+        }
+    }
+
+    /// Stage `input` for `spec` as the first revision of `key`'s history,
+    /// stored for `owner`, and admit `queued` with it selected once Scribe acknowledges every frame,
+    /// the counterpart of [`Self::submit`] where the queue selects progress.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationInputTooLarge`], holding nothing, when
+    /// the input or what `spec` must record of it exceeds a history.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime.
+    pub(crate) fn submit_history(
+        &self,
+        capacity: SubmissionCapacity,
+        key: HistoryKey,
+        owner: &FrameOwner,
+        spec: &VerifierSpec,
+        input: &Admission,
+        queued: Queued,
+    ) -> Result<(), WyrdError> {
+        match &self.engine {
+            Engine::Hosting(engine) => {
+                engine.submit_history(capacity, key, owner, spec, input, queued)
+            }
+            Engine::QueueOnly(engine) => {
+                engine.submit_history(capacity, key, owner, spec, input, queued)
+            }
         }
     }
 
@@ -328,6 +360,9 @@ pub struct CapabilityCrash {
     /// Armed to panic the runner's next completion flush task that takes
     /// queued completions, dropping their replies.
     completion_flush: Arc<AtomicBool>,
+    /// Armed to lose the replies of the next group commit that selects
+    /// progress, after it commits.
+    selection_reply: Arc<AtomicBool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -359,6 +394,18 @@ impl CapabilityCrash {
     pub(crate) fn check_completion_flush(&self) {
         let armed = self.completion_flush.swap(false, Ordering::SeqCst);
         assert!(!armed, "test-injected completion flush crash");
+    }
+
+    /// Lose the replies of the next group commit that selects progress, once
+    /// it committed, so each of its claims must reconcile the outcome.
+    pub fn lose_next_selection_reply(&self) {
+        self.selection_reply.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the replies of a group commit of selections are lost,
+    /// disarming it.
+    pub(crate) fn loses_selection_reply(&self) -> bool {
+        self.selection_reply.swap(false, Ordering::SeqCst)
     }
 }
 

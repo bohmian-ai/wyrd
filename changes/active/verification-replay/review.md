@@ -49,9 +49,9 @@ verdicts remain open.
 
 ## Integrated change review
 
-- **Revision:** `0a1da5de5` (`origin/main`, PRs #312 `a0674798c`, #313 `8966645de`, #314 `0a1da5de5`)
-- **Reviewer:** Codex `gpt-6.3-astra` (medium, read-only, `$wyrd-change-review`)
-- **Verdict:** **FIX_REQUIRED** (`REQ-001`–`REQ-007` PASS; 2 resource-accounting findings on `REQ-008` and `REQ-009`)
-- **Open findings:**
-  1. **F1 — Partial Agent budget erases unavoidable history costs (`REQ-008`):** `account/plan.rs:50–66` disables all Agent steps/checks when estimated invocations exceed the Agent budget, discarding both the permitted invocations (`min(needed, budget)`) and mandatory frozen fanout records. Preserve the unavoidable lower bound under partial Agent budgets (including frozen fanout) and cover over-budget Agent fanout at both fact and byte boundaries with zero staging/activation.
-  2. **F2 — Grouped recovery directory escapes memory accounting (`REQ-009`):** `vala-verify-history/src/reader.rs:378–408, 430–434` constructs the grouped `Vec<(HistoryKey, ChainReader)>` directory and grouped completion results without charging their directory allocations to the shared memory ledger. Account for grouped directory and result allocations across their lifetimes and add a pressure test varying execution count independently of frame volume (refusal, cancellation, and release).
+- **Revision:** `0a1da5de5` (`origin/main`, PRs #312 `a0674798c`, #313 `8966645de`, #314 `0a1da5de5`) + remediation `0a1da5de5..07aa5867e` (branch `fix/verification-replay-integrated-review`)
+- **Reviewer:** Codex `gpt-6.3-astra` (medium, read-only)
+- **Verdict:** Remediation **PASS** at `07aa5867e` (closing both integrated-review findings F1 and F2 from `0a1da5de5`; final `$wyrd-change-review` on post-merge `origin/main` next)
+- **Closed findings:**
+  1. **F1 — Partial Agent budget & repeat accounting (`REQ-008`):** `account/plan.rs` preserves mandatory frozen fanout (including empty arrays and ordinary ordering dependencies), caps unavoidable Agent invocations at budget using cheapest-cost bounds, and unifies repeat iteration multiplicity via `iterations()` across `most()`, `invocations()`, and `least()`, avoiding false 413 refusals on runtime-unknown `repeat.until` predicates.
+  2. **F2 — Grouped recovery directory memory (`REQ-009`):** `vala-verify-history/src/reader.rs` reserves grouped directory memory before allocating `HistoryReader` (`HistoryError::Pressure` -> `Busy`) and returns a lazy consuming iterator from `finish()` holding the charge until drop with no second result directory.

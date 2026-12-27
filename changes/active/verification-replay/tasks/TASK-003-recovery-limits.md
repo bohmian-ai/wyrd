@@ -81,8 +81,10 @@ hosted activation or performance sweep.
    refused on 2. Iterations known before the run to be needed count, with
    their checks: 12,501 Agent members that each stop at their second are
    accepted on a budget of 24,999 and refused on 25,000, and 12,499 such Code
-   members are accepted and 12,500 refused. One that may stop at its first
-   counts once.
+   members are accepted and 12,500 refused. Each member counts its own: when
+   only the first stops at once, 12,500 Code members are accepted and 12,501
+   refused, and a check counts the iterations of just the items it can read.
+   One that may stop at its first counts once.
 2. **REQ-006, 007, 008 — Concurrent admission.** At the real effect boundary
    hold one admitted effect open while another fits alone but both exceed
    capacity. Exercise bytes and events independently. Observe no unauthorized

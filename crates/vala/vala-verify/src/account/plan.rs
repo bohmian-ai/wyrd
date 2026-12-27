@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
+use vala_verify_eval::evaluate_condition;
 use vala_verify_history::{Admission, Extent, Fact};
 use wyrd_spec::card::verifier::{
     Action, AgentCall, Check, DependsOn, InputSlot, PathSegment, Reference, ReferenceRoot,
@@ -77,8 +78,8 @@ impl<'a> Plan<'a> {
     /// Decide every step once, each after those it follows. A fanout freezes
     /// its items before any member asks for the Agent budget, so one that
     /// starts records them even when that is spent. A repeat runs once before its
-    /// `until` is read, so one that reads a step that might not succeed runs
-    /// but might not succeed itself. Without a member nothing can fail.
+    /// `until` is read, so it runs whether or not it [`Self::stops`]. Without a
+    /// member nothing can fail.
     fn decide(&mut self) {
         self.steps.clear();
         self.answered.clear();
@@ -91,16 +92,74 @@ impl<'a> Plan<'a> {
             {
                 self.frozen = self.frozen.plus(self.freeze(step));
                 let runs = self.spent.is_none() || !matches!(step.action, Action::Agent(_));
-                let until = step.repeat.as_ref();
-                let until = until.and_then(|repeat| repeat.until.path.step());
-                let settles = until.is_none_or(|id| *id == step.id || self.answered.contains(id));
                 if members == 0 || runs {
                     self.steps.insert(&step.id, (step, members));
                 }
-                if members == 0 || runs && settles {
+                if members == 0 || runs && self.stops(step) {
                     self.answered.insert(&step.id);
                 }
             }
+        }
+    }
+
+    /// Whether the `until` of `step`, if it repeats, ends it successfully once
+    /// its action and checks answer what it waits for. A value known before it
+    /// runs must satisfy the condition, since a missing or incomparable one
+    /// fails the step and a false one does so after the last iteration. One to
+    /// the item is decided by each member, so none counts.
+    fn stops(&self, step: &Step) -> bool {
+        let Some(repeat) = &step.repeat else {
+            return true;
+        };
+        let until = &repeat.until;
+        let compare = |value: &Value| {
+            evaluate_condition(value, &until.operator, &until.expected).map_err(drop)
+        };
+        let holds = |value: &Value| compare(value) == Ok(true);
+        match &until.path.root {
+            ReferenceRoot::IterationOutput => true,
+            // No history holds more iterations than facts.
+            ReferenceRoot::IterationIndex => {
+                let most = u64::from(repeat.max_iterations).min(Extent::LIMIT.facts);
+                let mut decided = (0..most).map(|at| compare(&Value::from(at)));
+                decided.find(|it| *it != Ok(false)) == Some(Ok(true))
+            }
+            // It is `null` at first.
+            ReferenceRoot::IterationPrevious => {
+                let first = compare(&Value::Null);
+                until.path.path.is_empty()
+                    && first.is_ok_and(|held| held || repeat.max_iterations > 1)
+            }
+            ReferenceRoot::Item | ReferenceRoot::ItemIndex => false,
+            ReferenceRoot::StepStatus(id) => {
+                self.answered.contains(id) && holds(&Value::from("succeeded"))
+            }
+            // An Agent check the spent budget stops judges nothing.
+            ReferenceRoot::StepVerdict {
+                step: id,
+                requirement,
+                ..
+            } => {
+                let judged = self.spec.steps.iter().find(|it| it.id == *id);
+                let stopped = self.spent.is_some()
+                    && judged.is_some_and(|it| {
+                        it.requirements
+                            .iter()
+                            .any(|it| it.id == *requirement && matches!(it.check, Check::Agent(_)))
+                    });
+                let read = *id == step.id
+                    || self.answered.contains(id) && self.resolves(&until.path, Some(step));
+                read && !stopped
+            }
+            ReferenceRoot::StepOutput(id) => {
+                let empty = self.answer(id).is_some_and(|(_, members)| members == 0);
+                self.resolves(&until.path, Some(step))
+                    && (!empty || holds(&Value::Array(Vec::new())))
+            }
+            _ => match self.supplied(&until.path) {
+                Some(value) => select(value, &until.path.path).is_some_and(holds),
+                None => self.resolves(&until.path, Some(step)),
+            },
         }
     }
 

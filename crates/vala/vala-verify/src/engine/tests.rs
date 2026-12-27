@@ -1849,6 +1849,32 @@ fn work_that_can_never_fit_is_refused() {
         spec.steps.push(skippable.steps[1].clone());
         budgeted(budget, spec)
     };
+    // Every member of the last fanout reads a step that repeats until `path`
+    // equals `expected`, after a fanout of `count`.
+    let until = |count: u32, path: &str, expected: Value| {
+        let mut spec = unsettled.clone();
+        for step in &mut spec.steps {
+            if step.id.as_str() == "first" {
+                step.when = None;
+                step.foreach.as_mut().expect("a fanout").count = Some(count);
+            } else if let Some(repeat) = &mut step.repeat {
+                let read = json!({ "path": path, "operator": "equals", "expected": expected });
+                repeat.until = serde_json::from_value(read).expect("a condition");
+            }
+        }
+        spec
+    };
+    // Its two members repeat until their own Agent check passes.
+    let checked = |budget| {
+        let path = "steps.again.requirements.sound.outcome";
+        let mut spec = until(1, path, json!("passed"));
+        let again = spec.steps.iter_mut().find(|step| step.repeat.is_some());
+        let again = again.expect("a repeat");
+        again.foreach.as_mut().expect("a fanout").count = Some(2);
+        let sound = json!([{ "id": "sound", "statement": "It is sound.", "check": agent }]);
+        again.requirements = serde_json::from_value(sound).expect("requirements");
+        budgeted(budget, spec)
+    };
     // One long item among `count`, which leaves `free` bytes once frozen.
     let long = |free: usize, count: usize| {
         let mut items = vec![json!(0); count - 1];
@@ -2071,6 +2097,86 @@ fn work_that_can_never_fit_is_refused() {
             text(1),
             false,
         ),
+        (
+            "an index an empty output lacks",
+            &until(0, "steps.first.output[0]", json!(0)),
+            text(1),
+            true,
+        ),
+        (
+            "an index past an output",
+            &until(1, "steps.first.output[1]", json!(0)),
+            text(1),
+            true,
+        ),
+        (
+            "an index an output has",
+            &until(1, "steps.first.output[0]", json!(0)),
+            text(1),
+            false,
+        ),
+        (
+            "an empty output that never matches",
+            &until(0, "steps.first.output", json!([0])),
+            text(1),
+            true,
+        ),
+        (
+            "an empty output that matches",
+            &until(0, "steps.first.output", json!([])),
+            text(1),
+            false,
+        ),
+        (
+            "an input that never matches",
+            &until(1, "inputs.answer", json!("y")),
+            text(1),
+            true,
+        ),
+        (
+            "an input that matches",
+            &until(1, "inputs.answer", json!("x")),
+            text(1),
+            false,
+        ),
+        (
+            "a status that never matches",
+            &until(1, "steps.first.status", json!("failed")),
+            text(1),
+            true,
+        ),
+        (
+            "a status that matches",
+            &until(1, "steps.first.status", json!("succeeded")),
+            text(1),
+            false,
+        ),
+        (
+            "an iteration past the last",
+            &until(1, "iteration.index", json!(2)),
+            text(1),
+            true,
+        ),
+        (
+            "the last iteration",
+            &until(1, "iteration.index", json!(1)),
+            text(1),
+            false,
+        ),
+        (
+            "no previous output to compare",
+            &until(1, "iteration.previous", json!(0)),
+            text(1),
+            true,
+        ),
+        (
+            "an item that never matches",
+            &until(1, "item_index", json!(1)),
+            text(1),
+            true,
+        ),
+        ("a check the budget stops", &checked(1), text(1), true),
+        ("a check within the budget", &checked(2), text(1), false),
         ("costly checks", &costly(&code), text(1), false),
         (
             "costly checks a cheaper step may spare",

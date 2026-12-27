@@ -57,6 +57,7 @@ acceptance remain open.
 ## TASK-005
 
 - **Candidate:** `5fdf6b3e5` (repair of `a43f2b152`; base `c80412203`, `main` `3d29531e3`)
+- **Landed:** PR #324 (`7ca2e2e59` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 2)
 - **Closed findings:** F1, F2, F3.

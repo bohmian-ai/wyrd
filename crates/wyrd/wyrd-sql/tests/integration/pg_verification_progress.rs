@@ -804,9 +804,11 @@ async fn only_committed_lifecycle_changes_are_published() {
 /// A page and a clear each cost one statement at one row and at fifty. Pages
 /// follow execution order, cover every pending row of their own tenant once
 /// and none of another's, and discovery names exactly the waiting tenants.
+/// A lookup made beside a page or a clear is counted, so one either made of
+/// its own would be too.
 ///
 /// # Panics
-/// Panics when a statement count grows, a page repeats, misses or leaks a
+/// Panics when the added lookup is not counted, a statement count grows, a page repeats, misses or leaks a
 /// row, or discovery differs.
 #[tokio::test]
 async fn pending_pages_and_clears_cost_one_statement_at_any_size() {
@@ -820,6 +822,7 @@ async fn pending_pages_and_clears_cost_one_statement_at_any_size() {
             .operator_pool()
             .expect("operator pool");
         let queue = VerifierExecutionQueue::default();
+        let lookup = "SELECT id FROM wyrd.auth_service_accounts LIMIT 1";
         let other = fixture
             .seed_additional_tenant("other-tenant")
             .await
@@ -847,9 +850,20 @@ async fn pending_pages_and_clears_cost_one_statement_at_any_size() {
             .instrument(tracing::info_span!("measured"))
             .await
             .expect("the page reads");
-        let page_statements = capture
-            .take_touching(&["verification_queue", "auth_service_accounts"])
-            .len();
+        let page_statements = capture.take().len();
+        async {
+            queue
+                .pending_publications(&mut conn, None, u32::from(count))
+                .await
+                .expect("the page reads");
+            sqlx::query(lookup)
+                .fetch_optional(&mut **conn.transaction())
+                .await
+                .expect("the lookup runs");
+        }
+        .instrument(tracing::info_span!("measured"))
+        .await;
+        let page_and_lookup = capture.take().len();
         assert_eq!(page.rows.len(), usize::from(count));
         assert!(page.system.is_some(), "the page names who reads histories");
 
@@ -886,12 +900,30 @@ async fn pending_pages_and_clears_cost_one_statement_at_any_size() {
             .instrument(tracing::info_span!("measured"))
             .await
             .expect("the clear runs");
-        let clear_statements = capture.take_touching(&["verification_queue"]).len();
+        let clear_statements = capture.take().len();
+        async {
+            queue
+                .clear_publications(&mut conn, &published)
+                .await
+                .expect("the clear repeats");
+            sqlx::query(lookup)
+                .fetch_optional(&mut **conn.transaction())
+                .await
+                .expect("the lookup runs");
+        }
+        .instrument(tracing::info_span!("measured"))
+        .await;
+        let clear_and_lookup = capture.take().len();
         conn.commit().await.expect("the clear commits");
         assert_eq!(
             (page_statements, clear_statements),
             (1, 1),
             "{count} executions"
+        );
+        assert_eq!(
+            (page_and_lookup, clear_and_lookup),
+            (2, 2),
+            "an added lookup is counted"
         );
         assert_eq!(cleared, vec![true; usize::from(count)]);
         assert_eq!(

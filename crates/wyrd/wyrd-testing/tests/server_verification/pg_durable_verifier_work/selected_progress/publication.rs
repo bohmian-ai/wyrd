@@ -2,14 +2,20 @@
 //! once acknowledged, whatever is lost, held, repeated or delivered late.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
+use tracing::Instrument as _;
 use vala_verify_history::{
     Disposition, HistoryKey, Lifecycle, LifecycleError, Pointer, Terminal, Won, latest,
 };
+use wyrd_runtime::outbox::RESERVED_SHARE;
+use wyrd_server_bifrost::config::ScribeRuntimeConfig;
+use wyrd_server_verification::RuntimeLimits;
+use wyrd_server_verification::fault::PublicationFault;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::verification::{
     VerificationError, VerificationExecutionStatus, VerificationVerdict,
@@ -19,6 +25,7 @@ use wyrd_testing::logs::LogCapture;
 
 use super::{Site, WAIT, agent_turn};
 use crate::pg_verification_routes::{enqueue, execution_id};
+use crate::pg_verification_runtime::Harness;
 
 /// The table every lifecycle version is published to.
 pub(super) const EXECUTIONS: &str = "bifrost.verification.executions";
@@ -138,6 +145,25 @@ impl Site {
             .collect()
     }
 
+    /// How many executions have a stored version satisfying `predicate`, and
+    /// the most rows any one of them has.
+    ///
+    /// # Panics
+    /// Panics when the read fails or finds nothing.
+    async fn version_counts(&self, predicate: &str) -> [Option<String>; 2] {
+        self.server.flush_bifrost().await.expect("Scribe flushes");
+        let sql = format!(
+            "SELECT CAST(count(*) AS VARCHAR) AS executions, CAST(max(copies) AS VARCHAR) AS most \
+             FROM (SELECT execution_id, count(*) AS copies FROM {EXECUTIONS} \
+             WHERE {predicate} GROUP BY execution_id) AS stored"
+        );
+        let tenant = self.server.data_tenant_id();
+        let rows = self.server.retained_records(tenant, sql).await;
+        let mut rows = rows.expect("the counts read");
+        let counts = rows.pop().expect("one row of counts");
+        counts.try_into().expect("two counts")
+    }
+
     /// The one current version published of `execution`.
     ///
     /// # Panics
@@ -180,23 +206,24 @@ impl Site {
                 tokio::time::Instant::now() < deadline,
                 "version {version} of {execution} is never cleared"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
     /// Record the version, status and selected revision of every later
-    /// committed write to the queue.
+    /// committed write to the queue, and whether it cleared a publication.
     ///
     /// # Panics
     /// Panics when the log cannot be installed.
     pub(super) async fn log_versions(&self) {
         for statement in [
             "CREATE TABLE public.versions (seq bigserial PRIMARY KEY, execution_id uuid, \
-             version bigint, status text, revision bigint)",
+             version bigint, status text, revision bigint, clears boolean)",
             "CREATE FUNCTION public.log_version() RETURNS trigger LANGUAGE plpgsql \
              SECURITY DEFINER AS $$ BEGIN INSERT INTO public.versions \
-             (execution_id, version, status, revision) VALUES (NEW.execution_id, \
-             NEW.lifecycle_version, NEW.status, NEW.accepted_revision); RETURN NULL; END $$",
+             (execution_id, version, status, revision, clears) VALUES (NEW.execution_id, \
+             NEW.lifecycle_version, NEW.status, NEW.accepted_revision, TG_OP = 'UPDATE' \
+             AND OLD.publication_pending AND NOT NEW.publication_pending); RETURN NULL; END $$",
             "CREATE TRIGGER log_version AFTER INSERT OR UPDATE ON wyrd.verification_queue \
              FOR EACH ROW EXECUTE FUNCTION public.log_version()",
         ] {
@@ -215,6 +242,24 @@ impl Site {
         sqlx::query_as(
             "SELECT version, status, revision FROM public.versions WHERE execution_id = $1 \
              ORDER BY seq",
+        )
+        .bind(execution.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .expect("the version log reads")
+    }
+
+    /// The version of every completion [`Self::log_versions`] saw committed
+    /// for `execution`, repeats included. Once completed, a row is written
+    /// only by a repeated completion or by the clear of its publication,
+    /// which is not one.
+    ///
+    /// # Panics
+    /// Panics when the log cannot be read.
+    pub(super) async fn completions(&self, execution: ExecutionId) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT version FROM public.versions WHERE execution_id = $1 \
+             AND status = 'completed' AND NOT clears ORDER BY seq",
         )
         .bind(execution.as_uuid())
         .fetch_all(&self.pool)
@@ -520,7 +565,7 @@ async fn a_lost_terminal_acknowledgement_is_offered_again() {
         .await
         .expect("the clock reads");
     // Past every short transaction a poll was in the middle of by then.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let busy = async || -> i64 {
         sqlx::query_scalar(
             "SELECT count(DISTINCT pid) FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
@@ -608,7 +653,7 @@ async fn a_late_admission_acknowledgement_does_not_hide_the_end() {
             tokio::time::Instant::now() < deadline,
             "the late acknowledgement is never acted on"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::timeout(WAIT, after.arrived())
         .await
@@ -702,7 +747,7 @@ async fn one_highest_version_is_read_whatever_order_they_arrive_in() {
             tokio::time::Instant::now() < deadline,
             "the mismatched row is not refused"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(site.lifecycle(execution).await.1, "it stays pending");
     assert_eq!(site.published(execution).await.len(), rows.len());
@@ -724,20 +769,122 @@ async fn one_highest_version_is_read_whatever_order_they_arrive_in() {
     site.server.shutdown().await.expect("the server stops");
 }
 
-/// A sweep costs each page one PostgreSQL statement in one short transaction
-/// and one Bifrost statement, at one pending version, at fifty, and over
-/// several pages, and clears many versions with fewer statements than
-/// versions. The Bifrost statement restricts its scan to the page's
-/// executions, days and digests.
+/// Versions pending beyond everything the smallest supported outbox can
+/// reserve are published all the same. While Scribe is away the publisher
+/// fills that share with part of its page and the rest waits in PostgreSQL;
+/// once it is back every version is stored once, under one batch, and each
+/// execution then runs once and has its end published too.
 ///
 /// # Panics
-/// Panics when a page's cost grows with its rows, a page reads anything else
-/// from PostgreSQL, a version is missed, every clear is its own statement, or
-/// the scan is not restricted.
+/// Panics when the outbox is never filled, a version is cleared unstored,
+/// never published, or stored twice, or an execution is attempted again.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_pending_versions_than_the_outbox_reserves_all_publish() {
+    const EXECUTIONS_DUE: usize = 50;
+    let capacity = ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY;
+    let (share, of) = RESERVED_SHARE;
+    assert!(EXECUTIONS_DUE > capacity * share / of, "one page overflows");
+    let site = Site::start(agent_turn).await;
+    let mut executions = Vec::new();
+    for _ in 0..EXECUTIONS_DUE {
+        let execution = site.submit_to(&site.assertion).await;
+        let later = "next_attempt_at = statement_timestamp() + INTERVAL '1 hour'";
+        site.change(execution, later).await;
+        executions.push(execution);
+    }
+    let fault = PublicationFault::bounded(capacity);
+    fault.interrupt();
+    let worker = site.worker_through(fault, Harness::limits());
+    let outbox = worker.fault.composed_outbox().expect("a composed outbox");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while outbox.reserve(1).is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "part of a page never takes the share"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for &execution in &executions {
+        assert_eq!(site.lifecycle(execution).await, (1, true), "unstored");
+    }
+
+    worker.fault.resume();
+    for &execution in &executions {
+        assert_eq!(site.cleared(execution).await, 1);
+    }
+    let batches: BTreeSet<_> = worker
+        .fault
+        .sent_so_far()
+        .into_iter()
+        .filter(|batch| batch.table == EXECUTIONS)
+        .map(|batch| batch.batch_id)
+        .collect();
+    assert_eq!(batches.len(), EXECUTIONS_DUE, "every repeat is one batch");
+    let stored = [Some(EXECUTIONS_DUE.to_string()), Some("1".to_owned())];
+    assert_eq!(site.version_counts("lifecycle_version = 1").await, stored);
+
+    for &execution in &executions {
+        site.change(execution, "next_attempt_at = statement_timestamp()")
+            .await;
+    }
+    for &execution in &executions {
+        let done = site.until(execution, |row| row.status == "completed").await;
+        assert_eq!(done.attempts, 1, "publishing never runs it again");
+        site.cleared(execution).await;
+    }
+    worker.stop().await;
+    assert_eq!(site.version_counts("disposition IS NOT NULL").await, stored);
+    site.server.shutdown().await.expect("the server stops");
+}
+
+/// A sweep costs each page exactly one PostgreSQL statement in one short
+/// transaction and one Bifrost statement, at one pending version, at fifty,
+/// and over several pages, and clears many versions with fewer statements
+/// than versions, at most half as many once they wait together. The Bifrost statement restricts its scan to the page's
+/// executions, days and digests.
+///
+/// The worker's next sweep is an hour away, so every page counted is one that
+/// had versions to publish. A lookup made where a page runs is counted first,
+/// so one a page made would be too.
+///
+/// # Panics
+/// Panics when the added lookup is not counted, a page costs any other number
+/// of statements or reads anything else from PostgreSQL, a version is missed,
+/// every clear is its own statement, or the scan is not restricted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_costs_two_statements_at_any_size() {
+    /// Whether `sql` only opens, binds or ends a transaction.
+    fn framing(sql: &str) -> bool {
+        ["set_config", "BEGIN", "COMMIT", "ROLLBACK"]
+            .iter()
+            .any(|framing| sql.contains(framing))
+    }
     let capture = StatementCapture::installed(&["verification.publication", "clear_publications"]);
     let site = Site::start(agent_turn).await;
+    let _ = (capture.take(), capture.take_tenant_bindings());
+    async {
+        let postgres = &site.server.state().postgres;
+        let tenant = site.server.data_tenant_id();
+        let mut conn = postgres.tenant_conn(tenant).await.expect("a connection");
+        sqlx::query("SELECT id FROM wyrd.auth_service_accounts LIMIT 1")
+            .fetch_optional(&mut **conn.transaction())
+            .await
+            .expect("the lookup runs");
+        conn.commit().await.expect("the lookup commits");
+    }
+    .instrument(tracing::info_span!("verification.publication"))
+    .await;
+    let mut lookups = capture.take();
+    lookups.retain(|(_, sql)| !framing(sql));
+    assert!(
+        matches!(&lookups[..], [(_, sql)] if sql.contains("auth_service_accounts")),
+        "a lookup inside a page is counted: {lookups:?}"
+    );
+    assert_eq!(
+        capture.take_tenant_bindings(),
+        1,
+        "and so is its transaction"
+    );
     let mut executions = Vec::new();
     for _ in 0..130 {
         executions.push(site.submit_to(&site.assertion).await);
@@ -757,25 +904,54 @@ async fn a_page_costs_two_statements_at_any_size() {
     worker.stop().await;
 
     executions.sort_unstable_by_key(ExecutionId::as_uuid);
-    for (count, pages) in [(1, 1), (50, 1), (130, 3)] {
+    for (count, pages, backlog) in [
+        (1, 1, false),
+        (50, 1, false),
+        (130, 3, false),
+        (130, 3, true),
+    ] {
         let list: Vec<_> = executions[..count]
             .iter()
             .map(|execution| format!("'{execution}'"))
             .collect();
+        let list = list.join(", ");
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE wyrd.verification_queue SET publication_pending = true \
-             WHERE execution_id IN ({})",
-            list.join(", ")
+             WHERE execution_id IN ({list})"
         )))
         .execute(&site.pool)
         .await
         .expect("the versions are pending again");
+        // The last round holds the rows until every version is acknowledged,
+        // so its clears pile up behind the few already waiting.
+        let mut held = site.pool.begin().await.expect("a transaction begins");
+        if backlog {
+            sqlx::query(AssertSqlSafe(format!(
+                "SELECT FROM wyrd.verification_queue WHERE execution_id IN ({list}) FOR UPDATE"
+            )))
+            .execute(&mut *held)
+            .await
+            .expect("the rows are held");
+        }
         let _ = (
             capture.take(),
             capture.take_submissions(),
             capture.take_tenant_bindings(),
         );
-        let worker = site.worker();
+        let worker = site.worker_within(RuntimeLimits {
+            poll_interval: Duration::from_hours(1),
+            ..Harness::limits()
+        });
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while worker.fault.sent_so_far().len() < count {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{count} versions are never offered"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(worker.fault.sent().await.len(), count, "each offered once");
+        held.rollback().await.expect("the clears proceed");
         for &execution in &executions[..count] {
             site.cleared(execution).await;
         }
@@ -785,30 +961,24 @@ async fn a_page_costs_two_statements_at_any_size() {
             .into_iter()
             .partition(|(_, sql)| sql.contains("verification_queue"));
         assert!(
-            others.iter().all(|(_, sql)| {
-                ["set_config", "BEGIN", "COMMIT", "ROLLBACK"]
-                    .iter()
-                    .any(|framing| sql.contains(framing))
-            }),
+            others.iter().all(|(_, sql)| framing(sql)),
             "a page looks nothing else up: {others:?}"
         );
         let (clears, reads): (Vec<_>, Vec<_>) = statements
             .into_iter()
             .partition(|(_, sql)| sql.contains("lifecycle_version)"));
-        // A clear's transaction begins in the flush task, outside the captured
-        // spans. Stopping may cut one page off between its begin and its read.
-        let begun = capture.take_tenant_bindings();
-        assert!(
-            (reads.len()..=reads.len() + 1).contains(&begun),
-            "each page is one read in its own transaction: {begun} for {reads:?}"
+        // A clear's transaction begins in the flush task, outside the
+        // captured spans.
+        let costs = (
+            reads.len(),
+            capture.take_tenant_bindings(),
+            capture.take_submissions(),
         );
-        // Later pages of versions already staged read PostgreSQL alone, so
-        // only the pages that had something to publish are bounded here.
-        assert_eq!(capture.take_submissions(), pages, "{count} versions");
-        assert!(reads.len() >= pages, "the capture sees pages: {reads:?}");
+        assert_eq!(costs, (pages, pages, pages), "{count} versions: {reads:?}");
+        let most = if backlog { count / 2 } else { count - 1 };
         assert!(
-            (1..=count.div_ceil(2).max(1)).contains(&clears.len()),
-            "{count} versions take {} clears",
+            (1..=most.max(1)).contains(&clears.len()),
+            "{count} versions take {} clears, backlog: {backlog}",
             clears.len()
         );
     }

@@ -262,6 +262,9 @@ impl Publisher<'_> {
     /// Stage each of `rows` that `ends` proves, as its own batch, and wait in
     /// the background for its acknowledgement. One that is not proven, or for
     /// which the outbox has no room, stays pending.
+    ///
+    /// Each reserves its own slot, so a page larger than everything the
+    /// outbox can reserve is staged as acknowledgements free slots.
     async fn stage(&mut self, tenant: DataTenantId, rows: &[PendingLifecycle], ends: &Ends) {
         let runner = self.runner;
         let writes: Vec<_> = rows
@@ -269,11 +272,11 @@ impl Publisher<'_> {
             .filter_map(|row| Some((row, write(tenant, row, ends)?)))
             .collect();
         let deadline = Instant::now() + CAPACITY_WAIT;
-        let Ok(slots) = runner.outbox.reserve_until(writes.len(), deadline).await else {
-            return;
-        };
         for (row, (write, acknowledged)) in writes {
-            slots.stage(tenant, write);
+            let Ok(slot) = runner.outbox.reserve_until(1, deadline).await else {
+                return;
+            };
+            slot.stage(tenant, write);
             let published = PublishedLifecycle {
                 execution_id: row.execution_id,
                 version: row.version,

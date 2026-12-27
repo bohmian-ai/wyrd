@@ -431,6 +431,13 @@ impl CapabilityCrash {
         self.completion_reply.store(true, Ordering::SeqCst);
     }
 
+    /// Whether [`Self::lose_next_completion_reply`] is armed and no reply was
+    /// lost to it yet.
+    #[must_use]
+    pub fn awaits_completion_reply(&self) -> bool {
+        self.completion_reply.load(Ordering::SeqCst)
+    }
+
     /// Whether the replies of a group commit of completions are lost,
     /// disarming it.
     pub(crate) fn loses_completion_reply(&self) -> bool {

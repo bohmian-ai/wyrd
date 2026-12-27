@@ -310,7 +310,15 @@ impl Site {
     /// # Panics
     /// Panics when the runtime does not compose.
     fn worker_within(&self, limits: RuntimeLimits) -> Worker {
-        let (fault, crash) = (PublicationFault::default(), CapabilityCrash::default());
+        self.worker_through(PublicationFault::default(), limits)
+    }
+
+    /// As [`Self::worker_within`], writing to Scribe through `fault`.
+    ///
+    /// # Panics
+    /// Panics when the runtime does not compose.
+    fn worker_through(&self, fault: PublicationFault, limits: RuntimeLimits) -> Worker {
+        let crash = CapabilityCrash::default();
         let runtime = VerificationRuntime::builder(self.server.state().verification_state())
             .limits(RuntimeLimits {
                 execution_timeout: Duration::from_mins(5),

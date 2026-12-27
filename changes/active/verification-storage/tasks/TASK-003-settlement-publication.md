@@ -76,8 +76,41 @@ Failures corrected during the work:
   clear begins it in the flush task, outside the captured spans, so the check
   now matches page reads with their own transactions.
 
+### Repair of review round 1
+
+Tested tree: the commit that adds this section, repairing `c5c7fce32`.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey -- server_verification` with exactly `publication::more_pending_versions_than_the_outbox_reserves_all_publish`, `settlement::a_completion_whose_reply_is_lost_settles_once`, `publication::a_page_costs_two_statements_at_any_size`, `a_lost_worker_resumes_only_from_its_selected_history` and `admission::a_scheduled_window_is_consumed_once_with_its_pinned_population` | 5 passed |
+| the first of those with the page-wide reservation of `c5c7fce32` restored | failed as it must: "part of a page never takes the share" |
+| `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-sql --test integration --no-tests=fail -E 'test(=pg_verification_progress::pending_pages_and_clears_cost_one_statement_at_any_size)'` | 1 passed |
+| `mise run dev:test -- wyrd-runtime 'test(=outbox::tests::a_later_caller_never_takes_capacity_freed_for_the_head)'` | 1 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+
+- **F1.** The publisher reserves one slot for each version, so a page is staged
+  as acknowledgements free slots. The regression then exposed a second stall: a
+  claim holds one slot and asked `reserve_until` for its zero extra frames,
+  queueing behind the publisher that was waiting for that slot. Nothing moved
+  until the one-minute deadline. `Outbox::reserve_until` now answers a request
+  for no slots at once.
+- **F2.** The write log marks clears, so only completions are counted. The test
+  also requires the armed reply loss to have been spent.
+- **F3.** Both probes first count a known lookup made inside the measured span.
+  The journey's worker sweeps once, so each page costs exactly one PostgreSQL
+  read, one transaction and one Bifrost read, at 1, 50 and 130 versions.
+- The bound on grouped clears depended on when acknowledgements arrived: eight
+  130-version rounds took 62 to 83 clears with the reviewed code and 63 to 85
+  with the repair, against a bound of 65. The contract asks for background
+  groups and names no number, so each size now runs under ordinary timing and
+  must take fewer clears than versions. A further round of 130 holds the rows
+  until every version is acknowledged and keeps the bound of 65.
+
 Limits:
 
+- A claim whose revision spans several frames still holds its first slot while
+  it waits for the rest, so on a very small outbox it can wait out the
+  one-minute deadline and try again.
 - Compute has no fixed cap, so "available to another execution" is observed as
   a second execution running to its own outcome on the same worker while the
   first is stalled.
@@ -109,7 +142,7 @@ Limits:
    cancelled or revoked execution dispatches at all.
    `a_completion_whose_reply_is_lost_settles_once` loses the reply of a
    committed batch, requires the repeat to have run, and fails on a second
-   version, result or dispatch. In SQL,
+   version, result or dispatch. Clears are not counted as completions. In SQL,
    `a_repeated_completion_keeps_its_dispatches_and_version` repeats single and
    batched completions both ways and compares dispatch IDs.
 2. **REQ-003, REQ-009–010.** Capture committed state and actual executions
@@ -156,7 +189,12 @@ Limits:
    the highest version resolves to the exact history, a row that disagrees with
    its history stays unpublished, and two ends are an integrity failure.
    `a_page_costs_two_statements_at_any_size` counts statements at 1, 50 and 130
-   versions (1, 1 and 3 pages), and fails if a page costs more than one
+   versions (1, 1 and 3 pages), and fails if a page costs other than one
    PostgreSQL and one Bifrost statement, clears are not grouped, or the scan is
-   not restricted. The seeded plan test in `pg_verification_progress` requires
+   not restricted. `more_pending_versions_than_the_outbox_reserves_all_publish` starts the
+   publisher on the smallest supported outbox with 50 versions pending and
+   Scribe away. It fails if a page never uses the share, or, once Scribe
+   returns, a version is not stored exactly once or an execution takes a second
+   attempt. The seeded plan test
+   `publication_reads_only_pending_rows` requires
    `verification_queue_publication_pending` without a sequential scan or sort.

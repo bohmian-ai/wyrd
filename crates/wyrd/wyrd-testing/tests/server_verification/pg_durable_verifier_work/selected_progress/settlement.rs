@@ -311,8 +311,8 @@ async fn a_late_success_loses_to_whatever_ended_its_execution() {
 /// reaction dispatched once.
 ///
 /// # Panics
-/// Panics when the completion is not repeated, or the repeat is a second
-/// version, result or dispatch.
+/// Panics when no reply is lost, the completion is not repeated, or the
+/// repeat is a second version, result or dispatch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_completion_whose_reply_is_lost_settles_once() {
     let site = Site::start(agent_turn).await;
@@ -323,27 +323,31 @@ async fn a_completion_whose_reply_is_lost_settles_once() {
     let worker = site.worker();
     site.held().await;
     worker.crash.lose_next_completion_reply();
+    assert!(
+        worker.crash.awaits_completion_reply(),
+        "no reply is lost yet"
+    );
     gate.rollback().await.expect("the batch commits");
     let done = site.until(execution, |row| row.status == "completed").await;
     let deadline = tokio::time::Instant::now() + WAIT;
     let completions = loop {
-        let mut logged = site.logged(execution).await;
-        logged.retain(|(_, status, _)| status == "completed");
-        if logged.len() > 1 {
-            break logged;
+        let completions = site.completions(execution).await;
+        if completions.len() > 1 {
+            break completions;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the lost reply is never settled again: {logged:?}"
+            "the lost reply is never settled again: {completions:?}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
+    assert!(!worker.crash.awaits_completion_reply(), "a reply was lost");
     let last = site.cleared(execution).await;
     worker.stop().await;
-    assert_eq!(completions.len(), 2, "the batch and one repeat");
-    assert!(
-        completions.iter().all(|(version, ..)| *version == last),
-        "one disposition: {completions:?}"
+    assert_eq!(
+        site.completions(execution).await,
+        [last, last],
+        "the batch and one repeat, one disposition: {completions:?}"
     );
     assert_eq!(site.dispatches(execution).await.len(), REACTIONS.len());
     let Some(Terminal {

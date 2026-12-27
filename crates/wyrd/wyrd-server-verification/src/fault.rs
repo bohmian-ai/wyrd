@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use bifrost_oracle::catalog::{TableRef, TableUid};
 use bifrost_oracle::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
+use wyrd_runtime::outbox::OutboxLimits;
 use wyrd_spec::DataTenantId;
 use wyrd_sql::WyrdPostgres;
 
@@ -45,6 +46,8 @@ pub struct PublicationFault {
     withheld: Arc<Mutex<Withheld>>,
     /// Every batch submitted, in submission order.
     sent: Arc<Mutex<Vec<SentBatch>>>,
+    /// Most writes the composed outbox admits; the default limit when `None`.
+    capacity: Option<usize>,
     /// The result outbox the runtime writes through, once composed.
     outbox: Arc<OnceLock<Arc<ScribeOutbox>>>,
 }
@@ -71,6 +74,16 @@ pub struct SentBatch {
 }
 
 impl PublicationFault {
+    /// Faults on an outbox that admits at most `capacity` writes, as
+    /// `scribe.outbox_capacity` bounds a server's own.
+    #[must_use]
+    pub fn bounded(capacity: usize) -> Self {
+        Self {
+            capacity: Some(capacity),
+            ..Self::default()
+        }
+    }
+
     /// Report the next durably accepted batch for `table` as busy.
     ///
     /// # Panics
@@ -232,7 +245,12 @@ impl PublicationFault {
         let fault = self.clone();
         Arc::clone(self.outbox.get_or_init(move || {
             let _shared = wyrd_runtime::runtime().enter();
-            ScribeSink::local_outbox(Arc::new(FaultScribe { inner, fault }), Some(groups))
+            let limits = OutboxLimits {
+                items: fault.capacity.unwrap_or(ScribeSink::DEFAULT_LIMITS.items),
+                ..ScribeSink::DEFAULT_LIMITS
+            };
+            let scribe = Arc::new(FaultScribe { inner, fault });
+            ScribeSink::bounded_local_outbox(scribe, Some(groups), limits)
         }))
     }
 }

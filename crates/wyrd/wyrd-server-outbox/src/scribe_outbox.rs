@@ -1790,13 +1790,29 @@ impl ScribeSink {
         scribe: Arc<dyn Scribe>,
         groups: Option<WyrdPostgres>,
     ) -> Arc<ScribeOutbox> {
+        Self::bounded_local_outbox(scribe, groups, Self::DEFAULT_LIMITS)
+    }
+
+    /// Starts an outbox like [`Self::local_outbox`] admitting at most
+    /// `limits` writes and bytes.
+    ///
+    /// # Panics
+    /// Panics when called outside a Tokio runtime, because the writer task is
+    /// spawned immediately.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn bounded_local_outbox(
+        scribe: Arc<dyn Scribe>,
+        groups: Option<WyrdPostgres>,
+        limits: OutboxLimits,
+    ) -> Arc<ScribeOutbox> {
         Self::bounded_outbox(
             Some(ScribeRoute::Local(
                 scribe,
                 groups.clone().map(CardRegistry::new),
             )),
             bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
-            Self::DEFAULT_LIMITS,
+            limits,
             groups,
             None,
         )

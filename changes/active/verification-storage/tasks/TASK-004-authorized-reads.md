@@ -208,6 +208,19 @@ Tested tree: the commit that adds this section. It repairs F10 of
   was, in status and body. Only a refusal's `instance`, which names the
   request, is left out of the comparison.
 
+### Repair of review round 5
+
+Tested tree: the commit that adds this section. It finishes F10 of
+[review.md](../review.md) and changes only the same test helper.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey -- server_verification 'test(selected_progress::reads::)'` | 3 passed |
+| `mise run fmt:check`, `mise exec -- git diff --check` | passed |
+
+- **F10.** `instance` is removed only from a refusal. A successful body is
+  compared whole.
+
 ## Acceptance
 
 1. **REQ-001, REQ-004, REQ-015.** At the reservation boundary exhaust item

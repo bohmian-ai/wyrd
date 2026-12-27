@@ -72,8 +72,10 @@ impl Site {
             .instrument(tracing::info_span!("detail.request"))
             .await;
         // A refusal names its own request, the one thing two reads differ in.
-        for (_, body) in [&mut warm, &mut answer] {
-            body.as_object_mut().map(|body| body.remove("instance"));
+        for (status, body) in [&mut warm, &mut answer] {
+            if !status.is_success() {
+                body.as_object_mut().map(|body| body.remove("instance"));
+            }
         }
         assert_eq!(answer, warm);
         let queries = usize::from(live);

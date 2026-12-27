@@ -35,3 +35,13 @@ acceptance remain open.
 - **Verdict:** `PASS` (Round 4)
 - **Closed findings:** F1, F2 (B1), F3 (B2, B2.1), F4, F5 (B3), B4.
 - **Summary:** `submit_history` admission generalized across submissions, schedules, and PR reservations with multi-frame pre-reservation, post-commit/pre-response interruption & midnight retry proof, held-ACK PR refusal/cancellation/supersession races, set-wise `VerificationTargets::read_many` with `wyrd.verifier_readiness` parity, hosted `action_bound`/`check_bound`/`TenantEvidence::consumed_by` first-consumer attribution, Oracle encoded frame splitting with deadline enforcement, and `HeldFrame` pre-allocation/ownership-bound recovery memory verified clean.
+
+## TASK-003
+
+- **Candidate:** `c5c7fce32` (base `90c2037f8`, `main` `fb7306cef`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Open findings:**
+  - **F1 (REQ-010, REQ-015):** `runner/publication.rs:39-44,265-274` reserves all publishable rows in a 64-row page at once, which permanently stalls on the minimum supported Scribe outbox (39 items / 29 reservable). Stage within actual reservable capacity (supporting partial-page staging) and add one focused regression with a genuinely constrained publisher outbox (> reservable share pending, eventual drain, zero graph retries).
+  - **F2 (REQ-009):** `a_completion_whose_reply_is_lost_settles_once` counts all trigger rows with `status = 'completed'`, conflating publication clears with repeated completion. Distinguish completion writes from clears and assert the injected reply loss was consumed and a retry completion reached PostgreSQL.
+  - **F3 (REQ-015):** Publication budget probes in `publication.rs:738-814` and `pg_verification_progress.rs:806-901` lack a known-lookup positive control and only lower-bound `reads.len() >= pages`. Add a known-lookup positive control, distinguish useful publication pages from subsequent polling, and pin exact PostgreSQL and Bifrost per-page bounds at 1 and 50 executions.

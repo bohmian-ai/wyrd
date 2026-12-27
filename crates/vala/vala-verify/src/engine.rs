@@ -350,7 +350,8 @@ pub trait VerificationQueue: Send + Sync {
 
     /// Hand `tenant`'s `admission` to the queue on the capacity `reservation`
     /// holds, without waiting for it to commit. The engine calls this only
-    /// from the acknowledgement of the execution's own input.
+    /// from the acknowledgement of the execution's own input, or for a refused
+    /// execution that records none.
     fn admit(reservation: Self::Reservation, tenant: DataTenantId, admission: Self::Admission);
 
     /// Commit `settlement` if `lease` still holds its execution, and report
@@ -566,6 +567,18 @@ impl<R, W: VerificationRecording, Q: VerificationQueue> VerificationEngine<R, W,
             });
     }
 
+    /// Hand the queue an execution of `tenant` the host refused before it
+    /// recorded any input, so the queue only settles it. The input's slot is
+    /// released unused.
+    pub fn submit_refused(
+        &self,
+        reservation: SubmissionReservation<W, Q>,
+        tenant: DataTenantId,
+        admission: Q::Admission,
+    ) {
+        Q::admit(reservation.queue, tenant, admission);
+    }
+
     /// Run queued executions with the host's `worker` until `stop` is
     /// cancelled and every claim it took has ended.
     ///
@@ -691,8 +704,8 @@ impl<R, W: VerificationRecording, Q: VerificationQueue> VerificationEngine<R, W,
 
 impl<R, W: HistoryRecording, Q: HistoryQueue> VerificationEngine<R, W, Q> {
     /// Stage `input` for `spec` as revision zero of the execution `key`'s
-    /// history, stored for `owner`, and activate `admission` with exactly that revision selected, once every
-    /// frame of it is acknowledged.
+    /// history, stored for `owner`, and activate `admission` with exactly that
+    /// revision selected, once every frame of it is acknowledged.
     ///
     /// Like [`Self::submit`], this returns when the input is staged, only
     /// its own acknowledgements activate it, at most once, and a lost input

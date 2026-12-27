@@ -10,7 +10,9 @@ use wyrd_spec::auth::Sha256Hex;
 use wyrd_testing::logs::LogCapture;
 use wyrd_testing::server_journeys::github_pr::expire_receipts;
 
-use super::{HISTORY, PROMPT, Site, WAIT, agent_turn, successor};
+use super::{
+    HISTORY, PROMPT, QueueRow, RELEASED, REVIEWED, Site, TIGHT, WAIT, agent_turn, spent, successor,
+};
 
 /// An unacknowledged revision selects nothing and shows nobody an approval
 /// that could be lost with it, and an execution written in another outbox
@@ -78,22 +80,25 @@ async fn a_late_acknowledgement_loses_to_the_claim_that_took_over() {
         "only the unselected `review` ran again"
     );
     second.stop().await;
+    site.ran(executions.len() + 1, executions.len()).await;
     site.server.shutdown().await.expect("the server stops");
 }
 
 /// Everything done while one acknowledgement is outstanding is selected in
 /// the next revisions, before the claim parks. An approval given while that
-/// park commits is found by the bounded recheck, and once another claim has
-/// replaced the lease the park changes nothing.
+/// park commits wakes nobody and is found by the bounded recheck alone, here
+/// bounded by the little time its first worker allows, by a worker that
+/// replaced that one. Once another claim has replaced the lease the park
+/// changes nothing.
 ///
 /// # Panics
 /// Panics when progress is not selected before the park, the approval is
-/// lost, or the replaced claim's park applies.
+/// lost or found before the recheck, or the replaced claim's park applies.
 #[tokio::test(flavor = "multi_thread")]
 async fn selected_work_survives_a_racing_approval_and_takeover() {
     let site = Site::start(agent_turn).await;
     let gate = site.hold().await;
-    let first = site.worker();
+    let first = site.worker_within(TIGHT);
     let hold = first.fault.hold_next(HISTORY);
     let execution = site.submit().await;
     tokio::time::timeout(WAIT, hold.arrived())
@@ -117,18 +122,28 @@ async fn selected_work_survives_a_racing_approval_and_takeover() {
         (1..=3).contains(&parking.accepted_revision),
         "what waited is recorded together: {parking:?}"
     );
-    site.approve(execution).await;
+    let receipt = site.approve(execution).await;
     gate.rollback().await.expect("the gate opens");
     let parked = site.parked(execution, 0).await;
-    let recheck = parked.next_attempt_at.expect("a parked row falls due") - Utc::now();
+    first.stop().await;
+    let due = parked.next_attempt_at.expect("a parked row falls due");
     assert!(
-        recheck <= TimeDelta::minutes(1),
-        "a decision made while the park committed is read within a minute: {parked:?}"
+        due > Utc::now(),
+        "the park found no decision and waits: {parked:?}"
     );
-    site.change(execution, "next_attempt_at = statement_timestamp()")
-        .await;
-    site.until(execution, |row| row.status == "completed").await;
+    assert!(
+        due <= parked.created_at + TIGHT + TimeDelta::seconds(1),
+        "and rechecks no later than its deadline: {parked:?}"
+    );
+    let second = site.worker();
+    let resumed = site.until(execution, |row| row.status == "completed").await;
+    assert!(Utc::now() >= due, "nothing but the recheck woke it");
+    assert_eq!(resumed.attempts, 1, "the park gave its attempt back");
+    let finished = site.folded(execution, resumed.selected()).await;
+    assert_eq!(spent(&finished), RELEASED);
+    site.resumed_on(execution, &finished, &receipt).await;
     assert_eq!(site.calls().await, 4);
+    site.ran(1, 1).await;
 
     let gate = site.hold().await;
     let contested = site.submit().await;
@@ -141,15 +156,17 @@ async fn selected_work_survives_a_racing_approval_and_takeover() {
     .await;
     gate.rollback().await.expect("the gate opens");
     let settled = site.until(contested, |row| row.status == "completed").await;
-    first.stop().await;
+    second.stop().await;
     assert_eq!(settled.attempts, 2, "the replaced park gives nothing back");
     assert_eq!(site.calls().await, 8, "nothing selected ran again");
+    site.ran(2, 2).await;
     site.server.shutdown().await.expect("the server stops");
 }
 
 /// A lost append reply repeats the identical frame and a lost selection reply
-/// is settled by reading the row; neither starts a second branch. A repeated
-/// frame stored twice, once its receipt expired, changes nothing.
+/// is settled by reading the row before anything else is written; neither
+/// starts a second branch. A repeated frame stored twice, once its receipt
+/// expired, changes nothing.
 ///
 /// # Panics
 /// Panics when a retry offers anything else, work runs twice, or a history
@@ -173,19 +190,34 @@ async fn lost_replies_are_reconciled_with_what_was_stored() {
     let batches: BTreeSet<_> = offered.iter().map(|batch| batch.batch_id).collect();
     assert_eq!(batches.len(), offered.len() - 1, "and only that one");
 
-    let reads = || {
+    // Every statement that advanced a selection or tried to, and every one
+    // that read a selection back, in the order they ran.
+    let statements = || {
         let text = logs.text();
-        let probe = "AS r(execution_id, lease_token)";
-        text.lines().filter(|line| line.contains(probe)).count()
+        text.lines()
+            .filter_map(|line| {
+                let select = line.contains("AS u(execution_id, lease_token, revision, digest");
+                let observe = line.contains("AS r(execution_id, lease_token)");
+                (select || observe).then_some(if select { "select" } else { "observe" })
+            })
+            .collect::<Vec<_>>()
     };
-    assert_eq!(reads(), 0, "an answered selection reads nothing back");
+    let advances = |row: &QueueRow| usize::try_from(row.accepted_revision).expect("a revision");
+    let answered = statements();
+    assert_eq!(
+        answered,
+        vec!["select"; advances(&first)],
+        "an answered selection is one statement and reads nothing back"
+    );
     worker.crash.lose_next_selection_reply();
     let reread = site.submit().await;
     let second = site.parked(reread, 0).await;
+    let mut reconciled = vec!["select"; advances(&second)];
+    reconciled.insert(1, "observe");
     assert_eq!(
-        reads(),
-        1,
-        "one statement settles whether the selection applied"
+        statements()[answered.len()..],
+        reconciled,
+        "one read settles the unanswered selection, and nothing is written before it or again"
     );
     worker.stop().await;
 
@@ -213,6 +245,7 @@ async fn lost_replies_are_reconciled_with_what_was_stored() {
     }
     worker.stop().await;
     assert_eq!(site.calls().await, 8, "nothing ran twice");
+    site.ran(2, 2).await;
     site.server.shutdown().await.expect("the server stops");
 }
 
@@ -278,8 +311,9 @@ async fn unreadable_history_is_named_and_costs_nothing() {
     let good = site.parked(execution, 0).await.selected();
     site.parked(abandoned, 0).await;
     worker.stop().await;
-    site.approve(execution).await;
+    let receipt = site.approve(execution).await;
     site.change(execution, "attempts = max_attempts - 1").await;
+    site.ran(2, 0).await;
     let evidence = site
         .history(execution)
         .await
@@ -337,10 +371,19 @@ async fn unreadable_history_is_named_and_costs_nothing() {
         .expect("the history reads");
     assert_eq!(kept, evidence, "the evidence is untouched");
     site.repoint(execution, good).await;
+    assert_eq!(
+        spent(&site.folded(execution, good).await),
+        REVIEWED,
+        "no refusal charged the budget"
+    );
     let calls = site.calls().await;
     let worker = site.worker();
-    site.until(execution, |row| row.status == "completed").await;
+    let settled = site.until(execution, |row| row.status == "completed").await;
     worker.stop().await;
     assert_eq!(site.calls().await, calls + 2, "only `publish` ran");
+    site.ran(2, 1).await;
+    let resumed = site.folded(execution, settled.selected()).await;
+    assert_eq!(spent(&resumed), RELEASED, "as if nothing had been refused");
+    site.resumed_on(execution, &resumed, &receipt).await;
     site.server.shutdown().await.expect("the server stops");
 }

@@ -1527,7 +1527,7 @@ async fn publication_limits_survive_reclaim() {
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
         wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
     )
-    .with_execution(leased.run.clone());
+    .with_execution(Some(leased.run.clone()));
     evidence
         .read(&InputDeclaration::File {
             sha256: wyrd_spec::auth::Sha256Hex::digest(b"12345678"),
@@ -1647,7 +1647,7 @@ async fn publication_mounts_preserve_status_and_lineage() {
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
         wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
     )
-    .with_execution(leased.run.clone());
+    .with_execution(Some(leased.run.clone()));
     let answer = BTreeSet::from([SlotName::new("answer").expect("slot")]);
     let named = |producer: &Producer, name: &str| CallInput {
         value: CallValue::Publication {
@@ -1993,7 +1993,7 @@ fn agent_engine(
             wyrd_runtime::resources::ByteLedger::new(u64::MAX),
             wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
         )
-        .with_execution(run.clone()),
+        .with_execution(Some(run.clone())),
     );
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::clone(model));
@@ -2333,7 +2333,7 @@ async fn agent_publications_reach_a_recovered_consumer() {
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
         wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
     )
-    .with_execution(current.clone());
+    .with_execution(Some(current.clone()));
     let unread = evidence
         .read(&InputDeclaration::File {
             sha256: wyrd_spec::auth::Sha256Hex::digest(KEPT),
@@ -2932,7 +2932,7 @@ async fn publications_recover_exact_descriptors_from_run_state() {
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
         wyrd_server_verification::hosted::index::CitationIndex::unbounded(),
     )
-    .with_execution(current.clone());
+    .with_execution(Some(current.clone()));
     let recovered = evidence.publications(&task);
     assert_eq!(recovered, accepted);
     leased

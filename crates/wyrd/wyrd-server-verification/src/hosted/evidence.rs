@@ -59,15 +59,16 @@ use super::publications::published_object;
 use super::registry::refusal;
 use super::workspace::Staging;
 use super::{HostedLimits, extract_refused};
+use crate::control::service::ScribeRecording;
 use crate::domain_state::VerificationState;
-use crate::state::HostedRun;
+use vala_verify::{ClaimRecording, RunState};
 use wyrd_server_auth::Caller;
 use wyrd_server_registry::cards::service::require_object;
 use wyrd_server_registry::cards::{authorize_card_ref, get_card_objects_by_ref_for};
 use wyrd_server_registry::storage::inventory::ObjectInventory;
 
 /// Reads one execution's pinned evidence from its tenant's storage.
-pub struct TenantEvidence {
+pub struct TenantEvidence<W: ClaimRecording = ScribeRecording> {
     /// A test may pause a disk write while the worker owns its descriptor.
     #[cfg(test)]
     before_write: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -101,7 +102,7 @@ pub struct TenantEvidence {
     limits: HostedLimits,
     /// The execution state whose accepted publications are readable; `None`
     /// for a reader bound to no execution.
-    execution: Option<Arc<dyn HostedRun>>,
+    execution: Option<Arc<RunState<W>>>,
     /// The process memory ledger every read is charged to before it runs.
     memory: ByteLedger,
     /// The process Citation Index, which workspaces and citation validation
@@ -181,30 +182,10 @@ impl Write for StagingFile {
 type ArtifactKey = (CardRefIdentity, Option<CardUid>);
 
 impl TenantEvidence {
-    /// The Citation Index bound to this reader's tenant and storage, driving
-    /// its storage IO on the current runtime.
-    ///
-    /// # Panics
-    /// Panics when called outside a Tokio runtime.
-    pub(super) fn index(&self) -> TenantIndex {
-        TenantIndex {
-            index: Arc::clone(&self.index),
-            storage: Arc::clone(&self.state.storage),
-            runtime: tokio::runtime::Handle::current(),
-            tenant: self.caller.data_tenant_id,
-            limits: self.limits.extract(),
-        }
-    }
-
-    /// The process memory ledger this reader charges, which inspection of
-    /// the bytes it returns charges its working buffers to as well.
-    pub(super) fn memory(&self) -> &ByteLedger {
-        &self.memory
-    }
-
     /// A reader of `caller`'s tenant evidence under `limits`, whose citable
     /// sources are the evidence [`EvidenceReader::admit`] pins, charging
-    /// `memory` and indexing documents through the process `index`.
+    /// `memory` and indexing documents through the process `index`. It is bound to no
+    /// execution until [`Self::with_execution`].
     #[must_use]
     pub fn new(
         state: VerificationState,
@@ -231,11 +212,53 @@ impl TenantEvidence {
         }
     }
 
-    /// This reader, bound to read the publications `execution` accepted.
+    /// This reader, bound to read the publications `execution` accepted,
+    /// whichever way that execution records its claim; `None` keeps it
+    /// bound to no execution.
     #[must_use]
-    pub fn with_execution(mut self, execution: Arc<dyn HostedRun>) -> Self {
-        self.execution = Some(execution);
-        self
+    pub fn with_execution<W: ClaimRecording>(
+        self,
+        execution: Option<Arc<RunState<W>>>,
+    ) -> TenantEvidence<W> {
+        TenantEvidence {
+            #[cfg(test)]
+            before_write: self.before_write,
+            state: self.state,
+            caller: self.caller,
+            slots: self.slots,
+            declared_slots: self.declared_slots,
+            consumed: self.consumed,
+            files: self.files,
+            sources: self.sources,
+            artifacts: self.artifacts,
+            limits: self.limits,
+            execution,
+            memory: self.memory,
+            index: self.index,
+        }
+    }
+}
+
+impl<W: ClaimRecording> TenantEvidence<W> {
+    /// The Citation Index bound to this reader's tenant and storage, driving
+    /// its storage IO on the current runtime.
+    ///
+    /// # Panics
+    /// Panics when called outside a Tokio runtime.
+    pub(super) fn index(&self) -> TenantIndex {
+        TenantIndex {
+            index: Arc::clone(&self.index),
+            storage: Arc::clone(&self.state.storage),
+            runtime: tokio::runtime::Handle::current(),
+            tenant: self.caller.data_tenant_id,
+            limits: self.limits.extract(),
+        }
+    }
+
+    /// The process memory ledger this reader charges, which inspection of
+    /// the bytes it returns charges its working buffers to as well.
+    pub(super) fn memory(&self) -> &ByteLedger {
+        &self.memory
     }
 
     /// Every publication `step` accepted in the bound execution's state,
@@ -1031,7 +1054,7 @@ pub(super) struct StoredFile {
 }
 
 #[async_trait]
-impl EvidenceMedia for TenantEvidence {
+impl<W: ClaimRecording> EvidenceMedia for TenantEvidence<W> {
     /// Read `evidence` as inline provider-native media, returned with the
     /// process memory charge for its encoding, which the Agent call holds
     /// while its provider request carries the media. The encoding is charged
@@ -1093,7 +1116,7 @@ impl EvidenceMedia for TenantEvidence {
 }
 
 #[async_trait]
-impl EvidenceReader for TenantEvidence {
+impl<W: ClaimRecording> EvidenceReader for TenantEvidence<W> {
     /// The inventory paths of exact Artifact `card` that `path` selects, in
     /// path order, under the caller's audited `card:read`.
     ///
@@ -1279,7 +1302,7 @@ impl EvidenceReader for TenantEvidence {
     }
 }
 
-impl TenantEvidence {
+impl<W: ClaimRecording> TenantEvidence<W> {
     /// Read `evidence` and extract it on the blocking pool into the locked
     /// `extract` output shape.
     ///

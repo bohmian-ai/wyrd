@@ -42,6 +42,7 @@ use wyrd_server_verification::hosted::registry::TenantRegistry;
 use wyrd_server_verification::hosted::sandbox::{CodeExecutor, Sandbox};
 use wyrd_server_verification::hosted::tools::HostedTools;
 use wyrd_server_verification::hosted::workspace::Workspaces;
+use wyrd_server_verification::state::HostedRunState;
 use wyrd_server_verification::telemetry::{Envelopes, ExecutionMode};
 use wyrd_server_verification::{RuntimeLimits, VerificationRuntime};
 use wyrd_spec::DataTenantId;
@@ -1924,7 +1925,7 @@ async fn artifact_evidence_is_admitted_against_its_slot_and_the_combined_limit()
                         defer_unlanded_traces: false,
                         drift: DriftChecks::default(),
                         clock: BlockClock::default(),
-                        execution: None,
+                        execution: None::<Arc<HostedRunState>>,
                         mode: ExecutionMode::Direct,
                         pull_request: None,
                         envelopes: Envelopes::default(),

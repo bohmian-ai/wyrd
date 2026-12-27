@@ -1989,7 +1989,7 @@ async fn hosted_governed_gateway_summary_fallback_and_stop() {
                     drift: DriftChecks::default(),
                     clock: BlockClock::default(),
                     envelopes: Envelopes::default(),
-                    execution: None,
+                    execution: None::<Arc<HostedRunState>>,
                     mode: ExecutionMode::Direct,
                     pull_request: None,
                 },

@@ -210,7 +210,7 @@ impl ExecutionResources<DirectCall<'_>> for Arc<HostedBlocks> {
         Ok(call.telemetry.time(Phase::Setup, || {
             self.engine(
                 call.control.state,
-                Execution {
+                Execution::<ScribeRecording> {
                     caller: &executor,
                     verifier: &target.scope,
                     routes: &request.execution_route_overrides,

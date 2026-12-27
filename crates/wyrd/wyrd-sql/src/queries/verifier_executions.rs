@@ -54,7 +54,7 @@ mod pull_requests;
 
 pub(crate) use progress::queue_sql;
 pub use progress::{
-    AcceptedInput, ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer,
+    ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer, SubmittedInput,
 };
 pub use pull_requests::{
     PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
@@ -1402,10 +1402,9 @@ pub struct Submission {
     pub cause: Option<Cause>,
     /// The request's `Idempotency-Key`, when it carried one.
     pub key: Option<RequestKey>,
-    /// The acknowledged input that activates the execution, which
-    /// `wyrd.verification_queue` requires; `None` while the installed queue
-    /// selects no progress.
-    pub input: Option<AcceptedInput>,
+    /// What the execution enters `wyrd.verification_queue` with, which that
+    /// queue requires; `None` while the installed queue selects no progress.
+    pub input: Option<SubmittedInput>,
 }
 
 impl Submission {
@@ -2112,7 +2111,10 @@ impl VerifierExecutionQueue {
             submission.request.verifier_card_uid.as_uuid(),
             submission.request.card_uid.as_uuid(),
         );
-        let refusal = refusals.get(&target).copied();
+        let refusal = refusals
+            .get(&target)
+            .copied()
+            .or_else(|| submission.input.as_ref().and_then(SubmittedInput::refusal));
         rows.push(NewSubmission {
             submission,
             key: submission.key.as_ref(),
@@ -2284,12 +2286,12 @@ impl VerifierExecutionQueue {
             insert = insert
                 .bind(
                     inputs()
-                        .map(|input| input.map(|input| input.digest.as_slice()))
+                        .map(|input| Some(input?.digest()?.as_slice()))
                         .collect::<Vec<_>>(),
                 )
                 .bind(
                     inputs()
-                        .map(|input| input.map(|input| input.admission_at))
+                        .map(|input| input.map(SubmittedInput::admission_at))
                         .collect::<Vec<_>>(),
                 );
         }

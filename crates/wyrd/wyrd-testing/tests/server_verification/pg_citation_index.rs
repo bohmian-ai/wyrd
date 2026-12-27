@@ -28,6 +28,7 @@ use wyrd_server_verification::hosted::blocks::HostedBlocks;
 use wyrd_server_verification::hosted::evidence::TenantEvidence;
 use wyrd_server_verification::hosted::index::{CitationIndex, IndexCounts};
 use wyrd_server_verification::hosted::workspace::{Search, View, Workspace, Workspaces};
+use wyrd_server_verification::state::HostedRunState;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::{CardUid, SlotName};
 use wyrd_spec::verification::execution::{Citation, InputDeclaration, Locator};
@@ -2566,7 +2567,7 @@ impl Desk {
                 drift: DriftChecks::default(),
                 clock: BlockClock::default(),
                 envelopes: Envelopes::default(),
-                execution: None,
+                execution: None::<Arc<HostedRunState>>,
                 mode: ExecutionMode::Direct,
                 pull_request: None,
             },

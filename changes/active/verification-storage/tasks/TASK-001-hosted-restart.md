@@ -57,21 +57,26 @@ Reuse equivalent evidence once. No benchmarks or rebuild gate.
 
 ## Execution record
 
-Tested tree: this task's commit, based on `e973f851e`. "Journeys" below are
+Tested tree: the round-1 repair of `2becf32d1`, which reran every command
+below and replaces its results. "Journeys" below are
 in `pg_durable_verifier_work::selected_progress`; each starts a fresh server
 on the renamed queue and asserts `selects_progress()` first, so an ordinary
 store fails it.
 
 | Command | Result |
 |---|---|
-| `mise run dev:journey -- server_verification 'all()'` | 238 passed, 2 live-credential smokes skipped |
-| `mise run dev:journey -- server_verification 'test(selected_progress)'`, three consecutive runs | 7 passed each |
-| `WYRD_TEST_PACKAGES="wyrd-server-verification wyrd-sql wyrd-server-outbox wyrd-server-bifrost" mise run test:wyrd` | 544 passed |
+| `mise run dev:journey -- server_verification 'all()'` | 239 passed, 2 live-credential smokes skipped |
+| `mise run dev:journey -- server_verification 'test(selected_progress)'` | 8 passed |
+| `WYRD_TEST_PACKAGES="wyrd-server-verification wyrd-sql wyrd-server-outbox wyrd-server-bifrost" mise run test:wyrd` | 545 passed |
 | `WYRD_TEST_PACKAGES="vala-verify vala-verify-history vala-verify-eval vala-verify-agent bifrost-storage" mise run test:vala` | 709 passed |
 | `WYRD_TEST_PACKAGES="wyrd-runtime wyrd-dev-fixtures" mise run test:shared` | 75 passed |
 | `fmt:check`, `lints`, `check:deps`, `check:tenant-isolation`, `lint:bifrost:file-lines`, `check:workspace-hack`, `git diff --check` | clean |
 
-One observed failure was corrected before that tree. The held-frame journey
+Two failures were corrected during the repair. Three journeys first failed
+because their expected spend omitted the zero-cost `signoff` and `approved`
+records; the recorded spend was right. The claim plan test first bounded each
+index read at 21 rows; the incremental tie-break reads groups of 32, so it
+now allows 53. One failure was corrected before `2becf32d1`. The held-frame journey
 stalled when its sibling hashed to the held frame's outbox lane. A tenant's
 writes keep order in [four lanes](../../../../architecture/bifrost-design.md),
 so the journey now requires progress from a sibling in another lane, and
@@ -88,6 +93,8 @@ Limits:
 - Only Agent actions have an effect maximum. 002 adds the others.
 - An approval that commits while its execution's park commits is found by
   the existing recheck within a minute, not by the wake.
+- The recheck journey bounds that wait by a 15 second execution deadline
+  on the first worker. The one-minute constant itself is not waited out.
 
 ## Acceptance
 
@@ -111,6 +118,11 @@ Limits:
    Vala's `only_a_wholly_durable_input_is_selected` and
    `only_its_own_durable_input_makes_work_runnable`
    cover activation only after every input frame is acknowledged.
+   `a_refused_target_settles_without_an_input` shows a refused target settles
+   with an admission instant, selects nothing and stores no input in either
+   table. The ordinary path encodes before it reserves:
+   `staging_refusal_recovers_the_same_enqueue_identity` gets the input's own
+   413 while the staging share is full.
 2. **REQ-007–008, REQ-015.** Extend pg_durable_verifier_work with a real
    worker. Stop after selecting review before park. Discard live memory.
    On the final claim expose only a predecessor and separately only a
@@ -127,13 +139,27 @@ Limits:
    selection, `created_at` and model calls. After restoration only `publish`
    runs (four calls in all), and the folded state equals an uninterrupted
    execution's apart from identities, instants and `duration_ms`.
+   Tool runs are counted from the audit decision each one makes immediately
+   before it starts: one `fs.write` before the loss, none across either
+   refusal, one `publish` after it. Each attempt's recorded budget spend is
+   compared after the refusals and against the uninterrupted execution. The
+   approval receipt names the listed occurrence and the approver, and the
+   resumed history and inspection carry that same decision.
    Cancellation of an unreadable execution is in entry 6.
    `a_claim_reads_any_history_in_one_statement` observes no PostgreSQL
    statement and one Bifrost statement inside an attempt at 0 and 50
    further revisions, after a positive control. Its plan pushes execution,
    admission instant and sequence into the scan and sorts only by sequence.
+   With files of two admission days published, reading either day opens only
+   its own files.
    `progress_reads_and_advances_cost_one_statement_at_any_size` pins the
-   claim itself at one PostgreSQL statement for 1 and 50 rows. The history
+   claim itself at one PostgreSQL statement for 1 and 50 rows, and
+   `a_claim_reads_only_its_candidates` explains that exact statement against
+   100,000 analyzed rows: index scans of `verifier_runs_due`,
+   `verifier_runs_leased` and the primary key, at most 53 rows each for a
+   claim of 20. The indexes give time order, so the only sorts are an
+   incremental tie-break on `execution_id` above each index and the merge of
+   at most 40 candidates. Rows sharing one exact due instant are sorted together. The history
    read needs the claimed pair, so the two are two waves.
 3. **REQ-007, REQ-009.** In the same journey restart after terminal
    selection before settlement on an expired final attempt. Recover the
@@ -156,8 +182,9 @@ Limits:
    finish its review, then releases the ACK after the takeover: the selection
    does not move. `selected_work_survives_a_racing_approval_and_takeover`
    covers the other order, selection before park, coalescing (at most three
-   revisions), the approval found within a minute and a park fenced by a
-   replaced lease. `stale_advances_lose_alone_and_a_takeover_inherits_the_selection`
+   revisions) and a park fenced by a replaced lease. The approval given while
+   the park commits is found by the scheduler's own recheck, no earlier than
+   the row falls due, with no change to the row by the test. `stale_advances_lose_alone_and_a_takeover_inherits_the_selection`
    pins token, expiry, revision and digest in SQL. Vala's
    `a_takeover_inherits_or_fences_the_advance` and
    `a_held_batch_coalesces_and_never_repeats_old_facts` cover both orders in
@@ -170,8 +197,12 @@ Limits:
 
    **Evidence.** `lost_replies_are_reconciled_with_what_was_stored` drops an
    append reply (the identical frame and batch identity is sent once more)
-   and a selection reply (exactly one reconciliation statement), then expires
+   and a selection reply, then expires
    the receipts, stores every frame again and resumes from the duplicates.
+   It captures every selection and reconciliation statement in order,
+   applied or not: one selection per revision, and after the lost reply one
+   reconciliation before any other write. A lost reply therefore adds one
+   PostgreSQL statement, no Bifrost statement and one wave.
    `a_diverged_writer_stops_and_its_branch_is_never_followed` covers
    divergence. The entry 2 cost test pins grouped selection and
    reconciliation at one statement for 1 and 50 rows, and
@@ -189,7 +220,8 @@ Limits:
    stream after its first batch (`execution_state_unavailable`), selects
    format 2 (`execution_state_incompatible`) and corrupts a selected
    predecessor (`execution_state_unavailable`, logged as corrupt), each on
-   the last claim with unchanged attempts, selection, deadline and calls.
+   the last claim with unchanged attempts, selection, deadline, model calls,
+   tool runs and recorded spend.
    The stored frames are unchanged, an execution with unreadable history is
    cancelled over HTTP, and selecting the verified revision again runs only
    `publish`.

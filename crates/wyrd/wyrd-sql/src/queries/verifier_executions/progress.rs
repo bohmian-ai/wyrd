@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, Error as SqlxError, SqlSafeStr as _, SqlStr};
 use uuid::Uuid;
 
-use super::{ExecutionLease, VerifierExecutionQueue, fixed_width, timed};
+use super::{EnqueueRefusal, ExecutionLease, VerifierExecutionQueue, fixed_width, timed};
 use crate::TenantConn;
 
 /// [`super::INSERT_SUBMISSIONS_SQL`] on `wyrd.verification_queue`: each
@@ -118,14 +118,53 @@ pub struct ProgressPointer {
     pub digest: [u8; 32],
 }
 
-/// The acknowledged input an execution is activated with.
+/// What a submission enters `wyrd.verification_queue` with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AcceptedInput {
-    /// Identity of the input, which is the history's revision zero.
-    pub digest: [u8; 32],
-    /// When the execution was admitted, fixed before its input was staged.
-    /// It buckets the execution's Bifrost rows and never moves its deadline.
-    pub admission_at: DateTime<Utc>,
+pub enum SubmittedInput {
+    /// An acknowledged input, which activates the execution.
+    Acknowledged {
+        /// Identity of the input, which is the history's revision zero.
+        digest: [u8; 32],
+        /// When the execution was admitted, fixed before its input was
+        /// staged. It buckets the execution's Bifrost rows and never moves
+        /// its deadline.
+        admission_at: DateTime<Utc>,
+    },
+    /// No input: the target refused the submission before any was recorded,
+    /// so its row settles `errored` whatever the target became since.
+    Refused {
+        /// Why the target refused it.
+        refusal: EnqueueRefusal,
+        /// When the refused execution was admitted.
+        admission_at: DateTime<Utc>,
+    },
+}
+
+impl SubmittedInput {
+    /// The acknowledged input's identity, when there is one.
+    pub(super) const fn digest(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::Acknowledged { digest, .. } => Some(digest),
+            Self::Refused { .. } => None,
+        }
+    }
+
+    /// When the execution was admitted.
+    pub(super) const fn admission_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Acknowledged { admission_at, .. } | Self::Refused { admission_at, .. } => {
+                *admission_at
+            }
+        }
+    }
+
+    /// Why no input was recorded, when none was.
+    pub(super) const fn refusal(&self) -> Option<EnqueueRefusal> {
+        match self {
+            Self::Acknowledged { .. } => None,
+            Self::Refused { refusal, .. } => Some(*refusal),
+        }
+    }
 }
 
 /// Where a claim resumes its execution.
@@ -133,7 +172,7 @@ pub struct AcceptedInput {
 pub struct ClaimedProgress {
     /// The revision the queue had selected when the claim took it.
     pub selected: ProgressPointer,
-    /// The execution's [`AcceptedInput::admission_at`].
+    /// The admission instant the execution's history is stored under.
     pub admission_at: DateTime<Utc>,
 }
 
@@ -162,11 +201,16 @@ pub struct ObservedProgress {
 /// `returning` list when that queue holds them, so an execution and what it
 /// resumes are one read.
 pub(super) fn progress_sql(conn: &TenantConn<'_>, sql: &'static str, returning: &str) -> SqlStr {
-    let sql = conn.queue_sql(sql);
-    if !conn.selects_progress() {
-        return sql;
+    if conn.selects_progress() {
+        selecting_sql(sql, returning)
+    } else {
+        conn.queue_sql(sql)
     }
-    AssertSqlSafe(sql.as_str().replacen(
+}
+
+/// `sql` as [`progress_sql`] runs it against a queue that selects progress.
+fn selecting_sql(sql: &'static str, returning: &str) -> SqlStr {
+    AssertSqlSafe(queue_sql(sql, true).as_str().replacen(
         returning,
         &format!("{returning}e.accepted_revision, e.accepted_digest, e.admission_at, "),
         1,
@@ -355,7 +399,8 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::{PgFixture, plan_nodes};
 
-    use super::{OBSERVE_SQL, SELECT_SQL};
+    use super::super::CLAIM_SQL;
+    use super::{OBSERVE_SQL, SELECT_SQL, selecting_sql};
 
     /// Rows one tenant holds, analyzed only while the table was empty.
     const SEEDED: i32 = 100_000;
@@ -460,6 +505,115 @@ mod pg_tests {
                     "in {plan}"
                 );
             }
+        }
+    }
+
+    /// A claim on a selecting queue walks the due and the expired index in
+    /// time order, and sorts only the few rows it takes from them, however
+    /// many are waiting or running.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the claim reads the queue through anything but its indexes, or sorts
+    /// more than its candidates.
+    #[tokio::test]
+    async fn a_claim_reads_only_its_candidates() {
+        const LIMIT: i64 = 20;
+        // Each index gives the time order; an incremental sort breaks ties by
+        // execution and takes the index's rows in groups of 32.
+        const READ: f64 = 20.0 + 33.0;
+        let fixture = PgFixture::start_selecting_progress()
+            .await
+            .expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.begin().await.expect("seed transaction");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        // A quarter each is due, not yet due, running and expired.
+        sqlx::query(
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, status, attempts,
+                 max_attempts, next_attempt_at, lease_token, lease_expires_at, created_at,
+                 updated_at, accepted_revision, accepted_digest, admission_at)
+             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                    'manual', $2, $2, '{}',
+                    CASE WHEN g % 4 < 2 THEN 'pending' ELSE 'running' END,
+                    CASE WHEN g % 4 < 2 THEN 0 ELSE 1 END, 3,
+                    CASE g % 4 WHEN 0 THEN now() - g * INTERVAL '1 ms'
+                               WHEN 1 THEN now() + INTERVAL '1 hour' END,
+                    CASE WHEN g % 4 >= 2 THEN gen_random_uuid() END,
+                    CASE g % 4 WHEN 2 THEN now() + INTERVAL '1 hour'
+                               WHEN 3 THEN now() - g * INTERVAL '1 ms' END,
+                    now(), now(), 0, sha256(g::text::bytea), now()
+               FROM generate_series(1, $3) AS g",
+        )
+        .bind(fixture.data_tenant_id().as_uuid())
+        .bind(Uuid::now_v7())
+        .bind(SEEDED)
+        .execute(&mut *seed)
+        .await
+        .expect("the queue seeds");
+        seed.commit().await.expect("seed commits");
+        sqlx::query("ANALYZE wyrd.verification_queue")
+            .execute(&superuser)
+            .await
+            .expect("the queue analyzes");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let claim = selecting_sql(CLAIM_SQL, "RETURNING ");
+        assert!(claim.as_str().contains("e.accepted_revision"));
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            claim.as_str()
+        )))
+        .bind(60_000_i64)
+        .bind(LIMIT)
+        .bind(300_000_i64)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the claim explains");
+
+        assert_eq!(
+            plan[0]["Plan"]["Actual Rows"].as_f64(),
+            Some(20.0),
+            "the claim takes its limit: {plan}"
+        );
+        let nodes = plan_nodes(&plan);
+        let mut indexes: Vec<_> = nodes
+            .iter()
+            .filter(|node| {
+                node["Relation Name"] == "verification_queue" && node["Node Type"] != "ModifyTable"
+            })
+            .map(|read| {
+                assert_eq!(read["Node Type"], "Index Scan", "in {plan}");
+                let rows = read["Actual Rows"].as_f64().expect("counted rows")
+                    * read["Actual Loops"].as_f64().expect("counted loops");
+                assert!(rows <= READ, "a read outgrows the claim: {plan}");
+                read["Index Name"].as_str().expect("a named index")
+            })
+            .collect();
+        indexes.sort_unstable();
+        assert_eq!(
+            indexes,
+            [
+                "verifier_runs_due",
+                "verifier_runs_leased",
+                "verifier_runs_pkey"
+            ],
+            "in {plan}"
+        );
+        for sort in nodes.iter().filter(|node| {
+            node["Node Type"]
+                .as_str()
+                .is_some_and(|kind| kind.contains("Sort"))
+        }) {
+            let sorted: f64 = plan_nodes(&serde_json::json!([{ "Plan": sort }]))[1]["Actual Rows"]
+                .as_f64()
+                .expect("counted rows");
+            assert!(sorted <= READ, "a sort outgrows its candidates: {plan}");
         }
     }
 }

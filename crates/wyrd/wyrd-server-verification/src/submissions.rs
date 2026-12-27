@@ -61,11 +61,13 @@ use super::runner::{HostedLease, LateRelease, VerifierRunner};
 use super::scheduler::InFlight;
 use wyrd_server_outbox::{ScribeOutbox, stage_cancelled};
 
-/// One queued execution whose input record Scribe acknowledged.
+/// One queued execution whose input record Scribe acknowledged, or one refused
+/// before it had any.
 ///
 /// Constructed only by `SubmissionQueue::admit`, which the verification
-/// engine calls once Scribe acknowledges the input row, so the queue writer
-/// admits nothing whose inputs are not durable.
+/// engine calls once Scribe acknowledges the input row or for a refused
+/// submission that records none, so the queue writer admits nothing runnable
+/// whose inputs are not durable.
 #[derive(Debug, Clone)]
 pub struct Acknowledged(Queued);
 

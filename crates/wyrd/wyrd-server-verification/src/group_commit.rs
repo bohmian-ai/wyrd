@@ -13,9 +13,11 @@
 //!
 //! A flush that fails answers each of its writes with the failure; the claim
 //! retries under its lease with backoff and joins a later batch, so a failed
-//! group never fans out into one transaction per claim. Only a write whose
-//! flush task is gone — the queue closed at shutdown or the task panicked —
-//! gets no reply, and its claim writes alone.
+//! group never fans out into one transaction per claim. A write the closed
+//! queue refuses, at shutdown, was never sent, so its claim writes alone. One
+//! whose flush task took it and ended without answering may have applied: a
+//! selection reports [`CommitError::Unanswered`] and its claim reconciles
+//! before any other write, while a completion, which replays, writes alone.
 
 use std::sync::Arc;
 
@@ -50,6 +52,10 @@ pub enum CommitError {
     /// one failure.
     #[error("the batched write failed: {0}")]
     Batch(#[source] Arc<SqlError>),
+    /// The flush task that held the write ended without answering, so whether
+    /// the write applied is unknown.
+    #[error("the batched write was not answered")]
+    Unanswered,
 }
 
 /// One kind of write a claim makes to its queue row, applied to many rows of
@@ -183,7 +189,7 @@ pub(super) struct GroupCommit {
     /// bounded by the runner's execution slots, since each claim holds one
     /// and queues one write of a kind at a time.
     queue: mpsc::UnboundedSender<(DataTenantId, Write)>,
-    /// Applies the writes no flush task took.
+    /// Applies the writes the closed queue refused.
     writer: Writer,
     /// Test-only crash switch the flush tasks check after taking writes.
     #[cfg(any(test, feature = "test-support"))]
@@ -256,8 +262,9 @@ impl GroupCommit {
     /// `complete_many` child carrying its duration and batch size, as the
     /// claim statement is, so every attempt's trace still covers settlement.
     ///
-    /// Returns the committed settlement, or `None` when no flush task
-    /// answered, so the caller settles the run alone.
+    /// Returns the committed settlement, or `None` when no flush task took or
+    /// answered it, so the caller settles the run alone: settling again
+    /// replays.
     ///
     /// # Errors
     /// Returns [`CommitError::Batch`] carrying the failure of the batch that
@@ -268,8 +275,10 @@ impl GroupCommit {
         tenant: DataTenantId,
         completion: Completion,
     ) -> Result<Option<Settlement>, CommitError> {
-        let Some(settled) = self.submit(tenant, completion).await? else {
-            return Ok(None);
+        let settled = match self.submit(tenant, completion).await {
+            Ok(Some(settled)) => settled,
+            Ok(None) | Err(CommitError::Unanswered) => return Ok(None),
+            Err(error) => return Err(error),
         };
         drop(tracing::info_span!(
             "complete_many",
@@ -281,12 +290,13 @@ impl GroupCommit {
     }
 
     /// Apply the progress `write` of one execution of `tenant` in a group
-    /// commit with the other claims' writes of its kind, or alone when no
-    /// flush task answered: applying either kind again changes nothing more.
+    /// commit with the other claims' writes of its kind, or alone when the
+    /// queue is closed and never took it.
     ///
     /// # Errors
     /// Returns [`CommitError`] when the transaction that held the write
-    /// failed, so whether it applied is unknown.
+    /// failed or its flush task did not answer. Whether it applied is then
+    /// unknown, so the caller reconciles before it writes again.
     pub(super) async fn progress<T: Grouped + Copy>(
         &self,
         tenant: DataTenantId,
@@ -301,11 +311,12 @@ impl GroupCommit {
             .ok_or(SqlError::Query(sqlx::Error::RowNotFound))?)
     }
 
-    /// Queue `write` and wait for the flush that takes it; `None` when no
-    /// flush task answered.
+    /// Queue `write` and wait for the flush that takes it; `None` when the
+    /// queue is closed, so the write was never sent.
     ///
     /// # Errors
-    /// Returns [`CommitError::Batch`] when that flush failed.
+    /// Returns [`CommitError::Batch`] when that flush failed, and
+    /// [`CommitError::Unanswered`] when it ended without answering.
     async fn submit<T: Grouped>(
         &self,
         tenant: DataTenantId,
@@ -318,7 +329,7 @@ impl GroupCommit {
         }
         match answered.await {
             Ok(answered) => answered.map(Some).map_err(CommitError::Batch),
-            Err(_gone) => Ok(None),
+            Err(_gone) => Err(CommitError::Unanswered),
         }
     }
 }
@@ -328,8 +339,8 @@ impl Flusher {
     /// repeat until the queue closes and empties.
     ///
     /// The lock is held only while waiting for and taking writes, so the
-    /// other tasks flush meanwhile. A panic ends only this task; the writes
-    /// it held get no reply and are made alone.
+    /// other tasks flush meanwhile. A panic ends only this task, and the
+    /// writes it held stay unanswered.
     ///
     /// # Panics
     /// Panics after taking queued writes when a test armed a flush crash

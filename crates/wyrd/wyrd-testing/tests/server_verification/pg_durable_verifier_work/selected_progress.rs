@@ -29,6 +29,7 @@ use wyrd_server_verification::{
 };
 use wyrd_spec::auth::{Attribution, Sha256Hex};
 use wyrd_spec::ids::{CardUid, ExecutionId, SlotName};
+use wyrd_spec::verification::execution::{ApprovalReceipt, ApprovalStatus};
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::logs::LogCapture;
 
@@ -52,6 +53,19 @@ const GATE: i64 = 7_120_113;
 /// How soon a wake must resume work, well inside the one-minute recheck a
 /// lost wake would wait for.
 const PROMPT: Duration = Duration::from_secs(20);
+/// An execution deadline that bounds a park well inside the recheck, yet
+/// leaves `review` time to run.
+const TIGHT: Duration = Duration::from_secs(15);
+
+/// What `review` spends of its tool budget.
+const REVIEWED: [(&str, u32, u32); 1] = [("review", 1, 1)];
+/// What a whole release spends of its tool budget.
+const RELEASED: [(&str, u32, u32); 4] = [
+    ("review", 1, 1),
+    ("signoff", 1, 0),
+    ("publish", 1, 1),
+    ("approved", 1, 0),
+];
 
 /// A Verifier whose `review` Agent writes a file and reports, whose
 /// `signoff` a person decides, and whose `publish` Agent then publishes.
@@ -202,6 +216,8 @@ struct Site {
     editor: String,
     /// A person who may approve.
     approver: String,
+    /// That person's principal.
+    approver_id: PrincipalId,
 }
 
 impl Site {
@@ -258,7 +274,8 @@ impl Site {
             &["editor", MODEL_ROLE, TOOL_ROLE],
         )
         .await;
-        let (_, approver) = user(&server, "selected-approver", &["approver", "viewer"]).await;
+        let (approver_id, approver) =
+            user(&server, "selected-approver", &["approver", "viewer"]).await;
         let pool = server
             .pg_fixture()
             .superuser_pool()
@@ -272,18 +289,28 @@ impl Site {
             release,
             editor,
             approver,
+            approver_id: PrincipalId::new(approver_id),
         }
     }
 
-    /// Start a worker process.
+    /// Start a worker process whose executions have ample time.
     ///
     /// # Panics
     /// Panics when the runtime does not compose.
     fn worker(&self) -> Worker {
+        self.worker_within(Duration::from_mins(5))
+    }
+
+    /// As [`Self::worker`], giving each execution `execution_timeout` from
+    /// its creation.
+    ///
+    /// # Panics
+    /// Panics when the runtime does not compose.
+    fn worker_within(&self, execution_timeout: Duration) -> Worker {
         let (fault, crash) = (PublicationFault::default(), CapabilityCrash::default());
         let runtime = VerificationRuntime::builder(self.server.state().verification_state())
             .limits(RuntimeLimits {
-                execution_timeout: Duration::from_mins(5),
+                execution_timeout,
                 ..Harness::limits()
             })
             .publication_fault(fault.clone())
@@ -482,7 +509,8 @@ impl Site {
     ///
     /// # Panics
     /// Panics when the claim is not refused so, or spends an attempt, calls
-    /// the model, or changes the selection, the deadline or the outcome.
+    /// the model, invokes a tool, or changes the selection, the deadline or
+    /// the outcome.
     async fn refused(&self, logs: &LogCapture, execution: ExecutionId, code: &str, reason: &str) {
         let refusals = || {
             let id = execution.to_string();
@@ -496,6 +524,7 @@ impl Site {
             (count(code), count(reason))
         };
         let (before, calls, seen) = (self.row(execution).await, self.calls().await, refusals());
+        let tools = self.tools().await;
         let worker = self.worker();
         let deadline = tokio::time::Instant::now() + WAIT;
         while refusals().0 <= seen.0 || refusals().1 <= seen.1 {
@@ -516,6 +545,7 @@ impl Site {
         assert_eq!(after.created_at, before.created_at, "the deadline is kept");
         assert_eq!(after.result_id, None, "nothing is settled");
         assert_eq!(self.calls().await, calls, "nothing is dispatched");
+        assert_eq!(self.tools().await, tools, "no tool runs");
     }
 
     /// Wait until `execution` is parked for its approval after recording
@@ -534,10 +564,22 @@ impl Site {
     /// Panics when the tenant has no SYSTEM principal.
     async fn history(&self, execution: ExecutionId) -> StoredHistory {
         let row = self.row(execution).await;
-        let tenant = self.server.data_tenant_id();
+        self.history_of(HistoryKey {
+            tenant: self.server.data_tenant_id(),
+            execution,
+            admission_at: row.admission_at,
+        })
+        .await
+    }
+
+    /// As [`Self::history`], for the frames stored under exactly `key`.
+    ///
+    /// # Panics
+    /// Panics when the tenant has no SYSTEM principal.
+    async fn history_of(&self, key: HistoryKey) -> StoredHistory {
         let mut conn = self
             .server
-            .tenant_conn_for(tenant)
+            .tenant_conn_for(key.tenant)
             .await
             .expect("tenant connection opens");
         let system = system_principal_id(&mut conn)
@@ -552,11 +594,7 @@ impl Site {
                 ["execution_history"],
             )
             .await,
-            HistoryKey {
-                tenant,
-                execution,
-                admission_at: row.admission_at,
-            },
+            key,
         )
     }
 
@@ -621,6 +659,52 @@ impl Site {
             .len()
     }
 
+    /// Every tool a worker ran so far, by name: each run is authorized and
+    /// audited immediately before it starts, whatever the model or the
+    /// history says of it.
+    ///
+    /// # Panics
+    /// Panics when the audit does not settle or cannot be read.
+    async fn tools(&self) -> Vec<String> {
+        self.server
+            .await_audit_retained()
+            .await
+            .expect("audit is retained");
+        let mut tools: Vec<String> = self
+            .server
+            .retained_audit_records(
+                self.server.data_tenant_id(),
+                "resource",
+                "operation = 'verification.tool.invoke' AND outcome = 'allowed'",
+            )
+            .await
+            .expect("retained audit reads")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        tools.sort();
+        tools
+    }
+
+    /// Wait until the workers' outboxes delivered `writes` runs of `fs.write`
+    /// and `publishes` of `publish`, and prove no tool ran more often.
+    ///
+    /// # Panics
+    /// Panics when other tools ran, or these did not run exactly so often.
+    async fn ran(&self, writes: usize, publishes: usize) {
+        let expected = [vec!["fs.write"; writes], vec!["publish"; publishes]].concat();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let tools = self.tools().await;
+            if tools.len() >= expected.len() || tokio::time::Instant::now() >= deadline {
+                assert_eq!(tools, expected, "each tool runs once per execution");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Send `request` as `jwt` and return its status and JSON body.
     ///
     /// # Panics
@@ -661,11 +745,13 @@ impl Site {
             .await
     }
 
-    /// Approve the one pending occurrence of `execution`.
+    /// Approve the one pending occurrence of `execution` and return the
+    /// receipt.
     ///
     /// # Panics
-    /// Panics when it lists none or the decision is refused.
-    async fn approve(&self, execution: ExecutionId) {
+    /// Panics when it lists none, the decision is refused, or the receipt
+    /// names another occurrence, decision or person.
+    async fn approve(&self, execution: ExecutionId) -> ApprovalReceipt {
         let (status, served) = self.inspect(execution).await;
         assert_eq!(status, StatusCode::OK, "{served}");
         let approval = served["approvals"][0]["approval_id"]
@@ -682,6 +768,41 @@ impl Site {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
+        let receipt: ApprovalReceipt = serde_json::from_value(receipt).expect("a receipt");
+        assert_eq!(receipt.approval_id.to_string(), approval);
+        assert_eq!(receipt.status, ApprovalStatus::Approved);
+        assert_eq!(receipt.actor_id, Some(self.approver_id));
+        assert!(receipt.decided_at.is_some(), "{receipt:?}");
+        receipt
+    }
+
+    /// Prove `execution` resumed on exactly the decision `receipt` returned:
+    /// the recorded `history` holds its one occurrence and inspection serves
+    /// the same decision.
+    ///
+    /// # Panics
+    /// Panics when either names another approval, or none.
+    async fn resumed_on(
+        &self,
+        execution: ExecutionId,
+        history: &History,
+        receipt: &ApprovalReceipt,
+    ) {
+        let recorded: Vec<_> = history
+            .state
+            .approvals
+            .iter()
+            .map(|approval| &approval.approval_id)
+            .collect();
+        assert_eq!(recorded, [&receipt.approval_id]);
+        let (status, served) = self.inspect(execution).await;
+        assert_eq!(status, StatusCode::OK, "{served}");
+        let listed = served["approvals"].as_array().expect("approvals listed");
+        assert_eq!(listed.len(), 1, "{served}");
+        let receipt = serde_json::to_value(receipt).expect("the receipt serializes");
+        for field in ["approval_id", "status", "actor_id", "decided_at", "reason"] {
+            assert_eq!(listed[0][field], receipt[field], "{field} in {served}");
+        }
     }
 
     /// Cancel `execution`.
@@ -729,6 +850,24 @@ fn successor(parent: &Chain) -> Candidate {
     parent.next(facts).expect("a successor revision")
 }
 
+/// What each recorded attempt spent of its tool budget: the step, its attempt
+/// and the calls charged.
+fn spent(history: &History) -> Vec<(&str, u32, u32)> {
+    history
+        .state
+        .invocations
+        .iter()
+        .map(|record| {
+            let producer = &record.producer;
+            (
+                producer.step_id.as_str(),
+                producer.attempt,
+                record.tool_calls_spent,
+            )
+        })
+        .collect()
+}
+
 /// The state of `execution` without how long anything took, and with every
 /// generated identity and instant replaced by its kind, so two executions of
 /// one release compare by what they did.
@@ -736,6 +875,8 @@ fn successor(parent: &Chain) -> Candidate {
 /// # Panics
 /// Panics when the state does not serialize.
 fn done(execution: ExecutionId, history: &History) -> Value {
+    /// Replace every identity and instant in `value` by its kind, and drop
+    /// durations.
     fn plain(value: &mut Value) {
         match value {
             Value::String(text) if Uuid::parse_str(text).is_ok() => "id".clone_into(text),
@@ -788,6 +929,7 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
     site.lose(first, gate).await;
     assert_eq!(at_loss.status, "running");
     assert_eq!(site.calls().await, 2, "`review` called and reported");
+    site.ran(1, 0).await;
     let chosen = at_loss.selected();
     assert!(chosen.revision > 1, "{at_loss:?}");
 
@@ -827,7 +969,8 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
 
     assert_eq!(site.restore(&withheld, 0).await, 1, "the selected revision");
     let before = site.folded(execution, chosen).await;
-    site.approve(execution).await;
+    assert_eq!(spent(&before), REVIEWED, "no refusal charged the budget");
+    let receipt = site.approve(execution).await;
     let gate = site.hold().await;
     let second = site.worker();
     site.until(execution, |row| {
@@ -838,6 +981,7 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
     let selected = site.row(execution).await;
     site.lose(second, gate).await;
     assert_eq!(site.calls().await, 4, "only `publish` ran");
+    site.ran(1, 1).await;
     assert_eq!(selected.attempts, selected.max_attempts, "{selected:?}");
     let decided = site.folded(execution, selected.selected()).await;
     assert_eq!(
@@ -845,6 +989,15 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
         before.state.invocations[..],
         "recorded work, receipts and spend are kept"
     );
+    assert_eq!(spent(&decided), RELEASED);
+    let published: Vec<_> = decided
+        .state
+        .publications
+        .iter()
+        .map(|accepted| accepted.publication.name.as_str())
+        .collect();
+    assert_eq!(published, ["notes"], "published once");
+    site.resumed_on(execution, &decided, &receipt).await;
     let terminal = decided.state.terminal.clone().expect("an outcome");
     let delivered = site.results(execution).await;
 
@@ -858,22 +1011,90 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
     assert_eq!(delivered.len(), 1, "{delivered:?}");
     assert_eq!(delivered[0][0], Some(terminal.result_id.to_string()));
     assert_eq!(site.results(execution).await, delivered, "retained once");
+    site.resumed_on(execution, &decided, &receipt).await;
 
     let uninterrupted = site.submit().await;
     site.parked(uninterrupted, 0).await;
-    site.approve(uninterrupted).await;
+    let receipt = site.approve(uninterrupted).await;
     let other = site
         .until(uninterrupted, |row| row.status == "completed")
         .await;
     third.stop().await;
     assert_eq!(site.calls().await, 8);
+    site.ran(2, 2).await;
+    let straight = site.folded(uninterrupted, other.selected()).await;
+    site.resumed_on(uninterrupted, &straight, &receipt).await;
+    assert_eq!(spent(&straight), RELEASED, "the same budget is consumed");
     assert_eq!(
         done(execution, &decided),
-        done(
-            uninterrupted,
-            &site.folded(uninterrupted, other.selected()).await
-        ),
+        done(uninterrupted, &straight),
         "an interrupted execution records what an uninterrupted one does"
     );
+    site.server.shutdown().await.expect("the server stops");
+}
+
+/// A submission whose target is not a Verifier is accepted and settled as
+/// refused with its own admission instant. It selects no progress, and its
+/// input is stored neither as history nor in the older inputs table.
+///
+/// # Panics
+/// Panics when the refusal is lost, selects progress, or its input is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_target_settles_without_an_input() {
+    let site = Site::start(agent_turn).await;
+    let request = json!({
+        "verifier_card_uid": site.service,
+        "card_uid": site.service,
+        "inputs": {"answer": {"kind": "json", "value": 1}},
+    });
+    let before = Utc::now();
+    let (status, accepted) = enqueue(&site.server, &site.editor, &request, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let execution = execution_id(&accepted);
+    let (status, code, admission_at, revision): (
+        String,
+        Option<String>,
+        DateTime<Utc>,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT status, error->>'code', admission_at, accepted_revision \
+         FROM wyrd.verification_queue WHERE execution_id = $1",
+    )
+    .bind(execution.as_uuid())
+    .fetch_one(&site.pool)
+    .await
+    .expect("the refusal is a row");
+    assert_eq!(status, "errored");
+    assert_eq!(
+        code.as_deref(),
+        Some("WYRD_VERIFICATION_400_INVALID_TARGET")
+    );
+    assert!(
+        (before..=Utc::now()).contains(&admission_at),
+        "{admission_at}"
+    );
+    assert_eq!(revision, None, "nothing is selected");
+
+    // An accepted sibling shows the read sees what is stored.
+    let sibling = site.submit_to(&site.assertion).await;
+    site.server.flush_bifrost().await.expect("inputs publish");
+    for (table, stored) in [("execution_history", 1), ("execution_inputs", 0)] {
+        let rows = site
+            .server
+            .retained_records(
+                site.server.data_tenant_id(),
+                format!(
+                    "SELECT execution_id FROM bifrost.verification.{table} \
+                     WHERE execution_id IN ('{execution}', '{sibling}')"
+                ),
+            )
+            .await
+            .expect("stored rows read");
+        assert_eq!(
+            rows,
+            vec![vec![Some(sibling.to_string())]; stored],
+            "{table}"
+        );
+    }
     site.server.shutdown().await.expect("the server stops");
 }

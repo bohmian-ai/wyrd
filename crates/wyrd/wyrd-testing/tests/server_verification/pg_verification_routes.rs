@@ -608,7 +608,8 @@ pub(crate) async fn input_rows(server: &WyrdTestServer, execution: ExecutionId) 
 /// typed retryable pressure before anything is staged; once the share drains,
 /// the identical keyed request is accepted, its replay returns the same
 /// execution, and the tenant holds one execution and one inputs row per
-/// accepted request, none for the refused attempt.
+/// accepted request, none for the refused attempt. An input that can never be
+/// recorded is refused as too large even while the share is full.
 ///
 /// Two unkeyed enqueues are accepted and settled first. The test then holds
 /// the whole reserved share of [`ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY`] in
@@ -651,7 +652,19 @@ async fn staging_refusal_recovers_the_same_enqueue_identity() {
         .reserve(ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY * taken / of)
         .expect("the settled share is free");
     let (status, refused) = enqueue(&server, &jwt, &body, Some("vr-pressure-0001")).await;
+    // Nests past what a Variant can hold, inside the body limit.
+    let oversized = (0..100).fold(json!(1), |value, _| json!([value]));
+    let oversized = fixture.request(&fixture.assertion, oversized);
+    let (invalid, reason) = enqueue(&server, &jwt, &oversized, None).await;
     drop(share);
+    assert_eq!(
+        (invalid, reason["code"].as_str()),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Some("WYRD_VERIFICATION_413_INPUT_TOO_LARGE")
+        ),
+        "an input no retry can record is not refused as pressure: {reason}"
+    );
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
     assert_eq!(refused["code"], "WYRD_VERIFICATION_429_STAGING_FULL");
     assert_eq!(refused["details"]["retry_after_seconds"], json!(1));

@@ -174,9 +174,23 @@ impl Verification {
         }
     }
 
+    /// Settle `tenant`'s `queued` submission, refused before any input was
+    /// recorded, on the queue alone.
+    pub(crate) fn submit_refused(
+        &self,
+        capacity: SubmissionCapacity,
+        tenant: DataTenantId,
+        queued: Queued,
+    ) {
+        match &self.engine {
+            Engine::Hosting(engine) => engine.submit_refused(capacity, tenant, queued),
+            Engine::QueueOnly(engine) => engine.submit_refused(capacity, tenant, queued),
+        }
+    }
+
     /// Stage `input` for `spec` as the first revision of `key`'s history,
-    /// stored for `owner`, and admit `queued` with it selected once Scribe acknowledges every frame,
-    /// the counterpart of [`Self::submit`] where the queue selects progress.
+    /// stored for `owner`, and admit `queued` with it selected once Scribe
+    /// acknowledges every frame, the counterpart of [`Self::submit`] where the queue selects progress.
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationInputTooLarge`], holding nothing, when

@@ -442,7 +442,7 @@ impl ExecutionScope for MemoryScope {
     }
 }
 
-impl PublicationHost<RunState<MemoryRecording>> for MemoryScope {
+impl PublicationHost<MemoryRecording> for MemoryScope {
     type Error = PublicationAcceptance;
 
     /// Accept the path itself, as a value naming it.

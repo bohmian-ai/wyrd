@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
-use chrono::{SubsecRound as _, Utc};
+use chrono::{DateTime, SubsecRound as _, Utc};
 use tokio_util::sync::CancellationToken;
 use vala_verify::DirectError;
 use vala_verify_history::HistoryKey;
@@ -44,7 +44,7 @@ use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::cards::get_card_for_reconciliation;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, BindingStatus, Cause, EnqueueRefusal, Submission, SubmissionOutcome,
+    Admission, BindingStatus, Cause, EnqueueRefusal, Submission, SubmissionOutcome, SubmittedInput,
     VerifierExecutionQueue,
 };
 
@@ -55,7 +55,6 @@ use crate::history::{FrameOwner, HISTORY_TABLE};
 use crate::hosted::blocks::HostedBlocks;
 use crate::inputs::InputResolver;
 use crate::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
-use crate::runtime::SubmissionCapacity;
 use crate::submissions::{AdmissionReply, Queued};
 use crate::telemetry::{ExecutionMode, ExecutionTelemetry};
 use wyrd_server_auth::Caller;
@@ -130,6 +129,11 @@ fn payload_error(error: &ResultPayloadError) -> WyrdError {
 
 /// Seconds a caller refused staging capacity waits before retrying.
 const STAGING_RETRY_AFTER_SECONDS: u64 = 1;
+
+/// The instant an execution is admitted at, as PostgreSQL and Bifrost keep it.
+fn admission_instant() -> DateTime<Utc> {
+    Utc::now().trunc_subsecs(6)
+}
 
 /// Map a refused outbox reservation to the producer's retryable pressure.
 ///
@@ -831,14 +835,15 @@ impl<'a> VerificationControl<'a> {
         .map_err(|error| {
             WyrdError::internal(format!("the request cannot be canonicalized: {error}"))
         })?;
-        let capacity = self.state.verification.reserve_submission()?;
         let execution_id = submission.execution_id;
         let (reply, admitted) = AdmissionReply::channel();
-        match target {
-            Ok(target) if self.state.postgres.wyrd().selects_progress() => {
-                self.submit_selected(capacity, caller, &target, submission, reply)?;
+        if self.state.postgres.wyrd().selects_progress() {
+            match target {
+                Ok(target) => self.submit_selected(caller, &target, submission, reply)?,
+                Err(refusal) => self.submit_refused(caller, refusal, submission, reply)?,
             }
-            _ => self.submit_recorded(capacity, caller, subject.as_ref(), submission, reply)?,
+        } else {
+            self.submit_recorded(caller, subject.as_ref(), submission, reply)?;
         }
         match admitted.await {
             Ok(SubmissionOutcome::Accepted | SubmissionOutcome::Refused(_)) => {
@@ -863,8 +868,8 @@ impl<'a> VerificationControl<'a> {
     }
 
     /// Stage `submission`'s values as the first revision of its execution's
-    /// history, pinned to the exact `target` it resolved to, and admit it on
-    /// `capacity` with that revision selected.
+    /// history, pinned to the exact `target` it resolved to, and admit it with
+    /// that revision selected.
     ///
     /// The history is the one store of the values; the handoff carries only
     /// the submission's coordination identity. Its admission instant is fixed
@@ -872,15 +877,16 @@ impl<'a> VerificationControl<'a> {
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationInputTooLarge`] when the values cannot
-    /// be recorded, or leave no room for what the Verifier records.
+    /// be recorded, or leave no room for what the Verifier records, and
+    /// [`WyrdError::VerificationStagingFull`] when an outbox has no slot.
     fn submit_selected(
         &self,
-        capacity: SubmissionCapacity,
         caller: &Caller,
         target: &Target,
         mut submission: Submission,
         reply: AdmissionReply,
     ) -> Result<(), WyrdError> {
+        let capacity = self.state.verification.reserve_submission()?;
         let request = &mut submission.request;
         let input = vala_verify_history::Admission {
             identity: ExecutionIdentity {
@@ -900,8 +906,7 @@ impl<'a> VerificationControl<'a> {
         let key = HistoryKey {
             tenant: caller.data_tenant_id,
             execution: submission.execution_id,
-            // PostgreSQL and Bifrost keep microseconds.
-            admission_at: Utc::now().trunc_subsecs(6),
+            admission_at: admission_instant(),
         };
         let owner = FrameOwner {
             parent: submission.request.card_uid.clone(),
@@ -921,15 +926,50 @@ impl<'a> VerificationControl<'a> {
         )
     }
 
+    /// Settle `submission`, whose target `refusal` refused, on the queue: with
+    /// no exact Verifier and subject its history cannot start, so its values
+    /// are recorded nowhere.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationStagingFull`] when an outbox has no
+    /// slot.
+    fn submit_refused(
+        &self,
+        caller: &Caller,
+        refusal: EnqueueRefusal,
+        mut submission: Submission,
+        reply: AdmissionReply,
+    ) -> Result<(), WyrdError> {
+        let capacity = self.state.verification.reserve_submission()?;
+        std::mem::take(&mut submission.request.inputs);
+        std::mem::take(&mut submission.request.execution_route_overrides);
+        submission.input = Some(SubmittedInput::Refused {
+            refusal,
+            admission_at: admission_instant(),
+        });
+        self.state.verification.submit_refused(
+            capacity,
+            caller.data_tenant_id,
+            Queued {
+                admission: Admission::Submitted(submission),
+                claim: None,
+                reply: Some(reply),
+            },
+        );
+        Ok(())
+    }
+
     /// Stage `submission`'s values as its execution's inputs row, naming
-    /// `subject` when its Card resolved, and admit it on `capacity`.
+    /// `subject` when its Card resolved, and admit it. The row is encoded
+    /// before any slot is reserved, so an input that cannot be recorded is
+    /// refused as such however full the outbox is.
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationInputTooLarge`] for inputs past a
-    /// Variant limit, and an internal error when the row cannot be encoded.
+    /// Variant limit, an internal error when the row cannot be encoded, and
+    /// [`WyrdError::VerificationStagingFull`] when an outbox has no slot.
     fn submit_recorded(
         &self,
-        capacity: SubmissionCapacity,
         caller: &Caller,
         subject: Option<&CardPermissionScope>,
         submission: Submission,
@@ -965,6 +1005,7 @@ impl<'a> VerificationControl<'a> {
         let mut submission = submission;
         std::mem::take(&mut submission.request.inputs);
         std::mem::take(&mut submission.request.execution_route_overrides);
+        let capacity = self.state.verification.reserve_submission()?;
         self.state.verification.submit(
             capacity,
             caller.data_tenant_id,

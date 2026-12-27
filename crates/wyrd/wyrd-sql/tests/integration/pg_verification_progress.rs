@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
 use tracing::Instrument as _;
 use wyrd_dev_fixtures::pg::PgFixture;
 use wyrd_dev_fixtures::statements::StatementCapture;
@@ -14,8 +13,8 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{ExecutionId, VerificationResultId};
 use wyrd_spec::verification::{VerificationExecutionStatus, VerificationVerdict};
 use wyrd_sql::queries::verifier_executions::{
-    AcceptedInput, ClaimedExecution, Completion, EnqueueRefusal, ObservedProgress, ProgressAdvance,
-    ProgressPointer, RetryOutcome, Settlement, Submission, VerifierExecutionQueue,
+    ClaimedExecution, Completion, EnqueueRefusal, ObservedProgress, ProgressAdvance,
+    ProgressPointer, RetryOutcome, Settlement, Submission, SubmittedInput, VerifierExecutionQueue,
 };
 use wyrd_sql::{TenantConn, WyrdPostgres};
 
@@ -29,8 +28,9 @@ use super::pg_verifier_executions::{
 /// relation the same under either name.
 ///
 /// # Panics
-/// Panics when the catalog cannot be read.
-async fn inventory(pool: &PgPool, relation: &str) -> Vec<String> {
+/// Panics when the superuser pool does not open or the catalog cannot be read.
+async fn inventory(fixture: &PgFixture, relation: &str) -> Vec<String> {
+    let pool = fixture.superuser_pool().expect("superuser pool");
     let rows: Vec<String> = sqlx::query_scalar(
         "WITH rel AS (
              SELECT oid, relrowsecurity, relforcerowsecurity, relowner, relacl
@@ -53,7 +53,7 @@ async fn inventory(pool: &PgPool, relation: &str) -> Vec<String> {
            FROM rel, aclexplode(rel.relacl) a",
     )
     .bind(relation)
-    .fetch_all(pool)
+    .fetch_all(&pool)
     .await
     .expect("the relation's catalog reads");
     rows.into_iter()
@@ -75,7 +75,7 @@ async fn inventory(pool: &PgPool, relation: &str) -> Vec<String> {
 async fn verification_progress_renames_the_queue_in_place_once() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let pool = fixture.superuser_pool().expect("assertion pool");
-    let before = inventory(&pool, "verifier_executions").await;
+    let before = inventory(&fixture, "verifier_executions").await;
     assert!(
         before.iter().any(|row| row.starts_with("trigger "))
             && before.iter().any(|row| row.starts_with("grant UPDATE")),
@@ -103,12 +103,12 @@ async fn verification_progress_renames_the_queue_in_place_once() {
 
     assert_eq!(first.len(), 1, "one recorded application");
     assert_eq!(recorded().await, first, "a rerun records nothing");
-    let after = inventory(&pool, "verification_queue").await;
+    let after = inventory(&fixture, "verification_queue").await;
     for kept in &before {
         assert!(after.contains(kept), "the rename lost {kept}");
     }
     assert!(
-        inventory(&pool, "verifier_executions").await.is_empty(),
+        inventory(&fixture, "verifier_executions").await.is_empty(),
         "nothing answers to the old name"
     );
     fixture
@@ -175,7 +175,7 @@ impl Tenant {
     fn submission(&self, n: u8) -> Submission {
         Submission {
             execution_id: ExecutionId::new_v7(),
-            input: Some(AcceptedInput {
+            input: Some(SubmittedInput::Acknowledged {
                 digest: [n; 32],
                 admission_at: admitted(),
             }),
@@ -283,14 +283,16 @@ async fn every_queue_transition_serves_two_tenants_on_the_renamed_relation() {
             let input = batch
                 .iter()
                 .find(|submitted| submitted.execution_id == claim.lease.execution_id)
-                .and_then(|submitted| submitted.input)
-                .expect("the claimed execution was submitted");
+                .and_then(|submitted| submitted.input);
+            let Some(SubmittedInput::Acknowledged { digest, .. }) = input else {
+                panic!("the claimed execution was submitted with an input: {input:?}");
+            };
             let progress = claim.progress.expect("a claim carries its selection");
             assert_eq!(
                 progress.selected,
                 ProgressPointer {
                     revision: 0,
-                    digest: input.digest
+                    digest,
                 }
             );
             assert_eq!(progress.admission_at, admitted());

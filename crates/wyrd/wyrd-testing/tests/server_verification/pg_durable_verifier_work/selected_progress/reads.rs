@@ -14,7 +14,7 @@ use super::{Site, agent_turn, successor};
 /// # Panics
 /// Panics when a claim needs another statement, does not resume from the last
 /// revision, or the statement does not restrict its scan to one execution of
-/// one admission day.
+/// one admission day, or it opens a file of another day.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claim_reads_any_history_in_one_statement() {
     let capture = StatementCapture::installed(&["verification.attempt"]);
@@ -82,6 +82,37 @@ async fn a_claim_reads_any_history_in_one_statement() {
                 pushed.contains(column),
                 "{column} is not pushed down: {plan}"
             );
+        }
+        // Both days are published, and each read opens its own day's files.
+        let published = site
+            .server
+            .published_hot_files_for_test(key.tenant, "bifrost.verification", "execution_history")
+            .await
+            .expect("published files read");
+        let stored = |key: &HistoryKey| {
+            let day = key
+                .admission_at
+                .format("/partition_start=%Y-%m-%dT")
+                .to_string();
+            let files = published.iter();
+            files.filter(|file| file.object_key.contains(&day)).count()
+        };
+        assert!(stored(&key) > 0 && stored(&elsewhere) > 0, "{published:?}");
+        let moved = site.history_of(elsewhere).await.plan(revisions).await;
+        for (key, plan, rows) in [
+            (&key, &plan, known.len()),
+            (&elsewhere, &moved.expect("the read plans"), written.len()),
+        ] {
+            let opened: usize = plan
+                .split("files_opened=")
+                .skip(1)
+                .filter_map(|rest| rest.split(',').next()?.parse::<usize>().ok())
+                .sum();
+            assert!(
+                (1..=stored(key)).contains(&opened),
+                "a read opens files of another admission day: {plan}"
+            );
+            assert!(plan.contains(&format!("output_rows={rows},")), "{plan}");
         }
         assert_eq!(plan.matches("SortExec").count(), 1, "{plan}");
         assert!(plan.contains("SortExec: expr=[sequence@1 DESC]"), "{plan}");

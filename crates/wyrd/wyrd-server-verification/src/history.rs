@@ -40,7 +40,7 @@ use wyrd_spec::ids::{CardUid, ExecutionId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
 use wyrd_sql::queries::verifier_executions::{
-    AcceptedInput, Admission, ClaimedProgress, ExecutionLease, ProgressAdvance, ProgressPointer,
+    Admission, ClaimedProgress, ExecutionLease, ProgressAdvance, ProgressPointer, SubmittedInput,
 };
 
 use crate::control::service::{CAPACITY_WAIT, ScribeRecording};
@@ -283,7 +283,7 @@ impl HistoryQueue for SubmissionQueue {
         mut queued: Queued,
     ) {
         if let Admission::Submitted(submission) = &mut queued.admission {
-            submission.input = Some(AcceptedInput {
+            submission.input = Some(SubmittedInput::Acknowledged {
                 digest: *input.digest.as_bytes(),
                 admission_at: key.admission_at,
             });
@@ -570,13 +570,14 @@ impl StoredHistory {
         Ok(frames)
     }
 
-    /// The plan of the statement [`Self::frames`] reads with.
+    /// The plan of the statement [`Self::frames`] reads with, run to its end
+    /// so each scan reports the files it opened and the rows it kept.
     ///
     /// # Errors
     /// Returns the query's refusal.
     pub async fn plan(&self, newest: i64) -> Result<String, WyrdError> {
         let mut explained = request(self.key, newest);
-        explained.sql = format!("EXPLAIN {}", explained.sql);
+        explained.sql = format!("EXPLAIN ANALYZE {}", explained.sql);
         let mut plan = String::new();
         self.query
             .run_with(explained, |batch| {

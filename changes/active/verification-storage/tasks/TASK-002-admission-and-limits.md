@@ -68,6 +68,21 @@ Corrected after the second review:
 - The held-acknowledgement test did not show that the withdrawn member's
   input arrived after its refusal. It now requires that input to be stored.
 
+Corrected after the third review:
+
+- The set-wise target read ignored a Verifier's status, so a pending, failed
+  or expired one read as ready. It is now unavailable, as in the single read.
+  The equivalence test covers all three and fails without the status check.
+
+Run again after that correction:
+
+| Check | Result |
+|---|---|
+| `test:wyrd` for `wyrd-sql` | 337 passed |
+| `pg_verification_activation`, with the equivalence and seeded plan tests | 5 passed |
+| `dev:journey -- server_registry 'test(pg_pull_request_reservations)'`, with the cold handoff at 1 and 50 | 7 passed |
+| `fmt:check`, `lints`, `check:tenant-isolation`, `git diff --check` | clean |
+
 Limits:
 
 - A group admission still cannot enter the selecting queue: `admission_at`

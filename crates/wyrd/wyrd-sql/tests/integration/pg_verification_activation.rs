@@ -389,6 +389,27 @@ async fn targets_read_together_agree_with_each_alone() {
             "deleted",
             "verifier_unavailable",
         ),
+        (
+            "pending",
+            custom_drift(),
+            None,
+            "pending",
+            "verifier_unavailable",
+        ),
+        (
+            "failed",
+            custom_drift(),
+            None,
+            "failed",
+            "verifier_unavailable",
+        ),
+        (
+            "expired",
+            custom_drift(),
+            None,
+            "expired",
+            "verifier_unavailable",
+        ),
         ("retired", retired(), None, "active", "verifier_unavailable"),
         ("fitted", psi_drift(), Some("ready"), "active", "ready"),
         (

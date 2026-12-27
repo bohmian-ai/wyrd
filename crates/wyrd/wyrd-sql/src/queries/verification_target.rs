@@ -23,8 +23,9 @@ use crate::row_types::cards::CardRow;
 
 /// The rows a verification resolves before it runs.
 ///
-/// A Card is `None` when no non-deleted Card has that UID in the tenant, so a
-/// present Card is active or deprecated.
+/// A Card is `None` when no non-deleted Card has that UID in the tenant. A
+/// present Card may still be pending, failed or expired, which `readiness`
+/// refuses for the Verifier.
 #[derive(Debug)]
 pub struct VerificationTarget {
     /// The Verifier Card the request names.
@@ -102,7 +103,9 @@ SELECT target.*
            c.status, c.sub_principal_id, c.act_principal_id, c.created_at,
            c.updated_at, c.card_blob_uri,
            CASE
-               WHEN c.kind <> 'Verifier' OR c.spec ? 'implementation'
+               WHEN c.kind <> 'Verifier'
+                 OR c.status NOT IN ('active', 'deprecated')
+                 OR c.spec ? 'implementation'
                    THEN 'verifier_unavailable'
                WHEN EXISTS (
                    SELECT 1

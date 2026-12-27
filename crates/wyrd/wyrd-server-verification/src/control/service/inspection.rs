@@ -38,9 +38,10 @@ use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::verification::execution::{
     ApprovalOccurrenceState, ApprovalReceipt, ApprovalStatus, CancelExecutionResponse,
     EXECUTION_PAGE_DEFAULT, EXECUTION_PAGE_MAX, ExecutionInvocation, ExecutionPageQuery,
-    HistoryProjection, InputDeclaration, InvocationPage, InvocationProgress, InvocationSettlement,
-    OutcomeDetails, Publication, PublicationContent, PublicationFile, PublicationPage,
-    PublicationSelector, PublicationSummary, PullRequestActivation, Speculation, StepResult,
+    GithubDelivery, HistoryProjection, InputDeclaration, InvocationPage, InvocationProgress,
+    InvocationSettlement, OutcomeDetails, Publication, PublicationContent, PublicationFile,
+    PublicationPage, PublicationSelector, PublicationSummary, PullRequestActivation, Speculation,
+    StepResult,
 };
 use wyrd_spec::verification::state::{
     AcceptedPublication, ExecutionIdentity, ExecutionState, InvocationRecord, RecordedApproval,
@@ -57,15 +58,14 @@ use wyrd_storage::tenant_path::ValidatedPath;
 use super::{GET_EXECUTION, HISTORY_TABLES, RECORD_TABLES, VerificationControl};
 use crate::approvals::ApprovalDecisions;
 use crate::cache::exact_ref;
-use crate::github_delivery::GithubDeliveries;
-use crate::history::{self, ScribeFrames};
+use crate::github_delivery::outcomes::OutcomeKey;
+use crate::github_delivery::{GithubDeliveries, undelivered};
 use crate::hosted::publications::published_object;
 use crate::inputs::{DirectResult, InputOrigin, InputResolver};
 use crate::published::{Found, Published, PublishedReader, Summary};
 use crate::state;
-use vala_verify::{StateError, read_history};
+use vala_verify::StateError;
 use vala_verify_history::{Admission, Disposition, History, Terminal};
-use wyrd_runtime::resources::ByteLedger;
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
@@ -73,7 +73,6 @@ use wyrd_server_foundation::registry_db_error;
 use wyrd_server_outbox::ScribeWrite;
 use wyrd_server_registry::storage::inventory::ObjectInventory;
 use wyrd_server_registry::storage::routes::minting_storage_caller;
-use wyrd_spec::DataTenantId;
 
 /// Audit operation of an invocation page read.
 const LIST_INVOCATIONS: &str = "verification.execution.invocations";
@@ -332,6 +331,9 @@ pub(super) enum Source {
         admission: Option<Box<Admission>>,
         /// The application Run judged, when it named one.
         run_id: Option<RunId>,
+        /// The GitHub delivery of a `pull_request` execution, pending while
+        /// no outcome of what is selected is visible; `None` for any other.
+        delivery: Option<GithubDelivery>,
     },
 }
 
@@ -357,6 +359,56 @@ impl Inspecting<'_> {
 }
 
 impl Retained {
+    /// The execution whose row `queued` selects `history`, when it selects
+    /// one, as `query` read it, with no approval decision read yet.
+    ///
+    /// The status and any failure are the row's. An outcome the history
+    /// selected is kept only once the row completed with it.
+    ///
+    /// # Errors
+    /// Returns [`StateError::Corrupt`] when the row completed with another
+    /// result than its history holds.
+    fn of_row(
+        queued: ExecutionStatus,
+        history: Option<Box<History>>,
+        delivery: Option<GithubDelivery>,
+        query: AuthorizedQueryRunner,
+    ) -> Result<Self, StateError> {
+        let (mut revision, mut state, mut admission) = (0, ExecutionState::fresh(), None);
+        if let Some(history) = history {
+            revision = history.chain.selected().revision;
+            (state, admission) = (history.state, Some(history.admission));
+        }
+        state.failure = None;
+        if queued.state.status != VerificationExecutionStatus::Completed {
+            state.terminal = None;
+        } else if state.terminal.as_ref().map(|end| end.result_id) != queued.result_id {
+            return Err(StateError::Corrupt(
+                "the completed row's result is not the one its history holds".to_owned(),
+            ));
+        }
+        Ok(Self {
+            source: Source::History {
+                admission: admission.map(Box::new),
+                run_id: queued.run_id.clone(),
+                delivery: queued
+                    .state
+                    .pull_request
+                    .is_some()
+                    .then(|| delivery.unwrap_or_else(undelivered)),
+            },
+            parent: queued.card_scope.clone(),
+            queued: Some(queued),
+            revision,
+            state,
+            query,
+            direct: None,
+            decisions: BTreeMap::new(),
+            settled: None,
+            summary: None,
+        })
+    }
+
     /// The execution's status: the outcome its state selected, read as
     /// completed once its queue row, if any, commits completion; else the
     /// failure its state retained; else `waiting` for a queued execution parked on deferred inputs or an
@@ -475,7 +527,10 @@ impl Retained {
     pub(super) async fn outcome<O: serde::de::DeserializeOwned>(
         &self,
     ) -> Result<Option<(Option<RunId>, O)>, WyrdError> {
-        let Source::History { admission, run_id } = &self.source else {
+        let Source::History {
+            admission, run_id, ..
+        } = &self.source
+        else {
             return match self.result_id() {
                 Some(result_id) => {
                     InputResolver::new(&self.query, None)
@@ -532,6 +587,9 @@ pub(crate) struct Presented {
     pub(crate) queued: ExecutionStatus,
     /// The record reader it was read through.
     pub(crate) query: wyrd_server_bifrost::AuthorizedQueryRunner,
+    /// Where the queue selects progress, the identity its outcome is
+    /// recorded under.
+    pub(crate) key: Option<OutcomeKey>,
 }
 
 /// The not-found refusal of an execution the caller's tenant does not hold.
@@ -705,14 +763,7 @@ impl<'a> VerificationControl<'a> {
             .records(caller.data_tenant_id, Some(caller), &RECORD_TABLES)
             .await?;
         let records = InputResolver::new(&query, None);
-        let memory = self.state.resources.memory();
-        let (revision, state) = accepted(
-            execution_id,
-            queued.as_ref(),
-            &records,
-            (caller.data_tenant_id, &query, memory),
-        )
-        .await?;
+        let (revision, state) = accepted(execution_id, queued.as_ref(), &records).await?;
         let mut direct = None;
         let exact = |reference: &CardRef| {
             reference
@@ -882,7 +933,11 @@ impl<'a> VerificationControl<'a> {
             .await?;
         match found {
             Some(Found::Published(published)) => self.published(read, *published, query).await,
-            Some(Found::Queued { row, history }) => self.live(read, *row, history, query).await,
+            Some(Found::Queued {
+                row,
+                history,
+                delivery,
+            }) => self.live(read, *row, history, delivery, query).await,
             None => Err(execution_not_found(read.execution_id)),
         }
     }
@@ -915,8 +970,7 @@ impl<'a> VerificationControl<'a> {
     }
 
     /// `query`, or the reader of every record when `state` recorded an
-    /// approval or the execution is a `pull_request` one, whose decisions
-    /// and deliveries are records of their own.
+    /// approval, whose decisions are records of their own.
     ///
     /// # Errors
     /// The errors of [`Self::records`].
@@ -925,9 +979,8 @@ impl<'a> VerificationControl<'a> {
         read: &Inspecting<'_>,
         query: AuthorizedQueryRunner,
         state: &ExecutionState,
-        pull_request: bool,
     ) -> Result<AuthorizedQueryRunner, WyrdError> {
-        if state.approvals.is_empty() && !pull_request {
+        if state.approvals.is_empty() {
             return Ok(query);
         }
         let caller = read.caller;
@@ -949,40 +1002,13 @@ impl<'a> VerificationControl<'a> {
         read: &Inspecting<'_>,
         queued: ExecutionStatus,
         history: Option<Box<History>>,
+        delivery: Option<GithubDelivery>,
         query: AuthorizedQueryRunner,
     ) -> Result<Retained, WyrdError> {
-        let (mut revision, mut state, mut admission) = (0, ExecutionState::fresh(), None);
-        if let Some(history) = history {
-            revision = history.chain.selected().revision;
-            (state, admission) = (history.state, Some(history.admission));
-        }
-        state.failure = None;
-        if queued.state.status != VerificationExecutionStatus::Completed {
-            state.terminal = None;
-        } else if state.terminal.as_ref().map(|end| end.result_id) != queued.result_id {
-            return Err(StateError::Corrupt(
-                "the completed row's result is not the one its history holds".to_owned(),
-            )
-            .into());
-        }
-        let pull_request = queued.state.pull_request.is_some();
-        let query = self.beside(read, query, &state, pull_request).await?;
-        let decisions = self.decided(read, &query, &state).await?;
-        Ok(Retained {
-            source: Source::History {
-                admission: admission.map(Box::new),
-                run_id: queued.run_id.clone(),
-            },
-            parent: queued.card_scope.clone(),
-            queued: Some(queued),
-            revision,
-            state,
-            query,
-            direct: None,
-            decisions,
-            settled: None,
-            summary: None,
-        })
+        let mut retained = Retained::of_row(queued, history, delivery, query)?;
+        retained.query = self.beside(read, retained.query, &retained.state).await?;
+        retained.decisions = self.decided(read, &retained.query, &retained.state).await?;
+        Ok(retained)
     }
 
     /// Serve `found`, whose recorded parent was already authorized, as it was
@@ -1033,8 +1059,7 @@ impl<'a> VerificationControl<'a> {
             None
         };
         let (query, decisions) = if read.operation == GET_EXECUTION || !read.reading() {
-            let pull_request = found.origin == InputOrigin::PullRequest;
-            let query = self.beside(read, query, &state, pull_request).await?;
+            let query = self.beside(read, query, &state).await?;
             let decisions = self.decided(read, &query, &state).await?;
             (query, decisions)
         } else {
@@ -1052,6 +1077,8 @@ impl<'a> VerificationControl<'a> {
             source: Source::History {
                 admission: admission.map(Box::new),
                 run_id: found.run_id,
+                delivery: (found.origin == InputOrigin::PullRequest)
+                    .then(|| found.delivery.unwrap_or_else(undelivered)),
             },
             summary: Some(found.summary),
         })
@@ -1062,7 +1089,9 @@ impl<'a> VerificationControl<'a> {
     /// the tenant's SYSTEM principal serving no caller, with no
     /// authorization: delivery is server work on the execution's own
     /// accepted state. `None` when the execution has no queue row or is not
-    /// a `pull_request` execution.
+    /// a `pull_request` execution, and on the queue that selects progress when
+    /// an outcome is already recorded for what the row selects, which that one
+    /// history statement answers before anything else is read.
     ///
     /// A completed execution also carries its selected result's verdict and
     /// final step results, read from its retained records, never recomputed.
@@ -1089,41 +1118,56 @@ impl<'a> VerificationControl<'a> {
         else {
             return Ok(None);
         };
-        let query = if self.state.postgres.wyrd().selects_progress() {
-            let tables = [&RECORD_TABLES[..], &HISTORY_TABLES].concat();
-            self.records(tenant, None, &tables).await?
-        } else {
-            self.records(tenant, None, &RECORD_TABLES).await?
+        let key = queued
+            .as_ref()
+            .and_then(|queued| OutcomeKey::queued(tenant, execution_id, queued));
+        let mut retained = match queued {
+            Some(queued) if key.is_some() => {
+                let query = self.records(tenant, None, &HISTORY_TABLES).await?;
+                let (queued, history, delivery) =
+                    PublishedReader::new(&query, tenant, self.state.resources.memory())
+                        .beside(execution_id, queued)
+                        .await?;
+                if delivery.is_some() {
+                    return Ok(None);
+                }
+                let mut retained = Retained::of_row(queued, history, None, query)?;
+                if !retained.state.approvals.is_empty() {
+                    retained.query = self.records(tenant, None, &RECORD_TABLES).await?;
+                }
+                retained
+            }
+            queued => {
+                let query = self.records(tenant, None, &RECORD_TABLES).await?;
+                let records = InputResolver::new(&query, None);
+                let (revision, state) = accepted(execution_id, queued.as_ref(), &records).await?;
+                Retained {
+                    queued,
+                    revision,
+                    state,
+                    query,
+                    direct: None,
+                    decisions: BTreeMap::new(),
+                    settled: None,
+                    parent: None,
+                    source: Source::Records,
+                    summary: None,
+                }
+            }
         };
-        let records = InputResolver::new(&query, None);
-        let memory = self.state.resources.memory();
-        let (revision, state) = accepted(
-            execution_id,
-            queued.as_ref(),
-            &records,
-            (tenant, &query, memory),
-        )
-        .await?;
-        let approvals: Vec<ApprovalId> = state
+        let approvals: Vec<ApprovalId> = retained
+            .state
             .approvals
             .iter()
             .map(|recorded| recorded.approval_id)
             .collect();
-        let decisions = ApprovalDecisions::new(self.state, tenant)
-            .decided(&records, execution_id, &approvals)
+        retained.decisions = ApprovalDecisions::new(self.state, tenant)
+            .decided(
+                &InputResolver::new(&retained.query, None),
+                execution_id,
+                &approvals,
+            )
             .await?;
-        let retained = Retained {
-            queued,
-            revision,
-            state,
-            query,
-            direct: None,
-            decisions,
-            settled: None,
-            parent: None,
-            source: Source::Records,
-            summary: None,
-        };
         let status = retained.status();
         let waiting = retained
             .waiting()
@@ -1144,11 +1188,9 @@ impl<'a> VerificationControl<'a> {
             )
             .collect();
         let mut outcome = None;
-        if status == VerificationExecutionStatus::Completed
-            && let Some(result_id) = retained.result_id()
-        {
-            let (_, details) = InputResolver::new(&retained.query, None)
-                .result::<OutcomeDetails>(result_id)
+        if status == VerificationExecutionStatus::Completed && retained.result_id().is_some() {
+            let (_, details) = retained
+                .outcome::<OutcomeDetails>()
                 .await?
                 .ok_or(BifrostError::QueryVisibilityUnavailable)?;
             outcome = Some((details.verdict, details.steps));
@@ -1164,6 +1206,7 @@ impl<'a> VerificationControl<'a> {
             outcome,
             queued,
             query: retained.query,
+            key,
         }))
     }
 
@@ -1683,25 +1726,15 @@ fn content_url(
 /// since only a lease holder writes execution state. Without a queue row
 /// the state is recovered: retained history may outlive the row.
 ///
-/// Where the row selects progress, that exact revision of `tenant`'s history
-/// is read with `query`, charged to `memory` while it is folded.
-///
 /// # Errors
-/// As [`state::accepted`] and [`read_history`].
+/// As [`state::accepted`].
 async fn accepted(
     execution_id: ExecutionId,
     queued: Option<&ExecutionStatus>,
     records: &InputResolver<'_>,
-    (tenant, query, memory): (DataTenantId, &AuthorizedQueryRunner, &ByteLedger),
 ) -> Result<(i64, ExecutionState), StateError> {
     if queued.is_some_and(|queued| !queued.claimed) {
         return Ok((0, ExecutionState::fresh()));
-    }
-    if let Some(progress) = queued.and_then(|queued| queued.progress) {
-        let (key, selected) = history::selected(tenant, execution_id, progress);
-        let frames = ScribeFrames::new(query.clone(), key, selected.revision, memory);
-        let read = read_history(frames, memory, key, selected).await?;
-        return Ok((selected.revision, read.state));
     }
     state::accepted(execution_id, records).await
 }

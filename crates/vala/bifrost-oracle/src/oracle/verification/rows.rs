@@ -23,9 +23,10 @@ use wyrd_spec::verification::VerificationError;
 use crate::tables::verification::DATA;
 
 /// The columns [`FrameRows`] decodes, under their stored names.
-pub(super) const FRAME_COLUMNS: [&str; 11] = [
+pub(super) const FRAME_COLUMNS: [&str; 12] = [
     "execution_id",
     "admission_at",
+    "kind",
     "format",
     "sequence",
     "digest",
@@ -114,6 +115,8 @@ pub struct FrameRows {
     execution: StringArray,
     /// Admission instants.
     admission: Int64Array,
+    /// Record kinds.
+    kind: StringArray,
     /// History formats.
     format: Int64Array,
     /// Revisions.
@@ -155,6 +158,7 @@ impl FrameRows {
         Ok(Self {
             execution: text(batch, "execution_id")?,
             admission: instants(batch, "admission_at")?,
+            kind: text(batch, "kind")?,
             format: int(batch, "format")?,
             sequence: int(batch, "sequence")?,
             digest: text(batch, "digest")?,
@@ -197,15 +201,33 @@ impl FrameRows {
         })
     }
 
-    /// The frame of `key` that `row` stores, borrowing its bytes; `None`
-    /// when `row` was stored under another admission than `key` names, which
-    /// makes it no part of that history whatever its header says.
+    /// The history frame of `key` that `row` stores, borrowing its bytes;
+    /// `None` when `row` holds a record of another kind, or was stored under
+    /// another admission than `key` names, which makes it no part of that
+    /// history whatever its header says.
     ///
     /// A row whose header no writer could have stored is logged and has none:
     /// it is evidence of nothing, and a revision that needed it stays
     /// incomplete.
     #[must_use]
     pub fn frame(&self, key: HistoryKey, row: usize) -> Option<Frame<'_>> {
+        matches!(at(&self.kind, row), Some("input" | "progress"))
+            .then(|| self.decode(key, row))
+            .flatten()
+    }
+
+    /// As [`Self::frame`], for the row of a record of `kind` stored beside
+    /// the history of `key` and no part of it.
+    #[must_use]
+    pub fn beside(&self, kind: &str, key: HistoryKey, row: usize) -> Option<Frame<'_>> {
+        (at(&self.kind, row) == Some(kind))
+            .then(|| self.decode(key, row))
+            .flatten()
+    }
+
+    /// The frame of `key` that `row` stores, whatever its kind; `None` for
+    /// another admission or a header no writer could have stored.
+    fn decode(&self, key: HistoryKey, row: usize) -> Option<Frame<'_>> {
         if number(&self.admission, row) != Some(key.admission_at.timestamp_micros()) {
             return None;
         }

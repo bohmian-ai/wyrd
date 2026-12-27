@@ -1,5 +1,5 @@
 //! The dedicated read of one execution: its published lifecycle versions and
-//! its stored history, in one statement.
+//! its stored history, with its GitHub delivery outcome, in one statement.
 //!
 //! The lifecycle rows come first and decide what the rest is. A published end
 //! is final, so once its recorded parent is authorized the history it selects
@@ -28,9 +28,11 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardUid, ExecutionId, GroupId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::ids::RunId;
+use wyrd_spec::verification::execution::GithubDelivery;
 use wyrd_sql::queries::verifier_executions::ExecutionStatus;
 
 use crate::drift::ObservationWindow;
+use crate::github_delivery::outcomes::OutcomeKey;
 use crate::history::{self, HISTORY_TABLE, Window, held, undecoded};
 use crate::inputs::{InputOrigin, optional, parent};
 
@@ -52,6 +54,9 @@ pub(crate) struct Published {
     /// The history its terminal version selects; `None` before it ended, or
     /// when its input was never activated.
     pub(crate) history: Option<History>,
+    /// The first GitHub delivery outcome recorded for its end; `None` while
+    /// none is visible, or before it ended.
+    pub(crate) delivery: Option<GithubDelivery>,
 }
 
 /// What a published execution's lifecycle rows name beside their versions.
@@ -77,6 +82,9 @@ pub(crate) enum Found {
         row: Box<ExecutionStatus>,
         /// The history the row selects; `None` when it selects none.
         history: Option<Box<History>>,
+        /// The first GitHub delivery outcome recorded for what it selects;
+        /// `None` while none is visible.
+        delivery: Option<GithubDelivery>,
     },
 }
 
@@ -129,9 +137,60 @@ impl<'q> PublishedReader<'q> {
     where
         F: Future<Output = Result<Option<ExecutionStatus>, WyrdError>> + Send,
     {
+        let rows = Rows::new(self.tenant, execution, self.ledger, authorize, queued);
+        self.run(rows).await
+    }
+
+    /// As [`Self::read`], when the caller already holds `execution`'s queue
+    /// row `queued` and answers from it whatever was published.
+    ///
+    /// # Errors
+    /// Returns the query's own refusal, and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a frame of the
+    /// selected history is not visible or memory for a buffer is refused.
+    pub(crate) async fn beside(
+        &self,
+        execution: ExecutionId,
+        queued: ExecutionStatus,
+    ) -> Result<
+        (
+            ExecutionStatus,
+            Option<Box<History>>,
+            Option<GithubDelivery>,
+        ),
+        WyrdError,
+    > {
+        let mut rows = Rows::new(
+            self.tenant,
+            execution,
+            self.ledger,
+            |_: &CardPermissionScope| Ok(()),
+            || std::future::ready(Ok(None)),
+        );
+        rows.answer(queued)?;
+        match self.run(rows).await? {
+            Some(Found::Queued {
+                row,
+                history,
+                delivery,
+            }) => Ok((*row, history, delivery)),
+            _ => Err(unread()),
+        }
+    }
+
+    /// Fold the one statement about the execution of `rows` into them.
+    ///
+    /// # Errors
+    /// As [`Self::read`].
+    async fn run<A, Q, F>(&self, rows: Rows<'_, A, Q>) -> Result<Option<Found>, WyrdError>
+    where
+        A: Fn(&CardPermissionScope) -> Result<(), WyrdError> + Send,
+        Q: Fn() -> F + Send,
+        F: Future<Output = Result<Option<ExecutionStatus>, WyrdError>> + Send,
+    {
         // Declared before the query, so its buffers are gone first.
         let mut window = Window::open(self.ledger)?;
-        let rows = Rows::new(self.tenant, execution, self.ledger, authorize, queued);
+        let execution = rows.execution;
         // Each batch takes the rows out and puts them back, so nothing stays
         // locked while the queue is asked.
         let slot = Mutex::new(Some(rows));
@@ -181,24 +240,26 @@ pub(crate) fn absent(columns: &str) -> String {
 }
 
 /// The one statement reading every published version of `execution` and then
-/// every stored frame of it, newest first. A row of either table has none of
-/// the other's columns.
+/// every stored frame of it, newest first and earliest ingested first within
+/// a revision, so the first outcome recorded there comes before any repeat. A
+/// row of either table has none of the other's columns.
 pub(crate) fn statement(execution: ExecutionId) -> BifrostQueryRequest {
     let execution = ObservationWindow::text(&execution.to_string());
     let lifecycle = "lifecycle_version, origin, status, accepted_revision, accepted_digest, \
          disposition, error_code, error_message, result_id, verdict, started_at, ended_at, \
          run_id, verifier_card_uid, group_id, binding_id, \
          subject_card_uid, subject_kind, subject_name";
-    let frame = "format, sequence, digest, predecessor_digest, facts, ordinal, frames";
+    let frame = "kind, format, sequence, digest, predecessor_digest, facts, ordinal, frames";
     BifrostQueryRequest {
         sql: format!(
             "SELECT 0 AS part, execution_id, admission_at, input_digest, {lifecycle}, {}, \
-             NULL AS {DATA} \
+             NULL AS {DATA}, NULL AS at \
              FROM bifrost.verification.{EXECUTIONS_TABLE} WHERE execution_id = {execution} \
              UNION ALL \
-             SELECT 1 AS part, execution_id, admission_at, input_digest, {}, {frame}, {DATA} \
+             SELECT 1 AS part, execution_id, admission_at, input_digest, {}, {frame}, {DATA}, \
+             wyrd_ingested_at AS at \
              FROM bifrost.verification.{HISTORY_TABLE} WHERE execution_id = {execution} \
-             ORDER BY part, sequence DESC",
+             ORDER BY part, sequence DESC, at",
             absent(frame),
             absent(lifecycle),
         ),
@@ -313,6 +374,7 @@ impl Said {
             summary,
             parent,
             history,
+            delivery: None,
         })
     }
 }
@@ -382,6 +444,10 @@ struct Rows<'q, A, Q> {
     answer: Option<Answer>,
     /// The history the answer selects, when it selects one.
     folding: Option<Folding>,
+    /// The delivery outcome the answer needs, until it is found.
+    wanted: Option<OutcomeKey>,
+    /// That outcome, as first recorded.
+    delivery: Option<GithubDelivery>,
 }
 
 impl<'q, A, Q, F> Rows<'q, A, Q>
@@ -407,6 +473,8 @@ where
             said: Said::default(),
             answer: None,
             folding: None,
+            wanted: None,
+            delivery: None,
         }
     }
 
@@ -428,6 +496,15 @@ where
             {
                 reader.take(held(frame, self.ledger)?);
             }
+            if let Some(outcome) = self
+                .wanted
+                .map(|wanted| wanted.recorded(&frames, row))
+                .transpose()?
+                .flatten()
+            {
+                self.wanted = None;
+                self.delivery = Some(outcome.delivery);
+            }
         }
         Ok(())
     }
@@ -442,25 +519,37 @@ where
         if self.answer.is_some() {
             return Ok(());
         }
-        let (answer, selected) = if let Some((parent, key, lifecycle)) = self.said.end() {
+        if let Some((parent, key, lifecycle)) = self.said.end() {
             (self.authorize)(parent)?;
             let selected = lifecycle.terminal.as_ref().and_then(|end| end.selected);
-            (
-                Answer::Ended(Box::new(lifecycle)),
-                selected.map(|selected| (key, selected)),
-            )
+            self.wanted = Some(OutcomeKey::new(key, selected, lifecycle.status));
+            self.folding = selected
+                .map(|selected| Folding::new(self.ledger, key, selected))
+                .transpose()?;
+            self.answer = Some(Answer::Ended(Box::new(lifecycle)));
         } else if let Some(row) = (self.queued)().await? {
-            let selected = row
-                .progress
-                .map(|progress| history::selected(self.tenant, self.execution, progress));
-            (Answer::Queued(Box::new(row)), selected)
+            self.answer(row)?;
         } else {
-            (Answer::Neither, None)
-        };
-        self.folding = selected
-            .map(|(key, selected)| Folding::new(self.ledger, key, selected))
+            self.answer = Some(Answer::Neither);
+        }
+        Ok(())
+    }
+
+    /// Let the queue row `row` answer: fold the history it selects and find
+    /// the delivery outcome it needs.
+    ///
+    /// # Errors
+    /// Returns a retryable failure when that history does not fit in memory.
+    fn answer(&mut self, row: ExecutionStatus) -> Result<(), StateError> {
+        self.wanted = OutcomeKey::queued(self.tenant, self.execution, &row);
+        self.folding = row
+            .progress
+            .map(|progress| {
+                let (key, selected) = history::selected(self.tenant, self.execution, progress);
+                Folding::new(self.ledger, key, selected)
+            })
             .transpose()?;
-        self.answer = Some(answer);
+        self.answer = Some(Answer::Queued(Box::new(row)));
         Ok(())
     }
 
@@ -479,7 +568,12 @@ where
             Some(Answer::Ended(lifecycle)) => lifecycle,
             Some(Answer::Queued(row)) => {
                 let history = history.map(Box::new);
-                return Ok(Some(Found::Queued { row, history }));
+                let delivery = self.delivery;
+                return Ok(Some(Found::Queued {
+                    row,
+                    history,
+                    delivery,
+                }));
             }
             Some(Answer::Neither) | None => return self.alone(),
         };
@@ -501,7 +595,8 @@ where
             }
         }
         let published = self.said.published(*lifecycle, history);
-        let published = published.ok_or_else(|| corrupt("a published end names no parent"))?;
+        let mut published = published.ok_or_else(|| corrupt("a published end names no parent"))?;
+        published.delivery = self.delivery;
         Ok(Some(Found::Published(Box::new(published))))
     }
 
@@ -581,6 +676,7 @@ mod tests {
             ("subject_card_uid", Some(uuid::Uuid::now_v7().to_string())),
             ("subject_kind", text("Service")),
             ("subject_name", text("published")),
+            ("kind", None),
             ("format", None),
             ("sequence", None),
             ("digest", None),

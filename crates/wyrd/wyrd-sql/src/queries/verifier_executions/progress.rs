@@ -355,6 +355,12 @@ pub(super) struct ProgressColumns {
 }
 
 impl ProgressColumns {
+    /// The row's admission instant, which it holds before it selects any
+    /// history; `None` on a queue that selects no progress.
+    pub(super) const fn admission(&self) -> Option<DateTime<Utc>> {
+        self.admission_at
+    }
+
     /// What the row selects; `None` when nothing.
     ///
     /// # Errors

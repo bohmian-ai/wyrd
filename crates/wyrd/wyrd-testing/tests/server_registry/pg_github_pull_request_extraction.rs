@@ -19,7 +19,7 @@ use wyrd_runtime::Permission;
 pub(super) use wyrd_testing::github::sha;
 use wyrd_testing::github::{GithubAppMock, PullRequest, blob, tarball};
 use wyrd_testing::server::ScribeReservation;
-use wyrd_testing::{Bootstrap, WyrdTestServer};
+use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
 
 use wyrd_testing::server_journeys::github_pr::install;
 
@@ -100,16 +100,32 @@ impl Deployment {
     /// # Panics
     /// Panics when a step fails.
     pub(super) async fn start(cards: &[(&str, &str)]) -> Self {
+        Self::launch(
+            cards,
+            WyrdTestServerBuilder::with_verification_runtime_for_test,
+        )
+        .await
+    }
+
+    /// As [`Self::start`], with what runs queued work, and on which queue,
+    /// left to `configure`.
+    ///
+    /// # Panics
+    /// As [`Self::start`].
+    pub(super) async fn launch(
+        cards: &[(&str, &str)],
+        configure: impl FnOnce(WyrdTestServerBuilder) -> WyrdTestServerBuilder,
+    ) -> Self {
         let mock = GithubAppMock::start().expect("the GitHub mock starts");
         mock.add_installation(INSTALLATION, &[(REPOSITORY, "acme/policy")]);
         mock.add_user("octo", &[INSTALLATION]);
         mock.sign_in("octo");
         mock.install_target(INSTALLATION);
         let model = MockServer::start().await;
-        let server = WyrdTestServer::builder()
+        let builder = WyrdTestServer::builder()
             .with_github_app_for_test(&mock)
-            .with_verification_runtime_for_test()
-            .with_gateway_provider_root_for_test(model.uri().parse().expect("model URL parses"))
+            .with_gateway_provider_root_for_test(model.uri().parse().expect("model URL parses"));
+        let server = configure(builder)
             .start_bound()
             .await
             .expect("bound test server starts");
@@ -344,10 +360,15 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let execution: Uuid = sqlx::query_scalar(
-            "SELECT execution_id FROM wyrd.verifier_executions
-              WHERE origin = 'pull_request' AND pull_request->'head'->>'sha' = $1",
-        )
+        let queue = if self.server.state().postgres.wyrd().selects_progress() {
+            "wyrd.verification_queue"
+        } else {
+            "wyrd.verifier_executions"
+        };
+        let execution: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT execution_id FROM {queue}
+              WHERE origin = 'pull_request' AND pull_request->'head'->>'sha' = $1"
+        )))
         .bind(head)
         .fetch_one(&mut **conn.transaction())
         .await

@@ -19,8 +19,8 @@ use wyrd_runtime::permission::{Action, Resource};
 use wyrd_spec::auth::{CardPermissionScope, PermissionScope, PrincipalId};
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::CardName;
-use wyrd_testing::Bootstrap;
 use wyrd_testing::github::DeliveryFault;
+use wyrd_testing::{Bootstrap, WyrdTestServerBuilder};
 
 use super::pg_github_pull_request_extraction::{
     Deployment, HANDLER_A, INSTALLATION, PATCH_A, PR, REPOSITORY, hold_scribe, sha,
@@ -85,6 +85,23 @@ fn policy(verifiers: &[&str]) -> String {
 /// # Panics
 /// Panics when the deployment does not start or its Cards do not declare.
 async fn bound(verifiers: &[(&str, String)], extra: &[(&str, &str)]) -> Deployment {
+    bound_on(
+        verifiers,
+        extra,
+        WyrdTestServerBuilder::with_verification_runtime_for_test,
+    )
+    .await
+}
+
+/// As [`bound`], on the server `configure` describes.
+///
+/// # Panics
+/// As [`bound`].
+pub(super) async fn bound_on(
+    verifiers: &[(&str, String)],
+    extra: &[(&str, &str)],
+    configure: impl FnOnce(WyrdTestServerBuilder) -> WyrdTestServerBuilder,
+) -> Deployment {
     let names: Vec<&str> = verifiers.iter().map(|(name, _)| *name).collect();
     let files: Vec<(String, String)> = verifiers
         .iter()
@@ -100,7 +117,7 @@ async fn bound(verifiers: &[(&str, String)], extra: &[(&str, &str)]) -> Deployme
         .iter()
         .map(|(file, card)| (file.as_str(), card.as_str()))
         .collect();
-    let deployment = Deployment::start(&cards).await;
+    let deployment = Deployment::launch(&cards, configure).await;
     deployment.head(&sha('a'), &sha('8'), HANDLER_A);
     deployment.compare(&sha('c'), &sha('a'), &sha('c'), HANDLER_A, PATCH_A);
     deployment
@@ -376,7 +393,11 @@ async fn a_code_review_report_becomes_one_check_and_one_comment_review() {
 ///
 /// # Panics
 /// Panics when the user does not bootstrap.
-async fn user(deployment: &Deployment, name: &str, roles: &[&str]) -> (PrincipalId, String) {
+pub(super) async fn user(
+    deployment: &Deployment,
+    name: &str,
+    roles: &[&str],
+) -> (PrincipalId, String) {
     let Bootstrap::User { id, jwt } = deployment
         .server
         .bootstrap_user(name, roles)
@@ -1165,7 +1186,7 @@ async fn each_execution_selects_its_report_from_its_accepted_final_outputs() {
 
 /// The Verifier `review`, whose code step returns a report with one
 /// finding inside the diff of the reviewed head.
-fn located() -> String {
+pub(super) fn located() -> String {
     verifier(
         "review",
         &code(
@@ -1182,7 +1203,7 @@ fn located() -> String {
 ///
 /// # Panics
 /// Panics when that does not happen in two minutes.
-async fn outcome(deployment: &Deployment, execution: Uuid) -> Value {
+pub(super) async fn outcome(deployment: &Deployment, execution: Uuid) -> Value {
     let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
     loop {
@@ -2148,7 +2169,7 @@ async fn a_resumed_check_cites_the_pull_request_it_pinned() {
 
 /// A Verifier whose `gates` approval steps run one after another before a
 /// code step returns an empty report.
-fn gated(gates: &[&str]) -> String {
+pub(super) fn gated(gates: &[&str]) -> String {
     use std::fmt::Write as _;
     let mut steps = String::new();
     let mut after = "pr";

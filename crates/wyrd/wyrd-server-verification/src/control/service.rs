@@ -28,8 +28,8 @@ use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::{SpanId, TraceId};
 use wyrd_spec::verification::execution::{
     EnqueueVerificationResponse, EvidencePlanRequest, EvidencePlanResponse, EvidenceUpload,
-    GithubDelivery, GithubDeliveryStatus, OutcomeDetails, VerificationDetails,
-    VerificationExecutionState, VerificationRequest, VerificationResult,
+    OutcomeDetails, VerificationDetails, VerificationExecutionState, VerificationRequest,
+    VerificationResult,
 };
 use wyrd_spec::verification::report::{
     InspectionUnavailableReason, ReportSelection, ReviewInspection, select_report,
@@ -47,7 +47,7 @@ use wyrd_sql::queries::verifier_executions::{
 
 use crate::cache::{Db, Target};
 use crate::domain_state::VerificationState;
-use crate::github_delivery::GithubDeliveries;
+use crate::github_delivery::{GithubDeliveries, undelivered};
 use crate::history::{FrameOwner, HISTORY_TABLE};
 use crate::hosted::blocks::HostedBlocks;
 use crate::inputs::InputResolver;
@@ -435,15 +435,13 @@ impl<'a> VerificationControl<'a> {
                 .ok_or(BifrostError::QueryVisibilityUnavailable)?;
             state.pull_request = record.pull_request()?;
         }
-        if state.pull_request.is_some() {
+        if let Source::History { delivery, .. } = &retained.source {
+            state.github_delivery.clone_from(delivery);
+        } else if state.pull_request.is_some() {
             let recorded = GithubDeliveries::new(self.state, caller.data_tenant_id)
                 .recorded(&records, execution_id, retained.revision, state.status)
                 .await?;
-            state.github_delivery = Some(recorded.unwrap_or(GithubDelivery {
-                status: GithubDeliveryStatus::Pending,
-                reason: None,
-                problems: Vec::new(),
-            }));
+            state.github_delivery = Some(recorded.unwrap_or_else(undelivered));
         }
         if let Some(failure) = &retained.state.failure {
             state.error = Some(failure.error.clone());

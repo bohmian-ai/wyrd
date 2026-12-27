@@ -229,6 +229,7 @@ impl Store {
         vec![
             ("execution_id", text(header.key.execution)),
             ("admission_at", instant(header.key.admission_at)),
+            ("kind", text(header.parent.map_or("input", |_| "progress"))),
             ("format", i64::from(header.format).into()),
             ("sequence", header.pointer.revision.into()),
             ("digest", text(header.pointer.digest)),

@@ -780,6 +780,10 @@ async fn one_highest_version_is_read_whatever_order_they_arrive_in() {
 /// never published, or stored twice, or an execution is attempted again.
 #[tokio::test(flavor = "multi_thread")]
 async fn more_pending_versions_than_the_outbox_reserves_all_publish() {
+    /// Executions accepted before the worker starts, each leaving one pending
+    /// version: more than the 29 slots the smallest supported outbox can
+    /// reserve, and fewer than the 64 versions of one publication page, so a
+    /// single page needs more slots than the outbox could ever reserve at once.
     const EXECUTIONS_DUE: usize = 50;
     let capacity = ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY;
     let (share, of) = RESERVED_SHARE;

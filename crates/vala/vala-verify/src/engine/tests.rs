@@ -1908,8 +1908,9 @@ fn work_that_can_never_fit_is_refused() {
             "path": path, "operator": "equals", "expected": expected } } })
     };
     let index = |expected: u32| ends("iteration.index", json!(expected));
-    let twice = |budget| {
-        let mut spec = fanout(12_501, index(1));
+    let first = || ends("item_index", json!(0));
+    let twice = |budget, repeat: Value| {
+        let mut spec = fanout(12_501, repeat);
         spec.steps[0].action = serde_json::from_value(agent.clone()).expect("an action");
         budgeted(budget, spec)
     };
@@ -1918,11 +1919,33 @@ fn work_that_can_never_fit_is_refused() {
         spec.steps[0].requirements = serde_json::from_value(checks.clone()).expect("requirements");
         spec
     };
+    // Items of which `once` stop at the first iteration, and the rest at the
+    // last; then those with a field, which a check of every iteration reads.
+    let mut mixed = every.clone();
+    let repeat = ends("item", json!(0))["repeat"].clone();
+    mixed.steps[0].repeat = serde_json::from_value(repeat).expect("a repeat");
+    let ones = |once: usize, more: usize| json!([vec![0; once], vec![1; more]].concat());
+    let mut partly = judged.clone();
+    let repeat = first()["repeat"].clone();
+    partly.steps[0].repeat = serde_json::from_value(repeat).expect("a repeat");
     let contested = |budget| {
         let mut spec = spending(budget, json!({}));
         let first = spec.steps.iter_mut().find(|step| step.when.is_some());
         first.expect("a condition").action =
             serde_json::from_value(agent.clone()).expect("an action");
+        spec
+    };
+    // Beside the one Agent step, a repeat over the input has an Agent check of
+    // `reference`.
+    let weighed = |budget, reference: &str| {
+        let mut spec = spending(budget, json!({}));
+        let mut step = partly.steps[0].clone();
+        step.id = TaskId::new("weighed").expect("task id");
+        let mut check = reads(reference);
+        check["kind"] = json!("agent");
+        let sound = json!([{ "id": "sound", "statement": "It is sound.", "check": check }]);
+        step.requirements = serde_json::from_value(sound).expect("requirements");
+        spec.steps.push(step);
         spec
     };
     // One long item among `count`, which leaves `free` bytes once frozen.
@@ -2305,13 +2328,13 @@ fn work_that_can_never_fit_is_refused() {
         ("a budget for both Agents", &contested(2), text(1), false),
         (
             "second iterations on a budget for every fact",
-            &twice(24_999),
+            &twice(24_999, index(1)),
             text(1),
             true,
         ),
         (
             "second iterations on a budget past every fact",
-            &twice(25_000),
+            &twice(25_000, index(1)),
             text(1),
             false,
         ),
@@ -2359,9 +2382,75 @@ fn work_that_can_never_fit_is_refused() {
         ),
         (
             "a second iteration of every member but one",
-            &fanout(12_500, ends("item_index", json!(0))),
+            &fanout(12_500, first()),
             text(1),
             true,
+        ),
+        (
+            "a second iteration of one member too many",
+            &fanout(12_501, first()),
+            text(1),
+            false,
+        ),
+        (
+            "a budget beside the member that stops at once",
+            &twice(24_999, first()),
+            text(1),
+            true,
+        ),
+        (
+            "a budget past the member that stops at once",
+            &twice(25_000, first()),
+            text(1),
+            false,
+        ),
+        (
+            "a second iteration of some items",
+            &mixed,
+            ones(2, 12_498),
+            true,
+        ),
+        (
+            "a second iteration of one item too many",
+            &mixed,
+            ones(1, 12_499),
+            false,
+        ),
+        (
+            "checks of the iterations of items with a field",
+            &partly,
+            titled(2_500, 7_500),
+            true,
+        ),
+        (
+            "one item too many with checked iterations",
+            &partly,
+            titled(2_501, 7_499),
+            false,
+        ),
+        (
+            "a budget for the items a check can read",
+            &weighed(2, "item.title"),
+            titled(1, 1),
+            false,
+        ),
+        (
+            "a budget short of the items a check can read",
+            &weighed(1, "item.title"),
+            titled(1, 1),
+            true,
+        ),
+        (
+            "a budget short of every item a check can read",
+            &weighed(2, "item.title"),
+            titled(2, 0),
+            true,
+        ),
+        (
+            "a budget beside a check of nothing",
+            &weighed(1, "inputs.answer[2]"),
+            titled(1, 1),
+            false,
         ),
         ("costly checks", &costly(&code), text(1), false),
         (

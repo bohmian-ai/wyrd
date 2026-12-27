@@ -32,32 +32,44 @@ pub(crate) fn possible(spec: &VerifierSpec, input: &Admission, recorded: Extent)
         .fits(Extent::ORDINARY)
 }
 
-/// The iterations each member of a step runs, and whether all of them end it
-/// successfully.
+/// The iterations members of a step run between them, and whether all of them
+/// end it successfully.
+#[derive(Clone, Copy)]
 struct Iterations {
-    /// The fewest of any member.
-    least: u32,
-    /// The most of any member.
-    most: u32,
+    /// The fewest there could be.
+    least: u64,
+    /// The most there could be.
+    most: u64,
     /// Whether every member certainly succeeds.
     succeeds: bool,
 }
 
 impl Iterations {
-    /// Those of members that each end after so many, successfully or not.
-    fn of(members: impl IntoIterator<Item = (u32, bool)>) -> Self {
-        let none = Self {
-            least: u32::MAX,
-            most: 0,
-            succeeds: true,
-        };
-        members
-            .into_iter()
-            .fold(none, |all, (count, succeeds)| Self {
-                least: all.least.min(count),
-                most: all.most.max(count),
-                succeeds: all.succeeds && succeeds,
-            })
+    /// Those of one member that ends after `count`, successfully or not.
+    fn ended(count: u32, succeeds: bool) -> Self {
+        Self {
+            least: count.into(),
+            most: count.into(),
+            succeeds,
+        }
+    }
+
+    /// Those of `members` that each run these.
+    fn times(self, members: u32) -> Self {
+        Self {
+            least: self.least.saturating_mul(members.into()),
+            most: self.most.saturating_mul(members.into()),
+            ..self
+        }
+    }
+
+    /// Those of all of `members`.
+    fn sum(members: impl Iterator<Item = Self>) -> Self {
+        members.fold(Self::ended(0, true), |all, one| Self {
+            least: all.least.saturating_add(one.least),
+            most: all.most.saturating_add(one.most),
+            succeeds: all.succeeds && one.succeeds,
+        })
     }
 }
 
@@ -125,63 +137,73 @@ impl<'a> Plan<'a> {
                 if members == 0 || runs {
                     self.steps.insert(&step.id, (step, members));
                 }
-                if members == 0 || runs && self.iterations(step, members).succeeds {
+                if members == 0 || runs && self.iterations(step, members, &[]).succeeds {
                     self.answered.insert(&step.id);
                 }
             }
         }
     }
 
-    /// How the `until` of `step`, if it repeats, ends its `members` when every
-    /// action succeeds: at the first iteration it holds or cannot be read, or
-    /// after the last. A value the run computes might do any of these.
-    fn iterations(&self, step: &Step, members: u32) -> Iterations {
+    /// The iterations of the `members` of `step` that have every item value in
+    /// `reads`, when every action succeeds. The `until` of a repeat ends a
+    /// member at the first iteration it holds or cannot be read, or after the
+    /// last. A value the run computes might do any of these.
+    fn iterations(&self, step: &Step, members: u32, reads: &[&Reference]) -> Iterations {
         let Some(repeat) = &step.repeat else {
-            return Iterations::of([(1, true)]);
+            return Iterations::ended(1, true).times(members);
         };
         let (until, last) = (&repeat.until, repeat.max_iterations);
         let path = &until.path.path;
         let holds = |value: &Value| evaluate_condition(value, &until.operator, &until.expected);
         // One value for every iteration of a member.
         let fixed = |value: Option<&Value>| match value.map(holds) {
-            Some(Ok(true)) => (1, true),
-            Some(Ok(false)) => (last, false),
-            Some(Err(_)) | None => (1, false),
+            Some(Ok(true)) => Iterations::ended(1, true),
+            Some(Ok(false)) => Iterations::ended(last, false),
+            Some(Err(_)) | None => Iterations::ended(1, false),
         };
         let empty = |id: &TaskId| self.answer(id).is_some_and(|(_, members)| members == 0);
         // No history holds more members or iterations than facts.
-        let most = u32::try_from(Extent::LIMIT.facts).unwrap_or(u32::MAX);
-        let indexes = |count: u32| 0..count.min(most);
+        let limit = u32::try_from(Extent::LIMIT.facts).unwrap_or(u32::MAX);
         let unknown = Iterations {
             least: 1,
-            most: last,
+            most: last.into(),
             succeeds: false,
         };
-        match &until.path.root {
-            ReferenceRoot::Input(_) => self.supplied(&until.path).map_or(unknown, |value| {
-                Iterations::of([fixed(select(value, path))])
-            }),
-            ReferenceRoot::Item => self.items(step).map_or(unknown, |items| {
-                Iterations::of(items.iter().map(|item| fixed(select(item, path))))
-            }),
+        let each = match &until.path.root {
+            ReferenceRoot::Item => {
+                if let Some(items) = self.items(step) {
+                    let items = items.into_iter().filter(|item| has(item, reads));
+                    return Iterations::sum(items.map(|item| fixed(select(item, path))));
+                }
+                unknown
+            }
             ReferenceRoot::ItemIndex if step.foreach.is_some() => {
-                Iterations::of(indexes(members).map(|at| fixed(Some(&Value::from(at)))))
+                let at = |at: u32| fixed(Some(&Value::from(at)));
+                if let Some(items) = self.items(step) {
+                    let items = (0..).zip(items).filter(|(_, item)| has(item, reads));
+                    return Iterations::sum(items.map(|(index, _)| at(index)));
+                }
+                let read = members.min(limit);
+                let rest = unknown.times(members - read);
+                let rest = (members > read).then_some(rest);
+                return Iterations::sum((0..read).map(at).chain(rest));
             }
-            ReferenceRoot::IterationIndex => {
-                let ended = indexes(last).find_map(|at| match holds(&Value::from(at)) {
+            ReferenceRoot::Input(_) => self
+                .supplied(&until.path)
+                .map_or(unknown, |value| fixed(select(value, path))),
+            ReferenceRoot::IterationIndex => (0..last.min(limit))
+                .find_map(|at| match holds(&Value::from(at)) {
                     Ok(false) => None,
-                    ended => Some((at + 1, ended.is_ok())),
-                });
-                Iterations::of([ended.unwrap_or((last, false))])
-            }
+                    ended => Some(Iterations::ended(at + 1, ended.is_ok())),
+                })
+                .unwrap_or(Iterations::ended(last, false)),
             ReferenceRoot::StepOutput(id) if empty(id) => {
-                Iterations::of([fixed(select(&Value::Array(Vec::new()), path))])
+                fixed(select(&Value::Array(Vec::new()), path))
             }
-            ReferenceRoot::StepStatus(id) if empty(id) => {
-                Iterations::of([fixed(Some(&Value::from("succeeded")))])
-            }
+            ReferenceRoot::StepStatus(id) if empty(id) => fixed(Some(&Value::from("succeeded"))),
             _ => unknown,
-        }
+        };
+        each.times(members)
     }
 
     /// How many members `step` certainly starts once everything before it
@@ -236,18 +258,21 @@ impl<'a> Plan<'a> {
         step: Option<&Step>,
         members: u32,
     ) -> Option<u32> {
-        let (own, shared): (Vec<&Reference>, Vec<_>) = references
-            .iter()
-            .partition(|reference| reference.root == ReferenceRoot::Item);
-        if !shared.iter().all(|shared| self.resolves(shared, step)) {
+        let mut shared = references.iter().filter(|it| !of_item(it));
+        if !shared.all(|shared| self.resolves(shared, step)) {
             return None;
         }
-        if own.is_empty() {
+        self.having(references, step, members)
+    }
+
+    /// How many of the `members` of `step` have a value for each of
+    /// `references` that reads the item; `None` when its items are unknown.
+    fn having(&self, references: &[&Reference], step: Option<&Step>, members: u32) -> Option<u32> {
+        if !references.iter().any(|it| of_item(it)) {
             return Some(members);
         }
         let items = self.items(step?)?;
-        let has = |item: &&&Value| own.iter().all(|own| select(item, &own.path).is_some());
-        u32::try_from(items.iter().filter(has).count()).ok()
+        u32::try_from(items.iter().filter(|item| has(item, references)).count()).ok()
     }
 
     /// The step `id` and how many members it has, when it certainly succeeds.
@@ -315,9 +340,16 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// How many of the `members` of `step` certainly run the check of
-    /// `requirement`; one that lacks a value settles without running.
-    fn checks(&self, requirement: &Requirement, step: Option<&Step>, members: u32) -> u32 {
+    /// How many times the `members` of `step`, which run `iterations` between
+    /// them, certainly run the check of `requirement`; one that lacks a value
+    /// settles without running.
+    fn checks(
+        &self,
+        requirement: &Requirement,
+        step: Option<&Step>,
+        members: u32,
+        iterations: u64,
+    ) -> u64 {
         let reads = match &requirement.check {
             Check::Agent(_) if self.spent.is_some() => return 0,
             Check::Assert { path, each, .. } => path.iter().chain(each).collect(),
@@ -326,7 +358,15 @@ impl<'a> Plan<'a> {
             Check::Code(check) => check.call.inputs.values().collect(),
             Check::Drift(_) => Vec::new(),
         };
-        self.resolving(&reads, step, members).unwrap_or(0)
+        let Some(members) = self.resolving(&reads, step, members) else {
+            return 0;
+        };
+        match step {
+            Some(step) if reads.iter().any(|it| of_item(it)) => {
+                self.iterations(step, members, &reads).least
+            }
+            _ => iterations,
+        }
     }
 
     /// Every check that certainly runs, with the step it belongs to and how
@@ -335,28 +375,22 @@ impl<'a> Plan<'a> {
         self.steps
             .values()
             .flat_map(|&(step, members)| {
-                let iterations = self.iterations(step, members).least;
+                let iterations = self.iterations(step, members, &[]).least;
                 let requirements = step.requirements.iter();
                 requirements.map(move |it| (it, Some(step), members, iterations))
             })
             .chain(self.spec.requirements.iter().map(|it| (it, None, 1, 1)))
             .map(|(requirement, step, members, iterations)| {
-                let members = self.checks(requirement, step, members);
-                let times = u64::from(members) * u64::from(iterations);
+                let times = self.checks(requirement, step, members, iterations);
                 (requirement, step, times)
             })
             .filter(|(_, _, times)| *times > 0)
     }
 
     /// The most Agent invocations the Verifier could make: every action, with
-    /// its retries, and every check of each iteration there could be.
+    /// its retries, and every check of each iteration there could be, except
+    /// where a supplied value it reads is missing.
     fn most(&self) -> u64 {
-        let checks = |requirements: &[Requirement]| {
-            let agents = requirements
-                .iter()
-                .filter(|it| matches!(it.check, Check::Agent(_)));
-            agents.count() as u64
-        };
         let steps = self.spec.steps.iter().map(|step| {
             let members = step.foreach.as_ref().map_or(1, |foreach| {
                 let supplied = self.items(step).map(|items| items.len());
@@ -364,24 +398,44 @@ impl<'a> Plan<'a> {
                 let declared = foreach.count.or(foreach.max_items);
                 supplied.or(declared).unwrap_or(u32::MAX)
             });
-            let iterations = self.iterations(step, members).most;
+            let iterations = self.iterations(step, members, &[]).most;
             let action = match step.action {
-                Action::Agent(_) => 1 + u64::from(step.retries),
+                Action::Agent(_) => iterations.saturating_mul(1 + u64::from(step.retries)),
                 _ => 0,
             };
-            (u64::from(members) * u64::from(iterations))
-                .saturating_mul(action + checks(&step.requirements))
+            let checks = self.judged(&step.requirements).map(|reads| {
+                if !reads.iter().any(|it| of_item(it)) {
+                    return iterations;
+                }
+                let members = self.having(&reads, Some(step), members).unwrap_or(members);
+                self.iterations(step, members, &reads).most
+            });
+            checks.fold(action, u64::saturating_add)
         });
-        steps.fold(checks(&self.spec.requirements), u64::saturating_add)
+        let whole = self.judged(&self.spec.requirements).count() as u64;
+        steps.fold(whole, u64::saturating_add)
+    }
+
+    /// What each Agent check among `requirements` reads, unless a supplied
+    /// input lacks it: the check then settles without spending the budget.
+    fn judged(&self, requirements: &'a [Requirement]) -> impl Iterator<Item = Vec<&'a Reference>> {
+        let lacks = |it: &Reference| {
+            let supplied = self.supplied(it);
+            supplied.is_some_and(|value| select(value, &it.path).is_none())
+        };
+        let checks = requirements.iter().filter_map(|it| match &it.check {
+            Check::Agent(check) => Some(reads(&check.call)),
+            _ => None,
+        });
+        checks.filter(move |reads| !reads.iter().any(|it| lacks(it)))
     }
 
     /// Every step whose action certainly runs, and how many times it does: once
     /// for each certain iteration of a member.
     fn actions(&self) -> impl Iterator<Item = (&'a Step, u64)> {
-        self.steps.values().map(|&(step, members)| {
-            let iterations = self.iterations(step, members).least;
-            (step, u64::from(members) * u64::from(iterations))
-        })
+        self.steps
+            .values()
+            .map(|&(step, members)| (step, self.iterations(step, members, &[]).least))
     }
 
     /// Agent invocations that certainly run.
@@ -569,6 +623,17 @@ fn invocation(
         facts: 0,
     };
     (recorded, repeated)
+}
+
+/// Whether `reference` reads the item of a fanout.
+fn of_item(reference: &Reference) -> bool {
+    reference.root == ReferenceRoot::Item
+}
+
+/// Whether `item` has a value for each of `references` that reads it.
+fn has(item: &Value, references: &[&Reference]) -> bool {
+    let mut own = references.iter().filter(|it| of_item(it));
+    own.all(|own| select(item, &own.path).is_some())
 }
 
 /// What `path` selects in `value`, if all of it is there; below a wildcard,

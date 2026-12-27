@@ -159,6 +159,7 @@ async fn no_step_reads_on_the_allowance_of_another() {
 /// the history has room for both copies.
 #[tokio::test(start_paused = true)]
 async fn a_source_two_steps_share_is_owed_once() {
+    /// The size of the source both steps read.
     const SHARED: usize = 4 * 1024 * 1024;
     let reading = EffectBound {
         evidence_bytes: SHARED as u64 + 4 * 1024,

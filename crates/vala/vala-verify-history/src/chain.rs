@@ -159,6 +159,7 @@ impl HeldFrame {
 }
 
 impl std::ops::Deref for HeldFrame {
+    /// The frame alone, without its charge.
     type Target = Frame<'static>;
 
     /// The frame, borrowed so that it cannot leave its charge behind.

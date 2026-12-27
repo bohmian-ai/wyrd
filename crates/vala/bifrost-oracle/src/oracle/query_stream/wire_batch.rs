@@ -11,7 +11,7 @@ use arrow::array::{
     Array, ArrayData, ArrayRef, AsArray as _, MutableArrayData, RecordBatch, RecordBatchOptions,
     make_array,
 };
-use arrow::datatypes::DataType;
+use arrow::datatypes::{ArrowNativeType, DataType, UnionMode};
 use arrow::error::ArrowError;
 
 /// The most bytes an encoded wire frame of several rows takes, its framing
@@ -66,8 +66,8 @@ const fn buffer_bytes(bytes: usize) -> usize {
 /// The most bytes the values of `data`, and no others it shares a buffer
 /// with, take encoded.
 ///
-/// The children of a union, a run-end or a view list are left out: Arrow
-/// writes them whole for any slice, so cutting one would only repeat them.
+/// The children of a dense union or a view list are left out: Arrow writes
+/// them whole for any slice, so cutting one would only repeat them.
 fn encoded_bytes(data: &ArrayData) -> usize {
     let rows = data.len();
     let validity = data.nulls().map_or(0, |_| rows.div_ceil(8));
@@ -106,6 +106,22 @@ fn encoded_bytes(data: &ArrayData) -> usize {
             encoded_bytes(&data.child_data()[0].slice(data.offset() * size, rows * size))
         }
         DataType::Struct(_) => data.child_data().iter().map(encoded_bytes).sum(),
+        DataType::Union(_, UnionMode::Sparse) => {
+            let children = data.child_data().iter();
+            let children = children.map(|child| encoded_bytes(&child.slice(data.offset(), rows)));
+            buffer_bytes(rows) + children.sum::<usize>()
+        }
+        DataType::RunEndEncoded(ends, _) => {
+            let (start, runs) = match ends.data_type() {
+                DataType::Int16 => runs::<i16>(data),
+                DataType::Int32 => runs::<i32>(data),
+                _ => runs::<i64>(data),
+            };
+            let children = data.child_data().iter();
+            children
+                .map(|child| encoded_bytes(&child.slice(start, runs)))
+                .sum()
+        }
         DataType::Boolean => buffer_bytes(rows.div_ceil(8)),
         DataType::FixedSizeBinary(size) => buffer_bytes(rows * usize::try_from(*size).unwrap_or(0)),
         DataType::Dictionary(key, _) => buffer_bytes(rows * key.primitive_width().unwrap_or(8)),
@@ -116,13 +132,26 @@ fn encoded_bytes(data: &ArrayData) -> usize {
 
 /// Where the values of `data`, an array of `O` offsets, start in what they
 /// index, and how many they are.
-fn range<O: arrow::datatypes::ArrowNativeType>(data: &ArrayData) -> (usize, usize) {
+fn range<O: ArrowNativeType>(data: &ArrayData) -> (usize, usize) {
     if data.is_empty() {
         return (0, 0);
     }
     let offsets = data.buffer::<O>(0);
     let start = offsets[0].as_usize();
     (start, offsets[data.len()].as_usize() - start)
+}
+
+/// Where the runs of `data`, a run array ending its runs in `E`, start among
+/// those it shares, and how many it reaches into.
+fn runs<E: ArrowNativeType>(data: &ArrayData) -> (usize, usize) {
+    if data.is_empty() {
+        return (0, 0);
+    }
+    let ends = &data.child_data()[0];
+    let ends = &ends.buffer::<E>(0)[..ends.len()];
+    let start = ends.partition_point(|end| end.as_usize() <= data.offset());
+    let last = ends.partition_point(|end| end.as_usize() < data.offset() + data.len());
+    (start, last - start + 1)
 }
 
 /// `batch` holding only its own values wherever it has views, which Arrow
@@ -160,8 +189,12 @@ fn holds_view(data_type: &DataType) -> bool {
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => holds_view(field.data_type()),
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => holds_view(field.data_type()),
         DataType::Struct(fields) => fields.iter().any(|field| holds_view(field.data_type())),
+        DataType::Union(fields, UnionMode::Sparse) => fields
+            .iter()
+            .any(|(_, field)| holds_view(field.data_type())),
         _ => false,
     }
 }

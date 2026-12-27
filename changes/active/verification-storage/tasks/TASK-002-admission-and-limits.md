@@ -28,7 +28,7 @@ fails them.
 |---|---|
 | `mise run dev:journey -- server_verification 'all()'` | 248 passed, 2 skipped by the lane |
 | `mise run dev:journey -- server_registry 'all()'` | 191 passed |
-| `WYRD_TEST_PACKAGES="wyrd-server-verification wyrd-server-bifrost wyrd-server-analytics wyrd-sql" mise run test:wyrd` | 620 passed |
+| `WYRD_TEST_PACKAGES="wyrd-server-verification wyrd-server-bifrost wyrd-server-analytics wyrd-sql" mise run test:wyrd` | 621 passed |
 | `WYRD_TEST_PACKAGES="vala-verify vala-verify-history vala-verify-eval vala-verify-agent bifrost-oracle" mise run test:vala` | 701 passed, 31 skipped by the lane |
 | `WYRD_TEST_PACKAGES="wyrd-runtime wyrd-dev-fixtures" mise run test:shared` | 75 passed |
 | `fmt:check`, `lints`, `check:deps`, `check:tenant-isolation`, `lint:bifrost:file-lines`, `check:workspace-hack`, `git diff --check` | clean |
@@ -58,6 +58,16 @@ Corrected after the first review:
 - The lost-response, held-acknowledgement and shared-source cases were not
   tested at the instant that matters. Each now is.
 
+Corrected after the second review:
+
+- The wire bound left out the children of sparse unions and run-end columns,
+  though Arrow slices both, so a frame of either could exceed it.
+- The one lookup of a cold handoff called the target function once per
+  member. It now reads the distinct Cards in one index scan and their fitted
+  baselines in another, binding its tenant in the same statement.
+- The held-acknowledgement test did not show that the withdrawn member's
+  input arrived after its refusal. It now requires that input to be stored.
+
 Limits:
 
 - A group admission still cannot enter the selecting queue: `admission_at`
@@ -67,9 +77,15 @@ Limits:
 - Handing off a pull request reads every uncached target in one statement
   and one wave, then activates or refuses in one statement each, at any size.
 - Oracle cuts a plan batch of several rows into wire frames of at most 1 MiB,
-  framing included, for every query. A single larger row is sent whole, as are a
-  dictionary before its first frame and the children of a union, run-end or
-  view list, which Arrow cannot slice.
+  framing included, for every query. Sparse unions and run-end columns are
+  measured and cut by the rows they send. A single larger row is sent whole,
+  as are a dictionary before its first frame and the children of a dense
+  union or view list, which Arrow writes whole for any slice. Cutting inside
+  a run repeats its value in each frame.
+- The set-wise target read states the readiness rule of
+  `wyrd.verifier_readiness` again, because calling that function reads one
+  Verifier at a time and this task adds no migration.
+  `targets_read_together_agree_with_each_alone` fails if the two disagree.
 
 ## Acceptance
 
@@ -111,7 +127,8 @@ Limits:
    member as impossible and one whose Verifier is withdrawn while Scribe holds
    the acknowledgement. It fails if either selects an input, changes the
    authority its reservation held, is claimed or dispatches after the release,
-   or its healthy sibling does not run. `a_refused_reservation_invents_no_input_or_authority`
+   or its healthy sibling does not run, or if the withdrawn member's input is
+   not stored in the end. `a_refused_reservation_invents_no_input_or_authority`
    checks authority, history, results, attempts and dispatches.
    `an_ended_reservation_never_selects_a_late_input` covers a late input
    after refusal, closure and supersession in SQL.
@@ -153,6 +170,6 @@ Limits:
    `a_batch_is_refused_by_its_length_before_it_is_decoded` fails if a batch is
    decoded before its memory is charged.
    `every_frame_of_several_rows_is_within_the_bound` measures whole encoded
-   frames of mixed batches, and
+   frames of mixed, sparse-union and run-end batches, whole and sliced, and
    `a_cut_batch_stops_at_its_deadline_and_on_cancellation` fails if the rest
    of a cut batch is sent after either.

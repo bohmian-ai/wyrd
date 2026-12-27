@@ -20,8 +20,8 @@ use wyrd_sql::queries::verifier_executions::{
 
 use super::pg_verifier_executions::{
     SCHEDULE_CLAIM_DELAY, actor, bind, cursor, custom_drift, database_now, declare_service, pins,
-    pr_key, pr_targets, register_verifier, repository_with_bindings, scheduled_candidate,
-    set_cursor,
+    pr_key, pr_targets, psi_drift, register_verifier, repository_with_bindings, retired,
+    scheduled_candidate, set_cursor,
 };
 
 /// An acknowledged input whose digest is `n` repeated, admitted long before
@@ -335,14 +335,151 @@ async fn activating_a_generation_costs_one_statement_at_any_size() {
     }
 }
 
+/// Store the fitted baseline of `verifier`'s one drift check as `state`.
+///
+/// # Panics
+/// Panics when the row does not insert.
+async fn baseline(conn: &mut TenantConn<'_>, verifier: &CardUid, data: &CardUid, state: &str) {
+    sqlx::query(
+        "INSERT INTO wyrd.drift_baselines
+                (data_tenant_id, verifier_uid, data_card_uid, requirement_id, state, fitted,
+                 max_attempts, next_attempt_at, created_at, updated_at)
+         VALUES (wyrd.current_tenant(), $1, $2, 'latency_drift', $3,
+                 CASE WHEN $3 = 'ready' THEN '{}'::jsonb END, 1,
+                 CASE WHEN $3 = 'pending' THEN statement_timestamp() END,
+                 statement_timestamp(), statement_timestamp())",
+    )
+    .bind(verifier.as_uuid())
+    .bind(data.as_uuid())
+    .bind(state)
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("the baseline inserts");
+}
+
+/// Targets read together are what each reads alone, whatever keeps a Verifier
+/// or its subject from running, on a connection that never bound a tenant.
+/// Another tenant reads none of them, and a connection bound to one tenant is
+/// refused for another.
+///
+/// # Panics
+/// Panics when a state reads differently together, a Card crosses tenants or
+/// the other binding is accepted.
+#[tokio::test]
+async fn targets_read_together_agree_with_each_alone() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let actor = actor(tenant);
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    provision_system_principal(&mut conn, Attribution::unresolved())
+        .await
+        .expect("the SYSTEM principal provisions");
+    let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
+    let mut step = psi_drift();
+    step["requirements"][0]["check"]["method"] = "Spc".into();
+    let step = serde_json::json!({ "steps": [step] });
+    let mut pairs = Vec::new();
+    for (name, spec, fitted, status, expected) in [
+        ("custom", custom_drift(), None, "active", "ready"),
+        ("old", custom_drift(), None, "deprecated", "ready"),
+        (
+            "gone",
+            custom_drift(),
+            None,
+            "deleted",
+            "verifier_unavailable",
+        ),
+        ("retired", retired(), None, "active", "verifier_unavailable"),
+        ("fitted", psi_drift(), Some("ready"), "active", "ready"),
+        (
+            "fitting",
+            psi_drift(),
+            Some("pending"),
+            "active",
+            "baseline_not_ready",
+        ),
+        (
+            "unfitted",
+            psi_drift(),
+            None,
+            "active",
+            "baseline_not_ready",
+        ),
+        ("step", step.clone(), None, "active", "baseline_not_ready"),
+        ("fitted-step", step, Some("ready"), "active", "ready"),
+    ] {
+        let verifier = register_verifier(&mut conn, &actor, name, spec).await;
+        if let Some(state) = fitted {
+            baseline(&mut conn, &verifier, &owner, state).await;
+        }
+        sqlx::query("UPDATE wyrd.cards SET status = $2 WHERE card_uid = $1")
+            .bind(verifier.as_uuid())
+            .bind(status)
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("the status changes");
+        pairs.push((verifier, owner.clone(), expected));
+    }
+    conn.commit().await.expect("setup commits");
+    let absent = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("a Card UID");
+    let ready = pairs[0].0.clone();
+    pairs.extend([
+        (ready.clone(), ready.clone(), "ready"),
+        (ready, absent.clone(), "ready"),
+        (owner.clone(), owner, "verifier_unavailable"),
+        (absent.clone(), absent, "verifier_unavailable"),
+    ]);
+    let asked: Vec<_> = pairs
+        .iter()
+        .map(|(verifier, subject, _)| (verifier.clone(), subject.clone()))
+        .collect();
+
+    let mut plain = fixture.wyrd_postgres().conn().await.expect("a connection");
+    let together = VerificationTargets::new(&mut plain, tenant)
+        .read_many(&asked)
+        .await
+        .expect("the targets read");
+    assert_eq!(together.len(), pairs.len());
+    for ((verifier, subject, expected), target) in pairs.iter().zip(&together) {
+        assert_eq!(target.readiness, expected.parse().expect("a readiness"));
+        let alone = VerificationTargets::new(&mut plain, tenant)
+            .read(verifier, subject)
+            .await
+            .expect("one target reads");
+        assert_eq!(format!("{target:?}"), format!("{alone:?}"));
+    }
+
+    let other = fixture
+        .seed_additional_tenant(&format!("targets-{}", uuid::Uuid::now_v7()))
+        .await
+        .expect("second tenant seeds");
+    let foreign = VerificationTargets::new(&mut plain, other)
+        .read_many(&asked)
+        .await
+        .expect("another tenant reads");
+    assert!(
+        foreign
+            .iter()
+            .all(|target| target.verifier.is_none() && target.subject.is_none()),
+        "a Card crossed tenants"
+    );
+    let mut bound = fixture.tenant_conn().await.expect("tenant connection");
+    let refused = VerificationTargets::new(bound.transaction(), other)
+        .read_many(&asked)
+        .await;
+    assert!(refused.is_err(), "another tenant's binding is accepted");
+}
+
 /// The targets of a generation's members are read in one statement, one or
 /// fifty of them, in the order asked, each what a read of it alone returns; a
 /// pair whose Verifier does not exist is refused in its own place. In a tenant
-/// of twenty thousand Cards every Card is found by its key.
+/// of twenty thousand Cards and baselines the Cards are read by key in one scan, and the
+/// fitted baselines in another, however many are asked.
 ///
 /// # Panics
-/// Panics when the statement count grows, a target is missed, misplaced or
-/// differs, or the read sorts or scans the Cards.
+/// Panics when the statement or scan count grows, a target is missed,
+/// misplaced or differs, or the read sorts, scans the Cards or hides a lookup
+/// in a function.
 #[tokio::test]
 async fn a_generations_targets_read_in_one_statement_at_any_size() {
     let capture = StatementCapture::installed(&["measured"]);
@@ -357,7 +494,8 @@ async fn a_generations_targets_read_in_one_statement_at_any_size() {
     let mut pairs = Vec::new();
     for index in 0..50 {
         let name = format!("target-{index}");
-        let verifier = register_verifier(&mut conn, &actor, &name, custom_drift()).await;
+        let verifier = register_verifier(&mut conn, &actor, &name, psi_drift()).await;
+        baseline(&mut conn, &verifier, &owner, "ready").await;
         pairs.push((verifier, owner.clone()));
     }
     conn.commit().await.expect("setup commits");
@@ -383,10 +521,23 @@ async fn a_generations_targets_read_in_one_statement_at_any_size() {
     .await
     .expect("Cards seed");
     assert_eq!(seeded.rows_affected(), 20_000);
-    sqlx::query("ANALYZE wyrd.cards")
+    let fitted = sqlx::query(
+        "INSERT INTO wyrd.drift_baselines
+                (data_tenant_id, verifier_uid, data_card_uid, requirement_id, state, fitted,
+                 max_attempts, created_at, updated_at)
+         SELECT data_tenant_id, card_uid, $1, 'latency_drift', 'ready', '{}', 1,
+                statement_timestamp(), statement_timestamp()
+           FROM wyrd.cards WHERE name LIKE 'seeded-%'",
+    )
+    .bind(owner.as_uuid())
+    .execute(&pool)
+    .await
+    .expect("baselines seed");
+    assert_eq!(fitted.rows_affected(), 20_000);
+    sqlx::query("ANALYZE wyrd.cards, wyrd.drift_baselines")
         .execute(&pool)
         .await
-        .expect("Cards are analyzed");
+        .expect("the tables are analyzed");
 
     let uid = |target: &Option<wyrd_sql::CardRow>| target.as_ref().map(|row| row.card_uid);
     for count in [1_usize, 50] {
@@ -411,7 +562,6 @@ async fn a_generations_targets_read_in_one_statement_at_any_size() {
         assert_eq!(scans.0, 0, "{count}: the Cards were scanned");
         assert!(scans.1 > 0, "{count}: the scans of the read are counted");
         assert_eq!(statements.len(), 1, "{count}: {statements:?}");
-        assert!(statements[0].1.contains("wyrd.verification_target"));
         assert_eq!(targets.len(), asked.len());
         for (place, ((verifier, subject), target)) in asked.iter().zip(&targets).enumerate() {
             let known = place != count / 2;
@@ -426,25 +576,40 @@ async fn a_generations_targets_read_in_one_statement_at_any_size() {
             assert_eq!(format!("{target:?}"), format!("{alone:?}"), "{place}");
         }
         let (_, sql) = &statements[0];
-        let (verifiers, subjects): (Vec<_>, Vec<_>) = asked
+        let uids: Vec<_> = asked
             .iter()
-            .map(|(verifier, subject)| (verifier.as_uuid(), subject.as_uuid()))
-            .unzip();
-        let explain = format!("EXPLAIN {sql}");
+            .flat_map(|(verifier, subject)| [verifier.as_uuid(), subject.as_uuid()])
+            .collect();
+        let explain = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {sql}");
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
             .bind(tenant.as_uuid())
-            .bind(verifiers)
-            .bind(subjects)
+            .bind(uids)
             .fetch_all(&mut **conn.transaction())
             .await
             .expect("the plan reads");
+        for (table, key) in [
+            ("cards c", "card_uid"),
+            ("drift_baselines b", "verifier_uid"),
+        ] {
+            let scans: Vec<_> = plan
+                .iter()
+                .filter(|line| line.contains(&format!(" on {table} ")))
+                .collect();
+            let [scan] = scans[..] else {
+                panic!("{count}: one scan of {table}: {plan:#?}");
+            };
+            assert!(scan.contains("loops=1)"), "{count}: {plan:#?}");
+            assert!(!scan.contains("Seq Scan"), "{count}: {plan:#?}");
+            assert!(
+                plan.iter().any(|line| {
+                    line.contains("Index Cond:") && line.contains(&format!("({key} = ANY"))
+                }),
+                "{count}: {plan:#?}"
+            );
+        }
         let plan = plan.join("\n");
         assert!(
-            plan.contains("Function Scan on verification_target"),
-            "{plan}"
-        );
-        assert!(
-            !plan.contains("Sort") && !plan.contains("Seq Scan"),
+            !plan.contains("Sort") && !plan.contains("verification_target"),
             "{plan}"
         );
     }

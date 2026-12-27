@@ -4,12 +4,12 @@
 use std::time::{Duration, Instant};
 
 use arrow::array::{
-    BinaryViewArray, BooleanArray, Float64Array, Int64Array, LargeBinaryArray, ListArray,
-    StringViewArray, StructArray,
+    BinaryViewArray, BooleanArray, Float64Array, Int32Array, Int64Array, LargeBinaryArray,
+    ListArray, RunArray, StringViewArray, StructArray, UnionArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::compute::concat_batches;
-use arrow::datatypes::Field;
+use arrow::datatypes::{Field, UnionFields};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
@@ -65,6 +65,52 @@ fn mixed(rows: usize) -> RecordBatch {
         ("view", Arc::new(views())),
         ("nested", Arc::new(nested)),
         ("listed", Arc::new(listed)),
+    ])
+    .expect("a batch")
+}
+
+/// `rows` rows of a sparse union whose children are wide binaries, wide views
+/// sharing one buffer, and numbers.
+///
+/// # Panics
+/// Panics when the column does not form a batch.
+fn sparse_union(rows: usize) -> RecordBatch {
+    let text = |row: usize| Some(format!("{row:0>1500}"));
+    let binary: LargeBinaryArray = (0..rows).map(text).collect();
+    let views: BinaryViewArray = (0..rows).map(text).collect();
+    let numbers = Float64Array::from_iter((0..rows).map(|_| Some(1.5)));
+    let fields = UnionFields::try_new(
+        [0, 1, 2],
+        [
+            Field::new("binary", DataType::LargeBinary, true),
+            Field::new("view", DataType::BinaryView, true),
+            Field::new("number", DataType::Float64, true),
+        ],
+    )
+    .expect("the union's fields");
+    let kinds: Vec<i8> = [0, 1, 2].into_iter().cycle().take(rows).collect();
+    let children: Vec<ArrayRef> = vec![Arc::new(binary), Arc::new(views.gc()), Arc::new(numbers)];
+    let values = UnionArray::try_new(fields, kinds.into(), None, children).expect("a union");
+    RecordBatch::try_from_iter([("union", Arc::new(values) as ArrayRef)]).expect("a batch")
+}
+
+/// `rows` rows, a multiple of three, of two run-end columns, whose runs of
+/// three each hold one wide binary and one wide view of a shared buffer.
+///
+/// # Panics
+/// Panics when the columns do not form a batch.
+fn run_ends(rows: usize) -> RecordBatch {
+    let runs = rows / 3;
+    let text = |run: usize| (run % 7 != 3).then(|| format!("{run:0>1500}"));
+    let ends = i32::try_from(runs).expect("a small batch");
+    let ends = Int32Array::from_iter_values((1..=ends).map(|run| run * 3));
+    let binary: LargeBinaryArray = (0..runs).map(text).collect();
+    let views: BinaryViewArray = (0..runs).map(text).collect();
+    let binary = RunArray::try_new(&ends, &binary).expect("runs");
+    let views = RunArray::try_new(&ends, &views.gc()).expect("runs");
+    RecordBatch::try_from_iter([
+        ("binary", Arc::new(binary) as ArrayRef),
+        ("view", Arc::new(views)),
     ])
     .expect("a batch")
 }
@@ -196,6 +242,10 @@ async fn every_frame_of_several_rows_is_within_the_bound() {
     for (case, batches) in [
         ("mixed", vec![mixed(2000)]),
         ("a slice", vec![mixed(4000).slice(1990, 900)]),
+        ("sparse union", vec![sparse_union(2000)]),
+        ("a slice of one", vec![sparse_union(4000).slice(1990, 901)]),
+        ("run ends", vec![run_ends(6000)]),
+        ("a slice of those", vec![run_ends(9000).slice(1990, 4000)]),
         ("numeric", vec![numeric(8192)]),
         ("wide", vec![wide(37, quarter)]),
         (

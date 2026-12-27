@@ -615,6 +615,10 @@ async fn a_member_refused_before_its_acknowledgement_stays_refused() {
     assert_eq!(after[1..], refused[1..], "a refusal changed");
     let stored = deployment.stored().await;
     assert!(stored.contains(&after[0].1));
+    assert!(
+        stored.contains(&after[1].1),
+        "the withdrawn member's input never arrived after its refusal"
+    );
     assert!(!stored.contains(&after[2].1), "an input was invented");
     assert_eq!(deployment.produced(9).await, 0);
     let claimed = deployment.claim(10).await;
@@ -678,7 +682,7 @@ async fn a_cold_handoff_reads_its_targets_once_at_any_size() {
         let [lookup] = handoff[..] else {
             panic!("{count}: one wave of one statement: {handoff:?}");
         };
-        assert!(lookup.contains("wyrd.verification_target"), "{lookup}");
+        assert!(lookup.contains("wyrd.cards"), "{lookup}");
 
         let rows = deployment.rows(number).await;
         assert_eq!(rows.len(), count);

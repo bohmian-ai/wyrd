@@ -120,12 +120,12 @@ pub(super) fn custom_drift() -> Value {
 }
 
 /// A PSI Verifier, never ready until its baseline is fitted.
-fn psi_drift() -> Value {
+pub(super) fn psi_drift() -> Value {
     drift("Psi")
 }
 
 /// A Verifier stored under the retired implementation contract.
-fn retired() -> Value {
+pub(super) fn retired() -> Value {
     json!({ "implementation": { "kind": "eval", "spec": { "tasks": {} } } })
 }
 

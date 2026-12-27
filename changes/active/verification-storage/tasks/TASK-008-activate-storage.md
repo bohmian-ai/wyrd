@@ -17,6 +17,18 @@ readers. Keep behavior and focused tests in the earlier owners so review
 here can concentrate on wiring, removal and production-path evidence.
 Apply the [shared checks](TASK-001-hosted-restart.md#delivery-order-and-shared-evidence).
 
+## Integration verification
+
+This task owns the combined journeys. Start with the changed activation
+seams. Map each remaining acceptance gap to an existing result or the
+smallest covering integration run. Use the normal migration lane for
+installation and Chromium for actual browser traffic. Reuse equivalent
+selected CI results for shipped surfaces and run only uncovered cases.
+Do not replay every earlier task's local commands or run all families
+because their packages appear in the diff. After repairs repeat only
+invalidated checks. Preserve required CI and final integrated acceptance
+on main. No benchmark or rebuild closeout gate in this packet.
+
 ## Acceptance
 
 1. **REQ-001–003.** Move the proven migration into wyrd-sql once. Switch

@@ -731,8 +731,9 @@ async fn one_highest_version_is_read_whatever_order_they_arrive_in() {
 /// executions, days and digests.
 ///
 /// # Panics
-/// Panics when a page's cost grows with its rows, a version is missed, every
-/// clear is its own statement, or the scan is not restricted.
+/// Panics when a page's cost grows with its rows, a page reads anything else
+/// from PostgreSQL, a version is missed, every clear is its own statement, or
+/// the scan is not restricted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_costs_two_statements_at_any_size() {
     let capture = StatementCapture::installed(&["verification.publication", "clear_publications"]);
@@ -779,10 +780,28 @@ async fn a_page_costs_two_statements_at_any_size() {
             site.cleared(execution).await;
         }
         worker.stop().await;
-        let statements = capture.take_touching(&["verification_queue"]);
+        let (statements, others): (Vec<_>, Vec<_>) = capture
+            .take()
+            .into_iter()
+            .partition(|(_, sql)| sql.contains("verification_queue"));
+        assert!(
+            others.iter().all(|(_, sql)| {
+                ["set_config", "BEGIN", "COMMIT", "ROLLBACK"]
+                    .iter()
+                    .any(|framing| sql.contains(framing))
+            }),
+            "a page looks nothing else up: {others:?}"
+        );
         let (clears, reads): (Vec<_>, Vec<_>) = statements
             .into_iter()
             .partition(|(_, sql)| sql.contains("lifecycle_version)"));
+        // A clear's transaction begins in the flush task, outside the captured
+        // spans. Stopping may cut one page off between its begin and its read.
+        let begun = capture.take_tenant_bindings();
+        assert!(
+            (reads.len()..=reads.len() + 1).contains(&begun),
+            "each page is one read in its own transaction: {begun} for {reads:?}"
+        );
         // Later pages of versions already staged read PostgreSQL alone, so
         // only the pages that had something to publish are bounded here.
         assert_eq!(capture.take_submissions(), pages, "{count} versions");

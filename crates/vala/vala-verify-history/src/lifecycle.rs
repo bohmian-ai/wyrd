@@ -7,6 +7,7 @@
 //! [`latest`] is the one rule that reads them back.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -220,9 +221,16 @@ pub fn latest(
 ) -> Result<Option<Lifecycle>, LifecycleError> {
     let mut versions = BTreeMap::new();
     for record in published {
-        let version = record.version;
-        if *versions.entry(version).or_insert_with(|| record.clone()) != record {
-            return Err(LifecycleError::Conflict { version });
+        match versions.entry(record.version) {
+            Entry::Vacant(entry) => {
+                entry.insert(record);
+            }
+            Entry::Occupied(entry) if *entry.get() == record => {}
+            Entry::Occupied(entry) => {
+                return Err(LifecycleError::Conflict {
+                    version: *entry.key(),
+                });
+            }
         }
     }
     let newest = versions.pop_last().map(|(_, newest)| newest);

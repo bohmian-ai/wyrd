@@ -15,6 +15,23 @@ Join 002's admission handoff to 004's source reads in scheduler and
 The real group trigger needs both. Follow the [consumer design](../design/notes.md#activation-and-acceptance)
 and [focused checks](TASK-001-hosted-restart.md#delivery-order-and-shared-evidence).
 
+## Local verification for group selection
+
+Use focused source selection tests for slots, ordering, ties, duplicate
+collapse and cutoffs. Use only the affected pg_verification_groups cases
+for the real due-group transaction, visibility, query cost and overdue
+refusal. Reuse the scheduling fixture and control the due timestamp.
+No general scheduler, admission, registry or end-to-end group suite.
+008 follows the selected snapshot through evaluation and dispatch.
+
+For local handoff, stop when the changed assertions and acceptance
+entries have focused evidence and required checks pass. Use exact test
+filters, combining related cases once. No `all()`, unfiltered journey
+targets or family sweeps for routine task proof. If a mandatory gate or
+a specific uncovered regression requires more, name it and use the
+narrowest covering check. Reuse valid results on repair and review.
+Keep cross-surface integration in 008.
+
 ## Acceptance
 
 1. **REQ-001, REQ-005, REQ-013, REQ-015.** Drive a due group through

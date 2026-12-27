@@ -17,6 +17,24 @@ Keep Vala's reader and Oracle's managed-source enforcement. Follow
 [focused checks](TASK-001-hosted-restart.md#delivery-order-and-shared-evidence).
 Leave distributed and full caller journeys to 008.
 
+## Local verification for recording and access
+
+Use reservation and outbox tests for capacity, loss and release. Select
+only the held-delivery case in pg_direct_execution for the real response
+boundary. At the dedicated reader and Oracle source, use controlled records
+and focused permission, visibility and query-cost cases. Reuse existing
+authority, File and audit proof where unchanged. Do not boot a separate
+server for every grant combination. Peer execution, complete caller
+journeys and direct versus queued parity belong to 008.
+
+For local handoff, stop when the changed assertions and acceptance
+entries have focused evidence and required checks pass. Use exact test
+filters, combining related cases once. No `all()`, unfiltered journey
+targets or family sweeps for routine task proof. If a mandatory gate or
+a specific uncovered regression requires more, name it and use the
+narrowest covering check. Reuse valid results on repair and review.
+Keep cross-surface integration in 008.
+
 ## Acceptance
 
 1. **REQ-001, REQ-004, REQ-015.** At the reservation boundary exhaust item

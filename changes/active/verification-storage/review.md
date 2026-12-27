@@ -47,10 +47,9 @@ acceptance remain open.
 
 ## TASK-004
 
-- **Candidate:** `4e3aec8eb` (repairs of `10ad01888`, `a878e3c91`, `ebe1c570b`; base `913452c13`, `main` `e938319b4`)
+- **Candidate:** `197b2e971` (repairs of `10ad01888`, `a878e3c91`, `ebe1c570b`, `4e3aec8eb`; base `913452c13`, `main` `e938319b4`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 3)
-- **Closed findings:** F1, F2, F3, F4, F7, F8, F9.
+- **Verdict:** `FIX_REQUIRED` (Round 4)
+- **Closed findings:** F1, F2, F3, F4, F5, F6, F7, F8, F9.
 - **Open findings:**
-  - **F5 (REQ-015):** `published.rs:477-480` + `inspection.rs:958-964` trigger a second Bifrost read on every queued `HistoryError::Missing`, including a stationary selection with a missing predecessor (`1 PG / 2 Bifrost / 3 waves`). Keep incomplete stationary live selections strictly at `1 PG / 1 Bifrost / 2 waves` (no second Bifrost read) and add a focused capture assertion.
-  - **F6 (REQ-015):** `sources.rs:926-937` calls `identity.map(str::to_owned)` before `try_charge`. Charge from the borrowed identity length before allocating its owned copy.
+  - **F10 (`AGENTS.md` test integrity):** `reads.rs:66-72` discards the warm-up response and drops `assert_eq!(detail, warm)`. Restore comparing both status and body between warm-up and measured responses while keeping the new capture assertions.

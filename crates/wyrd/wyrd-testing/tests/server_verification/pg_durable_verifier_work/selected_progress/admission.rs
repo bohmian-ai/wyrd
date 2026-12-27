@@ -13,8 +13,9 @@ use bifrost_oracle::tables::drift::ObservationsTable;
 use chrono::{DateTime, Utc};
 use secrecy::ExposeSecret as _;
 use serde_json::json;
+use sqlx::AssertSqlSafe;
 use tokio_util::sync::CancellationToken;
-use vala_verify_history::Source;
+use vala_verify_history::{Disposition, Source, Terminal};
 use wyrd_client::Bifrost;
 use wyrd_client::bifrost::{BifrostOptions, client_from_options};
 use wyrd_server_verification::authority::BackgroundAuthority;
@@ -22,12 +23,13 @@ use wyrd_server_verification::drift::DriftEngine;
 use wyrd_server_verification::scheduler::VerificationScheduler;
 use wyrd_spec::ids::{BindingId, CardUid};
 use wyrd_spec::vala::managed_columns::SUBJECT_CARD_UID;
+use wyrd_spec::verification::VerificationVerdict;
 use wyrd_sql::queries::verifier_executions::{
     ScheduleOutcome, ScheduleSkip, ScheduleTick, VerifierExecutionQueue,
 };
 use wyrd_testing::Bootstrap;
 
-use super::{Site, agent_turn};
+use super::{PrincipalId, Site, agent_turn};
 use crate::pg_verification_groups::{block_admission, blocked_writer};
 use crate::pg_verification_routes::{enqueue, execution_id};
 
@@ -35,9 +37,11 @@ use crate::pg_verification_routes::{enqueue, execution_id};
 const YEARLY: &str = "0 0 1 1 *";
 
 /// A Service with one schedule, able to write its own observations.
-struct Scheduled {
+pub(super) struct Scheduled {
     /// The Service, which owns the schedule and is what it judges.
     service: CardUid,
+    /// The Service's principal, whose authority its executions run under.
+    pub(super) principal: PrincipalId,
     /// Its schedule.
     binding: BindingId,
     /// Its API key.
@@ -45,11 +49,17 @@ struct Scheduled {
 }
 
 impl Site {
-    /// Schedule `verifier` for a new, active Service named `name`, due now.
+    /// Schedule `verifier` for a new, active Service named `name`, due now,
+    /// dispatching the reactions of these digests on failure.
     ///
     /// # Panics
     /// Panics when a fixture step fails.
-    async fn schedule(&self, name: &str, verifier: &CardUid) -> Scheduled {
+    pub(super) async fn schedule(
+        &self,
+        name: &str,
+        verifier: &CardUid,
+        reactions: Vec<String>,
+    ) -> Scheduled {
         let tenant = self.server.data_tenant_id();
         let registered = self
             .server
@@ -68,7 +78,7 @@ impl Site {
         };
         let seed = self.server.verification_fixture().await.expect("a fixture");
         let binding = seed
-            .bind_schedule(&service, &service, verifier, YEARLY, Vec::new())
+            .bind_schedule(&service, &service, verifier, YEARLY, reactions)
             .await
             .expect("the schedule projects");
         seed.activate(id, &service)
@@ -84,6 +94,7 @@ impl Site {
         .expect("the schedule comes due");
         Scheduled {
             service,
+            principal: id,
             binding,
             key: api_key.expose_secret().to_owned(),
         }
@@ -107,7 +118,7 @@ impl Site {
     ///
     /// # Panics
     /// Panics when the pass fails.
-    async fn pass(&self) -> Vec<ScheduleTick> {
+    pub(super) async fn pass(&self) -> Vec<ScheduleTick> {
         let state = self.server.state();
         VerificationScheduler::new(
             state.postgres.wyrd().clone(),
@@ -130,7 +141,7 @@ impl Scheduled {
     ///
     /// # Panics
     /// Panics when the observation is refused.
-    async fn observe(&self, site: &Site, record: &str, score: f64) {
+    pub(super) async fn observe(&self, site: &Site, record: &str, score: f64) {
         let mut fields = ObservationsTable::arrow_fields();
         fields.push(Field::new(SUBJECT_CARD_UID, DataType::Utf8, true));
         let seen = (Utc::now() - chrono::Duration::minutes(1)).timestamp_micros();
@@ -202,11 +213,23 @@ async fn a_retry_the_next_day_keeps_the_accepted_execution() {
         .frames(parked.accepted_revision)
         .await
         .expect("the history reads");
-    site.change(
-        execution,
-        "admission_at = date_trunc('day', statement_timestamp(), 'UTC') - INTERVAL '1 millisecond'",
-    )
-    .await;
+    // The queue refuses to move an admission, so the fixture moves it with
+    // the queue's own triggers off.
+    let mut moved = site.pool.begin().await.expect("a transaction begins");
+    for statement in [
+        "SET LOCAL session_replication_role = replica".to_owned(),
+        format!(
+            "UPDATE wyrd.verification_queue SET admission_at = \
+             date_trunc('day', statement_timestamp(), 'UTC') - INTERVAL '1 millisecond' \
+             WHERE execution_id = '{execution}'"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *moved)
+            .await
+            .expect("the admission moves");
+    }
+    moved.commit().await.expect("the admission is yesterday's");
     let before = site.row(execution).await;
     assert!(
         before.admission_at.date_naive() < Utc::now().date_naive(),
@@ -272,7 +295,9 @@ async fn a_scheduled_window_is_consumed_once_with_its_pinned_population() {
         .custom_drift_verifier("scheduled-score", "score", 1.0, 0.5)
         .await
         .expect("the Verifier registers");
-    let scheduled = site.schedule("scheduled-subject", &verifier).await;
+    let scheduled = site
+        .schedule("scheduled-subject", &verifier, Vec::new())
+        .await;
     scheduled.observe(&site, "in-time", 1.0).await;
     let due = site.cursor(scheduled.binding).await;
 
@@ -317,10 +342,17 @@ async fn a_scheduled_window_is_consumed_once_with_its_pinned_population() {
     scheduled.observe(&site, "late", 100.0).await;
     let worker = site.worker();
     site.until(execution, |row| row.status == "completed").await;
+    site.cleared(execution).await;
     worker.stop().await;
-    let results = site.results(execution).await;
-    assert_eq!(results.len(), 1, "{results:?}");
-    assert_eq!(results[0][1].as_deref(), Some("passed"), "{results:?}");
+    let published = site.current(execution).await.terminal;
+    let Some(Terminal {
+        disposition: Disposition::Won(won),
+        ..
+    }) = published
+    else {
+        panic!("the execution wins: {published:?}");
+    };
+    assert_eq!(won.verdict, VerificationVerdict::Passed);
     site.server.shutdown().await.expect("the server stops");
 }
 
@@ -345,7 +377,9 @@ async fn an_impossible_scheduled_occurrence_is_skipped() {
         .verifier("scheduled-wide", &wide)
         .await
         .expect("the Verifier registers");
-    let scheduled = site.schedule("scheduled-wide-subject", &verifier).await;
+    let scheduled = site
+        .schedule("scheduled-wide-subject", &verifier, Vec::new())
+        .await;
     let due = site.cursor(scheduled.binding).await;
     let ticks = site.pass().await;
     let [tick] = &ticks[..] else {

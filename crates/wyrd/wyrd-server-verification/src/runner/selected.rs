@@ -11,12 +11,11 @@ use std::sync::Arc;
 use vala_verify::{ClaimHost, EngineOutcome, ReadFailure, RunState, SelectedProgress, StateError};
 use vala_verify_eval::{Decisions, DriftChecks, HostWork};
 use vala_verify_history::{HistoryKey, Pointer, Source};
-use wyrd_server_outbox::ResultPayload;
 use wyrd_spec::auth::{Attribution, PrincipalId};
 use wyrd_spec::verification::state::{RecordedApproval, TerminalSelection};
 use wyrd_sql::queries::verifier_executions::{ClaimedProgress, Completion, ExecutionInput};
 
-use super::HostedClaim;
+use super::{HostedClaim, completion};
 use crate::cache::Target;
 use crate::control::service::ScribeRecording;
 use crate::history::{FrameOwner, HISTORY_TABLE, ProgressLease, ScribeFrames, selected};
@@ -180,12 +179,13 @@ impl ClaimHost for SelectedClaim<'_> {
         self.claim.decisions(system, recorded).await
     }
 
-    /// As [`HostedClaim`] builds it.
+    /// The completion that settles with `selected`, whose detail its history
+    /// already holds.
     fn result(
         &self,
         selected: &TerminalSelection,
-        attribution: Attribution,
-    ) -> Option<(Completion, (ResultPayload, Attribution))> {
-        self.claim.result(selected, attribution)
+        _attribution: Attribution,
+    ) -> Option<(Completion, ())> {
+        Some((completion(self.claim.run, selected), ()))
     }
 }

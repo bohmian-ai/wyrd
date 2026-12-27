@@ -229,7 +229,8 @@ pub trait ClaimRecording: Send + Sync + Sized + 'static {
     type Reservation: Send;
     /// One frozen revision; at most one exists per claim.
     type Frozen: Send;
-    /// One claimed execution's built result.
+    /// One claimed execution's built result, or nothing when its progress
+    /// already records it.
     type Result: Send;
 
     /// The accepted progress of the execution `facts` claims, read from
@@ -273,7 +274,9 @@ pub trait ClaimRecording: Send + Sync + Sized + 'static {
         frozen: Self::Frozen,
     ) -> impl Future<Output = Option<Self::Position>> + Send;
 
-    /// Record `result` as [`VerificationRecording::record_result`] does.
+    /// Record `result` durably, as [`VerificationRecording::record_result`]
+    /// does, and return whether it was. A protocol whose accepted progress
+    /// already holds the result has nothing to wait for.
     fn deliver(
         &self,
         tenant: DataTenantId,
@@ -530,7 +533,7 @@ pub trait HistoryLease: Send + Sync + 'static {
 /// Incremental progress over the recording `W`, advanced under the lease
 /// `L` from the pointer the claim was taken with.
 pub struct SelectedProgress<W: HistoryRecording, L> {
-    /// Stores the frames and results.
+    /// Stores the frames.
     recording: W,
     /// What is stored beside each frame.
     owner: W::Owner,
@@ -660,7 +663,7 @@ impl<W: HistoryRecording, L: HistoryLease> ClaimRecording for SelectedProgress<W
     type Captured = HistoryAccount;
     type Reservation = W::CheckpointReservation;
     type Frozen = (Chain, Facts);
-    type Result = <W as VerificationRecording>::Result;
+    type Result = ();
 
     /// The state the claim's pointer selects, read on every claim because
     /// revision zero holds the input. The admission it verifies must name the
@@ -742,13 +745,10 @@ impl<W: HistoryRecording, L: HistoryLease> ClaimRecording for SelectedProgress<W
         self.select(&selection).await.then_some(next)
     }
 
-    /// The host's own delivery.
-    fn deliver(
-        &self,
-        tenant: DataTenantId,
-        result: Self::Result,
-    ) -> impl Future<Output = bool> + Send {
-        self.recording.record_result(tenant, result)
+    /// Nothing is left to record: the selected history already holds the
+    /// result durably, and settling it is what publishes it.
+    fn deliver(&self, _tenant: DataTenantId, (): ()) -> impl Future<Output = bool> + Send {
+        std::future::ready(true)
     }
 }
 

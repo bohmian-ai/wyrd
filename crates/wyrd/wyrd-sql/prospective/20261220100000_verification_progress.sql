@@ -11,8 +11,8 @@
 -- instant the execution was admitted at, fixed before its input was staged,
 -- and only chooses the UTC-day bucket of its Bifrost rows; the deadline stays
 -- `created_at` plus the execution timeout. `lifecycle_version` counts the
--- lifecycle changes discovery publishes and `publication_pending` marks a
--- version not yet published.
+-- lifecycle changes discovery publishes, `updated_at` is when the current one
+-- took effect, and `publication_pending` marks a version not yet published.
 ALTER TABLE wyrd.verifier_executions RENAME TO verification_queue;
 
 ALTER TABLE wyrd.verification_queue
@@ -45,6 +45,53 @@ ALTER TABLE wyrd.verification_queue
 CREATE INDEX verification_queue_publication_pending
     ON wyrd.verification_queue (data_tenant_id, execution_id)
     WHERE publication_pending;
+
+-- The one owner of the lifecycle columns. Admission, meaning the row exists
+-- with its input selected, and every later change of status advance
+-- `lifecycle_version`, mark it for publication and stamp `updated_at`, all in
+-- the transaction that makes the change. Progress, renewal, wakes and
+-- replayed completions change none of the three, so whoever publishes a
+-- version, and however often, reads the same row. No statement can choose a
+-- version or move the admission instant. A statement may only clear
+-- `publication_pending`, naming the version Scribe acknowledged.
+CREATE FUNCTION wyrd.advance_verification_lifecycle() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.lifecycle_version := 1;
+        -- A reservation is not admitted until its input is selected.
+        NEW.publication_pending := NEW.accepted_revision IS NOT NULL
+                                   OR NEW.status NOT IN ('pending', 'retrying');
+        RETURN NEW;
+    END IF;
+    IF NEW.admission_at IS DISTINCT FROM OLD.admission_at THEN
+        RAISE EXCEPTION 'admission_at of execution % cannot change', OLD.execution_id
+            USING ERRCODE = 'check_violation',
+                  CONSTRAINT = 'verification_queue_admission_immutable';
+    END IF;
+    IF NEW.lifecycle_version IS DISTINCT FROM OLD.lifecycle_version THEN
+        RAISE EXCEPTION 'lifecycle_version of execution % cannot be assigned', OLD.execution_id
+            USING ERRCODE = 'check_violation',
+                  CONSTRAINT = 'verification_queue_lifecycle_monotonic';
+    END IF;
+    IF NEW.status IS DISTINCT FROM OLD.status
+       OR (OLD.accepted_revision IS NULL AND NEW.accepted_revision IS NOT NULL) THEN
+        NEW.lifecycle_version := OLD.lifecycle_version + 1;
+        NEW.publication_pending := true;
+    ELSE
+        NEW.updated_at := OLD.updated_at;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER verification_queue_advance_lifecycle
+    BEFORE INSERT OR UPDATE ON wyrd.verification_queue
+    FOR EACH ROW
+    EXECUTE FUNCTION wyrd.advance_verification_lifecycle();
 
 -- Both functions keep their signature, privileges, row order and effects;
 -- only the relation they name changes.

@@ -722,24 +722,15 @@ async fn a_selected_decision_is_delivered_exactly_as_it_was_made() {
     let mut cards = registered(scheduled());
     let (recording, queue) = (answering(Vec::new()), MemoryQueue::default());
     let live = recording.clone();
-    live.results.release.forget_permits(Semaphore::MAX_PERMITS);
+    queue.fail_next(usize::MAX);
     let agents = Arc::default();
-    let crashed = Crashed::when(
-        &cards,
-        agents,
-        true,
-        recording,
-        queue,
-        |recording, queue| {
-            assert_eq!(queue.offers(), 0, "the claim settled");
-            !recording.results.offered().is_empty()
-        },
-    )
+    let crashed = Crashed::when(&cards, agents, true, recording, queue, |_, queue| {
+        queue.offers() > 0
+    })
     .await;
     // The value the dead worker held, which no decoder has seen.
-    let [original] = &live.results.offered()[..] else {
-        panic!("one decision");
-    };
+    let offered = live.results.offered();
+    let original = offered.first().expect("a decision");
     let outcome = &original.outcome;
     let step = |id: &str| outcome.steps.iter().find(|step| step.id.as_str() == id);
     let step = |id| step(id).expect("a step");

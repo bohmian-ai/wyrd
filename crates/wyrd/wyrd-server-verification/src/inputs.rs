@@ -40,6 +40,7 @@ use wyrd_spec::verification::{
 use super::drift::ObservationWindow;
 use vala_verify_history::ScheduleSelector;
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
+use wyrd_sql::queries::verifier_executions::ExecutionOrigin;
 
 /// How an execution was created, recorded as its input record's `origin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,18 @@ pub enum InputOrigin {
     Schedule,
     /// A `pull_request` binding's admission of one pinned PR source.
     PullRequest,
+}
+
+impl From<ExecutionOrigin> for InputOrigin {
+    /// The public origin of a queued execution.
+    fn from(origin: ExecutionOrigin) -> Self {
+        match origin {
+            ExecutionOrigin::Manual => Self::Submitted,
+            ExecutionOrigin::Group => Self::Group,
+            ExecutionOrigin::Schedule => Self::Schedule,
+            ExecutionOrigin::PullRequest => Self::PullRequest,
+        }
+    }
 }
 
 impl InputOrigin {

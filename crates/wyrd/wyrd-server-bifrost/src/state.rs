@@ -1040,6 +1040,8 @@ pub struct QueryStreamFaultController {
     /// Armed fault and its paired observer/lifecycle handle under one lock so
     /// concurrent re-arming can never split a fault from its observer.
     armed: Arc<std::sync::Mutex<Option<ArmedQueryStreamFault>>>,
+    /// Truncates every query with no fault armed for it, until lifted.
+    every: Arc<std::sync::Mutex<Option<QueryStreamFault>>>,
     /// Replaces the configured query-history visibility window, whose
     /// one-day granularity no journey can wait out.
     profile_retention: Arc<std::sync::Mutex<Option<Duration>>>,
@@ -1055,6 +1057,15 @@ impl QueryStreamFaultController {
                 stall: None,
                 capture: None,
             });
+        }
+    }
+
+    /// Truncates every query with `fault` until called with `None`, for a
+    /// journey whose background readers would otherwise claim a one-shot
+    /// fault meant for another query.
+    pub fn set_every(&self, fault: Option<QueryStreamFault>) {
+        if let Ok(mut current) = self.every.lock() {
+            *current = fault;
         }
     }
 
@@ -1107,13 +1118,23 @@ impl QueryStreamFaultController {
             .and_then(|current| *current)
     }
 
-    /// Claim and clear the one-shot fault and its paired observer atomically.
+    /// Claim and clear the one-shot fault and its paired observer atomically,
+    /// or return the fault [`Self::set_every`] keeps.
     #[must_use]
     pub fn claim_with_state(&self) -> Option<ArmedQueryStreamFault> {
-        self.armed
+        let armed = self
+            .armed
             .lock()
             .ok()
-            .and_then(|mut current| current.take())
+            .and_then(|mut current| current.take());
+        armed.or_else(|| {
+            let fault = self.every.lock().ok().and_then(|current| *current)?;
+            Some(ArmedQueryStreamFault {
+                fault,
+                stall: None,
+                capture: None,
+            })
+        })
     }
 
     /// Claim and clear the one-shot fault atomically.

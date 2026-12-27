@@ -94,6 +94,7 @@ use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_github::extraction::PullRequestSource;
 use wyrd_server_outbox::{GatewayCallContext, ResultPayload, ScribeOutbox, ScribeWrite};
 
+mod publication;
 mod selected;
 
 use selected::SelectedClaim;
@@ -309,15 +310,7 @@ impl ClaimHost for HostedClaim<'_> {
             tracing::warn!(execution_id = %run.lease.execution_id, %error, "verification result encoding failed");
         })
         .ok()?;
-        let completion = Completion {
-            lease: run.lease,
-            result_id: payload.result_id(),
-            verdict: payload.verdict(),
-            summary: engines::summary(outcome),
-            drift: engines::drift_counts(outcome),
-            pr_source_extracted: engines::pr_source_extracted(outcome),
-        };
-        Some((completion, (payload, attribution)))
+        Some((completion(run, selected), (payload, attribution)))
     }
 }
 
@@ -449,6 +442,19 @@ impl LateRelease<'_> {
             .settle(self.tenant, self.run, &ClaimSettlement::Release)
             .instrument(tracing::info_span!("verification.settle"))
             .await
+    }
+}
+
+/// The completion that settles claimed `run` with `selected`.
+fn completion(run: &ClaimedExecution, selected: &TerminalSelection) -> Completion {
+    let outcome = &selected.outcome;
+    Completion {
+        lease: run.lease,
+        result_id: selected.result_id,
+        verdict: outcome.verdict,
+        summary: engines::summary(outcome),
+        drift: engines::drift_counts(outcome),
+        pr_source_extracted: engines::pr_source_extracted(outcome),
     }
 }
 
@@ -633,12 +639,21 @@ impl VerifierRunner {
 
     /// Renew the lease of every in-flight execution until `stop` is
     /// cancelled; the engine cancels it once [`Self::run_claims`] returned.
+    /// A queue that selects progress also has its lifecycle versions
+    /// published until then, those of draining claims included.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime with time enabled, or when the
     /// held-lease lock is poisoned.
     pub(crate) async fn run_renewals(&self, stop: CancellationToken) {
-        self.renewal.run(stop).await;
+        if self.postgres.selects_progress() {
+            tokio::join!(
+                self.renewal.run(stop.clone()),
+                self.run_publication(stop.clone())
+            );
+        } else {
+            self.renewal.run(stop).await;
+        }
     }
 
     /// Resolve the claimed execution's target inside the claim transaction,
@@ -1078,7 +1093,9 @@ impl VerifierRunner {
     /// Once it commits, the status it recorded is staged on the Scribe outbox
     /// as the execution's status row, stamped with the instant this
     /// settlement began; a stale lease and a failed transaction stage
-    /// nothing. Staging never waits, and a lost row fails nothing.
+    /// nothing. Staging never waits, and a lost row fails nothing. A row that
+    /// selects its progress stages nothing: its queue marked the change for
+    /// [`Self::run_publication`].
     ///
     /// # Errors
     /// Returns [`CommitError`] when the transaction or the batch holding the
@@ -1094,7 +1111,9 @@ impl VerifierRunner {
     ) -> Result<Settled, CommitError> {
         let occurred_at = Utc::now();
         let (settled, status) = self.apply(tenant, run, settlement).await?;
-        if let Some(status) = status {
+        if let Some(status) = status
+            && run.progress.is_none()
+        {
             self.outbox.stage(
                 tenant,
                 ScribeWrite::status(
@@ -1420,9 +1439,13 @@ impl LeasedWork for VerifierRunner {
 impl VerifierRunner {
     /// Stage committed `claim`'s `running` status row, stamped with the
     /// instant its claim statement ran, so a cancellation committed after
-    /// the claim but before this call still records after it.
+    /// the claim but before this call still records after it. As
+    /// [`Self::settle`], a row that selects its progress stages nothing.
     fn running(&self, tenant: DataTenantId, claim: &AttemptClaim) {
         let run = &claim.run;
+        if run.progress.is_some() {
+            return;
+        }
         self.outbox.stage(
             tenant,
             ScribeWrite::status(

@@ -333,6 +333,18 @@ impl<T: Clone> MemoryWrites<T> {
         self.accepted.lock().expect("accepted writes").clone()
     }
 
+    /// Keep `value`, which its writer does not wait for.
+    ///
+    /// # Panics
+    /// Panics when the storage is poisoned.
+    pub(crate) fn note(&self, value: T) {
+        self.offered
+            .lock()
+            .expect("offered writes")
+            .push(value.clone());
+        self.accepted.lock().expect("accepted writes").push(value);
+    }
+
     /// Store `value` once the test releases it, and return whether it was
     /// accepted.
     ///

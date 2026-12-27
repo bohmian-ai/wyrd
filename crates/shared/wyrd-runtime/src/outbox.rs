@@ -552,6 +552,10 @@ impl<S: OutboxSink> Outbox<S> {
     /// takes capacity freed for it. A caller that leaves the queue, admitted,
     /// timed out, or cancelled, wakes the next head.
     ///
+    /// A caller asking for no slots takes no capacity, so it never waits. One
+    /// that already holds a slot would otherwise queue behind a head waiting
+    /// for that very slot.
+    ///
     /// # Errors
     ///
     /// Returns the latest [`OutboxFull`] the queue's head was refused with,
@@ -561,6 +565,12 @@ impl<S: OutboxSink> Outbox<S> {
         slots: usize,
         deadline: Instant,
     ) -> Result<Reservation<S>, OutboxFull> {
+        if slots == 0 {
+            return Ok(Reservation {
+                outbox: Arc::clone(self),
+                slots: AtomicUsize::new(0),
+            });
+        }
         let ticket = {
             let mut waiters = self.waiters();
             if waiters.queue.is_empty() {
@@ -2308,7 +2318,8 @@ mod tests {
 
     /// Capacity freed for the head of the queue is never taken by a later
     /// caller, even one asking for less, and a waiter that times out leaves
-    /// the queue so the next one is admitted.
+    /// the queue so the next one is admitted. A caller asking for nothing
+    /// passes the queue.
     #[tokio::test(flavor = "current_thread")]
     async fn a_later_caller_never_takes_capacity_freed_for_the_head() {
         let outbox = Outbox::new(MemorySink::default(), 4, items(4));
@@ -2328,6 +2339,10 @@ mod tests {
             .await
             .expect_err("a later caller does not take the head's freed slot");
         assert!(!head.is_finished(), "the head still needs a second slot");
+        outbox
+            .reserve_until(0, Instant::now())
+            .await
+            .expect("no slots need no turn");
 
         let later = {
             let outbox = Arc::clone(&outbox);

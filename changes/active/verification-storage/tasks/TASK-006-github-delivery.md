@@ -15,6 +15,23 @@ under the [consumer design](../design/notes.md#activation-and-acceptance).
 Use [focused checks](TASK-001-hosted-restart.md#delivery-order-and-shared-evidence)
 at recorded and deliver. Keep the complete signoff journey in 008.
 
+## Local verification for GitHub delivery
+
+Exercise `github_delivery` identity and eligibility in library tests.
+Use the smallest recording and delivery fixture that can observe a
+missing outcome, retained report, denied send and unchanged pointer.
+Restart the delivery owner only. Reuse 002's reservation proof and 004's
+authorization proof. Leave PR creation, webhook redelivery, complete
+approval and signoff journeys to 008.
+
+For local handoff, stop when the changed assertions and acceptance
+entries have focused evidence and required checks pass. Use exact test
+filters, combining related cases once. No `all()`, unfiltered journey
+targets or family sweeps for routine task proof. If a mandatory gate or
+a specific uncovered regression requires more, name it and use the
+narrowest covering check. Reuse valid results on repair and review.
+Keep cross-surface integration in 008.
+
 ## Acceptance
 
 1. **REQ-001, REQ-009, REQ-014–015.** Withhold one outcome, observe pending,

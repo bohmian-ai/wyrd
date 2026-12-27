@@ -7,21 +7,21 @@ use tracing::Instrument as _;
 use wyrd_dev_fixtures::pg::PgFixture;
 use wyrd_dev_fixtures::statements::StatementCapture;
 use wyrd_spec::auth::Attribution;
-use wyrd_spec::ids::{CardUid, ExecutionId, RepositoryId};
-use wyrd_spec::verification::VerificationError;
+use wyrd_spec::ids::{CardUid, ExecutionId, RepositoryId, VerificationResultId};
+use wyrd_spec::verification::{VerificationError, VerificationVerdict};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::provision_system_principal;
 use wyrd_sql::queries::verification::record_machine_authentication;
 use wyrd_sql::queries::verification_target::VerificationTargets;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, EnqueueOutcome, ProgressPointer, PullRequestEnd, PullRequestTarget,
-    ScheduleOutcome, ScheduleSkip, VerifierExecutionQueue,
+    AcknowledgedInput, Completion, EnqueueOutcome, ProgressPointer, PullRequestEnd,
+    PullRequestTarget, ScheduleOutcome, ScheduleSkip, Settlement, VerifierExecutionQueue,
 };
 
 use super::pg_verifier_executions::{
-    SCHEDULE_CLAIM_DELAY, actor, bind, cursor, custom_drift, database_now, declare_service, pins,
-    pr_key, pr_targets, psi_drift, register_verifier, repository_with_bindings, retired,
-    scheduled_candidate, set_cursor,
+    DRIFT_COUNTS, SCHEDULE_CLAIM_DELAY, actor, bind, cursor, custom_drift, database_now,
+    declare_service, pins, pr_key, pr_targets, psi_drift, register_verifier,
+    repository_with_bindings, retired, scheduled_candidate, set_cursor,
 };
 
 /// An acknowledged input whose digest is `n` repeated, admitted long before
@@ -170,6 +170,86 @@ async fn a_scheduled_occurrence_selects_its_input_once() {
         );
         let after = cursor(&mut conn, binding).await;
         assert_eq!(after, if moved { next } else { Some(at) });
+    }
+}
+
+/// Settling again after a lost reply is one disposition, whether the first
+/// settlement was batched or alone and whichever way it is repeated: the
+/// dispatches keep their identities and the lifecycle its version.
+///
+/// # Panics
+/// Panics when a repeat is refused, dispatches again, or is a new version.
+#[tokio::test]
+async fn a_repeated_completion_keeps_its_dispatches_and_version() {
+    let fixture = PgFixture::start_selecting_progress()
+        .await
+        .expect("fixture starts");
+    let actor = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    provision_system_principal(&mut conn, Attribution::unresolved())
+        .await
+        .expect("the SYSTEM principal provisions");
+    let (owner, principal) = declare_service(&mut conn, &actor, "svc").await;
+    let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
+    let reactions = vec!["sha256:pager", "sha256:operator"];
+    let binding = bind(&mut conn, &owner, &verifier, reactions).await;
+    record_machine_authentication(&mut conn, principal, &owner)
+        .await
+        .expect("the owner activates");
+    let due = database_now(&mut conn).await - SCHEDULE_CLAIM_DELAY;
+    for n in [1, 2] {
+        let at = due - Duration::seconds(i64::from(n));
+        set_cursor(&mut conn, binding, Some(at)).await;
+        let mut candidate = scheduled_candidate(&queue, &mut conn, principal).await;
+        candidate.input = Some(input(n));
+        let outcome = queue
+            .accept_scheduled(&mut conn, &candidate)
+            .await
+            .expect("admission answers")
+            .outcome;
+        assert_eq!(outcome, EnqueueOutcome::Enqueued(candidate.execution_id));
+    }
+    let claimed = queue
+        .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
+        .await
+        .expect("claim runs");
+    assert_eq!(claimed.len(), 2);
+
+    for (claimed, batched) in claimed.iter().zip([false, true]) {
+        let completion = Completion {
+            lease: claimed.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Failed,
+            summary: "drift detected".into(),
+            drift: Some(DRIFT_COUNTS),
+            pr_source_extracted: false,
+        };
+        let mut seen: Vec<(Vec<uuid::Uuid>, i64)> = Vec::new();
+        for batched in [batched, false, true] {
+            let settled = if batched {
+                let batch = std::slice::from_ref(&completion);
+                let settled = queue.complete_many(&mut conn, batch).await;
+                settled.expect("the batch answers")[0]
+            } else {
+                let settled = queue.complete(&mut conn, &completion).await;
+                settled.expect("the completion answers")
+            };
+            assert_eq!(settled, Settlement::Applied);
+            let row = sqlx::query_as(
+                "SELECT ARRAY(SELECT dispatch_id FROM wyrd.operator_dispatches d
+                               WHERE d.execution_id = q.execution_id ORDER BY dispatch_id),
+                        lifecycle_version
+                   FROM wyrd.verification_queue q WHERE execution_id = $1",
+            )
+            .bind(claimed.lease.execution_id.as_uuid())
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("the disposition reads");
+            seen.push(row);
+        }
+        assert_eq!(seen[0].0.len(), 2, "each reaction dispatches: {seen:?}");
+        assert!(seen.iter().all(|row| *row == seen[0]), "{seen:?}");
     }
 }
 

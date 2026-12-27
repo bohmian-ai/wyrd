@@ -90,8 +90,8 @@ use bifrost_oracle::tables::traces::project_resource_spans;
 use bifrost_oracle::tables::{
     ApprovalsTable, AuditLogTable, DeliveriesTable, DestinationTestsTable, DomainTable,
     EvidenceTable, ExecutionEventsTable, ExecutionHistoryTable, ExecutionInputsTable,
-    ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable, ResultsTable,
-    RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
+    ExecutionOutputsTable, ExecutionsTable, PullRequestReviewsTable, QueryProfilesTable,
+    ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -383,7 +383,8 @@ pub enum ScribeWrite {
     /// ([`ScribeTable::Evidence`]), a decision of an approval occurrence
     /// ([`ScribeTable::Approvals`]), a GitHub delivery outcome
     /// ([`ScribeTable::ExecutionEvents`]), one frame of an execution's history
-    /// ([`ScribeTable::ExecutionHistory`]), one execution admitted for a pull
+    /// ([`ScribeTable::ExecutionHistory`]), one version of an execution's
+    /// lifecycle ([`ScribeTable::Executions`]), one execution admitted for a pull
     /// request review generation ([`ScribeTable::PullRequestReviews`]), one
     /// notification test send ([`ScribeTable::DestinationTests`]), or one
     /// settled delivery attempt ([`ScribeTable::Deliveries`]).
@@ -918,6 +919,9 @@ pub enum ScribeTable {
     /// `bifrost.verification.execution_history`, one row per frame of an
     /// execution's private history. No ordinary store creates it.
     ExecutionHistory,
+    /// `bifrost.verification.executions`, one row per published lifecycle
+    /// version of an execution. No ordinary store creates it.
+    Executions,
     /// `bifrost.verification.evidence`, one row per subscriber acceptance of
     /// published deferred evidence.
     Evidence,
@@ -955,7 +959,7 @@ pub enum ScribeTable {
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -966,6 +970,7 @@ impl ScribeTable {
         Self::Objects,
         Self::ExecutionEvents,
         Self::ExecutionHistory,
+        Self::Executions,
         Self::Evidence,
         Self::Approvals,
         Self::Deliveries,
@@ -996,6 +1001,7 @@ impl ScribeTable {
             Self::Objects => "bifrost.storage.objects",
             Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::ExecutionHistory => "bifrost.verification.execution_history",
+            Self::Executions => "bifrost.verification.executions",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
             Self::Deliveries => "bifrost.verification.deliveries",
@@ -1046,6 +1052,9 @@ impl ScribeTable {
             }
             Self::ExecutionHistory => {
                 TableRef::new(BifrostNamespace::Verification, ExecutionHistoryTable::NAME)
+            }
+            Self::Executions => {
+                TableRef::new(BifrostNamespace::Verification, ExecutionsTable::NAME)
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
@@ -1781,13 +1790,29 @@ impl ScribeSink {
         scribe: Arc<dyn Scribe>,
         groups: Option<WyrdPostgres>,
     ) -> Arc<ScribeOutbox> {
+        Self::bounded_local_outbox(scribe, groups, Self::DEFAULT_LIMITS)
+    }
+
+    /// Starts an outbox like [`Self::local_outbox`] admitting at most
+    /// `limits` writes and bytes.
+    ///
+    /// # Panics
+    /// Panics when called outside a Tokio runtime, because the writer task is
+    /// spawned immediately.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn bounded_local_outbox(
+        scribe: Arc<dyn Scribe>,
+        groups: Option<WyrdPostgres>,
+        limits: OutboxLimits,
+    ) -> Arc<ScribeOutbox> {
         Self::bounded_outbox(
             Some(ScribeRoute::Local(
                 scribe,
                 groups.clone().map(CardRegistry::new),
             )),
             bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
-            Self::DEFAULT_LIMITS,
+            limits,
             groups,
             None,
         )

@@ -285,7 +285,7 @@ impl OperatorDispatchQueue {
         &self,
         conn: &mut TenantConn<'_>,
     ) -> Result<Vec<ExhaustedDispatch>, SqlxError> {
-        let rows: Vec<ExhaustedRow> = sqlx::query_as(EXHAUST_SQL)
+        let rows: Vec<ExhaustedRow> = sqlx::query_as(conn.queue_sql(EXHAUST_SQL))
             .bind(self.max_attempts)
             .bind(millis(self.deadline))
             .fetch_all(&mut **conn.transaction())
@@ -322,7 +322,7 @@ impl OperatorDispatchQueue {
         conn: &mut TenantConn<'_>,
     ) -> Result<Option<ClaimedDispatch>, SqlxError> {
         let token = Uuid::now_v7();
-        let row: Option<ClaimRow> = sqlx::query_as(CLAIM_SQL)
+        let row: Option<ClaimRow> = sqlx::query_as(conn.queue_sql(CLAIM_SQL))
             .bind(token)
             .bind(millis(self.lease))
             .bind(self.max_attempts)

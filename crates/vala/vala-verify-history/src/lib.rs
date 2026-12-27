@@ -5,6 +5,7 @@
 //! each later revision holds only the [`Fact`]s recorded since, and
 //! [`HistoryReader`] folds exactly the revisions a selected [`Pointer`]
 //! reaches. Recovery and inspection read either through this crate.
+//! [`Lifecycle`] is the summary of either that is published for discovery.
 //!
 //! ## Checkpoints
 //!
@@ -22,6 +23,7 @@ mod chain;
 mod extent;
 mod fact;
 mod footprint;
+mod lifecycle;
 mod reader;
 
 pub use chain::{
@@ -31,7 +33,10 @@ pub use chain::{
 pub use extent::Extent;
 pub use fact::{Admission, Fact, Facts, ScheduleSelector, Source};
 pub use footprint::Footprint;
-pub use reader::{History, HistoryError, HistoryReader};
+pub use lifecycle::{
+    Committed, Disposition, End, Lifecycle, LifecycleError, Terminal, Won, latest,
+};
+pub use reader::{EndReader, History, HistoryError, HistoryReader};
 
 /// The complete value a checkpoint of `state` stores.
 ///

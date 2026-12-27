@@ -119,12 +119,14 @@ pub async fn revoke_principal(
     let occurred_at = chrono::Utc::now();
     conn.commit().await.map_err(internal_error)?;
     let cancelled = outcome.map_err(WyrdErrorResponse::from)?;
-    stage_cancelled(
-        state.bifrost.scribe_outbox(),
-        tenant,
-        cancelled,
-        occurred_at,
-    );
+    if !state.postgres.wyrd().selects_progress() {
+        stage_cancelled(
+            state.bifrost.scribe_outbox(),
+            tenant,
+            cancelled,
+            occurred_at,
+        );
+    }
     Ok(())
 }
 

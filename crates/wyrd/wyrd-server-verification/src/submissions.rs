@@ -40,6 +40,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use std::sync::Mutex;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -285,6 +287,9 @@ pub struct SubmissionSink {
     /// Test-only hold of the next committed batch before anyone is answered.
     #[cfg(any(test, feature = "test-support"))]
     answers: Mutex<Option<Hold>>,
+    /// Test-only loss of the reply of the next committed candidate batch.
+    #[cfg(any(test, feature = "test-support"))]
+    lose_reply: AtomicBool,
 }
 
 impl SubmissionSink {
@@ -305,6 +310,8 @@ impl SubmissionSink {
                 scribe,
                 #[cfg(any(test, feature = "test-support"))]
                 answers: Mutex::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                lose_reply: AtomicBool::default(),
             },
             SUBMISSION_WRITER_CONNECTIONS,
             OutboxLimits {
@@ -326,6 +333,21 @@ impl SubmissionSink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold.clone());
         hold
+    }
+
+    /// Report the next batch holding a scheduled or group candidate as failed
+    /// once its transaction committed, as a lost commit reply does, so the
+    /// outbox offers it again.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lose_next_candidate_reply(&self) {
+        self.lose_reply.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::lose_next_candidate_reply`] is still armed.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn loses_candidate_reply(&self) -> bool {
+        self.lose_reply.load(Ordering::SeqCst)
     }
 
     /// Wait at a [`Hold`] armed by [`Self::hold_next_answers`], disarming it.
@@ -521,6 +543,11 @@ impl OutboxSink for SubmissionSink {
         conn.commit().await?;
         #[cfg(any(test, feature = "test-support"))]
         self.wait_answers().await;
+        #[cfg(any(test, feature = "test-support"))]
+        if !candidates.is_empty() && self.lose_reply.swap(false, Ordering::SeqCst) {
+            let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+            return Err(SqlError::Query(lost.into()));
+        }
         if !self.postgres.selects_progress() {
             stage_cancelled(&self.scribe, tenant, cancelled, occurred_at);
         }

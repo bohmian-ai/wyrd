@@ -664,6 +664,7 @@ impl Site {
         let owner = FrameOwner {
             parent: self.service.clone(),
             attribution: Attribution::new(principal, principal),
+            activity: None,
         };
         StoredHistory::store(self.server.state().bifrost.scribe_outbox(), &owner, frames).await;
     }

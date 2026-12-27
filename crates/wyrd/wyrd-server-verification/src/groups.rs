@@ -22,8 +22,12 @@
 //! re-read enqueue nothing, whatever its cutoff. Every row time is Bifrost's
 //! managed `wyrd_ingested_at`, stamped from PostgreSQL. Every read runs as
 //! the tenant's internal read principal ([`SystemReadAuthority`]), granted
-//! only the three verification tables and serving the binding owner, so no
+//! only the verification tables it reads and serving the binding owner, so no
 //! owner grant can block it; the owner filter stays in the statement.
+//!
+//! Where the queue selects progress the same rows come from the published
+//! lifecycle and the stored history instead ([`history`]), and the selection
+//! is the group execution's admitted input.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,32 +42,39 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use wyrd_runtime::principal::PrincipalId;
+use wyrd_spec::DataTenantId;
 use wyrd_spec::card::verifier::{OrderBy, PathSegment, SourceText};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{ExecutionId, IdError, SlotName, VerificationResultId};
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryTerminalOutcome};
 use wyrd_spec::verification::GroupEndSettings;
 use wyrd_spec::verification::execution::InputDeclaration;
-use wyrd_sql::TenantConn;
 use wyrd_sql::queries::verifier_executions::{
     DueGroup, ExecutionAuthority, GroupSelection, GroupedAdmission, PinnedGroup, Prepared,
     VerifierExecutionQueue,
 };
+use wyrd_sql::{SqlError, TenantConn};
 
+use self::history::Evidence;
+use super::cache::{Db, Target};
 use super::drift::ObservationWindow;
+use super::history::{HISTORY_TABLE, Window};
 use super::inputs::{GroupSelector, InputResolver, SelectionRange, SlotSelection, SourceRef};
+use super::published::EXECUTIONS_TABLE;
 use super::results::{InputRecord, ResultPayloadBuilder, ResultRun};
 use crate::domain_state::VerificationState;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_server_outbox::ResultRow;
 
+mod history;
+
 /// Why one pending group was not handed off.
 #[derive(Debug, thiserror::Error)]
 pub enum GroupPollError {
     /// A Postgres statement failed; the caller's transaction is unusable.
     #[error(transparent)]
-    Sql(#[from] sqlx::Error),
+    Sql(#[from] SqlError),
     /// The internal read authority could not be built, or a Bifrost read
     /// failed, was refused, was degraded, or returned malformed rows; the
     /// caller rolls back so the group stays pending.
@@ -82,6 +93,18 @@ impl From<WyrdError> for GroupPollError {
     fn from(error: WyrdError) -> Self {
         Self::Read(format!("{}: {error}", error.code()))
     }
+}
+
+/// A new group execution's selection, which only the scheduler can stage.
+pub struct GroupInput(pub(crate) Selection);
+
+/// What a [`GroupInput`] is staged as.
+pub(crate) enum Selection {
+    /// Its input record.
+    Recorded(ResultRow),
+    /// What its history is admitted with, and the exact Verifier and subject
+    /// it runs, where the queue selects progress.
+    Selected(GroupSelector, Arc<Target>),
 }
 
 /// Owner of the Bifrost read that selects one pending group's sources.
@@ -115,7 +138,7 @@ impl GroupPoller {
     /// inputs alone. An unchanged snapshot answers with its existing
     /// execution; a new one is a candidate that keeps `authority` for its
     /// work, consumes `due`'s pending generation when admitted, and comes
-    /// with its selector input record for the caller to stage. A read
+    /// with its selection for the caller to stage. A read
     /// showing a result without its execution's input or output selects
     /// nothing.
     ///
@@ -149,67 +172,16 @@ impl GroupPoller {
         due: &DueGroup,
         authority: &ExecutionAuthority,
         system: PrincipalId,
-    ) -> Result<Prepared<(GroupedAdmission, ResultRow)>, GroupPollError> {
-        let tables = ["execution_inputs", "results", "execution_outputs"]
-            .map(|name| TableRef::new(BifrostNamespace::Verification, name));
-        let read = SystemReadAuthority::resolve(
-            &self.state.bifrost,
-            &self.state.postgres,
-            conn.data_tenant_id(),
-            Some(system),
-            &tables,
-        )
-        .await
-        .map_err(|error| GroupPollError::Read(error.to_string()))?
-        .serving(authority.authority());
-        let deadline_ms = i64::try_from(self.query_timeout.as_millis()).unwrap_or(i64::MAX);
-        let reader = Reader {
-            query: AuthorizedQueryRunner::new(
-                Arc::clone(&self.state.bifrost),
-                read.into_context(),
-                CancellationToken::new(),
-            ),
-            deadline_ms,
-        };
+    ) -> Result<Prepared<(GroupedAdmission, GroupInput)>, GroupPollError> {
         let sources = Sources::new(&due.settings, &due.owner_card_uid.to_string())?;
-        let group = format!(
-            "group_id = {} AND wyrd_ingested_at < {}",
-            ObservationWindow::text(due.group_id.as_str()),
-            ObservationWindow::instant(due.due_at),
-        );
-        let started = Instant::now();
-        let batches = match reader.run(&sources.read(&group, true)).await {
-            Err(GroupPollError::Read(error)) if error.contains(TABLE_NOT_FOUND) => {
-                match reader.run(&sources.read(&group, false)).await {
-                    Err(GroupPollError::Read(error)) if error.contains(TABLE_NOT_FOUND) => {
-                        Ok(Vec::new())
-                    }
-                    batches => batches,
-                }
-            }
-            batches => batches,
+        let selected = self.state.postgres.wyrd().selects_progress();
+        let selector = if selected {
+            self.select_published(conn, due, &sources, authority, system)
+                .await?
+        } else {
+            self.select_recorded(conn, due, &sources, authority, system)
+                .await?
         };
-        metrics::histogram!(
-            wyrd_server_foundation::metrics::VERIFICATION_GROUP_SNAPSHOT_SECONDS,
-            "outcome" => if batches.is_ok() { "ok" } else { "error" }
-        )
-        .record(started.elapsed().as_secs_f64());
-        let batches = batches?;
-        let span = tracing::Span::current();
-        span.record(
-            "rows",
-            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        );
-        let visible = sources.decode(&batches)?;
-        let missing = visible.incomplete();
-        if !missing.is_empty() {
-            return Err(GroupPollError::Incomplete(missing));
-        }
-        span.record("sources", visible.inputs.len());
-        metrics::histogram!(wyrd_server_foundation::metrics::VERIFICATION_GROUP_SNAPSHOT_SOURCES)
-            .record(u32::try_from(visible.inputs.len()).map_or(f64::from(u32::MAX), f64::from));
-        let resolver = InputResolver::new(&reader.query, Some(deadline_ms));
-        let selector = visible.select(&sources, due, &resolver).await?;
         let pinned = PinnedGroup::new(
             due.binding_id,
             due.group_id.clone(),
@@ -232,26 +204,196 @@ impl GroupPoller {
                     )
                 })
                 .collect(),
-        )?;
-        Ok(
-            match queue
-                .prepare_group(
-                    conn,
-                    due.binding_id,
-                    &pinned,
-                    authority,
-                    Some(due.generation),
-                )
+        )
+        .map_err(SqlError::from)?;
+        let admission = match queue
+            .prepare_group(
+                conn,
+                due.binding_id,
+                &pinned,
+                authority,
+                Some(due.generation),
+            )
+            .await
+            .map_err(SqlError::from)?
+        {
+            Prepared::Candidate(admission) => admission,
+            Prepared::Existing(execution_id) => return Ok(Prepared::Existing(execution_id)),
+            Prepared::Refused(refusal) => return Ok(Prepared::Refused(refusal)),
+        };
+        let input = if selected {
+            let tenant = conn.data_tenant_id();
+            let cards = self.state.verification.verifier_cards();
+            let db = Db::Conn(conn.transaction());
+            match cards
+                .resolve(db, tenant, &due.verifier_card_uid, &due.card_uid)
                 .await?
             {
-                Prepared::Candidate(admission) => {
-                    let row = Self::record(due, admission.execution_id, &selector)?;
-                    Prepared::Candidate((admission, row))
-                }
-                Prepared::Existing(execution_id) => Prepared::Existing(execution_id),
-                Prepared::Refused(refusal) => Prepared::Refused(refusal),
-            },
+                Ok(target) => Selection::Selected(selector, target),
+                Err(refusal) => return Ok(Prepared::Refused(refusal)),
+            }
+        } else {
+            Selection::Recorded(Self::record(due, admission.execution_id, &selector)?)
+        };
+        Ok(Prepared::Candidate((admission, GroupInput(input))))
+    }
+
+    /// The reader of `tables` as the tenant's `system` principal, serving
+    /// `authority`.
+    ///
+    /// # Errors
+    /// Returns [`GroupPollError::Read`] when its authority cannot be built.
+    async fn reader(
+        &self,
+        tenant: DataTenantId,
+        authority: &ExecutionAuthority,
+        system: PrincipalId,
+        tables: &[&str],
+    ) -> Result<Reader, GroupPollError> {
+        let tables: Vec<_> = tables
+            .iter()
+            .map(|name| TableRef::new(BifrostNamespace::Verification, *name))
+            .collect();
+        let read = SystemReadAuthority::resolve(
+            &self.state.bifrost,
+            &self.state.postgres,
+            tenant,
+            Some(system),
+            &tables,
         )
+        .await
+        .map_err(|error| GroupPollError::Read(error.to_string()))?
+        .serving(authority.authority());
+        Ok(Reader {
+            query: AuthorizedQueryRunner::new(
+                Arc::clone(&self.state.bifrost),
+                read.into_context(),
+                CancellationToken::new(),
+            ),
+            deadline_ms: i64::try_from(self.query_timeout.as_millis()).unwrap_or(i64::MAX),
+        })
+    }
+
+    /// Select `due`'s snapshot of `sources` from the recorded inputs, results
+    /// and outputs.
+    ///
+    /// # Errors
+    /// As [`Self::poll`], but for its statements in Postgres.
+    async fn select_recorded(
+        &self,
+        conn: &TenantConn<'_>,
+        due: &DueGroup,
+        sources: &Sources,
+        authority: &ExecutionAuthority,
+        system: PrincipalId,
+    ) -> Result<GroupSelector, GroupPollError> {
+        let tables = ["execution_inputs", "results", "execution_outputs"];
+        let reader = self
+            .reader(conn.data_tenant_id(), authority, system, &tables)
+            .await?;
+        let group = format!(
+            "group_id = {} AND wyrd_ingested_at < {}",
+            ObservationWindow::text(due.group_id.as_str()),
+            ObservationWindow::instant(due.due_at),
+        );
+        let started = Instant::now();
+        let batches = match reader.run(&sources.read(&group, true)).await {
+            Err(GroupPollError::Read(error)) if error.contains(TABLE_NOT_FOUND) => {
+                match reader.run(&sources.read(&group, false)).await {
+                    Err(GroupPollError::Read(error)) if error.contains(TABLE_NOT_FOUND) => {
+                        Ok(Vec::new())
+                    }
+                    batches => batches,
+                }
+            }
+            batches => batches,
+        };
+        let batches = timed(started, batches)?;
+        let visible = sources.decode(&batches)?;
+        visible.observe(batches.iter().map(RecordBatch::num_rows).sum())?;
+        let mut lists = visible.lists(sources);
+        if let Some(order) = &sources.order {
+            let resolver = InputResolver::new(&reader.query, Some(reader.deadline_ms));
+            let list = &mut lists[order.tuple];
+            let keys = order.resolve(list, &resolver).await?;
+            order.sort(list, keys);
+        }
+        Ok(visible.selector(sources, due, &lists))
+    }
+
+    /// Select `due`'s snapshot of `sources` from their published lifecycle
+    /// and stored history, in one Bifrost statement and none in Postgres.
+    ///
+    /// # Errors
+    /// As [`Self::poll`], but for its statements in Postgres.
+    #[tracing::instrument(name = "verification.group.select", skip_all)]
+    async fn select_published(
+        &self,
+        conn: &TenantConn<'_>,
+        due: &DueGroup,
+        sources: &Sources,
+        authority: &ExecutionAuthority,
+        system: PrincipalId,
+    ) -> Result<GroupSelector, GroupPollError> {
+        let tenant = conn.data_tenant_id();
+        let tables = [EXECUTIONS_TABLE, HISTORY_TABLE];
+        let reader = self.reader(tenant, authority, system, &tables).await?;
+        let ledger = self.state.resources.memory();
+        // Declared before the read, so its buffers are gone first.
+        let mut window = Window::open(ledger).map_err(malformed)?;
+        let mut evidence = Evidence::new(tenant, sources, due, ledger);
+        let started = Instant::now();
+        let read = reader
+            .query
+            .run_paced(
+                reader.request(&history::statement(sources, due)),
+                |encoded| Ok(window.admit(encoded)?),
+                |batch| {
+                    let taken = evidence.take(&batch);
+                    std::future::ready(
+                        taken.map_err(|error| WyrdError::internal(error.to_string())),
+                    )
+                },
+            )
+            .await;
+        let read = match read {
+            Ok(outcome) => succeeded(outcome.terminal.outcome),
+            // A tenant that never recorded an execution has no source.
+            Err(error) if error.code() == TABLE_NOT_FOUND => Ok(()),
+            Err(error) => Err(error.into()),
+        };
+        timed(started, read)?;
+        let rows = evidence.rows;
+        let (visible, mut keys) = evidence.finish()?;
+        visible.observe(rows)?;
+        let mut lists = visible.lists(sources);
+        if let Some(order) = &sources.order {
+            let list = &mut lists[order.tuple];
+            let keys = list.iter().map(|(id, _)| keys.remove(id)).collect();
+            order.sort(list, keys);
+        }
+        Ok(visible.selector(sources, due, &lists))
+    }
+
+    /// The plan of the statement [`Self::poll`] selects `due`'s sources from
+    /// published lifecycles with, run to its end so each scan reports the
+    /// files it opened.
+    ///
+    /// # Errors
+    /// As [`Self::poll`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn plan_for_test(
+        &self,
+        tenant: DataTenantId,
+        due: &DueGroup,
+        authority: &ExecutionAuthority,
+        system: PrincipalId,
+    ) -> Result<String, GroupPollError> {
+        let sources = Sources::new(&due.settings, &due.owner_card_uid.to_string())?;
+        let tables = [EXECUTIONS_TABLE, HISTORY_TABLE];
+        let reader = self.reader(tenant, authority, system, &tables).await?;
+        let statement = reader.request(&history::statement(&sources, due));
+        Ok(crate::history::explain(&reader.query, statement).await?)
     }
 
     /// The `origin = group` input record of new execution `execution_id`,
@@ -308,29 +450,51 @@ impl Reader {
         let mut batches = Vec::new();
         let outcome = self
             .query
-            .run_with(
-                BifrostQueryRequest {
-                    params: Vec::new(),
-                    sql: sql.to_owned(),
-                    deadline_ms: Some(self.deadline_ms),
-                    profile: false,
-                    row_limit: None,
-                },
-                |batch| {
-                    batches.push(batch);
-                    Ok(())
-                },
-            )
+            .run_with(self.request(sql), |batch| {
+                batches.push(batch);
+                Ok(())
+            })
             .await
             .map_err(GroupPollError::from)?;
-        if outcome.terminal.outcome != QueryTerminalOutcome::Success {
-            return Err(GroupPollError::Read(format!(
-                "terminal {:?}",
-                outcome.terminal.outcome
-            )));
-        }
+        succeeded(outcome.terminal.outcome)?;
         Ok(batches)
     }
+
+    /// The request of `sql` under this reader's deadline.
+    fn request(&self, sql: &str) -> BifrostQueryRequest {
+        BifrostQueryRequest {
+            params: Vec::new(),
+            sql: sql.to_owned(),
+            deadline_ms: Some(self.deadline_ms),
+            profile: false,
+            row_limit: None,
+        }
+    }
+}
+
+/// Accept only a statement that ended in full success.
+///
+/// # Errors
+/// Returns [`GroupPollError::Read`] for a degraded `terminal`, since a
+/// snapshot missing a live source is not the visible evidence.
+fn succeeded(terminal: QueryTerminalOutcome) -> Result<(), GroupPollError> {
+    if terminal == QueryTerminalOutcome::Success {
+        return Ok(());
+    }
+    Err(GroupPollError::Read(format!("terminal {terminal:?}")))
+}
+
+/// `read`, begun at `started`, once timed into the snapshot histogram.
+///
+/// # Errors
+/// Returns the read's own.
+fn timed<T>(started: Instant, read: Result<T, GroupPollError>) -> Result<T, GroupPollError> {
+    metrics::histogram!(
+        wyrd_server_foundation::metrics::VERIFICATION_GROUP_SNAPSHOT_SECONDS,
+        "outcome" => if read.is_ok() { "ok" } else { "error" }
+    )
+    .record(started.elapsed().as_secs_f64());
+    read
 }
 
 /// One binding's source slots and the distinct source tuples they read.
@@ -362,12 +526,49 @@ struct Order {
 type Listed = (ExecutionId, Option<VerificationResultId>);
 
 impl Order {
-    /// Stably sort `list` by each execution's key in `values`, aligned to
+    /// Stably sort `list` by each execution's key in `keys`, aligned to
     /// `list`, so equal keys keep their default order.
-    fn sort(&self, list: &mut Vec<Listed>, values: Vec<Value>) {
-        let mut keyed: Vec<(Listed, Value)> = list.drain(..).zip(values).collect();
-        keyed.sort_by(|(_, left), (_, right)| Self::compare(self.key(left), self.key(right)));
+    fn sort(&self, list: &mut Vec<Listed>, keys: Vec<Option<Value>>) {
+        let mut keyed: Vec<_> = list.drain(..).zip(keys).collect();
+        keyed.sort_by(|(_, left), (_, right)| Self::compare(left.as_ref(), right.as_ref()));
         list.extend(keyed.into_iter().map(|(listed, _)| listed));
+    }
+
+    /// The key of each execution of `list`, its values resolved through
+    /// `resolver` as the execution will resolve them.
+    ///
+    /// # Errors
+    /// Returns [`GroupPollError::Read`] when a value read fails and
+    /// [`GroupPollError::Incomplete`] when a source's records are not visible
+    /// yet.
+    async fn resolve(
+        &self,
+        list: &[Listed],
+        resolver: &InputResolver<'_>,
+    ) -> Result<Vec<Option<Value>>, GroupPollError> {
+        let (slot, reference) = &self.slot;
+        let probe = BTreeMap::from([(
+            slot.clone(),
+            SlotSelection {
+                reference: reference.clone(),
+                executions: list.iter().map(|listed| source(*listed)).collect(),
+            },
+        )]);
+        let Some(mut resolved) = resolver.slots(&probe).await? else {
+            return Err(GroupPollError::Incomplete(
+                list.iter().map(|(execution, _)| *execution).collect(),
+            ));
+        };
+        let values = match resolved.remove(slot) {
+            Some(InputDeclaration::Json {
+                value: Value::Array(values),
+            }) => values,
+            _ => Vec::new(),
+        };
+        Ok(values
+            .iter()
+            .map(|value| self.key(value).cloned())
+            .collect())
     }
 
     /// The key `value` sorts by: the value at [`Self::path`], absent when
@@ -709,52 +910,39 @@ impl Visible {
         inputs.chain(results).min()
     }
 
-    /// The selector of `due` from these rows: per slot one list aligned to
-    /// its source's executions over `[start, due_at)`. The ordered tuple's
-    /// list is stably re-sorted by the declared key, its values resolved
-    /// through `resolver` as the execution will resolve them, so ties keep
-    /// the default order.
+    /// Each source tuple's executions in default list order.
+    fn lists(&self, sources: &Sources) -> Vec<Vec<Listed>> {
+        (0..sources.tuples.len())
+            .map(|tuple| self.executions(tuple))
+            .collect()
+    }
+
+    /// Record the `rows` read and the sources they show on the current span
+    /// and the sources histogram.
     ///
     /// # Errors
-    /// Returns [`GroupPollError::Read`] when a value read fails and
-    /// [`GroupPollError::Incomplete`] when an ordered source's records are
-    /// not visible yet.
-    async fn select(
-        &self,
-        sources: &Sources,
-        due: &DueGroup,
-        resolver: &InputResolver<'_>,
-    ) -> Result<GroupSelector, GroupPollError> {
-        let mut lists: Vec<_> = (0..sources.tuples.len())
-            .map(|tuple| self.executions(tuple))
-            .collect();
-        if let Some(order) = &sources.order {
-            let list = &mut lists[order.tuple];
-            let (slot, reference) = &order.slot;
-            let probe = BTreeMap::from([(
-                slot.clone(),
-                SlotSelection {
-                    reference: reference.clone(),
-                    executions: list.iter().map(|listed| source(*listed)).collect(),
-                },
-            )]);
-            let Some(mut resolved) = resolver.slots(&probe).await? else {
-                return Err(GroupPollError::Incomplete(
-                    list.iter().map(|(execution, _)| *execution).collect(),
-                ));
-            };
-            let values = match resolved.remove(slot) {
-                Some(InputDeclaration::Json {
-                    value: Value::Array(values),
-                }) => values,
-                _ => Vec::new(),
-            };
-            order.sort(list, values);
+    /// Returns [`GroupPollError::Incomplete`] naming the executions
+    /// [`Self::incomplete`] finds.
+    fn observe(&self, rows: usize) -> Result<(), GroupPollError> {
+        let missing = self.incomplete();
+        let span = tracing::Span::current();
+        span.record("rows", rows);
+        if !missing.is_empty() {
+            return Err(GroupPollError::Incomplete(missing));
         }
+        span.record("sources", self.inputs.len());
+        metrics::histogram!(wyrd_server_foundation::metrics::VERIFICATION_GROUP_SNAPSHOT_SOURCES)
+            .record(u32::try_from(self.inputs.len()).map_or(f64::from(u32::MAX), f64::from));
+        Ok(())
+    }
+
+    /// The selector of `due` from these rows: per slot its source's list of
+    /// `lists` over `[start, due_at)`.
+    fn selector(&self, sources: &Sources, due: &DueGroup, lists: &[Vec<Listed>]) -> GroupSelector {
         let end = due.due_at;
-        Ok(GroupSelector {
+        GroupSelector {
             range: SelectionRange {
-                start: self.start(&lists).unwrap_or(end),
+                start: self.start(lists).unwrap_or(end),
                 end,
             },
             slots: sources
@@ -771,7 +959,7 @@ impl Visible {
                     )
                 })
                 .collect(),
-        })
+        }
     }
 }
 
@@ -908,6 +1096,29 @@ mod tests {
         assert_eq!(visible.executions(1), [(other, None)]);
     }
 
+    /// Among results of one execution first ingested together the greatest
+    /// result ID is selected, whichever was read first, and a repeat of the
+    /// other ingested later does not displace it.
+    ///
+    /// # Panics
+    /// Panics when another result is selected.
+    #[test]
+    fn a_tied_ingest_selects_the_greatest_result() {
+        let execution = ExecutionId::new_v7();
+        let mut results = [(); 2].map(|()| VerificationResultId::new_v7());
+        results.sort_unstable();
+        let [lesser, greater] = results;
+        for order in [[lesser, greater], [greater, lesser]] {
+            let mut visible = Visible::default();
+            visible.input(0, execution, at(1), at(1));
+            for result in order {
+                visible.result(result, 0, execution, at(5), at(5));
+            }
+            visible.result(lesser, 0, execution, at(9), at(9));
+            assert_eq!(visible.executions(0), [(execution, Some(greater))]);
+        }
+    }
+
     /// Lists order by recorded input time, not ingest time: rows of one
     /// batch share an ingest time, and a later batch may be recorded first.
     ///
@@ -937,7 +1148,7 @@ mod tests {
     fn declared_key_orders_lists() {
         let ids = [(); 7].map(|()| ExecutionId::new_v7());
         let turn = |value: Value| json!({"turn": value});
-        let values = vec![
+        let values = [
             turn(json!("b")),
             Value::Null,
             turn(json!(10)),
@@ -955,7 +1166,8 @@ mod tests {
             path: vec![PathSegment::Field("turn".to_owned())],
         };
         let mut list: Vec<_> = ids.iter().map(|id| (*id, None)).collect();
-        order.sort(&mut list, values);
+        let keys = values.iter().map(|value| order.key(value).cloned());
+        order.sort(&mut list, keys.collect());
         let [b, missing, ten, two, a, two_again, other] = ids;
         assert_eq!(
             list.iter().map(|(id, _)| *id).collect::<Vec<_>>(),

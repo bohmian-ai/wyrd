@@ -246,6 +246,7 @@ impl<'a> DestinationTester<'a> {
                             batch: test.test_id.as_uuid(),
                             row,
                             attribution,
+                            activity: None,
                             acked: Mutex::new(None),
                         },
                     );

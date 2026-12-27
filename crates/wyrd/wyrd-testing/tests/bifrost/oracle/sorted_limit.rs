@@ -449,6 +449,7 @@ impl SeedWriter<'_> {
                         batch: execution.as_uuid(),
                         row,
                         attribution: Attribution::direct(self.system),
+                        activity: None,
                         acked: std::sync::Mutex::new(None),
                     },
                 );

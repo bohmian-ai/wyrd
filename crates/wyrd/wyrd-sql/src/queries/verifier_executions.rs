@@ -1253,6 +1253,25 @@ pub struct GroupedAdmission {
     generation: Option<Uuid>,
     /// The attempt budget frozen at preparation.
     max_attempts: i32,
+    /// Its acknowledged input, which a queue that selects progress requires;
+    /// `None` until then and on every other queue.
+    pub input: Option<AcknowledgedInput>,
+}
+
+impl GroupedAdmission {
+    /// The owner's accepted authority with the SYSTEM actor the run serves.
+    #[must_use]
+    pub const fn authority(&self) -> &ExecutionAuthority {
+        &self.authority
+    }
+
+    /// The binding owner's root Card the execution serves.
+    #[must_use]
+    pub fn owner_card_uid(&self) -> Option<CardUid> {
+        self.target
+            .owner_card_uid
+            .and_then(|uid| CardUid::from_uuid(uid).ok())
+    }
 }
 
 /// One queued execution a Scribe-acknowledged input record admits: a
@@ -2933,19 +2952,92 @@ impl VerifierExecutionQueue {
         error: &VerificationError,
     ) -> Result<ExecutionId, SqlxError> {
         timed("group_refuse", async {
-            let execution_id: Uuid = sqlx::query_scalar(conn.queue_sql(INSERT_GROUP_ERROR_SQL))
-                .bind(ExecutionId::new_v7().as_uuid())
-                .bind(due.binding_id.as_uuid())
-                .bind(due.group_id.as_str())
-                .bind(owner.as_uuid())
-                .bind(system.as_uuid())
-                .bind(Json(error))
-                .bind(self.retry.max_attempts)
-                .fetch_one(&mut **conn.transaction())
-                .await?;
-            stored(ExecutionId::new(execution_id))
+            self.record_refusal(conn, due.binding_id, &due.group_id, owner, system, error)
+                .await
         })
         .await
+    }
+
+    /// Record the prepared `admission` as refused, as [`Self::refuse_group`]
+    /// does, and consume the pending activity it was selected from, both only
+    /// while that activity's generation is still pending.
+    ///
+    /// For a selection found unadmittable after its preparation released the
+    /// pending row. Newer activity keeps the row, and records nothing, so its
+    /// own selection is judged instead. Returns the refused execution, `None`
+    /// when nothing was consumed. The caller commits.
+    ///
+    /// # Errors
+    /// The errors of [`Self::refuse_group`], and the database error when the
+    /// delete fails.
+    #[tracing::instrument(skip_all, fields(operation = "verification.group.refuse", binding_id = %admission.binding_id, group_id = %admission.group_id, code = %error.code))]
+    pub async fn refuse_grouped(
+        &self,
+        conn: &mut TenantConn<'_>,
+        admission: &GroupedAdmission,
+        error: &VerificationError,
+    ) -> Result<Option<ExecutionId>, SqlxError> {
+        timed("group_refuse", async {
+            let consumed = sqlx::query(CONSUME_GROUP_GENERATION_SQL)
+                .bind(admission.binding_id.as_uuid())
+                .bind(admission.group_id.as_str())
+                .bind(admission.generation)
+                .execute(&mut **conn.transaction())
+                .await?;
+            if consumed.rows_affected() == 0 {
+                return Ok(None);
+            }
+            let Attribution {
+                sub_principal_id,
+                act_principal_id,
+                ..
+            } = admission.authority.attribution();
+            self.record_refusal(
+                conn,
+                admission.binding_id,
+                &admission.group_id,
+                sub_principal_id,
+                act_principal_id,
+                error,
+            )
+            .await
+            .map(Some)
+        })
+        .await
+    }
+
+    /// Insert the terminal errored group execution of `binding_id` and
+    /// `group_id`, serving `owner` and recorded by `system`.
+    ///
+    /// # Errors
+    /// Returns the database error when the insert fails, including when the
+    /// binding or its Verifier Card no longer exists, or a decode error when
+    /// the returned identity is malformed.
+    async fn record_refusal(
+        &self,
+        conn: &mut TenantConn<'_>,
+        binding_id: BindingId,
+        group_id: &GroupId,
+        owner: PrincipalId,
+        system: PrincipalId,
+        error: &VerificationError,
+    ) -> Result<ExecutionId, SqlxError> {
+        let insert = if conn.selects_progress() {
+            progress::INSERT_GROUP_ERROR_SQL
+        } else {
+            INSERT_GROUP_ERROR_SQL
+        };
+        let execution_id: Uuid = sqlx::query_scalar(insert)
+            .bind(ExecutionId::new_v7().as_uuid())
+            .bind(binding_id.as_uuid())
+            .bind(group_id.as_str())
+            .bind(owner.as_uuid())
+            .bind(system.as_uuid())
+            .bind(Json(error))
+            .bind(self.retry.max_attempts)
+            .fetch_one(&mut **conn.transaction())
+            .await?;
+        stored(ExecutionId::new(execution_id))
     }
 
     /// Prepare one group execution of `binding_id` judging `pinned` for
@@ -2989,6 +3081,7 @@ impl VerifierExecutionQueue {
             authority: authority.clone(),
             generation,
             max_attempts: self.retry.max_attempts,
+            input: None,
         }))
     }
 
@@ -3022,29 +3115,38 @@ impl VerifierExecutionQueue {
         timed("accept_grouped", async {
             let target = &admission.target;
             let attribution = admission.authority.attribution();
-            let inserted: Option<Uuid> = sqlx::query_scalar(conn.queue_sql(INSERT_GROUP_SQL))
-                .bind(admission.execution_id.as_uuid())
-                .bind(target.verifier_card_uid)
-                .bind(
-                    target
-                        .verifier_version
-                        .as_deref()
-                        .expect("invariant: a ready Verifier has a Card version"),
-                )
-                .bind(target.card_uid)
-                .bind(target.owner_card_uid)
-                .bind(target.binding_id)
-                .bind(target.trigger_uid)
-                .bind(target.trigger_digest.as_deref())
-                .bind(&target.operators)
-                .bind(admission.group_id.as_str())
-                .bind(admission.digest.as_slice())
-                .bind(attribution.sub_principal_id.as_uuid())
-                .bind(attribution.act_principal_id.as_uuid())
-                .bind(Json(admission.authority.authority()))
-                .bind(admission.max_attempts)
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
+            let selects_progress = conn.selects_progress();
+            let mut insert = sqlx::query_scalar::<_, Uuid>(if selects_progress {
+                progress::INSERT_GROUP_SQL
+            } else {
+                INSERT_GROUP_SQL
+            })
+            .bind(admission.execution_id.as_uuid())
+            .bind(target.verifier_card_uid)
+            .bind(
+                target
+                    .verifier_version
+                    .as_deref()
+                    .expect("invariant: a ready Verifier has a Card version"),
+            )
+            .bind(target.card_uid)
+            .bind(target.owner_card_uid)
+            .bind(target.binding_id)
+            .bind(target.trigger_uid)
+            .bind(target.trigger_digest.as_deref())
+            .bind(&target.operators)
+            .bind(admission.group_id.as_str())
+            .bind(admission.digest.as_slice())
+            .bind(attribution.sub_principal_id.as_uuid())
+            .bind(attribution.act_principal_id.as_uuid())
+            .bind(Json(admission.authority.authority()))
+            .bind(admission.max_attempts);
+            if selects_progress {
+                insert = insert
+                    .bind(admission.input.map(|input| input.digest.to_vec()))
+                    .bind(admission.input.map(|input| input.admission_at));
+            }
+            let inserted = insert.fetch_optional(&mut **conn.transaction()).await?;
             let mut cancelled = Vec::new();
             let outcome = match inserted {
                 Some(execution_id) => {

@@ -16,9 +16,10 @@
 //! expected cursor in one transaction, so no run is claimable before its
 //! input is durable. On a queue that selects progress the same handoff goes
 //! through `submit_history`: the execution's admitted input pins the window
-//! and its population as revision zero, and the admission selects it. An
-//! occurrence whose Verifier could never record its run is skipped, moving
-//! the cursor.
+//! and its population, or a group's selection, as revision zero, and the
+//! admission selects it. An occurrence whose Verifier could never record its
+//! run is skipped, moving the cursor; such a group is refused, consuming the
+//! activity it was selected from.
 //!
 //! In a process hosting Verifier blocks a separate group loop hands expired
 //! pending groups off through [`GroupPoller`]: per item it takes one permit
@@ -49,11 +50,11 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use vala_verify_history::{HistoryKey, ScheduleSelector};
+use vala_verify_history::{GroupSelector, HistoryKey, ScheduleSelector};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::{BindingId, ExecutionId, GroupId};
+use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, GroupId};
 use wyrd_spec::tenant_policy::BudgetedResource;
 use wyrd_spec::verification::VerificationError;
 use wyrd_spec::verification::state::ExecutionIdentity;
@@ -68,7 +69,7 @@ use super::authority::{AuthorityRefusal, BackgroundAuthority};
 use super::cache::{Db, Target};
 use super::control::service::admission_instant;
 use super::drift::DriftEngine;
-use super::groups::{GroupPollError, GroupPoller};
+use super::groups::{GroupInput, GroupPollError, GroupPoller, Selection};
 use super::history::FrameOwner;
 use super::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
 use super::runtime::SubmissionCapacity;
@@ -169,27 +170,27 @@ impl Drop for InFlight {
 }
 
 /// What one claimed source's transaction decided, reported as `O`.
-enum Step<'c, O, C = (Box<Queued>, ResultRow)> {
+enum Step<'c, O> {
     /// Settled without new work; the connection commits it.
     Settled(TenantConn<'c>, O),
-    /// New work and its claim, rolled back, to stage as `C`.
-    Candidate(O, C),
+    /// New work and its claim, rolled back, to stage.
+    Candidate(O, Candidate),
 }
 
-/// One scheduled candidate ready to stage.
-enum ScheduledCandidate {
+/// One scheduled or group candidate ready to stage.
+enum Candidate {
     /// Its admission and the input row whose acknowledgement admits it.
     Recorded(Box<Queued>, ResultRow),
     /// Its admission and the history whose acknowledgement admits it, where
     /// the queue selects progress.
-    Selected(Box<ScheduledHistory>),
+    Selected(Box<SelectedHistory>),
 }
 
-/// A scheduled candidate and the first revision of its history.
-struct ScheduledHistory {
+/// A candidate and the first revision of its history.
+struct SelectedHistory {
     /// The execution to admit.
-    admission: ScheduledAdmission,
-    /// The claim on its due occurrence.
+    admission: Admission,
+    /// The claim on its due source.
     claim: Arc<InFlight>,
     /// Where its history is stored, fixing its admission instant.
     key: HistoryKey,
@@ -197,13 +198,50 @@ struct ScheduledHistory {
     owner: FrameOwner,
     /// The exact Verifier and subject it runs.
     target: Arc<Target>,
-    /// The frozen window and population it is admitted with.
+    /// The frozen selection it is admitted with.
     input: vala_verify_history::Admission,
 }
 
-impl ScheduledHistory {
-    /// `admission` of the occurrence `due`, over `selector`, admitted now.
+impl SelectedHistory {
+    /// `admission` of `target` over `source`, for its group and owner root
+    /// `scope`, admitted now and readable through `parent`.
     fn new(
+        tenant: DataTenantId,
+        parent: &CardUid,
+        target: Arc<Target>,
+        (group_id, owner_card_uid): (Option<GroupId>, Option<CardUid>),
+        source: vala_verify_history::Source,
+        admission: Admission,
+        claim: Arc<InFlight>,
+    ) -> Self {
+        let input = vala_verify_history::Admission {
+            identity: ExecutionIdentity {
+                verifier: target.verifier.clone(),
+                subject: target.subject.clone(),
+                deployment_environment: None,
+                group_id,
+                owner_card_uid,
+            },
+            inputs: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            source: Some(source),
+        };
+        Self {
+            key: HistoryKey {
+                tenant,
+                execution: admission.execution_id(),
+                admission_at: admission_instant(),
+            },
+            owner: FrameOwner::of_input(parent.clone(), admission.attribution(), &input),
+            input,
+            admission,
+            claim,
+            target,
+        }
+    }
+
+    /// `admission` of the occurrence `due`, over `selector`, admitted now.
+    fn scheduled(
         tenant: DataTenantId,
         due: &DueBinding,
         target: Arc<Target>,
@@ -211,33 +249,48 @@ impl ScheduledHistory {
         claim: Arc<InFlight>,
         selector: ScheduleSelector,
     ) -> Self {
-        Self {
-            key: HistoryKey {
-                tenant,
-                execution: admission.execution_id,
-                admission_at: admission_instant(),
-            },
-            owner: FrameOwner {
-                parent: due.card_uid.clone(),
-                attribution: admission.authority().attribution(),
-            },
-            input: vala_verify_history::Admission {
-                identity: ExecutionIdentity {
-                    verifier: target.verifier.clone(),
-                    subject: target.subject.clone(),
-                    deployment_environment: None,
-                    group_id: None,
-                    owner_card_uid: admission.owner_card_uid(),
-                },
-                inputs: BTreeMap::new(),
-                routes: BTreeMap::new(),
-                source: Some(vala_verify_history::Source::Schedule(selector)),
-            },
-            admission,
-            claim,
+        Self::new(
+            tenant,
+            &due.card_uid,
             target,
-        }
+            (None, admission.owner_card_uid()),
+            vala_verify_history::Source::Schedule(selector),
+            Admission::Scheduled(admission),
+            claim,
+        )
     }
+
+    /// `admission` of the pending group `due`, over `selector`, admitted now.
+    fn grouped(
+        tenant: DataTenantId,
+        due: &DueGroup,
+        target: Arc<Target>,
+        admission: GroupedAdmission,
+        claim: Arc<InFlight>,
+        selector: GroupSelector,
+    ) -> Self {
+        Self::new(
+            tenant,
+            &due.card_uid,
+            target,
+            (Some(due.group_id.clone()), admission.owner_card_uid()),
+            vala_verify_history::Source::Group(selector),
+            Admission::Grouped(admission),
+            claim,
+        )
+    }
+}
+
+/// What became of one candidate offered as a history.
+enum Staging {
+    /// Staged, to be admitted once acknowledged.
+    Staged,
+    /// Its occurrence can never be recorded and was skipped.
+    Skipped(ScheduleTick),
+    /// Its group can never be recorded; this terminal execution says so.
+    Refused(ExecutionId),
+    /// Not staged; its source stays due.
+    Due,
 }
 
 /// The group loop's snapshot reader and the shared execution capacity each
@@ -592,7 +645,7 @@ impl VerificationScheduler {
                 let candidate = async {
                     let selector = self.selector(tenant, &prepared, &admission).await?;
                     Ok::<_, String>(if let Some(target) = target {
-                        ScheduledCandidate::Selected(Box::new(ScheduledHistory::new(
+                        Candidate::Selected(Box::new(SelectedHistory::scheduled(
                             tenant, &prepared, target, admission, claim, selector,
                         )))
                     } else {
@@ -602,7 +655,7 @@ impl VerificationScheduler {
                             claim: Some(claim),
                             reply: None,
                         };
-                        ScheduledCandidate::Recorded(Box::new(queued), row)
+                        Candidate::Recorded(Box::new(queued), row)
                     })
                 };
                 match candidate.await {
@@ -624,17 +677,15 @@ impl VerificationScheduler {
                     conn.commit().await?;
                     tick
                 }
-                Some(Step::Candidate(tick, ScheduledCandidate::Recorded(queued, row))) => {
+                Some(Step::Candidate(tick, Candidate::Recorded(queued, row))) => {
                     verification.submit(capacity, tenant, row, *queued);
                     tick
                 }
-                Some(Step::Candidate(tick, ScheduledCandidate::Selected(history))) => {
-                    match self
-                        .submit_history(tenant, capacity, tick, *history)
-                        .await?
-                    {
-                        Some(tick) => tick,
-                        None => return Ok(()),
+                Some(Step::Candidate(tick, Candidate::Selected(history))) => {
+                    match self.submit_history(tenant, capacity, *history).await? {
+                        Staging::Staged => tick,
+                        Staging::Skipped(skipped) => skipped,
+                        Staging::Refused(_) | Staging::Due => return Ok(()),
                     }
                 }
             };
@@ -652,15 +703,16 @@ impl VerificationScheduler {
     }
 
     /// Stage the first revision of `history` and admit it once Scribe
-    /// acknowledges every frame, returning `tick`.
+    /// acknowledges every frame.
     ///
-    /// An occurrence no execution can record is skipped instead, moving its
-    /// cursor, because selecting it again would change nothing. One the
-    /// outboxes have no room for stays due and returns `None`.
+    /// A source no execution can record is settled instead, because selecting
+    /// it again would change nothing: an occurrence is skipped, moving its
+    /// cursor, and a group is refused, consuming only the activity it was
+    /// selected from. One the outboxes have no room for stays due.
     ///
     /// # Errors
-    /// Returns [`SqlError`] when the skip cannot be committed; the occurrence
-    /// then stays due.
+    /// Returns [`SqlError`] when that settlement cannot be committed; the
+    /// source then stays due.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime.
@@ -668,10 +720,9 @@ impl VerificationScheduler {
         &self,
         tenant: DataTenantId,
         capacity: SubmissionCapacity,
-        tick: ScheduleTick,
-        history: ScheduledHistory,
-    ) -> Result<Option<ScheduleTick>, SqlError> {
-        let ScheduledHistory {
+        history: SelectedHistory,
+    ) -> Result<Staging, SqlError> {
+        let SelectedHistory {
             admission,
             claim,
             key,
@@ -680,7 +731,7 @@ impl VerificationScheduler {
             input,
         } = history;
         let queued = Queued {
-            admission: Admission::Scheduled(admission.clone()),
+            admission: admission.clone(),
             claim: Some(claim),
             reply: None,
         };
@@ -688,19 +739,28 @@ impl VerificationScheduler {
         let Err(error) =
             verification.submit_history(capacity, key, &owner, &target.spec, &input, queued)
         else {
-            return Ok(Some(tick));
+            return Ok(Staging::Staged);
         };
-        tracing::warn!(%tenant, binding_id = %admission.binding_id, %error, "a scheduled occurrence was not staged");
+        tracing::warn!(%tenant, execution_id = %key.execution, %error, "a due source was not staged");
         if !matches!(error, WyrdError::VerificationInputTooLarge { .. }) {
-            return Ok(None);
+            return Ok(Staging::Due);
         }
         let mut conn = self.postgres.tenant_conn(tenant).await?;
-        let tick = self
-            .queue
-            .skip_scheduled(&mut conn, &admission, ScheduleSkip::InputTooLarge)
-            .await?;
+        let settled = match &admission {
+            Admission::Scheduled(admission) => Staging::Skipped(
+                self.queue
+                    .skip_scheduled(&mut conn, admission, ScheduleSkip::InputTooLarge)
+                    .await?,
+            ),
+            Admission::Grouped(admission) => self
+                .queue
+                .refuse_grouped(&mut conn, admission, &VerificationError::from(&error))
+                .await?
+                .map_or(Staging::Due, Staging::Refused),
+            Admission::Submitted(_) | Admission::PullRequest(_) => Staging::Due,
+        };
         conn.commit().await?;
-        Ok(Some(tick))
+        Ok(settled)
     }
 
     /// Freeze the population of `admission`, the run prepared for `due`.
@@ -791,7 +851,7 @@ impl VerificationScheduler {
                         self.queue.consume_group(&mut conn, &due).await?;
                         Ok(Some(Step::Settled(conn, handoff)))
                     }
-                    Some(Err((admission, row))) => {
+                    Some(Err((admission, input))) => {
                         let Some(claim) = self.in_flight.claim(Source::Group(
                             tenant,
                             due.binding_id,
@@ -801,16 +861,24 @@ impl VerificationScheduler {
                             return Ok(None);
                         };
                         conn.rollback().await?;
+                        let handoff = GroupHandoff::Enqueued(admission.execution_id);
                         Ok(Some(Step::Candidate(
-                            GroupHandoff::Enqueued(admission.execution_id),
-                            (
-                                Box::new(Queued {
-                                    admission: Admission::Grouped(admission),
-                                    claim: Some(claim),
-                                    reply: None,
-                                }),
-                                row,
-                            ),
+                            handoff,
+                            match input.0 {
+                                Selection::Selected(selector, target) => {
+                                    Candidate::Selected(Box::new(SelectedHistory::grouped(
+                                        tenant, &due, target, admission, claim, selector,
+                                    )))
+                                }
+                                Selection::Recorded(row) => {
+                                    let queued = Queued {
+                                        admission: Admission::Grouped(admission),
+                                        claim: Some(claim),
+                                        reply: None,
+                                    };
+                                    Candidate::Recorded(Box::new(queued), row)
+                                }
+                            },
                         )))
                     }
                 }
@@ -825,9 +893,17 @@ impl VerificationScheduler {
                     record_pass("group_handoff", started, conn.commit().await)?;
                     handoff
                 }
-                Ok(Some(Step::Candidate(handoff, (queued, row)))) => {
+                Ok(Some(Step::Candidate(handoff, Candidate::Recorded(queued, row)))) => {
                     verification.submit(capacity, tenant, row, *queued);
                     record_pass("group_handoff", started, Ok(handoff))?
+                }
+                Ok(Some(Step::Candidate(handoff, Candidate::Selected(history)))) => {
+                    let staged = self.submit_history(tenant, capacity, *history).await;
+                    match record_pass("group_handoff", started, staged)? {
+                        Staging::Staged => handoff,
+                        Staging::Refused(execution) => GroupHandoff::Errored(execution),
+                        Staging::Skipped(_) | Staging::Due => return Ok(()),
+                    }
                 }
                 other => return record_pass("group_handoff", started, other.map(drop)),
             };
@@ -846,7 +922,7 @@ impl VerificationScheduler {
 
     /// Decide the claimed pending group `due` on `conn`: a settled handoff
     /// whose row the caller consumes, a prepared new snapshot and its
-    /// selector input record to stage, or `None` to leave it pending.
+    /// selection to stage, or `None` to leave it pending.
     ///
     /// An active owner's recovered authority pins and prepares one snapshot
     /// (or finds the identical snapshot's execution), read as the tenant's
@@ -871,7 +947,7 @@ impl VerificationScheduler {
         conn: &mut TenantConn<'_>,
         due: &DueGroup,
         rejected: Option<&WyrdError>,
-    ) -> Result<Option<Result<GroupHandoff, (GroupedAdmission, ResultRow)>>, SqlError> {
+    ) -> Result<Option<Result<GroupHandoff, (GroupedAdmission, GroupInput)>>, SqlError> {
         let pending = |label: &'static str, reason: &dyn std::fmt::Display| {
             metrics::counter!(
                 wyrd_server_foundation::metrics::VERIFICATION_GROUP_HANDOFFS_BLOCKED_TOTAL,
@@ -938,7 +1014,7 @@ impl VerificationScheduler {
                 Ok(Prepared::Refused(refusal)) => {
                     return Ok(pending("enqueue_refused", &format!("{refusal:?}")));
                 }
-                Err(GroupPollError::Sql(error)) => return Err(SqlError::from(error)),
+                Err(GroupPollError::Sql(error)) => return Err(error),
                 Err(GroupPollError::Incomplete(executions)) if due.overdue => {
                     let ids: Vec<_> = executions.iter().map(ToString::to_string).collect();
                     break 'refusal WyrdError::VerificationSnapshotIncomplete {

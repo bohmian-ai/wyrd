@@ -48,7 +48,16 @@ acceptance remain open.
 ## TASK-004
 
 - **Candidate:** `3973e64c9` (repairs of `10ad01888`, `a878e3c91`, `ebe1c570b`, `4e3aec8eb`, `197b2e971`, `246d29fa8`; base `913452c13`, `main` `e938319b4`)
+- **Landed:** PR #323 (`3d29531e3` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 6)
 - **Closed findings:** F1, F2, F3, F4, F5, F6, F7, F8, F9, F10.
 - **Summary:** Direct two-slot reservation & nonblocking recording with delivery-loss accounting, dedicated live (`1 PG / 1 Bifrost / 2 waves`, streaming across >32 MiB physical duplicates/losers and incomplete history) and published (`0 PG / 1 Bifrost / 1 wave`) authorized reads hiding unprovable parents, exact publication custody, and Oracle 4-grant + independent `evidence`/`approvals` managed sources with governed pool accounting, `admission_at`/parent validation, public-only event projection, approved submitted activation fields, and `design/sql-grants.md` verified clean.
+
+## TASK-005
+
+- **Candidate:** `5fdf6b3e5` (repair of `a43f2b152`; base `c80412203`, `main` `3d29531e3`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `PASS` (Round 2)
+- **Closed findings:** F1, F2, F3.
+- **Summary:** Cumulative group snapshot selection and `submit_history` activation under the existing scheduling lock (with pre-ACK/pre-commit/post-commit lost-response recovery, unpublished supplied input discovery within `0 PG / 1 Bifrost / 1 wave`, complete multi-frame input acknowledgement before group activity scheduling, visibility independent of scheduling ACK, repeated slots/cutoffs/result-ID ties, and atomic >5m `WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE` refusal) verified clean.

@@ -52,9 +52,10 @@
 //!
 //! A sink given the Wyrd Postgres owner also schedules grouped verification:
 //! once a slice's frames are acknowledged, every grouped inputs or result row
-//! that was not lost records its group's activity in one tenant transaction
-//! through [`VerifierExecutionQueue::record_group_activity`], before any
-//! queued execution is handed off. A failed transaction fails the write, so the
+//! that was not lost, a supplied input's last history frame and a winning
+//! lifecycle version included, records its group's activity in one tenant
+//! transaction through [`VerifierExecutionQueue::record_group_activity`],
+//! before any queued execution is handed off. A failed transaction fails the write, so the
 //! outbox retries the identical slice. Activity acknowledged by Scribe but
 //! not yet recorded when the process dies is lost with the rest of the
 //! outbox.
@@ -257,6 +258,65 @@ const fn frame_budget(request_bytes: usize) -> usize {
 /// actor and request id, each a UUID string with its offset.
 const ATTRIBUTED_ROW_BYTES: usize = 3 * (36 + size_of::<i32>());
 
+/// The group source activity one supplied input makes, carried by each of its
+/// frames and made only once Scribe acknowledged them all.
+///
+/// Frames are acknowledged in whichever slices they are written, so each notes
+/// itself. A frame Scribe rejects never does, and its input then never makes
+/// any activity. Noting one again, as a retried slice does, changes nothing.
+#[derive(Debug, Clone)]
+pub struct InputActivity {
+    /// The activity.
+    activity: GroupActivity,
+    /// The frame carrying this.
+    ordinal: u32,
+    /// The input's frames.
+    frames: u32,
+    /// The frames acknowledged so far, shared by them all.
+    acknowledged: Arc<Mutex<BTreeSet<u32>>>,
+}
+
+impl InputActivity {
+    /// The `activity` of an input stored as `frames` frames, none of them
+    /// acknowledged, as its first frame carries it.
+    #[must_use]
+    pub fn new(activity: &GroupActivity, frames: u32) -> Self {
+        Self {
+            activity: activity.clone(),
+            ordinal: 0,
+            frames,
+            acknowledged: Arc::default(),
+        }
+    }
+
+    /// The same activity, as frame `ordinal` carries it.
+    #[must_use]
+    pub fn frame(&self, ordinal: u32) -> Self {
+        Self {
+            ordinal,
+            ..self.clone()
+        }
+    }
+
+    /// Note that Scribe acknowledged this frame.
+    fn acknowledge(&self) {
+        self.acknowledged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.ordinal);
+    }
+
+    /// The activity, once every frame was acknowledged.
+    fn whole(&self) -> Option<GroupActivity> {
+        let acknowledged = self
+            .acknowledged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        (acknowledged == self.frames as usize).then(|| self.activity.clone())
+    }
+}
+
 /// One logical write bound for Scribe, staged by its domain owner.
 ///
 /// Each variant projects into a fixed destination set; [`ScribeSink`] owns
@@ -415,9 +475,13 @@ pub enum ScribeWrite {
         row: StagedRow,
         /// The accepting caller, which Scribe stamps on the row.
         attribution: Attribution,
-        /// Fired once Scribe acknowledges the acceptance's own frame, and
-        /// only then; a refused, unprojectable, or dropped write drops the
-        /// sender instead.
+        /// The group source activity a frame of a supplied grouped input
+        /// makes with the input's other frames, which no row can name itself.
+        /// `None` for every other row.
+        activity: Option<InputActivity>,
+        /// Fired once Scribe acknowledges the acceptance's own frame and any
+        /// group activity it makes is recorded, and only then; a refused,
+        /// unprojectable, or dropped write drops the sender instead.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
     /// The rows one accepted Experiment Run operation records in one
@@ -867,10 +931,13 @@ impl ScribeWrite {
     }
 
     /// The grouped source activity this write records: the owner, subject,
-    /// Verifier, and group of a supplied input record, a result's summary row
-    /// or a direct execution's lifecycle, or `None` when the write is no grouped Verifier evidence or names
-    /// no owner. A group execution's own selector record is not new source
-    /// activity; its result is.
+    /// Verifier, and group of a supplied input record, a result's summary row,
+    /// a direct execution's lifecycle or a queued one's winning version, or
+    /// `None` when the write is no grouped Verifier evidence or names no
+    /// owner. A frame of a supplied input records it only once every frame of
+    /// that input was acknowledged. A group execution's own selector record is
+    /// not new source activity; its result is. Progress, which may never win, and a
+    /// lifecycle version without a result are not activity either.
     fn group_activity(&self) -> Option<GroupActivity> {
         let row = match self {
             Self::ExecutionInputs { row, .. } => {
@@ -888,6 +955,15 @@ impl ScribeWrite {
                 .iter()
                 .find(|(table, _)| *table == ScribeTable::Executions)
                 .map(|(_, row)| row)?,
+            Self::Fenced {
+                activity: Some(activity),
+                ..
+            } => return activity.whole(),
+            Self::Fenced {
+                table: ScribeTable::Executions,
+                row,
+                ..
+            } if row.text("result_id").is_some() => row,
             Self::Audit(_)
             | Self::QueryProfile(_)
             | Self::Capture(_)
@@ -1849,7 +1925,8 @@ impl ScribeSink {
     }
 
     /// Record the grouped activity of every acknowledged, not lost write of
-    /// `items` in one `tenant` transaction.
+    /// `items` in one `tenant` transaction, that of an input stored as several
+    /// frames with the last of them to be acknowledged.
     ///
     /// Issues nothing when no write is grouped evidence or no Postgres owner
     /// was given.
@@ -1872,6 +1949,15 @@ impl ScribeSink {
             .iter()
             .enumerate()
             .filter(|(index, _)| !lost.contains(index))
+            .inspect(|(_, item)| {
+                if let ScribeWrite::Fenced {
+                    activity: Some(input),
+                    ..
+                } = item
+                {
+                    input.acknowledge();
+                }
+            })
             .filter_map(|(_, item)| item.group_activity())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -2584,7 +2670,9 @@ impl ScribeSink {
     /// whose stream was rejected terminally are added to `lost`, the first
     /// retryable refusal is kept in `refused` unless an earlier one already
     /// is, and each storage object write and execution state revision of
-    /// `items` in an acknowledged stream is notified. A Run recording's
+    /// `items` in an acknowledged stream is notified, except one that makes
+    /// group activity, which [`Self::write`] notifies once that is recorded.
+    /// A Run recording's
     /// rows may span several streams, so an acknowledged stream only adds
     /// its position to `recorded`; [`Self::submit`] notifies it once every
     /// stream is answered.
@@ -2602,6 +2690,12 @@ impl ScribeSink {
                 Ok(()) => {
                     for position in owners {
                         match items.get(position) {
+                            // Notified once its activity is recorded.
+                            Some(ScribeWrite::Fenced {
+                                activity: Some(_), ..
+                            }) => {}
+                            Some(item @ ScribeWrite::Fenced { .. })
+                                if item.group_activity().is_some() => {}
                             Some(
                                 ScribeWrite::Object { acked, .. }
                                 | ScribeWrite::ExecutionState { acked, .. }
@@ -2757,7 +2851,8 @@ impl OutboxSink for ScribeSink {
     /// attempt. A process that reaches no Scribe drops the whole slice.
     /// Once the slice completes, the grouped activity of every write that was
     /// not lost is recorded, then every queued execution whose inputs row was
-    /// not lost is staged on its [`SubmissionOutbox`]; a lost row queues nothing.
+    /// not lost is staged on its [`SubmissionOutbox`] and every fenced write
+    /// still waiting is notified; a lost row queues nothing.
     /// A failed activity transaction retries the slice before any loss is
     /// counted or reservation consumed.
     ///
@@ -2812,6 +2907,11 @@ impl OutboxSink for ScribeSink {
                 && !lost.contains(&index)
             {
                 queued.acknowledge(tenant);
+            }
+            if let ScribeWrite::Fenced { acked, .. } = item
+                && !lost.contains(&index)
+            {
+                Self::notify(acked);
             }
             if let ScribeWrite::Result { acked, .. } = item
                 && !lost.contains(&index)

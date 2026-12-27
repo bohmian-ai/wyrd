@@ -211,6 +211,7 @@ impl<'a> DeferredEvidence<'a> {
                     batch: key(source, input, verifier),
                     row,
                     attribution,
+                    activity: None,
                     acked: Mutex::new(Some(sender)),
                 },
             );

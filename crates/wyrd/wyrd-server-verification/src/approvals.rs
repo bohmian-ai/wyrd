@@ -126,6 +126,7 @@ impl<'a> ApprovalDecisions<'a> {
                 batch: receipt.approval_id.as_uuid(),
                 row,
                 attribution,
+                activity: None,
                 acked: Mutex::new(Some(sender)),
             },
         );

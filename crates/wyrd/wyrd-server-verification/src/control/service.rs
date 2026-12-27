@@ -411,9 +411,16 @@ impl<'a> VerificationControl<'a> {
             admission: Some(admission),
             ..
         } = &retained.source
-            && let Some(vala_verify_history::Source::PullRequest(pins)) = &admission.source
         {
-            state.pull_request = Some(pins.clone());
+            match &admission.source {
+                Some(vala_verify_history::Source::PullRequest(pins)) => {
+                    state.pull_request = Some(pins.clone());
+                }
+                Some(vala_verify_history::Source::Group(selector)) => {
+                    state.group = Some(selector.snapshot());
+                }
+                _ => {}
+            }
         }
         let record = if recorded && (grouped || queue_free) {
             records.record(execution_id).await?
@@ -443,7 +450,7 @@ impl<'a> VerificationControl<'a> {
         } else if let Some((_, error)) = &retained.settled {
             state.error.clone_from(error);
         }
-        if grouped {
+        if recorded && grouped {
             state.group = match &record {
                 Some(record) => record.group()?.map(|selector| selector.snapshot()),
                 None => None,
@@ -985,10 +992,11 @@ impl<'a> VerificationControl<'a> {
             execution: submission.execution_id,
             admission_at: admission_instant(),
         };
-        let owner = FrameOwner {
-            parent: submission.request.card_uid.clone(),
-            attribution: caller.attribution(),
-        };
+        let owner = FrameOwner::of_input(
+            submission.request.card_uid.clone(),
+            caller.attribution(),
+            &input,
+        );
         self.state.verification.submit_history(
             capacity,
             key,

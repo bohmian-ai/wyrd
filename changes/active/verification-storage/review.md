@@ -53,3 +53,13 @@ acceptance remain open.
 - **Verdict:** `PASS` (Round 6)
 - **Closed findings:** F1, F2, F3, F4, F5, F6, F7, F8, F9, F10.
 - **Summary:** Direct two-slot reservation & nonblocking recording with delivery-loss accounting, dedicated live (`1 PG / 1 Bifrost / 2 waves`, streaming across >32 MiB physical duplicates/losers and incomplete history) and published (`0 PG / 1 Bifrost / 1 wave`) authorized reads hiding unprovable parents, exact publication custody, and Oracle 4-grant + independent `evidence`/`approvals` managed sources with governed pool accounting, `admission_at`/parent validation, public-only event projection, approved submitted activation fields, and `design/sql-grants.md` verified clean.
+
+## TASK-005
+
+- **Candidate:** `a43f2b152` (base `c80412203`, `main` `3d29531e3`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Open findings:**
+  - **F1 (REQ-013):** `groups/history.rs:73-97,185-190` restricts history scans to execution IDs discovered in published lifecycles, dropping visible supplied inputs whose refusal lifecycle is still unpublished. Discover eligible supplied inputs independently of lifecycle publication within the 1-Bifrost-statement budget, and test with the refusal lifecycle held unpublished through selection.
+  - **F2 (REQ-005, REQ-013):** `history.rs:143-150` + `scribe_outbox.rs:1887-1905` attach group activity to the final frame alone, scheduling activity even when an earlier frame of a multi-frame input was rejected. Couple activity to complete input acknowledgement and add a focused multi-frame test rejecting an earlier frame while accepting the last.
+  - **F3 (Acceptance 1–2):** Extend the interruption journey (`selected.rs:529-583`) to retry after a committed admission loses its response, and extend the ACK journey (`selected.rs:787-800`) to select a visible qualifying winner while its scheduling acknowledgement remains held.

@@ -15,6 +15,7 @@ use vala_verify_history::{Extent, FRAME_BYTES, Frame, History, Pointer};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
+use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::state::{ExecutionIdentity, TerminalSelection};
 
 use super::*;
@@ -1679,7 +1680,8 @@ fn only_a_wholly_durable_input_is_selected() {
 /// more, in frames of their own. A step or check that reads a field of its
 /// item counts only where every value is there. Work that might never run is
 /// not held against it. Agents beyond the Agent budget count as the cheapest
-/// that could spend it, beside the items their fanout freezes regardless.
+/// that could spend it, beside the items their fanout freezes regardless,
+/// also after an Agent the budget may stop, unless it reads that one's output.
 ///
 /// # Panics
 /// Panics when impossible work is staged, possible work is refused, or a
@@ -1794,6 +1796,43 @@ fn work_that_can_never_fit_is_refused() {
         let fields = json!({ "foreach": items, "action": agent });
         budgeted(budget, fanout(0, fields))
     };
+    // The same after `count` members of another Agent step, reading `reads`.
+    let after = |budget, count: u32, reads: Value| {
+        let mut spec = frozen(budget);
+        let mut each = serde_json::to_value(&spec.steps[0]).expect("a step");
+        each["depends_on"] = json!(["first"]);
+        let action = each["action"].as_object_mut().expect("an action");
+        action.extend(reads.as_object().expect("fields").clone());
+        let first = json!({ "id": "first", "foreach": { "count": count }, "action": agent,
+            "requirements": [{ "id": "sound", "statement": "It is sound.", "check": agent }] });
+        spec.steps = serde_json::from_value(json!([first, each])).expect("steps");
+        spec
+    };
+    let ordered = |budget| {
+        let mut spec = after(budget, 1, json!({}));
+        spec.steps[0].foreach = None;
+        spec.steps[0].requirements.clear();
+        spec
+    };
+    let reading = |reference: &str| after(24_999, 30_000, json!({ "inputs": { "it": reference } }));
+    let collected = json!({ "workspace": { "/inputs/all": "steps.first.publications" } });
+    let mut skippable = fanout(25_000, json!({ "depends_on": ["first"] }));
+    let mut first = fanout(1, when.clone()).steps.remove(0);
+    first.id = TaskId::new("first").expect("task id");
+    skippable.steps.push(first);
+    // The fanout now reads a step that repeats until the skippable one answers.
+    let mut unsettled = skippable.clone();
+    let mut again = serde_json::to_value(&fanout(1, json!({})).steps[0]).expect("a step");
+    again["id"] = json!("again");
+    again["repeat"] = json!({ "max_iterations": 2,
+        "until": { "path": "steps.first.output", "operator": "equals", "expected": 0 } });
+    unsettled
+        .steps
+        .push(serde_json::from_value(again).expect("a step"));
+    let each = json!({ "id": "each", "foreach": { "count": 25_000 }, "action": {
+        "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." },
+        "inputs": { "it": "steps.again.output" } } });
+    unsettled.steps[0] = serde_json::from_value(each).expect("a step");
     // One long item among `count`, which leaves `free` bytes once frozen.
     let long = |free: usize, count: usize| {
         let mut items = vec![json!(0); count - 1];
@@ -1925,6 +1964,66 @@ fn work_that_can_never_fit_is_refused() {
             &frozen(9_000),
             long(2 << 20, 10_000),
             false,
+        ),
+        (
+            "items frozen after an Agent",
+            &ordered(24_998),
+            members(25_001),
+            true,
+        ),
+        (
+            "items frozen after an Agent past every fact",
+            &ordered(24_999),
+            members(25_001),
+            false,
+        ),
+        (
+            "a long item after an Agent",
+            &ordered(1),
+            long(8 * 1024, 2),
+            true,
+        ),
+        (
+            "a long item frozen after an Agent",
+            &ordered(1),
+            long(0, 2),
+            false,
+        ),
+        (
+            "items never frozen without an output",
+            &reading("steps.first.output"),
+            members(25_001),
+            true,
+        ),
+        (
+            "items frozen beside a status",
+            &reading("steps.first.status"),
+            members(25_001),
+            false,
+        ),
+        (
+            "items frozen beside a verdict",
+            &reading("steps.first.requirements.sound.outcome"),
+            members(25_001),
+            false,
+        ),
+        (
+            "items frozen beside a collection",
+            &after(24_999, 30_000, collected),
+            members(25_001),
+            false,
+        ),
+        (
+            "a fanout after one that may be skipped",
+            &skippable,
+            text(1),
+            false,
+        ),
+        (
+            "a fanout reading one that may never settle on an answer",
+            &unsettled,
+            text(1),
+            true,
         ),
         ("costly checks", &costly(&code), text(1), false),
         (

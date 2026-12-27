@@ -73,7 +73,8 @@ impl<'a> Plan<'a> {
 
     /// Decide every step once, each after those it follows. A fanout freezes
     /// its items before any member asks for the Agent budget, so one that
-    /// starts records them even when that is spent.
+    /// starts records them even when that is spent. One whose `until` reads a
+    /// step that might not succeed might not succeed itself.
     fn decide(&mut self) {
         self.steps.clear();
         self.frozen = Extent::default();
@@ -84,7 +85,11 @@ impl<'a> Plan<'a> {
                 && let Some(members) = self.members(step)
             {
                 self.frozen = self.frozen.plus(self.freeze(step));
-                if self.spent.is_none() || !matches!(step.action, Action::Agent(_)) {
+                let until = step.repeat.as_ref();
+                let until = until.and_then(|repeat| repeat.until.path.step());
+                if (self.spent.is_none() || !matches!(step.action, Action::Agent(_)))
+                    && until.is_none_or(|id| *id == step.id || self.steps.contains_key(id))
+                {
                     self.steps.insert(&step.id, (step, members));
                 }
             }
@@ -92,17 +97,11 @@ impl<'a> Plan<'a> {
     }
 
     /// How many members `step` certainly starts once everything before it
-    /// succeeded, or `None` when it might not run: it has a condition or
-    /// alternatives, follows a step that might not run, or reads something
-    /// that might not be there.
+    /// settled, or `None` when it might not run: it has a condition or
+    /// alternatives, or reads something that might not be there. The steps it
+    /// only follows need not succeed, or even run.
     fn members(&self, step: &Step) -> Option<u32> {
-        let runs = step.when.is_none()
-            && matches!(step.depends_on, DependsOn::After(_))
-            && step
-                .prerequisites()
-                .into_iter()
-                .all(|id| self.steps.contains_key(id));
-        if !runs {
+        if step.when.is_some() || !matches!(step.depends_on, DependsOn::After(_)) {
             return None;
         }
         let members = match &step.foreach {
@@ -169,7 +168,9 @@ impl<'a> Plan<'a> {
 
     /// Whether `reference`, read by every invocation of `step` or by a
     /// whole-Verifier check, certainly has a value. One to the item depends
-    /// on the member, which [`Self::resolving`] decides.
+    /// on the member, which [`Self::resolving`] decides. An output or a named
+    /// publication takes a step that succeeded; a status, a collection and,
+    /// unless its fanout is empty, a verdict are there however it settled.
     fn resolves(&self, reference: &Reference, step: Option<&Step>) -> bool {
         let whole = reference.path.is_empty();
         let own = |id: &TaskId| step.is_some_and(|step| step.id == *id);
@@ -192,14 +193,17 @@ impl<'a> Plan<'a> {
                 whole || step.foreach.is_some() && member
             }),
             ReferenceRoot::StepVerdict { step: id, .. } => {
-                !own(id) && self.steps.get(id).is_some_and(|(_, members)| *members > 0)
+                let read = self.spec.steps.iter().find(|step| step.id == *id);
+                !own(id)
+                    && read.is_some_and(|step| match &step.foreach {
+                        None => true,
+                        Some(foreach) if foreach.items.is_none() => foreach.count > Some(0),
+                        Some(_) => self.items(step).is_some_and(|items| !items.is_empty()),
+                    })
             }
             ReferenceRoot::StepPublications { step: id, name } => {
-                !own(id)
-                    && self
-                        .steps
-                        .get(id)
-                        .is_some_and(|(step, _)| name.is_none() || step.foreach.is_none())
+                let single = |(step, _): &(&Step, u32)| step.foreach.is_none();
+                !own(id) && (name.is_none() || self.steps.get(id).is_some_and(single))
             }
             ReferenceRoot::StepStatus(_)
             | ReferenceRoot::RequirementId

@@ -64,7 +64,11 @@ hosted activation or performance sweep.
    Agents past their budget count as that many of the cheapest invocations
    any Agent of the Verifier could make: 25,001 members are accepted on a
    budget of 24,999 and refused on 25,000. The items such a fanout freezes
-   count on any budget, in facts and in bytes.
+   count on any budget, in facts and in bytes, also when it follows another
+   Agent step: such a step only has to settle. After one Agent, 25,001 items
+   are accepted on a budget of 24,998 and refused on 24,999. A fanout that
+   reads the output of an Agent step the budget stops is skipped and freezes
+   nothing; one that reads its status, verdict or publications still does.
 2. **REQ-006, 007, 008 — Concurrent admission.** At the real effect boundary
    hold one admitted effect open while another fits alone but both exceed
    capacity. Exercise bytes and events independently. Observe no unauthorized

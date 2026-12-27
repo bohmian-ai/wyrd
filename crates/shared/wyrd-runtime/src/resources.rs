@@ -244,10 +244,17 @@ impl ByteLedger {
             .map(|prev| {
                 self.record_peak(prev.saturating_add(bytes));
             })
-            .map_err(|used| LedgerRefusal {
-                requested: bytes,
-                available: limit.saturating_sub(used),
-                limit,
+            .map_err(|used| {
+                if let Some(backing) = &self.inner.backing
+                    && bytes > 0
+                {
+                    backing(LedgerChange::Return(bytes));
+                }
+                LedgerRefusal {
+                    requested: bytes,
+                    available: limit.saturating_sub(used),
+                    limit,
+                }
             })
     }
 
@@ -462,6 +469,32 @@ impl ProcessResources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A charge refused after its backing budget granted it gives the grant
+    /// back.
+    ///
+    /// # Panics
+    /// Panics when the overflowing charge is accepted or its grant is kept.
+    #[test]
+    fn a_refused_charge_returns_its_backing_grant() {
+        let granted = Arc::new(std::sync::Mutex::new(0_u128));
+        let budget = Arc::clone(&granted);
+        let ledger = ByteLedger::backed(move |change| {
+            let mut granted = budget.lock().expect("the budget");
+            match change {
+                LedgerChange::Reserve(bytes) | LedgerChange::Hold(bytes) => {
+                    *granted += u128::from(bytes);
+                }
+                LedgerChange::Return(bytes) => *granted -= u128::from(bytes),
+            }
+            true
+        });
+        let held = ledger.charge_infallible(u64::MAX);
+        assert!(ledger.try_charge(1).is_err());
+        assert_eq!(*granted.lock().expect("the budget"), u128::from(u64::MAX));
+        drop(held);
+        assert_eq!(*granted.lock().expect("the budget"), 0);
+    }
 
     /// One capability may take the whole budget while others idle, a second
     /// borrows what the first returns, transfers never charge twice, and a

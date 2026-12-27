@@ -110,7 +110,7 @@ Tested tree: the commit that adds this section. It repairs F1 to F8 of
 |---|---|
 | `mise run dev:test -- bifrost-oracle` with `test(/^oracle::verification::/)`, `test(/^oracle::live::tests::/)`, `test(/^oracle::profile::/)` and exactly the admission, SYSTEM-only and row-scope cases of `oracle::tests` | 44 passed |
 | `mise run dev:test -- wyrd-server-verification` with `published::tests::`, `history::tests::`, `cache::tests::` and `control::service::inspection::tests::` | 9 passed |
-| `mise run dev:test -- wyrd-runtime 'test(/^resources::/)'` | 23 passed |
+| `mise run dev:test -- wyrd-runtime 'test(/^resources::/)'` | 24 passed |
 | `mise run dev:journey -- server_verification` with `selected_progress::admission::` and exactly `limits::a_full_history_ends_without_starting_anything` and `limits::an_input_of_several_frames_waits_for_all_its_slots`, since a submission's stored input grew | 5 passed |
 | `mise run dev:journey -- server_verification` with `selected_progress::visibility::`, `selected_progress::reads::` and exactly `selected_progress::a_refused_target_settles_without_an_input`, `pg_direct_execution::a_held_history_never_delays_the_reply`, `pg_deferred_evidence::publication_is_matched_retained_and_resumes_the_waiting_execution`, and three `pg_verification_routes` reads: `details_preserve_retained_execution_evidence`, `details_preserve_visibility_and_read_authority`, `status_reads_audit_their_decisions` | 10 passed |
 | `mise run dev:journey -- server_registry 'test(=pg_github_delivery::a_code_review_report_becomes_one_check_and_one_comment_review)'` | 1 passed |

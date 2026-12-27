@@ -29,12 +29,9 @@ acceptance remain open.
 
 ## TASK-002
 
-- **Candidate:** `cf834b099` (repair of `f8186e578`; base `b0b62121a`, `main` `c16b21986`)
+- **Candidate:** `6ea5259a9` (repairs of `f8186e578`, `cf834b099`; base `b0b62121a`, `main` `c16b21986`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 2)
-- **Closed findings:** F1, F4.
+- **Verdict:** `FIX_REQUIRED` (Round 3)
+- **Closed findings:** F1, F4, B1 (F2), B3 (F5), B4.
 - **Open findings:**
-  - **B1 (REQ-001, F2):** `wire_batch.rs:67-112` excludes sparse-union and run-end children even though pinned Arrow slices/reconstructs them (`arrow-ipc/src/writer.rs:2705-2734`). Account for sliceable children, add regression test, and correct the execution record.
-  - **B2 (REQ-015, F3):** `verification_target.rs:190-195` uses `CROSS JOIN LATERAL wyrd.verification_target(...)`, executing the PL/pgSQL lookup per pair and hiding inner plans behind `Function Scan`. Resolve missing targets set-wise and expose actual Card index access in seeded EXPLAIN.
-  - **B3 (REQ-005, F5):** `pg_pull_request_reservations.rs:574-626` does not assert that the withdrawn member `m-review` actually received a late staged/acknowledged input after refusal. Add that assertion while keeping zero-selection, unchanged-authority, zero-dispatch, and healthy-sibling controls.
-  - **B4 (`AGENTS.md` rustdoc):** Add `///` rustdoc to `const SHARED` (`crates/vala/vala-verify/src/engine/tests/worker/limits.rs:162`) and `HeldFrame` `type Target` (`crates/vala/vala-verify-history/src/chain.rs:162`).
+  - **B2.1 (B2 / REQ-015):** `READ_MANY` in `crates/wyrd/wyrd-sql/src/queries/verification_target.rs:104-133` omits `OR c.status NOT IN ('active', 'deprecated')` from its readiness `CASE`, accepting `pending`/`failed`/`expired` Verifiers that `wyrd.verifier_readiness` refuses. Add that predicate and extend `targets_read_together_agree_with_each_alone` with `pending`, `failed`, and `expired` Verifiers expecting `verifier_unavailable`.

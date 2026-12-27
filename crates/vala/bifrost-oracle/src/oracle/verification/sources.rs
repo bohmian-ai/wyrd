@@ -923,17 +923,18 @@ impl Lifecycles {
     /// # Errors
     /// As [`Self::peek`].
     async fn next(&mut self) -> DataFusionResult<Option<Execution>> {
+        let ledger = self.ledger.clone();
         while let Some(identity) = self.peek().await? {
-            let Some(identity) = identity.map(str::to_owned) else {
+            let Some(identity) = identity else {
                 tracing::warn!("a published version names no execution");
                 self.skip();
                 continue;
             };
             // The identity and the copy an execution keeps.
-            let charge = self
-                .ledger
+            let charge = ledger
                 .try_charge(2 * identity.len() as u64)
                 .map_err(|refusal| pressure(&refusal))?;
+            let identity = identity.to_owned();
             let mut group = Some(Group {
                 versions: Vec::new(),
                 charge,

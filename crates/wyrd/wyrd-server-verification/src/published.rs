@@ -75,9 +75,7 @@ pub(crate) enum Found {
     Queued {
         /// The row, whose Cards the caller authorized.
         row: Box<ExecutionStatus>,
-        /// The history the row selects; `None` when it selects none, or one
-        /// not whole in the statement, as when the row advanced after the
-        /// statement began.
+        /// The history the row selects; `None` when it selects none.
         history: Option<Box<History>>,
     },
 }
@@ -118,8 +116,10 @@ impl<'q> PublishedReader<'q> {
     /// # Errors
     /// Returns the refusal of `authorize` or `queued`, the query's own
     /// refusal, and `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the
-    /// published versions contradict each other or their history, a published
-    /// end's selected frame is not visible, or memory for a buffer is refused.
+    /// published versions contradict each other or their history, a frame of
+    /// the selected history is not visible, or memory for a buffer is refused.
+    /// A queue row that advanced after the statement began can select a frame
+    /// it does not hold; that read is refused too, never made again here.
     pub(crate) async fn read<F>(
         &self,
         execution: ExecutionId,
@@ -471,18 +471,15 @@ where
     async fn finish(mut self) -> Result<Option<Found>, WyrdError> {
         self.decide().await?;
         let history = self.folding.take().map(Folding::finish);
+        let mut history = history.transpose().map_err(StateError::from)?;
         let lifecycle = match self.answer.take() {
             Some(Answer::Ended(lifecycle)) => lifecycle,
             Some(Answer::Queued(row)) => {
-                let history = match history {
-                    None | Some(Err(HistoryError::Missing { .. })) => None,
-                    Some(history) => Some(Box::new(history.map_err(StateError::from)?)),
-                };
+                let history = history.map(Box::new);
                 return Ok(Some(Found::Queued { row, history }));
             }
             Some(Answer::Neither) | None => return self.alone(),
         };
-        let mut history = history.transpose().map_err(StateError::from)?;
         if let Some(history) = &mut history {
             let won = match &lifecycle.terminal {
                 Some(Terminal {

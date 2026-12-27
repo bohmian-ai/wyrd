@@ -2,6 +2,7 @@
 
 use arrow::array::{AsArray as _, RecordBatch};
 use arrow::datatypes::DataType;
+use axum::http::StatusCode;
 use chrono::{Duration, SecondsFormat};
 use serde_json::Value;
 use tracing::Instrument as _;
@@ -14,6 +15,7 @@ use wyrd_testing::server_journeys::github_pr::expire_receipts;
 
 use super::memory::long;
 use super::publication::EXECUTIONS;
+use super::visibility::{NOT_FOUND, UNAVAILABLE};
 use super::{HISTORY, Site, agent_turn, successor};
 use crate::pg_verification_routes::user;
 
@@ -43,31 +45,43 @@ impl Site {
         (chain, written)
     }
 
-    /// One detail of `execution` read once every cache is warm, and each
-    /// statement it cost; `capture` holds the rest of its cost.
+    /// The answer to one detail read of `execution` once every cache is warm,
+    /// which must cost one Bifrost statement and, while the execution is
+    /// `live`, one queue read, and nothing else.
     ///
     /// What a flush published is announced after it returns. The announcement
     /// made here comes behind those, so none is left to drop the cut that the
     /// first read warms.
     ///
     /// # Panics
-    /// Panics when a flush or read fails, or the two reads differ.
+    /// Panics when a flush fails, or the read costs anything else.
     async fn measured(
         &self,
         capture: &StatementCapture,
         execution: ExecutionId,
-    ) -> (Value, Vec<(String, String)>) {
+        live: bool,
+    ) -> (StatusCode, Value) {
         self.server.flush_bifrost().await.expect("Scribe flushes");
         forget_read_cuts(&self.pool).await;
-        let warm = self.detail(&self.editor, execution).await;
+        self.answer(&self.editor, execution).await;
         let _ = (capture.take(), capture.take_submissions());
         let _ = capture.take_tenant_bindings();
-        let detail = self
-            .detail(&self.editor, execution)
+        let answer = self
+            .answer(&self.editor, execution)
             .instrument(tracing::info_span!("detail.request"))
             .await;
-        assert_eq!(detail, warm);
-        (detail, capture.take())
+        let queries = usize::from(live);
+        assert_eq!(capture.take_submissions(), 1, "{answer:?}");
+        assert_eq!(capture.take_tenant_bindings(), queries, "{answer:?}");
+        let mut statements = capture.take();
+        if live {
+            // What opens and ends the one tenant-bound transaction.
+            statements.retain(|(_, sql)| !sql.contains("set_config") && sql != "COMMIT");
+        }
+        assert_eq!(statements.len(), queries, "{answer:?}: {statements:?}");
+        let queue = |(_, sql): &(_, String)| sql.contains("wyrd.verification_queue");
+        assert!(statements.iter().all(queue), "{statements:?}");
+        answer
     }
 
     /// Store `written`, the last revisions before `chain`'s end, once more, and
@@ -316,25 +330,16 @@ async fn a_detail_costs_one_statement_whatever_its_history() {
                 "retired" => site.retire(execution).await,
                 _ => {}
             }
-            let (detail, mut statements) = site.measured(capture, execution).await;
+            let live = state == "live";
+            let (status, detail) = site.measured(capture, execution, live).await;
             let at = format!("{state} at {revisions} revisions, buried: {buried}");
             let first = served.get_or_insert_with(|| detail.clone());
-            assert_eq!(&detail, first, "{at}");
+            assert_eq!((status, &detail), (StatusCode::OK, &*first), "{at}");
             assert_eq!(
                 detail["outcome"]["evidence"]["answer"],
                 serde_json::json!({"kind": "json", "value": 1}),
                 "{at}: {detail}"
             );
-            assert_eq!(capture.take_submissions(), 1, "{at}");
-            let queries = usize::from(state == "live");
-            assert_eq!(capture.take_tenant_bindings(), queries, "{at}");
-            if state == "live" {
-                // What opens and ends the one tenant-bound transaction.
-                statements.retain(|(_, sql)| !sql.contains("set_config") && sql != "COMMIT");
-            }
-            assert_eq!(statements.len(), queries, "{at}: {statements:?}");
-            let queue = |(_, sql): &(_, String)| sql.contains("wyrd.verification_queue");
-            assert!(statements.iter().all(queue), "{at}: {statements:?}");
         }
         worker.stop().await;
 
@@ -353,5 +358,43 @@ async fn a_detail_costs_one_statement_whatever_its_history() {
         assert!(rows > usize::try_from(revisions).expect("a count"));
         assert!(plan.contains(&format!("output_rows={rows},")), "{plan}");
     }
+    site.server.shutdown().await.expect("the server stops");
+}
+
+/// A live execution whose selected history lacks a revision is unavailable at
+/// the cost of any live read: its history is not looked for twice. Once the
+/// revision is stored the same read, at the same cost, finds an execution that
+/// has not completed and so has no details.
+///
+/// # Panics
+/// Panics when either read is answered otherwise, or costs more
+/// than one Bifrost statement and one queue read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incomplete_live_history_is_refused_in_one_statement() {
+    let capture = StatementCapture::installed(&["detail.request"]);
+    let site = Site::start(agent_turn).await;
+    let execution = site.submit_to(&site.assertion).await;
+    let input = site.row(execution).await.selected();
+    let missing = successor(&site.folded(execution, input).await.chain);
+    let selected = successor(&missing.chain());
+    site.store(&selected.frames().collect::<Vec<_>>()).await;
+    site.repoint(execution, selected.pointer()).await;
+
+    let (status, refused) = site.measured(capture, execution, true).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some(UNAVAILABLE)),
+        "{refused}"
+    );
+
+    site.store(&missing.frames().collect::<Vec<_>>()).await;
+    let (status, unfinished) = site.measured(capture, execution, true).await;
+    assert_eq!(
+        (status, unfinished["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some(NOT_FOUND)),
+        "{unfinished}"
+    );
+    let row = site.row(execution).await;
+    assert_eq!(row.selected(), selected.pointer(), "nothing advanced it");
     site.server.shutdown().await.expect("the server stops");
 }

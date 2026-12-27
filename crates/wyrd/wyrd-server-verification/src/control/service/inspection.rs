@@ -936,8 +936,7 @@ impl<'a> VerificationControl<'a> {
     }
 
     /// Serve an execution whose row `queued`, its Cards authorized, selects
-    /// `history`. Only a row that advanced after the statement began selects
-    /// one that is not whole there, which is then read by itself with `query`.
+    /// `history`, when it selects one.
     ///
     /// The status and any failure are the row's. An outcome the history
     /// selected is returned only once the row completed with it; until then,
@@ -953,18 +952,9 @@ impl<'a> VerificationControl<'a> {
         query: AuthorizedQueryRunner,
     ) -> Result<Retained, WyrdError> {
         let (mut revision, mut state, mut admission) = (0, ExecutionState::fresh(), None);
-        if let Some(progress) = queued.progress {
-            let tenant = read.caller.data_tenant_id;
-            let memory = self.state.resources.memory();
-            let (key, selected) = history::selected(tenant, read.execution_id, progress);
-            let history = if let Some(history) = history {
-                *history
-            } else {
-                let frames = ScribeFrames::new(query.clone(), key, selected.revision, memory);
-                read_history(frames, memory, key, selected).await?
-            };
-            (revision, state, admission) =
-                (selected.revision, history.state, Some(history.admission));
+        if let Some(history) = history {
+            revision = history.chain.selected().revision;
+            (state, admission) = (history.state, Some(history.admission));
         }
         state.failure = None;
         if queued.state.status != VerificationExecutionStatus::Completed {

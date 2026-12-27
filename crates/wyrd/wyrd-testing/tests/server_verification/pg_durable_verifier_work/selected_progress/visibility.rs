@@ -27,9 +27,9 @@ const SOURCES: [&str; 4] = [
 /// What every report says.
 const REPORT: &str = "Looks good.";
 /// The refusal of an execution that is unknown or hidden.
-const NOT_FOUND: &str = "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND";
+pub(super) const NOT_FOUND: &str = "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND";
 /// The refusal of records that cannot be read as one history.
-const UNAVAILABLE: &str = "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
+pub(super) const UNAVAILABLE: &str = "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
 /// The refusal of a caller without a grant.
 const DENIED: &str = "WYRD_PERMISSION_403_DENIED_RBAC";
 
@@ -73,10 +73,15 @@ impl Site {
     /// # Panics
     /// Panics when they are refused.
     pub(super) async fn detail(&self, jwt: &str, execution: ExecutionId) -> Value {
-        let uri = format!("{}/details", uri(execution));
-        let (status, details) = self.send(jwt, (Method::GET, uri), &Value::Null).await;
+        let (status, details) = self.answer(jwt, execution).await;
         assert_eq!(status, StatusCode::OK, "{details}");
         details
+    }
+
+    /// What `jwt` is answered when it asks for the details of `execution`.
+    pub(super) async fn answer(&self, jwt: &str, execution: ExecutionId) -> (StatusCode, Value) {
+        let uri = format!("{}/details", uri(execution));
+        self.send(jwt, (Method::GET, uri), &Value::Null).await
     }
 
     /// Check that status and details of `execution` both refuse `jwt` with

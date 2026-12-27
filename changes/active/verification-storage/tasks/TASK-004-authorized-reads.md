@@ -88,8 +88,8 @@ Limits:
   cached. A miss is one shared lookup each. A status read adds the approval
   and dispatch reads the budget leaves separate, where there may be any.
 - A row that advances after the statement began can select a revision the
-  statement does not hold. Only then is the exact pair read again, in one more
-  Bifrost statement.
+  statement does not hold. That read is refused as unavailable, like any
+  incomplete selected history, and the caller asks again.
 - A lane is ordered, so a stalled lifecycle batch delays the later history of
   executions in its lane. 003 chose the shared lane.
 - When a direct outcome's frames are lost but its summary is not, `results`
@@ -177,6 +177,23 @@ A flush announces what it published after it returns, which could drop the
 cached cut between the warming and the measured read. The check now waits for
 those announcements before it warms the caches. Every read it measures counts.
 
+### Repair of review round 3
+
+Tested tree: the commit that adds this section. It repairs what was left of F5
+and F6 of [review.md](../review.md).
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- bifrost-oracle 'test(/^oracle::verification::sources::tests::/)'` | 7 passed |
+| `mise run dev:test -- wyrd-server-verification 'test(/published::tests::/)'` | 2 passed |
+| `mise run dev:journey -- server_verification` with `selected_progress::reads::` and `selected_progress::visibility::` | 5 passed |
+| `mise run fmt:check`, `mise run lints`, `mise exec -- git diff --check` | passed |
+
+- **F5.** No live read makes a second Bifrost statement for its history. A
+  selected history that is not whole in the first is unavailable.
+- **F6.** An execution's identity is charged from the stored row before it is
+  copied.
+
 ## Acceptance
 
 1. **REQ-001, REQ-004, REQ-015.** At the reservation boundary exhaust item
@@ -261,6 +278,11 @@ those announcements before it warms the caches. Every read it measures counts.
    no PostgreSQL statement or tenant binding in the others, all three answers
    are equal, and the plan restricts every scan to the execution. A separate
    queue lookup is the capture's control.
+   `an_incomplete_live_history_is_refused_in_one_statement` selects a revision
+   whose predecessor is not stored. It fails if that is not refused as
+   unavailable, or costs more than one Bifrost statement and one queue lookup.
+   Storing the predecessor is the control: the same read then finds an
+   execution that has not completed.
    `a_claim_reads_any_history_in_one_statement` also reads
    `execution_inputs` through SQL by execution and admission. It fails if a
    scan lacks that predicate or opens a file of another admission day.

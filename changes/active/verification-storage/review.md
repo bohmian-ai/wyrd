@@ -47,9 +47,9 @@ acceptance remain open.
 
 ## TASK-004
 
-- **Candidate:** `197b2e971` (repairs of `10ad01888`, `a878e3c91`, `ebe1c570b`, `4e3aec8eb`; base `913452c13`, `main` `e938319b4`)
+- **Candidate:** `246d29fa8` (repairs of `10ad01888`, `a878e3c91`, `ebe1c570b`, `4e3aec8eb`, `197b2e971`; base `913452c13`, `main` `e938319b4`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 4)
+- **Verdict:** `FIX_REQUIRED` (Round 5)
 - **Closed findings:** F1, F2, F3, F4, F5, F6, F7, F8, F9.
 - **Open findings:**
-  - **F10 (`AGENTS.md` test integrity):** `reads.rs:66-72` discards the warm-up response and drops `assert_eq!(detail, warm)`. Restore comparing both status and body between warm-up and measured responses while keeping the new capture assertions.
+  - **F10 (`AGENTS.md` test integrity):** `reads.rs:76-79` strips `instance` from every response including successful ones; restrict normalization to non-success/problem-json refusals (`if !status.is_success()`) and preserve successful bodies intact.

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use vala_verify_history::{Admission, Extent, Fact};
 use wyrd_spec::card::verifier::{
-    Action, Check, DependsOn, InputSlot, PathSegment, Reference, ReferenceRoot, Requirement, Step,
-    VerifierSpec, WorkspaceSource,
+    Action, AgentCall, Check, DependsOn, InputSlot, PathSegment, Reference, ReferenceRoot,
+    Requirement, Step, VerifierSpec,
 };
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
@@ -18,7 +18,7 @@ use wyrd_spec::verification::state::ControlRecord;
 
 use super::{declared_bytes, owed};
 
-/// The length each fact follows; the frames facts share are not counted.
+/// The length each fact follows.
 const PREFIX: u64 = size_of::<u64>() as u64;
 
 /// Whether `spec` over `input`, whose revision takes `recorded`, could
@@ -92,55 +92,61 @@ impl<'a> Plan<'a> {
                 .prerequisites()
                 .into_iter()
                 .all(|id| self.steps.contains_key(id));
-        let reads = match &step.action {
-            Action::Extract { from, .. } => from
-                .iter()
-                .all(|from| self.resolves(from, Some(step)) && self.supplied(from).is_none()),
-            Action::Agent(call) => {
-                self.resolve(call.inputs.values(), Some(step))
-                    && self.mounts(call.workspace.values(), Some(step))
-            }
-            Action::Code(call) => self.resolve(call.inputs.values(), Some(step)),
-            Action::Approval { .. } => true,
-        };
-        if !runs || !reads {
+        if !runs {
             return None;
         }
-        let Some(foreach) = &step.foreach else {
-            return Some(1);
+        let members = match &step.foreach {
+            None => 1,
+            Some(foreach) if foreach.items.is_none() => foreach.count.unwrap_or(0),
+            Some(foreach) => {
+                let members = u32::try_from(self.items(step)?.len()).ok()?;
+                if foreach.max_items.is_some_and(|most| members > most) {
+                    return None;
+                }
+                members
+            }
         };
-        let Some(items) = &foreach.items else {
-            return Some(foreach.count.unwrap_or(0));
+        let reads = match &step.action {
+            // JSON is no evidence to extract from.
+            Action::Extract {
+                from: Some(from), ..
+            } if self.supplied(from).is_some() => return None,
+            Action::Extract { from, .. } => from.iter().collect(),
+            Action::Agent(call) => reads(call),
+            Action::Code(call) => call.inputs.values().collect(),
+            Action::Approval { .. } => Vec::new(),
         };
-        let items = self::items(self.supplied(items)?, &items.path)?;
-        let members = u32::try_from(items.len()).ok()?;
-        foreach
-            .max_items
-            .is_none_or(|most| members <= most)
-            .then_some(members)
+        // One member without its values keeps every member from running.
+        (self.resolving(&reads, Some(step), members) == Some(members)).then_some(members)
     }
 
-    /// Whether every workspace source certainly has a value; a fixed
-    /// Artifact is attached before anything runs.
-    fn mounts<'r>(
-        &self,
-        mut sources: impl Iterator<Item = &'r WorkspaceSource>,
-        step: Option<&Step>,
-    ) -> bool {
-        sources.all(|source| {
-            source
-                .reference()
-                .is_none_or(|reference| self.resolves(reference, step))
-        })
+    /// The items `step` fans out over, when the array was supplied.
+    fn items(&self, step: &Step) -> Option<Vec<&'a Value>> {
+        let reference = step.foreach.as_ref()?.items.as_ref()?;
+        items(self.supplied(reference)?, &reference.path)
     }
 
-    /// Whether all of `references` certainly have a value.
-    fn resolve<'r>(
+    /// How many of the `members` of `step`, or of the one invocation of a
+    /// whole-Verifier check, certainly have a value for all of `references`;
+    /// `None` when one that does not read the item might have none.
+    fn resolving(
         &self,
-        mut references: impl Iterator<Item = &'r Reference>,
+        references: &[&Reference],
         step: Option<&Step>,
-    ) -> bool {
-        references.all(|reference| self.resolves(reference, step))
+        members: u32,
+    ) -> Option<u32> {
+        let (own, shared): (Vec<&Reference>, Vec<_>) = references
+            .iter()
+            .partition(|reference| reference.root == ReferenceRoot::Item);
+        if !shared.iter().all(|shared| self.resolves(shared, step)) {
+            return None;
+        }
+        if own.is_empty() {
+            return Some(members);
+        }
+        let items = self.items(step?)?;
+        let has = |item: &&&Value| own.iter().all(|own| select(item, &own.path).is_some());
+        u32::try_from(items.iter().filter(has).count()).ok()
     }
 
     /// The JSON input `reference` starts from, when it was supplied.
@@ -151,8 +157,9 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// Whether `reference`, read by an invocation of `step` or by a
-    /// whole-Verifier check, certainly has a value.
+    /// Whether `reference`, read by every invocation of `step` or by a
+    /// whole-Verifier check, certainly has a value. One to the item depends
+    /// on the member, which [`Self::resolving`] decides.
     fn resolves(&self, reference: &Reference, step: Option<&Step>) -> bool {
         let whole = reference.path.is_empty();
         let own = |id: &TaskId| step.is_some_and(|step| step.id == *id);
@@ -187,34 +194,27 @@ impl<'a> Plan<'a> {
             ReferenceRoot::StepStatus(_)
             | ReferenceRoot::RequirementId
             | ReferenceRoot::RequirementStatement => true,
-            ReferenceRoot::Item => {
-                let items =
-                    |step: &Step| step.foreach.as_ref().is_some_and(|it| it.items.is_some());
-                whole && step.is_some_and(items)
-            }
             ReferenceRoot::ItemIndex => step.is_some_and(|step| step.foreach.is_some()),
             ReferenceRoot::IterationIndex => step.is_some_and(|step| step.repeat.is_some()),
             ReferenceRoot::IterationPrevious => {
                 whole && step.is_some_and(|step| step.repeat.is_some())
             }
-            ReferenceRoot::IterationOutput => false,
+            ReferenceRoot::Item | ReferenceRoot::IterationOutput => false,
         }
     }
 
-    /// Whether the check of `requirement`, a requirement of `step` or of the
-    /// whole Verifier, certainly runs.
-    fn checks(&self, requirement: &Requirement, step: Option<&Step>) -> bool {
-        match &requirement.check {
-            Check::Assert { path, each, .. } => self.resolve(path.iter().chain(each), step),
-            Check::Trace(trace) => self.resolves(&trace.on, step),
-            Check::Agent(check) => {
-                self.agents
-                    && self.resolve(check.call.inputs.values(), step)
-                    && self.mounts(check.call.workspace.values(), step)
-            }
-            Check::Code(check) => self.resolve(check.call.inputs.values(), step),
-            Check::Drift(_) => true,
-        }
+    /// How many of the `members` of `step` certainly run the check of
+    /// `requirement`; one that lacks a value settles without running.
+    fn checks(&self, requirement: &Requirement, step: Option<&Step>, members: u32) -> u32 {
+        let reads = match &requirement.check {
+            Check::Agent(_) if !self.agents => return 0,
+            Check::Assert { path, each, .. } => path.iter().chain(each).collect(),
+            Check::Trace(trace) => vec![&trace.on],
+            Check::Agent(check) => reads(&check.call),
+            Check::Code(check) => check.call.inputs.values().collect(),
+            Check::Drift(_) => Vec::new(),
+        };
+        self.resolving(&reads, step, members).unwrap_or(0)
     }
 
     /// Every check that certainly runs, with the step it belongs to and how
@@ -227,7 +227,10 @@ impl<'a> Plan<'a> {
                 requirements.map(move |requirement| (requirement, Some(step), members))
             })
             .chain(self.spec.requirements.iter().map(|it| (it, None, 1)))
-            .filter(|(requirement, step, _)| self.checks(requirement, *step))
+            .map(|(requirement, step, members)| {
+                (requirement, step, self.checks(requirement, step, members))
+            })
+            .filter(|(_, _, times)| *times > 0)
     }
 
     /// Agent invocations that certainly run.
@@ -243,11 +246,10 @@ impl<'a> Plan<'a> {
     }
 
     /// What freezing the items of every fanout that certainly runs over a
-    /// supplied array records, in batches others share. None is copied.
+    /// supplied array records, without frame headers. None is copied.
     fn frozen(&self) -> Extent {
         let frozen = self.steps.values().filter_map(|(step, _)| {
-            let reference = step.foreach.as_ref()?.items.as_ref()?;
-            let items = items(self.supplied(reference)?, &reference.path)?;
+            let items = self.items(step)?;
             // Every item but the first follows a comma.
             let commas = (items.len() as u64).saturating_sub(1);
             let encoded = items.iter().filter_map(|item| Extent::encoded(item).ok());
@@ -263,7 +265,8 @@ impl<'a> Plan<'a> {
         frozen.fold(Extent::default(), Extent::plus)
     }
 
-    /// The least all of it records and has the outcome repeat.
+    /// The least all of it records and has the outcome repeat. One revision
+    /// of everything takes the fewest frame headers it can be recorded with.
     fn least(&self) -> Extent {
         let actions = self.steps.values().map(|&(step, members)| {
             let answered = InvocationSettlement::Action {
@@ -282,11 +285,11 @@ impl<'a> Plan<'a> {
             // An approval is also recorded when it is reached.
             let reached = u64::from(matches!(step.action, Action::Approval { .. }));
             let once = invocation(&step.id, Some(step), &answered);
-            once.plus(Extent {
+            let reached = Extent {
                 bytes: 0,
                 facts: reached,
-            })
-            .times(members.into())
+            };
+            (once.0.plus(reached), once.1, members)
         });
         let checks = self.requirements().map(|(requirement, step, times)| {
             let (item, iteration) = instance(step);
@@ -311,10 +314,37 @@ impl<'a> Plan<'a> {
                     tool_calls: Vec::new(),
                 }),
             };
-            invocation(&requirement.id, step, &judged).times(times.into())
+            let (recorded, repeated) = invocation(&requirement.id, step, &judged);
+            (recorded, repeated, times)
         });
-        actions.chain(checks).fold(self.frozen(), Extent::plus)
+        let nothing = Extent::default();
+        let (recorded, repeated) = actions.chain(checks).fold(
+            (self.frozen(), nothing),
+            |(recorded, repeated), (one, again, times)| {
+                let times = times.into();
+                (
+                    recorded.plus(one.times(times)),
+                    repeated.plus(again.times(times)),
+                )
+            },
+        );
+        if recorded == nothing {
+            return nothing;
+        }
+        // The payload already has the one prefix `fact` adds.
+        let framed = Extent {
+            facts: recorded.facts,
+            ..Extent::fact(recorded.bytes.saturating_sub(PREFIX))
+        };
+        framed.plus(repeated)
     }
+}
+
+/// What an Agent call reads. A fixed Artifact is attached before anything
+/// runs, so it reads nothing.
+fn reads(call: &AgentCall) -> Vec<&Reference> {
+    let mounted = call.workspace.values().filter_map(|it| it.reference());
+    call.inputs.values().chain(mounted).collect()
 }
 
 /// The first item and iteration of `step`, where it has any.
@@ -325,10 +355,14 @@ fn instance(step: Option<&Step>) -> (Option<u32>, Option<u32>) {
     )
 }
 
-/// What one invocation of `block` that ended with `settlement` at once takes
-/// in a batch others share, and has the outcome repeat; nothing when it does
-/// not encode, which its own capture refuses.
-fn invocation(block: &TaskId, step: Option<&Step>, settlement: &InvocationSettlement) -> Extent {
+/// What one invocation of `block` that ended with `settlement` at once
+/// records, without frame headers, and what the outcome repeats of it;
+/// nothing when it does not encode, which its own capture refuses.
+fn invocation(
+    block: &TaskId,
+    step: Option<&Step>,
+    settlement: &InvocationSettlement,
+) -> (Extent, Extent) {
     let (item_index, iteration_index) = instance(step);
     let began = Extent::encoded(&Fact::Began {
         sequence: 1,
@@ -342,11 +376,17 @@ fn invocation(block: &TaskId, step: Option<&Step>, settlement: &InvocationSettle
     let settled = Extent::encoded(&Fact::Settled {
         sequence: 1,
         settlement: Cow::Borrowed(settlement),
-    });
-    Extent {
-        bytes: 2 * PREFIX + began.unwrap_or(0) + 2 * settled.unwrap_or(0),
+    })
+    .unwrap_or(0);
+    let recorded = Extent {
+        bytes: 2 * PREFIX + began.unwrap_or(0) + settled,
         facts: 2,
-    }
+    };
+    let repeated = Extent {
+        bytes: settled,
+        facts: 0,
+    };
+    (recorded, repeated)
 }
 
 /// What `path` selects in `value`, if all of it is there; below a wildcard,

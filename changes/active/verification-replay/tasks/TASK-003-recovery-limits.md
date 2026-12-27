@@ -53,8 +53,12 @@ hosted activation or performance sweep.
    certain action and check: 24,999 members fill all 49,999 ordinary facts and
    are accepted, and one whole-Verifier assertion more is refused. A supplied
    array is frozen as one more fact that stores its items again: 24,998 items
-   are accepted and 24,999 refused, nested selections included, and one item
-   is refused once its two copies pass the ordinary bytes. A graph
+   are accepted and 24,999 refused, nested selections included. One item is
+   accepted 2 KiB below the ordinary bytes less its two copies' frame headers
+   and refused at them, where only the headers do not fit. A step that reads
+   `item.title` counts the same when every item has it and not at all when one
+   or all lack it, since then no member runs; a check that reads it counts
+   for exactly the items that have it. A graph
    whose paths rejoin twenty times is decided in one pass. Work behind a
    condition is not counted.
 2. **REQ-006, 007, 008 — Concurrent admission.** At the real effect boundary

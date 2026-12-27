@@ -11,7 +11,7 @@ use std::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use vala_verify_history::{Extent, Frame, History, Pointer};
+use vala_verify_history::{Extent, FRAME_BYTES, Frame, History, Pointer};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
@@ -1676,7 +1676,9 @@ fn only_a_wholly_durable_input_is_selected() {
 /// little, or its steps and checks certainly make more invocations than fit,
 /// down to the last fact and however their paths rejoin. The items a fanout
 /// freezes before its first member are one more fact and are stored once
-/// more. Work that might never run is not held against it.
+/// more, in frames of their own. A step or check that reads a field of its
+/// item counts only where every value is there. Work that might never run is
+/// not held against it.
 ///
 /// # Panics
 /// Panics when impossible work is staged, possible work is refused, or a
@@ -1752,10 +1754,30 @@ fn work_that_can_never_fit_is_refused() {
     let ordinary = usize::try_from(Extent::ORDINARY.bytes).expect("addressable");
     let text = |length: usize| json!("x".repeat(length));
     let members = |count: usize| json!(vec![0; count]);
-    // One item takes its bytes in the input and again once frozen; frame
-    // headers and what else is recorded beside them are less than `beside`.
-    let beside = 16 * 1024;
+    // One item takes its bytes in the input and again once frozen, each in as
+    // many frames; what else is recorded beside them is less than `beside`.
+    let header = Extent::fact(0).bytes - size_of::<u64>() as u64;
+    let copy = Extent::ORDINARY.bytes / 2;
+    let headers = 2 * header * copy.div_ceil(FRAME_BYTES as u64);
+    let headers = usize::try_from(headers).expect("addressable");
+    let beside = 2 * 1024;
     let item = |stored: usize| json!([text(stored / 2)]);
+    let titled = |with: usize, without: usize| {
+        let mut items = vec![json!({ "title": 0 }); with];
+        items.extend(vec![json!({}); without]);
+        json!(items)
+    };
+    let reads = json!({ "kind": "code", "entrypoint": "f",
+        "source": { "inline": "def f(): ..." }, "inputs": { "title": "item.title" } });
+    let items = json!({ "items": "inputs.answer", "max_items": 100_000 });
+    let read = fanout(0, json!({ "foreach": items, "action": reads }));
+    let judged = fanout(
+        0,
+        json!({ "foreach": items, "requirements": [{
+            "id": "titled", "statement": "It has a title.",
+            "check": { "kind": "assert", "path": "item.title", "operator": "equals", "expected": 0 }
+        }] }),
+    );
     for (case, spec, answer, fits) in [
         ("a small input", &*target.spec, text(1), true),
         ("a filling input", &*target.spec, text(ordinary), false),
@@ -1795,10 +1817,31 @@ fn work_that_can_never_fit_is_refused() {
         (
             "an item stored twice",
             &every,
-            item(ordinary - beside),
+            item(ordinary - headers - beside),
             true,
         ),
-        ("an item too long", &every, item(ordinary), false),
+        (
+            "an item only its frames keep out",
+            &every,
+            item(ordinary - headers),
+            false,
+        ),
+        ("a field of every item", &read, titled(24_998, 0), true),
+        ("a field of one too many", &read, titled(24_999, 0), false),
+        ("a field one item lacks", &read, titled(24_998, 1), true),
+        ("a field no item has", &read, titled(0, 24_999), true),
+        (
+            "checks of the items with a field",
+            &judged,
+            titled(4_998, 15_002),
+            true,
+        ),
+        (
+            "one check of an item too many",
+            &judged,
+            titled(4_999, 15_001),
+            false,
+        ),
         ("a diamond that fits", &diamond(8_333), text(1), true),
         ("a diamond too wide", &diamond(8_334), text(1), false),
         (

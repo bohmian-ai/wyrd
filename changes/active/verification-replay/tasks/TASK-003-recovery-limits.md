@@ -78,7 +78,8 @@ hosted activation or performance sweep.
    verdict the run has yet to compute. An Agent step's output counts only when
    the budget covers every Agent the Verifier could run: 25,000 members after
    one that stops at its second iteration are accepted on a budget of 1 and
-   refused on 2. Iterations known before the run to be needed count, with
+   refused on 2. A check that lacks a supplied value spends none of it.
+   Iterations known before the run to be needed count, with
    their checks: 12,501 Agent members that each stop at their second are
    accepted on a budget of 24,999 and refused on 25,000, and 12,499 such Code
    members are accepted and 12,500 refused. Each member counts its own: when

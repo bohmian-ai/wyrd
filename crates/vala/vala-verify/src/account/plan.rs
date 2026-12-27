@@ -262,6 +262,12 @@ impl<'a> Plan<'a> {
         if !shared.all(|shared| self.resolves(shared, step)) {
             return None;
         }
+        self.having(references, step, members)
+    }
+
+    /// How many of the `members` of `step` have a value for each of
+    /// `references` that reads the item; `None` when its items are unknown.
+    fn having(&self, references: &[&Reference], step: Option<&Step>, members: u32) -> Option<u32> {
         if !references.iter().any(|it| of_item(it)) {
             return Some(members);
         }
@@ -382,14 +388,9 @@ impl<'a> Plan<'a> {
     }
 
     /// The most Agent invocations the Verifier could make: every action, with
-    /// its retries, and every check of each iteration there could be.
+    /// its retries, and every check of each iteration there could be, except
+    /// where a supplied value it reads is missing.
     fn most(&self) -> u64 {
-        let checks = |requirements: &[Requirement]| {
-            let agents = requirements
-                .iter()
-                .filter(|it| matches!(it.check, Check::Agent(_)));
-            agents.count() as u64
-        };
         let steps = self.spec.steps.iter().map(|step| {
             let members = step.foreach.as_ref().map_or(1, |foreach| {
                 let supplied = self.items(step).map(|items| items.len());
@@ -399,12 +400,34 @@ impl<'a> Plan<'a> {
             });
             let iterations = self.iterations(step, members, &[]).most;
             let action = match step.action {
-                Action::Agent(_) => 1 + u64::from(step.retries),
+                Action::Agent(_) => iterations.saturating_mul(1 + u64::from(step.retries)),
                 _ => 0,
             };
-            iterations.saturating_mul(action + checks(&step.requirements))
+            let checks = self.judged(&step.requirements).map(|reads| {
+                if !reads.iter().any(|it| of_item(it)) {
+                    return iterations;
+                }
+                let members = self.having(&reads, Some(step), members).unwrap_or(members);
+                self.iterations(step, members, &reads).most
+            });
+            checks.fold(action, u64::saturating_add)
         });
-        steps.fold(checks(&self.spec.requirements), u64::saturating_add)
+        let whole = self.judged(&self.spec.requirements).count() as u64;
+        steps.fold(whole, u64::saturating_add)
+    }
+
+    /// What each Agent check among `requirements` reads, unless a supplied
+    /// input lacks it: the check then settles without spending the budget.
+    fn judged(&self, requirements: &'a [Requirement]) -> impl Iterator<Item = Vec<&'a Reference>> {
+        let lacks = |it: &Reference| {
+            let supplied = self.supplied(it);
+            supplied.is_some_and(|value| select(value, &it.path).is_none())
+        };
+        let checks = requirements.iter().filter_map(|it| match &it.check {
+            Check::Agent(check) => Some(reads(&check.call)),
+            _ => None,
+        });
+        checks.filter(move |reads| !reads.iter().any(|it| lacks(it)))
     }
 
     /// Every step whose action certainly runs, and how many times it does: once

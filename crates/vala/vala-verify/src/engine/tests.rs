@@ -1935,6 +1935,19 @@ fn work_that_can_never_fit_is_refused() {
             serde_json::from_value(agent.clone()).expect("an action");
         spec
     };
+    // Beside the one Agent step, a repeat over the input has an Agent check of
+    // `reference`.
+    let weighed = |budget, reference: &str| {
+        let mut spec = spending(budget, json!({}));
+        let mut step = partly.steps[0].clone();
+        step.id = TaskId::new("weighed").expect("task id");
+        let mut check = reads(reference);
+        check["kind"] = json!("agent");
+        let sound = json!([{ "id": "sound", "statement": "It is sound.", "check": check }]);
+        step.requirements = serde_json::from_value(sound).expect("requirements");
+        spec.steps.push(step);
+        spec
+    };
     // One long item among `count`, which leaves `free` bytes once frozen.
     let long = |free: usize, count: usize| {
         let mut items = vec![json!(0); count - 1];
@@ -2413,6 +2426,30 @@ fn work_that_can_never_fit_is_refused() {
             "one item too many with checked iterations",
             &partly,
             titled(2_501, 7_499),
+            false,
+        ),
+        (
+            "a budget for the items a check can read",
+            &weighed(2, "item.title"),
+            titled(1, 1),
+            false,
+        ),
+        (
+            "a budget short of the items a check can read",
+            &weighed(1, "item.title"),
+            titled(1, 1),
+            true,
+        ),
+        (
+            "a budget short of every item a check can read",
+            &weighed(2, "item.title"),
+            titled(2, 0),
+            true,
+        ),
+        (
+            "a budget beside a check of nothing",
+            &weighed(1, "inputs.answer[2]"),
+            titled(1, 1),
             false,
         ),
         ("costly checks", &costly(&code), text(1), false),

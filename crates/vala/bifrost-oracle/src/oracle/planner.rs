@@ -94,13 +94,30 @@ pub(super) enum VerificationRowScope {
     /// Principal holds only the listed `(kind_wire_name, card_name, uid)` card
     /// scopes, sorted and deduplicated.
     Scoped(Vec<(&'static str, String, Option<String>)>),
+    /// The query reads the published executions as far as the reader is
+    /// granted, whose rows are limited as the second scope says.
+    Published(super::verification::ExecutionAccess, Box<Self>),
 }
 
 impl VerificationRowScope {
     /// Derives the canonical verification row-visibility scope for `context`
-    /// over `cuts`.
+    /// over `cuts`, of which it may read the published executions as `access`
+    /// says.
     #[must_use]
-    pub(super) fn for_query(context: &AuthorizedQueryContext, cuts: &[PinnedSealedTable]) -> Self {
+    pub(super) fn for_query(
+        context: &AuthorizedQueryContext,
+        cuts: &[PinnedSealedTable],
+        access: Option<super::verification::ExecutionAccess>,
+    ) -> Self {
+        let rows = Self::rows(context, cuts);
+        match access {
+            Some(access) => Self::Published(access, Box::new(rows)),
+            None => rows,
+        }
+    }
+
+    /// The rows of the parent-scoped tables among `cuts` that `context` sees.
+    fn rows(context: &AuthorizedQueryContext, cuts: &[PinnedSealedTable]) -> Self {
         let touches_verification = cuts
             .iter()
             .any(|cut| super::is_parent_scoped_table(&cut.binding.table_ref));
@@ -135,6 +152,7 @@ impl VerificationRowScope {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::NotApplicable | Self::TenantWide => 0,
+            Self::Published(_, rows) => std::mem::size_of::<Self>() + rows.heap_bytes(),
             Self::Scoped(entries) => entries
                 .iter()
                 .map(|(_, name, uid)| {
@@ -149,11 +167,17 @@ impl VerificationRowScope {
 
 /// Cache key for pre-bind, pre-authorization `LogicalPlan` templates.
 ///
-/// Keyed by `(sql, [(table_uid, current_schema_id)])` so schema evolution
-/// automatically invalidates the template; tenant isolation, row restriction,
+/// Keyed by `(sql, [(table_uid, current_schema_id)], execution access)` so
+/// schema evolution automatically invalidates the template, and one planned
+/// over the stored executions never serves a reader of the published ones;
+/// tenant isolation, row restriction,
 /// parameter binding, and payload-column authorization still run fresh on
 /// every query after rebinding `TableScan::source` to the current cut.
-pub(super) type LogicalPlanCacheKey = (String, Vec<(TableUid, i32)>);
+pub(super) type LogicalPlanCacheKey = (
+    String,
+    Vec<(TableUid, i32)>,
+    Option<super::verification::ExecutionAccess>,
+);
 
 /// Canonical Service-population restriction for plan-cache isolation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1133,8 +1157,8 @@ impl OraclePlanner {
     /// Only an object-store `NotFound` on a selected document — a catalog move
     /// that already deleted it — rereads, and only once. The first read may
     /// come from the node's cut cache, bounded by `not_before`; the reread
-    /// always reads Postgres. `published` says whether the store answers the
-    /// public verification sources from the private tables.
+    /// always reads Postgres. `access` is what the caller may read of the
+    /// published executions.
     ///
     /// # Errors
     /// Returns [`BifrostError::QueryForbidden`] when the caller's grants do not
@@ -1147,7 +1171,7 @@ impl OraclePlanner {
         catalog: &BifrostCatalog,
         profile: &super::profile::QueryProfile,
         not_before: Option<Instant>,
-        published: bool,
+        access: Option<super::verification::ExecutionAccess>,
     ) -> Result<Vec<PinnedSealedTable>, BifrostError> {
         let tenant = context.data_tenant_id;
         let bindings = tables
@@ -1186,8 +1210,8 @@ impl OraclePlanner {
             // Authorized on the resolved identities, before any metadata,
             // manifest, or data object is opened: the first point at which
             // every table has its registered UID.
-            super::authorize_resolved_tables(context, &identities, published)?;
-            profile.record_sources(context, &identities, published);
+            super::authorize_resolved_tables(context, &identities, access)?;
+            profile.record_sources(context, &identities, access);
             let materialize = profile.cut_materialize.timer();
             let materialized = futures_util::future::try_join_all(
                 cut.into_iter()
@@ -1222,7 +1246,8 @@ impl OraclePlanner {
     /// the class comes from the physical root built on top of this cut. The
     /// pin times its reads into `profile`, which a selection retry passes
     /// again so one query emits one profile, along with the validated
-    /// `statement` every physical build plans from.
+    /// `statement` every physical build plans from and what the caller may
+    /// read of the published executions, as `access`.
     ///
     /// # Errors
     /// Returns [`BifrostError::QueryTimeout`] when the deadline passes first,
@@ -1231,6 +1256,7 @@ impl OraclePlanner {
         &self,
         context: &AuthorizedQueryContext,
         (statement, tables): (Arc<DfStatement>, &[TableRef]),
+        access: Option<super::verification::ExecutionAccess>,
         deadline: Instant,
         catalog: &Arc<BifrostCatalog>,
         profile: Arc<super::profile::QueryProfile>,
@@ -1243,7 +1269,7 @@ impl OraclePlanner {
                 catalog,
                 &profile,
                 deadline.checked_sub(self.config.max_deadline),
-                self.publishes_sources(),
+                access,
             ),
         )
         .await
@@ -1264,11 +1290,12 @@ impl OraclePlanner {
         );
         let permission_digest = super::scoped_permission_digest(
             &context.permission,
-            &super::resolved_table_scopes(&cuts),
+            &super::resolved_table_scopes(&cuts, access, context.data_tenant_id),
         )?;
         Ok(PlannedSqlCut {
             statement,
             cuts,
+            access,
             local_ratio,
             profile,
             permission_digest,
@@ -1507,7 +1534,7 @@ mod tests {
         let cap = snapshot.plan.managed_memory_bytes;
         let idle = snapshot.oracle_memory_used_bytes;
         let sql_key = sql.to_owned();
-        let key: super::LogicalPlanCacheKey = (sql_key.clone(), vec![]);
+        let key: super::LogicalPlanCacheKey = (sql_key.clone(), vec![], None);
         let fill = oracle
             .metadata()
             .try_reserve_metadata(cap.saturating_sub(idle))
@@ -1606,7 +1633,7 @@ mod tests {
                 schema: Arc::new(datafusion::common::DFSchema::empty()),
             },
         );
-        let key: super::LogicalPlanCacheKey = (sql.to_owned(), vec![]);
+        let key: super::LogicalPlanCacheKey = (sql.to_owned(), vec![], None);
         planner.put_logical_plan(key.clone(), plan.clone());
         let after_logical = used();
         assert!(
@@ -1806,20 +1833,34 @@ mod tests {
 
         // Non-verification tables stay NotApplicable.
         assert_eq!(
-            VerificationRowScope::for_query(&tenant_wide_ctx, std::slice::from_ref(&traces_cut)),
+            VerificationRowScope::for_query(
+                &tenant_wide_ctx,
+                std::slice::from_ref(&traces_cut),
+                None
+            ),
             VerificationRowScope::NotApplicable
         );
 
         let scope_wide = VerificationRowScope::for_query(
             &tenant_wide_ctx,
             std::slice::from_ref(&verification_cut),
+            None,
         );
-        let scope_family =
-            VerificationRowScope::for_query(&family_ctx, std::slice::from_ref(&verification_cut));
-        let scope_version =
-            VerificationRowScope::for_query(&version_ctx, std::slice::from_ref(&verification_cut));
-        let scope_revoked =
-            VerificationRowScope::for_query(&revoked_ctx, std::slice::from_ref(&verification_cut));
+        let scope_family = VerificationRowScope::for_query(
+            &family_ctx,
+            std::slice::from_ref(&verification_cut),
+            None,
+        );
+        let scope_version = VerificationRowScope::for_query(
+            &version_ctx,
+            std::slice::from_ref(&verification_cut),
+            None,
+        );
+        let scope_revoked = VerificationRowScope::for_query(
+            &revoked_ctx,
+            std::slice::from_ref(&verification_cut),
+            None,
+        );
 
         assert_eq!(scope_wide, VerificationRowScope::TenantWide);
         assert!(
@@ -1955,7 +1996,8 @@ mod tests {
             "logical estimator must account for folded literal bytes, got {logical_bytes}"
         );
 
-        let logical_key: LogicalPlanCacheKey = ("SELECT repeat('x', 34603008)".to_owned(), vec![]);
+        let logical_key: LogicalPlanCacheKey =
+            ("SELECT repeat('x', 34603008)".to_owned(), vec![], None);
         planner.put_logical_plan(logical_key.clone(), logical.clone());
         assert!(
             planner.get_logical_plan(&logical_key).is_none(),
@@ -2064,7 +2106,7 @@ mod tests {
             row_limit: None,
             partition_cap: 1,
         };
-        ((sql.to_owned(), Vec::new()), optimized, physical)
+        ((sql.to_owned(), Vec::new(), None), optimized, physical)
     }
 
     /// Publishes one entry for `sql` into each of `planner`'s four caches and
@@ -2229,7 +2271,7 @@ mod tests {
                 let (planner, plan, published) = (&planner, &plan, &published);
                 scope.spawn(move || {
                     for query in 0..500 {
-                        let key = (format!("SELECT {writer}, {query}"), Vec::new());
+                        let key = (format!("SELECT {writer}, {query}"), Vec::new(), None);
                         planner.put_logical_plan(key.clone(), plan.clone());
                         drop(planner.get_logical_plan(&key));
                         published.fetch_add(1, Ordering::Relaxed);

@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use wyrd_server_analytics::query::executions::{
-    ExecutionSelection, VERIFY_EXECUTION_OUTPUTS, VERIFY_PR_REVIEWS,
+    ExecutionSelection, VERIFY_PR_REVIEWS, execution_outputs,
 };
 use wyrd_server_analytics::query::{
     RowMap, Statement, bind_i64, bind_in_list, bind_str, bind_ts, opt_json_value, opt_str,
@@ -219,14 +219,16 @@ fn build_executions_sql(executions: &[String], lifecycles: bool) -> Statement {
     )
 }
 
-/// The requirements exactly `results` recorded.
-fn build_judgments_sql(results: &[String]) -> Statement {
+/// The requirements exactly `results` recorded, from the store's published
+/// `lifecycles` when it has them.
+fn build_judgments_sql(results: &[String], lifecycles: bool) -> Statement {
+    let outputs = execution_outputs(lifecycles);
     let mut params = Vec::new();
     let ids = bind_in_list(&mut params, results);
     Statement::new(
         format!(
             "SELECT execution_id, result_id, to_json(output -> 'requirements') AS requirements \
-             FROM {VERIFY_EXECUTION_OUTPUTS} WHERE result_id IN ({ids})"
+             FROM {outputs} o WHERE result_id IN ({ids})"
         ),
         params,
     )
@@ -386,7 +388,11 @@ impl VerifySearch<'_> {
             return Ok(());
         }
         let mut failed = self
-            .query(build_judgments_sql(&results), results.len(), None)
+            .query(
+                build_judgments_sql(&results, self.lifecycles()),
+                results.len(),
+                None,
+            )
             .await?
             .iter()
             .map(|row| {

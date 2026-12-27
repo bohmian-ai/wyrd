@@ -183,6 +183,14 @@ impl FrameRows {
         at(&self.execution, row)
     }
 
+    /// The revision `row` stores a part of; `None` when it holds a record of
+    /// another kind.
+    pub(super) fn revision(&self, row: usize) -> Option<i64> {
+        matches!(at(&self.kind, row), Some("input" | "progress"))
+            .then(|| number(&self.sequence, row))
+            .flatten()
+    }
+
     /// The execution `row` belongs to; `None` for an identity no writer
     /// stores.
     #[must_use]

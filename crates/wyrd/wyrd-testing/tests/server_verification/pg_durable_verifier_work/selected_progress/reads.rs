@@ -123,8 +123,8 @@ impl Site {
     /// Panics when the source refuses or the plan is not text.
     async fn plan_input(&self, jwt: &str, key: &HistoryKey) -> String {
         let sql = format!(
-            "EXPLAIN ANALYZE SELECT inputs FROM bifrost.verification.execution_inputs \
-             WHERE execution_id = '{}' AND recorded_at = '{}'",
+            "EXPLAIN ANALYZE SELECT inputs FROM bifrost.verification.execution_history \
+             WHERE kind = 'input' AND execution_id = '{}' AND admission_at = '{}'",
             key.execution,
             key.admission_at
                 .to_rfc3339_opts(SecondsFormat::Micros, true),

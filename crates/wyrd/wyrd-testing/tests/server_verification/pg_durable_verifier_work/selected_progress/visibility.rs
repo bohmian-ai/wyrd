@@ -3,11 +3,11 @@
 use arrow::array::RecordBatch;
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
+use vala_sql::queries::olap_catalog::ExecutionGrant;
 use wiremock::{Request as ModelRequest, ResponseTemplate};
 use wyrd_client::environment::Environment;
 use wyrd_client::{Bifrost, WyrdClient};
-use wyrd_runtime::{BifrostPermissionScope, BifrostTableScope, Permission, PermissionScope};
-use wyrd_spec::auth::Attribution;
+use wyrd_runtime::Permission;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_testing::principal::within_propagation;
@@ -15,10 +15,20 @@ use wyrd_testing::principal::within_propagation;
 use super::publication::EXECUTIONS;
 use super::{Site, agent_turn, reviewed_release, successor};
 use crate::pg_citation_index::{completion, tool_call, tool_results};
-use crate::pg_verification_routes::{as_user, bind_at, decisions, read_response, user};
+use crate::pg_verification_routes::{
+    as_user, bind_at, bind_records, decisions, read_response, user,
+};
 
-/// The four public sources: inputs, progress, detail and summary.
-const SOURCES: [&str; 4] = [
+/// Its row of `executions` and the kinds of `execution_history`: the summary,
+/// input, progress and output, each a grant of its own.
+const RECORDS: [&str; 4] = [
+    "executions WHERE TRUE",
+    "execution_history WHERE kind = 'input'",
+    "execution_history WHERE kind = 'progress'",
+    "execution_history WHERE kind = 'output'",
+];
+/// The names executions are not published under.
+const RETIRED: [&str; 4] = [
     "execution_inputs",
     "execution_events",
     "execution_outputs",
@@ -134,26 +144,25 @@ impl Site {
         Ok(batches)
     }
 
-    /// How many rows of verification `table` `jwt` reads of `execution`, or
-    /// why it is refused.
+    /// How many rows of `execution` `jwt` reads from the verification table
+    /// and under the predicate `records` names, or why it is refused.
     ///
     /// # Panics
     /// Panics when the client cannot be built.
     async fn counted(
         &self,
         jwt: &str,
-        table: &str,
+        records: &str,
         execution: ExecutionId,
     ) -> Result<usize, String> {
         let sql = format!(
-            "SELECT execution_id FROM bifrost.verification.{table} \
-             WHERE execution_id = '{execution}'"
+            "SELECT * FROM bifrost.verification.{records} AND execution_id = '{execution}'"
         );
         let batches = self.sql(jwt, sql).await?;
         Ok(batches.iter().map(RecordBatch::num_rows).sum())
     }
 
-    /// The rows of `execution` in each of [`SOURCES`], as `jwt` reads them
+    /// The rows of `execution` in each of [`RECORDS`], as `jwt` reads them
     /// once everything accepted is readable.
     ///
     /// # Panics
@@ -161,11 +170,11 @@ impl Site {
     async fn shown(&self, jwt: &str, execution: ExecutionId) -> [usize; 4] {
         self.server.flush_bifrost().await.expect("Scribe flushes");
         let mut rows = [0; 4];
-        for (rows, source) in rows.iter_mut().zip(SOURCES) {
+        for (rows, records) in rows.iter_mut().zip(RECORDS) {
             *rows = self
-                .counted(jwt, source, execution)
+                .counted(jwt, records, execution)
                 .await
-                .unwrap_or_else(|error| panic!("{source}: {error}"));
+                .unwrap_or_else(|error| panic!("{records}: {error}"));
         }
         rows
     }
@@ -188,10 +197,12 @@ impl Site {
 
 /// Inspection follows the queue while lifecycle versions are kept from
 /// storage, and SQL shows only what is stored of them: nothing before the
-/// admission is, although its history already is, then the input,
-/// and progress, detail and summary only once the end is. One table's grant
-/// reads that table alone, and no grant reads a private one. A reader cannot
-/// decide the approval. Once the queue row is retired, the same detail is
+/// admission is, although its history already is, then the summary and input,
+/// and progress and output only once the end is. A reader granted outputs
+/// alone counts them without naming their kind, gains nothing by naming
+/// another, and is refused the summary, alone or joined. Nothing answers to
+/// a table executions were once split into. A reader cannot decide the
+/// approval. Once the queue row is retired, the same detail is
 /// served from what was published.
 ///
 /// A published report is the exact File its execution stored. With that
@@ -200,7 +211,7 @@ impl Site {
 ///
 /// # Panics
 /// Panics when either view leads or lags what it follows, a grant reads more
-/// than its table, detail changes at retirement, or another File is served.
+/// than its records, detail changes at retirement, or another File is served.
 #[tokio::test(flavor = "multi_thread")]
 async fn inspection_follows_the_queue_and_sql_the_publication() {
     let site = Site::start(publishing_turn).await;
@@ -212,17 +223,6 @@ async fn inspection_follows_the_queue_and_sql_the_publication() {
     let verifier = verifier.expect("the Verifier registers");
 
     let tenant = site.server.data_tenant_id();
-    let outputs = bifrost_oracle::tables::builtin_table("verification", "execution_outputs");
-    let outputs = site
-        .server
-        .bifrost_catalog()
-        .ensure_builtin(
-            tenant,
-            outputs.expect("a built-in"),
-            Attribution::unresolved(),
-        )
-        .await
-        .expect("the source is registered");
     for (role, permission) in [
         ("visible_executions", Permission::executions_read_any()),
         ("visible_sql", Permission::bifrost_query_read()),
@@ -233,15 +233,8 @@ async fn inspection_follows_the_queue_and_sql_the_publication() {
     let every = ["visible_executions", "visible_sql"];
     let (_, reader) = user(&site.server, "visible-reader", &every).await;
     let (id, narrow) = user(&site.server, "visible-outputs", &["visible_executions"]).await;
-    let scope = PermissionScope::Bifrost(BifrostPermissionScope::Table(BifrostTableScope {
-        catalog: "bifrost".to_owned(),
-        schema: "verification".to_owned(),
-        table_uid: uuid::Uuid::from_bytes(*outputs.as_bytes()),
-    }));
-    site.server
-        .grant_role_at(&as_user(id, &narrow), "visible_sql", &scope)
-        .await
-        .expect("the table grant binds");
+    let granted = as_user(id, &narrow);
+    bind_records(&site.server, &granted, ExecutionGrant::Output).await;
 
     let worker = site.worker();
     worker.fault.withhold_after(EXECUTIONS, 0);
@@ -253,7 +246,7 @@ async fn inspection_follows_the_queue_and_sql_the_publication() {
     assert_eq!(waiting["approvals"][0]["status"], "pending", "{waiting}");
     assert_eq!(site.shown(&reader, execution).await, [0; 4]);
     assert!(site.restore(&worker.fault, 0).await > 0);
-    assert_eq!(site.shown(&reader, execution).await, [1, 0, 0, 0]);
+    assert_eq!(site.shown(&reader, execution).await, [1, 1, 0, 0]);
 
     let approval = waiting["approvals"][0]["approval_id"].as_str();
     let decide = format!(
@@ -273,23 +266,34 @@ async fn inspection_follows_the_queue_and_sql_the_publication() {
     assert_eq!(live["status"], "completed", "{live}");
     assert_eq!(live["result"]["outcome"]["verdict"], "passed", "{live}");
     let detail = site.detail(&reader, execution).await;
-    assert_eq!(site.shown(&reader, execution).await, [1, 0, 0, 0]);
+    assert_eq!(site.shown(&reader, execution).await, [1, 1, 0, 0]);
     assert!(site.restore(&worker.fault, 0).await > 0);
-    let [inputs, events, outputs, results] = site.shown(&reader, execution).await;
-    assert_eq!([inputs, outputs, results], [1, 1, 1]);
-    assert!(events > 0, "progress is shown once the end is");
+    let [summary, input, progress, output] = site.shown(&reader, execution).await;
+    assert_eq!([summary, input, output], [1, 1, 1]);
+    assert!(progress > 0, "progress is shown once the end is");
 
-    for table in SOURCES {
-        let read = site.counted(&narrow, table, execution).await;
-        if table == "execution_outputs" {
-            assert_eq!(read, Ok(1));
-        } else {
-            assert!(read.is_err(), "{table} is read without its grant: {read:?}");
-        }
+    for (records, rows) in [
+        ("execution_history WHERE TRUE", 1),
+        (RECORDS[1], 0),
+        (RECORDS[2], 0),
+        (RECORDS[3], 1),
+    ] {
+        let read = site.counted(&narrow, records, execution).await;
+        assert_eq!(read, Ok(rows), "{records}");
     }
-    for table in ["execution_history", "executions"] {
-        let read = site.counted(&reader, table, execution).await;
-        assert!(read.is_err(), "private {table} is read: {read:?}");
+    for ungranted in [
+        RECORDS[0],
+        "execution_history h JOIN bifrost.verification.executions e USING (execution_id) \
+         WHERE TRUE",
+    ] {
+        let read = site.counted(&narrow, ungranted, execution).await;
+        assert!(read.is_err(), "{ungranted} is read: {read:?}");
+    }
+    for name in RETIRED {
+        let read = site
+            .counted(&reader, &format!("{name} WHERE TRUE"), execution)
+            .await;
+        assert!(read.is_err(), "{name} still answers: {read:?}");
     }
 
     let other = site.submit_to(&verifier).await;

@@ -95,7 +95,6 @@ impl<'a> VerifySearch<'a> {
         let mut caller = self.caller.clone();
         caller.request_id = wyrd_spec::request_id::RequestId::now_v7();
         BoundedQuery::new(self.state.analytics().clone())
-            .discovering(self.lifecycles())
             .run_keyed(
                 caller,
                 statement.sql,
@@ -493,7 +492,11 @@ impl<'a> VerifySearch<'a> {
         slot: &SlotName,
     ) -> Result<ExecutionInputSlotResponse, WyrdError> {
         let rows = self
-            .query(VerifySql::input_slot(execution_id, slot), 1, None)
+            .query(
+                VerifySql::input_slot(execution_id, slot, self.lifecycles()),
+                1,
+                None,
+            )
             .await?;
         let row = rows
             .first()
@@ -526,7 +529,8 @@ impl<'a> VerifySearch<'a> {
             details: serde_json::json!({ "field": "slot" }),
         })?;
         let limit = query.limit.unwrap_or(GROUP_MEMBERS_MAX);
-        let statement = VerifySql::group_members(execution_id, &slot, query.offset, limit)?;
+        let statement =
+            VerifySql::group_members(execution_id, &slot, query.offset, limit, self.lifecycles())?;
         let rows = self.query(statement, row_count(limit), None).await?;
         let parent = rows
             .first()
@@ -619,7 +623,11 @@ impl<'a> VerifySearch<'a> {
         execution_id: ExecutionId,
     ) -> Result<ExecutionReviewAssociationResponse, WyrdError> {
         let rows = self
-            .query(VerifySql::review_association(execution_id), 1, None)
+            .query(
+                VerifySql::review_association(execution_id, self.lifecycles()),
+                1,
+                None,
+            )
             .await?;
         let row = rows.first().ok_or_else(|| WyrdError::NotFound {
             message: "no pull request review association for this execution".to_owned(),

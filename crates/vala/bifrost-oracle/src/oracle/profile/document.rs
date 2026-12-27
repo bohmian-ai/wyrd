@@ -133,14 +133,14 @@ impl RequestedProfileState {
     }
 
     /// Records the permissions the pinned cut's resolved tables were read
-    /// under. On a `published` store a verification table a statement names is
-    /// read under its own grant beside the execution read, unless the read is
-    /// discovery's.
+    /// under. With `access`, the published executions were read under the grants
+    /// it names, and any other verification table under its own, each beside
+    /// the execution read.
     pub(super) fn record_sources(
         &self,
         context: &crate::oracle::AuthorizedQueryContext,
         resolved: &[(crate::catalog::TenantTableBinding, crate::catalog::TableUid)],
-        published: bool,
+        access: Option<crate::oracle::verification::ExecutionAccess>,
     ) {
         let permissions = &context.principal.effective_permissions;
         let executions = (
@@ -164,7 +164,7 @@ impl RequestedProfileState {
                 let named = binding.table_ref.namespace
                     == crate::namespaces::BifrostNamespace::Verification
                     && !crate::oracle::verification::is_private(&binding.table_ref);
-                if !(published && named && !context.discovery) {
+                if access.is_none() || !named {
                     continue;
                 }
             }
@@ -173,6 +173,9 @@ impl RequestedProfileState {
                 action: wyrd_runtime::Action::Read,
                 scope: crate::oracle::resolved_table_scope(binding, table_uid),
             });
+        }
+        if let Some(access) = access {
+            required.extend(access.permissions(context.data_tenant_id));
         }
         let mut sources = self
             .sources

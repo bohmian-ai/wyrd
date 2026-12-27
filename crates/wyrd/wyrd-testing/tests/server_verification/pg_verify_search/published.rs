@@ -3,13 +3,23 @@
 //! only the admission days a window needs.
 
 use axum::http::Method;
+use bifrost_oracle::tables::github::{AdmissionDisposition, FrozenMember, PullRequestReview};
+use vala_sql::queries::olap_catalog::ExecutionGrant;
+use wyrd_client::bifrost::rows::text;
+use wyrd_client::environment::Environment;
+use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_server_analytics::query::executions::ExecutionSelection;
+use wyrd_server_outbox::scribe_outbox::ScribeTable;
 use wyrd_server_verification::control::sql::VerifyPage;
+use wyrd_spec::error::WyrdError;
+use wyrd_spec::reference::CardRef;
+use wyrd_spec::verification::VerificationExecutionStatus;
+use wyrd_testing::principal::within_propagation;
 use wyrd_testing::verification::{LOSING_SCORE, PublishedLifecycle};
 
 use super::*;
 use crate::pg_durable_verifier_work::selected_progress::reads::opened;
-use crate::pg_verification_routes::{as_user, bind_at, user};
+use crate::pg_verification_routes::{as_user, bind_at, bind_records, user};
 
 /// The verdict and score of an execution that ended, after how long.
 type Ended = (Duration, VerificationVerdict, f64);
@@ -72,6 +82,28 @@ impl Board {
             admin,
             midnight: today.and_utc() - Duration::days(2),
         }
+    }
+
+    /// A new user named `name` who may read the executions of `cards` and, of
+    /// their published records, what `grants` name; with its token.
+    ///
+    /// # Panics
+    /// Panics when the user or a grant is not made.
+    async fn reader(
+        &self,
+        name: &str,
+        cards: &[&CardUid],
+        grants: &[ExecutionGrant],
+    ) -> (Bootstrap, String) {
+        let (id, jwt) = user(&self.server, name, &[]).await;
+        let account = as_user(id, &jwt);
+        for card in cards {
+            bind_at(&self.server, &account, "viewer", card).await;
+        }
+        for grant in grants {
+            bind_records(&self.server, &account, *grant).await;
+        }
+        (account, jwt)
     }
 
     /// One execution about `card`, admitted `after` midnight, which `ended` or
@@ -145,7 +177,7 @@ impl Board {
         }
     }
 
-    /// The rows of `sql`, run as Wyrd's own discovery read.
+    /// The rows of `sql`, run as `caller`.
     ///
     /// # Panics
     /// Panics when it does not run.
@@ -158,7 +190,6 @@ impl Board {
         let mut caller = caller.clone();
         caller.request_id = RequestId::now_v7();
         BoundedQuery::new(self.server.state().analytics().clone())
-            .discovering(true)
             .run_keyed(
                 caller,
                 sql.to_owned(),
@@ -171,8 +202,7 @@ impl Board {
             .unwrap_or_else(|error| panic!("the read runs: {error:?}\n{sql}"))
     }
 
-    /// The operators and metrics of `sql`, run to its end as Wyrd's own
-    /// discovery read.
+    /// The operators and metrics of `sql`, run to its end as `caller`.
     ///
     /// # Panics
     /// Panics when it does not run or returns no plan.
@@ -183,6 +213,64 @@ impl Board {
         let plan: Vec<_> = plan.filter_map(Value::as_str).collect();
         assert!(!plan.is_empty(), "a plan is returned: {rows:?}");
         plan.join("\n")
+    }
+
+    /// Record that pull request `number` had `executions` run under the policy
+    /// of the board's own Card, whose readers may read the review.
+    ///
+    /// # Panics
+    /// Panics when a row does not build or the outbox refuses it.
+    async fn review(&self, executions: &[&PublishedLifecycle<'_>], number: i64) {
+        let tenant = self.server.data_tenant_id();
+        self.server
+            .ensure_builtin_table_for_test(tenant, "github", "pull_request_reviews")
+            .await
+            .expect("the review table exists");
+        let card = |kind: &str, name: &str, uid: &CardUid| -> CardRef {
+            let card = json!({"kind": kind, "name": name, "version": "1.0.0", "uid": uid});
+            serde_json::from_value(card).expect("a Card reference")
+        };
+        let policy = card("Service", "published-svc", &self.card);
+        let verifier = card("Verifier", "published-verifier", &self.verifier);
+        for published in executions {
+            let execution = published.execution();
+            let rows = PullRequestReview {
+                host: "github.com",
+                repository_id: "4242",
+                pr_number: number,
+                head_sha: "0d7c1aa",
+                title: "Change",
+                full_name: "acme/api",
+                admission_cause: "opened",
+                generation: Uuid::now_v7().to_string(),
+                observed_at_micros: self.midnight.timestamp_micros(),
+                repository: &policy,
+                request_key: None,
+                delivery_id: Some("delivery"),
+                members: vec![FrozenMember {
+                    execution_id: execution.to_string(),
+                    verifier: &verifier,
+                    disposition: AdmissionDisposition::Reserved,
+                    refusal: None,
+                }],
+            }
+            .rows()
+            .expect("the review row builds");
+            for row in rows {
+                let staged = self.server.state().bifrost.scribe_outbox().stage(
+                    tenant,
+                    ScribeWrite::Fenced {
+                        table: ScribeTable::PullRequestReviews,
+                        batch: execution.as_uuid(),
+                        row,
+                        attribution: Attribution::unresolved(),
+                        activity: None,
+                        acked: Mutex::new(None),
+                    },
+                );
+                assert!(staged, "the outbox accepts the review");
+            }
+        }
     }
 
     /// How many published files of `table` hold admissions of the day `days`
@@ -283,9 +371,10 @@ async fn windows_hold_each_execution_once_across_midnight() {
     );
     let all = [&tail, &running, &foreign, &inside, &crossing];
 
-    let (reader_id, reader) = user(&board.server, "published-reader", &[]).await;
-    let account = as_user(reader_id, &reader);
-    bind_at(&board.server, &account, "viewer", &board.card).await;
+    let grants = [ExecutionGrant::Summary, ExecutionGrant::Output];
+    let (_, reader) = board
+        .reader("published-reader", &[&board.card], &grants)
+        .await;
 
     let (ended, unended) = (PublishedLifecycle::ENDED, PublishedLifecycle::RUNNING);
     for execution in all {
@@ -643,16 +732,15 @@ async fn discovery_opens_only_the_days_its_window_needs() {
     assert!(stored.values().all(|files| *files > 0), "{stored:?}");
 
     let caller = resolve_caller_from_jwt(&board.server, &board.admin).await;
-    let (reader_id, reader) = user(&board.server, "published-reader", &[]).await;
-    let account = as_user(reader_id, &reader);
-    bind_at(&board.server, &account, "viewer", &board.card).await;
+    let grants = [ExecutionGrant::Summary, ExecutionGrant::Output];
+    let (_, reader) = board
+        .reader("published-reader", &[&board.card], &grants)
+        .await;
     let reader = resolve_caller_from_jwt(&board.server, &reader).await;
     let (other, _) = board.fixture.service("other-svc").await.expect("service");
-    let (both_id, both) = user(&board.server, "published-reader-of-two", &[]).await;
-    let account = as_user(both_id, &both);
-    for card in [&board.card, &other] {
-        bind_at(&board.server, &account, "viewer", card).await;
-    }
+    let (_, both) = board
+        .reader("published-reader-of-two", &[&board.card, &other], &grants)
+        .await;
     let both = resolve_caller_from_jwt(&board.server, &both).await;
     let tenant = caller.data_tenant_id.to_string();
     let day = |days| board.midnight + Duration::days(days);
@@ -674,6 +762,11 @@ async fn discovery_opens_only_the_days_its_window_needs() {
             .expect("a facet");
         for (label, sql, params) in [
             ("page", page.sql, page.params),
+            (
+                "page opened in Query",
+                page.executed_sql,
+                page.executed_params,
+            ),
             ("timeline", verify.timeline().sql, verify.timeline().params),
             (
                 "verifiers",
@@ -715,7 +808,8 @@ async fn discovery_opens_only_the_days_its_window_needs() {
         let [sought, versions] = scans(&plan)[..] else {
             panic!("the finished, then every version of each: {plan}");
         };
-        assert!(sought.contains("predicate: ended_at@"), "{plan}");
+        let (_, bound) = sought.split_once("predicate: ").expect("a predicate");
+        assert!(bound.contains("AND ended_at@"), "{plan}");
         assert!((1..=near).contains(&unpruned(sought)), "{near}: {plan}");
         assert_eq!(unpruned(versions), near, "{plan}");
     }
@@ -768,5 +862,271 @@ async fn discovery_opens_only_the_days_its_window_needs() {
         let rows = board.discovered(reader, &before.sql, &before.params).await;
         assert_eq!(rows, everyones);
     }
+    board.server.shutdown().await.expect("the server stops");
+}
+
+/// One execution as a caller is shown it: its ID, status, verdict and result.
+type Shown = [Option<String>; 4];
+
+/// The columns [`Shown`] holds.
+const SHOWN: [&str; 4] = ["execution_id", "status", "verdict", "result_id"];
+
+/// `execution` as a caller must be shown it, standing at `status`; its verdict
+/// and result once that is an end it won.
+fn known(execution: &PublishedLifecycle<'_>, status: &str) -> Shown {
+    let result = execution.result().filter(|_| status == "completed");
+    [
+        Some(execution.execution().to_string()),
+        Some(status.to_owned()),
+        result.map(|_| "passed".to_owned()),
+        result.map(|result| result.to_string()),
+    ]
+}
+
+/// The executions of a Verify page, in order.
+///
+/// # Panics
+/// Panics when the page lists none.
+fn verified(page: &Value) -> Vec<Shown> {
+    let items = page["items"].as_array().expect("items").iter();
+    items
+        .map(|item| SHOWN.map(|field| item[field].as_str().map(str::to_owned)))
+        .collect()
+}
+
+/// The statement and binds a Verify page opens in Query.
+///
+/// # Panics
+/// Panics when the page returns no statement.
+fn in_query(page: &Value) -> (String, Vec<QueryParam>) {
+    let sql = page["executed_sql"].as_str().expect("a statement");
+    let params = serde_json::from_value(page["executed_params"].clone());
+    (sql.to_owned(), params.expect("its binds"))
+}
+
+/// The Query page of one caller: the public query API over HTTP.
+struct QueryPage(Bifrost);
+
+impl QueryPage {
+    /// The page `jwt` opens on `server`.
+    ///
+    /// # Panics
+    /// Panics when the client does not build.
+    fn of(server: &WyrdTestServer, jwt: &str) -> Self {
+        let client = WyrdClient::from_environment(Environment::from([
+            ("WYRD_SERVER_URL", server.base_url().expect("a URL")),
+            ("WYRD_ACCESS_TOKEN", jwt),
+        ]))
+        .expect("a client");
+        Self(Bifrost::query_only(&client))
+    }
+
+    /// Every row of `sql`, which is what the page shows and exports, and the
+    /// request that ran it; or the code it is refused with.
+    ///
+    /// # Panics
+    /// Panics when a row lacks one of `fields` or the run returns no profile.
+    async fn run<const N: usize>(
+        &self,
+        (sql, params): &(String, Vec<QueryParam>),
+        fields: [&str; N],
+    ) -> Result<(Vec<[Option<String>; N]>, RequestId), &'static str> {
+        let result = self.0.sql_profiled(sql, params).await;
+        let result = result.map_err(|error| WyrdError::from(error).code())?;
+        let mut rows = Vec::new();
+        for batch in result.batches() {
+            for row in 0..batch.num_rows() {
+                rows.push(fields.map(|field| text(batch, field, row).expect("a text column")));
+            }
+        }
+        let profile = result.terminal().profile.as_deref();
+        Ok((rows, profile.expect("a profile").request_id.clone()))
+    }
+
+    /// The code `request`'s profile is refused with, or `None` when it
+    /// reopens.
+    async fn reopened(&self, request: &RequestId) -> Option<&'static str> {
+        let profile = self.0.profile(request).await;
+        profile.err().map(|error| WyrdError::from(error).code())
+    }
+}
+
+/// Opening Verify in Query reruns the caller's own statement: the same rows,
+/// in the same order, with the same status, verdict and result, whether the
+/// work runs with nothing else to show for it, waits, ended or was cancelled,
+/// and joined to the pull request that ran it. Another Service's execution and
+/// one refused before it was activated are in neither, although the pull
+/// request names both. A later page moves Verify on and leaves what Query
+/// opens as it was.
+///
+/// An ending takes the execution out of both running lists, and an older
+/// version arriving after it does not bring it back. It is judged once, and
+/// a cancellation never.
+///
+/// The statement carries no right of its own. Another reader of the same
+/// Service without the summary is refused it, though its plan is cached, and
+/// a reader of the summary cannot edit it into the history. Revoking the
+/// summary refuses the next page, the statement and its reopened profile.
+///
+/// # Panics
+/// Panics when the two differ from each other or from what was published, or
+/// a right is gained from the statement or outlives its revocation.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_in_query_reads_what_verify_shows() {
+    /// The refusal of a source the reader holds no grant for.
+    const REFUSED: &str = "WYRD_VALA_403_QUERY_FORBIDDEN";
+    let board = Board::start().await;
+    let (other, _) = board.fixture.service("other-svc").await.expect("service");
+    let hour = Duration::hours;
+    let passes = || Some((hour(1), VerificationVerdict::Passed, 1.0));
+    let mut unactivated = board.execution(&board.card, hour(1), None);
+    unactivated.activated = false;
+    let cancelled = board.execution(&board.card, hour(2), None);
+    let passed = board.execution(&board.card, hour(3), passes());
+    let running = board.execution(&board.card, hour(4), passes());
+    let mut waiting = board.execution(&board.card, hour(5), None);
+    waiting.unended = VerificationExecutionStatus::Waiting;
+    let foreign = board.execution(&other, hour(6), passes());
+    // The running one stores no history yet, so its summary is all there is.
+    for execution in [&cancelled, &passed, &waiting, &foreign] {
+        execution.store_history().await;
+    }
+    for execution in [&unactivated, &cancelled, &passed, &foreign] {
+        execution.publish(PublishedLifecycle::ENDED);
+    }
+    for execution in [&running, &waiting] {
+        execution.publish(PublishedLifecycle::RUNNING);
+    }
+    board.review(&[&unactivated, &passed, &foreign], 7).await;
+    board.server.flush_bifrost().await.expect("Scribe flushes");
+
+    let summary = [ExecutionGrant::Summary];
+    let (account, jwt) = board.reader("opener", &[&board.card], &summary).await;
+    let query = QueryPage::of(&board.server, &jwt);
+    let search = |extra: Value| {
+        let body = board.window((0, 1), &extra);
+        board.read(&jwt, "/verification/search", Some(body))
+    };
+    let running_only = json!({"filters": {"statuses": ["running"]}});
+    let passed_now = known(&passed, "completed");
+    for (label, extra, expected) in [
+        (
+            "everything",
+            json!({}),
+            vec![
+                known(&waiting, "waiting"),
+                known(&running, "running"),
+                passed_now.clone(),
+                known(&cancelled, "cancelled"),
+            ],
+        ),
+        (
+            "running",
+            running_only.clone(),
+            vec![known(&running, "running")],
+        ),
+        (
+            "waiting",
+            json!({"filters": {"statuses": ["waiting"]}}),
+            vec![known(&waiting, "waiting")],
+        ),
+        (
+            "a pull request's",
+            json!({"filters": {"pull_requests": ["published-svc#7"]}}),
+            vec![passed_now.clone()],
+        ),
+    ] {
+        let page = search(extra).await;
+        assert_eq!(verified(&page), expected, "{label}: {page}");
+        let (rows, _) = query.run(&in_query(&page), SHOWN).await.expect("it opens");
+        assert_eq!(rows, expected, "{label} in Query");
+    }
+
+    let first = search(json!({"limit": 1})).await;
+    let next = search(json!({"limit": 1, "cursor": first["next_cursor"]})).await;
+    assert_eq!(verified(&first), [known(&waiting, "waiting")], "{first}");
+    assert_eq!(verified(&next), [known(&running, "running")], "{next}");
+    let opened = in_query(&next);
+    assert_eq!(opened, in_query(&first), "a page moves only Verify");
+    let (rows, ran) = query.run(&opened, SHOWN).await.expect("it opens");
+    assert_eq!(rows, [known(&waiting, "waiting")]);
+
+    let outputs = [ExecutionGrant::Output];
+    let (_, stranger) = board.reader("outputs-only", &[&board.card], &outputs).await;
+    let refused = QueryPage::of(&board.server, &stranger);
+    assert_eq!(refused.run(&opened, SHOWN).await.err(), Some(REFUSED));
+    for edited in [
+        "SELECT execution_id FROM bifrost.verification.execution_history",
+        "SELECT execution_id FROM bifrost.verification.executions \
+         JOIN bifrost.verification.execution_history USING (execution_id)",
+    ] {
+        let edited = (edited.to_owned(), Vec::new());
+        let answer = query.run(&edited, ["execution_id"]).await;
+        assert_eq!(answer.err(), Some(REFUSED), "{}", edited.0);
+    }
+
+    let judged = ExecutionSelection::completed_range("$1", "$2")
+        .over_lifecycles(true)
+        .cte_sql();
+    let judged = (
+        format!(
+            "{judged} SELECT execution_id, verdict, result_id FROM selected_results \
+             ORDER BY ended_at"
+        ),
+        [0, 1]
+            .map(|days| board.midnight + Duration::days(days))
+            .map(|at| QueryParam::String(at.to_rfc3339()))
+            .to_vec(),
+    );
+    let judgment = |execution: &PublishedLifecycle<'_>| {
+        let [id, _, verdict, result] = known(execution, "completed");
+        [id, verdict, result]
+    };
+    let columns = ["execution_id", "verdict", "result_id"];
+    let (rows, _) = query.run(&judged, columns).await.expect("it runs");
+    assert_eq!(rows, [judgment(&passed)]);
+
+    let was_running = in_query(&search(running_only.clone()).await);
+    running.store_history().await;
+    for version in [PublishedLifecycle::ENDED, PublishedLifecycle::RUNNING, 1] {
+        running.publish(version);
+        board.server.flush_bifrost().await.expect("Scribe flushes");
+        let page = search(running_only.clone()).await;
+        assert_eq!(
+            listed(&page, "items"),
+            ids(&[]),
+            "after version {version}: {page}"
+        );
+        let (rows, _) = query.run(&was_running, SHOWN).await.expect("it reruns");
+        assert!(rows.is_empty(), "{rows:?} after version {version} in Query");
+        let (rows, _) = query.run(&judged, columns).await.expect("it runs");
+        assert_eq!(rows, [judgment(&passed), judgment(&running)]);
+    }
+
+    let reopens = within_propagation(&None, || query.reopened(&ran));
+    assert_eq!(reopens.await, None, "its own profile reopens");
+    let role = bind_records(&board.server, &account, ExecutionGrant::Summary).await;
+    board
+        .server
+        .revoke_role(&account, &role)
+        .await
+        .expect("the summary is revoked");
+    let rerun = within_propagation(&Some(REFUSED), || async {
+        query.run(&opened, SHOWN).await.err()
+    });
+    assert_eq!(rerun.await, Some(REFUSED));
+    assert_eq!(
+        query.reopened(&ran).await,
+        Some("WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN")
+    );
+    let body = json!({"limit": 1, "cursor": first["next_cursor"]});
+    let body = board.window((0, 1), &body);
+    let page = (Method::POST, "/verification/search");
+    let (status, answer) = send(&board.server, &jwt, page.0, page.1, Some(body)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some(REFUSED)),
+        "{answer}"
+    );
     board.server.shutdown().await.expect("the server stops");
 }

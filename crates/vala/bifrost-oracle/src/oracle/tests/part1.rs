@@ -1504,7 +1504,8 @@ async fn plan_single_cut_cached(
             planner,
             sql,
             cuts: std::slice::from_ref(cut),
-            registered: std::slice::from_ref(provider),
+            access: None,
+            named: &[(provider.table().to_owned(), Arc::clone(provider) as _)],
             is_distributed: false,
         }),
     )
@@ -1608,7 +1609,7 @@ async fn logical_plan_cache_hit_rebinds_source_authority_params_and_releases_old
     );
 
     // Confirm template is now cached, then drop everything from cut A.
-    let cache_key: planner::LogicalPlanCacheKey = (sql.to_owned(), vec![(table_uid, schema_id)]);
+    let cache_key: planner::LogicalPlanCacheKey = (sql.to_owned(), vec![(table_uid, schema_id)], None);
     assert!(
         planner.get_logical_plan(&cache_key).is_some(),
         "template must be cached after miss"

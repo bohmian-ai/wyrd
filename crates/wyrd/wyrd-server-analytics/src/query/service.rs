@@ -217,18 +217,14 @@ pub async fn stream_query(
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
 ) -> Result<OracleQueryStream, WyrdError> {
-    stream_scoped_query(state, caller, request, edge_timer, None, false).await
+    stream_scoped_query(state, caller, request, edge_timer, None).await
 }
 
 /// [`stream_query`] restricted to one exact Service population.
 ///
 /// `population`, resolved by the caller from a Service Card the caller may
 /// read, rides on the Oracle context so every scan is restricted before
-/// joins and aggregation; `None` is exactly [`stream_query`]. `discovery`
-/// marks a statement Wyrd wrote to discover verification executions; see
-/// [`AuthorizedQueryContext::discovering`].
-///
-/// [`AuthorizedQueryContext::discovering`]: bifrost_oracle::oracle::AuthorizedQueryContext::discovering
+/// joins and aggregation; `None` is exactly [`stream_query`].
 ///
 /// # Errors
 ///
@@ -241,7 +237,6 @@ pub async fn stream_scoped_query(
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
     population: Option<wyrd_spec::analytics::ResolvedPopulation>,
-    discovery: bool,
 ) -> Result<OracleQueryStream, WyrdError> {
     let authority = QueryAuthority::new(&state, &caller, "vala.query.sync", "vala.query");
     authority.admit_capability()?;
@@ -250,10 +245,7 @@ pub async fn stream_scoped_query(
     } else {
         None
     };
-    let context = caller
-        .query_context(None)?
-        .scoped_to(population)
-        .discovering(discovery);
+    let context = caller.query_context(None)?.scoped_to(population);
     let stream = dispatch_admitted_query(&state, &context, request, edge_timer).await?;
     revalidated_with_authority(stream_authority, stream).await
 }

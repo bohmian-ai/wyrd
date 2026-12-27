@@ -13,12 +13,13 @@ struct PhysicalPlanKeyParts {
 
 impl PhysicalPlanKeyParts {
     /// Computes the snapshot-pinned cache key components for `request` over
-    /// `cuts`.
+    /// what `planned` pinned.
     fn build(
         context: &AuthorizedQueryContext,
         request: &BifrostQueryRequest,
-        cuts: &[PinnedSealedTable],
+        planned: &PlannedSqlCut,
     ) -> Self {
+        let cuts = planned.cuts.as_slice();
         Self {
             params: planner::CacheableQueryParam::from_slice(&request.params),
             snapshots: cuts
@@ -31,7 +32,11 @@ impl PhysicalPlanKeyParts {
                     )
                 })
                 .collect(),
-            verification_scope: planner::VerificationRowScope::for_query(context, cuts),
+            verification_scope: planner::VerificationRowScope::for_query(
+                context,
+                cuts,
+                planned.access,
+            ),
             service_population: planner::ServicePopulationScope::for_context(context),
         }
     }
@@ -421,14 +426,22 @@ fn strip_logical_plan_sources(
     .map(|transformed| transformed.data)
 }
 
+/// The providers one cut is planned over.
+struct CutProviders {
+    /// Every pinned table as it is stored, which live routes attach to.
+    stored: Vec<Arc<OracleTableProvider>>,
+    /// What the statement reads under each qualified table name.
+    named: Vec<(String, Arc<dyn TableProvider>)>,
+}
+
 /// Rebinds every `TableScan::source` in a cached pre-bind `LogicalPlan` to
-/// the current cut's `OracleTableProvider`s.
+/// what the current cut `named` its tables.
 ///
-/// Returns `None` if any `TableScan` cannot be matched to `registered`, so the
+/// Returns `None` if any `TableScan` cannot be matched to one, so the
 /// caller falls back to fresh `statement_to_plan`.
 fn rebind_logical_plan_sources(
     plan: datafusion::logical_expr::LogicalPlan,
-    registered: &[Arc<OracleTableProvider>],
+    named: &[(String, Arc<dyn TableProvider>)],
 ) -> Option<datafusion::logical_expr::LogicalPlan> {
     use datafusion::common::tree_node::Transformed;
     use datafusion::datasource::provider_as_source;
@@ -439,12 +452,8 @@ fn rebind_logical_plan_sources(
         .transform_up_with_subqueries(|node| match node {
             LogicalPlan::TableScan(mut scan) => {
                 let target = scan.table_name.to_string();
-                if let Some(provider) = registered
-                    .iter()
-                    .find(|provider| provider.table() == target)
-                {
-                    scan.source =
-                        provider_as_source(Arc::clone(provider) as Arc<dyn TableProvider>);
+                if let Some((_, provider)) = named.iter().find(|(name, _)| *name == target) {
+                    scan.source = provider_as_source(Arc::clone(provider));
                     Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
                 } else {
                     matched_all = false;
@@ -921,7 +930,7 @@ fn read_decision(
     context: &AuthorizedQueryContext,
     sql: &str,
     cuts: &[PinnedSealedTable],
-    precomputed_permission_digest: Option<&QueryAuditDigest>,
+    permission_digest: &QueryAuditDigest,
     query_class: QueryClass,
     oracle_count: usize,
     deadline: Instant,
@@ -943,10 +952,6 @@ fn read_decision(
     )
     .map_err(|_| BifrostError::QueryExecutionFailed)?;
     let query_digest = audit_digest(sql)?;
-    let permission_digest = match precomputed_permission_digest {
-        Some(digest) => digest.clone(),
-        None => scoped_permission_digest(&context.permission, &resolved_table_scopes(cuts))?,
-    };
     BifrostQueryReadDecision::try_new(AuditDetail::BifrostQueryReadDecision {
         query_digest: query_digest.clone(),
         query_class,
@@ -958,7 +963,7 @@ fn read_decision(
             cuts.iter().map(|cut| cut.hot_manifest_digest.as_str()),
         )?,
         projection_digest: query_digest,
-        permission_digest,
+        permission_digest: permission_digest.clone(),
         execution,
         selected_node_count,
         worker_count,
@@ -1031,30 +1036,28 @@ pub(super) fn resolved_table_scope(
 /// whose trusted parent that read reaches, so a table grant without it reads
 /// no row and execution read alone reads no other table.
 ///
-/// Where the public verification sources are answered from the two private
-/// tables, as `published` says, those are resolved beside the sources and
-/// need no grant of their own. Each verification table the statement names, a
-/// derived source or an independent one such as `evidence` and `approvals`,
-/// then needs its own table grant beside the execution read that filters its
-/// rows. A discovery read, whose statement Wyrd wrote, needs only the latter.
+/// With `access`, the execution tables were already granted by kind, before
+/// anything was pinned, and are not judged again here by an identity that
+/// grants nobody anything. Any other verification table the statement names,
+/// such as `evidence` or `approvals`, then needs its own table grant beside
+/// the execution read that filters its rows.
 ///
 /// # Errors
 ///
 /// Returns [`BifrostError::QueryForbidden`] for the first resolved table the
 /// principal's effective permissions do not cover.
-pub(super) fn authorize_resolved_tables(
+pub(in crate::oracle) fn authorize_resolved_tables(
     context: &AuthorizedQueryContext,
     resolved: &[(TenantTableBinding, TableUid)],
-    published: bool,
+    access: Option<verification::ExecutionAccess>,
 ) -> Result<(), BifrostError> {
     let parent_reader = context.principal.effective_permissions.covers_operation(
         &wyrd_runtime::Resource::Executions,
         &wyrd_runtime::Action::Read,
     );
     let system = context.principal.kind == wyrd_runtime::PrincipalKind::System;
-    let published = published && !system;
     for (binding, table_uid) in resolved {
-        if published && verification::is_private(&binding.table_ref) {
+        if access.is_some() && verification::is_private(&binding.table_ref) {
             continue;
         }
         if !system
@@ -1069,8 +1072,7 @@ pub(super) fn authorize_resolved_tables(
             );
             return Err(BifrostError::QueryForbidden);
         }
-        let granted_alone = published
-            && !context.discovery
+        let granted_alone = access.is_some()
             && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification;
         if parent_reader && !granted_alone && is_parent_scoped_table(&binding.table_ref) {
             continue;
@@ -1435,10 +1437,18 @@ pub(super) fn scoped_permission_digest(
     audit_digest(&format!("{permission}\n{}", rendered.join("\n")))
 }
 
-/// Projects every pinned table in one cut into its RBAC object identity.
-pub(super) fn resolved_table_scopes(cuts: &[PinnedSealedTable]) -> Vec<PermissionScope> {
+/// Projects every pinned table in one cut into its RBAC object identity. With
+/// `access`, the execution tables of `tenant` stand under the grants it names.
+pub(in crate::oracle) fn resolved_table_scopes(
+    cuts: &[PinnedSealedTable],
+    access: Option<verification::ExecutionAccess>,
+    tenant: DataTenantId,
+) -> Vec<PermissionScope> {
+    let granted = access.into_iter().flat_map(|access| access.scopes(tenant));
     cuts.iter()
+        .filter(|cut| access.is_none() || !verification::is_private(&cut.binding.table_ref))
         .map(|cut| resolved_table_scope(&cut.binding, &cut.table_uid))
+        .chain(granted)
         .collect()
 }
 
@@ -1855,7 +1865,7 @@ fn audit_and_bind_with(
         audit.context,
         &audit.request.sql,
         audit.cuts,
-        Some(audit.permission_digest),
+        audit.permission_digest,
         audit.query_class,
         audit.oracle_count,
         audit.deadline,

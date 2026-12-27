@@ -1,38 +1,42 @@
-//! The four public verification sources, and the current lifecycle discovery
-//! reads, answered from the two private tables.
+//! The two public verification sources answered from the two private tables.
 //!
-//! `execution_inputs`, `execution_events`, `execution_outputs` and `results`
-//! keep their registered names, schemas and grants. Their rows are derived
-//! from the published lifecycle versions in `executions` and, for all but
-//! `results`, the one history the terminal version selects. Nothing else in
-//! `execution_history` can reach a caller: a sibling, an incomplete or a
+//! A reader other than SYSTEM names `executions` and `execution_history` and
+//! gets these sources instead of what is stored under those names. Nothing
+//! else of the stored history can reach it: a sibling, an incomplete or a
 //! losing revision yields no row, and an execution whose published records
 //! contradict each other yields none at all.
 //!
-//! | Source | An execution has rows once |
-//! |---|---|
-//! | `execution_inputs` | a version publishes its activated input |
-//! | `execution_events` | its terminal version is published |
-//! | `execution_outputs` | that version is a winner |
-//! | `results` | that version is a winner |
-//! | `executions`, for discovery alone | a version publishes its activated input |
+//! | Source | Row | An execution has it once |
+//! |---|---|---|
+//! | `executions` | its current version | a version publishes its activated input |
+//! | `execution_history` | `input` | the same, or a direct one's input is stored |
+//! | `execution_history` | `progress` | its terminal version selects a revision |
+//! | `execution_history` | `output` | that version is a winner |
 //!
-//! A direct execution publishes one terminal version with its records, so
-//! its rows follow delivery. The provider sits below the reader's row
-//! filter, so rows are restricted before any caller expression sees them.
+//! A direct execution selects its own history by finishing: it stores one
+//! input and one outcome and has no other revision. Its history is therefore
+//! shown as soon as it is stored, whether or not its version is, and what
+//! only that version knows is null until then. A queued one's admission names
+//! what activated it, so without a version its history stays hidden.
+//!
+//! A reader gets the kinds of history it is granted and no trace of another.
+//! The provider sits below the reader's row filter, so rows are restricted
+//! before any caller expression sees them.
 //!
 //! Both tables are read in execution order and joined as they arrive, so a
 //! read holds the versions and the one history of the execution it is at and
 //! the rows it has yet to emit, however many executions there are. All of it
 //! is charged to the query's memory pool before it is kept.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::array::{Array as _, ArrayRef, AsArray as _, BooleanArray, RecordBatch, new_null_array};
-use arrow::compute::{cast, interleave};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{
+    Array as _, ArrayRef, AsArray as _, BooleanArray, RecordBatch, StringArray, UInt32Array,
+    new_null_array,
+};
+use arrow::compute::{cast, interleave, take};
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
@@ -66,14 +70,14 @@ use futures_util::StreamExt as _;
 use serde::Serialize;
 use serde_json::Value;
 use vala_verify_history::{
-    Disposition, HeldFrame, History, HistoryError, HistoryKey, HistoryReader, Lifecycle, Pointer,
-    Source as Activated, Submitted, latest,
+    Disposition, Frame, HeldFrame, History, HistoryError, HistoryKey, HistoryReader, Lifecycle,
+    Pointer, Source as Activated, Submitted, latest,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerChange};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::agent::ExecutionRoute;
-use wyrd_spec::ids::{EvidenceId, SlotName, VerificationResultId};
+use wyrd_spec::ids::{CardUid, EvidenceId, SlotName, VerificationResultId};
 use wyrd_spec::vala::managed_columns::{
     RUN_ID, SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME, WORKLOAD_CARD_UID,
 };
@@ -82,18 +86,17 @@ use wyrd_spec::verification::execution::{InputWait, InvocationSettlement, Produc
 use wyrd_spec::verification::state::{
     ControlRecord, ExecutionIdentity, ExecutionState, RecordedApproval,
 };
+use wyrd_types::variant::variant_field;
 
 use super::rows::{FRAME_COLUMNS, FrameRows, LifecycleRows};
+use super::{ExecutionAccess, HistoryKinds};
 use crate::catalog::{PinnedSealedTable, TableRef};
 use crate::namespaces::BifrostNamespace;
-use crate::oracle::AuthorizedQueryContext;
 use crate::oracle::exec::{OracleTableProvider, project_plan_by_name};
+use crate::tables::fields::utf8;
 use crate::tables::staged::{Cell, StagedRow};
-use crate::tables::verification::{ACTIVATION, INPUTS, OUTPUT, VALUE};
-use crate::tables::{
-    DomainTable, ExecutionEventsTable, ExecutionHistoryTable, ExecutionInputsTable,
-    ExecutionOutputsTable, ExecutionsTable, ResultsTable, SHARED_DIMENSIONS,
-};
+use crate::tables::verification::{ACTIVATION, INPUTS, OUTPUT};
+use crate::tables::{DomainTable, ExecutionHistoryTable, ExecutionsTable, SHARED_DIMENSIONS};
 
 /// Rows staged before a batch is emitted.
 const BATCH_ROWS: usize = 1024;
@@ -103,6 +106,32 @@ const BATCH_BYTES: u64 = 4 << 20;
 
 /// The origin of an execution that never entered the queue.
 const DIRECT: &str = "direct";
+
+/// The column holding the recorded progress of a `progress` row.
+const PROGRESS: &str = "progress";
+
+/// The column naming what an `execution_history` row holds.
+const KIND: &str = "kind";
+
+/// The columns of a stored version that `executions` leaves out: what selects
+/// a history, which is the storage's own.
+const SELECTION: [&str; 3] = ["input_digest", "accepted_revision", "accepted_digest"];
+
+/// The columns besides the shared dimensions that every `execution_history`
+/// row repeats from its execution's version.
+const REPEATED: [&str; 7] = [
+    "execution_id",
+    "admission_at",
+    "origin",
+    "verifier_card_uid",
+    SUBJECT_CARD_UID,
+    WORKLOAD_CARD_UID,
+    RUN_ID,
+];
+
+/// The columns of a stored frame beside [`FRAME_COLUMNS`] that a direct
+/// execution's rows repeat until its version is published.
+const ATTRIBUTED: [&str; 3] = [SUBJECT_CARD_UID, WORKLOAD_CARD_UID, RUN_ID];
 
 /// Columns besides the shared dimensions that every version of an execution
 /// repeats, so a filter on them can drop the execution before its history is
@@ -119,14 +148,22 @@ const IDENTITY: [&str; 8] = [
 ];
 
 /// The columns every stored frame repeats from its execution's lifecycle, so
-/// a filter on them drops no frame of an execution it keeps.
-const FRAMED: [&str; 4] = ["execution_id", SUBJECT_KIND, SUBJECT_NAME, SUBJECT_CARD_UID];
+/// a filter on them drops no frame of an execution it keeps. The first two say
+/// where an execution is stored.
+const FRAMED: [&str; 5] = [
+    "execution_id",
+    "admission_at",
+    SUBJECT_KIND,
+    SUBJECT_NAME,
+    SUBJECT_CARD_UID,
+];
 
 /// The columns a filter on which first finds the executions having a version
 /// it is true of, so that only their versions are read.
 const SOUGHT: [&str; 3] = ["binding_id", "ended_at", "result_id"];
 
-/// Whether `table` is one of the two private tables only SYSTEM may name.
+/// Whether `table` is one of the two private tables only SYSTEM reads as they
+/// are stored.
 pub(in crate::oracle) fn is_private(table: &TableRef) -> bool {
     table.namespace == BifrostNamespace::Verification
         && [ExecutionsTable::NAME, ExecutionHistoryTable::NAME].contains(&table.name.as_str())
@@ -140,92 +177,90 @@ pub(in crate::oracle) fn private_tables() -> [TableRef; 2] {
 
 /// One source derived from the private tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::oracle) enum PublishedSource {
-    /// The activated input.
-    Inputs,
-    /// Lifecycle versions and recorded progress, after the end.
-    Events,
-    /// A winner's detail.
-    Outputs,
-    /// A winner's summary.
-    Results,
-    /// The current version of an execution whose input was activated, which
-    /// only a discovery read may name.
-    Lifecycle,
+enum PublishedSource {
+    /// `executions`: the current version of each execution whose input was
+    /// activated.
+    Executions,
+    /// `execution_history`: these kinds of rows.
+    History(HistoryKinds),
 }
 
 impl PublishedSource {
-    /// The source registered as `table`, if it is one.
-    pub(in crate::oracle) fn of(table: &TableRef) -> Option<Self> {
-        if table.namespace != BifrostNamespace::Verification {
-            return None;
-        }
-        match table.name.as_str() {
-            ExecutionInputsTable::NAME => Some(Self::Inputs),
-            ExecutionEventsTable::NAME => Some(Self::Events),
-            ExecutionOutputsTable::NAME => Some(Self::Outputs),
-            ResultsTable::NAME => Some(Self::Results),
-            ExecutionsTable::NAME => Some(Self::Lifecycle),
-            _ => None,
-        }
-    }
-
-    /// The columns this source computes, typed as its table declares them.
-    /// Every other column repeats the lifecycle's of the same name, or is
-    /// null.
+    /// The columns this source computes. Every other column repeats the
+    /// version's of the same name.
     fn computed(self) -> SchemaRef {
-        let (declared, names): (Vec<Field>, &[&str]) = match self {
-            Self::Inputs => (
-                ExecutionInputsTable::arrow_fields(),
-                &["queue_execution", INPUTS, ACTIVATION],
-            ),
-            Self::Events => (
-                ExecutionEventsTable::arrow_fields(),
-                &["event_id", "sequence", "event", "status", "reason", VALUE],
-            ),
-            Self::Outputs => (ExecutionOutputsTable::arrow_fields(), &[OUTPUT]),
-            Self::Results => (ResultsTable::arrow_fields(), &["execution_status"]),
-            Self::Lifecycle => (ExecutionsTable::arrow_fields(), &["status"]),
+        Arc::new(Schema::new(match self {
+            Self::Executions => vec![utf8("status", false)],
+            Self::History(_) => vec![
+                utf8(KIND, false),
+                utf8("result_id", true),
+                variant_field(INPUTS, true),
+                variant_field(ACTIVATION, true),
+                variant_field(PROGRESS, true),
+                variant_field(OUTPUT, true),
+            ],
+        }))
+    }
+
+    /// What callers see of it, over versions stored as `stored`.
+    fn schema(self, stored: &Schema) -> SchemaRef {
+        let kept = |keep: &dyn Fn(&str) -> bool| {
+            let fields = stored.fields().iter();
+            fields
+                .filter(|field| keep(field.name()))
+                .map(|field| Field::clone(field))
+                .collect::<Vec<_>>()
         };
-        Arc::new(Schema::new(
-            declared
-                .into_iter()
-                .filter(|field| names.contains(&field.name().as_str()))
-                .collect::<Vec<_>>(),
-        ))
+        let fields = match self {
+            Self::Executions => kept(&|name| !SELECTION.contains(&name)),
+            Self::History(_) => {
+                let repeated =
+                    kept(&|name| REPEATED.contains(&name) || SHARED_DIMENSIONS.contains(&name));
+                // An unpublished execution lacks what only its version knows.
+                let repeated = repeated.into_iter().map(|field| field.with_nullable(true));
+                let computed = self.computed();
+                let computed = computed.fields().iter().map(|field| Field::clone(field));
+                repeated.chain(computed).collect()
+            }
+        };
+        Arc::new(Schema::new(fields))
     }
 
-    /// The lifecycle column that column `name` of this source repeats.
-    fn repeated(self, name: &str) -> &str {
-        match (self, name) {
-            (Self::Inputs, "recorded_at") => "admission_at",
-            (Self::Events, "occurred_at") => "effective_at",
-            _ => name,
-        }
-    }
-
-    /// The revision of its history this source reads for an execution at
-    /// `lifecycle`; `None` when that execution has no such rows, as one that
-    /// ended before its input was activated has no events.
-    fn wanted(self, lifecycle: &Lifecycle) -> Option<Pointer> {
-        let terminal = lifecycle.terminal.as_ref();
+    /// The kinds of history it reads.
+    const fn kinds(self) -> HistoryKinds {
         match self {
-            Self::Inputs => lifecycle.input.map(|digest| Pointer {
-                revision: 0,
-                digest,
-            }),
-            Self::Events => terminal?.selected,
-            Self::Outputs => match terminal?.disposition {
-                Disposition::Won(_) => terminal?.selected,
-                Disposition::Stopped(_) => None,
+            Self::Executions => HistoryKinds {
+                input: false,
+                progress: false,
+                output: false,
             },
-            Self::Results | Self::Lifecycle => None,
+            Self::History(kinds) => kinds,
         }
     }
+}
 
-    /// Whether this source reads the histories beside the lifecycle.
-    const fn reads_history(self) -> bool {
-        !matches!(self, Self::Results | Self::Lifecycle)
+impl HistoryKinds {
+    /// Whether only the input is read, which revision zero alone holds.
+    const fn only_input(self) -> bool {
+        self.input && !self.progress && !self.output
+    }
+
+    /// The input, and then the revision `lifecycle` ends at, as far as these
+    /// kinds need them; neither before the input was activated.
+    fn wanted(self, lifecycle: &Lifecycle) -> [Option<Pointer>; 2] {
+        let Some(digest) = lifecycle.input else {
+            return [None, None];
+        };
+        let input = Pointer {
+            revision: 0,
+            digest,
+        };
+        let selected = lifecycle.terminal.as_ref().and_then(|end| {
+            let won = matches!(end.disposition, Disposition::Won(_));
+            end.selected
+                .filter(|_| self.progress || (self.output && won))
+        });
+        [self.input.then_some(input), selected]
     }
 }
 
@@ -233,22 +268,22 @@ impl PublishedSource {
 pub(in crate::oracle) struct PrivateTables {
     /// The reader's tenant.
     tenant: DataTenantId,
-    /// The published lifecycle versions, then the histories.
-    providers: [Arc<dyn TableProvider>; 2],
+    /// What the statement may read of them.
+    access: ExecutionAccess,
+    /// The published lifecycle versions.
+    executions: Arc<dyn TableProvider>,
+    /// The histories, when the statement reads them.
+    history: Option<Arc<dyn TableProvider>>,
 }
 
 impl PrivateTables {
-    /// Those among `pinned`, unless `context` [reads them raw]; `None` when the
-    /// statement pinned neither.
-    ///
-    /// [reads them raw]: AuthorizedQueryContext::reads_private_tables
+    /// Those among `pinned` that `access` of a reader of `tenant` is over;
+    /// `None` when the statement pinned neither.
     pub(in crate::oracle) fn pinned(
-        context: &AuthorizedQueryContext,
+        tenant: DataTenantId,
+        access: ExecutionAccess,
         pinned: &[(&PinnedSealedTable, Arc<OracleTableProvider>)],
     ) -> Option<Self> {
-        if context.reads_private_tables() {
-            return None;
-        }
         let provider = |table: TableRef| {
             pinned
                 .iter()
@@ -257,25 +292,31 @@ impl PrivateTables {
         };
         let [executions, history] = private_tables().map(provider);
         Some(Self {
-            tenant: context.data_tenant_id,
-            providers: [executions?, history?],
+            tenant,
+            access,
+            executions: executions?,
+            history,
         })
     }
 
-    /// The provider of `source` over them, showing callers `schema`.
-    pub(in crate::oracle) fn publish(
-        &self,
-        source: PublishedSource,
-        schema: SchemaRef,
-    ) -> PublishedProvider {
-        let [executions, history] = self.providers.clone();
-        PublishedProvider {
+    /// The provider answering for the private `table`; `None` when the
+    /// statement does not read it.
+    pub(in crate::oracle) fn publish(&self, table: &TableRef) -> Option<PublishedProvider> {
+        let (source, history) = if table.name == ExecutionsTable::NAME {
+            self.access
+                .summary
+                .then_some((PublishedSource::Executions, None))?
+        } else {
+            let source = PublishedSource::History(self.access.history?);
+            (source, Some(Arc::clone(self.history.as_ref()?)))
+        };
+        Some(PublishedProvider {
             source,
             tenant: self.tenant,
-            schema,
-            executions,
+            schema: source.schema(&self.executions.schema()),
+            executions: Arc::clone(&self.executions),
             history,
-        }
+        })
     }
 }
 
@@ -290,12 +331,12 @@ pub(in crate::oracle) struct PublishedProvider {
     source: PublishedSource,
     /// The reader's tenant, which every history is verified against.
     tenant: DataTenantId,
-    /// The registered table's schema, unchanged for callers.
+    /// The columns callers see.
     schema: SchemaRef,
     /// The published lifecycle versions.
     executions: Arc<dyn TableProvider>,
-    /// The private histories.
-    history: Arc<dyn TableProvider>,
+    /// The private histories, for the source that reads them.
+    history: Option<Arc<dyn TableProvider>>,
 }
 
 impl PublishedProvider {
@@ -323,8 +364,7 @@ impl PublishedProvider {
         let exact = filters
             .iter()
             .map(|filter| self.unmasked(filter))
-            .filter(|filter| self.locates(filter))
-            .filter_map(|filter| self.stored(&filter));
+            .filter(|filter| reads_only(filter, |name| FRAMED[..2].contains(&name)));
         (
             Arc::clone(&self.executions),
             columns.collect(),
@@ -334,31 +374,74 @@ impl PublishedProvider {
 
     /// The scan of the histories `filters` leave, for a source that reads them.
     fn histories(&self, filters: &[Expr]) -> Option<InnerScan> {
-        if !self.source.reads_history() {
-            return None;
-        }
+        let history = self.history.as_ref()?;
+        let kinds = self.asked(filters).kinds();
         let mut filters: Vec<Expr> = filters
             .iter()
             .map(|filter| self.unmasked(filter))
-            .filter(|filter| self.decides_frame(filter))
-            .filter_map(|filter| self.stored(&filter))
+            .filter(decides_frame)
             .collect();
-        if self.source == PublishedSource::Inputs {
+        if kinds.only_input() {
             filters.push(col("sequence").eq(lit(0_i64)));
         }
+        let columns = FRAME_COLUMNS.into_iter();
+        let columns = columns.chain(SHARED_DIMENSIONS).chain(ATTRIBUTED);
         Some((
-            Arc::clone(&self.history),
-            FRAME_COLUMNS.map(str::to_owned).to_vec(),
+            Arc::clone(history),
+            columns.map(str::to_owned).collect(),
             filters,
         ))
     }
 
+    /// The source without the kinds of rows a filter rules out, so that none
+    /// is decoded to be dropped. It never gains one.
+    fn asked(&self, filters: &[Expr]) -> PublishedSource {
+        let PublishedSource::History(granted) = self.source else {
+            return self.source;
+        };
+        let asked = filters.iter().fold(granted, |kinds, filter| {
+            match self.asked_kind(filter).as_deref() {
+                None => kinds,
+                Some(kind) => HistoryKinds {
+                    input: kinds.input && kind == "input",
+                    progress: kinds.progress && kind == PROGRESS,
+                    output: kinds.output && kind == OUTPUT,
+                },
+            }
+        });
+        PublishedSource::History(asked)
+    }
+
+    /// The one kind of rows `filter` keeps, when it names one.
+    fn asked_kind(&self, filter: &Expr) -> Option<String> {
+        let Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) = self.unmasked(filter)
+        else {
+            return None;
+        };
+        let ((Expr::Column(column), Expr::Literal(value, _))
+        | (Expr::Literal(value, _), Expr::Column(column))) = (left.as_ref(), right.as_ref())
+        else {
+            return None;
+        };
+        (column.name == KIND)
+            .then(|| value.try_as_str().flatten().map(str::to_owned))
+            .flatten()
+    }
+
     /// The scan naming the executions some version of which passes every
-    /// filter on a [`SOUGHT`] column; `None` without such a filter.
+    /// filter on a [`SOUGHT`] column; `None` without such a filter, and for the
+    /// histories, which hold none of those columns.
     ///
     /// A row repeats one version, so an execution it leaves out has no row the
     /// filters keep. Every version of one it names is still read and judged.
     fn sought(&self, filters: &[Expr]) -> Option<InnerScan> {
+        if self.source != PublishedSource::Executions {
+            return None;
+        }
         let seeks = |filter: &Expr| reads_only(filter, |name| SOUGHT.contains(&name));
         let mut sought = filters
             .iter()
@@ -372,11 +455,6 @@ impl PublishedProvider {
             vec!["execution_id".to_owned()],
             located.into_iter().chain(sought).collect(),
         ))
-    }
-
-    /// Whether `filter` reads only where an execution is stored.
-    fn locates(&self, filter: &Expr) -> bool {
-        reads_only(filter, |name| name == "execution_id" || self.admitted(name))
     }
 
     /// What `filter` implies of the stored column it compares with values,
@@ -436,33 +514,11 @@ impl PublishedProvider {
         };
         implied.unwrap_or_else(|| filter.clone())
     }
+}
 
-    /// Whether `filter` decides every frame of an execution alike.
-    fn decides_frame(&self, filter: &Expr) -> bool {
-        reads_only(filter, |name| FRAMED.contains(&name) || self.admitted(name))
-    }
-
-    /// Whether column `name` of this source is the admission instant.
-    fn admitted(&self, name: &str) -> bool {
-        self.source.repeated(name) == "admission_at"
-    }
-
-    /// `filter` over the columns the private tables store; `None` when it
-    /// cannot be rewritten, which only prunes less.
-    fn stored(&self, filter: &Expr) -> Option<Expr> {
-        filter
-            .clone()
-            .transform(|expr| {
-                Ok(match expr {
-                    Expr::Column(column) if self.admitted(&column.name) => {
-                        Transformed::yes(col("admission_at"))
-                    }
-                    expr => Transformed::no(expr),
-                })
-            })
-            .ok()
-            .map(|rewritten| rewritten.data)
-    }
+/// Whether `filter` decides every frame of an execution alike.
+fn decides_frame(filter: &Expr) -> bool {
+    reads_only(filter, |name| FRAMED.contains(&name))
 }
 
 /// Whether `filter` reads at least one column, only columns `allowed`
@@ -495,7 +551,7 @@ fn decides_execution(filter: &Expr) -> bool {
 
 #[async_trait]
 impl TableProvider for PublishedProvider {
-    /// The registered table's schema, which callers plan against.
+    /// The columns callers plan against.
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -519,7 +575,8 @@ impl TableProvider for PublishedProvider {
             .map(|filter| {
                 let implied = self.unmasked(filter);
                 if decides_execution(filter)
-                    || self.decides_frame(filter)
+                    || decides_frame(filter)
+                    || self.asked_kind(filter).is_some()
                     || reads_only(&implied, |name| SOUGHT.contains(&name))
                 {
                     TableProviderFilterPushDown::Inexact
@@ -594,7 +651,7 @@ impl TableProvider for PublishedProvider {
             })
             .transpose()?;
         let exec = PublishedExec::new(
-            self.source,
+            self.asked(filters),
             self.tenant,
             Arc::clone(&self.schema),
             keep,
@@ -895,6 +952,10 @@ impl ExecutionPlan for PublishedExec {
         let ledger = governed(memory);
         let mut histories = inputs.next().map(|stream| Histories {
             stream,
+            tenant: self.tenant,
+            versions: self.inputs[0].schema(),
+            keep: self.keep.clone(),
+            kinds: self.source.kinds(),
             ledger: ledger.clone(),
             current: None,
         });
@@ -908,20 +969,37 @@ impl ExecutionPlan for PublishedExec {
         let schema = self.schema();
         let mut published = Published::new(self.source, Arc::clone(&schema), ledger);
         let rows = async_stream::try_stream! {
-            while let Some(execution) = lifecycles.next().await? {
-                let selected = published.source.wanted(execution.lifecycle());
-                let history = match (selected, &mut histories) {
-                    (Some(selected), Some(histories)) => {
-                        let Some(history) = histories.read(&execution, selected).await? else {
-                            continue;
-                        };
-                        Some(history)
+            while let Some(reached) = lifecycles.next().await? {
+                let Some(histories) = &mut histories else {
+                    if let Some(execution) = &reached.execution {
+                        published.summary(execution)?;
                     }
-                    _ => None,
+                    if let Some(batch) = published.emit(false)? {
+                        yield batch;
+                    }
+                    continue;
                 };
-                published.derive(&execution, history)?;
+                while let Some(delivered) = histories.unpublished(Some(&reached.identity)).await? {
+                    published.delivered(delivered)?;
+                    if let Some(batch) = published.emit(false)? {
+                        yield batch;
+                    }
+                }
+                if let Some(execution) = &reached.execution {
+                    let detail = histories.read(&reached.identity, execution).await?;
+                    published.history(&reached.identity, execution, detail)?;
+                }
+                histories.pass(&reached.identity).await?;
                 if let Some(batch) = published.emit(false)? {
                     yield batch;
+                }
+            }
+            if let Some(histories) = &mut histories {
+                while let Some(delivered) = histories.unpublished(None).await? {
+                    published.delivered(delivered)?;
+                    if let Some(batch) = published.emit(false)? {
+                        yield batch;
+                    }
                 }
             }
             if let Some(batch) = published.emit(true)? {
@@ -955,7 +1033,32 @@ struct Versions {
     charge: ByteCharge,
 }
 
-/// The row of one published version.
+impl Versions {
+    /// The rows of `batch`, which occupy `charge`, judged by `keep`.
+    ///
+    /// # Errors
+    /// Returns the error of evaluating the filter.
+    fn new(
+        batch: RecordBatch,
+        keep: Option<&Arc<dyn PhysicalExpr>>,
+        charge: ByteCharge,
+    ) -> DataFusionResult<Self> {
+        let kept = match keep {
+            Some(keep) => {
+                let kept = keep.evaluate(&batch)?.into_array(batch.num_rows())?;
+                Some(kept.as_boolean().clone())
+            }
+            None => None,
+        };
+        Ok(Self {
+            batch,
+            kept,
+            charge,
+        })
+    }
+}
+
+/// The row of one published version, or of what stands in for it.
 #[derive(Clone)]
 struct Place {
     /// The batch it is in.
@@ -1025,15 +1128,13 @@ impl Group {
 
 /// One execution whose published versions agree.
 struct Execution {
-    /// Its identity as stored, which both tables are ordered by.
-    identity: String,
     /// Its history's key.
     key: HistoryKey,
-    /// Each distinct version before the current one with its row, in order.
-    earlier: Vec<(Version, Place)>,
-    /// Its current version with its row.
-    current: (Version, Place),
-    /// What the versions occupy.
+    /// Its current version.
+    lifecycle: Lifecycle,
+    /// The row of that version.
+    place: Place,
+    /// What the versions occupied.
     _charge: ByteCharge,
 }
 
@@ -1041,8 +1142,7 @@ impl Execution {
     /// The execution stored as `identity` that the versions of `group`
     /// publish; `None` when there are none or they contradict each other in
     /// what they record, the parent they retain or the history they name.
-    /// They are moved, never copied.
-    fn judged(identity: String, group: Group) -> Option<Self> {
+    fn judged(identity: &str, group: Group) -> Option<Self> {
         let Group {
             charge,
             mut versions,
@@ -1056,20 +1156,33 @@ impl Execution {
             return None;
         }
         latest(&mut versions, |(version, _)| &version.lifecycle).ok()?;
-        let current = versions.pop()?;
+        let (Version { lifecycle, .. }, place) = versions.pop()?;
         Some(Self {
-            identity,
             key,
-            earlier: versions,
-            current,
+            lifecycle,
+            place,
             _charge: charge,
         })
     }
 
-    /// Its current version.
-    const fn lifecycle(&self) -> &Lifecycle {
-        &self.current.0.lifecycle
+    /// The result it won with, when it did.
+    fn won(&self) -> Option<VerificationResultId> {
+        match &self.lifecycle.terminal.as_ref()?.disposition {
+            Disposition::Won(won) => Some(won.result_id),
+            Disposition::Stopped(_) => None,
+        }
     }
+}
+
+/// One execution identity some version was read of.
+struct Reached {
+    /// The identity as stored, which both tables are ordered by.
+    identity: String,
+    /// The execution, unless its records contradict each other or the
+    /// reader's filters drop it.
+    execution: Option<Execution>,
+    /// What the identity occupies.
+    _charge: ByteCharge,
 }
 
 /// The published executions, one at a time out of ordered lifecycle rows.
@@ -1109,18 +1222,7 @@ impl Lifecycles {
                 .try_charge(batch.get_array_memory_size() as u64)
                 .map_err(|refusal| pressure(&refusal))?;
             let rows = LifecycleRows::new(&batch)?;
-            let kept = match &self.keep {
-                Some(keep) => {
-                    let kept = keep.evaluate(&batch)?.into_array(batch.num_rows())?;
-                    Some(kept.as_boolean().clone())
-                }
-                None => None,
-            };
-            let versions = Versions {
-                batch,
-                kept,
-                charge,
-            };
+            let versions = Versions::new(batch, self.keep.as_ref(), charge)?;
             self.current = Some((Arc::new(versions), rows, 0));
         }
         let current = self.current.as_ref();
@@ -1169,13 +1271,14 @@ impl Lifecycles {
         Ok(true)
     }
 
-    /// The next execution the reader's filters keep whose records agree;
-    /// `None` after the last one. One whose records contradict each other, or
-    /// that no writer could have stored, is logged and left out.
+    /// The next execution identity, with the execution when its records agree
+    /// and the reader's filters keep it; `None` after the last one. One whose
+    /// records contradict each other, or that no writer could have stored, is
+    /// logged.
     ///
     /// # Errors
     /// As [`Self::peek`].
-    async fn next(&mut self) -> DataFusionResult<Option<Execution>> {
+    async fn next(&mut self) -> DataFusionResult<Option<Reached>> {
         let ledger = self.ledger.clone();
         while let Some(identity) = self.peek().await? {
             let Some(identity) = identity else {
@@ -1183,14 +1286,13 @@ impl Lifecycles {
                 self.skip();
                 continue;
             };
-            // The identity and the copy an execution keeps.
             let charge = ledger
-                .try_charge(2 * identity.len() as u64)
+                .try_charge(identity.len() as u64)
                 .map_err(|refusal| pressure(&refusal))?;
             let identity = identity.to_owned();
             let mut group = Some(Group {
                 versions: Vec::new(),
-                charge,
+                charge: ledger.empty_charge(),
             });
             while self.peek().await? == Some(Some(identity.as_str())) {
                 match &mut group {
@@ -1202,19 +1304,66 @@ impl Lifecycles {
                     None => self.skip(),
                 }
             }
-            let judged = group.and_then(|group| Execution::judged(identity.clone(), group));
-            let Some(execution) = judged else {
+            let judged = group.and_then(|group| Execution::judged(&identity, group));
+            if judged.is_none() {
                 tracing::warn!(
                     execution_id = identity,
                     "an execution's published versions contradict each other"
                 );
-                continue;
-            };
-            if execution.current.1.kept() {
-                return Ok(Some(execution));
             }
+            return Ok(Some(Reached {
+                identity,
+                execution: judged.filter(|execution| execution.place.kept()),
+                _charge: charge,
+            }));
         }
         Ok(None)
+    }
+}
+
+/// One batch of frames being read.
+struct Frames {
+    /// The rows as stored. Declared first, so they are gone before their
+    /// charge.
+    batch: RecordBatch,
+    /// The same, decoded.
+    rows: FrameRows,
+    /// The next of them.
+    next: usize,
+    /// What they occupy.
+    _charge: ByteCharge,
+}
+
+/// The input of one execution, and the revision it ended at, as far as they
+/// were read.
+type Detail = [Option<History>; 2];
+
+/// The records of a direct execution no version of which was read.
+struct Delivered {
+    /// Its identity.
+    identity: String,
+    /// What its rows repeat.
+    place: Place,
+    /// Its records.
+    detail: Detail,
+}
+
+/// One revision of a direct execution, as its first frame names it.
+struct Stored {
+    /// Its history.
+    key: HistoryKey,
+    /// What its frames repeat of the execution.
+    parent: RecordBatch,
+    /// The revision.
+    pointer: Pointer,
+    /// What [`Self::parent`] occupies.
+    _charge: ByteCharge,
+}
+
+impl Stored {
+    /// Whether a frame of `key` repeating `parent` is of the same execution.
+    fn names(&self, key: HistoryKey, parent: &RecordBatch) -> bool {
+        self.key == key && self.parent == *parent
     }
 }
 
@@ -1222,72 +1371,315 @@ impl Lifecycles {
 struct Histories {
     /// The frames, by execution and then newest revision first.
     stream: SendableRecordBatchStream,
+    /// The reader's tenant.
+    tenant: DataTenantId,
+    /// The columns a version is read in.
+    versions: SchemaRef,
+    /// Keeps the executions it is true of, over those columns.
+    keep: Option<Arc<dyn PhysicalExpr>>,
+    /// What is read of each history.
+    kinds: HistoryKinds,
     /// Charged for everything held.
     ledger: ByteLedger,
-    /// The batch being read, how many rows it has, the next of them, and what
-    /// it occupies.
-    current: Option<(FrameRows, usize, usize, ByteCharge)>,
+    /// The batch being read.
+    current: Option<Frames>,
 }
 
 impl Histories {
-    /// The history of `execution` that `selected` ends, passing over every
-    /// frame before it. The caller asks in ascending order. `None`, logged,
-    /// when the selected history is absent, incomplete or corrupt.
+    /// Reach the next frame, reading batches as they are needed; `None` after
+    /// the last one.
     ///
     /// # Errors
     /// Returns the read's error, a decoding error, and
-    /// [`DataFusionError::ResourcesExhausted`] when the history does not fit.
-    async fn read(
-        &mut self,
-        execution: &Execution,
-        selected: Pointer,
-    ) -> DataFusionResult<Option<History>> {
-        let mut reader = HistoryReader::new(&self.ledger, &[(execution.key, selected)])
-            .map_err(|refusal| pressure(&refusal))?;
-        loop {
-            let Some((frames, rows, next, _)) = &mut self.current else {
-                let Some(batch) = self.stream.next().await.transpose()? else {
-                    break;
-                };
-                let charge = self
-                    .ledger
-                    .try_charge(batch.get_array_memory_size() as u64)
-                    .map_err(|refusal| pressure(&refusal))?;
-                self.current = Some((FrameRows::new(&batch)?, batch.num_rows(), 0, charge));
+    /// [`DataFusionError::ResourcesExhausted`] when a batch does not fit.
+    async fn peek(&mut self) -> DataFusionResult<Option<&mut Frames>> {
+        while self
+            .current
+            .as_ref()
+            .is_none_or(|frames| frames.next >= frames.batch.num_rows())
+        {
+            self.current = None;
+            let Some(batch) = self.stream.next().await.transpose()? else {
+                return Ok(None);
+            };
+            let charge = self
+                .ledger
+                .try_charge(batch.get_array_memory_size() as u64)
+                .map_err(|refusal| pressure(&refusal))?;
+            self.current = Some(Frames {
+                rows: FrameRows::new(&batch)?,
+                batch,
+                next: 0,
+                _charge: charge,
+            });
+        }
+        Ok(self.current.as_mut())
+    }
+
+    /// Pass over every frame of `identity` that is next.
+    ///
+    /// # Errors
+    /// As [`Self::peek`].
+    async fn pass(&mut self, identity: &str) -> DataFusionResult<()> {
+        while let Some(frames) = self.peek().await?
+            && frames.rows.identity(frames.next) == Some(identity)
+        {
+            frames.next += 1;
+        }
+        Ok(())
+    }
+
+    /// The input of `execution`, whose frames stored as `identity` are next,
+    /// and the revision it ended at, as far as they are read. Each is judged
+    /// alone, so a revision that cannot be used does not hide the input.
+    ///
+    /// # Errors
+    /// As [`Self::peek`], also when a history does not fit.
+    async fn read(&mut self, identity: &str, execution: &Execution) -> DataFusionResult<Detail> {
+        let ledger = self.ledger.clone();
+        let mut readers = [None, None];
+        for (reader, wanted) in readers
+            .iter_mut()
+            .zip(self.kinds.wanted(&execution.lifecycle))
+        {
+            if let Some(pointer) = wanted {
+                *reader = Some(opened(&ledger, execution.key, pointer)?);
+            }
+        }
+        if readers.iter().all(Option::is_none) {
+            return Ok([None, None]);
+        }
+        while let Some(frames) = self.peek().await?
+            && frames.rows.identity(frames.next) == Some(identity)
+        {
+            if let Some(frame) = frames.rows.frame(execution.key, frames.next) {
+                offer(&ledger, &mut readers, &frame)?;
+            }
+            frames.next += 1;
+        }
+        let [input, selected] = readers;
+        Ok([finished(identity, input)?, finished(identity, selected)?])
+    }
+
+    /// The next direct execution `before` an identity, or before the end, that
+    /// no version was read of; the caller asks in ascending order. `None` when
+    /// there is no further one.
+    ///
+    /// A direct execution stores one input and at most one revision after it.
+    /// One whose input is contradicted, or that the queue admitted, is passed
+    /// over.
+    ///
+    /// # Errors
+    /// As [`Self::read`].
+    async fn unpublished(&mut self, before: Option<&str>) -> DataFusionResult<Option<Delivered>> {
+        let ledger = self.ledger.clone();
+        while let Some(frames) = self.peek().await? {
+            let Some(identity) = frames.rows.identity(frames.next) else {
+                tracing::warn!("a stored history row names no execution");
+                frames.next += 1;
                 continue;
             };
-            if *next >= *rows {
-                self.current = None;
+            if before.is_some_and(|before| identity >= before) {
+                return Ok(None);
+            }
+            let charge = ledger
+                .try_charge(identity.len() as u64)
+                .map_err(|refusal| pressure(&refusal))?;
+            let identity = identity.to_owned();
+            let delivered = self.delivery(&identity).await?;
+            self.pass(&identity).await?;
+            drop(charge);
+            if delivered.is_some() {
+                return Ok(delivered);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The records of `identity`, whose frames are next, when they are those
+    /// of one direct execution the reader's filters keep. What contradicts its
+    /// outcome hides that alone, so its input is shown whatever else was read.
+    ///
+    /// # Errors
+    /// As [`Self::read`].
+    async fn delivery(&mut self, identity: &str) -> DataFusionResult<Option<Delivered>> {
+        let (ledger, tenant) = (self.ledger.clone(), self.tenant);
+        let read = [self.kinds.input, self.kinds.progress || self.kinds.output];
+        // The input, then the revision after it.
+        let mut stored: [Option<Stored>; 2] = [None, None];
+        let mut sound = [true; 2];
+        let mut readers = [None, None];
+        while let Some(frames) = self.peek().await?
+            && frames.rows.identity(frames.next) == Some(identity)
+        {
+            let row = frames.next;
+            frames.next += 1;
+            let Some(revision) = frames.rows.revision(row) else {
                 continue;
-            }
-            match frames.identity(*next).cmp(&Some(&execution.identity)) {
-                Ordering::Less => {}
-                Ordering::Equal => {
-                    if let Some(frame) = frames.frame(execution.key, *next) {
-                        let charge = self
-                            .ledger
-                            .try_charge(frame.bytes.len() as u64)
-                            .map_err(|refusal| pressure(&refusal))?;
-                        reader.take(HeldFrame::new(frame.into_owned(), charge));
-                    }
+            };
+            let place = usize::from(revision != 0);
+            let key = frames.rows.key(tenant, row).filter(|_| revision <= 1);
+            let frame = key.and_then(|key| Some((key, frames.rows.frame(key, row)?)));
+            let Some((key, frame)) = frame else {
+                sound[place] = false;
+                continue;
+            };
+            let parent = attribution(&frames.batch, row)?;
+            let pointer = frame.header.pointer;
+            if let Some(held) = &stored[place] {
+                sound[place] &= held.names(key, &parent) && held.pointer == pointer;
+            } else {
+                let charge = ledger
+                    .try_charge(parent.get_array_memory_size() as u64)
+                    .map_err(|refusal| pressure(&refusal))?;
+                if read[place] {
+                    readers[place] = Some(opened(&ledger, key, pointer)?);
                 }
-                Ordering::Greater => break,
+                stored[place] = Some(Stored {
+                    key,
+                    parent,
+                    pointer,
+                    _charge: charge,
+                });
             }
-            *next += 1;
+            offer(&ledger, &mut readers, &frame)?;
         }
-        match reader.finish().next() {
-            Some((_, Ok(history))) => Ok(Some(history)),
-            Some((_, Err(HistoryError::Pressure(refusal)))) => Err(pressure(&refusal)),
-            Some((_, Err(error))) => {
-                tracing::warn!(
-                    execution_id = execution.identity,
-                    %error,
-                    "a published execution's selected history cannot be used"
-                );
-                Ok(None)
-            }
-            None => Ok(None),
+        let [input, selected] = stored;
+        let Some(first) = input.filter(|_| sound[0]) else {
+            return Ok(None);
+        };
+        let [input, end] = readers;
+        let end = end.filter(|_| {
+            sound[1] && selected.is_some_and(|held| held.names(first.key, &first.parent))
+        });
+        let detail = [finished(identity, input)?, finished(identity, end)?];
+        let Some(history) = detail.iter().flatten().next() else {
+            return Ok(None);
+        };
+        if history.admission.source.is_some() {
+            return Ok(None);
         }
+        let verifier = history.admission.identity.verifier.uid.as_ref();
+        let place = self.place(&first.parent, verifier.map(CardUid::as_str))?;
+        Ok(place.kept().then(|| Delivered {
+            identity: identity.to_owned(),
+            place,
+            detail,
+        }))
+    }
+
+    /// The row standing in for a direct execution's version until that is
+    /// published: what its frames repeat in `parent`, its `verifier`, and null
+    /// for everything only the version knows.
+    ///
+    /// # Errors
+    /// Returns the Arrow error of a column that does not convert, that of
+    /// evaluating a filter, and [`DataFusionError::ResourcesExhausted`] when it
+    /// does not fit.
+    fn place(&self, parent: &RecordBatch, verifier: Option<&str>) -> DataFusionResult<Place> {
+        let columns = self.versions.fields().iter().map(|field| {
+            let text = |value: Option<&str>| Arc::new(StringArray::from(vec![value])) as ArrayRef;
+            let column = match field.name().as_str() {
+                "origin" => text(Some(DIRECT)),
+                "verifier_card_uid" => text(verifier),
+                name => match parent.column_by_name(name) {
+                    Some(column) => Arc::clone(column),
+                    None => return Ok(new_null_array(field.data_type(), 1)),
+                },
+            };
+            cast(&column, field.data_type())
+        });
+        let columns = columns.collect::<Result<Vec<_>, _>>()?;
+        let fields = self.versions.fields().iter();
+        let fields: Vec<Field> = fields
+            .map(|field| Field::clone(field).with_nullable(true))
+            .collect();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+        let charge = self
+            .ledger
+            .try_charge(batch.get_array_memory_size() as u64)
+            .map_err(|refusal| pressure(&refusal))?;
+        let versions = Versions::new(batch, self.keep.as_ref(), charge)?;
+        Ok(Place {
+            versions: Arc::new(versions),
+            row: 0,
+        })
+    }
+}
+
+/// What the frame at `row` of `batch` repeats from its execution, copied out.
+///
+/// # Errors
+/// Returns the Arrow error of a missing column.
+fn attribution(batch: &RecordBatch, row: usize) -> DataFusionResult<RecordBatch> {
+    let row = UInt32Array::from_iter_values(u32::try_from(row).ok());
+    let names = ["execution_id", "admission_at"].into_iter();
+    let columns = names
+        .chain(SHARED_DIMENSIONS)
+        .chain(ATTRIBUTED)
+        .map(|name| {
+            let column = batch.column_by_name(name);
+            let column =
+                column.ok_or_else(|| ArrowError::SchemaError(format!("no {name} column")))?;
+            Ok((name, take(column, &row, None)?, true))
+        });
+    let columns = columns.collect::<Result<Vec<_>, ArrowError>>()?;
+    Ok(RecordBatch::try_from_iter_with_nullable(columns)?)
+}
+
+/// A reader of the history of `key` that `pointer` ends.
+///
+/// # Errors
+/// Returns [`DataFusionError::ResourcesExhausted`] when it does not fit.
+fn opened(
+    ledger: &ByteLedger,
+    key: HistoryKey,
+    pointer: Pointer,
+) -> DataFusionResult<HistoryReader> {
+    HistoryReader::new(ledger, &[(key, pointer)]).map_err(|refusal| pressure(&refusal))
+}
+
+/// Give `frame` to those of `readers`, the input's and the end's, that can
+/// need it, each copy charged before it is made.
+///
+/// # Errors
+/// Returns [`DataFusionError::ResourcesExhausted`] when one does not fit.
+fn offer(
+    ledger: &ByteLedger,
+    readers: &mut [Option<HistoryReader>; 2],
+    frame: &Frame<'_>,
+) -> DataFusionResult<()> {
+    let [input, selected] = readers;
+    let input = input
+        .as_mut()
+        .filter(|_| frame.header.pointer.revision == 0);
+    for reader in input.into_iter().chain(selected) {
+        let charge = ledger
+            .try_charge(frame.bytes.len() as u64)
+            .map_err(|refusal| pressure(&refusal))?;
+        reader.take(HeldFrame::new(frame.clone().into_owned(), charge));
+    }
+    Ok(())
+}
+
+/// The history `reader` read of `identity`; `None`, logged, when it is absent,
+/// incomplete or corrupt.
+///
+/// # Errors
+/// Returns [`DataFusionError::ResourcesExhausted`] when it does not fit.
+fn finished(identity: &str, reader: Option<HistoryReader>) -> DataFusionResult<Option<History>> {
+    match reader.and_then(|reader| reader.finish().next()) {
+        Some((_, Ok(history))) => Ok(Some(history)),
+        Some((_, Err(HistoryError::Pressure(refusal)))) => Err(pressure(&refusal)),
+        Some((_, Err(error))) => {
+            tracing::warn!(
+                execution_id = identity,
+                %error,
+                "an execution's selected history cannot be used"
+            );
+            Ok(None)
+        }
+        None => Ok(None),
     }
 }
 
@@ -1323,68 +1715,125 @@ impl Published {
         }
     }
 
-    /// Stage the rows of `execution`, from the `history` its source selects.
+    /// Stage the current version of `execution`, once its input was activated.
     ///
     /// # Errors
-    /// Returns [`DataFusionError::ResourcesExhausted`] when they do not fit,
-    /// and the encoding error of a value.
-    fn derive(&mut self, execution: &Execution, history: Option<History>) -> DataFusionResult<()> {
-        let (_, current) = &execution.current;
-        // A value is built and then encoded, neither larger than what the
-        // history occupies decoded.
-        let _copies = history
+    /// Returns [`DataFusionError::ResourcesExhausted`] when it does not fit.
+    fn summary(&mut self, execution: &Execution) -> DataFusionResult<()> {
+        if execution.lifecycle.input.is_none() {
+            return Ok(());
+        }
+        let status = <&'static str>::from(execution.lifecycle.status);
+        self.stage(&execution.place, vec![Cell::text(Some(status))])
+    }
+
+    /// Stage the rows of the published `execution`, from the `detail` its
+    /// version selects.
+    ///
+    /// # Errors
+    /// As [`Self::records`].
+    fn history(
+        &mut self,
+        identity: &str,
+        execution: &Execution,
+        detail: Detail,
+    ) -> DataFusionResult<()> {
+        self.records(identity, &execution.place, detail, execution.won())
+    }
+
+    /// Stage the rows of a direct execution no version of which was read. The
+    /// outcome its history ends with is the one it won with.
+    ///
+    /// # Errors
+    /// As [`Self::records`].
+    fn delivered(&mut self, delivered: Delivered) -> DataFusionResult<()> {
+        let Delivered {
+            identity,
+            place,
+            detail,
+        } = delivered;
+        let [_, selected] = &detail;
+        let end = selected
             .as_ref()
-            .map(|history| self.ledger.try_charge(2 * history.memory.bytes()))
-            .transpose()
-            .map_err(|refusal| pressure(&refusal))?;
-        let won = execution
-            .lifecycle()
-            .terminal
-            .as_ref()
-            .and_then(|end| match &end.disposition {
-                Disposition::Won(won) => Some(won.result_id),
-                Disposition::Stopped(_) => None,
-            });
-        let selected = history
-            .as_ref()
-            .and_then(|history| history.state.terminal.as_ref())
-            .map(|end| end.result_id);
-        let reads_end = matches!(
-            self.source,
-            PublishedSource::Events | PublishedSource::Outputs
-        );
-        if reads_end && won.is_some() && won != selected {
+            .and_then(|end| end.state.terminal.as_ref());
+        let won = end.map(|end| end.result_id);
+        self.records(&identity, &place, detail, won)
+    }
+
+    /// Stage the granted rows of the execution at `place`: its input, and the
+    /// progress and the outcome of the revision it ended at, the latter when
+    /// it is the one it `won` with. Neither is shown when it is another.
+    ///
+    /// # Errors
+    /// Returns [`DataFusionError::ResourcesExhausted`] when a row does not
+    /// fit, and the encoding error of a value.
+    fn records(
+        &mut self,
+        identity: &str,
+        place: &Place,
+        [input, selected]: Detail,
+        won: Option<VerificationResultId>,
+    ) -> DataFusionResult<()> {
+        let kinds = self.source.kinds();
+        if let Some(history) = input {
+            let _copies = self.copies(&history)?;
+            self.input(place, history)?;
+        }
+        let Some(history) = selected else {
+            return Ok(());
+        };
+        let end = history.state.terminal.as_ref();
+        if won.is_some() && won != end.map(|end| end.result_id) {
             tracing::warn!(
-                execution_id = execution.identity,
+                execution_id = identity,
                 "the published result is not the one its history holds"
             );
             return Ok(());
         }
-        let summarized = match self.source {
-            PublishedSource::Lifecycle => execution.lifecycle().input.is_some(),
-            _ => won.is_some(),
-        };
-        match (self.source, history) {
-            (PublishedSource::Results | PublishedSource::Lifecycle, _) if summarized => {
-                let status = <&'static str>::from(execution.lifecycle().status);
-                self.stage(current, vec![Cell::text(Some(status))])
+        let _copies = self.copies(&history)?;
+        if let (true, Some(result_id), Some(end)) = (kinds.output, won, end) {
+            let mut output = serde_json::to_value(&end.outcome).map_err(external)?;
+            if let Value::Object(output) = &mut output {
+                output.remove("verdict");
             }
-            (PublishedSource::Inputs, Some(history)) => self.input(current, history),
-            (PublishedSource::Outputs, Some(history)) => match history.state.terminal {
-                Some(end) => {
-                    let mut output = serde_json::to_value(end.outcome).map_err(external)?;
-                    if let Value::Object(output) = &mut output {
-                        output.remove("verdict");
-                    }
-                    self.stage(current, vec![variant(Some(&output))?])
-                }
-                None => Ok(()),
-            },
-            (PublishedSource::Events, Some(history)) => {
-                self.events(execution, history, won.is_some())
-            }
-            _ => Ok(()),
+            self.stage(
+                place,
+                vec![
+                    Cell::text(Some(OUTPUT)),
+                    Cell::text(Some(result_id.to_string())),
+                    Cell::Variant(None),
+                    Cell::Variant(None),
+                    Cell::Variant(None),
+                    variant(Some(&output))?,
+                ],
+            )?;
         }
+        if kinds.progress {
+            let value = progress(history.state, won.is_some()).map_err(external)?;
+            self.stage(
+                place,
+                vec![
+                    Cell::text(Some(PROGRESS)),
+                    Cell::text(None::<&str>),
+                    Cell::Variant(None),
+                    Cell::Variant(None),
+                    variant(Some(&value))?,
+                    Cell::Variant(None),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Room for a value of `history` as it is built and then encoded, neither
+    /// larger than what the history occupies decoded.
+    ///
+    /// # Errors
+    /// Returns [`DataFusionError::ResourcesExhausted`] when there is none.
+    fn copies(&self, history: &History) -> DataFusionResult<ByteCharge> {
+        self.ledger
+            .try_charge(2 * history.memory.bytes())
+            .map_err(|refusal| pressure(&refusal))
     }
 
     /// Stage the activated input `history` admitted, beside the version at
@@ -1394,13 +1843,6 @@ impl Published {
     /// Returns [`DataFusionError::ResourcesExhausted`] when the row does not
     /// fit, and the encoding error of a value.
     fn input(&mut self, place: &Place, history: History) -> DataFusionResult<()> {
-        let origin = place
-            .versions
-            .batch
-            .column_by_name("origin")
-            .map(|origin| cast(&origin.slice(place.row, 1), &DataType::Utf8))
-            .transpose()?;
-        let direct = origin.is_some_and(|origin| origin.as_string::<i32>().value(0) == DIRECT);
         let admission = history.admission;
         let inputs = match &admission.source {
             Some(Activated::Schedule(selector)) => serde_json::to_value(selector),
@@ -1422,57 +1864,12 @@ impl Published {
         self.stage(
             place,
             vec![
-                Cell::Flag(!direct),
+                Cell::text(Some("input")),
+                Cell::text(None::<&str>),
                 variant(Some(&inputs))?,
                 variant(activation.as_ref())?,
-            ],
-        )
-    }
-
-    /// Stage one `status` row for each version of the ended `execution`, and
-    /// one `checkpoint` of the [`progress`] its `history` selected.
-    ///
-    /// # Errors
-    /// Returns [`DataFusionError::ResourcesExhausted`] when a row does not
-    /// fit, and the encoding error of a value.
-    fn events(
-        &mut self,
-        execution: &Execution,
-        history: History,
-        won: bool,
-    ) -> DataFusionResult<()> {
-        let id = &execution.identity;
-        for (Version { lifecycle, .. }, place) in
-            execution.earlier.iter().chain([&execution.current])
-        {
-            let code = match lifecycle.terminal.as_ref().map(|end| &end.disposition) {
-                Some(Disposition::Stopped(error)) => Some(error.code.as_str()),
-                _ => None,
-            };
-            self.stage(
-                place,
-                vec![
-                    Cell::text(Some(format!("{id}-v{}", lifecycle.version))),
-                    Cell::Int(Some(lifecycle.version)),
-                    Cell::text(Some("status")),
-                    Cell::text(Some(<&'static str>::from(lifecycle.status))),
-                    Cell::text(code),
-                    Cell::Variant(None),
-                ],
-            )?;
-        }
-        let (_, current) = &execution.current;
-        let revision = history.chain.selected().revision;
-        let value = progress(history.state, won).map_err(external)?;
-        self.stage(
-            current,
-            vec![
-                Cell::text(Some(format!("{id}-r{revision}"))),
-                Cell::Int(Some(revision)),
-                Cell::text(Some("checkpoint")),
-                Cell::text(Some("terminal")),
-                Cell::text(None::<&str>),
-                variant(Some(&value))?,
+                Cell::Variant(None),
+                Cell::Variant(None),
             ],
         )
     }
@@ -1531,10 +1928,9 @@ impl Published {
             .iter()
             .map(|field| {
                 let name = field.name();
-                let repeated = self.source.repeated(name);
                 let stored: Option<Vec<_>> = held
                     .iter()
-                    .map(|held| held.batch.column_by_name(repeated).map(AsRef::as_ref))
+                    .map(|held| held.batch.column_by_name(name).map(AsRef::as_ref))
                     .collect();
                 let column: ArrayRef = if let Some(column) = computed.column_by_name(name) {
                     Arc::clone(column)
@@ -1567,7 +1963,7 @@ struct Activation<'a> {
     submitted: &'a Submitted,
 }
 
-/// The recorded progress `execution_events` shows of an ended execution.
+/// The recorded progress a `progress` row shows of an ended execution.
 #[derive(Serialize)]
 struct Progress {
     /// What it was accepted for.
@@ -1618,12 +2014,12 @@ struct Ended {
     result_id: VerificationResultId,
 }
 
-/// The progress of `state` a reader granted `execution_events` may see.
+/// The progress of `state` a reader granted that kind may see.
 ///
 /// It leaves out what is kept only to recover the execution: where a
 /// publication's bytes are stored and the call that made it, frozen fanout
 /// items, Agent session turns, and the counters of unfinished attempts. It
-/// also leaves out the outcome, which only `execution_outputs` grants, and
+/// also leaves out the outcome, which only an `output` row shows, and
 /// names its result only when the execution `won`, so one a loser had
 /// recorded is not mentioned.
 ///

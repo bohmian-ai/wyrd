@@ -13,8 +13,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use wyrd_server_analytics::query::executions::{
-    ExecutionSelection, VERIFY_EXECUTION_INPUTS, VERIFY_EXECUTION_OUTPUTS, VERIFY_PR_REVIEWS,
-    VERIFY_RESULTS,
+    ExecutionSelection, VERIFY_EXECUTIONS, VERIFY_PR_REVIEWS, execution_inputs, execution_outputs,
+    execution_results,
 };
 use wyrd_server_analytics::query::floor::{
     ColumnKind, CompiledPredicate, PredicateSchema, compile_predicate_with_columns,
@@ -283,11 +283,9 @@ impl VerifySql {
         };
 
         let limit = page.limit;
-        // The caller runs this one itself, so it reads public tables alone.
-        let public = ExecutionSelection::recorded_range("$1", "$2").with_reviews(reviews);
+        let selection = format!("{} {columns}", self.executions(reviews));
         let executed_sql = format!(
-            "{} {columns}{} ORDER BY {order} LIMIT {limit}",
-            public.cte_sql(),
+            "{selection}{} ORDER BY {order} LIMIT {limit}",
             where_sql(&clauses)
         );
         let executed_params = params.clone();
@@ -301,8 +299,7 @@ impl VerifySql {
         let row_limit = limit + 1;
         Ok(VerifyPageSql {
             sql: format!(
-                "{} {columns}{} ORDER BY {order} LIMIT {row_limit}",
-                self.executions(reviews),
+                "{selection}{} ORDER BY {order} LIMIT {row_limit}",
                 where_sql(&clauses)
             ),
             params,
@@ -521,14 +518,16 @@ impl VerifySql {
     /// One named input declaration of a direct or submitted execution. Group,
     /// schedule and pull-request records hold internal selectors instead, so
     /// they match no row. An undeclared slot is SQL null; a recorded JSON null
-    /// is the text `null`.
+    /// is the text `null`. It reads the store's published `lifecycles` when it
+    /// has them.
     #[must_use]
-    pub fn input_slot(execution_id: ExecutionId, slot: &SlotName) -> Statement {
+    pub fn input_slot(execution_id: ExecutionId, slot: &SlotName, lifecycles: bool) -> Statement {
+        let inputs = execution_inputs(lifecycles);
         Statement::new(
             format!(
                 "SELECT subject_kind, subject_name, subject_version, subject_card_uid, \
                    to_json(variant_get(inputs, $2)) AS slot_value \
-                 FROM {VERIFY_EXECUTION_INPUTS} \
+                 FROM {inputs} i \
                  WHERE execution_id = $1 AND origin IN ('direct', 'submitted')"
             ),
             vec![
@@ -543,7 +542,9 @@ impl VerifySql {
     ///
     /// The recorded parent and `total` appear on every row; a page with no
     /// members is one row with a null `ordinal`. `total` is null when the slot
-    /// is missing or is not a list. Members never use current result selection.
+    /// is missing or is not a list. Members never use current result selection,
+    /// but a store with published `lifecycles` holds each execution's selected
+    /// result alone.
     ///
     /// # Errors
     /// Returns [`WyrdError::Validation`] when `limit` is outside
@@ -553,6 +554,7 @@ impl VerifySql {
         slot: &SlotName,
         offset: u32,
         limit: u32,
+        lifecycles: bool,
     ) -> Result<Statement, WyrdError> {
         if !(1..=GROUP_MEMBERS_MAX).contains(&limit) {
             return Err(WyrdError::Validation {
@@ -566,6 +568,8 @@ impl VerifySql {
                 message: "`offset` + `limit` overflows supported bounds".to_owned(),
                 details: serde_json::json!({ "field": "offset" }),
             })?;
+        let inputs = execution_inputs(lifecycles);
+        let results = execution_results(lifecycles);
         // The casts type `range`, whose return type is unresolved over bare
         // placeholders at planning time.
         Ok(Statement::new(
@@ -573,7 +577,7 @@ impl VerifySql {
                 "WITH parent AS (\
                    SELECT subject_kind, subject_name, subject_version, subject_card_uid, \
                      variant_get(inputs, 'slots', $2, 'executions') AS members \
-                   FROM {VERIFY_EXECUTION_INPUTS} \
+                   FROM {inputs} i \
                    WHERE execution_id = $1 AND origin = 'group'\
                  ) \
                  SELECT page.subject_kind, page.subject_name, page.subject_version, \
@@ -596,7 +600,7 @@ impl VerifySql {
                      SELECT unnest(range(CAST($3 AS BIGINT), CAST($4 AS BIGINT))) AS ordinal\
                    ) n ON n.ordinal < variant_array_length(p.members)\
                  ) page \
-                 LEFT JOIN {VERIFY_RESULTS} r \
+                 LEFT JOIN {results} r \
                    ON r.execution_id = page.execution_id \
                   AND r.result_id = page.result_id \
                  ORDER BY page.ordinal"
@@ -618,6 +622,7 @@ impl VerifySql {
         let cte = ExecutionSelection::exact_executions("$1")
             .over_lifecycles(lifecycles)
             .cte_sql();
+        let outputs = execution_outputs(lifecycles);
         let mut output = output_of("e", lifecycles);
         if lifecycles {
             // The join cannot narrow the outputs of a scoped reader, whose
@@ -630,7 +635,7 @@ impl VerifySql {
                    e.window_end, e.subject_kind, e.subject_name, e.subject_version, \
                    e.subject_card_uid, to_json(o.output -> 'requirements') AS requirements \
                  FROM executions e \
-                 LEFT JOIN {VERIFY_EXECUTION_OUTPUTS} o ON {output}"
+                 LEFT JOIN {outputs} o ON {output}"
             ),
             vec![QueryParam::String(execution_id.to_string())],
         )
@@ -651,6 +656,7 @@ impl VerifySql {
         let cte = ExecutionSelection::binding_history("$1")
             .over_lifecycles(lifecycles)
             .cte_sql();
+        let outputs = execution_outputs(lifecycles);
         let output = output_of("p", lifecycles);
         Statement::new(
             format!(
@@ -665,7 +671,7 @@ impl VerifySql {
                    ORDER BY ended_at DESC, execution_id DESC \
                    LIMIT {DRIFT_HISTORY_LIMIT}\
                  ) p \
-                 LEFT JOIN {VERIFY_EXECUTION_OUTPUTS} o ON {output} \
+                 LEFT JOIN {outputs} o ON {output} \
                  ORDER BY p.ended_at, p.execution_id"
             ),
             vec![
@@ -676,15 +682,21 @@ impl VerifySql {
         )
     }
 
-    /// The pull-request review that admitted one execution.
+    /// The pull-request review that admitted one execution, which the store's
+    /// published `lifecycles` name when it has them.
     #[must_use]
-    pub fn review_association(execution_id: ExecutionId) -> Statement {
+    pub fn review_association(execution_id: ExecutionId, lifecycles: bool) -> Statement {
+        let admitted = if lifecycles {
+            VERIFY_EXECUTIONS.to_owned()
+        } else {
+            execution_inputs(false)
+        };
         Statement::new(
             format!(
                 "SELECT i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, \
                    p.repository_policy_ref['name'] AS repository, p.host, p.repository_id, \
                    p.generation, p.pr_number, p.head_sha \
-                 FROM {VERIFY_EXECUTION_INPUTS} i \
+                 FROM {admitted} i \
                  JOIN {VERIFY_PR_REVIEWS} p \
                    ON p.execution_id = i.execution_id \
                   AND p.verifier_card_uid = i.verifier_card_uid \

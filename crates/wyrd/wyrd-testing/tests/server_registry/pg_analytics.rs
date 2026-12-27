@@ -3572,8 +3572,8 @@ impl PublishedHome {
 /// Over published lifecycles Home counts an execution on the day it finished,
 /// once. One admitted before midnight that finished after it counts, however
 /// late its versions arrive; one admitted on the day that finished the next
-/// does not. A repeated ending, and an earlier version arriving after it,
-/// count nothing more.
+/// does not, nor does one cancelled on it, which was never judged. A repeated
+/// ending, and an earlier version arriving after it, count nothing more.
 ///
 /// # Panics
 /// Panics when a count differs after either delivery.
@@ -3584,8 +3584,15 @@ async fn home_counts_a_published_execution_on_the_day_it_finished() {
     let within = home.execution((60, 61), Passed);
     let crossed_out = home.execution((24 * 60 - 5, 24 * 60 + 5), Passed);
     let before = home.execution((-60, -50), Passed);
+    let cancelled = PublishedLifecycle::new(
+        &home.fixture,
+        (&home.card, &home.verifier),
+        None,
+        home.midnight + Duration::hours(2),
+        None,
+    );
     let all = [&crossed_out, &within, &before, &crossed_in];
-    for execution in all {
+    for execution in all.into_iter().chain([&cancelled]) {
         execution.store_history().await;
     }
 
@@ -3594,6 +3601,7 @@ async fn home_counts_a_published_execution_on_the_day_it_finished() {
         execution.publish(PublishedLifecycle::ENDED);
     }
     crossed_in.publish(PublishedLifecycle::RUNNING);
+    cancelled.publish(PublishedLifecycle::ENDED);
     home.server.flush_bifrost().await.expect("flush");
     let passed = ("passed".to_owned(), 1);
     assert_eq!(home.outcomes().await, BTreeMap::from([passed.clone()]));

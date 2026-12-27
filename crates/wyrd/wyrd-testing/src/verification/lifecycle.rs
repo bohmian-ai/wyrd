@@ -21,7 +21,9 @@ use wyrd_server_verification::{FrameOwner, StoredHistory};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, VerificationResultId};
 use wyrd_spec::verification::state::TerminalSelection;
-use wyrd_spec::verification::{VerificationExecutionStatus, VerificationVerdict};
+use wyrd_spec::verification::{
+    VerificationError, VerificationExecutionStatus, VerificationVerdict,
+};
 
 use super::{VerificationFixture, drift_outcome};
 
@@ -39,12 +41,16 @@ pub struct PublishedLifecycle<'a> {
     verifier: &'a CardUid,
     /// The binding that activated it, if any.
     pub binding: Option<BindingId>,
+    /// How its [running](Self::RUNNING) version stands.
+    pub unended: VerificationExecutionStatus,
+    /// Whether its input was activated; one refused first never is.
+    pub activated: bool,
     /// Its identity and admission.
     key: HistoryKey,
     /// Its admitted input.
     input: Candidate,
-    /// The outcome it settled on and the score that outcome recorded, once it
-    /// ends.
+    /// The outcome it settles on and the score that outcome records; one
+    /// without is cancelled if it ends.
     won: Option<(Won, f64)>,
 }
 
@@ -56,7 +62,7 @@ impl<'a> PublishedLifecycle<'a> {
 
     /// One execution of `verifier` about `card`, admitted at `admission_at`
     /// and identified then, which `won` its `(ended_at, verdict, score)` or
-    /// never ends. Nothing is stored yet.
+    /// has none to win. Nothing is stored yet.
     ///
     /// # Panics
     /// Panics when the admission precedes the Unix epoch or does not encode.
@@ -93,6 +99,8 @@ impl<'a> PublishedLifecycle<'a> {
             card,
             verifier,
             binding,
+            unended: VerificationExecutionStatus::Running,
+            activated: true,
             key,
             input,
             won: won.map(|(ended_at, verdict, score)| {
@@ -111,6 +119,12 @@ impl<'a> PublishedLifecycle<'a> {
     #[must_use]
     pub const fn execution(&self) -> ExecutionId {
         self.key.execution
+    }
+
+    /// The result it settles on, if any.
+    #[must_use]
+    pub fn result(&self) -> Option<VerificationResultId> {
+        self.won.map(|(won, _)| won.result_id)
     }
 
     /// The revision selecting an outcome of `won`, whose one drift requirement
@@ -160,25 +174,31 @@ impl<'a> PublishedLifecycle<'a> {
     /// staged in any order.
     ///
     /// # Panics
-    /// Panics when the row does not build, the outbox refuses it, or a version
-    /// ends an execution that never does.
+    /// Panics when the row does not build or the outbox refuses it.
     pub fn publish(&self, version: i64) {
-        let terminal = (version == Self::ENDED).then(|| {
-            let (won, score) = self.won.expect("the execution ends");
-            Terminal {
+        let terminal = (version == Self::ENDED).then(|| match self.won {
+            Some((won, score)) => Terminal {
                 selected: Some(self.outcome(won, score).pointer()),
                 disposition: Disposition::Won(won),
-            }
+            },
+            None => Terminal {
+                selected: self.activated.then(|| self.input.pointer()),
+                disposition: Disposition::Stopped(VerificationError {
+                    code: "cancelled".to_owned(),
+                    message: "cancelled before a result".to_owned(),
+                }),
+            },
         });
         let lifecycle = Lifecycle {
             execution: self.key.execution,
             version,
             status: match version {
-                Self::ENDED => VerificationExecutionStatus::Completed,
-                Self::RUNNING => VerificationExecutionStatus::Running,
+                Self::ENDED if self.won.is_some() => VerificationExecutionStatus::Completed,
+                Self::ENDED => VerificationExecutionStatus::Cancelled,
+                Self::RUNNING => self.unended,
                 _ => VerificationExecutionStatus::Pending,
             },
-            input: Some(self.input.pointer().digest),
+            input: self.activated.then(|| self.input.pointer().digest),
             terminal,
         };
         let at = self.key.admission_at;

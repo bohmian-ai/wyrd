@@ -1069,7 +1069,6 @@ fn query_context() -> crate::oracle::AuthorizedQueryContext {
         served_subject: None,
         executed_by: None,
         population: None,
-        discovery: false,
     }
 }
 

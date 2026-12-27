@@ -428,10 +428,6 @@ pub struct AuthorizedQueryContext {
     /// read is Service-scoped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub population: Option<Box<wyrd_spec::analytics::ResolvedPopulation>>,
-    /// Whether Wyrd wrote this read's statement to discover verification
-    /// executions for [`Self::principal`]; see [`Self::discovering`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub discovery: bool,
 }
 
 /// The subject a server-owned read is performed for; see
@@ -484,29 +480,7 @@ impl AuthorizedQueryContext {
             served_subject: None,
             executed_by: None,
             population: None,
-            discovery: false,
         })
-    }
-
-    /// Marks this read's statement as one Wyrd wrote to discover verification
-    /// executions, never one a caller supplied.
-    ///
-    /// Where the public verification sources are answered from the private
-    /// tables, such a statement may name `executions`, whose current published
-    /// versions it then sees, and needs only `executions:read` for every
-    /// verification source, as on any other store. That permission still
-    /// limits each row to the parents it reaches. Elsewhere this changes
-    /// nothing.
-    #[must_use]
-    pub const fn discovering(mut self, discovery: bool) -> Self {
-        self.discovery = discovery;
-        self
-    }
-
-    /// Whether this read sees the private verification tables as they are
-    /// stored, which SYSTEM's own statements alone do.
-    pub(crate) fn reads_private_tables(&self) -> bool {
-        self.principal.kind == wyrd_runtime::PrincipalKind::System && !self.discovery
     }
 
     /// Attaches the verified initiator-first delegation chain to this context.
@@ -1379,11 +1353,14 @@ pub struct PlannedSqlCut {
     statement: Arc<DfStatement>,
     /// Exact immutable table cuts.
     cuts: Vec<PinnedSealedTable>,
+    /// What the statement may read of the published executions; `None` when it
+    /// reads the tables as they are stored.
+    access: Option<verification::ExecutionAccess>,
     /// Fraction of pinned sealed bytes in the local hot tier.
     local_ratio: f64,
     /// This attempt's execution profile, shared with the returned stream.
     profile: Arc<profile::QueryProfile>,
-    /// Precomputed permission digest scoped to `cuts`, reused across audit,
+    /// Precomputed digest of the reads `cuts` rely on, reused across audit,
     /// live dispatch, and analytical attempt contexts.
     permission_digest: QueryAuditDigest,
 }

@@ -14,26 +14,62 @@
 /// consumer (`5`), or root (`parent_span_id IS NULL`) operations.
 pub const NAMED_OPERATIONS_PREDICATE: &str = "service_name IS NOT NULL AND service_name <> '' AND (kind IN (2, 5) OR parent_span_id IS NULL)";
 
-/// Registered Bifrost verification input table.
-pub const VERIFY_EXECUTION_INPUTS: &str = "bifrost.verification.execution_inputs";
+/// Input table of a store that publishes no lifecycles.
+const VERIFY_EXECUTION_INPUTS: &str = "bifrost.verification.execution_inputs";
 
-/// Registered Bifrost verification lifecycle and checkpoint event table.
-pub const VERIFY_EXECUTION_EVENTS: &str = "bifrost.verification.execution_events";
+/// Lifecycle and checkpoint event table of a store that publishes no
+/// lifecycles.
+const VERIFY_EXECUTION_EVENTS: &str = "bifrost.verification.execution_events";
 
-/// Registered Bifrost verification output table.
-pub const VERIFY_EXECUTION_OUTPUTS: &str = "bifrost.verification.execution_outputs";
+/// Output table of a store that publishes no lifecycles.
+const VERIFY_EXECUTION_OUTPUTS: &str = "bifrost.verification.execution_outputs";
 
-/// Registered Bifrost verification result table.
-pub const VERIFY_RESULTS: &str = "bifrost.verification.results";
+/// Result table of a store that publishes no lifecycles.
+const VERIFY_RESULTS: &str = "bifrost.verification.results";
 
-/// Published lifecycle of every execution, which only a [discovery read] may
-/// name; it holds one row for each execution whose input was activated.
-///
-/// [discovery read]: super::collect::BoundedQuery::discovering
+/// Published lifecycles: one row for each execution whose input was
+/// activated, whether or not it has ended.
 pub const VERIFY_EXECUTIONS: &str = "bifrost.verification.executions";
+
+/// Published history: one row for each input, progress record and output, told
+/// apart by `kind`.
+pub const VERIFY_EXECUTION_HISTORY: &str = "bifrost.verification.execution_history";
 
 /// Registered Bifrost GitHub pull-request review association table.
 pub const VERIFY_PR_REVIEWS: &str = "bifrost.github.pull_request_reviews";
+
+/// The relation holding the input of each execution, from the store's published
+/// history when it has `lifecycles`.
+#[must_use]
+pub fn execution_inputs(lifecycles: bool) -> String {
+    if lifecycles {
+        format!("(SELECT * FROM {VERIFY_EXECUTION_HISTORY} WHERE kind = 'input')")
+    } else {
+        VERIFY_EXECUTION_INPUTS.to_owned()
+    }
+}
+
+/// The relation holding the output of each result, from the store's published
+/// history when it has `lifecycles`, which holds a winner's alone.
+#[must_use]
+pub fn execution_outputs(lifecycles: bool) -> String {
+    if lifecycles {
+        format!("(SELECT * FROM {VERIFY_EXECUTION_HISTORY} WHERE kind = 'output')")
+    } else {
+        VERIFY_EXECUTION_OUTPUTS.to_owned()
+    }
+}
+
+/// The relation holding each result, from the store's published `lifecycles`
+/// when it has them. An execution that ended without a result is not in it.
+#[must_use]
+pub fn execution_results(lifecycles: bool) -> String {
+    if lifecycles {
+        format!("(SELECT * FROM {VERIFY_EXECUTIONS} WHERE result_id IS NOT NULL)")
+    } else {
+        VERIFY_RESULTS.to_owned()
+    }
+}
 
 /// Driving scope for the canonical selected-execution relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,9 +189,8 @@ impl<'a> ExecutionSelection<'a> {
     /// them.
     ///
     /// `executions` then takes one scan of [`VERIFY_EXECUTIONS`], whose
-    /// `admission_at` is the relation's `recorded_at`; only a discovery read
-    /// may run it. `selected_results` takes one scan of [`VERIFY_RESULTS`],
-    /// which there holds winners alone, and stays public SQL.
+    /// `admission_at` is the relation's `recorded_at`, and so does
+    /// `selected_results`, of those with a result alone.
     #[must_use]
     pub const fn over_lifecycles(mut self, lifecycles: bool) -> Self {
         self.lifecycles = lifecycles;
@@ -245,8 +280,9 @@ impl<'a> ExecutionSelection<'a> {
                 return format!(
                     "WITH selected_results AS (\
                        SELECT execution_id, result_id, verdict, ended_at \
-                       FROM {VERIFY_RESULTS} \
-                       WHERE ended_at >= {from_param}::timestamptz \
+                       FROM {VERIFY_EXECUTIONS} \
+                       WHERE result_id IS NOT NULL \
+                         AND ended_at >= {from_param}::timestamptz \
                          AND ended_at < {to_param}::timestamptz\
                      )"
                 );
@@ -279,10 +315,7 @@ impl<'a> ExecutionSelection<'a> {
                  CASE WHEN i.started_at IS NOT NULL AND i.ended_at IS NOT NULL \
                    THEN CAST(EXTRACT(EPOCH FROM (i.ended_at - i.started_at)) * 1000.0 AS DOUBLE) \
                  END AS duration_ms, \
-                 CASE WHEN i.origin = 'direct' \
-                   THEN CASE WHEN i.result_id IS NOT NULL THEN 'completed' ELSE 'not recorded' END \
-                   ELSE i.status \
-                 END AS status\
+                 i.status AS status\
                  {review_cols} \
                FROM {VERIFY_EXECUTIONS} i\
                {review_join} \
@@ -456,6 +489,7 @@ mod tests {
             .over_lifecycles(true)
             .cte_sql();
         assert_eq!(completed.matches("bifrost.").count(), 1, "{completed}");
-        assert!(completed.contains(VERIFY_RESULTS), "{completed}");
+        assert!(completed.contains(VERIFY_EXECUTIONS), "{completed}");
+        assert!(completed.contains("result_id IS NOT NULL"), "{completed}");
     }
 }

@@ -87,7 +87,7 @@ impl Deployment {
             .await
             .expect("history publishes");
         self.server
-            .retained_records(
+            .retained_system_records(
                 self.server.data_tenant_id(),
                 "SELECT DISTINCT execution_id FROM bifrost.verification.execution_history"
                     .to_owned(),

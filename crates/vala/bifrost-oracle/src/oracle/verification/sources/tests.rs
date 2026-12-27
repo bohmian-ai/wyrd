@@ -35,23 +35,31 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
 use wyrd_spec::verification::state::{AcceptedPublication, ControlRecord, TerminalSelection};
 
-use super::{
-    Place, PrivateTables, PublishedExec, PublishedSource, Version, is_private, private_tables,
-};
+use super::super::{ExecutionAccess, HistoryKinds};
+use super::{Place, PrivateTables, PublishedExec, Version, private_tables};
 use crate::catalog::{TableRef, TableUid, TenantTableBinding};
 use crate::namespaces::BifrostNamespace;
 
 use crate::oracle::tests::{payload_context, statement};
-use crate::oracle::{AuthorizedQueryContext, Oracle, authorize_resolved_tables};
+use crate::oracle::{
+    AuthorizedQueryContext, Oracle, authorize_resolved_tables, planner::VerificationRowScope,
+};
 use crate::tables::builtin_table;
 
-/// The public sources, by table name.
+/// What each grant shows, as something to read from.
 const SOURCES: [&str; 4] = [
-    "execution_inputs",
-    "execution_events",
-    "execution_outputs",
-    "results",
+    "bifrost.verification.executions",
+    "(SELECT * FROM bifrost.verification.execution_history WHERE kind = 'input')",
+    "(SELECT * FROM bifrost.verification.execution_history WHERE kind = 'progress')",
+    "(SELECT * FROM bifrost.verification.execution_history WHERE kind = 'output')",
 ];
+
+/// Every kind of history.
+const EVERY_KIND: HistoryKinds = HistoryKinds {
+    input: true,
+    progress: true,
+    output: true,
+};
 
 /// The subject a scoped reader may read, the only one whose version is a
 /// number.
@@ -112,6 +120,8 @@ struct Store {
     executions: Vec<Row>,
     /// History frames.
     history: Vec<Row>,
+    /// The subject each execution was recorded for.
+    subjects: Vec<(ScalarValue, &'static str)>,
 }
 
 /// One execution being recorded.
@@ -133,15 +143,18 @@ impl Store {
             ledger: ByteLedger::new(u64::MAX),
             executions: Vec::new(),
             history: Vec::new(),
+            subjects: Vec::new(),
         }
     }
 
     /// A new execution of `subject`.
-    fn run(&self, subject: &'static str, origin: &'static str) -> Run {
+    fn run(&mut self, subject: &'static str, origin: &'static str) -> Run {
+        let execution = ExecutionId::new_v7();
+        self.subjects.push((text(execution), subject));
         Run {
             key: HistoryKey {
                 tenant: self.tenant,
-                execution: ExecutionId::new_v7(),
+                execution,
                 admission_at: DateTime::UNIX_EPOCH,
             },
             subject,
@@ -149,12 +162,13 @@ impl Store {
         }
     }
 
-    /// The input of `run`, holding `marker`.
+    /// The input of `run`, holding `marker`, submitted unless it is direct.
     ///
     /// # Panics
     /// Panics when it cannot be offered.
     fn input(&self, run: Run, marker: &str) -> Candidate {
-        self.admit(run, marker, None)
+        let source = (run.origin != "direct").then(|| submission(None));
+        self.admit(run, marker, source)
     }
 
     /// The input of `run`, holding `marker`, that `source` activated.
@@ -259,16 +273,10 @@ impl Store {
             ),
             ("subject_kind", text("Service")),
             ("subject_name", text(run.subject)),
-            (
-                "subject_version",
-                text(if run.subject == VISIBLE {
-                    "7"
-                } else {
-                    "private"
-                }),
-            ),
-            ("subject_card_uid", text(Uuid::nil())),
         ]);
+        if let Some(row) = self.executions.last_mut() {
+            row.extend(parent(run.subject).into_iter().skip(2));
+        }
     }
 
     /// Publish the end of `run` as `version`: at `selected`, with `result` or
@@ -335,6 +343,40 @@ impl Store {
         run.key.execution
     }
 
+    /// Three direct executions no version of which is stored: the first
+    /// delivered its outcome, the second only its input, and the third two
+    /// outcomes. Beside them queued ones nothing may show: one without a
+    /// version, and three whose input was never activated.
+    ///
+    /// # Panics
+    /// Panics when a revision cannot be offered.
+    fn unpublished(&mut self) -> [ExecutionId; 3] {
+        let delivered = self.run(VISIBLE, "direct");
+        let input = self.input(delivered, "delivered-content");
+        let (outcome, _) = self.outcome(&input, "delivered-content");
+        self.keep(&[&input, &outcome]);
+        let started = self.run(VISIBLE, "direct");
+        let input = self.input(started, "started-input");
+        self.keep(&[&input]);
+        let unactivated = self.run(VISIBLE, "submitted");
+        let input = self.input(unactivated, "private-input");
+        self.keep(&[&input]);
+        self.version(unactivated, 1, "pending", None);
+        for status in ["cancelled", "errored"] {
+            self.refused(status);
+        }
+        let reserved = self.run(VISIBLE, "submitted");
+        let input = self.input(reserved, "private-reserved");
+        let (outcome, _) = self.outcome(&input, "private-reserved");
+        self.keep(&[&input, &outcome]);
+        let divided = self.run(VISIBLE, "direct");
+        let input = self.input(divided, "divided-input");
+        let (one, _) = self.outcome(&input, "private-divided");
+        let (other, _) = self.outcome(&input, "private-divided");
+        self.keep(&[&input, &one, &other]);
+        [delivered, started, divided].map(|run| run.key.execution)
+    }
+
     /// Record a queued winner that published a File and recorded what recovery
     /// alone needs, beside a sibling outcome that was never selected.
     ///
@@ -367,46 +409,44 @@ impl Store {
         forked
     }
 
-    /// The two private tables as stored: each frame repeats the parent its
-    /// execution was first published under, as a writer stores it.
-    fn private(&self) -> PrivateTables {
-        let parent = |frame: &Row| {
-            let published = self.executions.iter().find(|row| row[0] == frame[0]);
-            let columns = published.into_iter().flatten();
-            let repeated = ["subject_kind", "subject_name", "subject_card_uid"];
-            columns
-                .filter(|(name, _)| repeated.contains(name))
-                .cloned()
-                .collect::<Row>()
+    /// The two private tables as stored, read as `access` says: each frame
+    /// repeats the parent its execution was admitted for.
+    fn private(&self, access: ExecutionAccess) -> PrivateTables {
+        let framed = |frame: &Row| {
+            let recorded = self.subjects.iter().find(|(id, _)| *id == frame[0].1);
+            let parent = recorded.map(|(_, subject)| parent(subject));
+            [frame.clone(), parent.unwrap_or_default()].concat()
         };
-        let history = self.history.iter();
-        let history: Vec<Row> = history
-            .map(|frame| [frame.clone(), parent(frame)].concat())
-            .collect();
+        let history: Vec<Row> = self.history.iter().map(framed).collect();
         PrivateTables {
             tenant: self.tenant,
-            providers: [
-                table("executions", &self.executions),
-                table("execution_history", &history),
-            ],
+            access,
+            executions: table("executions", &self.executions),
+            history: Some(table("execution_history", &history)),
         }
     }
 
-    /// The four sources, and the lifecycle a discovery reads, over the stored
-    /// rows.
+    /// Both sources over the stored rows, for a reader granted all of them.
+    fn session(&self) -> SessionContext {
+        self.granted(ExecutionAccess {
+            summary: true,
+            history: Some(EVERY_KIND),
+        })
+    }
+
+    /// The sources over the stored rows that `access` reads.
     ///
     /// # Panics
     /// Panics when a source cannot be registered.
-    fn session(&self) -> SessionContext {
-        let private = self.private();
+    fn granted(&self, access: ExecutionAccess) -> SessionContext {
+        let private = self.private(access);
         let tables = MemorySchemaProvider::new();
-        for name in SOURCES.into_iter().chain(["executions"]) {
-            let reference = TableRef::new(BifrostNamespace::Verification, name);
-            let source = PublishedSource::of(&reference).expect("a public source");
-            let published = private.publish(source, schema(name));
-            tables
-                .register_table(name.to_owned(), Arc::new(published))
-                .expect("a source registers");
+        for table in private_tables() {
+            if let Some(published) = private.publish(&table) {
+                tables
+                    .register_table(table.name, Arc::new(published))
+                    .expect("a source registers");
+            }
         }
         let catalog = MemoryCatalogProvider::new();
         catalog
@@ -416,6 +456,30 @@ impl Store {
         session.register_catalog("bifrost", Arc::new(catalog));
         session
     }
+}
+
+/// What every row of an execution of `subject` repeats of it.
+fn parent(subject: &'static str) -> Row {
+    let version = if subject == VISIBLE { "7" } else { "private" };
+    vec![
+        ("subject_kind", text("Service")),
+        ("subject_name", text(subject)),
+        ("subject_version", text(version)),
+        ("subject_card_uid", text(Uuid::nil())),
+    ]
+}
+
+/// A submission accepted under `key`.
+///
+/// # Panics
+/// Panics when the test principal has no authority.
+fn submission(key: Option<&str>) -> Source {
+    let principal = payload_context(&[]).principal;
+    Source::Submission(Box::new(Submitted {
+        idempotency_key: key.map(str::to_owned),
+        request_sha256: Some(Sha256Hex::from([7; 32])),
+        authority: AcceptedAuthority::new(&principal, &[]).expect("an authority"),
+    }))
 }
 
 /// Execution read of every subject.
@@ -502,7 +566,7 @@ fn publication() -> AcceptedPublication {
 /// # Panics
 /// Panics when the source cannot be read.
 async fn shown(session: &SessionContext, source: &str) -> Vec<String> {
-    let sql = format!("SELECT DISTINCT execution_id FROM bifrost.verification.{source}");
+    let sql = format!("SELECT DISTINCT execution_id FROM {source}");
     let rows = read(session, &everyone(), &sql).await.expect("reads");
     let mut shown = rows.concat();
     shown.sort_unstable();
@@ -540,12 +604,13 @@ async fn misplaced_frames_and_conflicting_parents_publish_nothing() {
 
     let session = store.session();
     let (sound, misplaced) = (sound.to_string(), misplaced.key.execution.to_string());
-    for source in ["execution_inputs", "execution_events", "execution_outputs"] {
+    let [summary, history @ ..] = SOURCES;
+    for source in history {
         let shown = shown(&session, source).await;
         assert_eq!(shown, [sound.as_str()], "{source}");
     }
-    let results = shown(&session, "results").await;
-    assert_eq!(results, [sound, misplaced], "a summary needs no history");
+    let summaries = shown(&session, summary).await;
+    assert_eq!(summaries, [sound, misplaced], "a summary needs no history");
 }
 
 /// A keyed submission's activation keeps its key, request digest and accepted
@@ -557,14 +622,11 @@ async fn misplaced_frames_and_conflicting_parents_publish_nothing() {
 async fn a_submission_shows_the_activation_it_was_accepted_with() {
     let mut store = Store::new();
     let run = store.run(VISIBLE, "submitted");
-    let principal = payload_context(&[]).principal;
-    let authority = AcceptedAuthority::new(&principal, &[]).expect("an authority");
-    let submitted = Submitted {
-        idempotency_key: Some("nightly-7".to_owned()),
-        request_sha256: Some(Sha256Hex::from([7; 32])),
-        authority: authority.clone(),
+    let source = submission(Some("nightly-7"));
+    let Source::Submission(submitted) = source.clone() else {
+        panic!("a submission");
     };
-    let source = Source::Submission(Box::new(submitted));
+    let authority = submitted.authority;
     let input = store.admit(run, "answer", Some(source));
     store.keep(&[&input]);
     store.version(run, 1, "pending", Some(&input));
@@ -572,8 +634,8 @@ async fn a_submission_shows_the_activation_it_was_accepted_with() {
     let session = store.session();
     let sql = |condition: &str| {
         format!(
-            "SELECT inputs, activation, queue_execution \
-             FROM bifrost.verification.execution_inputs WHERE recorded_at {condition}"
+            "SELECT inputs, activation FROM bifrost.verification.execution_history \
+             WHERE kind = 'input' AND admission_at {condition}"
         )
     };
     let at = sql("= TIMESTAMP '1970-01-01T00:00:00Z'");
@@ -593,14 +655,13 @@ async fn a_submission_shows_the_activation_it_was_accepted_with() {
             "authority": authority,
         })
     );
-    assert_eq!(rows[0][2], "true");
     let later = sql("> TIMESTAMP '1970-01-01T00:00:00Z'");
     let rows = read(&session, &everyone(), &later).await.expect("reads");
     assert_eq!(rows, Vec::<Vec<String>>::new());
 }
 
-/// The stream of source `name` over `store`, and the pool of `limit` bytes it
-/// takes its memory from.
+/// The stream of source `name` over `store`, every kind of it, and the pool
+/// of `limit` bytes it takes its memory from.
 ///
 /// # Panics
 /// Panics when `name` is no source or its read does not start.
@@ -616,18 +677,25 @@ async fn pooled(
         .expect("a runtime");
     let session = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
     let state = session.state();
-    let private = store.private();
+    let private = store.private(ExecutionAccess {
+        summary: true,
+        history: Some(EVERY_KIND),
+    });
+    let table = TableRef::new(BifrostNamespace::Verification, name);
+    let published = private.publish(&table).expect("a public source");
     // Stored in order already, so no sort shares the pool.
     let mut inputs = Vec::new();
-    for provider in &private.providers {
+    for provider in [Some(&published.executions), published.history.as_ref()] {
+        let Some(provider) = provider else { continue };
         let input = provider.scan(&state, None, &[], None).await;
         inputs.push(input.expect("a scan"));
     }
-    let source = PublishedSource::of(&TableRef::new(BifrostNamespace::Verification, name));
-    let source = source.expect("a public source");
-    let exec =
-        PublishedExec::new(source, private.tenant, schema(name), None, inputs).expect("a plan");
-    let stream = exec.execute(0, session.task_ctx()).expect("a stream");
+    let schema = published.schema();
+    let exec = PublishedExec::new(published.source, private.tenant, schema, None, inputs);
+    let stream = exec
+        .expect("a plan")
+        .execute(0, session.task_ctx())
+        .expect("a stream");
     (stream, pool)
 }
 
@@ -648,10 +716,14 @@ async fn a_read_takes_and_returns_the_pools_memory() {
     store.end(run, 1, &input, outcome.pointer(), Some(result));
     let encoded: usize = outcome.frames().map(|frame| frame.bytes.len()).sum();
 
-    let read = |limit| pooled(&store, "execution_outputs", limit);
+    let read = |limit| pooled(&store, "execution_history", limit);
     let (mut stream, pool) = read(usize::MAX).await;
     let batch = stream.next().await.expect("a batch").expect("reads");
-    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(
+        batch.num_rows(),
+        3,
+        "the input, the progress and the outcome"
+    );
     assert!(pool.reserved() > 0, "a read holds what it emitted");
     drop(stream);
     assert_eq!(pool.reserved(), 0, "a reader that stopped returns it");
@@ -690,29 +762,19 @@ async fn many_versions_take_and_return_the_pools_memory() {
     store.end(run, versions, &input, outcome.pointer(), Some(result));
 
     // Only what the versions hold is left out of this limit.
-    let (stored, history) = {
-        let session = SessionContext::new();
-        let mut sizes = Vec::new();
-        for provider in store.private().providers {
-            let rows = session.read_table(provider).expect("a table");
-            let rows = rows.collect().await.expect("reads");
-            let bytes = rows.iter().map(RecordBatch::get_array_memory_size);
-            sizes.push(bytes.sum::<usize>());
-        }
-        (sizes[0], sizes[1])
-    };
+    let rows = SessionContext::new().read_table(table("executions", &store.executions));
+    let rows = rows.expect("a table").collect().await.expect("reads");
+    let stored: usize = rows.iter().map(RecordBatch::get_array_memory_size).sum();
     let held = usize::try_from(versions).expect("a count") * size_of::<(Version, Place)>();
-    for source in ["results", "execution_events"] {
+    for (source, expected) in [("executions", 1), ("execution_history", 3)] {
         let (stream, pool) = pooled(&store, source, usize::MAX).await;
         let batches: Vec<_> = stream.collect().await;
         let rows = batches.iter().flatten().map(RecordBatch::num_rows);
-        // A status for each version and one checkpoint.
-        let expected = if source == "results" { 1 } else { 2_001 };
         assert_eq!(rows.sum::<usize>(), expected, "{source}");
         drop(batches);
         assert_eq!(pool.reserved(), 0, "{source} returns it once read");
 
-        let limit = stored + history + held - 1;
+        let limit = stored + held - 1;
         let (mut stream, pool) = pooled(&store, source, limit).await;
         let refused = stream.next().await.expect("an answer").err();
         assert!(
@@ -725,7 +787,7 @@ async fn many_versions_take_and_return_the_pools_memory() {
 
     let (_, other) = store.outcome(&input, "small");
     store.end(run, versions + 1, &input, outcome.pointer(), Some(other));
-    let (mut stream, pool) = pooled(&store, "results", usize::MAX).await;
+    let (mut stream, pool) = pooled(&store, "executions", usize::MAX).await;
     assert!(stream.next().await.is_none(), "two ends publish nothing");
     assert_eq!(pool.reserved(), 0, "a contradiction returns it");
 }
@@ -754,15 +816,6 @@ async fn each_source_follows_the_published_selection() {
     store.version(running, 1, "pending", Some(&input));
     store.version(running, 2, "running", Some(&input));
 
-    let unactivated = store.run(VISIBLE, "submitted");
-    let input = store.input(unactivated, "private-input");
-    store.keep(&[&input]);
-    store.version(unactivated, 1, "pending", None);
-    // Shown by no source, as below.
-    for status in ["cancelled", "errored"] {
-        store.refused(status);
-    }
-
     let forked = store.forked();
     let lost = store.run(VISIBLE, "submitted");
     let input = store.input(lost, "lost-input");
@@ -784,26 +837,31 @@ async fn each_source_follows_the_published_selection() {
     store.keep(&[&input]);
     store.end(incomplete, 1, &input, missing.pointer(), Some(result));
 
+    // Of these only what a direct execution delivered is shown.
+    let [delivered, started, divided] = store.unpublished();
+
     let session = store.session();
     let [running, forked, lost, conflicting, incomplete] =
         [running, forked, lost, conflicting, incomplete].map(|run| run.key.execution);
     let shown: [&[ExecutionId]; 4] = [
         &[direct, running, forked, lost, incomplete],
-        &[direct, forked, lost],
-        &[direct, forked],
-        &[direct, forked, incomplete],
+        &[
+            direct, running, forked, lost, incomplete, delivered, started, divided,
+        ],
+        &[direct, forked, lost, delivered],
+        &[direct, forked, delivered],
     ];
     let mut content = String::new();
     for (source, shown) in SOURCES.into_iter().zip(shown) {
-        let sql = format!("SELECT * FROM bifrost.verification.{source}");
+        let sql = format!("SELECT * FROM {source}");
         let rows = read(&session, &everyone(), &sql).await.expect("reads");
-        let place = schema(source).index_of("execution_id").expect("a column");
+        let frame = session.sql(&sql).await.expect("plans");
+        let place = frame.schema().index_of_column_by_name(None, "execution_id");
+        let place = place.expect("a column");
         let found: BTreeSet<_> = rows.iter().map(|row| row[place].clone()).collect();
         let shown: BTreeSet<_> = shown.iter().map(ToString::to_string).collect();
         assert_eq!(found, shown, "{source}");
-        if source != "execution_events" {
-            assert_eq!(rows.len(), shown.len(), "{source} has one row for each");
-        }
+        assert_eq!(rows.len(), shown.len(), "{source} has one row for each");
         content.extend(rows.into_iter().flatten());
     }
     assert!(!content.contains("private"), "{content}");
@@ -812,32 +870,36 @@ async fn each_source_follows_the_published_selection() {
         "running-input",
         "forked-content",
         "lost-input",
+        "delivered-content",
+        "started-input",
+        "divided-input",
     ] {
         assert!(content.contains(marker), "{marker}: {content}");
     }
 
     // A filter favouring one of two contradicting ends does not publish it.
     let sql = format!(
-        "SELECT execution_id FROM bifrost.verification.results \
+        "SELECT execution_id FROM bifrost.verification.executions \
          WHERE execution_id = '{conflicting}' AND result_id = '{first}'"
     );
     let rows = read(&session, &everyone(), &sql).await.expect("reads");
     assert_eq!(rows, Vec::<Vec<String>>::new());
 
-    // The outcome is execution_outputs' alone.
-    let sql = "SELECT value FROM bifrost.verification.execution_events";
-    let events = read(&session, &everyone(), sql).await.expect("reads");
-    let events = events.concat().concat();
-    assert!(!events.contains("content"), "{events}");
-    assert!(events.contains("result_id"), "{events}");
+    // The outcome is an output row's alone.
+    let sql = "SELECT progress FROM bifrost.verification.execution_history \
+               WHERE kind = 'progress'";
+    let progress = read(&session, &everyone(), sql).await.expect("reads");
+    let progress = progress.concat().concat();
+    assert!(!progress.contains("content"), "{progress}");
+    assert!(progress.contains("result_id"), "{progress}");
     // An accepted File shows what public reads return of it. Where its bytes
     // are kept, like everything recovery alone needs, is in no source above.
     for public in ["report.txt", &"a".repeat(64)] {
-        assert!(events.contains(public), "{public}: {events}");
+        assert!(progress.contains(public), "{public}: {progress}");
     }
     let sql = format!(
-        "SELECT output FROM bifrost.verification.execution_outputs \
-         WHERE execution_id = '{forked}'"
+        "SELECT output FROM bifrost.verification.execution_history \
+         WHERE execution_id = '{forked}' AND kind = 'output'"
     );
     let rows = read(&session, &everyone(), &sql).await.expect("reads");
     let output: Value = serde_json::from_str(&rows[0][0]).expect("the output is JSON");
@@ -866,14 +928,16 @@ async fn hidden_rows_reach_no_expression_join_count_or_page() {
     visible.sort_by_key(ToString::to_string);
     let session = store.session();
 
-    for source in SOURCES {
-        let from = format!("bifrost.verification.{source}");
-        let each = if source == "execution_events" { 2 } else { 1 };
+    for (from, each) in SOURCES
+        .into_iter()
+        .map(|source| (source, 1))
+        .chain([("bifrost.verification.execution_history", 3)])
+    {
         let count = format!("SELECT count(*) FROM {from}");
         let all = read(&session, &everyone(), &count).await.expect("counts");
-        assert_eq!(all, [[(4 * each).to_string()]], "{source} holds them all");
+        assert_eq!(all, [[(4 * each).to_string()]], "{from} holds them all");
         let some = read(&session, &scoped(), &count).await.expect("counts");
-        assert_eq!(some, [[(2 * each).to_string()]], "{source}");
+        assert_eq!(some, [[(2 * each).to_string()]], "{from}");
 
         // A hidden subject's version is not a number, so evaluating either
         // expression on its rows fails the statement.
@@ -906,7 +970,7 @@ async fn hidden_rows_reach_no_expression_join_count_or_page() {
             visible[0]
         );
         let rows = read(&session, &scoped(), &join).await.expect("joins");
-        assert_eq!(rows, [[each.to_string()]], "{source} joined");
+        assert_eq!(rows, [[each.to_string()]], "{from} joined");
     }
 }
 
@@ -925,7 +989,7 @@ fn around_midnight(
     binding: &str,
 ) -> (ExecutionId, ExecutionId, VerificationResultId) {
     let (before, after) = (day - TimeDelta::seconds(1), day + TimeDelta::seconds(1));
-    let admitted = |store: &Store, at| {
+    let admitted = |store: &mut Store, at| {
         let mut run = store.run(subject, "submitted");
         run.key.admission_at = at;
         run
@@ -993,35 +1057,21 @@ async fn a_discovery_finds_current_versions_across_midnight() {
         |column: &str, from, to| format!("{column} >= {} AND {column} < {}", at(from), at(to));
     let all: &[(ExecutionId, &str)] = &[(running, "running"), (crossing, "completed")];
     let (late, early) = all.split_at(1);
-    for (table, condition, expected) in [
-        ("executions", "true".to_owned(), all),
-        (
-            "executions",
-            between("admission_at", yesterday, tomorrow),
-            all,
-        ),
-        ("executions", between("admission_at", today, tomorrow), late),
-        (
-            "executions",
-            between("admission_at", yesterday, today),
-            early,
-        ),
-        ("executions", between("ended_at", today, tomorrow), early),
-        ("executions", between("ended_at", yesterday, today), &[]),
-        ("executions", "binding_id = 'bound'".to_owned(), all),
-        ("executions", "binding_id = 'other'".to_owned(), &[]),
-        ("executions", format!("result_id = '{torn}'"), &[]),
-        ("executions", format!("execution_id = '{running}'"), late),
-        ("results", between("ended_at", today, tomorrow), early),
-        ("results", between("ended_at", yesterday, today), &[]),
+    for (condition, expected) in [
+        ("true".to_owned(), all),
+        (between("admission_at", yesterday, tomorrow), all),
+        (between("admission_at", today, tomorrow), late),
+        (between("admission_at", yesterday, today), early),
+        (between("ended_at", today, tomorrow), early),
+        (between("ended_at", yesterday, today), &[]),
+        ("binding_id = 'bound'".to_owned(), all),
+        ("binding_id = 'other'".to_owned(), &[]),
+        (format!("result_id = '{torn}'"), &[]),
+        (format!("execution_id = '{running}'"), late),
     ] {
-        let (status, order) = match table {
-            "results" => ("execution_status", "ended_at"),
-            _ => ("status", "admission_at"),
-        };
         let sql = format!(
-            "SELECT execution_id, {status} FROM bifrost.verification.{table} \
-             WHERE {condition} ORDER BY {order} DESC, execution_id"
+            "SELECT execution_id, status FROM bifrost.verification.executions \
+             WHERE {condition} ORDER BY admission_at DESC, execution_id"
         );
         let expected: Vec<_> = expected
             .iter()
@@ -1042,84 +1092,186 @@ async fn a_discovery_finds_current_versions_across_midnight() {
     assert_eq!(rows, [["2"], ["3"]], "each at its greatest version");
 }
 
-/// Each source, and each independent table beside them, needs its own table
-/// grant where the sources are answered from the private tables, which are
-/// never what a caller is asked to hold. A statement Wyrd wrote to discover
-/// executions needs execution read alone, and that it does need.
+/// A reader gets the kinds of history it is granted and nothing that says
+/// there are others, however the statement asks.
 ///
 /// # Panics
-/// Panics when a grant admits another table, alone or joined, execution read
-/// admits one, or a discovery is refused with execution read or admitted
-/// without it.
-#[test]
-fn each_source_needs_its_own_table_grant() {
-    let tenant = DataTenantId::new_v7();
-    let named = |table: TableRef, uid: u8| {
-        let binding = TenantTableBinding::resolve((tenant, table)).expect("a binding");
-        (binding, TableUid::from_bytes([uid; 16]))
-    };
-    let tables: Vec<_> = SOURCES
-        .into_iter()
-        .chain(["evidence", "approvals"])
-        .zip(1..)
-        .map(|(name, uid)| named(TableRef::new(BifrostNamespace::Verification, name), uid))
-        .collect();
-    let private = private_tables().map(|table| {
-        assert!(is_private(&table));
-        named(table, 9)
+/// Panics when a denied kind, or a column holding what is stored, is read.
+#[tokio::test]
+async fn a_statement_reads_only_the_kinds_it_is_granted() {
+    let mut store = Store::new();
+    store.won(VISIBLE, "a");
+    let running = store.run(VISIBLE, "submitted");
+    let input = store.input(running, "b");
+    store.keep(&[&input]);
+    store.version(running, 1, "running", Some(&input));
+
+    let output = store.granted(ExecutionAccess {
+        summary: false,
+        history: Some(HistoryKinds {
+            output: true,
+            ..HistoryKinds::default()
+        }),
     });
-    let context = |granted: &[Permission]| {
+    let history = "bifrost.verification.execution_history";
+    for (sql, expected) in [
+        (format!("SELECT count(*) FROM {history}"), vec!["1"]),
+        (format!("SELECT kind FROM {history}"), vec!["output"]),
+        (
+            format!("SELECT kind FROM {history} WHERE kind <> 'output'"),
+            vec![],
+        ),
+        (
+            format!("SELECT kind FROM {history} WHERE kind = 'input'"),
+            vec![],
+        ),
+        (
+            format!("SELECT count(inputs) + count(progress) FROM {history}"),
+            vec!["0"],
+        ),
+    ] {
+        let rows = read(&output, &everyone(), &sql).await.expect("reads");
+        assert_eq!(rows.concat(), expected, "{sql}");
+    }
+
+    let everything = store.session();
+    for sql in [
+        format!("SELECT data FROM {history}"),
+        format!("SELECT digest FROM {history}"),
+        "SELECT accepted_digest FROM bifrost.verification.executions".to_owned(),
+    ] {
+        let (reader, asked) = (everyone(), statement(&sql));
+        let plan = Oracle::plan_logical(&everything, &reader, &asked, &[], None).await;
+        assert!(plan.is_err(), "{sql}");
+    }
+}
+
+/// What a statement may read of the executions comes from the grants of the
+/// four logical identities alone, and a plan or digest made under one set of
+/// grants is not that of another.
+///
+/// # Panics
+/// Panics when a grant shows more than it names, a stored table's own
+/// identity grants anything, or two readers share a plan or a digest.
+#[test]
+fn each_identity_grants_its_own_rows_alone() {
+    use vala_sql::queries::olap_catalog::ExecutionGrant;
+
+    let tenant = DataTenantId::new_v7();
+    let [executions, history] = private_tables();
+    let read = |table: &TableRef, uid: [u8; 16]| {
+        Permission::bifrost_query_read().at(table.permission_scope(&TableUid::from_bytes(uid)))
+    };
+    let of = |grant: ExecutionGrant| {
+        let table = match grant {
+            ExecutionGrant::Summary => &executions,
+            _ => &history,
+        };
+        read(table, grant.table_uid(tenant).into_bytes())
+    };
+    let reader = |granted: &[Permission]| {
         let mut context = payload_context(granted);
         context.principal.tenant_id = tenant;
         context.data_tenant_id = tenant;
         context
     };
-    // A source brings the private tables with it; the others stand alone.
-    let resolve = |asked: &[&(TenantTableBinding, TableUid)]| {
-        let mut resolved: Vec<_> = asked.iter().copied().cloned().collect();
-        if asked
-            .iter()
-            .any(|(asked, _)| PublishedSource::of(&asked.table_ref).is_some())
-        {
-            resolved.extend(private.iter().cloned());
-        }
-        resolved
+    let access = |context: &AuthorizedQueryContext, tables: &[&TableRef]| {
+        let tables: Vec<_> = tables.iter().copied().cloned().collect();
+        ExecutionAccess::resolve(context, &tables)
     };
+    let refused = |context: &AuthorizedQueryContext, tables: &[&TableRef]| {
+        matches!(access(context, tables), Err(BifrostError::QueryForbidden))
+    };
+
+    let summary = reader(&[of(ExecutionGrant::Summary)]);
+    assert!(access(&summary, &[&executions]).is_ok_and(|read| read.summary));
+    assert!(refused(&summary, &[&history]), "a summary shows no history");
+    assert!(refused(&summary, &[&executions, &history]), "nor joined");
+
+    let mut scopes = Vec::new();
+    for (grant, kinds) in [
+        (ExecutionGrant::Input, [true, false, false]),
+        (ExecutionGrant::Progress, [false, true, false]),
+        (ExecutionGrant::Output, [false, false, true]),
+    ] {
+        let context = reader(&[of(grant)]);
+        let held = access(&context, &[&history]).expect("a grant of history");
+        let [input, progress, output] = kinds;
+        assert_eq!(
+            held.history,
+            Some(HistoryKinds {
+                input,
+                progress,
+                output
+            }),
+            "{grant:?}"
+        );
+        assert_eq!(held.permissions(tenant).collect::<Vec<_>>(), [of(grant)]);
+        assert!(refused(&context, &[&executions]), "{grant:?}");
+        assert!(refused(&context, &[&history, &executions]), "{grant:?}");
+        scopes.push(VerificationRowScope::for_query(&context, &[], Some(held)));
+    }
+    assert!(scopes[0] != scopes[1] && scopes[1] != scopes[2] && scopes[0] != scopes[2]);
+
+    let elsewhere = ExecutionGrant::Summary.table_uid(DataTenantId::new_v7());
+    for (granted, why) in [
+        (vec![], "nothing"),
+        (vec![Permission::executions_read_any()], "execution read"),
+        (vec![read(&executions, [9; 16])], "the stored identity"),
+        (
+            vec![read(&executions, elsewhere.into_bytes())],
+            "another tenant's",
+        ),
+    ] {
+        assert!(refused(&reader(&granted), &[&executions]), "{why}");
+    }
+    let whole = reader(&[Permission::bifrost_query_read()]);
+    let whole = access(&whole, &[&executions, &history]).expect("every table");
+    assert_eq!((whole.summary, whole.history), (true, Some(EVERY_KIND)));
+}
+
+/// Evidence and approvals each need their own table grant beside the execution
+/// read where the sources are published; elsewhere the latter admits them.
+///
+/// # Panics
+/// Panics when a grant admits another table, alone or joined, or execution
+/// read admits one.
+#[test]
+fn an_independent_table_needs_its_own_grant() {
+    let tenant = DataTenantId::new_v7();
+    let named = |table: TableRef, uid: u8| {
+        let binding = TenantTableBinding::resolve((tenant, table)).expect("a binding");
+        (binding, TableUid::from_bytes([uid; 16]))
+    };
+    let tables = [("evidence", 1), ("approvals", 2)]
+        .map(|(name, uid)| named(TableRef::new(BifrostNamespace::Verification, name), uid));
     let parent = Permission::executions_read_any();
-    for granted in &tables {
+    let access = Some(ExecutionAccess {
+        summary: true,
+        history: None,
+    });
+    let reader = payload_context(std::slice::from_ref(&parent));
+    for (granted, other) in [(&tables[0], &tables[1]), (&tables[1], &tables[0])] {
         let (binding, uid) = granted;
         let grant = Permission::bifrost_query_read().at(binding.table_ref.permission_scope(uid));
-        let both = context(&[grant, parent.clone()]);
-        authorize_resolved_tables(&both, &resolve(&[granted]), true)
+        let both = payload_context(&[grant, parent.clone()]);
+        authorize_resolved_tables(&both, std::slice::from_ref(granted), access)
             .unwrap_or_else(|error| panic!("{}: {error}", binding.table_ref));
-        let refused = |context: &AuthorizedQueryContext, asked: &[_]| {
-            matches!(
-                authorize_resolved_tables(context, &resolve(asked), true),
-                Err(BifrostError::QueryForbidden)
-            )
-        };
-        let reader = context(std::slice::from_ref(&parent));
-        assert!(refused(&reader, &[granted]), "{} alone", binding.table_ref);
-        let discovery = reader.clone().discovering(true);
-        authorize_resolved_tables(&discovery, &resolve(&[granted]), true)
-            .unwrap_or_else(|error| panic!("discovery of {}: {error}", binding.table_ref));
-        let stranger = context(&[]).discovering(true);
-        assert!(refused(&stranger, &[granted]), "{}", binding.table_ref);
-        for other in tables.iter().filter(|other| *other != granted) {
-            let name = &other.0.table_ref;
+        for (context, asked) in [
+            (&reader, vec![granted.clone()]),
+            (&both, vec![other.clone()]),
+            (&both, vec![granted.clone(), other.clone()]),
+        ] {
             assert!(
-                refused(&both, &[other]),
-                "{} admits {name}",
-                binding.table_ref
-            );
-            assert!(
-                refused(&both, &[granted, other]),
-                "{} admits a join with {name}",
+                matches!(
+                    authorize_resolved_tables(context, &asked, access),
+                    Err(BifrostError::QueryForbidden)
+                ),
+                "{}: {asked:?}",
                 binding.table_ref
             );
         }
-        // An ordinary store still admits every one of them by the parent.
-        authorize_resolved_tables(&reader, std::slice::from_ref(granted), false)
+        authorize_resolved_tables(&reader, std::slice::from_ref(granted), None)
             .unwrap_or_else(|error| panic!("{}: {error}", binding.table_ref));
     }
 }

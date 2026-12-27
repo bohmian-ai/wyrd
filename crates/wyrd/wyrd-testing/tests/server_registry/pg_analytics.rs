@@ -3651,7 +3651,7 @@ async fn home_costs_the_same_at_one_published_execution_and_at_fifty() {
             let (counts, log) = StatementLog::capture(home.outcomes()).await;
             assert_eq!(counts, BTreeMap::from([("passed".to_owned(), size)]));
             assert_eq!(capture.take_submissions(), 2, "one for each starter");
-            if log.reads() == 0 {
+            if log.0.is_empty() {
                 break;
             }
             let late = tokio::time::Instant::now() >= deadline;

@@ -65,10 +65,8 @@ acceptance remain open.
 
 ## TASK-006
 
-- **Candidate:** `5a182a605` (repair of `19575a1b0`; base `4a5feac04`, `main` `7ca2e2e59`)
+- **Candidate:** `338bce044` (repairs of `19575a1b0`, `5a182a605`; base `4a5feac04`, `main` `7ca2e2e59`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 2)
-- **Closed findings:** F1, F2.
-- **Open findings:**
-  - **F3 (`AGENTS.md` test integrity):** `pg_github_delivery_history.rs:130-149,289,374,473,482` replaced `outcome()` (requiring `completed`) with `recorded()` (accepting any status), and retries on error code without checking HTTP 503. Restore the `completed` requirement at former `outcome()` call sites and require both HTTP 503 and `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` before retrying.
-  - **F4 (`AGENTS.md` test integrity):** `pg_github_delivery_history.rs:460-491` dropped the Check `head_sha` assertion for head `b` on generation replacement. Restore it for stalled-create and held-Check cases, and account for the existing head `a` Check plus head `b` Check in the held-review case.
+- **Verdict:** `PASS` (Round 3)
+- **Closed findings:** F1, F2, F3, F4.
+- **Summary:** Independent private `github_delivery` / `github_delivery_cancelled` outcomes in `execution_history` (leaving `accepted_revision` / `accepted_digest` unchanged), selective missing-delivery recovery on restart, first-outcome immutability & extraction reuse across re-park and receipt expiry, pre-mutation PR generation and access revalidation after each GitHub lookup, reservation identity without input, and REQ-015 `1 PG / 1 Bifrost / 2 waves` live-detail check at 1 and 50 outcomes verified clean.

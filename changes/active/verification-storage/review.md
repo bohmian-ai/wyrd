@@ -62,3 +62,12 @@ acceptance remain open.
 - **Verdict:** `PASS` (Round 2)
 - **Closed findings:** F1, F2, F3.
 - **Summary:** Cumulative group snapshot selection and `submit_history` activation under the existing scheduling lock (with pre-ACK/pre-commit/post-commit lost-response recovery, unpublished supplied input discovery within `0 PG / 1 Bifrost / 1 wave`, complete multi-frame input acknowledgement before group activity scheduling, visibility independent of scheduling ACK, repeated slots/cutoffs/result-ID ties, and atomic >5m `WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE` refusal) verified clean.
+
+## TASK-006
+
+- **Candidate:** `19575a1b0` (base `4a5feac04`, `main` `7ca2e2e59`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Open findings:**
+  - **F1 (REQ-009, REQ-014):** `github_delivery.rs:157-190,467-490` checks access & PR generation before `Write::send()`, which awaits a GitHub lookup before mutating; access revocation or generation change during that lookup still sends the mutation. Revalidate eligibility immediately before each mutation (with no DB lock across GitHub IO) and test holding a successful lookup while independently changing generation and revoking access.
+  - **F2 (REQ-009, REQ-014):** `pg_github_delivery_history.rs:357-379` captures `repository_reads` baseline after `Owner::start()` already recovered the completed report. Move the baseline before `Owner::start()` and assert it stays unchanged through recovery and the later refusal.

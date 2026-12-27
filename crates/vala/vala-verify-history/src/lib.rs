@@ -19,14 +19,18 @@ use serde_json::Value;
 use wyrd_spec::verification::state::{ExecutionState, ExecutionStateError};
 
 mod chain;
+mod extent;
 mod fact;
+mod footprint;
 mod reader;
 
 pub use chain::{
     Candidate, CandidateError, Chain, FRAME_BYTES, Frame, HISTORY_FORMAT, Header, HistoryKey,
     Parent, Pointer,
 };
+pub use extent::Extent;
 pub use fact::{Admission, Fact, Facts};
+pub use footprint::Footprint;
 pub use reader::{History, HistoryError, HistoryReader};
 
 /// The complete value a checkpoint of `state` stores.

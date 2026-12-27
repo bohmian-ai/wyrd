@@ -11,9 +11,12 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
 use wyrd_spec::verification::state::{ExecutionState, InvocationRecord};
 
-use super::{History, HistoryError, HistoryReader};
+use super::{History, HistoryError, HistoryReader, TOO_LARGE};
 use crate::chain::tests::{admission, began, captured, key, released, revisions, turn};
-use crate::{Candidate, FRAME_BYTES, Fact, Frame, HISTORY_FORMAT, HistoryKey, Parent, Pointer};
+use crate::extent::tests::{failed, turn as small};
+use crate::{
+    Candidate, Extent, FRAME_BYTES, Fact, Frame, HISTORY_FORMAT, HistoryKey, Parent, Pointer,
+};
 
 /// Every frame of `candidate`, owned.
 fn frames(candidate: &Candidate) -> Vec<Frame<'static>> {
@@ -270,7 +273,14 @@ fn a_well_formed_chain_must_still_be_coherent() {
     let other = Sha256Hex::digest(b"other");
     let batch = |revision, predecessor, input, facts: &[Fact<'_>]| {
         let parent = Parent { predecessor, input };
-        Candidate::new(key(), revision, Some(parent), captured(&ledger, facts)).expect("fits")
+        Candidate::new(
+            key(),
+            revision,
+            Some(parent),
+            captured(&ledger, facts),
+            Extent::default(),
+        )
+        .expect("fits")
     };
     let misrooted = batch(1, root, other, &[began(1)]);
     let first = batch(1, root, root, &[began(1)]);
@@ -298,9 +308,53 @@ fn a_well_formed_chain_must_still_be_coherent() {
     }
 }
 
+/// A history another writer stored is read up to exactly the ordinary limit,
+/// or the whole one if a terminal decision ends it, and refused one byte or
+/// one fact later. Nothing but that decision uses what is kept back for it,
+/// even in a history it ends.
+///
+/// # Panics
+/// Panics when a limit is off by one or its reserve holds anything else.
+#[test]
+fn nothing_past_a_limit_is_read() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let (input, chain) = revisions(&ledger).swap_remove(0);
+    let (work, end) = (small("work"), failed(&"x".repeat(70_000)));
+    let open = [work.clone()];
+    let ended = [work.clone(), end];
+    let early = [work, failed("")];
+    for (case, facts, counted, limit) in [
+        ("ordinary", &open[..], &open[..], Extent::ORDINARY),
+        ("ended", &ended, &ended, Extent::LIMIT),
+        ("before its end", &early, &open, Extent::ORDINARY),
+    ] {
+        let next = chain.next(captured(&ledger, facts)).expect("fits");
+        let taken = chain.next(captured(&ledger, counted)).expect("fits");
+        // As if the history already held the rest of what the limit allows.
+        let full = limit.less(taken.chain().extent());
+        let read = |held| {
+            let mut reader = HistoryReader::new(&ledger, [(key(), next.pointer())]);
+            reader.chains[0].1.as_mut().expect("unread").extent = held;
+            for frame in frames(&next).into_iter().chain(frames(&input)) {
+                reader.push(frame);
+            }
+            reader.finish().pop().expect("one execution").1
+        };
+        assert!(read(full).is_ok(), "{case}");
+        for one in [Extent { bytes: 1, facts: 0 }, Extent { bytes: 0, facts: 1 }] {
+            let refused = read(full.plus(one)).expect_err(case);
+            assert!(
+                matches!(&refused, HistoryError::Corrupt { reason, .. } if reason == TOO_LARGE),
+                "{case}: {refused}"
+            );
+        }
+    }
+}
+
 /// A history that does not fit now is refused under pressure and returns
 /// what it charged, read again it fits, and neither losing siblings nor
-/// repeated copies add to what an accepted one holds.
+/// repeated copies add to what an accepted one holds, whatever their volume:
+/// more than a history's limit of them peaks where a few do.
 ///
 /// # Panics
 /// Panics when pressure is misclassified, memory is kept, or the unselected
@@ -321,21 +375,101 @@ fn only_selected_bytes_are_charged() {
 
     let alone = ByteLedger::new(4_000_000);
     let history = read(&alone, selected, stored.clone()).expect("it fits");
-    let losers = (0..60).flat_map(|spent| {
-        let loser = [turn(), began(1 + spent)];
-        let loser = revisions[1].1.next(captured(&offered, &loser));
-        frames(&loser.expect("fits"))
-    });
-    let copies = (0..5).flat_map(|_| stored[..3].to_vec());
-    let crowded = ByteLedger::new(4_000_000);
-    let crowd: Vec<_> = losers.chain(copies).chain(stored.clone()).collect();
-    assert!(crowd.iter().map(|frame| frame.bytes.len()).sum::<usize>() > 33_554_432);
-    let same = read(&crowded, selected, crowd).expect("losers do not count");
-    assert_eq!(same.state, history.state);
-    assert_eq!(crowded.used(), alone.used());
     assert!(alone.used() >= 600_000, "the state's bytes stay charged");
+    let crowded = |losers: i64, copies: usize| {
+        let losers = (0..losers).flat_map(|spent| {
+            let loser = [turn(), began(1 + spent)];
+            let loser = revisions[1].1.next(captured(&offered, &loser));
+            frames(&loser.expect("fits"))
+        });
+        let copies = (0..copies).flat_map(|_| stored[..3].to_vec());
+        let crowd: Vec<_> = losers.chain(copies).chain(stored.clone()).collect();
+        let bytes = crowd.iter().map(|frame| frame.bytes.len()).sum::<usize>();
+        let ledger = ByteLedger::new(4_000_000);
+        let same = read(&ledger, selected, crowd).expect("losers do not count");
+        assert_eq!(same.state, history.state);
+        assert_eq!(ledger.used(), alone.used());
+        drop(same);
+        assert_eq!(ledger.used(), 0);
+        (bytes, ledger.peak())
+    };
+    let (few, peak) = crowded(1, 1);
+    let (many, crowded_peak) = crowded(60, 5);
+    assert!(few < 3_000_000 && many > 33_554_432, "{few} {many}");
+    assert_eq!(crowded_peak, peak, "losers accumulate");
+    // The one frame in hand while the selected ones are held.
+    assert!(peak <= alone.peak() + FRAME_BYTES as u64);
     drop(history);
     assert_eq!(alone.used(), 0);
+}
+
+/// A buffer is charged at its allocation, not at the bytes it holds, from its
+/// capture or its arrival until it is given back, and twice while it moves. A
+/// refused fact takes none.
+///
+/// # Panics
+/// Panics when spare capacity or a move is free, a refused fact is held, or a
+/// charge outlives its buffer.
+#[test]
+fn spare_capacity_is_charged() {
+    let ledger = ByteLedger::new(u64::MAX);
+    let mut facts = captured(&ledger, &[turn()]);
+    let held = ledger.used();
+    let peak = ledger.peak();
+    assert!((600_000..700_000).contains(&held), "{held}");
+    assert!(!facts.capture_if(&turn(), |_, _| false));
+    assert_eq!((ledger.used(), ledger.peak()), (held, peak), "it was kept");
+    assert!(facts.capture_if(&turn(), |_, _| true));
+    let moved = held + ledger.used();
+    assert!(ledger.peak() >= moved, "a buffer moves uncharged");
+    drop(facts);
+    assert_eq!(ledger.used(), 0);
+
+    let input = &revisions(&ledger)[0].0;
+    let tight = ByteLedger::new(1 << 20);
+    drop(read(&tight, input.pointer(), frames(input)).expect("exact buffers fit"));
+    let mut spare = frames(input);
+    spare[0].bytes.to_mut().reserve(1 << 20);
+    let refused = read(&tight, input.pointer(), spare).expect_err("its buffer does not fit");
+    assert!(matches!(refused, HistoryError::Pressure(_)), "{refused}");
+    assert_eq!(tight.used(), 0);
+}
+
+/// A history whose encoding is small but whose integers decode into many
+/// times its bytes is charged what they occupy: it is refused where only its
+/// encoding fits, before anything is decoded, and holds at least its decoded
+/// array while it is held.
+///
+/// # Panics
+/// Panics when it is charged its encoding, or keeps memory.
+#[test]
+fn compact_values_are_charged_as_decoded() {
+    const COUNT: usize = 200_000;
+    let ledger = ByteLedger::new(u64::MAX);
+    let (input, chain) = revisions(&ledger).swap_remove(0);
+    let compact = Fact::Turn {
+        session: Cow::Borrowed("s"),
+        turn: Cow::Owned(vec![1; COUNT].into()),
+    };
+    let next = chain.next(captured(&ledger, &[compact])).expect("fits");
+    let stored = || frames(&next).into_iter().chain(frames(&input));
+    let encoded = next.chain().extent().bytes;
+    assert!(encoded < 500_000, "{encoded}");
+    let decoded = (COUNT * size_of::<serde_json::Value>()) as u64;
+
+    let tight = ByteLedger::new(decoded);
+    let refused = read(&tight, next.pointer(), stored()).expect_err("it does not fit");
+    assert!(matches!(refused, HistoryError::Pressure(_)), "{refused}");
+    assert_eq!(tight.used(), 0);
+    let unread = tight.peak();
+    assert!(unread < 3 * encoded, "{unread} was charged for a refusal");
+
+    let ample = ByteLedger::new(6 * decoded);
+    let history = read(&ample, next.pointer(), stored()).expect("it fits");
+    assert!(ample.used() >= decoded, "{}", ample.used());
+    assert_eq!(ample.used(), history.memory.bytes());
+    drop(history);
+    assert_eq!(ample.used(), 0);
 }
 
 /// Every number and string a fact holds reads back exactly.

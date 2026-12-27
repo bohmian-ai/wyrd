@@ -22,7 +22,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use skald_agent::{
-    CompactionMethod, Journal, JournalEvent, Role, SessionId, SessionMemory, SessionTurn,
+    CompactionMethod, Journal, JournalEvent, Role, SessionId, SessionMemory as _, SessionTurn,
     WyrdGatewayCall, WyrdGatewayCaller,
 };
 use skald_prompt::{
@@ -44,7 +44,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vala_verify::StateRow;
 use vala_verify_agent::{
-    AgentCardResolver, AgentExecutor, AgentToolset, PromptCardResolver, QueuedSession, ToolSession,
+    AgentCardResolver, AgentExecutor, AgentSession, AgentToolset, PromptCardResolver,
+    QueuedSession, ToolSession,
 };
 use vala_verify_eval::{
     ActionExecutor, BlockCall, BlockClock, BlockError, CallInput, CallValue, DriftChecks, Position,
@@ -1266,7 +1267,7 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
             .with_wyrd_gateway(Arc::clone(&gateway) as Arc<dyn WyrdGatewayCaller>)
             .with_journal(Arc::clone(&journal) as Arc<dyn Journal>)
             .with_session(
-                Arc::clone(&session_store) as Arc<dyn SessionMemory>,
+                Arc::clone(&session_store) as Arc<dyn AgentSession>,
                 session_scope.clone(),
             );
 
@@ -1677,7 +1678,7 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
             .with_toolset(hosted_tools)
             .with_wyrd_gateway(Arc::clone(&recovery_gateway) as Arc<dyn WyrdGatewayCaller>)
             .with_session(
-                Arc::clone(&recovered_store) as Arc<dyn SessionMemory>,
+                Arc::clone(&recovered_store) as Arc<dyn AgentSession>,
                 session_scope.clone(),
             );
 
@@ -2333,7 +2334,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     .with_wyrd_gateway(Arc::clone(&auth_gateway) as Arc<dyn WyrdGatewayCaller>)
     .with_journal(Arc::clone(&journal) as Arc<dyn Journal>)
     .with_session(
-        Arc::clone(&auth_session) as Arc<dyn SessionMemory>,
+        Arc::clone(&auth_session) as Arc<dyn AgentSession>,
         auth_scope.clone(),
     );
 
@@ -2460,7 +2461,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     .with_wyrd_gateway(Arc::clone(&recover_gateway) as Arc<dyn WyrdGatewayCaller>)
     .with_journal(Arc::clone(&recover_journal) as Arc<dyn Journal>)
     .with_session(
-        Arc::clone(&recovered_auth_session) as Arc<dyn SessionMemory>,
+        Arc::clone(&recovered_auth_session) as Arc<dyn AgentSession>,
         auth_scope.clone(),
     );
     let in_flight_out = recovered_in_flight
@@ -2760,7 +2761,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     .with_wyrd_gateway(Arc::clone(&mcp_phase1_gateway) as Arc<dyn WyrdGatewayCaller>)
     .with_journal(Arc::clone(&mcp_phase1_journal) as Arc<dyn Journal>)
     .with_session(
-        Arc::clone(&mcp_session_store) as Arc<dyn SessionMemory>,
+        Arc::clone(&mcp_session_store) as Arc<dyn AgentSession>,
         mcp_scope.clone(),
     );
     let mcp_out1 = mcp_executor1
@@ -2934,7 +2935,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     .with_wyrd_gateway(Arc::clone(&mcp_phase2_gateway) as Arc<dyn WyrdGatewayCaller>)
     .with_journal(Arc::clone(&mcp_phase2_journal) as Arc<dyn Journal>)
     .with_session(
-        Arc::clone(&mcp_recovered_store) as Arc<dyn SessionMemory>,
+        Arc::clone(&mcp_recovered_store) as Arc<dyn AgentSession>,
         mcp_scope.clone(),
     );
     let mcp_out2 = mcp_executor2
@@ -2969,7 +2970,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     )
     .with_toolset(mcp_hosted_tools)
     .with_wyrd_gateway(Arc::clone(&mcp_phase2_gateway) as Arc<dyn WyrdGatewayCaller>)
-    .with_session(mcp_recovered_store as Arc<dyn SessionMemory>, mcp_scope);
+    .with_session(mcp_recovered_store as Arc<dyn AgentSession>, mcp_scope);
     let rebind_err = mcp_rebind_executor
         .execute(BlockCall {
             id: &mcp_step_id,
@@ -3017,7 +3018,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     )
     .with_wyrd_gateway(Arc::clone(&failing_gateway) as Arc<dyn WyrdGatewayCaller>)
     .with_session(
-        Arc::clone(&auth_session) as Arc<dyn SessionMemory>,
+        Arc::clone(&auth_session) as Arc<dyn AgentSession>,
         auth_scope.clone(),
     );
     let fail_prompt = openai_chat(

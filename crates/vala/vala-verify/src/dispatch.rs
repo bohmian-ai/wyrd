@@ -24,7 +24,8 @@ use tokio::time::Instant;
 use vala_verify_agent::{AgentExecutor, AgentResources, CodeVerdict, PreparedSchemas};
 use vala_verify_eval::{
     ActionExecutor, ActionOutput, BlockCall, BlockClock, BlockError, CallInput, CallValue,
-    CheckExecutor, CheckOutput, DriftChecks, EvidenceReader, TraceSource, VerificationGraph,
+    CheckExecutor, CheckOutput, DriftChecks, EffectBound, EvidenceReader, TraceSource,
+    VerificationGraph,
 };
 use wyrd_spec::card::verifier::{Action, Check, CodeCall, CodeCheck};
 use wyrd_spec::verification::execution::{CallProvenance, InputDeclaration};
@@ -48,6 +49,18 @@ pub trait ExecutionScope: TraceSource + 'static {
     /// The execution's pinned evidence, which the graph admits before any
     /// block runs and checks citations against.
     fn evidence(&self) -> Arc<dyn EvidenceReader>;
+
+    /// The most the action `call` may record, which this scope enforces;
+    /// `None` when it guarantees no maximum, so a queued execution whose
+    /// history is limited refuses to run it.
+    fn action_bound(&self, _call: &BlockCall<'_, Action>) -> Option<EffectBound> {
+        None
+    }
+
+    /// As [`Self::action_bound`] for the Agent or code check `call`.
+    fn check_bound(&self, _call: &BlockCall<'_, Check>) -> Option<EffectBound> {
+        None
+    }
 
     /// The schema preparation Agent and code checks share.
     fn schemas(&self) -> &Arc<PreparedSchemas>;
@@ -183,6 +196,11 @@ impl<S: ExecutionScope> Dispatcher<S> {
 
 #[async_trait]
 impl<S: ExecutionScope> ActionExecutor for Dispatcher<S> {
+    /// The scope's bound.
+    fn bound(&self, call: &BlockCall<'_, Action>) -> Option<EffectBound> {
+        self.scope.action_bound(call)
+    }
+
     /// Run `call` with the operation of its action kind, refused once
     /// pressure cancels the execution; see [`cancellable`].
     ///
@@ -223,6 +241,11 @@ impl<S: ExecutionScope> ActionExecutor for Dispatcher<S> {
 
 #[async_trait]
 impl<S: ExecutionScope> CheckExecutor for Dispatcher<S> {
+    /// The scope's bound.
+    fn bound(&self, call: &BlockCall<'_, Check>) -> Option<EffectBound> {
+        self.scope.check_bound(call)
+    }
+
     /// Run a `code` or `agent` check, refused once pressure cancels the
     /// execution; see [`cancellable`].
     ///

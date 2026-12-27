@@ -18,19 +18,20 @@
 //! ends a claim awaits [`RunState::persisted`] off its computation.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use vala_verify_agent::{QueuedSession, SessionMemory, SessionState};
-use vala_verify_eval::{Checkpoints, Retained, VerificationGraph};
+use vala_verify_agent::{AgentSession, QueuedSession, SessionState};
+use vala_verify_eval::{Checkpoints, EngineError, Growth, Retained, VerificationGraph};
 use vala_verify_history::{Admission, Fact, HistoryError};
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, Sha256Hex};
+use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{
     ApprovalId, CardUid, EvidenceId, ExecutionId, SlotName, VerificationResultId,
@@ -38,7 +39,8 @@ use wyrd_spec::ids::{
 use wyrd_spec::storage::StoredObjectRef;
 use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::verification::execution::{
-    ExecutedOutcome, InputWait, InvocationSettlement, Producer, Publication, PublicationKind,
+    ExecutedOutcome, InputDeclaration, InputWait, InvocationSettlement, Producer, Publication,
+    PublicationKind,
 };
 use wyrd_spec::verification::state::{
     AcceptedPublication, ApprovalOccurrence, ControlRecord, ExecutionIdentity, ExecutionState,
@@ -46,6 +48,8 @@ use wyrd_spec::verification::state::{
 };
 use wyrd_spec::verification::{TaskId, VerificationError, VerificationExecutionStatus};
 
+use crate::account::{Need, Reserved};
+use crate::claim::exhausted;
 use crate::progress::{Captured, ClaimRecording, Recovered};
 use crate::{HistoryLease, HistoryRecording, SelectedProgress, VerificationRecording};
 
@@ -298,8 +302,9 @@ impl<W: ClaimRecording> Held<W> {
             .terminal
             .as_ref()
             .map(|selection| {
+                let copied = self.captured.copied(selection);
                 Decision::Selected(Retained {
-                    memory: self.settlement_memory(false),
+                    memory: copied.or_else(|| self.settlement_memory(false)),
                     value: selection.clone(),
                 })
             })
@@ -324,6 +329,9 @@ struct Writer<W: ClaimRecording> {
     held: Mutex<Held<W>>,
     /// Notified whenever the flush accepts a revision, breaks, or stops.
     flushed: Notify,
+    /// Notified whenever kept room is released, or none can be kept again:
+    /// nothing more fits, or the writer broke.
+    released: Notify,
 }
 
 impl<W: ClaimRecording> Writer<W> {
@@ -336,6 +344,19 @@ impl<W: ClaimRecording> Writer<W> {
     /// lease has not been lost.
     fn current(&self, held: &Held<W>) -> bool {
         !held.broken && !self.lost.is_cancelled()
+    }
+
+    /// Capture `fact`, which the caller applies next.
+    ///
+    /// # Errors
+    /// Returns the reason when it does not fit what an execution records;
+    /// whatever waits for room then ends too.
+    fn capture(&self, captured: &mut W::Captured, fact: &Fact<'_>) -> Result<(), String> {
+        if captured.capture(fact) {
+            return Ok(());
+        }
+        self.released.notify_waiters();
+        Err(exhausted().message)
     }
 
     /// Record one change applied to `held`'s state and start the background
@@ -377,6 +398,7 @@ impl<W: ClaimRecording> Writer<W> {
                 } else {
                     tracing::warn!(execution_id = %self.row.execution_id, after = ?held.position, lease_lost = self.lost.is_cancelled(), "the next execution state revision was not accepted; its writer stops");
                     held.broken = true;
+                    self.released.notify_waiters();
                 }
             }
             self.flushed.notify_waiters();
@@ -397,7 +419,7 @@ impl<W: ClaimRecording> Writer<W> {
         };
         let (covered, frozen) = {
             let mut held = self.lock();
-            let captured = std::mem::replace(&mut held.captured, self.recording.captured());
+            let captured = held.captured.take();
             let frozen =
                 self.recording
                     .freeze(self.tenant, &self.row, held.position, captured, || {
@@ -415,6 +437,22 @@ impl<W: ClaimRecording> Writer<W> {
                 position.map(|position| (position, covered))
             }
         }
+    }
+}
+
+/// Room kept in one writer's history until dropped.
+pub struct KeptRoom<W: ClaimRecording> {
+    /// The writer keeping it.
+    writer: Arc<Writer<W>>,
+    /// Its id there.
+    id: u64,
+}
+
+impl<W: ClaimRecording> Drop for KeptRoom<W> {
+    /// Give back what was not used and wake whoever waits for room.
+    fn drop(&mut self) {
+        self.writer.lock().captured.release(self.id);
+        self.writer.released.notify_waiters();
     }
 }
 
@@ -460,10 +498,19 @@ impl<W: VerificationRecording + 'static> RunState<W> {
 }
 
 impl<W: HistoryRecording, L: HistoryLease> RunState<SelectedProgress<W, L>> {
-    /// The pinned input the execution's verified history starts from.
-    #[must_use]
-    pub fn admission(&self) -> &Admission {
-        &self.origin
+    /// `engine` as [`Self::restore`] makes it, and what `copy` takes for its
+    /// run of the admission the execution started from. `copy` is called only
+    /// once the memory of a copy is charged.
+    ///
+    /// # Errors
+    /// As [`Self::restore`]; `copy` is then never called.
+    pub fn restore_admitted<T>(
+        self: &Arc<Self>,
+        engine: VerificationGraph,
+        copy: impl FnOnce(&Admission) -> T,
+    ) -> Result<(VerificationGraph<Self>, T), EngineError> {
+        let engine = self.restore(engine)?;
+        Ok((engine, copy(&self.origin)))
     }
 }
 
@@ -484,7 +531,7 @@ impl<W: ClaimRecording> RunState<W> {
             memory,
         } = accepted;
         state.identity.get_or_insert_with(|| row.identity.clone());
-        let captured = recording.captured();
+        let captured = recording.captured(&position, &state);
         Self {
             origin: Arc::new(origin),
             writer: Arc::new(Writer {
@@ -494,6 +541,7 @@ impl<W: ClaimRecording> RunState<W> {
                 lost,
                 held: Mutex::new(Held::new(state, position, memory, captured)),
                 flushed: Notify::new(),
+                released: Notify::new(),
             }),
             deadline,
         }
@@ -535,6 +583,16 @@ impl<W: ClaimRecording> RunState<W> {
         self.writer.row.attribution
     }
 
+    /// Account for what the outcome repeats of `spec`, which runs next.
+    pub(crate) fn declare(&self, spec: &VerifierSpec) {
+        self.writer.lock().captured.declare(spec);
+    }
+
+    /// Whether the execution can record nothing more but its failure.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.writer.lock().captured.exhausted()
+    }
+
     /// A copy of the terminal decision the live state holds, if any.
     #[must_use]
     pub fn decision(&self) -> Option<Decision> {
@@ -568,7 +626,7 @@ impl<W: ClaimRecording> RunState<W> {
     /// the execution gets the same scope, so a later one finds the sessions
     /// an earlier one recorded.
     #[must_use]
-    pub fn agent_session(self: &Arc<Self>) -> (Arc<dyn SessionMemory>, String) {
+    pub fn agent_session(self: &Arc<Self>) -> (Arc<dyn AgentSession>, String) {
         let Writer { tenant, row, .. } = &*self.writer;
         (
             Arc::new(QueuedSession::new(Arc::clone(self))),
@@ -576,14 +634,31 @@ impl<W: ClaimRecording> RunState<W> {
         )
     }
 
-    /// `engine` restoring this execution from the live state, recording
-    /// into `store`.
+    /// `engine` restoring this execution from the live state and recording
+    /// into it. Where memory is limited, what the run copies of the state
+    /// and the input is charged before it is copied.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Busy`], having copied nothing, when the process
+    /// has no memory for the copies now.
     pub fn restore(
-        &self,
+        self: &Arc<Self>,
         engine: VerificationGraph,
-        store: Arc<dyn Checkpoints>,
-    ) -> VerificationGraph {
-        engine.with_checkpoints(store, &self.writer.lock().state)
+    ) -> Result<VerificationGraph<Self>, EngineError> {
+        let held = self.writer.lock();
+        let state = &held.state;
+        let restored = (
+            &state.controls,
+            &state.invocations,
+            &state.agent_sessions,
+            &*self.origin,
+        );
+        let memory = held.captured.restored(&restored).map_err(|_| {
+            EngineError::Busy("the process has no memory to restore the execution".to_owned())
+        })?;
+        Ok(engine
+            .with_restored_memory(memory)
+            .with_checkpoints(Arc::clone(self), state))
     }
 
     /// Wait until an accepted revision holds every change made so far,
@@ -671,7 +746,8 @@ impl<W: ClaimRecording> RunState<W> {
 
     /// A copy of the decision the state holds, else of `decision()`
     /// recorded as it. The check and the change share one memory lock, so
-    /// two deciders never both decide.
+    /// two deciders never both decide. An outcome larger than the history
+    /// still holds becomes the failure that says so.
     ///
     /// # Errors
     /// As [`Self::select`].
@@ -688,18 +764,36 @@ impl<W: ClaimRecording> RunState<W> {
         if !self.writer.current(&held) {
             return Err(StateError::Stale);
         }
-        match decision() {
+        let failure = match decision() {
             Decision::Selected(selected) => {
-                held.captured
-                    .capture(&Fact::Selected(Cow::Borrowed(&selected.value)));
-                held.state.terminal = Some(selected.value);
-                held.terminal_memory = selected.memory;
+                if held
+                    .captured
+                    .close(&Fact::Selected(Cow::Borrowed(&selected.value)))
+                {
+                    held.state.terminal = Some(selected.value);
+                    // A limited history already charged its own copy.
+                    held.terminal_memory = selected.memory.filter(|_| !W::Captured::LIMITED);
+                    None
+                } else {
+                    Some(TerminalFailure {
+                        status: VerificationExecutionStatus::Errored,
+                        error: exhausted(),
+                        ended_at: selected.value.ended_at,
+                    })
+                }
             }
-            Decision::Failed(failure) => {
-                held.captured
-                    .capture(&Fact::Failed(Cow::Borrowed(&failure)));
-                held.state.failure = Some(failure);
+            Decision::Failed(mut failure) => {
+                if W::Captured::LIMITED {
+                    bound_message(&mut failure.error.message);
+                }
+                Some(failure)
             }
+        };
+        if let Some(failure) = failure {
+            if !held.captured.close(&Fact::Failed(Cow::Borrowed(&failure))) {
+                return Err(StateError::Stale);
+            }
+            held.state.failure = Some(failure);
         }
         held.state.input_waits.clear();
         self.writer.changed(&mut held);
@@ -738,13 +832,15 @@ impl<W: ClaimRecording> RunState<W> {
         } = &mut *held;
         let mut changed = state.waiting != waiting;
         if changed {
-            captured.capture(&Fact::Waiting(Cow::Borrowed(&waiting)));
+            self.writer
+                .capture(captured, &Fact::Waiting(Cow::Borrowed(&waiting)))
+                .map_err(|_| StateError::Stale)?;
             state.waiting = waiting;
         }
         for occurrence in approvals {
-            if record_approval(state, captured, self.writer.row.execution_id, occurrence) {
-                changed = true;
-            }
+            changed |= self
+                .record_approval(state, captured, occurrence)
+                .map_err(|_| StateError::Stale)?;
         }
         if changed {
             self.writer.changed(&mut held);
@@ -769,11 +865,15 @@ impl<W: ClaimRecording> RunState<W> {
         if !self.writer.current(&held) {
             return Err(StateError::Stale);
         }
+        // A refusal leaves only a failure to record, which reads none of this.
         if held.state.supply(slot, evidence) {
-            held.captured.capture(&Fact::Evidence {
+            let fact = Fact::Evidence {
                 slot: Cow::Borrowed(slot),
                 evidence,
-            });
+            };
+            self.writer
+                .capture(&mut held.captured, &fact)
+                .map_err(|_| StateError::Stale)?;
             self.writer.changed(&mut held);
         }
         Ok(())
@@ -834,16 +934,22 @@ impl<W: ClaimRecording> RunState<W> {
         let Held {
             state, captured, ..
         } = &mut *held;
-        state.sequence += 1;
         let accepted = AcceptedPublication {
-            sequence: state.sequence,
+            sequence: state.sequence + 1,
             publication: call.publication.clone(),
             call_id: call.call_id.to_owned(),
             arguments: *call.arguments,
             objects: call.objects.to_vec(),
             retained_bytes: call.retained_bytes,
         };
-        captured.capture(&Fact::Published(Cow::Borrowed(&accepted)));
+        if self
+            .writer
+            .capture(captured, &Fact::Published(Cow::Borrowed(&accepted)))
+            .is_err()
+        {
+            return PublicationAcceptance::StaleLease;
+        }
+        state.sequence = accepted.sequence;
         state.publications.push(accepted);
         self.writer.changed(&mut held);
         PublicationAcceptance::Accepted
@@ -915,7 +1021,8 @@ impl<W: ClaimRecording> RunState<W> {
             state, captured, ..
         } = &mut *held;
         if change(state, captured)? {
-            if let Some(charge) = memory {
+            // A limited history already charged its own copy.
+            if let Some(charge) = memory.filter(|_| !W::Captured::LIMITED) {
                 match &mut held.action_memory {
                     Some(held) => held.merge(charge),
                     None => held.action_memory = Some(charge),
@@ -925,41 +1032,43 @@ impl<W: ClaimRecording> RunState<W> {
         }
         Ok(())
     }
+
+    /// Record `occurrence` in `state` under its [`approval_id`] unless it is
+    /// already recorded, capture it, and report whether `state` changed.
+    ///
+    /// # Errors
+    /// Returns the reason when it does not fit.
+    fn record_approval(
+        &self,
+        state: &mut ExecutionState,
+        captured: &mut W::Captured,
+        occurrence: ApprovalOccurrence,
+    ) -> Result<bool, String> {
+        if state
+            .approvals
+            .iter()
+            .any(|recorded| recorded.occurrence == occurrence)
+        {
+            return Ok(false);
+        }
+        let recorded = RecordedApproval {
+            approval_id: approval_id(self.writer.row.execution_id, &occurrence),
+            occurrence,
+        };
+        self.writer
+            .capture(captured, &Fact::Approval(Cow::Borrowed(&recorded)))?;
+        state.approvals.push(recorded);
+        Ok(true)
+    }
 }
 
-/// Record `occurrence` in `state` under its [`approval_id`] for `execution`
-/// unless it is already recorded, capture it, and report whether `state`
-/// changed.
-fn record_approval(
-    state: &mut ExecutionState,
-    captured: &mut impl Captured,
-    execution: ExecutionId,
-    occurrence: ApprovalOccurrence,
-) -> bool {
-    if state
-        .approvals
-        .iter()
-        .any(|recorded| recorded.occurrence == occurrence)
-    {
-        return false;
-    }
-    let recorded = RecordedApproval {
-        approval_id: approval_id(execution, &occurrence),
-        occurrence,
-    };
-    captured.capture(&Fact::Approval(Cow::Borrowed(&recorded)));
-    state.approvals.push(recorded);
-    true
-}
+/// Most bytes of a failure's message a limited history keeps: with every
+/// byte escaped, the failure still fits what is reserved for it.
+const FAILURE_MESSAGE_BYTES: usize = 8 * 1024;
 
-/// What the unsettled attempt `record` has spent, and whether it was given
-/// back.
-const fn spend(record: &InvocationRecord) -> Fact<'static> {
-    Fact::Spent {
-        sequence: record.sequence,
-        tool_calls: record.tool_calls_spent,
-        released: record.released,
-    }
+/// Cut `message` to [`FAILURE_MESSAGE_BYTES`], between characters.
+fn bound_message(message: &mut String) {
+    message.truncate(message.floor_char_boundary(FAILURE_MESSAGE_BYTES));
 }
 
 /// The receipt `call` holds in `state`: replayed with the accepted kind for
@@ -997,6 +1106,93 @@ fn receipt(
 }
 
 impl<W: ClaimRecording> Checkpoints for RunState<W> {
+    const LIMITED: bool = W::Captured::LIMITED;
+
+    type Room = KeptRoom<W>;
+
+    /// Keep room for `growth` in the execution's history, waiting while only
+    /// other rooms leave none.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Busy`] when the process has no memory for it
+    /// now, which changes nothing, and [`EngineError::Checkpoint`] when the
+    /// history can never hold it, it guarantees no maximum, or the writer
+    /// broke or lost its lease.
+    async fn admit(&self, growth: Growth<'_>) -> Result<KeptRoom<W>, EngineError> {
+        let need = Need::of(&growth).map_err(|error| EngineError::Checkpoint(error.to_string()))?;
+        let settles = match growth {
+            Growth::Settlement(producer, _) => Some(producer),
+            _ => None,
+        };
+        loop {
+            let released = self.writer.released.notified();
+            let mut released = std::pin::pin!(released);
+            released.as_mut().enable();
+            let reserved = {
+                let mut held = self.writer.lock();
+                if !self.writer.current(&held) {
+                    return Err(EngineError::Checkpoint(StateError::Stale.to_string()));
+                }
+                let sequence = settles.and_then(|producer| {
+                    let unsettled = |record: &&InvocationRecord| {
+                        record.producer == *producer && record.settlement.is_none()
+                    };
+                    let record = held.state.invocations.iter().rev().find(unsettled)?;
+                    Some(record.sequence)
+                });
+                held.captured.reserve(&need, sequence)
+            };
+            match reserved {
+                Reserved::Room(id) => {
+                    return Ok(KeptRoom {
+                        writer: Arc::clone(&self.writer),
+                        id,
+                    });
+                }
+                Reserved::Later => {}
+                Reserved::Pressure => {
+                    return Err(EngineError::Busy(
+                        "the process has no memory for what the block may record".to_owned(),
+                    ));
+                }
+                Reserved::Never => {
+                    self.writer.released.notify_waiters();
+                    return Err(EngineError::Checkpoint(exhausted().message));
+                }
+            }
+            tokio::select! {
+                () = released => {}
+                () = self.writer.lost.cancelled() => {}
+            }
+        }
+    }
+
+    /// Account for the `evidence` only the outcome will hold.
+    ///
+    /// # Errors
+    /// Returns a bounded reason when it is more than there was room for or
+    /// the writer broke or lost its lease.
+    fn evidence(
+        &self,
+        producer: Option<&Producer>,
+        evidence: &BTreeMap<SlotName, InputDeclaration>,
+    ) -> Result<(), String> {
+        let mut held = self.writer.lock();
+        if !self.writer.current(&held) {
+            return Err(StateError::Stale.to_string());
+        }
+        let fits = held.captured.evidence(producer, evidence);
+        drop(held);
+        // Reported evidence may leave room for others, and a refusal ends
+        // every wait for it.
+        self.writer.released.notify_waiters();
+        if fits {
+            Ok(())
+        } else {
+            Err(exhausted().message)
+        }
+    }
+
     /// Record in the live state that the attempt `producer` started.
     ///
     /// # Errors
@@ -1007,13 +1203,15 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
     /// background flush.
     fn begin(&self, producer: &Producer) -> Result<(), String> {
         self.change(|state, captured| {
-            state.sequence += 1;
-            captured.capture(&Fact::Began {
-                sequence: state.sequence,
+            let sequence = state.sequence + 1;
+            let fact = Fact::Began {
+                sequence,
                 producer: Cow::Borrowed(producer),
-            });
+            };
+            self.writer.capture(captured, &fact)?;
+            state.sequence = sequence;
             state.invocations.push(InvocationRecord {
-                sequence: state.sequence,
+                sequence,
                 producer: producer.clone(),
                 settlement: None,
                 tool_calls_spent: 0,
@@ -1050,9 +1248,15 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
             }) else {
                 return Ok(false);
             };
-            record.tool_calls_spent = record.tool_calls_spent.max(tool_calls_spent);
+            let tool_calls = record.tool_calls_spent.max(tool_calls_spent);
+            let fact = Fact::Spent {
+                sequence: record.sequence,
+                tool_calls,
+                released: !retained,
+            };
+            self.writer.capture(captured, &fact)?;
+            record.tool_calls_spent = tool_calls;
             record.released = !retained;
-            captured.capture(&spend(record));
             Ok(true)
         })
     }
@@ -1075,8 +1279,13 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
             if record.tool_calls_spent >= tool_calls_spent {
                 return Ok(false);
             }
+            let fact = Fact::Spent {
+                sequence: record.sequence,
+                tool_calls: tool_calls_spent,
+                released: false,
+            };
+            self.writer.capture(captured, &fact)?;
             record.tool_calls_spent = tool_calls_spent;
-            captured.capture(&spend(record));
             Ok(true)
         });
         if let Err(reason) = recorded {
@@ -1107,10 +1316,11 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
                     &record.producer == producer && record.settlement.is_none() && !record.released
                 })
                 .ok_or_else(|| "the invocation attempt is not recorded unsettled".to_owned())?;
-            captured.capture(&Fact::Settled {
+            let fact = Fact::Settled {
                 sequence: record.sequence,
                 settlement: Cow::Borrowed(&settled.value),
-            });
+            };
+            self.writer.capture(captured, &fact)?;
             record.settlement = Some(settled.value);
             Ok(true)
         })
@@ -1139,7 +1349,8 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
                     Err("a different decision about the step is already recorded".to_owned())
                 }
                 None => {
-                    captured.capture(&Fact::Control(Cow::Borrowed(control)));
+                    self.writer
+                        .capture(captured, &Fact::Control(Cow::Borrowed(control)))?;
                     state.controls.push(control.clone());
                     Ok(true)
                 }
@@ -1158,15 +1369,7 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
     /// Panics outside a Tokio runtime when the change must start the
     /// background flush.
     fn reached(&self, occurrence: &ApprovalOccurrence) -> Result<(), String> {
-        let execution = self.writer.row.execution_id;
-        self.change(|state, captured| {
-            Ok(record_approval(
-                state,
-                captured,
-                execution,
-                occurrence.clone(),
-            ))
-        })
+        self.change(|state, captured| self.record_approval(state, captured, occurrence.clone()))
     }
 
     /// Replace the live state's task input waits with `waits`; the same
@@ -1183,7 +1386,8 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
             if state.input_waits == waits {
                 return Ok(false);
             }
-            captured.capture(&Fact::InputWaits(Cow::Borrowed(waits)));
+            self.writer
+                .capture(captured, &Fact::InputWaits(Cow::Borrowed(waits)))?;
             waits.clone_into(&mut state.input_waits);
             Ok(true)
         })
@@ -1191,10 +1395,22 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
 }
 
 impl<W: ClaimRecording> SessionState for RunState<W> {
+    const LIMITED: bool = W::Captured::LIMITED;
+
     /// The live state's checkpoint, which may not be accepted yet.
     fn checkpoint(&self, session_id: &str) -> Option<serde_json::Value> {
         let held = self.writer.lock();
         held.state.agent_session_checkpoint(session_id).cloned()
+    }
+
+    /// Whether the history has room for the turn of another model call; none
+    /// is left once it refused one.
+    fn admits_turn(&self, session_id: &str) -> bool {
+        let admitted = self.writer.lock().captured.admits_turn(session_id);
+        if !admitted {
+            self.writer.released.notify_waiters();
+        }
+        admitted
     }
 
     /// Record `turn` in the live state; the background flush persists it.
@@ -1207,10 +1423,11 @@ impl<W: ClaimRecording> SessionState for RunState<W> {
     /// background flush.
     fn record(&self, session_id: &str, turn: serde_json::Value) -> Result<(), String> {
         self.change(|state, captured| {
-            captured.capture(&Fact::Turn {
+            let fact = Fact::Turn {
                 session: Cow::Borrowed(session_id),
                 turn: Cow::Borrowed(&turn),
-            });
+            };
+            self.writer.capture(captured, &fact)?;
             state.record_agent_session_turn(session_id, turn);
             Ok(true)
         })

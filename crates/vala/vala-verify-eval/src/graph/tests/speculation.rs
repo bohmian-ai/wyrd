@@ -60,10 +60,8 @@ async fn speculative_steps_withhold_content_until_admitted() {
     let first = script();
     let ledger = Arc::new(Ledger::default());
     let outcome = run(
-        &engine(&first, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        ),
+        &engine(&first, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default()),
         &spec,
         json!({"answer": 1}),
     )
@@ -152,10 +150,8 @@ async fn speculative_steps_withhold_content_until_admitted() {
         ..ExecutionState::default()
     };
     let outcome = run(
-        &engine(&recovered, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::new(Ledger::default()) as Arc<dyn Checkpoints>,
-            &controls_only,
-        ),
+        &engine(&recovered, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::new(Ledger::default()), &controls_only),
         &spec,
         json!({"answer": 2}),
     )
@@ -167,10 +163,8 @@ async fn speculative_steps_withhold_content_until_admitted() {
 
     let resumed = script();
     let outcome = run(
-        &engine(&resumed, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::new(Ledger::default()) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        ),
+        &engine(&resumed, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::new(Ledger::default()), &ledger.recorded()),
         &spec,
         json!({"answer": 1}),
     )
@@ -201,10 +195,8 @@ async fn speculative_steps_withhold_content_until_admitted() {
         ..recorded
     };
     let outcome = run(
-        &engine(&undecided, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::new(Ledger::default()) as Arc<dyn Checkpoints>,
-            &before_decisions,
-        ),
+        &engine(&undecided, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::new(Ledger::default()), &before_decisions),
         &spec,
         json!({"answer": 1}),
     )
@@ -285,10 +277,8 @@ async fn speculative_guards_known_at_dispatch_are_recorded() {
     let first = script();
     let ledger = Arc::new(Ledger::default());
     let outcome = run(
-        &engine(&first, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        ),
+        &engine(&first, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default()),
         &spec,
         json!({"answer": 1}),
     )
@@ -320,10 +310,8 @@ async fn speculative_guards_known_at_dispatch_are_recorded() {
     let recovered = script();
     let rerun = Arc::new(Ledger::default());
     let outcome = run(
-        &engine(&recovered, InMemoryTraceSource::new(), 8).with_checkpoints(
-            Arc::clone(&rerun) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        ),
+        &engine(&recovered, InMemoryTraceSource::new(), 8)
+            .with_checkpoints(Arc::clone(&rerun), &ledger.recorded()),
         &spec,
         json!({"answer": 1}),
     )

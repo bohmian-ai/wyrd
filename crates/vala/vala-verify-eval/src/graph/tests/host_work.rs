@@ -64,10 +64,8 @@ async fn discarded_speculation_records_after_its_host_work_settles() {
         ..Script::default()
     });
     let ledger = Arc::new(Ledger::default());
-    let engine = engine(&script, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let engine = engine(&script, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let disposed = || {
         ledger
             .controls
@@ -170,10 +168,8 @@ async fn discard_during_settlement_waits_for_its_host_work() {
         ..Script::default()
     });
     let ledger = Arc::new(Ledger::default());
-    let engine = engine(&script, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let engine = engine(&script, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let running = run(&engine, &spec, json!({"answer": 1}));
     tokio::pin!(running);
     assert!(
@@ -220,10 +216,8 @@ async fn execution_deadline_during_a_disposition_waits_for_its_host_work() {
         ..Script::default()
     });
     let ledger = Arc::new(Ledger::default());
-    let engine = engine(&script, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let engine = engine(&script, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let running = run(&engine, &spec, json!({"answer": 1}));
     tokio::pin!(running);
     assert!(
@@ -278,10 +272,8 @@ async fn concurrent_dispositions_wait_for_all_held_host_work() {
         ..Script::default()
     });
     let ledger = Arc::new(Ledger::default());
-    let engine = engine(&script, InMemoryTraceSource::new(), 4).with_checkpoints(
-        Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-        &ExecutionState::default(),
-    );
+    let engine = engine(&script, InMemoryTraceSource::new(), 4)
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let running = run(&engine, &spec, json!({"answer": 1}));
     tokio::pin!(running);
     assert!(

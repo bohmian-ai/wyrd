@@ -1,9 +1,49 @@
 //! The invocation record a queued execution keeps while its graph runs.
 
-use wyrd_spec::verification::execution::{InputWait, InvocationSettlement, Producer};
+use std::collections::BTreeMap;
+
+use wyrd_spec::ids::SlotName;
+use wyrd_spec::verification::execution::{
+    InputDeclaration, InputWait, InvocationSettlement, Producer,
+};
 use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord};
 
-use crate::block::Retained;
+use crate::block::{EffectBound, Retained};
+use crate::error::EngineError;
+
+/// What a block is about to record.
+#[derive(Debug)]
+pub enum Growth<'a> {
+    /// The start of an attempt the engine runs itself.
+    Attempt(&'a Producer),
+    /// Everything one attempt of an action or check an executor runs may
+    /// record, from its start to its settlement.
+    Effect {
+        /// The attempt.
+        producer: &'a Producer,
+        /// Its settlement as if the effect returned nothing, with every field
+        /// the engine writes at its longest.
+        settlement: InvocationSettlement,
+        /// What the executor may add; `None` when it guarantees no maximum.
+        bound: Option<EffectBound>,
+    },
+    /// Exactly this settlement of an attempt already recorded.
+    Settlement(&'a Producer, &'a InvocationSettlement),
+    /// This scheduling decision.
+    Control(&'a ControlRecord),
+    /// These approval occurrences.
+    Approvals(&'a [ApprovalOccurrence]),
+}
+
+impl Growth<'_> {
+    /// The tool requests the growth has room for.
+    pub(crate) fn tool_calls(&self) -> u32 {
+        match self {
+            Self::Effect { bound, .. } => bound.map_or(0, |bound| bound.tool_calls),
+            _ => 0,
+        }
+    }
+}
 
 /// The durable record of one queued execution's block invocations.
 ///
@@ -15,7 +55,43 @@ use crate::block::Retained;
 /// Every call updates the host's memory and returns: none waits for storage.
 /// The host persists the recorded state in the background and waits for it
 /// only where it flushes explicitly, outside this contract.
-pub trait Checkpoints: Send + Sync {
+pub trait Checkpoints: Send + Sync + 'static {
+    /// Whether what the store records is limited. The engine measures and
+    /// admits nothing for a store that is not.
+    const LIMITED: bool;
+
+    /// Room the store keeps free until this is dropped.
+    type Room: Send + Sync + 'static;
+
+    /// Wait until there is room to record `growth` beside everything recorded
+    /// and every room still held, and keep it free until the returned room is
+    /// dropped. The engine starts nothing it has no room to record, and asks
+    /// only a [limited](Self::LIMITED) store.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Busy`] when the process has no memory for it
+    /// now, and [`EngineError::Checkpoint`] when it can never be recorded.
+    fn admit(
+        &self,
+        growth: Growth<'_>,
+    ) -> impl Future<Output = Result<Self::Room, EngineError>> + Send;
+
+    /// Account for `evidence` the outcome will hold beyond the declared
+    /// inputs: without a `producer`, everything there is before any block
+    /// runs, and with one, only what the tools of that attempt read, once it
+    /// returned. The engine tells only a [limited](Self::LIMITED) store.
+    ///
+    /// # Errors
+    /// Returns a bounded reason when it is more than there was room for;
+    /// nothing else then runs.
+    fn evidence(
+        &self,
+        _producer: Option<&Producer>,
+        _evidence: &BTreeMap<SlotName, InputDeclaration>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Record that the invocation attempt `producer` starts: a block, its
     /// item and iteration, and its one-based attempt.
     ///
@@ -83,4 +159,80 @@ pub trait Checkpoints: Send + Sync {
     /// Returns a bounded reason when the snapshot cannot be recorded, such
     /// as a lost lease; the drive then stops as for any checkpoint failure.
     fn waits(&self, waits: &[InputWait]) -> Result<(), String>;
+}
+
+/// The store of a run that records nothing, which never exists: such a run
+/// holds none.
+#[derive(Debug, Clone)]
+pub enum Unrecorded {}
+
+impl Checkpoints for Unrecorded {
+    const LIMITED: bool = false;
+
+    type Room = ();
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never.
+    fn admit(&self, _growth: Growth<'_>) -> impl Future<Output = Result<(), EngineError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never.
+    fn begin(&self, _producer: &Producer) -> Result<(), String> {
+        match *self {}
+    }
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never.
+    fn forget(&self, _producer: &Producer, _tool_calls_spent: u32) -> Result<(), String> {
+        match *self {}
+    }
+
+    /// Never called.
+    fn spent(&self, _producer: &Producer, _tool_calls_spent: u32) {
+        match *self {}
+    }
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never.
+    fn settle(
+        &self,
+        _producer: &Producer,
+        _settled: Retained<InvocationSettlement>,
+    ) -> Result<(), String> {
+        match *self {}
+    }
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never.
+    fn control(&self, _control: &ControlRecord) -> Result<(), String> {
+        match *self {}
+    }
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never.
+    fn reached(&self, _occurrence: &ApprovalOccurrence) -> Result<(), String> {
+        match *self {}
+    }
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never.
+    fn waits(&self, _waits: &[InputWait]) -> Result<(), String> {
+        match *self {}
+    }
 }

@@ -1,0 +1,426 @@
+//! Whether a Verifier can complete within a history's limits at all.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+use vala_verify_history::{Admission, Extent, Fact};
+use wyrd_spec::card::verifier::{
+    Action, AgentCall, Check, DependsOn, InputSlot, PathSegment, Reference, ReferenceRoot,
+    Requirement, Step, VerifierSpec,
+};
+use wyrd_spec::verification::TaskId;
+use wyrd_spec::verification::execution::{
+    InputDeclaration, InvocationSettlement, Producer, RequirementDetails, RequirementOutcome,
+    RequirementResult, StepResult, StepStatus,
+};
+use wyrd_spec::verification::state::ControlRecord;
+
+use super::{declared_bytes, owed};
+
+/// The length each fact follows.
+const PREFIX: u64 = size_of::<u64>() as u64;
+
+/// Whether `spec` over `input`, whose revision takes `recorded`, could
+/// complete within a history's limits if every action and check it certainly
+/// runs answered the least there is at once.
+pub(crate) fn possible(spec: &VerifierSpec, input: &Admission, recorded: Extent) -> bool {
+    recorded
+        .plus(owed(declared_bytes(spec)))
+        .plus(Plan::of(spec, input).least())
+        .fits(Extent::ORDINARY)
+}
+
+/// What an execution certainly runs when every action it starts succeeds.
+struct Plan<'a> {
+    /// The Verifier.
+    spec: &'a VerifierSpec,
+    /// What it runs over.
+    input: &'a Admission,
+    /// Whether every Agent it certainly runs is within its budget; none
+    /// counts otherwise, since which of them run is then undecided.
+    agents: bool,
+    /// Each step that certainly runs, and how many members it has.
+    steps: BTreeMap<&'a TaskId, (&'a Step, u32)>,
+}
+
+impl<'a> Plan<'a> {
+    /// The plan of `spec` over `input`. A Verifier without an order of steps
+    /// runs none.
+    fn of(spec: &'a VerifierSpec, input: &'a Admission) -> Self {
+        let mut plan = Self {
+            spec,
+            input,
+            agents: true,
+            steps: BTreeMap::new(),
+        };
+        plan.decide();
+        let budget = spec
+            .limits
+            .as_ref()
+            .and_then(|limits| limits.max_agent_invocations);
+        if budget.is_some_and(|budget| plan.invocations() > u64::from(budget)) {
+            plan.agents = false;
+            plan.steps.clear();
+            plan.decide();
+        }
+        plan
+    }
+
+    /// Decide every step once, each after those it follows.
+    fn decide(&mut self) {
+        let declared: BTreeMap<_, _> = self.spec.steps.iter().map(|it| (&it.id, it)).collect();
+        let stages = self.spec.plan().map(|plan| plan.stages).unwrap_or_default();
+        for id in stages.iter().flat_map(|stage| &stage.tasks) {
+            if let Some(&step) = declared.get(id)
+                && let Some(members) = self.members(step)
+            {
+                self.steps.insert(&step.id, (step, members));
+            }
+        }
+    }
+
+    /// How many members `step` certainly runs once everything before it
+    /// succeeded, or `None` when it might not run: it has a condition or
+    /// alternatives, follows a step that might not run, or reads something
+    /// that might not be there.
+    fn members(&self, step: &Step) -> Option<u32> {
+        let runs = step.when.is_none()
+            && matches!(step.depends_on, DependsOn::After(_))
+            && (self.agents || !matches!(step.action, Action::Agent(_)))
+            && step
+                .prerequisites()
+                .into_iter()
+                .all(|id| self.steps.contains_key(id));
+        if !runs {
+            return None;
+        }
+        let members = match &step.foreach {
+            None => 1,
+            Some(foreach) if foreach.items.is_none() => foreach.count.unwrap_or(0),
+            Some(foreach) => {
+                let members = u32::try_from(self.items(step)?.len()).ok()?;
+                if foreach.max_items.is_some_and(|most| members > most) {
+                    return None;
+                }
+                members
+            }
+        };
+        let reads = match &step.action {
+            // JSON is no evidence to extract from.
+            Action::Extract {
+                from: Some(from), ..
+            } if self.supplied(from).is_some() => return None,
+            Action::Extract { from, .. } => from.iter().collect(),
+            Action::Agent(call) => reads(call),
+            Action::Code(call) => call.inputs.values().collect(),
+            Action::Approval { .. } => Vec::new(),
+        };
+        // One member without its values keeps every member from running.
+        (self.resolving(&reads, Some(step), members) == Some(members)).then_some(members)
+    }
+
+    /// The items `step` fans out over, when the array was supplied.
+    fn items(&self, step: &Step) -> Option<Vec<&'a Value>> {
+        let reference = step.foreach.as_ref()?.items.as_ref()?;
+        items(self.supplied(reference)?, &reference.path)
+    }
+
+    /// How many of the `members` of `step`, or of the one invocation of a
+    /// whole-Verifier check, certainly have a value for all of `references`;
+    /// `None` when one that does not read the item might have none.
+    fn resolving(
+        &self,
+        references: &[&Reference],
+        step: Option<&Step>,
+        members: u32,
+    ) -> Option<u32> {
+        let (own, shared): (Vec<&Reference>, Vec<_>) = references
+            .iter()
+            .partition(|reference| reference.root == ReferenceRoot::Item);
+        if !shared.iter().all(|shared| self.resolves(shared, step)) {
+            return None;
+        }
+        if own.is_empty() {
+            return Some(members);
+        }
+        let items = self.items(step?)?;
+        let has = |item: &&&Value| own.iter().all(|own| select(item, &own.path).is_some());
+        u32::try_from(items.iter().filter(has).count()).ok()
+    }
+
+    /// The JSON input `reference` starts from, when it was supplied.
+    fn supplied(&self, reference: &Reference) -> Option<&'a Value> {
+        match self.input.inputs.get(reference.slot()?)? {
+            InputDeclaration::Json { value } => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Whether `reference`, read by every invocation of `step` or by a
+    /// whole-Verifier check, certainly has a value. One to the item depends
+    /// on the member, which [`Self::resolving`] decides.
+    fn resolves(&self, reference: &Reference, step: Option<&Step>) -> bool {
+        let whole = reference.path.is_empty();
+        let own = |id: &TaskId| step.is_some_and(|step| step.id == *id);
+        match &reference.root {
+            ReferenceRoot::Input(slot) => {
+                if let Some(value) = self.supplied(reference) {
+                    return select(value, &reference.path).is_some();
+                }
+                let declared = self.spec.inputs.get(slot);
+                let deferred = declared.is_some_and(InputSlot::is_deferred);
+                whole && (deferred || self.input.inputs.contains_key(slot))
+            }
+            ReferenceRoot::StepOutput(id) if own(id) => whole,
+            ReferenceRoot::StepOutput(id) => self.steps.get(id).is_some_and(|(step, members)| {
+                let member = match reference.path.as_slice() {
+                    [PathSegment::Index(at)] => *at < *members as usize,
+                    [PathSegment::Wildcard] => true,
+                    _ => false,
+                };
+                whole || step.foreach.is_some() && member
+            }),
+            ReferenceRoot::StepVerdict { step: id, .. } => {
+                !own(id) && self.steps.get(id).is_some_and(|(_, members)| *members > 0)
+            }
+            ReferenceRoot::StepPublications { step: id, name } => {
+                !own(id)
+                    && self
+                        .steps
+                        .get(id)
+                        .is_some_and(|(step, _)| name.is_none() || step.foreach.is_none())
+            }
+            ReferenceRoot::StepStatus(_)
+            | ReferenceRoot::RequirementId
+            | ReferenceRoot::RequirementStatement => true,
+            ReferenceRoot::ItemIndex => step.is_some_and(|step| step.foreach.is_some()),
+            ReferenceRoot::IterationIndex => step.is_some_and(|step| step.repeat.is_some()),
+            ReferenceRoot::IterationPrevious => {
+                whole && step.is_some_and(|step| step.repeat.is_some())
+            }
+            ReferenceRoot::Item | ReferenceRoot::IterationOutput => false,
+        }
+    }
+
+    /// How many of the `members` of `step` certainly run the check of
+    /// `requirement`; one that lacks a value settles without running.
+    fn checks(&self, requirement: &Requirement, step: Option<&Step>, members: u32) -> u32 {
+        let reads = match &requirement.check {
+            Check::Agent(_) if !self.agents => return 0,
+            Check::Assert { path, each, .. } => path.iter().chain(each).collect(),
+            Check::Trace(trace) => vec![&trace.on],
+            Check::Agent(check) => reads(&check.call),
+            Check::Code(check) => check.call.inputs.values().collect(),
+            Check::Drift(_) => Vec::new(),
+        };
+        self.resolving(&reads, step, members).unwrap_or(0)
+    }
+
+    /// Every check that certainly runs, with the step it belongs to and how
+    /// many times it does.
+    fn requirements(&self) -> impl Iterator<Item = (&'a Requirement, Option<&'a Step>, u32)> {
+        self.steps
+            .values()
+            .flat_map(|&(step, members)| {
+                let requirements = step.requirements.iter();
+                requirements.map(move |requirement| (requirement, Some(step), members))
+            })
+            .chain(self.spec.requirements.iter().map(|it| (it, None, 1)))
+            .map(|(requirement, step, members)| {
+                (requirement, step, self.checks(requirement, step, members))
+            })
+            .filter(|(_, _, times)| *times > 0)
+    }
+
+    /// Agent invocations that certainly run.
+    fn invocations(&self) -> u64 {
+        let steps = self.steps.values();
+        let actions = steps.filter(|(step, _)| matches!(step.action, Action::Agent(_)));
+        let checks = self.requirements();
+        let checks = checks.filter(|(it, ..)| matches!(it.check, Check::Agent(_)));
+        actions
+            .map(|(_, members)| u64::from(*members))
+            .chain(checks.map(|(_, _, times)| u64::from(times)))
+            .sum()
+    }
+
+    /// What freezing the items of every fanout that certainly runs over a
+    /// supplied array records, without frame headers. None is copied.
+    fn frozen(&self) -> Extent {
+        let frozen = self.steps.values().filter_map(|(step, _)| {
+            let items = self.items(step)?;
+            // Every item but the first follows a comma.
+            let commas = (items.len() as u64).saturating_sub(1);
+            let encoded = items.iter().filter_map(|item| Extent::encoded(item).ok());
+            let control = Extent::encoded(&Fact::Control(Cow::Owned(ControlRecord::Items {
+                step: step.id.clone(),
+                items: Vec::new(),
+            })));
+            Some(Extent {
+                bytes: PREFIX + control.unwrap_or(0) + commas + encoded.sum::<u64>(),
+                facts: 1,
+            })
+        });
+        frozen.fold(Extent::default(), Extent::plus)
+    }
+
+    /// The least all of it records and has the outcome repeat. One revision
+    /// of everything takes the fewest frame headers it can be recorded with.
+    fn least(&self) -> Extent {
+        let actions = self.steps.values().map(|&(step, members)| {
+            let answered = InvocationSettlement::Action {
+                result: Box::new(StepResult {
+                    id: step.id.clone(),
+                    status: StepStatus::Succeeded,
+                    output: Some(Value::from(0)),
+                    attempts: 1,
+                    duration_ms: 0,
+                    reason: None,
+                    provenance: None,
+                    tool_calls: Vec::new(),
+                }),
+                sources: BTreeSet::new(),
+            };
+            // An approval is also recorded when it is reached.
+            let reached = u64::from(matches!(step.action, Action::Approval { .. }));
+            let once = invocation(&step.id, Some(step), &answered);
+            let reached = Extent {
+                bytes: 0,
+                facts: reached,
+            };
+            (once.0.plus(reached), once.1, members)
+        });
+        let checks = self.requirements().map(|(requirement, step, times)| {
+            let (item, iteration) = instance(step);
+            let judged = InvocationSettlement::Requirement {
+                result: Box::new(RequirementDetails {
+                    result: RequirementResult {
+                        id: requirement.id.clone(),
+                        step: step.map(|step| step.id.clone()),
+                        item_index: item,
+                        iteration_index: iteration,
+                        statement: requirement.statement.clone(),
+                        outcome: RequirementOutcome::Passed,
+                        reason: String::new(),
+                        actual: None,
+                        citations: Vec::new(),
+                        rejected_citations: Vec::new(),
+                        data: None,
+                        detail: None,
+                    },
+                    check: requirement.check.clone(),
+                    provenance: None,
+                    tool_calls: Vec::new(),
+                }),
+            };
+            let (recorded, repeated) = invocation(&requirement.id, step, &judged);
+            (recorded, repeated, times)
+        });
+        let nothing = Extent::default();
+        let (recorded, repeated) = actions.chain(checks).fold(
+            (self.frozen(), nothing),
+            |(recorded, repeated), (one, again, times)| {
+                let times = times.into();
+                (
+                    recorded.plus(one.times(times)),
+                    repeated.plus(again.times(times)),
+                )
+            },
+        );
+        if recorded == nothing {
+            return nothing;
+        }
+        // The payload already has the one prefix `fact` adds.
+        let framed = Extent {
+            facts: recorded.facts,
+            ..Extent::fact(recorded.bytes.saturating_sub(PREFIX))
+        };
+        framed.plus(repeated)
+    }
+}
+
+/// What an Agent call reads. A fixed Artifact is attached before anything
+/// runs, so it reads nothing.
+fn reads(call: &AgentCall) -> Vec<&Reference> {
+    let mounted = call.workspace.values().filter_map(|it| it.reference());
+    call.inputs.values().chain(mounted).collect()
+}
+
+/// The first item and iteration of `step`, where it has any.
+fn instance(step: Option<&Step>) -> (Option<u32>, Option<u32>) {
+    (
+        step.and_then(|step| step.foreach.as_ref()).map(|_| 0),
+        step.and_then(|step| step.repeat.as_ref()).map(|_| 0),
+    )
+}
+
+/// What one invocation of `block` that ended with `settlement` at once
+/// records, without frame headers, and what the outcome repeats of it;
+/// nothing when it does not encode, which its own capture refuses.
+fn invocation(
+    block: &TaskId,
+    step: Option<&Step>,
+    settlement: &InvocationSettlement,
+) -> (Extent, Extent) {
+    let (item_index, iteration_index) = instance(step);
+    let began = Extent::encoded(&Fact::Began {
+        sequence: 1,
+        producer: Cow::Owned(Producer {
+            step_id: block.clone(),
+            item_index,
+            iteration_index,
+            attempt: 1,
+        }),
+    });
+    let settled = Extent::encoded(&Fact::Settled {
+        sequence: 1,
+        settlement: Cow::Borrowed(settlement),
+    })
+    .unwrap_or(0);
+    let recorded = Extent {
+        bytes: 2 * PREFIX + began.unwrap_or(0) + settled,
+        facts: 2,
+    };
+    let repeated = Extent {
+        bytes: settled,
+        facts: 0,
+    };
+    (recorded, repeated)
+}
+
+/// What `path` selects in `value`, if all of it is there; below a wildcard,
+/// the array it covers.
+fn select<'v>(value: &'v Value, path: &[PathSegment]) -> Option<&'v Value> {
+    let Some((segment, rest)) = path.split_first() else {
+        return Some(value);
+    };
+    match segment {
+        PathSegment::Field(name) => select(value.get(name)?, rest),
+        PathSegment::Index(at) => select(value.get(at)?, rest),
+        PathSegment::Wildcard => value
+            .as_array()?
+            .iter()
+            .all(|item| select(item, rest).is_some())
+            .then_some(value),
+    }
+}
+
+/// The items of the array `path` selects in `value`, if all of it is there: a
+/// wildcard makes one array of what the rest selects in every item, and what a
+/// later wildcard makes is flattened into it.
+fn items<'v>(value: &'v Value, path: &[PathSegment]) -> Option<Vec<&'v Value>> {
+    let wildcard = |path: &[PathSegment]| path.iter().position(|it| *it == PathSegment::Wildcard);
+    let Some(at) = wildcard(path) else {
+        return Some(select(value, path)?.as_array()?.iter().collect());
+    };
+    let (covered, rest) = (select(value, &path[..at])?.as_array()?, &path[at + 1..]);
+    if wildcard(rest).is_none() {
+        return covered.iter().map(|item| select(item, rest)).collect();
+    }
+    let mut flattened = Vec::new();
+    for item in covered {
+        flattened.extend(items(item, rest)?);
+    }
+    Some(flattened)
+}

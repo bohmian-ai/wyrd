@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +20,8 @@ use wyrd_spec::verification::state::{
     AcceptedPublication, ControlRecord, ExecutionIdentity, ExecutionState, InvocationRecord,
     RecordedApproval, TerminalFailure, TerminalSelection,
 };
+
+use crate::{Extent, Footprint};
 
 /// The pinned input of one execution: the only content of revision zero.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +105,11 @@ pub enum Fact<'a> {
 }
 
 impl Fact<'_> {
+    /// Whether this ends the history: nothing follows it.
+    const fn closes(&self) -> bool {
+        matches!(self, Self::Selected(_) | Self::Failed(_))
+    }
+
     /// Make this change to `state`.
     ///
     /// # Errors
@@ -150,7 +158,11 @@ impl Fact<'_> {
                 {
                     return Err("a scheduling decision is made twice");
                 }
-                state.controls.push(control.into_owned());
+                let mut control = control.into_owned();
+                if let ControlRecord::Items { items, .. } = &mut control {
+                    items.shrink_to_fit();
+                }
+                state.controls.push(control);
             }
             Self::Approval(recorded) => {
                 if state
@@ -219,12 +231,62 @@ pub struct Facts {
     /// How many facts [`Self::payload`] holds.
     count: u32,
     /// Each fact as its big-endian `u64` length and its JSON.
-    payload: Vec<u8>,
-    /// The payload's bytes.
-    memory: ByteCharge,
+    payload: Payload,
+    /// What the facts before the terminal decision take, once it is here;
+    /// nothing follows it.
+    open: Option<Extent>,
     /// Why a fact could not be encoded; the facts are then incomplete.
     failed: Option<serde_json::Error>,
 }
+
+/// Encoded facts whose every allocation is charged before it is made.
+#[derive(Debug)]
+struct Payload {
+    /// The bytes.
+    bytes: Vec<u8>,
+    /// Their allocation.
+    memory: ByteCharge,
+}
+
+impl Payload {
+    /// Have room for `more` bytes. The old and the new allocation are both
+    /// charged while the bytes move, past the ledger's limit if they must:
+    /// what a history records was admitted before the work that made it.
+    fn reserve(&mut self, more: usize) {
+        let (length, held) = (self.bytes.len(), self.bytes.capacity());
+        if held - length >= more {
+            return;
+        }
+        let wanted = (length + more).max(held * 2);
+        self.memory.grow_infallible(wanted as u64);
+        self.bytes.reserve_exact(wanted - length);
+        self.memory.shrink(held as u64);
+    }
+}
+
+impl io::Write for Payload {
+    /// Append `bytes`.
+    ///
+    /// # Errors
+    /// Never fails.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.reserve(bytes.len());
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// Nothing is buffered elsewhere.
+    ///
+    /// # Errors
+    /// Never fails.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A frozen batch: its fact count, payload, charge, and what it takes before
+/// its terminal decision, if it ends in one.
+pub(crate) type Batch = (u32, Vec<u8>, ByteCharge, Option<Extent>);
 
 impl Facts {
     /// No facts, charging later ones to `ledger`.
@@ -232,68 +294,117 @@ impl Facts {
     pub fn new(ledger: &ByteLedger) -> Self {
         Self {
             count: 0,
-            payload: Vec::new(),
-            memory: ledger.empty_charge(),
+            payload: Payload {
+                bytes: Vec::new(),
+                memory: ledger.empty_charge(),
+            },
+            open: None,
             failed: None,
         }
     }
 
-    /// Append `fact`.
+    /// Append `fact` if `allowed`, given what it would add and its size,
+    /// agrees and no terminal decision is here already. Returns whether it
+    /// was appended; nothing is allocated for one that was not.
     ///
-    /// The change it describes has already happened, so its bytes are charged
-    /// even past the ledger's limit. One that does not encode keeps every
-    /// fact captured here from becoming a candidate.
-    pub fn capture(&mut self, fact: &Fact<'_>) {
-        self.append(fact);
-    }
-
-    /// Append the encoding of `item`.
-    pub(crate) fn append(&mut self, item: &impl Serialize) {
-        let start = self.payload.len();
-        self.payload.extend_from_slice(&[0; 8]);
-        if let Err(error) = serde_json::to_writer(&mut self.payload, item) {
-            self.payload.truncate(start);
-            self.failed.get_or_insert(error);
-            return;
+    /// Its bytes are charged before they are allocated, even past the
+    /// ledger's limit. One that does not encode keeps every fact captured
+    /// here from becoming a candidate.
+    pub fn capture_if(
+        &mut self,
+        fact: &Fact<'_>,
+        allowed: impl FnOnce(Extent, Footprint) -> bool,
+    ) -> bool {
+        if self.open.is_some() {
+            return false;
         }
-        let length = (self.payload.len() - start - 8) as u64;
-        self.payload[start..start + 8].copy_from_slice(&length.to_be_bytes());
-        self.count = self.count.saturating_add(1);
-        self.memory.grow_infallible(length + 8);
+        let before = self.extent();
+        let size = match Footprint::of(fact) {
+            Ok(size) => size,
+            Err(error) => {
+                self.failed.get_or_insert(error);
+                return allowed(Extent::default(), Footprint::default());
+            }
+        };
+        let length = usize::try_from(size.encoded).unwrap_or(usize::MAX);
+        let payload = self.payload.bytes.len().saturating_add(8);
+        let after = Extent::revision(payload.saturating_add(length), self.count + 1);
+        if !allowed(after.less(before), size) {
+            return false;
+        }
+        self.append(fact, length);
+        if fact.closes() {
+            self.open = Some(before);
+        }
+        true
     }
 
-    /// The count, encoded payload and charge.
+    /// Append the encoding of `item`, `length` bytes.
+    pub(crate) fn append(&mut self, item: &impl Serialize, length: usize) {
+        self.payload.reserve(length + 8);
+        let prefix = (length as u64).to_be_bytes();
+        self.payload.bytes.extend_from_slice(&prefix);
+        if let Err(error) = serde_json::to_writer(&mut self.payload, item) {
+            self.failed.get_or_insert(error);
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// What the facts take as one revision; nothing while there are none.
+    #[must_use]
+    pub fn extent(&self) -> Extent {
+        if self.count == 0 {
+            return Extent::default();
+        }
+        Extent::revision(self.payload.bytes.len(), self.count)
+    }
+
+    /// Everything a candidate is made of.
     ///
     /// # Errors
     /// Returns the failure of the first fact that did not encode.
-    pub(crate) fn into_parts(self) -> Result<(u32, Vec<u8>, ByteCharge), serde_json::Error> {
+    pub(crate) fn into_parts(self) -> Result<Batch, serde_json::Error> {
         match self.failed {
             Some(error) => Err(error),
-            None => Ok((self.count, self.payload, self.memory)),
+            None => Ok((
+                self.count,
+                self.payload.bytes,
+                self.payload.memory,
+                self.open,
+            )),
         }
     }
 }
 
-/// The encoded items of `payload`, which must hold exactly `count`.
+/// Hand each encoded item of `payload`, which must hold exactly `count`, to
+/// `take` in order.
 ///
 /// # Errors
-/// Returns the reason when a length or the count does not match.
-fn items(payload: &[u8], count: u32) -> Result<Vec<&[u8]>, &'static str> {
-    let mut items = Vec::new();
+/// Returns the reason when a length or the count does not match, and the
+/// first one `take` returns.
+pub(crate) fn items<'a>(
+    payload: &'a [u8],
+    count: u32,
+    mut take: impl FnMut(&'a [u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let mut rest = payload;
-    while let Some((length, after)) = rest.split_first_chunk::<8>() {
+    for _ in 0..count {
+        let (length, after) = rest
+            .split_first_chunk::<8>()
+            .ok_or("the fact count does not match")?;
         let length = usize::try_from(u64::from_be_bytes(*length))
             .map_err(|_| "a fact exceeds this platform")?;
         let (item, after) = after
             .split_at_checked(length)
             .ok_or("a fact is cut short")?;
-        items.push(item);
+        take(item)?;
         rest = after;
     }
-    if !rest.is_empty() || u32::try_from(items.len()) != Ok(count) {
-        return Err("the fact count does not match");
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err("the fact count does not match".to_owned())
     }
-    Ok(items)
 }
 
 /// The pinned input revision zero's `payload` holds.
@@ -301,21 +412,33 @@ fn items(payload: &[u8], count: u32) -> Result<Vec<&[u8]>, &'static str> {
 /// # Errors
 /// Returns why it is not exactly one [`Admission`].
 pub(crate) fn admission(payload: &[u8], count: u32) -> Result<Admission, String> {
-    match items(payload, count)?[..] {
-        [input] => serde_json::from_slice(input).map_err(|error| error.to_string()),
-        _ => Err("revision zero is not one input".to_owned()),
+    let mut admission = None;
+    if count == 1 {
+        items(payload, count, |input| {
+            admission = Some(serde_json::from_slice(input).map_err(|error| error.to_string())?);
+            Ok(())
+        })?;
     }
+    admission.ok_or_else(|| "revision zero is not one input".to_owned())
 }
 
-/// Fold the `count` facts of `payload` into `state`, in order.
+/// Fold the `count` facts of `payload` into `state`, in order, and return the
+/// length of the last one.
 ///
 /// # Errors
 /// Returns why a fact does not decode or cannot follow those before it.
-pub(crate) fn fold(state: &mut ExecutionState, payload: &[u8], count: u32) -> Result<(), String> {
-    for item in items(payload, count)? {
+pub(crate) fn fold(
+    state: &mut ExecutionState,
+    payload: &[u8],
+    count: u32,
+) -> Result<usize, String> {
+    let mut last = 0;
+    items(payload, count, |item| {
+        last = item.len();
         serde_json::from_slice::<Fact<'_>>(item)
             .map_err(|error| error.to_string())?
             .apply(state)?;
-    }
-    Ok(())
+        Ok(())
+    })?;
+    Ok(last)
 }

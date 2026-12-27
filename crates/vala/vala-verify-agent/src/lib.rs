@@ -17,9 +17,9 @@ mod transform;
 
 pub use agent::{
     AGENT_PHASE_DURATION_SECONDS, AgentCardResolver, AgentExecutor, AgentResources, EvidenceMedia,
-    PromptCardResolver, block_error,
+    PromptCardResolver, block_error, session_belongs,
 };
-pub use session::{QueuedSession, SessionState};
+pub use session::{AgentSession, QueuedSession, SessionState};
 // The Skald types a host names to supply [`AgentResources`].
 pub use skald_agent::{
     Journal, JournalError, JournalEvent, SessionMemory, WyrdGatewayCall, WyrdGatewayCaller,

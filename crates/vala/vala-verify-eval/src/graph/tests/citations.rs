@@ -189,18 +189,12 @@ async fn recorded_claims(
     let ledger = Arc::new(Ledger::default());
     let hosted = engine(script, InMemoryTraceSource::new(), 2)
         .with_evidence(Arc::new(Pointers::default()))
-        .with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ExecutionState::default(),
-        );
+        .with_checkpoints(Arc::clone(&ledger), &ExecutionState::default());
     let outcome = run(&hosted, spec, inputs.clone()).await.expect("claims");
     let recovered = Arc::new(Script::default());
     let resumed = engine(&recovered, InMemoryTraceSource::new(), 2)
         .with_evidence(Arc::new(Pointers::default()))
-        .with_checkpoints(
-            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
-            &ledger.recorded(),
-        );
+        .with_checkpoints(Arc::clone(&ledger), &ledger.recorded());
     let saved = run(&resumed, spec, inputs).await.expect("saved claims");
     assert!(recovered.calls().is_empty());
     assert_eq!(saved.verdict, outcome.verdict);

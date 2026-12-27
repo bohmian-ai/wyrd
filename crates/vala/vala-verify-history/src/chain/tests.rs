@@ -10,7 +10,7 @@ use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
 
-use super::{Candidate, Chain, FRAME_BYTES, HistoryKey, Parent};
+use super::{Candidate, Chain, Extent, FRAME_BYTES, HistoryKey, Parent};
 use crate::{Admission, Fact, Facts};
 
 /// Revision zero's one fact, spelled out as it is stored.
@@ -51,7 +51,7 @@ pub(crate) fn admission() -> Admission {
 pub(crate) fn captured(ledger: &ByteLedger, facts: &[Fact<'_>]) -> Facts {
     let mut captured = Facts::new(ledger);
     for fact in facts {
-        captured.capture(fact);
+        assert!(captured.capture_if(fact, |_, _| true));
     }
     captured
 }
@@ -178,7 +178,14 @@ fn every_bound_field_changes_the_identity() {
     };
     let facts = [began(1), released(1)];
     let offer = |key, revision, parent, facts: &[Fact<'_>]| {
-        Candidate::new(key, revision, Some(parent), captured(&ledger, facts)).expect("fits")
+        Candidate::new(
+            key,
+            revision,
+            Some(parent),
+            captured(&ledger, facts),
+            Extent::default(),
+        )
+        .expect("fits")
     };
     let foreign_tenant = HistoryKey {
         tenant: DataTenantId::new_v7(),

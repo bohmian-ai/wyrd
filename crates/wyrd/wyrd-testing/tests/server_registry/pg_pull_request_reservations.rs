@@ -32,27 +32,23 @@ async fn a_late_acknowledgement_never_revives_a_cancelled_reservation() {
         .flush_bifrost()
         .await
         .expect("setup settles");
-    let review = |number| {
+    let review = |github: wyrd_client::GithubConnection, number| {
         let request = deployment.review(number);
-        let github = deployment.github(&deployment.jwt);
-        async move {
-            let github = github.await;
-            tokio::spawn(async move {
-                github
-                    .review_pull_request(&request, "late-acknowledged")
-                    .await
-                    .expect("the review is accepted")
-            })
-        }
+        tokio::spawn(async move {
+            github
+                .review_pull_request(&request, "late-acknowledged")
+                .await
+                .expect("the review is accepted")
+        })
     };
 
     let held = deployment
         .server
         .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
         .expect("Scribe stalls");
-    let closed = review(71).await;
+    let closed = review(deployment.github(&deployment.jwt).await, 71);
     held.wait_entered().await;
-    let open = review(72).await;
+    let open = review(deployment.github(&deployment.jwt).await, 72);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     while deployment.rows(72).await.len() < 2 {
         assert!(
@@ -99,7 +95,9 @@ async fn a_late_acknowledgement_never_revives_a_cancelled_reservation() {
         "exactly the open pull request's reservations run"
     );
 
-    let retried = review(71).await.await.expect("the retry joins");
+    let retried = review(deployment.github(&deployment.jwt).await, 71)
+        .await
+        .expect("the retry joins");
     assert_eq!(retried.generation, late.generation);
     assert_eq!(accepted(&retried), ids(&reserved));
     let after = deployment.rows(71).await;

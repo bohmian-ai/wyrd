@@ -11,7 +11,7 @@ use std::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use vala_verify_history::{Frame, History, Pointer};
+use vala_verify_history::{Extent, FRAME_BYTES, Frame, History, Pointer};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::ids::{CardUid, VerificationResultId};
@@ -1647,7 +1647,7 @@ fn only_a_wholly_durable_input_is_selected() {
         };
         let capacity = engine.reserve_submission().expect("capacity is free");
         engine
-            .submit_history(capacity, key, &input, "history")
+            .submit_history(capacity, key, &target.spec, &input, "history")
             .expect("the input is staged");
         let history = &engine.recording.history;
         let mut staged = history.staged.lock().expect("staged").remove(0);
@@ -1668,6 +1668,203 @@ fn only_a_wholly_durable_input_is_selected() {
         assert_eq!(engine.queue.runnable(), [(key.tenant, "history")]);
         assert_eq!(engine.queue.selected(key), staged.frames[0].header.pointer);
         assert_eq!(engine.queue.selected(key).revision, 0);
+    }
+}
+
+/// A Verifier that cannot complete over its input within what an execution
+/// records is refused before anything is staged: its input alone leaves too
+/// little, or its steps and checks certainly make more invocations than fit,
+/// down to the last fact and however their paths rejoin. The items a fanout
+/// freezes before its first member are one more fact and are stored once
+/// more, in frames of their own. A step or check that reads a field of its
+/// item counts only where every value is there. Work that might never run is
+/// not held against it.
+///
+/// # Panics
+/// Panics when impossible work is staged, possible work is refused, or a
+/// refusal keeps capacity.
+#[test]
+fn work_that_can_never_fit_is_refused() {
+    let engine = hosted(MemoryResources::new(answer_is_one()));
+    let target = engine.resources.target.clone().expect("a target");
+    let input = |answer: Value| Admission {
+        identity: ExecutionIdentity {
+            verifier: target.verifier.clone(),
+            subject: target.subject.clone(),
+            deployment_environment: None,
+            group_id: None,
+            owner_card_uid: None,
+        },
+        inputs: serde_json::from_value(json!({
+            "answer": { "kind": "json", "value": answer },
+        }))
+        .expect("the input decodes"),
+    };
+    let fanout = |count: u32, more: Value| {
+        let mut step = json!({
+            "id": "each", "foreach": { "count": count },
+            "action": { "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." } }
+        });
+        let fields = step.as_object_mut().expect("a step");
+        fields.extend(more.as_object().expect("fields").clone());
+        let spec = json!({
+            "inputs": { "answer": { "type": "json" } }, "steps": [step], "requirements": []
+        });
+        serde_json::from_value::<VerifierSpec>(spec).expect("a spec")
+    };
+    let when = json!({
+        "when": { "path": "inputs.answer", "operator": "equals", "expected": "x" }
+    });
+    let whole = |count: u32, requirements: Value| {
+        let mut spec = fanout(count, json!({}));
+        spec.requirements = serde_json::from_value(requirements).expect("requirements");
+        spec
+    };
+    let checks = json!([{
+        "id": "answered", "statement": "There is an answer.",
+        "check": { "kind": "assert", "path": "inputs.answer", "operator": "equals", "expected": "x" }
+    }]);
+    // Two steps after the first join in twenty more pairs, each after both of
+    // the last, so naming every path to the end would never finish.
+    let diamond = |count: u32| {
+        let code =
+            json!({ "kind": "code", "entrypoint": "f", "source": { "inline": "def f(): ..." } });
+        let mut steps = vec![json!({ "id": "s0", "foreach": { "count": count }, "action": code })];
+        for side in ["a", "b"] {
+            steps.push(json!({ "id": format!("{side}0"), "depends_on": ["s0"],
+                "foreach": { "count": count }, "action": code }));
+        }
+        for at in 1..=20 {
+            let after = ["a", "b"].map(|side| format!("{side}{}", at - 1));
+            for side in ["a", "b"] {
+                steps.push(json!({ "id": format!("{side}{at}"), "depends_on": after,
+                    "foreach": { "count": 0 }, "action": code }));
+            }
+        }
+        let spec = json!({
+            "inputs": { "answer": { "type": "json" } }, "steps": steps, "requirements": []
+        });
+        serde_json::from_value::<VerifierSpec>(spec).expect("a spec")
+    };
+    let over = |items: &str| {
+        let items = json!({ "items": items, "max_items": 100_000 });
+        fanout(0, json!({ "foreach": items }))
+    };
+    let (every, nested) = (over("inputs.answer"), over("inputs.answer[*][*]"));
+    let ordinary = usize::try_from(Extent::ORDINARY.bytes).expect("addressable");
+    let text = |length: usize| json!("x".repeat(length));
+    let members = |count: usize| json!(vec![0; count]);
+    // One item takes its bytes in the input and again once frozen, each in as
+    // many frames; what else is recorded beside them is less than `beside`.
+    let header = Extent::fact(0).bytes - size_of::<u64>() as u64;
+    let copy = Extent::ORDINARY.bytes / 2;
+    let headers = 2 * header * copy.div_ceil(FRAME_BYTES as u64);
+    let headers = usize::try_from(headers).expect("addressable");
+    let beside = 2 * 1024;
+    let item = |stored: usize| json!([text(stored / 2)]);
+    let titled = |with: usize, without: usize| {
+        let mut items = vec![json!({ "title": 0 }); with];
+        items.extend(vec![json!({}); without]);
+        json!(items)
+    };
+    let reads = json!({ "kind": "code", "entrypoint": "f",
+        "source": { "inline": "def f(): ..." }, "inputs": { "title": "item.title" } });
+    let items = json!({ "items": "inputs.answer", "max_items": 100_000 });
+    let read = fanout(0, json!({ "foreach": items, "action": reads }));
+    let judged = fanout(
+        0,
+        json!({ "foreach": items, "requirements": [{
+            "id": "titled", "statement": "It has a title.",
+            "check": { "kind": "assert", "path": "item.title", "operator": "equals", "expected": 0 }
+        }] }),
+    );
+    for (case, spec, answer, fits) in [
+        ("a small input", &*target.spec, text(1), true),
+        ("a filling input", &*target.spec, text(ordinary), false),
+        (
+            "a fanout that fits",
+            &fanout(24_000, json!({})),
+            text(1),
+            true,
+        ),
+        (
+            "a fanout too wide",
+            &fanout(25_000, json!({})),
+            text(1),
+            false,
+        ),
+        (
+            "exactly every fact",
+            &whole(24_999, json!([])),
+            text(1),
+            true,
+        ),
+        ("one check too many", &whole(24_999, checks), text(1), false),
+        ("items for every fact", &every, members(24_998), true),
+        ("one item too many", &every, members(24_999), false),
+        (
+            "nested items that fit",
+            &nested,
+            json!([members(24_998), []]),
+            true,
+        ),
+        (
+            "a nested item too many",
+            &nested,
+            json!([members(24_998), [0]]),
+            false,
+        ),
+        (
+            "an item stored twice",
+            &every,
+            item(ordinary - headers - beside),
+            true,
+        ),
+        (
+            "an item only its frames keep out",
+            &every,
+            item(ordinary - headers),
+            false,
+        ),
+        ("a field of every item", &read, titled(24_998, 0), true),
+        ("a field of one too many", &read, titled(24_999, 0), false),
+        ("a field one item lacks", &read, titled(24_998, 1), true),
+        ("a field no item has", &read, titled(0, 24_999), true),
+        (
+            "checks of the items with a field",
+            &judged,
+            titled(4_998, 15_002),
+            true,
+        ),
+        (
+            "one check of an item too many",
+            &judged,
+            titled(4_999, 15_001),
+            false,
+        ),
+        ("a diamond that fits", &diamond(8_333), text(1), true),
+        ("a diamond too wide", &diamond(8_334), text(1), false),
+        (
+            "one that may be skipped",
+            &fanout(25_000, when),
+            text(1),
+            true,
+        ),
+    ] {
+        let key = HistoryKey {
+            tenant: DataTenantId::new_v7(),
+            execution: ExecutionId::new_v7(),
+        };
+        let capacity = engine.reserve_submission().expect("capacity is free");
+        let submitted = engine.submit_history(capacity, key, spec, &input(answer), "history");
+        let staged = || engine.recording.history.staged.lock().expect("staged");
+        assert_eq!(submitted.is_ok(), fits, "{case}: {submitted:?}");
+        assert_eq!(staged().len(), usize::from(fits), "{case}");
+        if let Err(refusal) = submitted {
+            assert_eq!(refusal.code(), "WYRD_VERIFICATION_413_INPUT_TOO_LARGE");
+        }
+        staged().clear();
+        assert_free(&engine, 2, 2, case);
     }
 }
 

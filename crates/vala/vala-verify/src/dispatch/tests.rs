@@ -20,13 +20,15 @@ use vala_verify_agent::{
 };
 use vala_verify_eval::{
     ActionExecutor, ActionOutput, BlockCall, BlockClock, BlockError, CallInput, CallValue,
-    DriftChecks, EvidenceReader, Position, ToolCallsOwner, TraceSource, TraceUnavailable,
+    DriftChecks, EffectBound, EvidenceReader, Position, ToolCallsOwner, TraceSource,
+    TraceUnavailable,
 };
 use wyrd_runtime::resources::{ProcessResources, Workload};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::agent::{AgentSpec, BuiltinTool, McpSelection};
-use wyrd_spec::card::verifier::{Action, CodeCall, CodeSource, VerifierSpec};
+use wyrd_spec::card::verifier::{Action, Check, CodeCall, CodeSource, VerifierSpec};
+use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::trace::SpanRecord;
@@ -97,15 +99,32 @@ pub(crate) struct MemoryScope {
     claim: Option<Arc<sessions::Claim>>,
     /// Set for a scope another module's host supplies the Agents of.
     supply: Option<Supply>,
+    /// The most that scope's blocks record, by id.
+    bound: Option<Bound>,
+    /// What that scope's tools read beyond the supplied evidence.
+    consumed: Consumed,
 }
 
+/// Sources tools read and the step attempt that read each, shared with the
+/// host whose tools read them.
+pub(crate) type Consumed = Arc<Mutex<BTreeMap<SlotName, (Option<Producer>, InputDeclaration)>>>;
+
+/// The most the block of an id records, when it has a maximum.
+type Bound = Box<dyn Fn(&TaskId) -> Option<EffectBound> + Send + Sync>;
+
 impl MemoryScope {
-    /// A scope whose Agents reach what `supply` makes of its own resources.
+    /// A scope whose Agents reach what `supply` makes of its own resources,
+    /// each block recording at most its `bound`, and whose tools add what
+    /// they read to `consumed`.
     pub(crate) fn supplied(
+        consumed: Consumed,
+        bound: impl Fn(&TaskId) -> Option<EffectBound> + Send + Sync + 'static,
         supply: impl Fn(AgentResources) -> AgentResources + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             supply: Some(Box::new(supply)),
+            bound: Some(Box::new(bound)),
+            consumed,
             ..Self::default()
         })
     }
@@ -137,8 +156,22 @@ impl TraceSource for MemoryScope {
     }
 }
 
-/// Evidence holding nothing citable or renderable.
-struct NoEvidence;
+/// Evidence holding nothing citable or renderable but what tools read.
+#[derive(Default)]
+struct NoEvidence(Consumed);
+
+impl NoEvidence {
+    /// The sources whose reader is `by`.
+    ///
+    /// # Panics
+    /// Panics when the record is poisoned.
+    fn read(&self, by: impl Fn(Option<&Producer>) -> bool) -> BTreeMap<SlotName, InputDeclaration> {
+        let sources = self.0.lock().expect("sources");
+        let read = sources.iter().filter(|(_, (at, _))| by(at.as_ref()));
+        read.map(|(slot, (_, source))| (slot.clone(), source.clone()))
+            .collect()
+    }
+}
 
 #[async_trait]
 impl EvidenceReader for NoEvidence {
@@ -148,6 +181,22 @@ impl EvidenceReader for NoEvidence {
     /// Never fails.
     async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
         Ok(vec![None; citations.len()])
+    }
+
+    /// What tools read.
+    ///
+    /// # Panics
+    /// Panics when the record is poisoned.
+    fn consumed(&self) -> BTreeMap<SlotName, InputDeclaration> {
+        self.read(|_| true)
+    }
+
+    /// What tools read for `producer`, or for a check, which is not named.
+    ///
+    /// # Panics
+    /// Panics when the record is poisoned.
+    fn consumed_by(&self, producer: &Producer) -> BTreeMap<SlotName, InputDeclaration> {
+        self.read(|at| at.is_none_or(|at| at == producer))
     }
 }
 
@@ -264,9 +313,19 @@ impl WyrdGatewayCaller for MemoryAgent {
 impl ExecutionScope for MemoryScope {
     type PullRequest = &'static str;
 
+    /// What the scope was given for the block.
+    fn action_bound(&self, call: &BlockCall<'_, Action>) -> Option<EffectBound> {
+        self.bound.as_ref()?(call.id)
+    }
+
+    /// As [`Self::action_bound`].
+    fn check_bound(&self, call: &BlockCall<'_, Check>) -> Option<EffectBound> {
+        self.bound.as_ref()?(call.id)
+    }
+
     /// [`NoEvidence`].
     fn evidence(&self) -> Arc<dyn EvidenceReader> {
-        Arc::new(NoEvidence)
+        Arc::new(NoEvidence(Arc::clone(&self.consumed)))
     }
 
     /// The scope's schemas.
@@ -285,7 +344,7 @@ impl ExecutionScope for MemoryScope {
         let resources = AgentResources {
             agents: Arc::clone(&agent) as Arc<dyn AgentCardResolver>,
             prompts: Arc::clone(&agent) as Arc<dyn PromptCardResolver>,
-            evidence: Arc::new(NoEvidence),
+            evidence: Arc::new(NoEvidence::default()),
             toolset: Arc::clone(&agent) as Arc<dyn AgentToolset>,
             gateway: Arc::clone(&agent) as Arc<dyn WyrdGatewayCaller>,
             routes: BTreeMap::new(),
@@ -528,15 +587,12 @@ async fn run(scope: &Arc<MemoryScope>, spec: Arc<VerifierSpec>, claim: &str) -> 
         BlockClock::default(),
         false,
     );
-    let graph = match &scope.claim {
-        Some(claim) => claim.restore(graph),
-        None => graph,
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let judged = match &scope.claim {
+        Some(claim) => claim.restore(graph).run(spec, evidence, deadline).await,
+        None => graph.run(spec, evidence, deadline).await,
     };
-    graph
-        .run(spec, evidence, Instant::now() + Duration::from_secs(30))
-        .await
-        .expect("the graph judges")
-        .value
+    judged.expect("the graph judges").value
 }
 
 /// Run the action `block` over `from` directly on `scope`'s dispatcher.

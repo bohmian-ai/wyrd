@@ -26,6 +26,8 @@ use super::tasks::Prepared;
 use super::{Instance, VerificationGraph};
 use crate::assertion::{Compared, capture_actual, evaluate_item_mode, evaluate_single};
 use crate::block::{BlockCall, CallInput, CallValue, CheckOutput, Position};
+use crate::calls::ToolCallsOwner;
+use crate::checkpoints::{Checkpoints, Growth};
 use crate::citation::classify_citations;
 use crate::drift::DriftChecks;
 use crate::error::{BlockError, EngineError, ExecError};
@@ -52,6 +54,14 @@ pub(super) type TraceReads = Arc<
         >,
     >,
 >;
+
+/// Where a check owned by `step`, or by the Verifier, sits.
+const fn position(step: Option<&TaskId>) -> Position<'_> {
+    match step {
+        Some(step) => Position::StepCheck { step },
+        None => Position::VerifierCheck,
+    }
+}
 
 /// The judgment of every requirement of step `index` whose invocation
 /// `done` produced no output: each takes the strongest of that gap and its
@@ -254,7 +264,7 @@ pub(super) fn decide(
     }
 }
 
-impl VerificationGraph {
+impl<C: Checkpoints> VerificationGraph<C> {
     /// Prepare one requirement at `key` for the owner's `instance`, with the
     /// `scored` judgment of a drift check. A step's requirement has none,
     /// since validation refuses steps beside drift checks.
@@ -263,11 +273,12 @@ impl VerificationGraph {
     /// and every explicit binding gap; the strongest cause wins, so a failed
     /// binding is never hidden behind an intentionally skipped owner. A
     /// requirement with a gap takes the gap's outcome without calling its
-    /// check. Otherwise the prepared check first waits for capacity, the run's
-    /// bound then the engine's, and only once admitted spends an Agent
-    /// invocation and records its attempt, so a check waiting for capacity
-    /// spends nothing; an Agent check finding the run's budget spent is
-    /// inconclusive without a call.
+    /// check. Otherwise the prepared check first waits for room to record what
+    /// it may produce, then for capacity, the run's bound then the engine's,
+    /// and only once admitted spends an Agent invocation and records its
+    /// attempt, so a check waiting for either spends nothing and one waiting
+    /// for room holds no permit; an Agent check finding the run's budget spent
+    /// is inconclusive without a call.
     ///
     /// The prepared check fails with [`EngineError::Busy`] when it is refused
     /// process capacity, [`EngineError::DefinitionUnavailable`] when its
@@ -305,27 +316,72 @@ impl VerificationGraph {
         let spec = Arc::clone(spec);
         Prepared::Run(Box::pin(async move {
             let requirement = requirement_at(&spec, key);
-            let _permits = engine.admit().await;
+            let attempt = engine.recorded(&requirement.id, instance) + 1;
+            let producer = producer(&requirement.id, instance, attempt);
+            let step = key.0.map(|index| &spec.steps[index].id);
+            let mut tool_calls = engine.resumed_tool_calls(&requirement.id, instance);
+            let native = !matches!(requirement.check, Check::Agent(_) | Check::Code(_));
+            engine
+                .keep(&mut tool_calls, |tool_calls| {
+                    if native {
+                        return Growth::Attempt(&producer);
+                    }
+                    Growth::Effect {
+                        producer: &producer,
+                        settlement: InvocationSettlement::Requirement {
+                            result: Box::new(
+                                Judged::inconclusive(String::new()).report(&spec, key, instance),
+                            ),
+                        },
+                        bound: engine.checks.bound(&BlockCall {
+                            id: &requirement.id,
+                            position: position(step),
+                            block: &requirement.check,
+                            inputs: inputs.inputs.clone(),
+                            workspace: inputs.workspace.clone(),
+                            deadline,
+                            attempt,
+                            item_index: instance.0,
+                            iteration_index: instance.1,
+                            tool_calls: tool_calls.handle(),
+                        }),
+                    }
+                })
+                .await?;
+            let permits = engine.admit().await;
             if matches!(requirement.check, Check::Agent(_)) && !engine.spend() {
                 return Ok(
                     Judged::inconclusive(BUDGET_SPENT.to_owned()).report(&spec, key, instance)
                 );
             }
-            let attempt = engine.recorded(&requirement.id, instance) + 1;
-            let producer = producer(&requirement.id, instance, attempt);
             engine.begin(&producer)?;
-            let step = key.0.map(|index| &spec.steps[index].id);
+            if native {
+                tool_calls.release();
+            }
             let capture = spec.context_capture.unwrap_or(ContextCapture::Full);
             let judged = engine
-                .judge(requirement, step, inputs, capture, deadline, &producer)
+                .judge(
+                    requirement,
+                    step,
+                    inputs,
+                    capture,
+                    deadline,
+                    (&producer, &tool_calls),
+                )
                 .await?;
             let result = judged.report(&spec, key, instance);
+            drop(permits);
             // Only a checkpointed run records the settlement, so only it
             // copies the judged actual value into one.
             if engine.checkpoints.is_some() {
                 let settled = InvocationSettlement::Requirement {
                     result: Box::new(result.clone()),
                 };
+                // What the engine judged itself is known exactly, and only now.
+                if native {
+                    let growth = |_: &_| Growth::Settlement(&producer, &settled);
+                    engine.keep(&mut tool_calls, growth).await?;
+                }
                 engine.commit(&producer, settled.into())?;
             }
             Ok(result)
@@ -345,8 +401,8 @@ impl VerificationGraph {
     /// not judge (an uncomparable value, an unreadable trace, a failed or
     /// refused executor) records `outcome="error"`. Host work an Agent or
     /// code check started settles before its outcome is classified or its
-    /// records read. An Agent or code check resumes its invocation's tool
-    /// allowance, and a refused attempt is forgotten with what it spent.
+    /// records read. An Agent or code check resumes its invocation's
+    /// `tool_calls` allowance, and a refused attempt is forgotten with what it spent.
     ///
     /// # Errors
     /// Returns [`EngineError::Busy`] when an Agent or code check is refused
@@ -369,7 +425,7 @@ impl VerificationGraph {
         bindings: Bindings,
         capture: ContextCapture,
         deadline: Instant,
-        producer: &Producer,
+        (producer, tool_calls): (&Producer, &ToolCallsOwner<C::Room>),
     ) -> Result<Judged, EngineError> {
         let sources = bindings.sources();
         let Bindings {
@@ -413,15 +469,10 @@ impl VerificationGraph {
                 }
             }
             Check::Agent(_) | Check::Code(_) => {
-                let tool_calls = self.resumed_tool_calls(
-                    &producer.step_id,
-                    (producer.item_index, producer.iteration_index),
-                );
-                self.record_spend(&tool_calls, producer);
+                self.record_spend(tool_calls, producer);
                 let call = BlockCall {
                     id: &requirement.id,
-                    position: step
-                        .map_or(Position::VerifierCheck, |step| Position::StepCheck { step }),
+                    position: position(step),
                     block: &requirement.check,
                     inputs,
                     workspace,
@@ -453,6 +504,7 @@ impl VerificationGraph {
                     Err(error) => Err(error),
                 };
                 tool_calls.settle().await;
+                self.consumed(Some(producer))?;
                 let (judged, ok) = match result {
                     Ok((output, rejected))
                         if required

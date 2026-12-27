@@ -16,6 +16,7 @@ use wyrd_spec::verification::execution::InputDeclaration;
 use super::VerificationGraph;
 use super::scope::{Missing, Scope, Settled};
 use crate::block::{CallInput, CallValue, CheckOutput, Retained};
+use crate::checkpoints::Checkpoints;
 use crate::error::{BlockError, EngineError};
 use crate::operators::evaluate_condition;
 
@@ -394,7 +395,7 @@ pub fn conform(
     Ok(())
 }
 
-impl VerificationGraph {
+impl<C: Checkpoints> VerificationGraph<C> {
     /// Select every fixed Artifact attachment's files through the evidence
     /// reader and pin each file as one undeclared evidence slot, so it is
     /// admitted, counted, and citable like any original input.

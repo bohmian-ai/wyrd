@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use vala_verify::{Decision, PublishCall, StateError, StateRow};
 use vala_verify_agent::{AgentExecutor, EvidenceMedia};
 use vala_verify_eval::{
-    ActionExecutor, BlockClock, BlockError, CallInput, CallValue, CheckExecutor, Checkpoints,
+    ActionExecutor, BlockClock, BlockError, CallInput, CallValue, CheckExecutor, Checkpoints as _,
     DriftChecks, EngineError, InMemoryTraceSource, VerificationGraph,
 };
 use wyrd_runtime::Permission;
@@ -1970,7 +1970,7 @@ fn agent_engine(
     model: &Arc<dyn Provider>,
     sandbox: &Arc<Sandbox>,
     recorded: Vec<InvocationRecord>,
-) -> VerificationGraph {
+) -> VerificationGraph<HostedRunState> {
     let limits = saturable();
     let evidence = Arc::new(
         TenantEvidence::new(
@@ -2010,7 +2010,7 @@ fn agent_engine(
         std::num::NonZeroUsize::MIN,
     )
     .with_checkpoints(
-        Arc::clone(run) as Arc<dyn Checkpoints>,
+        Arc::clone(run),
         &ExecutionState {
             invocations: recorded,
             ..ExecutionState::default()
@@ -3770,7 +3770,7 @@ async fn concurrent_settlements_release_their_hosted_dependent() {
                 },
             )
             .with_checkpoints(
-                Arc::clone(state) as Arc<dyn Checkpoints>,
+                Arc::clone(state),
                 &ExecutionState {
                     invocations: recorded,
                     ..ExecutionState::default()

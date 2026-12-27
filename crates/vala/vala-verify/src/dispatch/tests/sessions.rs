@@ -15,7 +15,7 @@ use vala_verify_agent::{
     AgentResources, AgentTool, AgentToolset, ProviderError, ProviderResponse, ToolError,
     ToolLimits, ToolRegistry, ToolSession, WyrdGatewayCall, WyrdGatewayCaller,
 };
-use vala_verify_eval::{BlockError, CallInput, Checkpoints, VerificationGraph};
+use vala_verify_eval::{BlockError, CallInput, VerificationGraph};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::agent::{BuiltinTool, McpSelection};
 use wyrd_spec::verification::TaskId;
@@ -87,9 +87,14 @@ impl Claim {
     }
 
     /// `graph` resuming from the claim's live state and recording into it.
-    pub(super) fn restore(&self, graph: VerificationGraph) -> VerificationGraph {
-        let store = Arc::clone(&self.run) as Arc<dyn Checkpoints>;
-        self.run.restore(graph, store)
+    ///
+    /// # Panics
+    /// Never: its recording limits no memory.
+    pub(super) fn restore(
+        &self,
+        graph: VerificationGraph,
+    ) -> VerificationGraph<RunState<MemoryRecording>> {
+        self.run.restore(graph).expect("no memory is limited")
     }
 }
 

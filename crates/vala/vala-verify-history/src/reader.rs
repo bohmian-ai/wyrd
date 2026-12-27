@@ -6,13 +6,16 @@
 //! caller reaches after its read completed, folds a chain into a state;
 //! dropping the reader discards a partial read and returns its memory.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_spec::verification::state::ExecutionState;
 
 use crate::chain::{FRAME_BYTES, frame_count};
-use crate::{Admission, Chain, Frame, HISTORY_FORMAT, Header, HistoryKey, Pointer, fact};
+use crate::{
+    Admission, Chain, Extent, Footprint, Frame, HISTORY_FORMAT, Header, HistoryKey, Pointer, fact,
+};
 
 /// Why a selected history cannot be used. None of them permits an older
 /// revision or fresh state in its place.
@@ -54,14 +57,17 @@ pub struct History {
     pub admission: Admission,
     /// The state its facts make.
     pub state: ExecutionState,
-    /// The bytes of the facts the state was decoded from, charged while the
-    /// state is held.
+    /// The most [`Self::admission`] and [`Self::state`] occupy, charged while
+    /// they are held.
     pub memory: ByteCharge,
 }
 
-/// What a retained part costs beside its bytes: its entry here and, once
-/// verified, its revision's.
-const ENTRY: u64 = (size_of::<(u32, Vec<u8>)>() + size_of::<Verified>()) as u64;
+/// What a part costs beside its bytes until its revision is joined: at most
+/// one leaf of the map that holds it, which has eleven entries and its links.
+const PART: u64 = 12 * size_of::<(u32, Vec<u8>)>() as u64;
+
+/// Why a history past its limits is corrupt.
+const TOO_LARGE: &str = "its chain exceeds a history's limits";
 
 /// One selected revision, verified.
 struct Verified {
@@ -92,8 +98,8 @@ struct ChainReader {
     verified: Vec<Verified>,
     /// Every byte this chain retains, its directory included.
     memory: ByteCharge,
-    /// The part of [`Self::memory`] that only the reader's own maps need.
-    directory: u64,
+    /// What the retained parts take of the history's allowance.
+    extent: Extent,
 }
 
 impl ChainReader {
@@ -108,17 +114,37 @@ impl ChainReader {
     }
 
     /// Take `frame` when it belongs to the selected chain and drop it when it
-    /// does not.
+    /// does not. Its buffer is charged as long as it is here.
     ///
     /// # Errors
     /// Returns why the chain cannot be used.
     fn push(&mut self, frame: Frame<'_>) -> Result<(), HistoryError> {
+        let allocated = match &frame.bytes {
+            Cow::Borrowed(bytes) => bytes.len(),
+            Cow::Owned(bytes) => bytes.capacity(),
+        } as u64;
+        self.memory.try_grow(allocated)?;
+        let (header, frames) = (frame.header, frame.frames);
+        if !self.retain(frame)? {
+            self.memory.shrink(allocated);
+        } else if u32::try_from(self.assembly.parts.len()) == Ok(frames) {
+            self.verify(header)?;
+        }
+        Ok(())
+    }
+
+    /// Hold `frame` as a part of the revision being read and return whether
+    /// it was: a copy, a sibling and anything older are not.
+    ///
+    /// # Errors
+    /// Returns why the chain cannot be used.
+    fn retain(&mut self, frame: Frame<'_>) -> Result<bool, HistoryError> {
         let pointer = frame.header.pointer;
         if let Some(held) = self.verified(pointer) {
-            return repeated(held, &frame);
+            return repeated(held, &frame).map(|()| false);
         }
         if self.wanted != Some(pointer) {
-            return Ok(());
+            return Ok(false);
         }
         let revision = pointer.revision;
         if frame.header.format != HISTORY_FORMAT {
@@ -145,20 +171,23 @@ impl ChainReader {
         }
         if let Some(held) = self.assembly.parts.get(&frame.ordinal) {
             return if held[..] == frame.bytes[..] {
-                Ok(())
+                Ok(false)
             } else {
                 Err(corrupt(revision, "two copies of a frame differ"))
             };
         }
-        self.memory.try_grow(frame.bytes.len() as u64 + ENTRY)?;
-        self.directory += ENTRY;
+        self.extent = self.extent.plus(Extent::frame(length));
+        if self.assembly.parts.is_empty() {
+            self.extent.facts += u64::from(frame.header.facts);
+        }
+        if !self.extent.fits(Extent::LIMIT) {
+            return Err(corrupt(revision, TOO_LARGE));
+        }
+        self.memory.try_grow(PART)?;
         self.assembly
             .parts
             .insert(frame.ordinal, frame.bytes.into_owned());
-        if u32::try_from(self.assembly.parts.len()) == Ok(frame.frames) {
-            self.verify(frame.header)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Join the complete parts of `header`'s revision, check them against its
@@ -170,6 +199,7 @@ impl ChainReader {
     fn verify(&mut self, header: Header) -> Result<(), HistoryError> {
         let revision = header.pointer.revision;
         let mut parts = std::mem::take(&mut self.assembly.parts);
+        let directory = parts.len() as u64 * PART;
         self.assembly.shape = None;
         let payload = if parts.len() == 1 {
             parts.pop_first().map(|(_, only)| only).unwrap_or_default()
@@ -179,10 +209,11 @@ impl ChainReader {
             let mut joined = Vec::with_capacity(length);
             while let Some((_, part)) = parts.pop_first() {
                 joined.extend_from_slice(&part);
-                self.memory.shrink(part.len() as u64);
+                self.memory.shrink(part.capacity() as u64);
             }
             joined
         };
+        self.memory.shrink(directory);
         if header.digest(&payload) != header.pointer.digest {
             return Err(corrupt(revision, "its content has another digest"));
         }
@@ -209,19 +240,37 @@ impl ChainReader {
             }
             _ => return Err(corrupt(revision, "only revision zero is an input")),
         };
-        self.verified.push(Verified { header, payload });
+        self.hold(Verified { header, payload })
+    }
+
+    /// Keep `revision`, growing the directory of them under its charge: the
+    /// old and the new allocation exist together while it moves.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::Pressure`] when a larger directory does not
+    /// fit.
+    fn hold(&mut self, revision: Verified) -> Result<(), HistoryError> {
+        let held = self.verified.capacity();
+        if self.verified.len() == held {
+            self.memory.try_grow(directory(held.max(2) * 2))?;
+            self.verified.reserve_exact(held.max(2) * 2 - held);
+            self.memory.shrink(directory(held));
+        }
+        self.verified.push(revision);
         Ok(())
     }
 
     /// Fold the complete chain forward once.
     ///
-    /// Each payload is released as it is decoded; its charge stays for the
-    /// state that replaces it.
+    /// What every fact occupies decoded is charged before the first is, and
+    /// the largest twice, for the buffers it is decoded through. Only the
+    /// former stays charged, for the state that holds it.
     ///
     /// # Errors
     /// Returns [`HistoryError::Missing`] when the input was not reached,
     /// [`HistoryError::Pressure`] when decoding does not fit, and
-    /// [`HistoryError::Corrupt`] when a verified fact cannot be folded.
+    /// [`HistoryError::Corrupt`] when a verified fact cannot be folded or
+    /// anything but the terminal decision is past [`Extent::ORDINARY`].
     fn finish(mut self) -> Result<History, HistoryError> {
         if let Some(wanted) = self.wanted {
             return Err(HistoryError::Missing {
@@ -235,28 +284,61 @@ impl ChainReader {
             revision: header.pointer.revision,
             reason,
         };
-        let largest = self.verified.iter().map(|held| held.payload.len()).max();
-        let decoding = largest.unwrap_or(0).max(root.payload.len()) as u64;
-        self.memory.try_grow(decoding)?;
+        let (mut decoded, mut largest) = (0, 0);
+        for held in self.verified.iter().chain([&root]) {
+            fact::items(&held.payload, held.header.facts, |item| {
+                let item = Footprint::decoded(item);
+                decoded += item;
+                largest = largest.max(item);
+                Ok(())
+            })
+            .map_err(|reason| refused(&held.header, reason))?;
+        }
+        self.memory.try_grow(decoded + largest)?;
         let admission = fact::admission(&root.payload, root.header.facts)
             .map_err(|reason| refused(&root.header, reason))?;
+        drop(root.payload);
         let mut state = admission.state();
+        let mut ordinary = self.extent;
         while let Some(Verified { header, payload }) = self.verified.pop() {
-            fact::fold(&mut state, &payload, header.facts)
+            let last = fact::fold(&mut state, &payload, header.facts)
                 .map_err(|reason| refused(&header, reason))?;
+            if state.terminal.is_some() || state.failure.is_some() {
+                if !self.verified.is_empty() {
+                    return Err(corrupt(selected.revision, "it follows a terminal decision"));
+                }
+                ordinary = ordinary
+                    .less(Extent::revision(payload.len(), header.facts))
+                    .plus(match header.facts - 1 {
+                        0 => Extent::default(),
+                        facts => Extent::revision(payload.len() - 8 - last, facts),
+                    });
+            }
         }
-        self.memory.shrink(decoding + self.directory);
+        if !ordinary.fits(Extent::ORDINARY) {
+            return Err(corrupt(selected.revision, TOO_LARGE));
+        }
+        let identity = Footprint::of(&state.identity).map_or(0, |identity| identity.decoded);
+        self.memory
+            .shrink(self.memory.bytes().saturating_sub(decoded + identity));
         Ok(History {
             chain: Chain {
                 key: self.key,
                 input: root.header.pointer.digest,
                 selected,
+                extent: self.extent,
+                closed: state.terminal.is_some() || state.failure.is_some(),
             },
             admission,
             state,
             memory: self.memory,
         })
     }
+}
+
+/// The bytes a directory of `capacity` verified revisions is allocated.
+const fn directory(capacity: usize) -> u64 {
+    (capacity * size_of::<Verified>()) as u64
 }
 
 /// Check that `frame` repeats what the verified `held` was read from.
@@ -317,7 +399,7 @@ impl HistoryReader {
                     },
                     verified: Vec::new(),
                     memory: ledger.empty_charge(),
-                    directory: 0,
+                    extent: Extent::default(),
                 };
                 (key, Ok(chain))
             })

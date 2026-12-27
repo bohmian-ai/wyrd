@@ -409,8 +409,8 @@ fn engine(
 ///
 /// # Panics
 /// Panics when `inputs` is not an object or a key is not a valid slot name.
-async fn run(
-    engine: &VerificationGraph,
+async fn run<C: Checkpoints + Clone>(
+    engine: &VerificationGraph<C>,
     spec: &Arc<VerifierSpec>,
     inputs: Value,
 ) -> Result<Retained<ExecutedOutcome>, EngineError> {
@@ -507,23 +507,24 @@ fn verdict(outcome: VerificationVerdict, citations: Value) -> CheckOutput {
     }
 }
 
-/// An in-memory invocation record keyed by task and attempt.
-#[derive(Default)]
+/// An in-memory invocation record keyed by task and attempt, which every
+/// clone shares.
+#[derive(Clone, Default)]
 struct Ledger {
     /// Whether every new attempt's record is refused.
     refuses: bool,
     /// Every recorded attempt and its settlement, once it has one.
-    attempts: Mutex<BTreeMap<Producer, Option<InvocationSettlement>>>,
+    attempts: Arc<Mutex<BTreeMap<Producer, Option<InvocationSettlement>>>>,
     /// Every forgotten refused attempt and the tool requests it recorded.
-    released: Mutex<Vec<(Producer, u32)>>,
+    released: Arc<Mutex<Vec<(Producer, u32)>>>,
     /// The latest tool spend each unsettled attempt reported.
-    spends: Mutex<BTreeMap<Producer, u32>>,
+    spends: Arc<Mutex<BTreeMap<Producer, u32>>>,
     /// Every recorded scheduling decision, in order.
-    controls: Mutex<Vec<ControlRecord>>,
+    controls: Arc<Mutex<Vec<ControlRecord>>>,
     /// Every reached approval occurrence, in order.
-    reached: Mutex<Vec<ApprovalOccurrence>>,
+    reached: Arc<Mutex<Vec<ApprovalOccurrence>>>,
     /// Every input-wait snapshot reported, in order.
-    waits: Mutex<Vec<Vec<InputWait>>>,
+    waits: Arc<Mutex<Vec<Vec<InputWait>>>>,
 }
 
 impl Ledger {
@@ -588,6 +589,18 @@ impl Ledger {
 }
 
 impl Checkpoints for Ledger {
+    const LIMITED: bool = false;
+
+    type Room = ();
+
+    /// Have room for everything.
+    ///
+    /// # Errors
+    /// Never returns an error.
+    fn admit(&self, _growth: Growth<'_>) -> impl Future<Output = Result<(), EngineError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Record the attempt unsettled.
     ///
     /// # Errors

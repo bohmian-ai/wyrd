@@ -24,7 +24,7 @@ use skald_spec::{
 };
 use skald_tool::{AgentTool, ToolError, ToolRegistry};
 use tokio::time::Instant;
-use vala_verify_agent::{AgentExecutor, AgentToolset, ToolLimits, ToolSession};
+use vala_verify_agent::{AgentExecutor, AgentSession, AgentToolset, ToolLimits, ToolSession};
 use vala_verify_eval::{BlockError, CallInput, CallValue};
 use wyrd_spec::card::agent::{
     AgentRunConfigSpec, AgentSpec, BuiltinTool, ContextOverflow, ExecutionRoute,
@@ -88,6 +88,9 @@ impl CapturingSession {
             .unwrap_or_default()
     }
 }
+
+/// It records any number of turns.
+impl AgentSession for CapturingSession {}
 
 #[async_trait]
 impl skald_agent::SessionMemory for CapturingSession {
@@ -854,10 +857,7 @@ async fn hosted_agent_executor_persists_and_recovers_session_checkpoint() {
     .with_toolset(Arc::new(LargeReadToolset {
         payload: "evidence-token ".repeat(1_200),
     }))
-    .with_session(
-        Arc::clone(&session) as Arc<dyn skald_agent::SessionMemory>,
-        "exec-42",
-    );
+    .with_session(Arc::clone(&session) as Arc<dyn AgentSession>, "exec-42");
 
     let call = AgentCall {
         agent: InlineableRef::Inline(Box::new(AgentSpec {
@@ -922,10 +922,7 @@ async fn hosted_agent_executor_persists_and_recovers_session_checkpoint() {
     .with_toolset(Arc::new(LargeReadToolset {
         payload: "unused".to_owned(),
     }))
-    .with_session(
-        Arc::clone(&session) as Arc<dyn skald_agent::SessionMemory>,
-        "exec-42",
-    );
+    .with_session(Arc::clone(&session) as Arc<dyn AgentSession>, "exec-42");
 
     let out2 = step(&executor2, &call, inputs)
         .await

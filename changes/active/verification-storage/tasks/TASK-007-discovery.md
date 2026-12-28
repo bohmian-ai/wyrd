@@ -256,26 +256,29 @@ Each new test failed under a temporary production fault, since reverted:
 
 Limits:
 
-- Elapsed times stay in a restricted profile, and the hidden and absent
-  comparison leaves them out. A caller can time a statement anyway.
+- Elapsed times and the query class stay in a restricted profile. The hidden
+  and absent comparison leaves out only the times. The class is the path that
+  ran, which every query terminal already names; the planner picks it from the
+  whole statement's cost, so it is not a promise that hidden data had no effect.
+- A profile recorded by an earlier build keeps its operators until it expires,
+  after seven days by default.
 
-**`SPEC_REVISION_REQUIRED` — what a restricted reader is told of a plan.** The
-F3 repair is implemented and tested, but it is not settled until a maintainer
-decides this. The authorities disagree:
+The maintainer kept `85f55c996` and settled the diagnostic rule, now recorded in
+[Bifrost's design](../../../../architecture/bifrost-design.md) beside execution
+profiles. The repair was audited against it and no production code changed:
 
-- `architecture/wyrd-security-posture.md` makes inaccessible objects
-  indistinguishable from unknown ones, and lets no source widen that. F3
-  applies it to plans and profiles.
-- `architecture/bifrost-design.md` (Bifrost public surface) says EXPLAIN returns
-  the physical plan, ANALYZE the executed plan with operator metrics, and a
-  profile every executed operator. It names no exception.
-
-| Option | Consequence |
+| Surface | How the rule holds |
 |---|---|
-| Record the exception in `bifrost-design.md`: a reader some managed rows or kinds are hidden from gets one node in place of the operators (recommended) | the code stands as it is |
-| Keep the text | F3's repair is reverted, and a scoped reader can tell a hidden execution from an absent one |
+| `EXPLAIN` | the logical plan is the statement and the reader's own filters; the physical row is `RestrictedExec` |
+| `EXPLAIN ANALYZE` | one `RestrictedExec` with the final authorized row count, on both execution paths |
+| Returned and retained profiles | one document serves both; `a_hidden_execution_explains_like_an_absent_one` compares each, reopened too |
+| Distributed execution | every way a root enters a profile takes the same withheld snapshot: no stage, edge, metric or missing-metrics gap |
+| Other managed sources | Oracle filters rows by authorization only in `bifrost.verification.*` and `bifrost.github.pull_request_reviews`; `VerificationRowScope` covers both. Gateway payloads refuse the whole query instead |
 
-No architecture document was edited. F2, F4, F5 and F6 do not depend on this.
+Distributed profiles had no test of their own, so
+`a_withheld_profile_says_nothing_of_the_root_that_ran` was added:
+`mise run dev:test -- bifrost-oracle 'test(profile::document::)'`, 5 passed.
+Real distributed execution stays with 008.
 
 #### Serving-only uses left for 008
 

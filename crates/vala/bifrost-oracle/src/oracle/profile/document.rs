@@ -742,6 +742,43 @@ mod tests {
         assert!(document.stages.is_empty());
     }
 
+    /// A reader some rows are hidden from is told the same of any root, on the
+    /// leader or distributed, with its stage metrics or without: the document
+    /// that is returned and the one that is retained hold one `RestrictedExec`
+    /// and no operator, stage, edge, estimate or metric.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a withheld document says anything of the root that ran.
+    #[tokio::test]
+    async fn a_withheld_profile_says_nothing_of_the_root_that_ran() {
+        let root = executed_filters().await;
+        let folds: [fn(&QueryProfile, &dyn ExecutionPlan); 3] = [
+            QueryProfile::fold_root,
+            QueryProfile::fold_distributed_root,
+            QueryProfile::snapshot_unfolded,
+        ];
+        for fold in folds {
+            let profile = QueryProfile::requested(Some(RequestId::now_v7()));
+            profile.withhold_operators(true);
+            fold(&profile, root.as_ref());
+            let document = profile
+                .finish(QueryTerminalOutcome::Success, QueryClass::Analytical)
+                .expect("document");
+            let [node] = document.nodes.as_slice() else {
+                panic!("one node: {document:?}");
+            };
+            assert_eq!(node.operator, "RestrictedExec");
+            assert!(node.expressions.is_empty() && node.metrics.is_empty());
+            assert!(document.stages.is_empty() && document.edges.is_empty());
+            assert!(document.coverage.gaps.is_empty(), "{document:?}");
+            assert_eq!(
+                document.coverage.metrics,
+                QueryProfileCompleteness::Unavailable
+            );
+        }
+    }
+
     /// An unrequested profile keeps no snapshot and has no document.
     #[tokio::test]
     async fn unrequested_profile_has_no_document() {

@@ -227,8 +227,9 @@ other test files followed, and those two were run again on the commit.
 - **F2.** `AuthorizationBoundary` holds the tenant, operation, tables with the
   grants that contribute to them, authorization revision, ceilings and managed
   parent scope. The permission digest is its hash. A live fragment carries the
-  boundary itself. Before it opens a source, the peer recomputes the digest and
-  checks that the boundary covers each assigned table. An analytical stage
+  boundary itself. Before it opens a source, the peer recomputed the digest and
+  checked, by name only, that the boundary covers the assigned table; round 3
+  below replaces that check. An analytical stage
   compares the digest with its pinned one as before. Peers do not refuse a
   boundary because a later unrelated revision exists; the leader rechecks
   current rights as it streams. The peer protocol version moves to 6.
@@ -279,6 +280,52 @@ Distributed profiles had no test of their own, so
 `a_withheld_profile_says_nothing_of_the_root_that_ran` was added:
 `mise run dev:test -- bifrost-oracle 'test(profile::document::)'`, 5 passed.
 Real distributed execution stays with 008.
+
+### Repair of review round 3
+
+Tested tree: `a30da4c80`. It repairs F2 and F6 of [review.md](../review.md).
+Earlier rounds' results stand for everything else and were not run again.
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- bifrost-oracle 'test(boundary::) + test(dispatcher::) + test(preparation_cancel)'` | 20 passed |
+| `mise run dev:test -- wyrd-server-bifrost 'test(peer_authority::)'` | 4 passed |
+| `cargo nextest run --locked -p wyrd-testing --test oracle -P journey --test-threads 1 --run-ignored=all -E 'test(=peer_network::security::leaf_predicates_round_trip_and_execute)'` through `mise exec` and `with-test-postgres.sh` | 1 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run check:tenant-isolation`, `mise run check:deps`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+
+- **F2.** A matching digest only shows that a boundary was not changed after it
+  was taken. The peer now also judges each part, before it decodes the plan or
+  resolves a provider:
+
+  | Part | Admitted only when |
+  |---|---|
+  | Operation | it is the Bifrost query read |
+  | Ceilings | the digest is present and well formed |
+  | Table identity | it is the one identity the peer's own catalog has for that table |
+  | Published `executions` and `execution_history` | every identity is one of the tenant's grants for that table's rows; the lifecycle read beside a history alone is held under that history's grants |
+  | The same tables as stored | the authority is SYSTEM's, which has no revision |
+  | Managed rows | they are stated when a managed table is read, and absent otherwise |
+
+  The identity comes from the catalog's registration cache, which the peer's
+  schema lookup already needs, so a read costs no further statement.
+  `Scribe::catalog()` therefore no longer depends on the `bench` feature.
+  The network fixture now sends a complete boundary. Its refusals take the
+  digest anew, so only the part under test is wrong.
+- **F6.** `run_observed_leader_attempt` has its `# Errors` section.
+
+Each check was seen to fail its tests under a temporary production fault, since
+reverted:
+
+| Fault | Failure |
+|---|---|
+| The operation is not checked | the unit test admits a boundary with no operation |
+| The ceilings are not checked | the unit test admits a boundary with no ceilings |
+| Managed rows are not checked | the unit test admits missing rows; over the network an ordinary table with managed rows opens a stream |
+| Only the table's name is checked | the unit tests admit another identity; over the network a fragment for another table identity opens a stream |
+
+The network journey covers an ordinary table and `approvals`. Published
+executions are covered by the unit test alone, from the leader's boundary to
+the peer's decision. Real distributed execution of them stays with 008.
 
 #### Serving-only uses left for 008
 
@@ -427,6 +474,8 @@ Keep cross-surface integration in 008.
    | `SELECT * FROM bifrost.verification.execution_history`, with no predicate at all, returns an output reader its one output and a full reader every kind; naming another kind returns none, and the summary is refused with `WYRD_VALA_403_QUERY_FORBIDDEN` alone or joined | the same journey |
    | The permission digest differs by parent scope, revision, ceilings, kinds, tenant and tables, one at a time | `every_part_of_the_boundary_moves_the_digest` |
    | A peer admits a table only under the boundary its digest stands for | `a_peer_admits_only_the_boundary_its_digest_stands_for`, and `leaf_predicates_round_trip_and_execute` over the peer network |
+   | A peer refuses an incomplete boundary, or one for another table identity, under its own digest | `a_peer_refuses_an_incomplete_boundary_under_its_own_digest`, and the same network journey |
+   | A peer reads published executions only under their grants | `a_peer_reads_executions_only_under_their_grants` |
    | A hidden execution explains and profiles like an absent one | `a_hidden_execution_explains_like_an_absent_one` |
    | Gate refuses writes to both names before Scribe, wildcard administrators and SYSTEM included | `public_result_table_writes_are_refused_for_every_principal` |
    | A summary reader is refused the history, alone or joined | `open_in_query_reads_what_verify_shows` |

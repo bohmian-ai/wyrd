@@ -595,7 +595,6 @@ impl Scribe {
     }
 
     /// Borrows the Bifrost Iceberg catalog owned by this Scribe runtime.
-    #[cfg(feature = "bench")]
     #[must_use]
     pub fn catalog(&self) -> &Arc<BifrostCatalog> {
         &self.catalog

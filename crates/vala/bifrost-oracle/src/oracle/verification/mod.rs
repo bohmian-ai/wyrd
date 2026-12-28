@@ -15,7 +15,7 @@ mod rows;
 mod sources;
 
 pub use rows::{FrameRows, LifecycleRows};
-pub(super) use sources::{PrivateTables, PublishedProvider, is_private};
+pub(super) use sources::{PrivateTables, PublishedProvider, is_private, private_tables};
 
 /// The kinds of `execution_history` rows a reader is granted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize)]
@@ -108,9 +108,18 @@ impl ExecutionAccess {
         .map(|(_, grant)| grant)
     }
 
-    /// The table identities of `tenant` the statement relies on.
-    pub(super) fn identities(self, tenant: DataTenantId) -> impl Iterator<Item = uuid::Uuid> {
-        self.grants().map(move |grant| grant.table_uid(tenant))
+    /// The table identities of `tenant` the statement reads `private` under:
+    /// the grants of that table's own rows. A statement naming only the history
+    /// also reads the lifecycle beside it, under its grants of the history.
+    pub(super) fn identities(
+        self,
+        tenant: DataTenantId,
+        private: &TableRef,
+    ) -> impl Iterator<Item = uuid::Uuid> {
+        let table = private.fqn();
+        self.grants()
+            .filter(move |grant| !self.summary || grant.fqn() == table)
+            .map(move |grant| grant.table_uid(tenant))
     }
 }
 

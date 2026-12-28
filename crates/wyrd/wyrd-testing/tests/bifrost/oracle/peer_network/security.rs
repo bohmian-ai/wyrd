@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::catalog::{TableRef, TableUid};
 use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::oracle::assignment_schema_fingerprint;
-use bifrost_oracle::oracle::boundary::{AuthorizationBoundary, AuthorizedSource};
+use bifrost_oracle::oracle::boundary::{AuthorizationBoundary, AuthorizedSource, ManagedRows};
 use bifrost_oracle::oracle::codec::{
     OraclePhysicalExtensionCodec, RemoteSourcePlaceholderExec, physical_plan_fingerprint,
 };
@@ -13,11 +13,14 @@ use bifrost_oracle::oracle::dispatcher::PEER_PROTOCOL_VERSION;
 use bifrost_oracle::oracle::peer::{
     PeerTicketClaims, ReservationBinding, assignment_authority_digest_for, reservation_body_digest,
 };
+use bifrost_oracle::tables::{ApprovalsTable, DomainTable as _};
 use datafusion::common::DFSchema;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::prelude::SessionContext;
 use datafusion_proto::bytes::physical_plan_to_bytes_with_extension_codec;
+use sha2::Digest as _;
+use wyrd_runtime::Permission;
 use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::{
     ClusterRole, ExecuteFragmentRequest, FollowerScanAssignment, NodeId, OracleRoleFence,
@@ -516,7 +519,7 @@ async fn leaf_predicates_round_trip_and_execute() {
 /// Exact ids prove both leaves decoded to the predicate the leader planned. A
 /// one-byte literal change under the leader's signed fragment digest, an
 /// incompatible protocol version, an authorization boundary that is missing,
-/// altered or does not cover the table, and a dial without a client
+/// altered, incomplete or does not cover the table, and a dial without a client
 /// certificate each leave the Scribe's fragment-execution counter where it was.
 ///
 /// # Errors
@@ -575,10 +578,11 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
 
     // attrs.kind IN ('a', 'c') AND doc.n = 2 selects ids 1 and 3 alone.
     let columns = ["id", "attrs", "doc"];
+    let table_ref = TableRef::new(BifrostNamespace::Bifrost, table);
     let fragment = ScribeFragment::over(
         &cluster,
         &plane,
-        table,
+        &table_ref,
         &columns,
         Some("attrs['kind'] IN ('a', 'c') AND (doc ->> 'n')::bigint = 2"),
     )
@@ -625,7 +629,7 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
     let altered = ScribeFragment::over(
         &cluster,
         &plane,
-        table,
+        &table_ref,
         &columns,
         Some("attrs['kind'] IN ('b', 'c') AND (doc ->> 'n')::bigint = 2"),
     )
@@ -649,33 +653,64 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
             "a fragment whose authorization changed under its digest",
             fragment.request_with(tenant, |claims| {
                 if let Some(boundary) = &mut claims.authorization {
-                    boundary.revision = Some(1);
+                    boundary.revision = Some(2);
                 }
             })?,
         ),
         (
             "a fragment over a table its authorization does not cover",
             fragment.request_with(tenant, |claims| {
-                if let Some(boundary) = &mut claims.authorization {
-                    boundary.sources.clear();
-                    if let Ok(digest) = boundary.digest() {
-                        digest.as_str().clone_into(&mut claims.permission_digest);
-                    }
-                }
+                reauthorize(claims, |boundary| boundary.sources.clear());
+            })?,
+        ),
+        (
+            "a fragment authorized for no operation",
+            fragment.request_with(tenant, |claims| {
+                reauthorize(claims, |boundary| boundary.operation.clear());
+            })?,
+        ),
+        (
+            "a fragment authorized for another operation",
+            fragment.request_with(tenant, |claims| {
+                reauthorize(claims, |boundary| {
+                    boundary.operation = boundary.operation.replace("read", "write");
+                });
+            })?,
+        ),
+        (
+            "a fragment stating no ceilings",
+            fragment.request_with(tenant, |claims| {
+                reauthorize(claims, |boundary| boundary.ceilings.clear());
+            })?,
+        ),
+        (
+            "a fragment whose ceilings are no digest",
+            fragment.request_with(tenant, |claims| {
+                reauthorize(claims, |boundary| boundary.ceilings.truncate(20));
+            })?,
+        ),
+        (
+            "a fragment authorized for another table of this name",
+            fragment.request_with(tenant, |claims| {
+                reauthorize(claims, |boundary| {
+                    boundary.sources[0].identity = vec![1; 16];
+                });
+            })?,
+        ),
+        (
+            "an ordinary table with a managed row scope",
+            fragment.request_with(tenant, |claims| {
+                reauthorize(claims, |boundary| {
+                    boundary.rows = Some(ManagedRows {
+                        published: false,
+                        parents: json_digest("\"TenantWide\""),
+                    });
+                });
             })?,
         ),
     ];
-    for (description, request) in refusals {
-        let before = cluster.scribe_fragments(SCRIBE_POD)?;
-        match client.execute_fragment(request).await {
-            Err(status) if status.code() == tonic::Code::PermissionDenied => {}
-            Err(status) => return Err(format!("{description} failed with {status}").into()),
-            Ok(_) => return Err(format!("{description} opened a row stream").into()),
-        }
-        if cluster.scribe_fragments(SCRIBE_POD)? != before {
-            return Err(format!("{description} executed on the Scribe").into());
-        }
-    }
+    refuse_each(&cluster, &mut client, refusals).await?;
+    a_managed_table_needs_its_row_scope(&cluster, &plane, &mut client).await?;
 
     // No client certificate: the peer plane must never read the body.
     let before = (
@@ -705,6 +740,118 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
     Ok(())
 }
 
+/// The digest an authorization boundary holds of a part whose JSON is `json`.
+fn json_digest(json: &str) -> String {
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(json)))
+}
+
+/// Changes the authorization `claims` carry and takes its digest anew, as a
+/// leader that built another boundary would.
+fn reauthorize(claims: &mut PeerTicketClaims, change: fn(&mut AuthorizationBoundary)) {
+    if let Some(boundary) = &mut claims.authorization {
+        change(boundary);
+        if let Ok(digest) = boundary.digest() {
+            digest.as_str().clone_into(&mut claims.permission_digest);
+        }
+    }
+}
+
+/// Sends each request to the Scribe and requires it to refuse it unexecuted.
+///
+/// # Errors
+///
+/// Returns a message naming the first request that is not refused as
+/// unauthorized, or that executes.
+async fn refuse_each(
+    cluster: &PeerCluster,
+    client: &mut OraclePeerServiceClient<tonic::transport::Channel>,
+    requests: impl IntoIterator<Item = (&str, proto::ExecuteFragmentRequest)>,
+) -> Result<(), PeerJourneyError> {
+    for (description, request) in requests {
+        let before = cluster.scribe_fragments(SCRIBE_POD)?;
+        match client.execute_fragment(request).await {
+            Err(status) if status.code() == tonic::Code::PermissionDenied => {}
+            Err(status) => return Err(format!("{description} failed with {status}").into()),
+            Ok(_) => return Err(format!("{description} opened a row stream").into()),
+        }
+        if cluster.scribe_fragments(SCRIBE_POD)? != before {
+            return Err(format!("{description} executed on the Scribe").into());
+        }
+    }
+    Ok(())
+}
+
+/// A live managed table opens for a boundary that says which of its rows the
+/// reader sees, and for no other, although the digest is taken anew.
+///
+/// # Errors
+///
+/// Returns a message when the complete fragment is refused or yields nothing,
+/// or another one is not refused.
+async fn a_managed_table_needs_its_row_scope(
+    cluster: &PeerCluster,
+    plane: &ReservationPlane,
+    client: &mut OraclePeerServiceClient<tonic::transport::Channel>,
+) -> Result<(), PeerJourneyError> {
+    use arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray, new_null_array};
+    use arrow::datatypes::{DataType, Schema};
+
+    let table = TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME);
+    let schema = Arc::new(Schema::new(ApprovalsTable::arrow_fields()));
+    let column = |field: &Arc<arrow::datatypes::Field>| -> ArrayRef {
+        match field.data_type() {
+            _ if field.is_nullable() => new_null_array(field.data_type(), 1),
+            DataType::Timestamp(..) => Arc::new(
+                TimestampMicrosecondArray::from(vec![chrono::Utc::now().timestamp_micros()])
+                    .with_timezone("+00:00"),
+            ),
+            _ => Arc::new(StringArray::from(vec!["one"])),
+        }
+    };
+    let columns = schema.fields().iter().map(column).collect();
+    let row = arrow::record_batch::RecordBatch::try_new(Arc::clone(&schema), columns)?;
+    cluster
+        .ingest_live_into(SCRIBE_POD, table.clone(), &row)
+        .await?;
+    let fragment = ScribeFragment::over(cluster, plane, &table, &["approval_id"], None).await?;
+    let tenant = cluster.tenant().as_uuid();
+    refuse_each(
+        cluster,
+        client,
+        [
+            (
+                "a managed table with no row scope",
+                fragment.request_with(tenant, |claims| {
+                    reauthorize(claims, |boundary| boundary.rows = None);
+                })?,
+            ),
+            (
+                "a managed table with the row scope of an ordinary one",
+                fragment.request_with(tenant, |claims| {
+                    reauthorize(claims, |boundary| {
+                        boundary.rows = Some(ManagedRows {
+                            published: false,
+                            parents: json_digest("\"NotApplicable\""),
+                        });
+                    });
+                })?,
+            ),
+        ],
+    )
+    .await?;
+    let before = cluster.scribe_fragments(SCRIBE_POD)?;
+    let mut stream = client
+        .execute_fragment(fragment.request(tenant)?)
+        .await
+        .map_err(|status| format!("a scoped managed fragment was refused with {status}"))?
+        .into_inner();
+    while stream.message().await?.is_some() {}
+    if cluster.scribe_fragments(SCRIBE_POD)? != before + 1 {
+        return Err("the scoped managed fragment did not execute".into());
+    }
+    Ok(())
+}
+
 /// One live Scribe fragment built exactly as an Oracle leader builds it.
 struct ScribeFragment {
     /// The fragment's single hot-provider assignment, owned by the real tenant.
@@ -719,6 +866,8 @@ struct ScribeFragment {
     target: OracleRoleFence,
     /// Query the Scribe retained the fragment's capture for.
     query_id: uuid::Uuid,
+    /// Identity the catalog registers the table under.
+    table_uid: TableUid,
 }
 
 impl ScribeFragment {
@@ -736,7 +885,8 @@ impl ScribeFragment {
     ) -> Result<Self, PeerJourneyError> {
         cluster.register_table(SCRIBE_POD, table).await?;
         cluster.ingest_live_rows(SCRIBE_POD, table, 0, 8, 2).await?;
-        Self::over(cluster, plane, table, &["id"], None).await
+        let table = TableRef::new(BifrostNamespace::Bifrost, table);
+        Self::over(cluster, plane, &table, &["id"], None).await
     }
 
     /// Builds the fragment for the one live partition of an already written
@@ -756,7 +906,7 @@ impl ScribeFragment {
     async fn over(
         cluster: &PeerCluster,
         plane: &ReservationPlane,
-        table: &str,
+        table: &TableRef,
         columns: &[&str],
         predicate: Option<&str>,
     ) -> Result<Self, PeerJourneyError> {
@@ -768,12 +918,14 @@ impl ScribeFragment {
             .bifrost_ingest()
             .ok_or("the Scribe pod composes no Scribe")?;
         let tenant = cluster.tenant();
-        let table_ref = TableRef::new(BifrostNamespace::Bifrost, table);
+        let namespace = table.namespace.as_str();
+        let namespace = namespace.strip_prefix("bifrost.").ok_or("no namespace")?;
         let binding = TenantTableBinding {
             tenant_id: tenant,
-            namespace: "bifrost".to_owned(),
-            table: table.to_owned(),
+            namespace: namespace.to_owned(),
+            table: table.name.clone(),
         };
+        let table_uid = catalog.table_uid(table, tenant).await?;
         let query_id = uuid::Uuid::new_v4();
         let capture = scribe
             .tail_service()
@@ -791,7 +943,7 @@ impl ScribeFragment {
             .next()
             .ok_or("the Scribe reports no live partition")?;
         let (partition, stream) = (listed.time_partition, listed.stream);
-        let schema = catalog.assignment_schema(&table_ref, tenant).await?;
+        let schema = catalog.assignment_schema(table, tenant).await?;
         let schema_fingerprint = assignment_schema_fingerprint(&schema);
         let indices = columns
             .iter()
@@ -799,7 +951,8 @@ impl ScribeFragment {
             .collect::<Result<Vec<_>, _>>()?;
         let projected = Arc::new(schema.project(&indices)?);
         let scan_id = format!(
-            "oracle:bifrost.{table}:scribe:{}:{}:live",
+            "oracle:{namespace}.{}:scribe:{}:{}:live",
+            table.name,
             stream.node_id.as_uuid(),
             stream.writer_epoch
         );
@@ -846,6 +999,7 @@ impl ScribeFragment {
                 fencing_token: stream.writer_epoch,
             },
             query_id,
+            table_uid,
         })
     }
 
@@ -877,16 +1031,23 @@ impl ScribeFragment {
     ) -> Result<proto::ExecuteFragmentRequest, PeerJourneyError> {
         let assignments = vec![self.assignment.clone()];
         let deadline = (chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp_millis();
+        let managed = self.assignment.binding.namespace == "verification";
         let authorization = AuthorizationBoundary {
             tenant_id: context_tenant.as_bytes().to_vec(),
+            operation: serde_json::to_string(&Permission::bifrost_query_read())?,
             sources: vec![AuthorizedSource {
                 table: format!(
                     "bifrost.{}.{}",
                     self.assignment.binding.namespace, self.assignment.binding.table
                 ),
-                identity: vec![1; 16],
+                identity: self.table_uid.as_bytes().to_vec(),
             }],
-            ..AuthorizationBoundary::default()
+            revision: Some(1),
+            rows: managed.then(|| ManagedRows {
+                published: false,
+                parents: json_digest("\"TenantWide\""),
+            }),
+            ceilings: json_digest("[]"),
         };
         let mut claims = PeerTicketClaims {
             protocol_version: PEER_PROTOCOL_VERSION,

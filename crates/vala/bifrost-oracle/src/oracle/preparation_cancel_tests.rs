@@ -706,6 +706,11 @@ impl R3CancelTestHarness {
     /// returned handle that still upgrades names an owner something else
     /// retained past the attempt.
     ///
+    /// # Errors
+    ///
+    /// The first element is the `DataFusion` error the plan failed with, its
+    /// cancellation included.
+    ///
     /// # Panics
     ///
     /// Panics if admission or audit binding fails.

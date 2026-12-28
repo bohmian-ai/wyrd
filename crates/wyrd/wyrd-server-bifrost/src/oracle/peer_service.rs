@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
+use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::oracle::dispatcher::{
     AttemptEncoder, DispatchError, EligibleSourceLossCause, LiveFrame, NativeOutputTally,
     OraclePeerTransport, PEER_PROTOCOL_VERSION, WorkerAttemptStream,
@@ -336,18 +337,57 @@ impl ScribeFragmentExecutor {
         Self { scribe }
     }
 
+    /// Requires the leader's authorization boundary to cover the one table
+    /// `claims` binds every assignment to, under the identity this Scribe's own
+    /// catalog registers it as.
+    ///
+    /// The registration comes from the node's cache, or from the one lookup the
+    /// follower's schema resolution would otherwise make.
+    ///
+    /// # Errors
+    /// Returns [`DispatchError::Terminal`] when the table does not resolve, or
+    /// the boundary is missing, incomplete or does not cover it.
+    async fn authorize_table(
+        &self,
+        claims: &PeerTicketClaims,
+        tenant: wyrd_spec::DataTenantId,
+    ) -> Result<(), DispatchError> {
+        let refused = || {
+            tracing::error!("Scribe peer authorization boundary validation failed");
+            DispatchError::Terminal
+        };
+        let boundary = claims.authorization.as_ref().ok_or_else(refused)?;
+        let table =
+            TableRef::parse_fqn(&format!("bifrost.{}", claims.binding)).ok_or_else(refused)?;
+        let table_uid = self
+            .scribe
+            .catalog()
+            .table_uid(&table, tenant)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "Scribe peer table identity could not be resolved");
+                DispatchError::Terminal
+            })?;
+        if boundary.admits(&claims.permission_digest, tenant, &table, &table_uid) {
+            Ok(())
+        } else {
+            Err(refused())
+        }
+    }
+
     /// Executes one Scribe-targeted physical fragment under Scribe's own fence and resources.
     ///
     /// Checks the target fence, verifies the typed peer context, validates
-    /// its claims and assignment-authority digest against the request, then
+    /// its claims and assignment-authority digest against the request and its
+    /// authorization boundary against this Scribe's catalog, then
     /// charges a follower lease and returns the result schema with a stream
     /// of the result batches, closed by one [`LiveFrame::Complete`] carrying
     /// the authenticated plan fingerprint, the delivered row and native byte
     /// totals, and the follower's scan evidence.
     ///
     /// # Errors
-    /// Returns [`DispatchError::Terminal`] for a fence, context, claims, or
-    /// preflight mismatch, and the follower's start classification otherwise.
+    /// Returns [`DispatchError::Terminal`] for a fence, context, claims,
+    /// authorization, or preflight mismatch, and the follower's start classification otherwise.
     pub async fn execute(
         &self,
         request: ExecuteFragmentRequest,
@@ -437,9 +477,6 @@ impl ScribeFragmentExecutor {
                         assignment.binding.namespace, assignment.binding.table
                     ) != claims.binding
                     || assignment.scribe_provider_cut.is_none()
-                    || !claims.authorization.as_ref().is_some_and(|boundary| {
-                        boundary.admits(&claims.permission_digest, tenant_id, &assignment.binding)
-                    })
             })
         {
             tracing::error!("Scribe peer physical claims validation failed");
@@ -460,6 +497,7 @@ impl ScribeFragmentExecutor {
             .first()
             .map(|assignment| assignment.binding.clone())
             .ok_or(DispatchError::Terminal)?;
+        self.authorize_table(&claims, tenant_id).await?;
         let authenticated = AuthenticatedFollowerContext {
             tenant_id,
             table_binding: &binding,

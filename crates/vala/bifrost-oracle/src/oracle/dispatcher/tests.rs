@@ -243,6 +243,7 @@ fn peer_deadlines_keep_acceptance_and_execution_distinct() {
         leader_fence: 1,
         tenant_id: uuid::Uuid::now_v7(),
         query_class: QueryClass::Interactive,
+        authorization: Arc::default(),
         permission_digest: "permission".to_owned(),
         cancellation: CancellationToken::new(),
         deadline: Instant::now() + std::time::Duration::from_secs(30),

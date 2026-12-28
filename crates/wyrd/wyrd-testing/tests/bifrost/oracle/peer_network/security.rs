@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::oracle::assignment_schema_fingerprint;
+use bifrost_oracle::oracle::boundary::{AuthorizationBoundary, AuthorizedSource};
 use bifrost_oracle::oracle::codec::{
     OraclePhysicalExtensionCodec, RemoteSourcePlaceholderExec, physical_plan_fingerprint,
 };
@@ -514,8 +515,9 @@ async fn leaf_predicates_round_trip_and_execute() {
 /// `DataFusion`'s own `FilterPushdown`, and filters its live rows with it.
 /// Exact ids prove both leaves decoded to the predicate the leader planned. A
 /// one-byte literal change under the leader's signed fragment digest, an
-/// incompatible protocol version, and a dial without a client certificate
-/// each leave the Scribe's fragment-execution counter where it was.
+/// incompatible protocol version, an authorization boundary that is missing,
+/// altered or does not cover the table, and a dial without a client
+/// certificate each leave the Scribe's fragment-execution counter where it was.
 ///
 /// # Errors
 ///
@@ -637,6 +639,29 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
             "a fragment from an incompatible protocol version",
             fragment.request_with(tenant, |claims| {
                 claims.protocol_version = claims.protocol_version.wrapping_add(1);
+            })?,
+        ),
+        (
+            "a fragment naming no authorization",
+            fragment.request_with(tenant, |claims| claims.authorization = None)?,
+        ),
+        (
+            "a fragment whose authorization changed under its digest",
+            fragment.request_with(tenant, |claims| {
+                if let Some(boundary) = &mut claims.authorization {
+                    boundary.revision = Some(1);
+                }
+            })?,
+        ),
+        (
+            "a fragment over a table its authorization does not cover",
+            fragment.request_with(tenant, |claims| {
+                if let Some(boundary) = &mut claims.authorization {
+                    boundary.sources.clear();
+                    if let Ok(digest) = boundary.digest() {
+                        digest.as_str().clone_into(&mut claims.permission_digest);
+                    }
+                }
             })?,
         ),
     ];
@@ -852,6 +877,17 @@ impl ScribeFragment {
     ) -> Result<proto::ExecuteFragmentRequest, PeerJourneyError> {
         let assignments = vec![self.assignment.clone()];
         let deadline = (chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp_millis();
+        let authorization = AuthorizationBoundary {
+            tenant_id: context_tenant.as_bytes().to_vec(),
+            sources: vec![AuthorizedSource {
+                table: format!(
+                    "bifrost.{}.{}",
+                    self.assignment.binding.namespace, self.assignment.binding.table
+                ),
+                identity: vec![1; 16],
+            }],
+            ..AuthorizationBoundary::default()
+        };
         let mut claims = PeerTicketClaims {
             protocol_version: PEER_PROTOCOL_VERSION,
             audience: self.target.node_id.as_uuid().as_bytes().to_vec(),
@@ -869,7 +905,8 @@ impl ScribeFragment {
             fragment_digest: self.fingerprint.clone(),
             manifest_digest: self.fingerprint.clone(),
             projection_digest: self.fingerprint.clone(),
-            permission_digest: "journey-permissions".to_owned(),
+            permission_digest: authorization.digest()?.as_str().to_owned(),
+            authorization: Some(authorization),
             assignment_authority_digest: assignment_authority_digest_for(&assignments)
                 .map_err(|error| format!("assignment-authority digest: {error:?}"))?,
         };

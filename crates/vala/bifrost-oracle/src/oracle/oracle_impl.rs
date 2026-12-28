@@ -648,7 +648,6 @@ impl Oracle {
     /// Returns [`BifrostError::QueryExecutionFailed`] when a digest input is
     /// outside the bounded audit digest contract.
     fn candidate_attempt_context(
-        _context: &AuthorizedQueryContext,
         attempt_id: QueryId,
         planned: &PlannedSqlCut,
     ) -> Result<analytical::AnalyticalAttemptContext, BifrostError> {
@@ -773,7 +772,7 @@ impl Oracle {
         query_telemetry.get_or_insert_with(|| OracleTelemetry::start_query(query_class));
         let attempt = (query_class == QueryClass::Analytical)
             .then(|| {
-                Self::candidate_attempt_context(context, participant_cut.attempt_id(), &planned)
+                Self::candidate_attempt_context(participant_cut.attempt_id(), &planned)
             })
             .transpose()?;
         Ok(ClassifiedAttempt {
@@ -805,7 +804,7 @@ impl Oracle {
             audit.context,
             audit.query_class,
             audit.admitted,
-            audit.permission_digest,
+            (audit.authorization, audit.permission_digest),
             audit.deadline,
         );
         audit_and_bind_with(
@@ -878,6 +877,7 @@ impl Oracle {
                 context,
                 request,
                 cuts: &planned.cuts,
+                authorization: &planned.authorization,
                 permission_digest: &planned.permission_digest,
                 query_class,
                 oracle_count: participant_cut.oracles().len(),
@@ -971,7 +971,10 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         query_class: QueryClass,
         admitted: &AdmittedQueryGuard,
-        permission_digest: &QueryAuditDigest,
+        (authorization, permission_digest): (
+            &Arc<boundary::AuthorizationBoundary>,
+            &QueryAuditDigest,
+        ),
         deadline: Instant,
     ) -> Option<live::LiveDispatch> {
         let dispatcher = self.fragment_dispatcher.as_ref()?;
@@ -983,6 +986,7 @@ impl Oracle {
                 leader_fence: admitted.leader.fencing_token,
                 tenant_id: context.data_tenant_id.as_uuid(),
                 query_class,
+                authorization: Arc::clone(authorization),
                 permission_digest: permission_digest.as_str().to_owned(),
                 cancellation: admitted.cancellation.clone(),
                 deadline: tokio::time::Instant::from_std(deadline),
@@ -1572,7 +1576,7 @@ impl Oracle {
         Ok(Some(RetainedPhysicalPlan {
             config,
             root,
-            analyze: false,
+            answer: RootAnswer::Rows,
             live_listing_lost,
         }))
     }
@@ -1826,6 +1830,17 @@ impl Oracle {
         Ok(fused::fuse_vortex_plans(root))
     }
 
+    /// Builds the one physical root the pinned attempt executes, from a cached
+    /// template when one serves it, else by planning the statement.
+    ///
+    /// Returns `None` when a captured Scribe proved a pinned cut stale, so the
+    /// caller pins again. A root answers with what the request may be shown:
+    /// its rows, its operators, or for a restricted reader its row count.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stable planning, authorization, live-discovery or
+    /// [`BifrostError::QueryTimeout`] error.
     async fn build_physical_root(
         &self,
         context: &AuthorizedQueryContext,
@@ -1918,10 +1933,13 @@ impl Oracle {
         Ok(Some(RetainedPhysicalPlan {
             config: planning.copied_config(),
             root: match explanation {
-                Some(Explanation::Plan) => Explanation::plan_root(&logical, root.as_ref()),
+                Some(Explanation::Plan) => Explanation::plan_root(
+                    &logical,
+                    (!planned.restricted).then_some(root.as_ref()),
+                ),
                 _ => root,
             },
-            analyze: explanation == Some(Explanation::Analyze),
+            answer: RootAnswer::to(explanation, planned.restricted),
             live_listing_lost: live.listing_lost,
         }))
     }

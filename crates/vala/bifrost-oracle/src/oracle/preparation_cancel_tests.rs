@@ -741,7 +741,7 @@ impl R3CancelTestHarness {
         let retained = super::RetainedPhysicalPlan {
             config,
             root: plan,
-            analyze: false,
+            answer: super::RootAnswer::Rows,
             live_listing_lost: false,
         };
         let request = wyrd_spec::vala::api::BifrostQueryRequest {
@@ -764,6 +764,7 @@ impl R3CancelTestHarness {
                 context: &context,
                 request: &request,
                 cuts: std::slice::from_ref(self.fixture_cut.as_ref()),
+                authorization: &Arc::default(),
                 permission_digest: &perm_digest,
                 query_class: wyrd_spec::vala::api::QueryClass::Interactive,
                 oracle_count: 1,
@@ -1235,6 +1236,7 @@ fn populated_live_dispatch(
             leader_fence: admitted.leader.fencing_token,
             tenant_id,
             query_class: wyrd_spec::vala::api::QueryClass::Interactive,
+            authorization: Arc::default(),
             permission_digest: perm_digest.as_str().to_owned(),
             cancellation: admitted.cancellation.clone(),
             deadline: tokio::time::Instant::from_std(deadline),

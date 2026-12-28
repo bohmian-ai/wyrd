@@ -1,6 +1,5 @@
 use super::participant_cut::tests::lease;
 use super::*;
-use wyrd_runtime::{BifrostPermissionScope, BifrostTableScope};
 
 /// Every batch of a laned query stream is produced on a lane as the
 /// query's work, and the stream keeps the query's operation live.
@@ -272,7 +271,7 @@ async fn run_lane_dispatch_case(
         lanes,
         operation,
         &plan,
-        analyze,
+        RootAnswer::to(analyze.then_some(Explanation::Analyze), false),
         Arc::new(TaskContext::default()),
         move |mut b| {
             let schema = b.schema();
@@ -798,7 +797,7 @@ impl R3AnalyticalHarness {
                 retained: RetainedPhysicalPlan {
                     config,
                     root,
-                    analyze,
+                    answer: RootAnswer::to(analyze.then_some(Explanation::Analyze), false),
                     live_listing_lost: false,
                 },
                 query_class,

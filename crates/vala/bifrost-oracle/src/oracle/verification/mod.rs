@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use vala_sql::queries::olap_catalog::ExecutionGrant;
-use wyrd_runtime::{Permission, PermissionScope};
+use wyrd_runtime::Permission;
 use wyrd_spec::DataTenantId;
 
 use super::{AuthorizedQueryContext, BifrostError, Oracle};
@@ -18,7 +18,7 @@ pub use rows::{FrameRows, LifecycleRows};
 pub(super) use sources::{PrivateTables, PublishedProvider, is_private};
 
 /// The kinds of `execution_history` rows a reader is granted.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize)]
 pub(super) struct HistoryKinds {
     /// The activated input.
     pub(super) input: bool,
@@ -34,7 +34,7 @@ pub(super) struct HistoryKinds {
 /// the statement names, before anything is pinned. The plan, every plan cache
 /// key, the permission digest peers compare and a recorded profile all take
 /// it from here, so none of them can hold another answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub(super) struct ExecutionAccess {
     /// Whether the statement reads `executions`.
     pub(super) summary: bool,
@@ -81,6 +81,17 @@ impl ExecutionAccess {
 
     /// The table reads of `tenant` the statement relies on.
     pub(super) fn permissions(self, tenant: DataTenantId) -> impl Iterator<Item = Permission> {
+        self.grants().map(move |grant| read_of(tenant, grant))
+    }
+
+    /// Whether a history it reads leaves out a kind.
+    pub(super) fn omits_history(self) -> bool {
+        self.history
+            .is_some_and(|kinds| !(kinds.input && kinds.progress && kinds.output))
+    }
+
+    /// The grants the statement relies on.
+    fn grants(self) -> impl Iterator<Item = ExecutionGrant> {
         let HistoryKinds {
             input,
             progress,
@@ -94,12 +105,12 @@ impl ExecutionAccess {
         ]
         .into_iter()
         .filter(|(relied, _)| *relied)
-        .map(move |(_, grant)| read_of(tenant, grant))
+        .map(|(_, grant)| grant)
     }
 
-    /// The scopes of [`Self::permissions`].
-    pub(super) fn scopes(self, tenant: DataTenantId) -> impl Iterator<Item = PermissionScope> {
-        self.permissions(tenant).map(|permission| permission.scope)
+    /// The table identities of `tenant` the statement relies on.
+    pub(super) fn identities(self, tenant: DataTenantId) -> impl Iterator<Item = uuid::Uuid> {
+        self.grants().map(move |grant| grant.table_uid(tenant))
     }
 }
 
@@ -132,6 +143,16 @@ fn is_replaced(table: &TableRef) -> bool {
 }
 
 impl Oracle {
+    /// Shows a restricted reader's operators in its plans and profiles, or
+    /// withholds them again. What a scoped read opens is otherwise invisible,
+    /// so a test of its pruning reveals it here.
+    #[cfg(feature = "test-support")]
+    pub fn reveal_restricted_operators_for_test(&self, reveal: bool) {
+        self.planner
+            .reveals_operators
+            .store(reveal, std::sync::atomic::Ordering::Release);
+    }
+
     /// Answers `executions` and `execution_history` from the published
     /// lifecycle and selected history of an isolated store.
     #[cfg(feature = "test-support")]

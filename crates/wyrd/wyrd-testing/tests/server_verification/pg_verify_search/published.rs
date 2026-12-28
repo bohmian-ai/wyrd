@@ -13,6 +13,7 @@ use wyrd_server_outbox::scribe_outbox::ScribeTable;
 use wyrd_server_verification::control::sql::VerifyPage;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
+use wyrd_spec::vala::query_profile::QueryExecutionProfile;
 use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_testing::principal::within_propagation;
 use wyrd_testing::verification::{LOSING_SCORE, PublishedLifecycle};
@@ -202,13 +203,17 @@ impl Board {
             .unwrap_or_else(|error| panic!("the read runs: {error:?}\n{sql}"))
     }
 
-    /// The operators and metrics of `sql`, run to its end as `caller`.
+    /// The operators and metrics of `sql`, run to its end as `caller`, even
+    /// one production withholds them from.
     ///
     /// # Panics
     /// Panics when it does not run or returns no plan.
     async fn analyzed(&self, caller: &Caller, sql: &str, params: &[QueryParam]) -> String {
         let explained = format!("EXPLAIN ANALYZE {sql}");
+        let reveal = |reveal| self.server.reveal_restricted_operators(reveal);
+        reveal(true).expect("an Oracle");
         let rows = self.discovered(caller, &explained, params).await;
+        reveal(false).expect("an Oracle");
         let plan = rows.iter().filter_map(|row| row.get("plan"));
         let plan: Vec<_> = plan.filter_map(Value::as_str).collect();
         assert!(!plan.is_empty(), "a plan is returned: {rows:?}");
@@ -922,7 +927,10 @@ impl QueryPage {
     }
 
     /// Every row of `sql`, which is what the page shows and exports, and the
-    /// request that ran it; or the code it is refused with.
+    /// profile of the request that ran it.
+    ///
+    /// # Errors
+    /// Returns the code the statement is refused or fails with.
     ///
     /// # Panics
     /// Panics when a row lacks one of `fields` or the run returns no profile.
@@ -930,7 +938,7 @@ impl QueryPage {
         &self,
         (sql, params): &(String, Vec<QueryParam>),
         fields: [&str; N],
-    ) -> Result<(Vec<[Option<String>; N]>, RequestId), &'static str> {
+    ) -> Result<(Vec<[Option<String>; N]>, QueryExecutionProfile), &'static str> {
         let result = self.0.sql_profiled(sql, params).await;
         let result = result.map_err(|error| WyrdError::from(error).code())?;
         let mut rows = Vec::new();
@@ -940,7 +948,7 @@ impl QueryPage {
             }
         }
         let profile = result.terminal().profile.as_deref();
-        Ok((rows, profile.expect("a profile").request_id.clone()))
+        Ok((rows, profile.expect("a profile").clone()))
     }
 
     /// The code `request`'s profile is refused with, or `None` when it
@@ -1049,6 +1057,7 @@ async fn open_in_query_reads_what_verify_shows() {
     let opened = in_query(&next);
     assert_eq!(opened, in_query(&first), "a page moves only Verify");
     let (rows, ran) = query.run(&opened, SHOWN).await.expect("it opens");
+    let ran = ran.request_id;
     assert_eq!(rows, [known(&waiting, "waiting")]);
 
     let outputs = [ExecutionGrant::Output];
@@ -1128,5 +1137,135 @@ async fn open_in_query_reads_what_verify_shows() {
         (StatusCode::FORBIDDEN, Some(REFUSED)),
         "{answer}"
     );
+    board.server.shutdown().await.expect("the server stops");
+}
+
+/// What `profile` says of an execution, without what differs between any two
+/// runs of one statement: its request and how long each part took.
+///
+/// # Panics
+/// Panics when it is not a document of phases.
+fn told(profile: &QueryExecutionProfile) -> Value {
+    let mut told = serde_json::to_value(profile).expect("a document");
+    let fields = told.as_object_mut().expect("an object");
+    fields.remove("request_id");
+    fields.remove("wall_time_ns");
+    for phase in fields["phases"].as_array_mut().expect("phases") {
+        phase.as_object_mut().expect("a phase").remove("elapsed_ns");
+    }
+    told
+}
+
+/// A reader of one Service learns nothing of another's execution from how its
+/// statement ran: the plan, the analysis and the profile, at the terminal and
+/// reopened, are those of an execution that does not exist, for the summary
+/// and the history alike. With the operators revealed the two analyses differ,
+/// so what is withheld is what would tell them apart. A reader of every
+/// execution is still shown its operators.
+///
+/// # Panics
+/// Panics when the hidden execution can be told from the absent one, or
+/// nothing would tell them apart if it were not withheld.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_execution_explains_like_an_absent_one() {
+    let board = Board::start().await;
+    let (other, _) = board.fixture.service("other-svc").await.expect("service");
+    let ended = || Some((Duration::hours(1), VerificationVerdict::Passed, 1.0));
+    let own = board.execution(&board.card, Duration::hours(1), ended());
+    let hidden = board.execution(&other, Duration::hours(2), ended());
+    for execution in [&own, &hidden] {
+        execution.store_history().await;
+        execution.publish(PublishedLifecycle::ENDED);
+    }
+    board.server.flush_bifrost().await.expect("Scribe flushes");
+    let grants = [
+        ExecutionGrant::Summary,
+        ExecutionGrant::Input,
+        ExecutionGrant::Progress,
+        ExecutionGrant::Output,
+    ];
+    let (_, jwt) = board.reader("explainer", &[&board.card], &grants).await;
+    let scoped = QueryPage::of(&board.server, &jwt);
+    let admin = QueryPage::of(&board.server, &board.admin);
+    let reveal = |reveal| {
+        let revealed = board.server.reveal_restricted_operators(reveal);
+        revealed.expect("an Oracle");
+    };
+    let plan = ["plan_type", "plan"];
+
+    for table in ["executions", "execution_history"] {
+        let of = |mode: &str, id: &str| {
+            let sql = format!(
+                "{mode}SELECT execution_id FROM bifrost.verification.{table} \
+                 WHERE execution_id = '{id}'"
+            );
+            (sql, Vec::new())
+        };
+        let hidden = hidden.execution().to_string();
+        let absent = ExecutionId::new_v7().to_string();
+        let own = own.execution().to_string();
+        for (id, reader, found) in [
+            (&hidden, &admin, true),
+            (&own, &scoped, true),
+            (&hidden, &scoped, false),
+        ] {
+            let (rows, _) = reader
+                .run(&of("", id), ["execution_id"])
+                .await
+                .expect("rows");
+            assert_eq!(!rows.is_empty(), found, "{table}: {rows:?}");
+        }
+        for mode in ["", "EXPLAIN ", "EXPLAIN ANALYZE "] {
+            let mut answers = Vec::new();
+            for id in [&hidden, &absent] {
+                let sql = of(mode, id);
+                let (rows, profile) = if mode.is_empty() {
+                    let (rows, profile) =
+                        scoped.run(&sql, ["execution_id"]).await.expect("it runs");
+                    (format!("{rows:?}"), profile)
+                } else {
+                    let (rows, profile) = scoped.run(&sql, plan).await.expect("it runs");
+                    (format!("{rows:?}"), profile)
+                };
+                let reopens = within_propagation(&None, || scoped.reopened(&profile.request_id));
+                assert_eq!(reopens.await, None, "its profile was recorded");
+                let recorded = scoped.0.profile(&profile.request_id).await;
+                let recorded = recorded.expect("it reopens").profile;
+                assert_eq!(told(&recorded), told(&profile), "{table} {mode}");
+                assert_eq!(recorded.nodes.len(), 1, "{table} {mode}: {recorded:?}");
+                answers.push((rows.replace(id, "<id>"), told(&profile)));
+            }
+            assert_eq!(answers[0], answers[1], "{table} {mode}");
+        }
+
+        let analyze = "EXPLAIN ANALYZE ";
+        reveal(true);
+        let (seen, _) = scoped
+            .run(&of(analyze, &hidden), plan)
+            .await
+            .expect("it runs");
+        let (gone, _) = scoped
+            .run(&of(analyze, &absent), plan)
+            .await
+            .expect("it runs");
+        reveal(false);
+        // What the scans themselves returned, before the reader's row limit.
+        let scanned = |rows: &[[Option<String>; 2]]| -> Vec<String> {
+            let plan = rows[0][1].clone().expect("a plan");
+            let rows = scans(&plan).into_iter().filter_map(|scan| {
+                let (_, rows) = scan.split_once("output_rows=")?;
+                Some(rows.split([',', ']']).next()?.to_owned())
+            });
+            rows.collect()
+        };
+        assert_ne!(scanned(&seen), scanned(&gone), "{table}: {seen:?} {gone:?}");
+        let (shown, profile) = admin
+            .run(&of(analyze, &hidden), plan)
+            .await
+            .expect("it runs");
+        let shown = shown[0][1].clone().expect("a plan");
+        assert!(!scans(&shown).is_empty(), "{shown}");
+        assert!(profile.nodes.len() > 1, "{profile:?}");
+    }
     board.server.shutdown().await.expect("the server stops");
 }

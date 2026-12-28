@@ -1784,6 +1784,22 @@ impl WyrdTestServer {
             .set_every(failing.then_some(QueryStreamFault::EofAfterBatch));
     }
 
+    /// Show a reader some rows are hidden from the operators of its plans and
+    /// profiles, or withhold them again as production does, so a test can see
+    /// what a scoped read opens.
+    ///
+    /// # Errors
+    /// Returns an error when this server composes no Oracle.
+    pub fn reveal_restricted_operators(&self, reveal: bool) -> Result<(), WyrdTestServerError> {
+        self.inner
+            .state
+            .bifrost_query()
+            .ok_or_else(|| WyrdTestServerError::Io("server composes no Oracle".to_owned()))?
+            .engine()
+            .reveal_restricted_operators_for_test(reveal);
+        Ok(())
+    }
+
     /// Lose the next executed profile's query-history recording while the
     /// query and its terminal profile complete unchanged.
     ///

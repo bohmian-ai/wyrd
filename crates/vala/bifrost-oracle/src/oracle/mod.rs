@@ -63,6 +63,7 @@ pub mod analytical;
 pub mod analytical_supervisor;
 pub mod analytical_transport;
 pub(crate) mod bindings;
+pub mod boundary;
 pub mod codec;
 pub mod dispatcher;
 #[cfg(test)]
@@ -1277,9 +1278,8 @@ struct RetainedPhysicalPlan {
     config: SessionConfig,
     /// The single physical root this query executes.
     root: Arc<dyn ExecutionPlan>,
-    /// Whether the request is `EXPLAIN ANALYZE`: the root is executed and
-    /// returned annotated with its metrics instead of its rows.
-    analyze: bool,
+    /// What the request is answered with once the root has run.
+    answer: RootAnswer,
     /// Whether live-stream listing failed for a table before planning.
     live_listing_lost: bool,
 }
@@ -1360,9 +1360,15 @@ pub struct PlannedSqlCut {
     local_ratio: f64,
     /// This attempt's execution profile, shared with the returned stream.
     profile: Arc<profile::QueryProfile>,
-    /// Precomputed digest of the reads `cuts` rely on, reused across audit,
-    /// live dispatch, and analytical attempt contexts.
+    /// Everything that bounds what the statement may read, which live
+    /// fragments carry to their peers.
+    authorization: Arc<boundary::AuthorizationBoundary>,
+    /// Precomputed digest of `authorization`, reused across audit, live
+    /// dispatch, and analytical attempt contexts.
     permission_digest: QueryAuditDigest,
+    /// Whether rows of a pinned table are hidden from the reader, so what
+    /// happened below the statement's own output must be too.
+    restricted: bool,
 }
 
 /// Borrowed inputs for staging the read decision and binding its sources.
@@ -1374,7 +1380,9 @@ struct CutAuditInput<'a> {
     request: &'a BifrostQueryRequest,
     /// Pinned tables being authorized.
     cuts: &'a [PinnedSealedTable],
-    /// Precomputed permission digest scoped to `cuts`.
+    /// The authorization `cuts` are read under.
+    authorization: &'a Arc<boundary::AuthorizationBoundary>,
+    /// Precomputed digest of `authorization`.
     permission_digest: &'a QueryAuditDigest,
     /// Server-derived query class.
     query_class: QueryClass,

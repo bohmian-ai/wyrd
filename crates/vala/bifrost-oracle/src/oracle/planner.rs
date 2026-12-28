@@ -85,7 +85,7 @@ impl CacheableQueryParam {
 /// carry either [`Self::TenantWide`] or the sorted, deduplicated set of
 /// granted card scopes so two principals with different row visibility never
 /// share a cached plan.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(super) enum VerificationRowScope {
     /// Query touches no `bifrost.verification.*` table.
     NotApplicable,
@@ -146,6 +146,15 @@ impl VerificationRowScope {
         scopes.sort_unstable();
         scopes.dedup();
         Self::Scoped(scopes)
+    }
+
+    /// Whether rows of a table the query reads are hidden from its reader.
+    fn hides_rows(&self) -> bool {
+        match self {
+            Self::NotApplicable | Self::TenantWide => false,
+            Self::Scoped(_) => true,
+            Self::Published(access, rows) => access.omits_history() || rows.hides_rows(),
+        }
     }
 
     /// Estimates heap bytes retained by this scope key.
@@ -740,6 +749,10 @@ pub struct OraclePlanner {
     /// which only an isolated store's tables hold. Shared by every clone.
     #[cfg(feature = "test-support")]
     pub(super) published_sources: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a restricted reader is shown its operators. Shared by every
+    /// clone.
+    #[cfg(feature = "test-support")]
+    pub(super) reveals_operators: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for OraclePlanner {
@@ -800,6 +813,8 @@ impl OraclePlanner {
             retired: Arc::new(RwLock::new(false)),
             #[cfg(feature = "test-support")]
             published_sources: Arc::default(),
+            #[cfg(feature = "test-support")]
+            reveals_operators: Arc::default(),
         }
     }
 
@@ -813,6 +828,28 @@ impl OraclePlanner {
             .load(std::sync::atomic::Ordering::Acquire);
         #[cfg(not(feature = "test-support"))]
         false
+    }
+
+    /// Whether the operators that read `cuts` for `context` are kept from its
+    /// plans and profile.
+    ///
+    /// Operators below the row filter count rows, files and pruning that
+    /// include what the reader may not see, and the shape of a plan can follow
+    /// them too. Someone who sees every row and kind learns nothing from them.
+    fn withholds_operators(
+        &self,
+        context: &AuthorizedQueryContext,
+        cuts: &[PinnedSealedTable],
+        access: Option<super::verification::ExecutionAccess>,
+    ) -> bool {
+        #[cfg(feature = "test-support")]
+        if self
+            .reveals_operators
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        VerificationRowScope::for_query(context, cuts, access).hides_rows()
     }
 
     /// Permanently fences all four caches and releases every entry they hold.
@@ -1288,17 +1325,20 @@ impl OraclePlanner {
                 .sum::<usize>(),
             "Oracle pinned one sealed cut"
         );
-        let permission_digest = super::scoped_permission_digest(
-            &context.permission,
-            &super::resolved_table_scopes(&cuts, access, context.data_tenant_id),
-        )?;
+        let authorization =
+            super::boundary::AuthorizationBoundary::for_query(context, &cuts, access)?;
+        let permission_digest = authorization.digest()?;
+        let restricted = self.withholds_operators(context, &cuts, access);
+        profile.withhold_operators(restricted);
         Ok(PlannedSqlCut {
             statement,
             cuts,
             access,
             local_ratio,
             profile,
+            authorization: Arc::new(authorization),
             permission_digest,
+            restricted,
         })
     }
 }
@@ -1365,7 +1405,7 @@ fn local_ratio(cuts: &[PinnedSealedTable], warehouse_local: bool) -> Result<f64,
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::oracle) mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::MemTable;
     use datafusion::execution::context::SessionContext;
@@ -1572,6 +1612,11 @@ mod tests {
     /// Parse and logical-template caches charge retained bytes on the shared
     /// Oracle ledger, continue uncached on admission refusal, and retain
     /// charges across cache eviction until the final borrower drops.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an entry is uncharged, a refusal fails the caller, or a
+    /// charge is released while borrowed.
     #[tokio::test]
     async fn parse_and_logical_caches_charge_ledger_handle_refusal_and_retain_until_drop() {
         use mini_moka::sync::ConcurrentCacheExt as _;
@@ -1670,7 +1715,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics if the tenant table binding cannot be resolved.
-    fn make_scope_test_cut(
+    pub(in crate::oracle) fn make_scope_test_cut(
         tenant: DataTenantId,
         namespace: crate::namespaces::BifrostNamespace,
         name: &str,

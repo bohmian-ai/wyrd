@@ -737,20 +737,54 @@ enum Explanation {
     Analyze,
 }
 
+/// What a request is answered with once its retained root has run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootAnswer {
+    /// The rows of the root.
+    Rows,
+    /// The root annotated with the metrics it recorded (`EXPLAIN ANALYZE`).
+    Operators,
+    /// How many rows the root returned, for an analysis whose operators are
+    /// withheld from its reader.
+    RowCount,
+}
+
+impl RootAnswer {
+    /// The answer to a request explained as `explanation`, by a reader some
+    /// rows are hidden from when `restricted`.
+    const fn to(explanation: Option<Explanation>, restricted: bool) -> Self {
+        match explanation {
+            Some(Explanation::Analyze) if restricted => Self::RowCount,
+            Some(Explanation::Analyze) => Self::Operators,
+            Some(Explanation::Plan) | None => Self::Rows,
+        }
+    }
+}
+
 impl Explanation {
+    /// What stands for every physical operator withheld from a reader some
+    /// rows are hidden from.
+    const WITHHELD: &str = "RestrictedExec: operators withheld, rows are limited to the reader";
+
     /// Builds the root a plain explanation executes in place of `root`: one
     /// row each for the optimized logical plan and the physical root the
     /// SELECT selected, in `DataFusion`'s `plan_type`/`plan` shape. It reads
-    /// no data.
+    /// no data. Without a `root` to show, the physical row says that its
+    /// operators are withheld.
     fn plan_root(
         logical: &datafusion::logical_expr::LogicalPlan,
-        root: &dyn ExecutionPlan,
+        root: Option<&dyn ExecutionPlan>,
     ) -> Arc<dyn ExecutionPlan> {
         use datafusion::common::display::{PlanType, StringifiedPlan, ToStringifiedPlan as _};
-        let physical = redact_locators(
-            &datafusion::physical_plan::displayable(root)
-                .indent(false)
-                .to_string(),
+        let physical = root.map_or_else(
+            || Self::WITHHELD.to_owned(),
+            |root| {
+                redact_locators(
+                    &datafusion::physical_plan::displayable(root)
+                        .indent(false)
+                        .to_string(),
+                )
+            },
         );
         Arc::new(datafusion::physical_plan::explain::ExplainExec::new(
             datafusion::logical_expr::LogicalPlan::explain_schema(),
@@ -764,7 +798,8 @@ impl Explanation {
 
     /// Executes the root that answers the request: `root` itself, or, for
     /// analysis, `root` run to completion and returned as its plan annotated
-    /// with the operator metrics it recorded, object locators redacted.
+    /// with the operator metrics it recorded, object locators redacted. A
+    /// restricted analysis returns only how many rows `root` did.
     ///
     /// Analysis wraps the root only after classification and admission, so the
     /// analyzed SELECT runs on exactly the class and session it selected.
@@ -774,11 +809,15 @@ impl Explanation {
     /// Returns the `DataFusion` error the root fails to start with.
     fn execute(
         root: &Arc<dyn ExecutionPlan>,
-        analyze: bool,
+        answer: RootAnswer,
         task: Arc<datafusion::execution::TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
-        if !analyze {
-            return execute_stream(Arc::clone(root), task);
+        match answer {
+            RootAnswer::Rows => return execute_stream(Arc::clone(root), task),
+            RootAnswer::RowCount => {
+                return Ok(Self::counted(execute_stream(Arc::clone(root), task)?));
+            }
+            RootAnswer::Operators => {}
         }
         let analyzed = execute_stream(
             Arc::new(
@@ -801,12 +840,41 @@ impl Explanation {
         ))
     }
 
+    /// Drains `rows` and returns one `plan_type`/`plan` row holding their
+    /// number, or the error they end with.
+    fn counted(mut rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
+        use datafusion::arrow::array::StringArray;
+        let schema = datafusion::logical_expr::LogicalPlan::explain_schema();
+        let answer = Arc::clone(&schema);
+        let batch = async move {
+            let mut count = 0_usize;
+            while let Some(batch) = rows.next().await {
+                count += batch?.num_rows();
+            }
+            let plan = format!("{}, metrics=[output_rows={count}]", Self::WITHHELD);
+            Ok(datafusion::arrow::record_batch::RecordBatch::try_new(
+                answer,
+                vec![
+                    Arc::new(StringArray::from(vec!["Plan with Metrics"])),
+                    Arc::new(StringArray::from(vec![plan])),
+                ],
+            )?)
+        };
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures_util::stream::once(batch),
+            ),
+        )
+    }
+
     /// Returns the output schema of [`Self::execute`] for `root`.
-    fn schema(root: &Arc<dyn ExecutionPlan>, analyze: bool) -> SchemaRef {
-        if analyze {
-            datafusion::logical_expr::LogicalPlan::explain_schema()
-        } else {
-            root.schema()
+    fn schema(root: &Arc<dyn ExecutionPlan>, answer: RootAnswer) -> SchemaRef {
+        match answer {
+            RootAnswer::Rows => root.schema(),
+            RootAnswer::Operators | RootAnswer::RowCount => {
+                datafusion::logical_expr::LogicalPlan::explain_schema()
+            }
         }
     }
 
@@ -1123,6 +1191,11 @@ pub(super) fn is_parent_scoped_table(table_ref: &crate::catalog::TableRef) -> bo
 /// Limits every scan of a managed `bifrost.verification` table, and of
 /// `bifrost.github.pull_request_reviews`, to the rows whose trusted parent
 /// the principal's execution read reaches.
+///
+/// # Errors
+///
+/// Returns the mapped planning error when the filter or projection cannot be
+/// built over a scan.
 pub(super) fn restrict_verification_rows(
     context: &AuthorizedQueryContext,
     plan: datafusion::logical_expr::LogicalPlan,
@@ -1362,94 +1435,6 @@ pub(super) fn reaches_payload_columns(
     })
     .map_err(|error| map_datafusion_error(&error))?;
     Ok(reached)
-}
-
-/// Returns `true` when `value` contains only plain ASCII non-whitespace,
-/// non-control characters that serialize verbatim inside a JSON string without
-/// escaping or whitespace-splitting changes.
-fn is_plain_json_token(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'!'..=b'~') && byte != b'"' && byte != b'\\')
-}
-
-/// Digests the coordinator's scoped decision and the exact tables it approved.
-///
-/// The digest binds the object axis, not just the operation: a peer that
-/// received this attempt can only reproduce the value from the same permission
-/// *and* the same ordered authorized table identities, so a worker cannot widen
-/// the approved table set without failing the existing digest comparison.
-///
-/// # Errors
-///
-/// Returns [`BifrostError::QueryExecutionFailed`] when the decision cannot be
-/// canonicalized or the digest falls outside the bounded audit contract.
-pub(super) fn scoped_permission_digest(
-    permission: &Permission,
-    scopes: &[PermissionScope],
-) -> Result<QueryAuditDigest, BifrostError> {
-    // Fast path for the canonical single-table (or unscoped)
-    // `bifrost_query:read` decision: streams the exact whitespace-normalized
-    // JSON bytes directly into SHA-256 without `serde_json` or intermediate
-    // heap strings, producing a digest byte-identical to the general path
-    // below.
-    if *permission == Permission::bifrost_query_read() {
-        const BIFROST_QUERY_READ_JSON: &[u8] =
-            br#"{"resource":"bifrost_query","action":"read","scope":"all"}"#;
-        match scopes {
-            [] => {
-                let digest = format!(
-                    "sha256:{}",
-                    hex::encode(Sha256::digest(BIFROST_QUERY_READ_JSON))
-                );
-                return QueryAuditDigest::new(digest)
-                    .map_err(|_| BifrostError::QueryExecutionFailed);
-            }
-            [PermissionScope::Bifrost(wyrd_runtime::BifrostPermissionScope::Table(table))]
-                if is_plain_json_token(&table.catalog) && is_plain_json_token(&table.schema) =>
-            {
-                let mut hasher = Sha256::new();
-                hasher.update(BIFROST_QUERY_READ_JSON);
-                hasher.update(br#" {"bifrost":{"table":{"catalog":""#);
-                hasher.update(table.catalog.as_bytes());
-                hasher.update(br#"","schema":""#);
-                hasher.update(table.schema.as_bytes());
-                hasher.update(br#"","table_uid":""#);
-                let mut uuid_buf = [0_u8; uuid::fmt::Hyphenated::LENGTH];
-                let uuid_str = table.table_uid.hyphenated().encode_lower(&mut uuid_buf);
-                hasher.update(uuid_str.as_bytes());
-                hasher.update(br#""}}}"#);
-                let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-                return QueryAuditDigest::new(digest)
-                    .map_err(|_| BifrostError::QueryExecutionFailed);
-            }
-            _ => {}
-        }
-    }
-    let mut rendered = scopes
-        .iter()
-        .map(|scope| serde_json::to_string(scope).map_err(|_| BifrostError::QueryExecutionFailed))
-        .collect::<Result<Vec<_>, _>>()?;
-    rendered.sort_unstable();
-    let permission =
-        serde_json::to_string(permission).map_err(|_| BifrostError::QueryExecutionFailed)?;
-    audit_digest(&format!("{permission}\n{}", rendered.join("\n")))
-}
-
-/// Projects every pinned table in one cut into its RBAC object identity. With
-/// `access`, the execution tables of `tenant` stand under the grants it names.
-pub(in crate::oracle) fn resolved_table_scopes(
-    cuts: &[PinnedSealedTable],
-    access: Option<verification::ExecutionAccess>,
-    tenant: DataTenantId,
-) -> Vec<PermissionScope> {
-    let granted = access.into_iter().flat_map(|access| access.scopes(tenant));
-    cuts.iter()
-        .filter(|cut| access.is_none() || !verification::is_private(&cut.binding.table_ref))
-        .map(|cut| resolved_table_scope(&cut.binding, &cut.table_uid))
-        .chain(granted)
-        .collect()
 }
 
 /// Everything one executed attempt produced, before its first batch is settled.
@@ -1938,7 +1923,7 @@ async fn execute_retained_root_with(
     let RetainedPhysicalPlan {
         config,
         root,
-        analyze,
+        answer,
         ..
     } = retained;
     // Process pressure pauses the query before it executes; it then
@@ -1962,9 +1947,9 @@ async fn execute_retained_root_with(
             admitted.retain_root(&root, profile);
             let task = admitted.execution_task(config)?;
             let scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
-            let schema = Explanation::schema(&root, analyze);
+            let schema = Explanation::schema(&root, answer);
             let batches =
-                execute_dispatched_plan(lanes, operation, &root, analyze, task, |batches| {
+                execute_dispatched_plan(lanes, operation, &root, answer, task, |batches| {
                     audit_tenant_refusal_with(audit, context, batches)
                 })
                 .await?;
@@ -2001,12 +1986,12 @@ async fn execute_retained_root_with(
         ownership.publish_participants().await?;
     }
     let mut scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
-    let schema = Explanation::schema(&root, analyze);
+    let schema = Explanation::schema(&root, answer);
     let batches = execute_dispatched_plan(
         lanes,
         operation,
         &root,
-        analyze,
+        answer,
         leader.task_ctx(),
         |batches| audit_tenant_refusal_with(audit, context, batches),
     )
@@ -2166,7 +2151,7 @@ async fn laned_execution(
 }
 
 /// Executes `root` through Oracle's CPU-lane dispatch boundary, bypassing the
-/// per-batch [`laned_batches`] wrapper only when `!analyze` and
+/// per-batch [`laned_batches`] wrapper only when it answers with rows and
 /// [`is_single_batch_plan`] proves the physical root is a single-partition
 /// metadata or scalar-aggregate plan.
 ///
@@ -2180,13 +2165,13 @@ async fn execute_dispatched_plan(
     lanes: wyrd_runtime::resources::CpuLanes,
     operation: wyrd_runtime::resources::Operation,
     root: &Arc<dyn ExecutionPlan>,
-    analyze: bool,
+    answer: RootAnswer,
     task: Arc<datafusion::execution::TaskContext>,
     wrap: impl FnOnce(SendableRecordBatchStream) -> SendableRecordBatchStream,
 ) -> Result<SendableRecordBatchStream, BifrostError> {
-    let bypass_laned_batches = !analyze && is_single_batch_plan(root.as_ref());
+    let bypass_laned_batches = answer == RootAnswer::Rows && is_single_batch_plan(root.as_ref());
     laned_execution_with_bypass(lanes, operation, bypass_laned_batches, || {
-        let batches = Explanation::execute(root, analyze, task)
+        let batches = Explanation::execute(root, answer, task)
             .map_err(|error| map_datafusion_error(&error))?;
         Ok(wrap(batches))
     })

@@ -658,6 +658,7 @@ mod tests {
             projection_digest: "projection".to_owned(),
             permission_digest: "permission".to_owned(),
             assignment_authority_digest: "assignment-authority".to_owned(),
+            authorization: None,
         }
     }
 

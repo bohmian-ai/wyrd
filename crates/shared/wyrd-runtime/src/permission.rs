@@ -24,10 +24,18 @@ use wyrd_spec::ids::DestinationId;
 /// delegation participant's current grants, an accepted execution's frozen
 /// authority — is additive internally, and every layer must allow. A layer
 /// can only remove authority; none can add what `grants` lacks.
+///
+/// `revision` is the tenant authorization revision the layers were read at,
+/// absent when they came from no tenant snapshot, as a server-minted identity's
+/// do. It records provenance and decides nothing here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EffectivePermissions {
+    /// The account's current grants.
     grants: Arc<PermissionSet>,
+    /// Restriction layers, in the order attached.
     ceilings: Vec<Arc<PermissionSet>>,
+    /// The tenant authorization revision they were read at.
+    revision: Option<i64>,
 }
 
 impl EffectivePermissions {
@@ -37,7 +45,22 @@ impl EffectivePermissions {
         Self {
             grants,
             ceilings: Vec::new(),
+            revision: None,
         }
+    }
+
+    /// The same authority, read at the tenant authorization `revision`.
+    #[must_use]
+    pub fn at_revision(mut self, revision: i64) -> Self {
+        self.revision = Some(revision);
+        self
+    }
+
+    /// The tenant authorization revision this authority was read at, when it
+    /// came from a tenant snapshot.
+    #[must_use]
+    pub const fn revision(&self) -> Option<i64> {
+        self.revision
     }
 
     /// The same authority bounded additionally by `ceiling`.
@@ -193,12 +216,21 @@ impl From<PermissionSet> for EffectivePermissions {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EffectivePermissionsWire {
+    /// The account's grants.
     grants: PermissionSet,
+    /// Every restriction layer, in the order attached.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ceilings: Vec<PermissionSet>,
+    /// The tenant authorization revision they were read at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<i64>,
 }
 
 impl Serialize for EffectivePermissions {
+    /// Writes the layers as plain sets.
+    ///
+    /// # Errors
+    /// Returns the serializer's own error.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         EffectivePermissionsWire {
             grants: PermissionSet::clone(&self.grants),
@@ -207,17 +239,23 @@ impl Serialize for EffectivePermissions {
                 .iter()
                 .map(|set| PermissionSet::clone(set))
                 .collect(),
+            revision: self.revision,
         }
         .serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for EffectivePermissions {
+    /// Reads the layers written by [`Self::serialize`].
+    ///
+    /// # Errors
+    /// Returns the deserializer's error for a malformed set or unknown field.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = EffectivePermissionsWire::deserialize(deserializer)?;
         Ok(Self {
             grants: Arc::new(wire.grants),
             ceilings: wire.ceilings.into_iter().map(Arc::new).collect(),
+            revision: wire.revision,
         })
     }
 }
@@ -294,6 +332,10 @@ mod tests {
         let json = serde_json::to_value(&restricted).expect("serializes");
         let back: EffectivePermissions = serde_json::from_value(json).expect("decodes");
         assert_eq!(back, restricted);
+        let revised = restricted.at_revision(7);
+        let json = serde_json::to_value(&revised).expect("serializes");
+        let back: EffectivePermissions = serde_json::from_value(json).expect("decodes");
+        assert_eq!(back.revision(), Some(7), "a forwarded query keeps it");
     }
 
     /// Proves Card visibility: tenant-wide read reaches every Card, family

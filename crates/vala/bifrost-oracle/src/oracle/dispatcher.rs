@@ -42,8 +42,12 @@ use crate::cluster::{BifrostPeerTls, ClusterRegistry, ClusterSnapshot, ROLE_LIVE
 ///
 /// Protocol v5 replaces signed purpose tickets with unsigned typed contexts
 /// carried over the mTLS peer channel; receivers validate every context field
-/// against their own trusted state. A v4 peer is refused, never downgraded.
-pub const PEER_PROTOCOL_VERSION: u32 = 5;
+/// against their own trusted state.
+///
+/// Protocol v6 carries the authorization boundary the permission digest stands
+/// for, which the receiver checks before it reads. A v5 peer is refused, never
+/// downgraded.
+pub const PEER_PROTOCOL_VERSION: u32 = 6;
 /// Stable peer rejection hint.
 const RESERVATION_RETRY_MS: u32 = 1_000;
 /// Acceptance window of one Scribe fragment's peer context.
@@ -866,6 +870,9 @@ fn peer_ticket_claims(
         manifest_digest: fragment.plan_fingerprint.clone(),
         projection_digest: fragment.plan_fingerprint.clone(),
         permission_digest: context.permission_digest.clone(),
+        authorization: Some(super::boundary::AuthorizationBoundary::clone(
+            &context.authorization,
+        )),
         assignment_authority_digest: super::peer::assignment_authority_digest_for(
             &fragment.assignments,
         )
@@ -1729,7 +1736,9 @@ pub struct DispatchContext {
     pub tenant_id: uuid::Uuid,
     /// Admission class, carried into open-failure diagnostics.
     pub query_class: QueryClass,
-    /// Server-derived permission digest.
+    /// Everything that bounds what the query may read.
+    pub authorization: std::sync::Arc<super::boundary::AuthorizationBoundary>,
+    /// Digest of `authorization`.
     pub permission_digest: String,
     /// Admission-owned cancellation propagated to every stream open.
     pub cancellation: CancellationToken,

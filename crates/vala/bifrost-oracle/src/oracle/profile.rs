@@ -1092,6 +1092,14 @@ impl QueryProfile {
         }
     }
 
+    /// Keeps the attempt's operators out of a requested profile when some rows
+    /// it reads are hidden from its reader, replacing what an earlier pin said.
+    pub(crate) fn withhold_operators(&self, withhold: bool) {
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.withhold_operators(withhold);
+        }
+    }
+
     /// Snapshots a distributed root whose stage metrics never returned.
     pub(crate) fn snapshot_unfolded(&self, root: &dyn ExecutionPlan) {
         if let Some(doc) = self.requested_doc.as_deref() {

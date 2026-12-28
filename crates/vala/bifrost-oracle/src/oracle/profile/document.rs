@@ -64,6 +64,8 @@ pub(super) struct RequestedProfileState {
     graph: Mutex<Option<ProfileGraph>>,
     /// Permissions this attempt's reads relied on, replaced by each pin.
     sources: Mutex<Vec<wyrd_runtime::Permission>>,
+    /// Whether the snapshot must hold none of the executed operators.
+    withheld: AtomicBool,
     /// Where the finished document is recorded; `None` records nothing.
     recording: Option<ProfileRecording>,
     /// The class derived from the executed root, once one exists.
@@ -96,6 +98,7 @@ impl RequestedProfileState {
             started: Instant::now(),
             graph: Mutex::default(),
             sources: Mutex::default(),
+            withheld: AtomicBool::new(false),
             recording: None,
             class: OnceLock::new(),
             finished: AtomicBool::new(false),
@@ -121,6 +124,11 @@ impl RequestedProfileState {
         let _ = self.class.set(class);
     }
 
+    /// Sets whether the snapshot is taken without any executed operator.
+    pub(super) fn withhold_operators(&self, withhold: bool) {
+        self.withheld.store(withhold, Ordering::Release);
+    }
+
     /// Takes the one per-node snapshot of `root` if not already taken.
     pub(super) fn snapshot(&self, root: &dyn ExecutionPlan, remote_metrics_missing: bool) {
         let mut graph = self
@@ -128,7 +136,11 @@ impl RequestedProfileState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if graph.is_none() {
-            *graph = Some(ProfileGraph::of(root, remote_metrics_missing));
+            *graph = Some(if self.withheld.load(Ordering::Acquire) {
+                ProfileGraph::withheld()
+            } else {
+                ProfileGraph::of(root, remote_metrics_missing)
+            });
         }
     }
 
@@ -308,6 +320,23 @@ impl RequestedProfileState {
 }
 
 impl ProfileGraph {
+    /// The snapshot a reader some rows are hidden from gets of any root: one
+    /// node that says so and measures nothing, whatever ran.
+    fn withheld() -> Self {
+        Self {
+            nodes: vec![QueryProfileNode {
+                id: 0,
+                parent: None,
+                stage: None,
+                operator: "RestrictedExec".to_owned(),
+                label: Some("operators withheld, rows are limited to the reader".to_owned()),
+                expressions: Vec::new(),
+                metrics: Vec::new(),
+            }],
+            ..Self::default()
+        }
+    }
+
     /// Snapshots every node of `root` in depth-first order.
     ///
     /// A node past [`MAX_QUERY_PROFILE_NODES`] is counted as truncated with

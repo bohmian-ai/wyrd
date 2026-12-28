@@ -68,6 +68,10 @@ pub struct PeerTicketClaims {
     /// Admitted query execution deadline, independent of context acceptance expiry.
     #[prost(int64, tag = "16")]
     pub execution_deadline_unix_ms: i64,
+    /// The boundary `permission_digest` stands for. The follower recomputes
+    /// the digest from it, and refuses a table it does not cover.
+    #[prost(message, optional, tag = "17")]
+    pub authorization: Option<super::boundary::AuthorizationBoundary>,
 }
 
 impl PeerTicketClaims {

@@ -429,7 +429,6 @@ impl ScribeFragmentExecutor {
             || claims.worker_fence != local_role.fencing_token
             || claims.fragment_digest != request.plan_fingerprint
             || claims.manifest_digest != request.plan_fingerprint
-            || claims.permission_digest.is_empty()
             || request.assignments.is_empty()
             || request.assignments.iter().any(|assignment| {
                 assignment.binding.tenant_id != tenant_id
@@ -438,6 +437,9 @@ impl ScribeFragmentExecutor {
                         assignment.binding.namespace, assignment.binding.table
                     ) != claims.binding
                     || assignment.scribe_provider_cut.is_none()
+                    || !claims.authorization.as_ref().is_some_and(|boundary| {
+                        boundary.admits(&claims.permission_digest, tenant_id, &assignment.binding)
+                    })
             })
         {
             tracing::error!("Scribe peer physical claims validation failed");

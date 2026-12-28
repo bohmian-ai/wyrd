@@ -5,9 +5,11 @@ use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use vala_sql::queries::olap_catalog::ExecutionGrant;
 use wiremock::{Request as ModelRequest, ResponseTemplate};
+use wyrd_client::bifrost::rows::text;
 use wyrd_client::environment::Environment;
 use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_runtime::Permission;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_testing::principal::within_propagation;
@@ -42,6 +44,10 @@ pub(super) const NOT_FOUND: &str = "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND";
 pub(super) const UNAVAILABLE: &str = "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
 /// The refusal of a caller without a grant.
 const DENIED: &str = "WYRD_PERMISSION_403_DENIED_RBAC";
+/// The refusal of a source the reader holds no grant for.
+const UNGRANTED: &str = "WYRD_VALA_403_QUERY_FORBIDDEN";
+/// The refusal of a name no table has.
+const NO_TABLE: &str = "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND";
 
 /// The Agent writes its report, publishes the file, and reports.
 fn publishing_turn(request: &ModelRequest) -> ResponseTemplate {
@@ -112,11 +118,18 @@ impl Site {
         }
     }
 
-    /// The answer to `sql` as `jwt` reads it, or why it is refused.
+    /// The answer to `sql` as `jwt` reads it.
+    ///
+    /// # Errors
+    /// Returns the code the statement is refused or fails with.
     ///
     /// # Panics
     /// Panics when the client cannot be built.
-    pub(super) async fn sql(&self, jwt: &str, sql: String) -> Result<Vec<RecordBatch>, String> {
+    pub(super) async fn sql(
+        &self,
+        jwt: &str,
+        sql: String,
+    ) -> Result<Vec<RecordBatch>, &'static str> {
         let client = WyrdClient::from_environment(Environment::from([
             ("WYRD_SERVER_URL", self.server.base_url().expect("a URL")),
             ("WYRD_ACCESS_TOKEN", jwt),
@@ -132,12 +145,12 @@ impl Site {
         let mut stream = Bifrost::query_only(&client)
             .query(&request)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| WyrdError::from(error).code())?;
         let mut batches = Vec::new();
         while let Some(batch) = stream
             .next_batch()
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| WyrdError::from(error).code())?
         {
             batches.push(batch);
         }
@@ -145,7 +158,10 @@ impl Site {
     }
 
     /// How many rows of `execution` `jwt` reads from the verification table
-    /// and under the predicate `records` names, or why it is refused.
+    /// and under the predicate `records` names.
+    ///
+    /// # Errors
+    /// Returns the code the read is refused or fails with.
     ///
     /// # Panics
     /// Panics when the client cannot be built.
@@ -154,7 +170,7 @@ impl Site {
         jwt: &str,
         records: &str,
         execution: ExecutionId,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, &'static str> {
         let sql = format!(
             "SELECT * FROM bifrost.verification.{records} AND execution_id = '{execution}'"
         );
@@ -287,14 +303,29 @@ async fn inspection_follows_the_queue_and_sql_the_publication() {
          WHERE TRUE",
     ] {
         let read = site.counted(&narrow, ungranted, execution).await;
-        assert!(read.is_err(), "{ungranted} is read: {read:?}");
+        assert_eq!(read, Err(UNGRANTED), "{ungranted}");
     }
     for name in RETIRED {
         let read = site
             .counted(&reader, &format!("{name} WHERE TRUE"), execution)
             .await;
-        assert!(read.is_err(), "{name} still answers: {read:?}");
+        assert_eq!(read, Err(NO_TABLE), "{name}");
     }
+    let whole = "SELECT * FROM bifrost.verification.execution_history";
+    let kinds = |batches: Vec<RecordBatch>| -> Vec<Option<String>> {
+        let rows = |batch: RecordBatch| {
+            (0..batch.num_rows())
+                .map(|row| text(&batch, "kind", row).expect("a text column"))
+                .collect::<Vec<_>>()
+        };
+        batches.into_iter().flat_map(rows).collect()
+    };
+    let everything = site.sql(&reader, whole.to_owned()).await;
+    let everything = kinds(everything.expect("the history is read"));
+    assert_eq!(everything.len(), input + progress + output);
+    let outputs = site.sql(&narrow, whole.to_owned()).await;
+    let outputs = kinds(outputs.expect("the history is read"));
+    assert_eq!(outputs, [Some("output".to_owned())], "with no predicate");
 
     let other = site.submit_to(&verifier).await;
     site.parked(other, 0).await;

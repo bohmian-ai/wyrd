@@ -32,12 +32,7 @@ Keep reaction attempts separate from verification history. Apply
    Another tick must leave one occurrence, unchanged report and dispatch
    identities, and no repeated judgment or duplicate delivery. Reuse the
    existing retry cases and 003's lost-acknowledgement proof.
-3. **REQ-010, 012.** At activation confirm
-   `test_docsite_scheduled_verification_example` against the ordinary
-   Python server. Require the real schedule to publish the passing then
-   failing windows. A catalog failure is a setup or service error to
-   diagnose, never evidence of a verdict.
 
 Select the single affected `server_verification` Operator case with local
 receivers. Keep ordinary coverage. Reuse the schedule case unless changed.
-014 owns the Python example once. No live notification credentials.
+No live notification credentials.

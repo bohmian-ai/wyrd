@@ -36,5 +36,7 @@ Keep query construction at VerifySql and authorization at Oracle. Use
 Use one filtered `mise run test:board:ui` invocation via
 `WYRD_UI_BOARD_FILTER`. Keep [the Board case registry](../../../../crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs#L156)
 and Vitest selection aligned. Confirm both observations executed against
-the selected store with the embedded SPA. Share its existing setup and
-leave unrelated Board cases intact. No SDK or general browser sweep.
+the selected store with the embedded SPA. Use the existing
+[BoardReviews deployment pattern](../../../../crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs#L3154-L3184)
+to start a separate selected deployment for these observations. Leave
+the shared ordinary Board server intact. No SDK or general browser sweep.

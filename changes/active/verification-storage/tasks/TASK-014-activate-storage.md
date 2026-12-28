@@ -57,12 +57,18 @@ No new owner, optimizer redesign, retirement, release or compatibility path.
    Keep 007's midnight admission/finish windows, Drift pruning and binding
    selection. Count a selected CI result once when it exercised the same
    installation and assertions. No second copy of an isolated journey.
-5. **REQ-011–015.** Match HTTP, CLI, MCP, Rust, Python and TypeScript
+5. **REQ-009–015.** Match HTTP, CLI, MCP, Rust, Python and TypeScript
    success, refusal and denial to actual selected cases on repository
    PostgreSQL. Include wait timeout, cancellation, pending detail and
    feedback where supported. Check durable work, orchestration, capacity
-   and real-time coverage. Specifically confirm both 009 refund cases,
-   013's Python example, Rust `predicates_are_typed_bounded_and_tenant_scoped`
+   and real-time coverage. In Rust and Python `grouped_refund_changes_verdict`,
+   wait for the expected published result IDs before reading execution SQL.
+   Require the four exact executions in order, passed, failed, failed,
+   passed, and deliveries only on changes as in 009. Live completion alone
+   cannot prove retention. In Python `test_docsite_scheduled_verification_example`
+   require the real schedule to publish the passing then failing windows.
+   Diagnose a catalog failure separately from a verdict. Confirm Rust
+   `predicates_are_typed_bounded_and_tenant_scoped`
    (permission refusal, not a missing table) and
    `refinement_progresses_while_persistence_is_held` (no direct queue state).
    Run uncovered cases by exact selector. Check docs, generation, dependency

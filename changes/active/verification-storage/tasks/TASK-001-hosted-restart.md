@@ -50,10 +50,13 @@ real owners on the isolated installation, without a production toggle,
 compatibility path, second runner or dual writes. Confirm the selected
 queue and both Bifrost registrations on the actual server under test.
 
-Land and verify 009 first. Then 010, 011 and 013 can proceed independently.
-011 supplies the scoped reader to 012. Coordinate shared changes to the
-server builder, the 010/012 browser harness, and the 009/013 runtime and
-fixtures in merge order. These are scheduling conflicts. Serialize Cargo
+Land and verify 009 first to prove grouped settlement before wider rollout.
+This sets delivery order. Tasks 010, 011 and 013 take no input from 009
+and can then proceed independently. 011 supplies the scoped reader to 012.
+Coordinate the server builder, 010/012 browser harness, 009/013 runtime
+and shared fixtures in merge order. In `wyrd-testing/src`, both
+`verification.rs` and `server_journeys/github_pr.rs` name the old queue.
+Keep ordinary fixture calls working until 014 switches them. Serialize Cargo
 on a shared target and do not overlap shared database lifecycles. All five
 PRs must land before 014. Each owns its production logic, consumer and
 focused proof. Return an unproved behavior to its owner before activation.

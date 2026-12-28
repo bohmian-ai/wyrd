@@ -3,7 +3,32 @@
 ## Remaining tasks after TASK-007
 
 **READY** for [009–014](tasks/TASK-001-hosted-restart.md#after-007)
-on `54e481ff5` under approved revision 2 (`352f9471b`). Independent
+under approved revision 2 (`352f9471b`). Claude Code Opus 5.6 at high
+effort used `wyrd-task-review` on `e2f3aa6bb` and returned **REVISE_TASKS**.
+F1 found that grouped dispatch could go unproved until activation. The
+recheck returned **READY** on the revised tasks below. No findings remain
+open. Both reviews were read-only and covered planning only.
+
+- F1 closed. 009 now proves verdict changes on the selected store. The
+  fourth execution's dispatch must refer to the third result even though
+  that result sent nothing. 014 alone owns the two ordinary SDK refund
+  journeys and the Python scheduled example. 013 proves delivery locally.
+- A1–A3 resolved. The shared order explains why 009 lands first and names
+  the shared queue fixtures. 010 and 012 isolate their browser deployments.
+
+The reviewed task blobs for 001 and 009–014, respectively, were
+`b927614aa`, `19e14e3ca`, `932cc97d2`, `780164e83`, `2c60af93c`,
+`2b6910742` and `33df77c71`. Design `79490686d` is unchanged.
+
+For 009 item 4 use the linked refund Service with `refund-hooks` and
+control its group window. It judges the latest fact. The existing support
+fixture judges all turns and cannot recover after a failure. Confirm the
+selected store after restart in 010. Actual remote execution remains
+part of 011's proof.
+
+### Initial readiness review
+
+On base `54e481ff5` under approved revision 2, independent
 read-only `wyrd-task-review` returned **REVISE_TASKS** on the first pass.
 The revised 011 requires a peer to distinguish the queued winner from
 a private candidate before and after publication. The revised 013 checks

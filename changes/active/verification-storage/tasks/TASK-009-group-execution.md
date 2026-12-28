@@ -38,12 +38,16 @@ Keep scheduling and the selection digest unchanged. Follow [shared proof](TASK-0
    history read and one batched selector read per nonempty level. Compare
    totals and waves at equal depth, check actual values and seeded pruning.
    A member-only probe misses the first read. Retain 004's live read limits.
-4. **REQ-009, 010, 012, 013.** On integrated storage use the existing Rust
-   and Python `grouped_refund_changes_verdict` journeys. Observe publication
-   by the expected result identity before checking SQL. Require four exact
-   executions in order, passed, failed, failed, passed, and dispatch only
-   on changes. Completion alone cannot prove publication.
+4. **REQ-009, 010, 012, 013.** In the selected group fixture use
+   [on_verdict_change](../../../../fixtures/cards/verify_in_real_time/refund.yaml#L15).
+   Drive four successive snapshots of one group through the worker to
+   settlement. Require passed, failed, failed, passed and exactly one
+   dispatch each for the second and fourth executions only. Compare each
+   dispatch's current and previous result IDs and verdicts. The fourth
+   must refer to the third, even though the third sent nothing. Match all
+   four published winners to their settled execution and result IDs.
 
 Locally select the two named `server_verification` cases in
-`pg_verification_groups::selected` and the reader gap. 014 owns the SDK
-runs once. Reuse 001's generic takeover and 005's scheduling matrix.
+`pg_verification_groups::selected`, covering item 4 in the same snapshot
+journey, and the reader gap. Reuse 001's generic takeover and 005's
+scheduling matrix.

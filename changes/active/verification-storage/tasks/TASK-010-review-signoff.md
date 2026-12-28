@@ -42,4 +42,6 @@ Select the signoff case in `server_verification`. For item 3 use
 `WYRD_UI_BOARD_FILTER` with `mise run test:board:ui` for
 `Reviews open from Verify and an execution at the admitting set` and
 `Reviews deny a Repository outside the reader's scope`. Check both ran.
-Keep account and unrelated review fixtures on their ordinary path.
+Give these cases a separate selected `BoardReviews` deployment through
+the existing Board harness. Leave the shared ordinary server for the
+other review and account cases.

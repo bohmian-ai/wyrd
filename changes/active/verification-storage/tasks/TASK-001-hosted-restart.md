@@ -32,7 +32,8 @@ Use focused checkpoints within each task.
 | [005](TASK-005-consumer-selection.md) | 002, 004 | Select group sources and activate the snapshot |
 | [006](TASK-006-github-delivery.md) | 002, 004 | Resume missing GitHub deliveries |
 | [007](TASK-007-discovery.md) | 004 | Preserve discovery windows and query costs |
-| [008](TASK-008-activate-storage.md) | 005, 006, 007 | Activate all paths together and verify integration |
+| [007 remediation](TASK-007-remediation.md) | 004 and open 007 candidate | Repair live capture authority and land with 007 |
+| [008](TASK-008-activate-storage.md) | 005, 006, 007 and its remediation | Activate all paths together and verify integration |
 
 Until 008, exercise the actual owners in isolated test composition only.
 Keep ordinary hosted service, installation, grants and registrations intact.

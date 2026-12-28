@@ -303,11 +303,11 @@ Earlier rounds' results stand for everything else and were not run again.
   | Ceilings | the digest is present and well formed |
   | Table identity | it is the one identity the peer's own catalog has for that table |
   | Published `executions` and `execution_history` | every identity is one of the tenant's grants for that table's rows; the lifecycle read beside a history alone is held under that history's grants |
-  | The same tables as stored | the authority is SYSTEM's, which has no revision |
+  | The same tables as stored | the authority has no revision; round 4 below requires the SYSTEM principal instead |
   | Managed rows | they are stated when a managed table is read, and absent otherwise |
 
-  The identity comes from the catalog's registration cache, which the peer's
-  schema lookup already needs, so a read costs no further statement.
+  The identity comes from the catalog's registration cache. While that cache
+  is not listening it cost a second statement, which round 4 below removes.
   `Scribe::catalog()` therefore no longer depends on the `bench` feature.
   The network fixture now sends a complete boundary. Its refusals take the
   digest anew, so only the part under test is wrong.
@@ -326,6 +326,61 @@ reverted:
 The network journey covers an ordinary table and `approvals`. Published
 executions are covered by the unit test alone, from the leader's boundary to
 the peer's decision. Real distributed execution of them stays with 008.
+
+### Repair of review round 4
+
+Tested tree: `@@CODE@@`. It repairs F2 and F7 of [review.md](../review.md).
+Earlier rounds' results stand for everything else and were not run again.
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- bifrost-oracle 'test(boundary::) + test(follower::) + test(dispatcher::) + test(oracle::tests::part1::)'` | 34 passed |
+| `mise run dev:test -- wyrd-server-bifrost 'test(peer_authority::) + test(peer_service::)'` | 7 passed |
+| `mise run dev:test -- bifrost-ingest 'test(tail_rpc::)'` | 11 passed |
+| `cargo nextest run --locked -p wyrd-testing --test oracle -P journey --test-threads 1 --run-ignored=all` through `mise exec` and `with-test-postgres.sh`, with `leaf_predicates_round_trip_and_execute`, `an_uncached_table_costs_a_fragment_one_catalog_statement` and `peer_context_refusals` of `peer_network::security` | 3 passed |
+| The same with `--test server_transport` and the two `scribe_tail_` tests of `pg_grpc_ingest_smoke` | 2 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run check:tenant-isolation`, `mise run check:deps`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+| `mise run codegen:check` | passed, with the repository's pinned pnpm 11.4.0 first on `PATH`; the machine's own pnpm 9 cannot install the workspace |
+
+`peer_context_refusals`, the `server_transport` tests and `codegen:check` ran
+before the last edit, which only gave the follower's schema resolution a span.
+
+- **F2, SYSTEM.** The boundary states whether its reader is the SYSTEM
+  principal, taken from the principal's kind. Only that reader opens
+  `executions` and `execution_history` as stored. A user without a revision is
+  refused, although its digest is taken anew.
+- **F2, retained authority.** A listing carries the query's permission digest.
+  Scribe refuses an empty one and keeps it with the capture. Before it reads
+  the catalog, decodes the plan or resolves a provider, the peer requires every
+  assignment's capture to be retained for that query and table under exactly
+  the fragment's digest. A valid but wider boundary therefore no longer opens
+  a capture taken for a restricted reader.
+- **F7.** The peer judges the boundary, then the captures, from its own memory,
+  and only then the catalog. `BifrostCatalog::assignment_table` returns the
+  table's identity and schema together. The follower reads by that schema and
+  reloads it only when the leader signed another version.
+
+  With nothing cached, over the real peer listener:
+
+  | Fragment | PostgreSQL statements |
+  |---|---|
+  | An incomplete boundary | 0 |
+  | A boundary its capture was not taken under | 0 |
+  | A valid one | 1 |
+
+Each check was seen to fail its test under a temporary production fault, since
+reverted:
+
+| Fault | Failure |
+|---|---|
+| SYSTEM is inferred from a missing revision | a user without a revision opens stored executions |
+| The capture's digest is not checked | a restricted query's capture opens under a tenant-wide scope |
+| The catalog is read before the local checks | an incomplete boundary costs one statement |
+| The follower resolves its schema again | a valid fragment costs two statements |
+
+The network journey opens stored executions as SYSTEM through a boundary that
+states it. That the boundary states it for `PrincipalKind::System` alone is
+proved by the unit test, from the principal to the peer's decision.
 
 #### Serving-only uses left for 008
 
@@ -476,6 +531,8 @@ Keep cross-surface integration in 008.
    | A peer admits a table only under the boundary its digest stands for | `a_peer_admits_only_the_boundary_its_digest_stands_for`, and `leaf_predicates_round_trip_and_execute` over the peer network |
    | A peer refuses an incomplete boundary, or one for another table identity, under its own digest | `a_peer_refuses_an_incomplete_boundary_under_its_own_digest`, and the same network journey |
    | A peer reads published executions only under their grants | `a_peer_reads_executions_only_under_their_grants` |
+   | A peer opens executions as stored for the SYSTEM principal alone | the same test, and `leaf_predicates_round_trip_and_execute` over the peer network |
+   | A peer opens a capture only under the permission digest it was taken for | `a_capture_authorizes_only_the_permission_digest_it_was_taken_for`, and the same network journey |
    | A hidden execution explains and profiles like an absent one | `a_hidden_execution_explains_like_an_absent_one` |
    | Gate refuses writes to both names before Scribe, wildcard administrators and SYSTEM included | `public_result_table_writes_are_refused_for_every_principal` |
    | A summary reader is refused the history, alone or joined | `open_in_query_reads_what_verify_shows` |

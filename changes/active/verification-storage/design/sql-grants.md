@@ -19,6 +19,9 @@ to those identities. Summary access alone permits no history. At least
 one history permission is required to query history. The caller sees only
 permitted kinds, even with `SELECT *` or `COUNT(*)`. A predicate grants
 nothing. See [selection and access](notes.md#selection-and-access).
+[Live capture authorization](notes.md#live-capture-authorization) binds
+each physical source separately. A history-only read may use the lifecycle
+to select authorized records without granting access to `executions`.
 Output access requires no progress permission. A winning summary can
 precede detail. Cancellation carries no verdict. Conflicting terminal
 identities fail closed. Use dedicated reads for live progress.

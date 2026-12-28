@@ -1,5 +1,22 @@
 # Verification storage review
 
+## TASK-007 remediation readiness
+
+**READY** for [TASK-007-remediation](tasks/TASK-007-remediation.md)
+under approved revision 2. Claude Code Opus 5.6 at high effort reviewed
+the delivery sources and returned **FIX_REQUIRED** on task blob
+`ef4a02a5d`. The corrected task `30814d9b1` addresses all five findings.
+It preserves warm UID lookups across publication, forces a fresh cut on
+fingerprint mismatch, assigns refusal auditing, separates peer v6 from
+membership v1 and places successful local discovery in the registered
+Postgres fixture.
+
+The same model and effort rechecked the supplied revised task, authority
+and source excerpts against the first review and returned **READY**.
+The coordinator verified matching task blobs in both worktrees. This
+verdict covers planning only. Keep F2 and F7 open for independent review
+of the combined 007 candidate before merge and 008 activation.
+
 ## Revision 2 task readiness
 
 **READY** for [TASK-007 F2](tasks/TASK-007-discovery.md#revision-for-f2--two-execution-sources-and-one-discovery-query)

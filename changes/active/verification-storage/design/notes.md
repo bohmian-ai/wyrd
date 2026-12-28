@@ -72,15 +72,67 @@ unrelated data. Restrict rows to permitted kinds and trusted parents
 before caller expressions. An output-only reader counts only outputs,
 even with no predicate. Internal assembly confers no intermediate rights.
 
-Bind the contributing identities, tenant, authorization revision, ceilings,
-parent scope and pinned cut to the query. Validate them on peers before
-source access. Recheck current authority for cached plans, later pages,
-stream output and profile reopen. Revocation must prevent further disclosure.
-
 A grant on `executions` includes unfinished and unsuccessful work. Require
 explicit grants for the new surface. Never widen a winner-only role by
 default. Verify search and Query require the same source and parent rights.
 Parent-only callers keep dedicated reads.
+
+### Live capture authorization
+
+An output-only caller can count winning outputs for authorized parents
+on any Oracle node. Oracle may use lifecycle records to select those
+outputs. That use grants no summary or progress access. The same limits
+apply to joins, cached plans, later pages and stream output. Recheck
+current authority before further disclosure and on profile reopen. Restricted
+plans and profiles may show `RestrictedExec` and the final authorized row
+count. They must hide physical estimates and intermediate metrics that
+distinguish hidden records from absent ones.
+
+**Oracle decides what the caller may read.** Bind the verified tenant,
+operation, authorization revision, ceilings, trusted parent scope and
+contributing logical rights to the query and its pinned sources. Include
+each physical `TableUid` separately from the [logical grants](sql-grants.md).
+Only an explicit SYSTEM principal may request raw execution reads. Neither
+an absent revision nor the cluster certificate confers that authority.
+
+**Scribe validates before listing.** Even an empty `ListActiveStreams`
+response reveals a publication revision. Send the authorization boundary
+once per listing. Apply the same [receiver checks](../../../../architecture/wyrd-security-posture.md#peer-identity-and-distributed-oracle)
+locally and over the peer connection. Validate the attempt, tenant, scope,
+target and fence, deadline, body digest, protocol and resource limits.
+Compare the pinned physical UID with Scribe's registration before opening
+metadata or capturing live data. Use private peer v6 for listings and
+fragments. Membership continues to advertise tail capability v1.
+
+**Fragments reuse the capture.** Scribe computes the permission digest
+and retains it with the attempt, tenant, table identity and expiry for
+each nonempty capture. Each fragment carries the digest alone as evidence
+of the delegated permissions. Check every assignment against retained
+state before plan decoding or provider access. Never reopen lost captures.
+A refusal takes precedence over a sibling outage. Release sibling captures
+and audit each security refusal once on the system-owner chain until
+trusted receiver state binds a tenant, then on that tenant's chain.
+
+#### Receiver catalog cost
+
+Per Scribe, table and attempt, reject locally invalid requests before SQL.
+A cold listing costs one catalog statement even when empty. Retain the UID
+in the existing registration cache across publication, including on idle
+Scribes. Definition edits and listener loss invalidate that reuse. A UID
+alone cannot supply schema or layout. A warm listing costs zero statements.
+
+Defer document reads until an authorized fragment needs a schema. Reuse
+the schema or immutable metadata reference from listing. If only the UID
+was warm, share at most one first-use lookup across the capture. A schema
+fingerprint mismatch permits one fresh read bypassing both caches. Reject a
+changed UID before opening the document. A second mismatch ends the read.
+These internal waits add no verification query, RPC or role lookup.
+[Discovery budgets](../spec.md#cost-of-changed-reads) remain unchanged.
+
+[007 remediation](../tasks/TASK-007-remediation.md#acceptance-and-execution-record)
+owns the focused proof, including the registered local success case and
+database-free refusal checks. [008](../tasks/TASK-008-activate-storage.md)
+owns integrated visibility and revocation across local and peer sources.
 
 ### First proof and cutover
 
@@ -187,7 +239,7 @@ then replace all inseparable producers and consumers together.
    check current access to the trusted parent and sensitive content before
    resolving selected detail through fixed tenant-scoped SYSTEM queries.
    [Public SQL](../../../../architecture/wyrd-security-posture.md#L321-L337) filters before expressions on
-   every tier. Keep independent input, event, output and summary grants.
+   every tier. Keep independent input, progress, output and summary grants.
    Queued input requires published activation, progress a validated published
    terminal selection, and output a winning result. Direct records follow
    delivery. Preserve separate approval and evidence access and exact private

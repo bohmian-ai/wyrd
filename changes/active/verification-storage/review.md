@@ -194,10 +194,8 @@ acceptance remain open.
 
 ## TASK-012
 
-- **Candidate:** `a4bd27f2c` (base `5959d0f235`, `main` `5959d0f235`)
+- **Candidate:** `982dd66b6` (repair of `a4bd27f2c`, plus maintainer `TESTING.md` doc commit `d5205d5a8`; base `5959d0f235`, `main` `5959d0f235`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 1)
-- **Open findings:**
-  - **F1 (REQ-012 — browser bind parity):** `crates/wyrd/wyrd-server/wyrd-ui/tests/board.integration.test.ts:3105-3141` checks placeholder syntax and returned IDs without comparing `executed_params`. Capture Verify's `executed_params` and compare them against the parameters actually submitted on both Query runs.
-  - **F2 (Acceptance item 2 — private-field disclosure):** `board.integration.test.ts:3096-3153` checks `input_digest`, `accepted_revision`, and `accepted_digest` only against the CSV heading. Also assert their absence on the Verify response and both Query results alongside hidden-identity checks.
-- **Cleared:** Real request holds, overlap, exact product-request counts, shared facet values request, session budgets, interaction costs, HTTP admission/claiming/publication, scoped `ExecutionGrants`, held running executions before progress, exact ordered IDs, CSV comparison, registry selection, embedded SPA preflight, ordinary-server isolation, and Rust docs all verified clean.
+- **Verdict:** `PASS` (Round 2)
+- **Closed findings:** F1 (captured Verify's `executed_params` and asserted submitted parameters and server-reported `executed.params` match on both Query runs), F2 (asserted absence of `input_digest`, `accepted_revision`, and `accepted_digest` across Verify's search response, both Query responses, and the downloaded CSV).
+- **Summary:** Proved warm Verify facet/request budgets with Status and Verdict explicitly open together (overlapping search, summary, and one shared values request for both fields; closed facets search+summary only; zero warm session reads and single cold session read; 1-request paging/sorting/regrouping/uncached opening and 0-request closing/cached reopening) and the scoped Verify → Query → edited rerun → CSV download journey over HTTP-admitted, runtime-claimed/published executions (including held running executions before progress and a hidden sibling) on an isolated selected `BoardVerify` deployment reusing TASK-011's `ExecutionGrants` while leaving the shared ordinary Board server intact. Also includes maintainer's `TESTING.md` single-command handoff Clippy update.

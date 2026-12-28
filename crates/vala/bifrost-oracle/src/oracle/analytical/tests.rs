@@ -151,6 +151,28 @@ async fn distributed_rewrites_preserve_physical_requirements() {
     }
 }
 
+/// `state` as the planning session a leader builds distributed plans in, with
+/// three workers and one task for each byte a file scan reads.
+///
+/// # Panics
+/// Panics when the session cannot be composed.
+pub(in crate::oracle) fn planning_session(
+    state: datafusion::execution::SessionState,
+) -> SessionContext {
+    let handle = GraphFixture::new(Utc::now()).execution_handle();
+    let mut state = handle.planning_state(state).expect("the session composes");
+    let config = state.config_mut();
+    config.set_distributed_worker_resolver(AnalyticalWorkerResolver {
+        urls: (1..=3)
+            .map(|port| Url::parse(&format!("http://127.0.0.1:{port}")).expect("fixture URL"))
+            .collect(),
+    });
+    config
+        .set_distributed_file_scan_config_bytes_per_partition(1)
+        .expect("a small scan spreads");
+    SessionContext::new_with_state(state)
+}
+
 /// Names one full-grant execution over `runtime` for fixtures that do not vary the grant.
 fn fixture_execution(runtime: Arc<RuntimeEnv>) -> OracleExecution {
     OracleExecution::new(runtime, crate::resources::ORACLE_PARTITION_MEMORY_BYTES, 4)

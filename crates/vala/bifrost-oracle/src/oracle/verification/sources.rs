@@ -58,14 +58,21 @@ use datafusion::physical_expr::{
     Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, Partitioning,
     PhysicalExpr, PhysicalSortExpr, split_conjunction,
 };
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{
     ChildFilterDescription, FilterDescription, FilterPushdownPhase,
 };
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
+    ExecutionPlanProperties as _, PlanProperties, ReplaceChildrenOptions,
+};
+use datafusion_distributed::{DesiredTaskCountEvent, DesiredTaskCountEventResponse};
 use futures_util::StreamExt as _;
 use serde::Serialize;
 use serde_json::Value;
@@ -802,6 +809,144 @@ impl PublishedExec {
             .iter()
             .all(|demand| kept.contains(demand))
             .then(|| Arc::clone(shown))
+    }
+}
+
+/// Physical optimizer rule that keeps each published source on the node that
+/// planned its query.
+///
+/// The distributed planner ends a stage only below a merge or a repartition.
+/// A source over one file needs neither, so a grouping above it would send the
+/// source to every peer that holds a share of that file. No peer can read it,
+/// and none holds all the rows of an execution it would judge. A merge directly
+/// below the source ends the stage there: peers scan and sort the two stored
+/// tables, and the source reads them on this node. It passes a single
+/// partition through unchanged when nothing is distributed.
+///
+/// A join can end a stage above the source too, to broadcast or shuffle its
+/// rows to the tasks of the other side. [`Self::task_count`] keeps everything
+/// above a source to one task, which leaves such a stage nothing to spread
+/// and makes the planner drop it. The other side would then be read on this
+/// node as well, so it is merged like a [`LiveUnionBoundary`] sibling: peers
+/// still read it, and the join runs here.
+///
+/// It follows every rule that would drop such a merge as redundant.
+///
+/// [`LiveUnionBoundary`]: crate::oracle::live::LiveUnionBoundary
+#[derive(Debug)]
+pub(in crate::oracle) struct PublishedBoundary;
+
+impl PublishedBoundary {
+    /// Whether `plan` is or holds a published source.
+    ///
+    /// # Errors
+    /// Never fails: the visit does not.
+    fn holds_source(plan: &Arc<dyn ExecutionPlan>) -> DataFusionResult<bool> {
+        plan.exists(|node| Ok(node.is::<PublishedExec>()))
+    }
+
+    /// Answers the distributed planner that a published source and whatever
+    /// reads one runs as a single task, and leaves any other node to it with
+    /// `None`.
+    ///
+    /// # Errors
+    /// Returns the error of searching the node's plan for a source, which
+    /// fails the planning of the query.
+    pub(in crate::oracle) fn task_count(
+        event: DesiredTaskCountEvent<'_>,
+    ) -> Option<DataFusionResult<DesiredTaskCountEventResponse>> {
+        match Self::holds_source(event.plan) {
+            Ok(false) => None,
+            Ok(true) => Some(Ok(DesiredTaskCountEventResponse::maximum(1))),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// `node` with each input that holds no published source merged, when
+    /// another input does.
+    ///
+    /// An input partitioned by its values stays as it is. The repartition that
+    /// placed it already ends a stage, and an operator above may rely on the
+    /// placement.
+    ///
+    /// # Errors
+    /// Returns the error of rebuilding `node` over its merged inputs.
+    fn merge_siblings(
+        node: Arc<dyn ExecutionPlan>,
+    ) -> DataFusionResult<Transformed<Arc<dyn ExecutionPlan>>> {
+        let children = node.children();
+        let held = children.iter().map(|child| Self::holds_source(child));
+        let held = held.collect::<DataFusionResult<Vec<_>>>()?;
+        if held.iter().all(|held| *held) || !held.contains(&true) {
+            return Ok(Transformed::no(node));
+        }
+        let merged = children.into_iter().zip(held).map(|(child, held)| {
+            let placed = !matches!(
+                child.output_partitioning(),
+                Partitioning::RoundRobinBatch(_) | Partitioning::UnknownPartitioning(_)
+            );
+            let merges =
+                child.is::<SortPreservingMergeExec>() || child.is::<CoalescePartitionsExec>();
+            let child = Arc::clone(child);
+            if held || placed || merges {
+                return child;
+            }
+            match child.output_ordering().cloned() {
+                Some(order) => Arc::new(SortPreservingMergeExec::new(order, child)),
+                None => Arc::new(CoalescePartitionsExec::new(child)) as Arc<dyn ExecutionPlan>,
+            }
+        });
+        let merged = merged.collect();
+        let recompute = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+        node.replace_children(merged, recompute)
+            .map(Transformed::yes)
+    }
+}
+
+impl PhysicalOptimizerRule for PublishedBoundary {
+    /// Merges each input of every published source in the order it is read,
+    /// and whatever is read beside a source.
+    ///
+    /// # Errors
+    /// Returns the error of rebuilding an operator over its merged inputs.
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|node| {
+            let Some(source) = node.downcast_ref::<PublishedExec>() else {
+                return Self::merge_siblings(node);
+            };
+            let merged = source
+                .inputs
+                .iter()
+                .zip(&source.order)
+                .map(|(input, order)| {
+                    if input.is::<SortPreservingMergeExec>() {
+                        return Arc::clone(input);
+                    }
+                    Arc::new(SortPreservingMergeExec::new(
+                        order.clone(),
+                        Arc::clone(input),
+                    ))
+                });
+            let merged = merged.collect();
+            let recompute = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+            node.replace_children(merged, recompute)
+                .map(Transformed::yes)
+        })
+        .map(|transformed| transformed.data)
+    }
+
+    /// Names the rule in `DataFusion` optimizer traces.
+    fn name(&self) -> &'static str {
+        "bifrost_published_boundary"
+    }
+
+    /// Asks `DataFusion` to verify the rewrite preserved the plan schema.
+    fn schema_check(&self) -> bool {
+        true
     }
 }
 

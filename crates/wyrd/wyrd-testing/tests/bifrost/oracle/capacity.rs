@@ -962,6 +962,7 @@ async fn prove_heterogeneous_local_capacity() -> Result<(), JourneyError> {
         .map(|(node, snapshot)| BifrostNodeSpec {
             node_id: node.node_id,
             roles: node.roles.clone(),
+            target: None,
             oracle: Some(TestOracleResources {
                 system_resources: Some(snapshot),
                 ..TestOracleResources::default()

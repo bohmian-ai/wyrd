@@ -73,9 +73,11 @@ use wyrd_sql::queries::verifier_executions::{
 use wyrd_sql::row_types::cards::CardStatus;
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
+mod grants;
 mod lifecycle;
 
-pub use lifecycle::{LOSING_SCORE, PublishedLifecycle};
+pub use grants::ExecutionGrants;
+pub use lifecycle::{LOSING_SCORE, PublishedLifecycle, store_losing_outcome};
 
 /// An outcome of `verdict` whose one `drift` requirement scored the `latency`
 /// feature `score` against a threshold of one.

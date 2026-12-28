@@ -122,6 +122,9 @@ pub struct BifrostNodeSpec {
     pub node_id: NodeId,
     /// Roles enabled on this pod.
     pub roles: BTreeSet<BifrostRuntimeRole>,
+    /// Process target the pod boots as. `None` derives it from the roles,
+    /// which cannot tell `worker` from `direct`: both run the same owners.
+    pub target: Option<ServerTarget>,
     /// Optional Oracle-local resource placement.
     pub oracle: Option<TestOracleResources>,
     /// Optional accelerated role cadence applied only by test-support builders.
@@ -151,6 +154,8 @@ pub struct BifrostClusterSpec {
     gateway_provider_root: Option<url::Url>,
     /// Whether every node keeps its own sampled server diagnostics.
     self_collect_server_traces: bool,
+    /// Whether every node shares one store whose queue selects progress.
+    selected_progress: bool,
 }
 
 /// The exact Bifrost owners of one `bifrost-maintenance` node.
@@ -244,6 +249,21 @@ impl BifrostClusterSpec {
         self
     }
 
+    /// Boots every node on one fresh database holding the prospective
+    /// `verification_progress` migration, answering the public verification
+    /// SQL sources from the histories it selects.
+    ///
+    /// Delegates to
+    /// [`crate::server::WyrdTestServerBuilder::with_selected_progress_for_test`]
+    /// on every start and restart, so the pod that writes, the one that plans
+    /// a query and the ones that execute it never disagree on the format. As
+    /// there, a test creates the two Bifrost tables itself.
+    #[must_use]
+    pub fn with_selected_progress_for_test(mut self) -> Self {
+        self.selected_progress = true;
+        self
+    }
+
     /// Applies one raw process observation to every Oracle node.
     ///
     /// Restarted nodes retain this observation and rerun the production policy;
@@ -286,6 +306,7 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
+            selected_progress: false,
         }
     }
 
@@ -310,6 +331,7 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
+            selected_progress: false,
         }
     }
 
@@ -336,6 +358,7 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
+            selected_progress: false,
         }
     }
 
@@ -360,6 +383,7 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
+            selected_progress: false,
         }
     }
 
@@ -391,6 +415,7 @@ impl BifrostClusterSpec {
                         .iter()
                         .copied()
                         .collect(),
+                    target: Some(*target),
                     oracle: Some(TestOracleResources {
                         system_resources: Some(pod_floor),
                         ..TestOracleResources::default()
@@ -404,6 +429,7 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
+            selected_progress: false,
         }
     }
 
@@ -429,6 +455,7 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
+            selected_progress: false,
         }
     }
 
@@ -437,6 +464,7 @@ impl BifrostClusterSpec {
         BifrostNodeSpec {
             node_id: NodeId::new(uuid::Uuid::from_u128(id)),
             roles: roles.into_iter().collect(),
+            target: None,
             oracle: None,
             role_timing: None,
         }
@@ -903,6 +931,8 @@ pub struct WyrdTestCluster {
     gateway_provider_root: Option<url::Url>,
     /// Whether every node start and restart keeps its own server diagnostics.
     self_collect_server_traces: bool,
+    /// Whether every node start and restart selects progress on the shared store.
+    selected_progress: bool,
     /// Scoped transport fault state.
     faults: OracleFaultController,
     /// Read-only process telemetry handle.
@@ -1710,17 +1740,19 @@ impl WyrdTestCluster {
         let oracle_runtime = spec.oracle_runtime.clone();
         let gateway_provider_root = spec.gateway_provider_root.clone();
         let self_collect_server_traces = spec.self_collect_server_traces;
+        let selected_progress = spec.selected_progress;
         let process = process_telemetry()?;
         // `explicit_root` is the storage root to reuse (a shared or a
         // caller-declared dedicated root); `None` selects a temporary root.
         let (fixture, explicit_root) = match resource_source {
             ClusterResourceSource::Owned { dedicated_root } => {
-                let fixture = Arc::new(
-                    PgFixture::start()
-                        .await
-                        .map_err(|error| ClusterError::Resource(error.to_string()))?,
-                );
-                (fixture, dedicated_root)
+                let fixture = if selected_progress {
+                    PgFixture::start_selecting_progress().await
+                } else {
+                    PgFixture::start().await
+                };
+                let fixture = fixture.map_err(|error| ClusterError::Resource(error.to_string()))?;
+                (Arc::new(fixture), dedicated_root)
             }
         };
         let tenant = fixture.data_tenant_id();
@@ -1796,7 +1828,8 @@ impl WyrdTestCluster {
         let mut nodes = BTreeMap::new();
         for node in spec.nodes {
             let data_root = Arc::new(create_data_root(node.oracle.as_ref())?);
-            let process_role = process_target_for_roles(&node.roles).ok_or_else(|| {
+            let derived = || process_target_for_roles(&node.roles);
+            let process_role = node.target.or_else(derived).ok_or_else(|| {
                 ClusterError::Resource(format!(
                     "node {} has no exact public process target",
                     node.node_id.as_uuid()
@@ -1835,6 +1868,7 @@ impl WyrdTestCluster {
             oracle_runtime,
             gateway_provider_root,
             self_collect_server_traces,
+            selected_progress,
             faults: OracleFaultController::default(),
             telemetry: process.forge_capture.clone(),
             oracle_peer_tls,
@@ -1858,6 +1892,12 @@ impl WyrdTestCluster {
     }
 
     /// Construct and bind one replacement server from retained node resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::Resource`] when the cluster holds no such node,
+    /// and the failure to install process telemetry or to start or bind the
+    /// server.
     async fn build_node(&self, node_id: NodeId) -> Result<WyrdTestServer, ClusterError> {
         let resources = self
             .nodes
@@ -1911,6 +1951,9 @@ impl WyrdTestCluster {
         }
         if self.self_collect_server_traces {
             builder = builder.with_server_trace_self_collection_for_test();
+        }
+        if self.selected_progress {
+            builder = builder.with_selected_progress_for_test();
         }
         builder = builder.with_forge_process_role_for_test(resources.process_role);
         builder = builder.with_forge_interval(self.forge_interval);
@@ -2740,7 +2783,7 @@ fn is_exact_reclaimed_panic_row(row: &(String, i32, Option<String>, bool, bool))
 
 /// Maps one exact concrete role set to its public process target.
 fn process_target_for_roles(roles: &BTreeSet<BifrostRuntimeRole>) -> Option<ServerTarget> {
-    // `worker` shares `direct`'s owners; Bifrost journeys run `direct`.
+    // `worker` shares `direct`'s owners; a journey wanting it names the target.
     [
         ServerTarget::Combined,
         ServerTarget::Direct,

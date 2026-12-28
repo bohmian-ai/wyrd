@@ -450,7 +450,8 @@ impl BoardReviews {
     }
 
     /// Wait until every reporting Verifier of `generation` has its verdict and
-    /// the gated one waits for its approval.
+    /// the gated one waits for its approval, which the review's own members show
+    /// unless the queue selects progress.
     ///
     /// # Panics
     /// Panics when that takes more than two minutes.
@@ -461,19 +462,29 @@ impl BoardReviews {
             "generation": generation,
         });
         let uri = format!("/v1/tenants/{TENANT}/verification/reviews/members");
+        let selects = deployment.server.state().postgres.wyrd().selects_progress();
         let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
         loop {
             let (_, page) = deployment.post(&deployment.jwt, &uri, &select).await;
-            let count = page["items"].as_array().map_or(0, |items| {
-                items
-                    .iter()
-                    .filter(|item| {
-                        let verdict = item["execution"]["verdict"].as_str();
-                        verdict.is_some_and(|verdict| ["passed", "failed"].contains(&verdict))
-                    })
-                    .count()
-            });
-            if count == REPORTING.len() && Self::parked(deployment).await {
+            let count = |field: &str, wanted: &[&str]| {
+                page["items"].as_array().map_or(0, |items| {
+                    items
+                        .iter()
+                        .filter(|item| {
+                            item["execution"][field]
+                                .as_str()
+                                .is_some_and(|value| wanted.contains(&value))
+                        })
+                        .count()
+                })
+            };
+            if count("verdict", &["passed", "failed"]) == REPORTING.len()
+                && if selects {
+                    Self::parked(deployment).await
+                } else {
+                    count("status", &["waiting"]) == 1
+                }
+            {
                 return;
             }
             assert!(
@@ -484,8 +495,8 @@ impl BoardReviews {
         }
     }
 
-    /// Whether the one execution still unfinished waits for its approval, which
-    /// its inspection tells on either queue.
+    /// Whether the one execution still unfinished waits for its approval, as its
+    /// inspection tells. A queue that selects progress publishes it as pending.
     ///
     /// # Panics
     /// Panics when the executions cannot be read.

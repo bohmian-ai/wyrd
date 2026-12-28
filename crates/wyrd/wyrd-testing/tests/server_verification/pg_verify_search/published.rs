@@ -702,7 +702,8 @@ async fn discovery_costs_the_same_at_one_and_at_fifty() {
 /// An execution refused at admission names the review that refused it, though
 /// it has no input and Verify never lists it. With one such execution and with
 /// fifty the answer is that execution's own generation, for one Bifrost
-/// statement and nothing from PostgreSQL, from one scan sought by execution.
+/// statement and nothing from PostgreSQL, from one scan that rules out every
+/// file of reviews but the one holding that execution.
 /// A reader of the Repository it was admitted under is answered; a reader of
 /// another Card is told no more than for an execution that does not exist.
 ///
@@ -723,6 +724,10 @@ async fn a_refused_execution_names_the_review_that_refused_it() {
             execution.publish(PublishedLifecycle::ENDED);
             let generation = board.review(&[&execution], 7).await.remove(0);
             refused.push((execution.execution().to_string(), generation));
+            // Ten to a file, no two files holding a common range of executions.
+            if index % 10 == 0 {
+                board.server.flush_bifrost().await.expect("Scribe flushes");
+            }
         }
         board.server.flush_bifrost().await.expect("Scribe flushes");
         forget_read_cuts(
@@ -766,6 +771,17 @@ async fn a_refused_execution_names_the_review_that_refused_it() {
     };
     let (_, predicate) = scan.split_once("predicate: ").expect("a predicate");
     assert!(predicate.contains("execution_id@"), "{plan}");
+    let files = board
+        .server
+        .published_hot_files_for_test(
+            board.server.data_tenant_id(),
+            "bifrost.github",
+            "pull_request_reviews",
+        )
+        .await
+        .expect("published files read");
+    assert!(files.len() >= 5, "{} files hold the reviews", files.len());
+    assert_eq!(unpruned(scan), 1, "of {} files: {plan}", files.len());
 
     let (_, inside) = board.reader("review-reader", &[&board.card], &[]).await;
     let answer = board.read(&inside, &review(execution), None).await;

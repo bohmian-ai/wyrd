@@ -387,6 +387,7 @@ impl Deployment {
         assert_eq!(served["execution_id"], execution.to_string());
         assert_eq!(served["result"]["outcome"]["verdict"], "passed", "{served}");
         let decided = occurrence(&served);
+        assert_eq!(decided["approval_id"], approval);
         assert_eq!(decided["status"], "approved");
         assert_eq!(decided["actor_id"], approver.to_string());
         assert_eq!(decided["reason"], "reviewed the diff");

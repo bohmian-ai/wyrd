@@ -123,3 +123,28 @@ Limits:
   second. That fits an approved execution resumed by the documented
   one-minute park recheck instead of the decision's wake. The passing run
   kept no trace, so the cause is not confirmed.
+
+### Repair of review round 1
+
+Tested tree: the commit that adds this section, on `c4e7e483f3`. Only test
+code changed.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey -- server_verification` with exact selectors for the two approval cases and `a_refused_execution_names_the_review_that_refused_it` | 3 passed |
+| `mise run test:board:ui` with the filter above | the same 3 passed, two on the selected deployment and one on the ordinary one |
+| `mise exec -- cargo clippy --locked -p wyrd-testing --test server_verification --test server_platform -- -D warnings` | passed |
+| `mise run fmt:check`, `mise exec -- git diff --check` | passed |
+
+- **F1.** The 50 refusals are flushed in batches whose execution ranges do
+  not overlap. The test requires at least five published files and exactly
+  one that the scan could not rule out. With the filter temporarily replaced
+  by one that cannot prune, the plan reported `6 total → 6 matched`, where
+  the new assertion requires 1. That run stopped at the earlier predicate
+  assertion, so the new one was not itself reached.
+- **F2.** The ordinary deployment again settles only when the review's own
+  members show one `waiting`. Inspection decides on the selected deployment
+  alone.
+- **F3.** `decided_once` requires the completed occurrence to keep the
+  original `approval_id`, on both stores.
+- **Timing.** The restart journey took 15 seconds in this run.

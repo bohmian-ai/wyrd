@@ -50,14 +50,17 @@ Keep query construction at VerifySql and authorization at Oracle. Use
    by `ExecutionGrants`. Beside its three running and three ended executions, a
    sibling Service has one of each. All eight are queued over HTTP, then claimed
    and published by the production runtime. An administrator's SQL first shows
-   all eight lifecycles and progress for the ended four alone. Verify, the Query answer and the Query table must each hold
-   the three running IDs once, in order. The statement is then edited to
+   all eight lifecycles and progress for the ended four alone. Verify, the Query
+   answer and the Query table must each hold the three running IDs once, in
+   order. The statement is then edited to
    `SELECT *` over the other statuses with its original binds, and must return
    the three ended IDs with their known status, verdict and result. The
-   downloaded file's heading and every parsed cell must equal that answer. It
-   fails if a withheld ID, Service name or Card UID appears in either page,
-   either answer or the file, or if the file names `input_digest`,
-   `accepted_revision` or `accepted_digest`.
+   downloaded file's heading and every parsed cell must equal that answer. Both
+   Query runs must submit, and the server must report binding, exactly the
+   `executed_params` Verify's search returned. It fails if a withheld ID,
+   Service name or Card UID appears in either page, any answer or the file, or
+   if `input_digest`, `accepted_revision` or `accepted_digest` appears in
+   Verify's search answer, either Query answer or the file.
 
 Use one filtered `mise run test:board:ui` invocation via
 `WYRD_UI_BOARD_FILTER`. Keep [the Board case registry](../../../../crates/wyrd/wyrd-testing/tests/server_platform/identity_ui_e2e.rs#L156)
@@ -82,6 +85,17 @@ code changed. The page already sent one values request for both facets.
 checks the embedded SPA at that server's origin. Both cases read only that
 server, and the second also reads both published sources by name. The shared
 ordinary Board server is unchanged.
+
+Round 1 repair, on `a4bd27f2ce`. Only the Query case's assertions changed, so
+the Rust checks above still hold. The filtered `test:board:ui` command passed
+both cases again, as did UI `pnpm run check` and `git diff --check`.
+
+- **F1.** The case now compares Verify's `executed_params` with the parameters
+  in each Query request and with the server's `executed.params`. A handoff or
+  edit that changes a bind fails even when every expected ID still returns.
+- **F2.** The three private selection fields are now checked in the whole text
+  of Verify's search answer, both Query answers and the file, beside the
+  hidden identities. A disclosure outside the CSV heading fails.
 
 Limits:
 

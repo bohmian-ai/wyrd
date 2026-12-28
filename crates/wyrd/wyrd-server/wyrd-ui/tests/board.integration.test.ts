@@ -3097,7 +3097,17 @@ test(
       const holdsNothingWithheld = (text: string) => {
         for (const secret of withheld) expect(text).not.toContain(secret);
       };
+      // The storage's own selection stays private even to every column.
+      const holdsNothingPrivate = (text: string) => {
+        holdsNothingWithheld(text);
+        for (const name of ['input_digest', 'accepted_revision', 'accepted_digest']) expect(text).not.toContain(name);
+      };
+      const searched = j.page.waitForResponse((response) => requestTo('POST', '/verification/search')(response.request()));
       await j.signIn(verify.reader, consolePath(api.tenant.key, '/verify', { ...bounds, status: ['running'] }));
+      const found = await (await searched).text();
+      holdsNothingPrivate(found);
+      const { executed_params: binds } = JSON.parse(found) as { executed_params: unknown[] };
+      expect(binds).toHaveLength(3);
       await expectVerifyIds(j, running);
       await waitVisible(j.page.getByText(`${running.length} executions`, { exact: true }));
       holdsNothingWithheld(await j.page.content());
@@ -3107,16 +3117,27 @@ test(
       await expect.poll(() => sql.inputValue()).toContain('bifrost.verification.executions');
       const opened = await sql.inputValue();
 
-      /** Run what the editor holds, and return the answer once the page shows its executions. */
+      /** Run what the editor holds under Verify's own binds, and return the answer once the page shows its executions. */
       const run = async (expected: readonly string[]) => {
         const answered = j.page.waitForResponse((response) => requestTo('POST', '/analytics/execute')(response.request()));
         await button(j, 'Run query').click();
-        const text = await (await answered).text();
-        holdsNothingWithheld(text);
-        const { outcome } = JSON.parse(text) as {
+        const response = await answered;
+        const { target, selections } = response.request().postDataJSON() as {
+          target: { definition: { spec: { parameters: Array<{ name: string; default: unknown }> } } };
+          selections: { variables?: Record<string, unknown> };
+        };
+        const submitted = target.definition.spec.parameters.map((each) => ({ [each.name]: each.default }));
+        expect({ ...Object.assign({}, ...submitted), ...selections.variables }).toEqual(
+          Object.fromEntries(binds.map((bind, index) => [`p${index + 1}`, bind])),
+        );
+        const text = await response.text();
+        holdsNothingPrivate(text);
+        const { executed, outcome } = JSON.parse(text) as {
+          executed: { params: unknown[] };
           outcome: { state: string; result: { columns: Array<{ name: string }>; rows: unknown[][] } };
         };
         expect(outcome.state, text).toBe('populated');
+        expect(executed.params).toEqual(binds);
         const { rows } = outcome.result;
         const columns = outcome.result.columns.map(({ name }) => name);
         const of = (name: string) => rows.map((row) => row[columns.indexOf(name)]);
@@ -3146,11 +3167,9 @@ test(
       const downloading = j.page.waitForEvent('download');
       await button(j, 'Download CSV').click();
       const file = await readFile(await (await downloading).path(), 'utf8');
-      holdsNothingWithheld(file);
+      holdsNothingPrivate(file);
       const [heading, ...cells] = parseCsv(file);
       expect(heading).toEqual(rerun.columns);
-      // The storage's own selection stays private even to every column.
-      for (const name of ['input_digest', 'accepted_revision', 'accepted_digest']) expect(heading).not.toContain(name);
       const written = (cell: unknown) =>
         cell === null ? '' : typeof cell === 'object' ? JSON.stringify(cell) : String(cell);
       expect(cells).toEqual(rerun.rows.map((row) => row.map(written)));

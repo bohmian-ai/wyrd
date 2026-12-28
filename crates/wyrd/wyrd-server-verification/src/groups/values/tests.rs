@@ -463,6 +463,8 @@ fn a_selection_is_whole_or_deferred() {
 /// failure or keeps memory.
 #[test]
 fn many_sources_are_charged_before_they_are_kept() {
+    /// Sources selected, half of them won and half refused: enough that what
+    /// is kept for each one outweighs what a selection costs at any size.
     const SOURCES: usize = 50;
     let mut store = Store::new();
     let reason = "x".repeat(16 * 1024);

@@ -209,3 +209,9 @@ taken out of the accounting in turn.
 Limits: directory charges are upper bounds computed from entry sizes, not
 allocator measurements. Refusal is proved at the reader. No running worker
 was put under pressure.
+
+### Repair of review round 2
+
+Rustdoc for the fixture size in `many_sources_are_charged_before_they_are_kept`.
+No code changed, so the round 1 repair's evidence, from `042a2b883`, stands.
+`mise run fmt:check` and `mise exec -- git diff --check` passed.

@@ -1,5 +1,46 @@
 # Verification storage review
 
+## Remaining tasks after TASK-007
+
+**READY** for [009–014](tasks/TASK-001-hosted-restart.md#after-007)
+under approved revision 2 (`352f9471b`). Claude Code Opus 5.6 at high
+effort used `wyrd-task-review` on `e2f3aa6bb` and returned **REVISE_TASKS**.
+F1 found that grouped dispatch could go unproved until activation. The
+recheck returned **READY** on the revised tasks below. No findings remain
+open. Both reviews were read-only and covered planning only.
+
+- F1 closed. 009 now proves verdict changes on the selected store. The
+  fourth execution's dispatch must refer to the third result even though
+  that result sent nothing. 014 alone owns the two ordinary SDK refund
+  journeys and the Python scheduled example. 013 proves delivery locally.
+- A1–A3 resolved. The shared order explains why 009 lands first and names
+  the shared queue fixtures. 010 and 012 isolate their browser deployments.
+
+The reviewed task blobs for 001 and 009–014, respectively, were
+`b927614aa`, `19e14e3ca`, `932cc97d2`, `780164e83`, `2c60af93c`,
+`2b6910742` and `33df77c71`. Design `79490686d` is unchanged.
+
+For 009 item 4 use the linked refund Service with `refund-hooks` and
+control its group window. It judges the latest fact. The existing support
+fixture judges all turns and cannot recover after a failure. Confirm the
+selected store after restart in 010. Actual remote execution remains
+part of 011's proof.
+
+### Initial readiness review
+
+On base `54e481ff5` under approved revision 2, independent
+read-only `wyrd-task-review` returned **REVISE_TASKS** on the first pass.
+The revised 011 requires a peer to distinguish the queued winner from
+a private candidate before and after publication. The revised 013 checks
+both delivery attempts while terminal publication is held. The reviewer
+rechecked both, closed both findings and returned **PASS** for publishing
+the planning changes with TASK-008 removed.
+
+Reviewed design `79490686d`, shared order `94a89ed0a` and task blobs
+009–014 in order were `04552e86a`, `4e8f533a9`, `780164e83`, `282ca2505`,
+`2a91d7e43`, `a5abcec53`. Earlier references to 008 describe the
+superseded plan. This review covers readiness only.
+
 ## TASK-007 remediation readiness
 
 **READY** for [TASK-007-remediation](tasks/TASK-007-remediation.md)
@@ -20,7 +61,7 @@ of the combined 007 candidate before merge and 008 activation.
 ## Revision 2 task readiness
 
 **READY** for [TASK-007 F2](tasks/TASK-007-discovery.md#revision-for-f2--two-execution-sources-and-one-discovery-query)
-and [TASK-008](tasks/TASK-008-activate-storage.md). Independent read-only
+and TASK-008. Independent read-only
 `wyrd-task-review` found no open planning blockers. Reviewed draft spec
 `705773b0e`, delivery task blobs `619946b6d` and `8fe1a3657` at
 `3cb740f31`, cross-checked against `main` at `024900da9` with 007
@@ -45,7 +86,7 @@ blob prefixes in order were `b7ba9fea6`, `98b9e31ae`, `48c15c170`,
 The revised plan closes the earlier dependency and browser evidence gaps.
 001 includes approval SQL in the isolated rename and proves takeover.
 005 drives group activation only after 002 and 004 supply its inputs.
-007 measures server query costs. [008](tasks/TASK-008-activate-storage.md)
+007 measures server query costs. 008
 checks actual Chromium requests with Status and Verdict open together,
 peer filtering, cross-surface journeys and the atomic production cutover.
 
@@ -109,6 +150,7 @@ acceptance remain open.
 ## TASK-007
 
 - **Candidate:** `543a1a8ec` (code `986c9f3f6`, `1ce030efc`; repairs of `85531a504`, `7757a57b4`, `1ddeabe5d`, `56c9d06ac`, `a6c11c632`; base `4fa28d593`, `main` `024900da9`, approved rev 2 `b218797e9`)
+- **Landed:** PR #326 at `54e481ff5` on `main`. The implementation matches `543a1a8ec`. Only the review record changed to include the final verdict.
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 6 — architecture, deletion scope, simplicity, and bounded F8–F10 repairs verified clean; zero structural or local findings)
 - **Closed findings:** Round-1 F1 (scoped Drift pruning), Round-2 F3 (general diagnostic visibility rule + `RestrictedExec`), Round-2 F4 (Gate reservations), Round-2 F5 (prior acceptance evidence), Round-2/3 F6 (rustdoc `# Errors`), Round-4 F2 (SYSTEM principal + capture-time authority + deletion of tag 17), Round-4 F7 (receiver catalog cost model), Round-5 F8 (bound-tenant fragment refusal auditing + `FollowerResolutionError::Refused` separation), Round-5 F9 (capture-scoped failed schema resolution across concurrent/repeated fragments), Round-5 F10 (warm `0 + 0` SQL execution, exact returned IDs, corrupted-plan + decode/resolver counter ordering proof), and nonblocking `TASK-007-discovery.md` `@@CODE@@` cleanup.

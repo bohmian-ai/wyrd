@@ -1,7 +1,7 @@
 ---
 id: TASK-007-remediation
 kind: implementation
-status: review
+status: complete
 spec: SPEC-verification-storage
 spec_revision: 2
 requirements: [REQ-001, REQ-003, REQ-011, REQ-015]
@@ -15,8 +15,7 @@ PASS or merge. Start from the delivery candidate `56c9d06ac`, the Round 4
 findings recorded at `1a1e22946` and the in-flight F2/F7 edits. Pin the
 actual starting diff including unstaged work. Use `4fa28d593` to distinguish
 007 additions from existing owners. This is a separate repair assignment
-within the same delivery. Do not merge 007 to start this task. Review and land them together. [008](TASK-008-activate-storage.md)
-waits for both.
+within the same delivery. Do not merge 007 to start this task. Review and land them together. The [remaining delivery](TASK-001-hosted-restart.md#after-007) follows both.
 
 The [approved spec](../spec.md#readers-and-downstream-work),
 [selection rules](../design/notes.md#selection-and-access) and

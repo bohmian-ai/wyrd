@@ -158,10 +158,8 @@ acceptance remain open.
 
 ## TASK-009
 
-- **Candidate:** `042a2b883` (repair of `13315aac3`; base `9fcc5f70b`, `main` `9fcc5f70b`)
+- **Candidate:** `2b5e00949` (repairs of `13315aac3`, `042a2b883`; base `9fcc5f70b`, `main` `9fcc5f70b`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 2)
-- **Closed findings:** F1 (directory/lifecycle/error-text charges, owning `Ends` struct, `runner/publication.rs` page halving), F2 (replaced `all()` with exact named history tests).
-- **Open findings:**
-  - **F3 (`AGENTS.md:156-158`):** `crates/wyrd/wyrd-server-verification/src/groups/values/tests.rs:466` introduces `const SOURCES` without rustdoc. Document the fixture size and its purpose. Comment-only fix; no behavioral repair or broader verification run warranted.
-- **Cleared:** Evidence merge in `service.rs:572` confirmed correct; three neighboring nanosecond-vs-microsecond timestamp failures have no causal change in this diff; all seven maintainer-authorized workflow files intact.
+- **Verdict:** `PASS` (Round 3)
+- **Closed findings:** F1 (directory/lifecycle/error-text charges, owning `Ends` struct, `runner/publication.rs` page halving), F2 (replaced `all()` with exact named history tests), F3 (rustdoc on `const SOURCES` in `groups/values/tests.rs:466`).
+- **Summary:** Shared pinned group value resolution (`groups/values.rs`) for selected runner and execution details outside the scheduling lock with level-batched reads, nested source reuse, live memory accounting for directories/buffers/decoded copies/lifecycle error text through drain (`Ends`), deferral under unreadable sources or pressure before judgment, refund `on_verdict_change` 4-snapshot dispatch proof, REQ-015 StatementCapture & seeded pruning at 1 and 50 sources, plus the seven maintainer-authorized workflow guidance updates verified clean.

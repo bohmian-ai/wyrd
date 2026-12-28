@@ -207,6 +207,76 @@ Corrected during the work: two assertions that no older table is written read
 those tables by name. The name no longer resolves, so they would have passed
 whatever was written. They now count the rows Scribe published.
 
+### Repair of review round 2
+
+Tested tree: `85f55c996`. It repairs F2 to F6 of [review.md](../review.md).
+The four `server_verification` journeys and the wyrd-runtime, wyrd-auth and
+wyrd-server-bifrost tests ran just before the commit. Only lint fixes in two
+other test files followed, and those two were run again on the commit.
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- bifrost-oracle` with `test(boundary::)`, `test(public_result_table_writes_are_refused_for_every_principal)`, `test(verification::sources::tests::)`, `test(dispatcher::)`, `test(profile::document::)`, `test(eligible_metadata)`, `test(laned)`, `test(preparation_cancel)`, `test(verification_row_scope)` and `test(explained)` | 39 passed |
+| `mise run dev:journey -- server_verification 'test(open_in_query_reads_what_verify_shows) + test(discovery_opens_only_the_days_its_window_needs) + test(inspection_follows_the_queue_and_sql_the_publication) + test(a_hidden_execution_explains_like_an_absent_one)'` | 4 passed |
+| `cargo nextest run --locked -p wyrd-testing --test oracle -P journey --test-threads 1 --run-ignored=all -E 'test(=peer_network::security::leaf_predicates_round_trip_and_execute)'` through `mise exec` and `with-test-postgres.sh` | 1 passed |
+| `mise run dev:test -- wyrd-runtime 'test(ceilings_only_restrict_current_grants)'` | 1 passed |
+| `mise run dev:test -- wyrd-auth 'test(verify_cached_current)'` | 2 passed |
+| `mise run dev:test -- wyrd-server-bifrost 'test(peer_authority::)'` | 4 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run check:tenant-isolation`, `mise run check:deps`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+
+- **F2.** `AuthorizationBoundary` holds the tenant, operation, tables with the
+  grants that contribute to them, authorization revision, ceilings and managed
+  parent scope. The permission digest is its hash. A live fragment carries the
+  boundary itself. Before it opens a source, the peer recomputes the digest and
+  checks that the boundary covers each assigned table. An analytical stage
+  compares the digest with its pinned one as before. Peers do not refuse a
+  boundary because a later unrelated revision exists; the leader rechecks
+  current rights as it streams. The peer protocol version moves to 6.
+- **F3.** A reader whose managed rows or kinds are restricted sees one
+  `RestrictedExec` in place of the operators, in `EXPLAIN`, `EXPLAIN ANALYZE`
+  and the recorded profile. `EXPLAIN ANALYZE` adds only the count of rows the
+  reader may see. Profile coverage says metrics are unavailable. Readers of
+  every execution keep their operators. The pruning probe reveals them through
+  a test-support hook the shipped server does not contain.
+- **F4.** Gate reserves `executions` and `execution_history` beside the older
+  names, which stay reserved.
+- **F5.** The visibility journey reads the whole history with no predicate and
+  asserts the refusal codes. The digest is tested as built. The CSV claim under
+  item 3 is corrected.
+- **F6.** Every fallible item added or changed since `4fa28d593` has `# Errors`.
+
+Each new test failed under a temporary production fault, since reverted:
+
+| Fault | Failure |
+|---|---|
+| The boundary leaves out the revision | two revisions share a digest |
+| Gate does not reserve `executions` | an ordinary user's write is accepted |
+| Restricted operators are not withheld | the scoped profile shows six nodes, not one |
+| The peer skips the boundary check | a fragment naming no authorization opens a stream |
+
+Limits:
+
+- Elapsed times stay in a restricted profile, and the hidden and absent
+  comparison leaves them out. A caller can time a statement anyway.
+
+**`SPEC_REVISION_REQUIRED` — what a restricted reader is told of a plan.** The
+F3 repair is implemented and tested, but it is not settled until a maintainer
+decides this. The authorities disagree:
+
+- `architecture/wyrd-security-posture.md` makes inaccessible objects
+  indistinguishable from unknown ones, and lets no source widen that. F3
+  applies it to plans and profiles.
+- `architecture/bifrost-design.md` (Bifrost public surface) says EXPLAIN returns
+  the physical plan, ANALYZE the executed plan with operator metrics, and a
+  profile every executed operator. It names no exception.
+
+| Option | Consequence |
+|---|---|
+| Record the exception in `bifrost-design.md`: a reader some managed rows or kinds are hidden from gets one node in place of the operators (recommended) | the code stands as it is |
+| Keep the text | F3's repair is reverted, and a scoped reader can tell a hidden execution from an absent one |
+
+No architecture document was edited. F2, F4, F5 and F6 do not depend on this.
+
 #### Serving-only uses left for 008
 
 Each reads or writes `execution_inputs`, `execution_events`,
@@ -215,7 +285,7 @@ Each reads or writes `execution_inputs`, `execution_events`,
 | Owner | What remains |
 |---|---|
 | `bifrost-storage` | the four table definitions and their expiry and layout tests |
-| `bifrost-oracle` | Gate's registrations and `is_replaced`; codec, planner, Gate and Verify plan fixtures |
+| `bifrost-oracle` | Gate's reservations of the four older names and `is_replaced`; codec, planner, Gate and Verify plan fixtures. Gate reserves `executions` and `execution_history` on every installation now, and 008 keeps those two |
 | `wyrd-server-outbox` | `records.rs`, and the `Results`, `ExecutionInputs`, `ExecutionOutputs` and `ExecutionEvents` lanes and writes in `scribe_outbox.rs` |
 | `wyrd-server-analytics` | the four private names, the checkpoint branches and the recorded side of `execution_inputs`, `execution_outputs` and `execution_results` in `query/executions.rs`; a `floor.rs` fixture |
 | `wyrd-server-verification` | the `lifecycles` switches in `control/{sql,search,reviews}.rs`; `RECORD_TABLES` and the recorded branches of `control/service.rs` and `service/{direct,inspection}.rs`; `inputs.rs`, `state.rs`, `submissions.rs`, the older rows of `results.rs`, `select_recorded` in `groups.rs`, the claim reader in `runner.rs`, and the event rows of `github_delivery.rs` |
@@ -312,7 +382,10 @@ Keep cross-surface integration in 008.
    and binds through the public query route with the same token. Every row is
    compared with the published ID, status, verdict and result: running work
    whose history does not exist, waiting, passed and cancelled work, and a pull
-   request filter. The CSV export writes the rows of that same run. Page two
+   request filter. The server has no CSV export. It returns that run's
+   rows as Arrow, which this test compares, and the browser writes the file from
+   them in `spa/lib/csv.ts`. No test here reads the file; 008's browser proof
+   owns it. Page two
    moves Verify on, returns an identical statement and binds, and Query shows
    the first slice. Completion, then versions 2 and 1 of the running execution,
    leave both running lists empty and one judgment. A cancelled execution is
@@ -348,7 +421,11 @@ Keep cross-surface integration in 008.
    | Identities fixed, distinct and per tenant, derived without a catalog | `an_execution_grant_keeps_its_identity` pins their values |
    | Direct input and outcome before summary; queued input after activation, terminal progress, winning output; contradictions and unactivated work hidden | `each_source_follows_the_published_selection` |
    | The same against a running server as versions are withheld and restored | `inspection_follows_the_queue_and_sql_the_publication` |
-   | An output reader counts one row with `SELECT *` and no predicate, none when naming another kind, and is refused the summary alone or joined | the same journey |
+   | `SELECT * FROM bifrost.verification.execution_history`, with no predicate at all, returns an output reader its one output and a full reader every kind; naming another kind returns none, and the summary is refused with `WYRD_VALA_403_QUERY_FORBIDDEN` alone or joined | the same journey |
+   | The permission digest differs by parent scope, revision, ceilings, kinds, tenant and tables, one at a time | `every_part_of_the_boundary_moves_the_digest` |
+   | A peer admits a table only under the boundary its digest stands for | `a_peer_admits_only_the_boundary_its_digest_stands_for`, and `leaf_predicates_round_trip_and_execute` over the peer network |
+   | A hidden execution explains and profiles like an absent one | `a_hidden_execution_explains_like_an_absent_one` |
+   | Gate refuses writes to both names before Scribe, wildcard administrators and SYSTEM included | `public_result_table_writes_are_refused_for_every_principal` |
    | A summary reader is refused the history, alone or joined | `open_in_query_reads_what_verify_shows` |
    | A plan another reader cached gives nothing to one without the grant | the same journey |
    | Revocation refuses the next page, the statement and the reopened profile | the same journey |
@@ -363,8 +440,8 @@ Keep cross-surface integration in 008.
    for winner selection and F1 pruning wherever still valid. Record only
    activation-dependent removals for 008. No open F2 work passes to 008.
 
-   **Evidence.** On an isolated store the four older names are refused to a
-   tenant-wide reader (`inspection_follows_the_queue_and_sql_the_publication`),
+   **Evidence.** On an isolated store each of the four older names is refused to a
+   tenant-wide reader with `WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND` (`inspection_follows_the_queue_and_sql_the_publication`),
    and after queued work ends Scribe has published no row to any of them
    (`exactly_the_committed_lifecycle_is_published`,
    `a_refused_target_settles_without_an_input`). F1's pruning and its six

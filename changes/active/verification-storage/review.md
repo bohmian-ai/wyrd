@@ -172,3 +172,14 @@ acceptance remain open.
 - **Verdict:** `PASS` (Round 1)
 - **Closed findings:** None (zero blocking findings).
 - **Summary:** Proved scheduled failed-verdict Operator fan-out on the selected queue and private Bifrost tables while terminal lifecycle publication is held (`pg_operator_delivery::selected::failed_verdict_reaches_every_provider_before_it_is_published`), verifying independent failing and succeeding local receivers before publication, exact published result ID/verdict after release, no duplicate judgment/occurrence/dispatch on a later tick, and preserved ordinary Operator coverage (`failed_verdict_fans_out_to_every_provider_independently`). No production edits needed; `wyrd-testing/src/verification.rs::executions()` reads whichever queue the server uses.
+
+## TASK-010
+
+- **Candidate:** `68dfec516` (rebased onto `0d0c36c2ab` as `23a3b3e52`; original base `9d8a850b1f`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Open findings:**
+  - **F1 (REQ-015 — EXPLAIN pruning):** `crates/wyrd/wyrd-testing/tests/server_verification/pg_verify_search/published.rs:760-769` checks for an execution-ID scan predicate without proving pruning. Seed independently excludable files and assert actual pruning (`unpruned` helper or equivalent scan metrics).
+  - **F2 (REQ-012 — ordinary Board `waiting` assertion):** `crates/wyrd/wyrd-testing/tests/server_platform/board_reviews.rs:466-496` replaced the review-members response's `waiting` check on both deployments. Preserve the original `waiting` assertion on the ordinary deployment and use the inspection fallback only on the selected deployment.
+  - **F3 (REQ-009/012 — approval occurrence ID):** `crates/wyrd/wyrd-testing/tests/server_verification/pg_approvals.rs:386-393` omits comparing the completed occurrence's `approval_id` against the original `approval` in `decided_once`.
+- **Cleared:** Nullable `authority` fix in `wyrd-sql/publication.rs`, frozen `VerifySql::review_association` lookup and authorization, restart/webhook-redelivery signoff journey, isolated selected `BoardReviews` deployment with both named Chromium cases, and reuse of the earlier server cases verified clean. Pre-existing selected `pending` vs ordinary `waiting` discrepancy deferred to TASK-014 activation.

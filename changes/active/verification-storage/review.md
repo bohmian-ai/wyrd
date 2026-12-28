@@ -158,10 +158,10 @@ acceptance remain open.
 
 ## TASK-009
 
-- **Candidate:** `13315aac3` (base `9fcc5f70b`, `main` `9fcc5f70b`)
+- **Candidate:** `042a2b883` (repair of `13315aac3`; base `9fcc5f70b`, `main` `9fcc5f70b`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Verdict:** `FIX_REQUIRED` (Round 2)
+- **Closed findings:** F1 (directory/lifecycle/error-text charges, owning `Ends` struct, `runner/publication.rs` page halving), F2 (replaced `all()` with exact named history tests).
 - **Open findings:**
-  - **F1 (REQ-006, acceptance item 2):** The selector reader retains uncharged memory (`Level::version` retains decoded lifecycle records including owned error strings and `Level::ended` clones them in `groups/values.rs:526-536,579-615`; `EndReader::of` allocates a map and boxed chain readers without charging their directory in `vala-verify-history/src/reader.rs:494-507` and `bifrost-oracle/src/oracle/verification/rows.rs:405-410`), allowing resolution to exceed its memory budget with multiple sources instead of deferring. Charge before retention and verify refusal and release with multiple sources.
-  - **F2 (`TASK-001#shared-proof`):** `TASK-009-group-execution.md:67` records `vala-verify-history 'all()'`, which shared proof explicitly excludes. Replace with focused checks covering the changed reader and winning-outcome behavior alongside the memory repair.
-- **Cleared:** Evidence merge in `service.rs:572` confirmed correct (`claim.rs:809-816` strips declared inputs and `service.rs:572` restores group lists); three neighboring nanosecond-vs-microsecond timestamp failures have no causal change in this diff; all seven maintainer-authorized workflow files intact.
+  - **F3 (`AGENTS.md:156-158`):** `crates/wyrd/wyrd-server-verification/src/groups/values/tests.rs:466` introduces `const SOURCES` without rustdoc. Document the fixture size and its purpose. Comment-only fix; no behavioral repair or broader verification run warranted.
+- **Cleared:** Evidence merge in `service.rs:572` confirmed correct; three neighboring nanosecond-vs-microsecond timestamp failures have no causal change in this diff; all seven maintainer-authorized workflow files intact.

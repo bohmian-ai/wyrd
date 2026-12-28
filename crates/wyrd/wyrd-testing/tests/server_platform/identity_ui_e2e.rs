@@ -118,6 +118,13 @@ const ACCOUNT_PROVIDER_CASES: &[&str] = &[
     SECRETS_CASE,
 ];
 
+/// Opens each member's admitting review; it reads the reviews of a queue that
+/// selects progress.
+const REVIEW_LINKS_CASE: &str = "Reviews open from Verify and an execution at the admitting set";
+
+/// Denies those same reviews to a reader outside their Repository.
+const REVIEW_DENIAL_CASE: &str = "Reviews deny a Repository outside the reader's scope";
+
 /// Embedded SPA investigation workbench cases (`tests/board.integration.test.ts`).
 const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Execution snapshot preserves recorded member identity",
@@ -170,8 +177,8 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Reviews page the latest and a pinned set of Verifiers",
     "Reviews open a pinned report and return to the latest",
     "Reviews keep completed reports, feedback and Verify in agreement",
-    "Reviews open from Verify and an execution at the admitting set",
-    "Reviews deny a Repository outside the reader's scope",
+    REVIEW_LINKS_CASE,
+    REVIEW_DENIAL_CASE,
     "Reviews follow a newer review under another policy version",
     "Deliveries page outcomes, keep tests apart and hide unreadable rows",
     DELIVERY_RETRY_CASE,
@@ -3151,16 +3158,20 @@ async fn board_ui_journey() {
             board_fixture["ingress"] = record_board_ingress(&srv, board_a_id).await;
             srv.project_usage().await.expect("usage is recorded");
         }
-        let reviews = if selected_board
-            .iter()
-            .any(|case| case.starts_with("Reviews "))
-        {
-            let reviews = Box::pin(super::board_reviews::BoardReviews::start()).await;
-            board_fixture["reviews"] = reviews.fixture().clone();
-            Some(reviews)
-        } else {
-            None
-        };
+        // The cases reading a queue that selects progress have a deployment of
+        // their own; the other review cases share the ordinary one.
+        let mut reviews = Vec::new();
+        for (key, selects) in [("reviews", false), ("selectedReviews", true)] {
+            let wanted = selected_board.iter().any(|case| {
+                case.starts_with("Reviews ")
+                    && [REVIEW_LINKS_CASE, REVIEW_DENIAL_CASE].contains(case) == selects
+            });
+            if wanted {
+                let started = Box::pin(super::board_reviews::BoardReviews::start(selects)).await;
+                board_fixture[key] = started.fixture().clone();
+                reviews.push(started);
+            }
+        }
         let deliveries = if selected_board
             .iter()
             .any(|case| case.starts_with("Deliveries "))
@@ -3179,7 +3190,7 @@ async fn board_ui_journey() {
         );
         origins.extend(
             reviews
-                .as_ref()
+                .iter()
                 .map(super::board_reviews::BoardReviews::origin),
         );
 
@@ -3192,7 +3203,7 @@ async fn board_ui_journey() {
             required_cases: &selected_board,
         })
         .await;
-        if let Some(reviews) = reviews {
+        for reviews in reviews {
             reviews.shutdown().await;
         }
         if let Some(deliveries) = deliveries {

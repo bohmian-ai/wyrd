@@ -266,6 +266,75 @@ impl Deployment {
             .expect("delivery sends")
     }
 
+    /// The table holding this server's executions: the queue that selects
+    /// progress when its isolated store is installed.
+    #[must_use]
+    pub fn queue(&self) -> &'static str {
+        if self.server.state().postgres.wyrd().selects_progress() {
+            "wyrd.verification_queue"
+        } else {
+            "wyrd.verifier_executions"
+        }
+    }
+
+    /// Require that this server's executions select progress, and create the
+    /// two tables their published records go to. A restarted server is asked
+    /// again, since its builder must select progress too.
+    ///
+    /// # Panics
+    /// Panics when the server serves the ordinary queue or a table is not made.
+    pub async fn require_selected(&self) {
+        assert!(
+            self.server.state().postgres.wyrd().selects_progress(),
+            "the isolated queue is installed"
+        );
+        for table in ["execution_history", "executions"] {
+            self.server
+                .ensure_builtin_table_for_test(self.server.data_tenant_id(), "verification", table)
+                .await
+                .expect("the isolated table exists");
+        }
+    }
+
+    /// What `jwt` reads of `execution` in the two published sources, once its
+    /// newest lifecycle stands at `status`: the result that lifecycle names, or
+    /// `-`, and the kinds of its selected history, in order.
+    ///
+    /// # Panics
+    /// Panics when a source refuses the read, holds the execution twice, or
+    /// never shows it at `status` within two minutes.
+    pub async fn published(
+        &self,
+        jwt: &str,
+        execution: Uuid,
+        status: &str,
+    ) -> (String, Vec<String>) {
+        let deadline = tokio::time::Instant::now() + StdDuration::from_mins(2);
+        let lifecycle = format!(
+            "SELECT status, COALESCE(result_id, '-') AS result_id \
+               FROM bifrost.verification.executions WHERE execution_id = '{execution}'"
+        );
+        let result = loop {
+            self.server.flush_bifrost().await.expect("rows publish");
+            let rows = self.texts(jwt, &lifecycle).await;
+            assert!(rows.len() <= 1, "one lifecycle: {rows:?}");
+            if let Some(row) = rows.first().filter(|row| row[0] == status) {
+                break row[1].clone();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{execution} is never published {status}: {rows:?}"
+            );
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+        };
+        let history = format!(
+            "SELECT DISTINCT kind FROM bifrost.verification.execution_history \
+              WHERE execution_id = '{execution}' ORDER BY kind"
+        );
+        let kinds = self.texts(jwt, &history).await;
+        (result, kinds.into_iter().flatten().collect())
+    }
+
     /// Every execution of PR `number`, by admission order.
     ///
     /// # Panics
@@ -276,14 +345,15 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let rows = sqlx::query_as::<_, Row>(
+        let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
             "SELECT execution_id, status, error->>'code' AS code,
                     pull_request->'head'->>'sha' AS head,
                     next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
-               FROM wyrd.verifier_executions
+               FROM {}
               WHERE origin = 'pull_request' AND (pull_request->>'number')::bigint = $1
               ORDER BY pr_observed_at, binding_id",
-        )
+            self.queue()
+        )))
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
         .await
@@ -444,14 +514,15 @@ impl Deployment {
     /// Panics when the read fails.
     pub async fn frozen(&self, number: u64) -> Vec<(String, String, String)> {
         let mut conn = self.conn().await;
-        let rows = sqlx::query_as(
+        let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT v.name, v.version, o.version
-               FROM wyrd.verifier_executions e
+               FROM {} e
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                JOIN wyrd.cards o ON o.card_uid = e.owner_card_uid
               WHERE e.origin = 'pull_request' AND (e.pull_request->>'number')::bigint = $1
               ORDER BY e.pr_observed_at, e.binding_id",
-        )
+            self.queue()
+        )))
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
         .await
@@ -460,11 +531,30 @@ impl Deployment {
         rows
     }
 
-    /// The served status of `execution`.
+    /// The served status of `execution`. A queue that selects progress may
+    /// select a revision before it is visible; that one refusal is read again.
     ///
     /// # Panics
-    /// Panics when the read fails.
+    /// Panics when the read fails otherwise, or stays unavailable for a minute.
     pub async fn status(&self, execution: Uuid) -> Value {
+        let selects = self.server.state().postgres.wyrd().selects_progress();
+        let deadline = tokio::time::Instant::now() + StdDuration::from_mins(1);
+        loop {
+            let (status, served) = self.inspect(execution).await;
+            let unavailable = served["code"] == "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
+            if !(selects && unavailable && tokio::time::Instant::now() < deadline) {
+                assert_eq!(status, StatusCode::OK, "{served}");
+                return served;
+            }
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    }
+
+    /// The answer to one inspection of `execution`.
+    ///
+    /// # Panics
+    /// Panics when the request cannot be served or its answer is not JSON.
+    async fn inspect(&self, execution: Uuid) -> (StatusCode, Value) {
         let request = Request::builder()
             .uri(format!(
                 "/v1/tenants/test-tenant-1/verification/executions/{execution}"
@@ -476,11 +566,14 @@ impl Deployment {
             .oneshot_authenticated(&self.jwt, request)
             .await
             .expect("status responds");
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let bytes = to_bytes(response.into_body(), 1 << 20)
             .await
             .expect("body reads");
-        serde_json::from_slice(&bytes).expect("status is JSON")
+        (
+            status,
+            serde_json::from_slice(&bytes).expect("status is JSON"),
+        )
     }
 
     /// Deliver `action` on PR `number` on its own task.
@@ -794,7 +887,8 @@ impl Deployment {
     /// Panics when the read fails.
     pub async fn executions(&self) -> i64 {
         let mut conn = self.conn().await;
-        let (count,) = sqlx::query_as("SELECT count(*) FROM wyrd.verifier_executions")
+        let sql = format!("SELECT count(*) FROM {}", self.queue());
+        let (count,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_one(&mut **conn.transaction())
             .await
             .expect("executions count");
@@ -808,12 +902,13 @@ impl Deployment {
     /// Panics when the read fails.
     pub async fn spent(&self, execution: Uuid) -> (i32, String) {
         let mut conn = self.conn().await;
-        let spent = sqlx::query_as(
+        let spent = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT e.attempts, v.version
-               FROM wyrd.verifier_executions e
+               FROM {} e
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
               WHERE e.execution_id = $1",
-        )
+            self.queue()
+        )))
         .bind(execution)
         .fetch_one(&mut **conn.transaction())
         .await

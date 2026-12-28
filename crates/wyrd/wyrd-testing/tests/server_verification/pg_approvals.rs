@@ -10,14 +10,15 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_runtime::Permission;
-use wyrd_server_foundation::LimitsConfig;
+use wyrd_server_foundation::{LimitsConfig, ServerTarget};
 use wyrd_server_outbox::scribe_outbox::{ScribeTable, fenced_batch_id};
 use wyrd_server_verification::VerificationRuntime;
 use wyrd_spec::auth::{CardPermissionScope, PermissionScope, TokenAudience};
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_sql::queries::cards::card_scopes;
-use wyrd_testing::{Bootstrap, WyrdTestServer};
+use wyrd_testing::github::PullRequest;
+use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
 
 use super::pg_deferred_evidence::limits;
 use crate::VerifDeployment as Deployment;
@@ -120,9 +121,10 @@ impl Deployment {
     /// Panics when the read fails or the Verifier is not registered.
     async fn verifier_of(&self, execution: Uuid) -> CardPermissionScope {
         let mut conn = self.conn().await;
-        let (uid,): (Uuid,) = sqlx::query_as(
-            "SELECT verifier_card_uid FROM wyrd.verifier_executions WHERE execution_id = $1",
-        )
+        let (uid,): (Uuid,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT verifier_card_uid FROM {} WHERE execution_id = $1",
+            self.queue()
+        )))
         .bind(execution)
         .fetch_one(&mut **conn.transaction())
         .await
@@ -213,6 +215,231 @@ impl Deployment {
         }
     }
 
+    /// Publish the `ci` that `execution`, opened at [`H1`], waits for beside
+    /// its pending `signoff`, wait until only the approval is left, and return
+    /// that occurrence.
+    ///
+    /// # Panics
+    /// Panics when it waits for anything else, or `ci` replaces the occurrence.
+    async fn awaiting_signoff(&self, execution: Uuid) -> String {
+        let served = self.until(execution, "waiting").await;
+        assert_eq!(served["waiting"], json!(["ci"]), "{served}");
+        let pending = occurrence(&served);
+        assert_eq!(pending["step_id"], "signoff");
+        assert_eq!(pending["message"], "Ship this change?");
+        assert_eq!(pending["status"], "pending");
+        assert!(pending["actor_id"].is_null(), "{pending}");
+        let approval = pending["approval_id"]
+            .as_str()
+            .expect("approval id")
+            .to_owned();
+
+        let (status, receipt) = self.publish_ci(H1, json!({"status": "green"})).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        let served = self.awaiting_approval(execution).await;
+        assert_eq!(
+            occurrence(&served)["approval_id"],
+            approval.as_str(),
+            "the occurrence keeps its id across resumptions"
+        );
+        approval
+    }
+
+    /// [`Self::decide`], sent again as its refusal asks while the history a
+    /// queue that selects progress just selected is not visible yet. Returns
+    /// the answer and how many times it was sent.
+    ///
+    /// # Panics
+    /// Panics when the request cannot be served.
+    async fn decide_visible(
+        &self,
+        jwt: &str,
+        execution: Uuid,
+        approval: &str,
+        body: &Value,
+    ) -> (StatusCode, Value, usize) {
+        let selects = self.server.state().postgres.wyrd().selects_progress();
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
+        let mut sent = 0;
+        loop {
+            let (status, answer) = self.decide(jwt, execution, approval, body).await;
+            sent += 1;
+            let unavailable = answer["code"] == "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
+            if !(selects && unavailable && tokio::time::Instant::now() < deadline) {
+                return (status, answer, sent);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Decide `approval`, which `execution` alone waits for, as everyone who
+    /// may not and then as an approver, and return the execution once it
+    /// passed.
+    ///
+    /// A viewer, a person allowed to approve only another Verifier, and another
+    /// tenant cannot decide; an unknown occurrence is not found. An approver
+    /// approves with a reason and receives the durable receipt; the same
+    /// request replays it, while a different decision or decider is refused as
+    /// not pending. Every decide check of the viewer and the approver is
+    /// audited.
+    ///
+    /// # Panics
+    /// Panics when a decision, refusal, receipt, verdict or audit differs.
+    async fn decided_once(&self, execution: Uuid, approval: &str) -> Value {
+        let approve = json!({"decision": "approved", "reason": "reviewed the diff"});
+        let (viewer, viewer_jwt) = self.user("approval-viewer", &["viewer"]).await;
+        let (status, denied) = self
+            .decide(&viewer_jwt, execution, approval, &approve)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+
+        let other = PermissionScope::Card(CardPermissionScope::family(
+            CardKind::Verifier,
+            CardName::new("other-signoff").expect("name"),
+        ));
+        self.server
+            .seed_role(
+                "other_approver",
+                &[
+                    Permission::executions_read_any(),
+                    Permission::verifier_approve_any(),
+                ],
+            )
+            .await
+            .expect("role seeds");
+        let (_, misscoped) = self
+            .user_at("approval-misscoped", &["other_approver"], Some(&other))
+            .await;
+        let (status, denied) = self.decide(&misscoped, execution, approval, &approve).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "approving another Verifier does not cover this one: {denied}"
+        );
+
+        let foreign_tenant = self
+            .server
+            .seed_tenant("approval-other")
+            .await
+            .expect("second tenant seeds");
+        let Bootstrap::Machine { api_key, .. } = self
+            .server
+            .bootstrap_service_in_tenant(foreign_tenant, "approval-other-admin", &["admin"])
+            .await
+            .expect("other tenant's admin bootstraps")
+        else {
+            panic!("service bootstrap returned a non-machine principal");
+        };
+        let foreign = self
+            .server
+            .exchange_api_key(&api_key)
+            .await
+            .expect("other tenant's key exchanges");
+        let (status, refused) = self.decide(&foreign, execution, approval, &approve).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+
+        let (status, refused) = self
+            .decide(&self.jwt, execution, &Uuid::now_v7().to_string(), &approve)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+        assert_eq!(refused["code"], "WYRD_VERIFICATION_404_APPROVAL_NOT_FOUND");
+
+        let (approver, approver_jwt) = self.user("approval-editor", &["approver", "viewer"]).await;
+        let (status, receipt, mut sent) = self
+            .decide_visible(&approver_jwt, execution, approval, &approve)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["approval_id"], approval);
+        assert_eq!(receipt["status"], "approved");
+        assert_eq!(receipt["actor_id"], approver.to_string());
+        assert_eq!(receipt["reason"], "reviewed the diff");
+        assert!(receipt["decided_at"].is_string(), "{receipt}");
+
+        let (status, replayed, again) = self
+            .decide_visible(&approver_jwt, execution, approval, &approve)
+            .await;
+        sent += again;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed, receipt, "a retry replays the durable receipt");
+        for (jwt, body) in [
+            (
+                approver_jwt.as_str(),
+                json!({"decision": "rejected", "reason": "reviewed the diff"}),
+            ),
+            (approver_jwt.as_str(), json!({"decision": "approved"})),
+            (self.jwt.as_str(), approve.clone()),
+        ] {
+            let (status, refused, again) =
+                self.decide_visible(jwt, execution, approval, &body).await;
+            if jwt == approver_jwt {
+                sent += again;
+            }
+            assert_eq!(status, StatusCode::CONFLICT, "{body}: {refused}");
+            assert_eq!(
+                refused["code"],
+                "WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING"
+            );
+            assert_eq!(refused["details"]["status"], "approved");
+        }
+
+        let served = self.until(execution, "completed").await;
+        assert_eq!(served["execution_id"], execution.to_string());
+        assert_eq!(served["result"]["outcome"]["verdict"], "passed", "{served}");
+        let decided = occurrence(&served);
+        assert_eq!(decided["status"], "approved");
+        assert_eq!(decided["actor_id"], approver.to_string());
+        assert_eq!(decided["reason"], "reviewed the diff");
+        assert_eq!(decided["decided_at"], receipt["decided_at"]);
+
+        assert_eq!(self.decide_audits(viewer).await, ["denied"]);
+        let audited = self.decide_audits(approver).await;
+        assert!(
+            (4..=sent).contains(&audited.len())
+                && audited.iter().all(|outcome| outcome == "allowed"),
+            "the decision, its replay and both conflicts are each checked, \
+             of {sent} sent: {audited:?}"
+        );
+        served
+    }
+
+    /// Wait until GitHub's outcome is recorded for what `execution` selects.
+    ///
+    /// # Panics
+    /// Panics when it is not within two minutes.
+    async fn told_github(&self, execution: Uuid) {
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
+        loop {
+            let served = self.status(execution).await;
+            if served["github_delivery"] == json!({"status": "delivered"}) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "GitHub is never told of {execution}: {served}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The revision and digest the queue selects for `execution`.
+    ///
+    /// # Panics
+    /// Panics when the read fails or it selects none.
+    async fn selection(&self, execution: Uuid) -> (i64, Vec<u8>) {
+        let mut conn = self.conn().await;
+        let selection = sqlx::query_as(
+            "SELECT accepted_revision, accepted_digest FROM wyrd.verification_queue
+              WHERE execution_id = $1",
+        )
+        .bind(execution)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the selection reads");
+        conn.commit().await.expect("read commits");
+        selection
+    }
+
     /// The audited outcomes of `principal`'s `verifier:approve` checks.
     ///
     /// # Panics
@@ -270,15 +497,10 @@ fn occurrence_status<'a>(served: &'a Value, step: &str) -> &'a Value {
 ///
 /// The pull request's execution waits for `ci` and a pending `signoff`
 /// occurrence. Publishing `ci` resumes it, but it still waits for the
-/// approval alone. A viewer, a person allowed to approve only another
-/// Verifier, and another tenant cannot decide; an unknown occurrence is not
-/// found. An approver approves with a reason and receives the durable receipt;
-/// the same request replays it, while a different decision or decider is
-/// refused as not pending. The execution passes under its original id and
-/// inspection shows who approved. A second pull request is rejected by a
-/// person granted only `verifier:approve` on exactly this Verifier, and
-/// fails.
-/// Every decide check is audited.
+/// approval alone. It is then [decided once](Deployment::decided_once) and
+/// passes under its original id, and inspection shows who approved. A second
+/// pull request is rejected by a person granted only `verifier:approve` on
+/// exactly this Verifier, and fails.
 ///
 /// # Panics
 /// Panics when a decision, refusal, receipt, verdict or audit differs.
@@ -287,140 +509,9 @@ async fn a_pending_approval_is_decided_once_and_resumes_the_same_execution() {
     let deployment = Deployment::start_limited(limits(Duration::from_mins(5))).await;
     deployment.signoff().await;
     let execution = deployment.open(1, H1).await;
-    let served = deployment.until(execution, "waiting").await;
-    assert_eq!(served["waiting"], json!(["ci"]), "{served}");
-    let pending = occurrence(&served);
-    assert_eq!(pending["step_id"], "signoff");
-    assert_eq!(pending["message"], "Ship this change?");
-    assert_eq!(pending["status"], "pending");
-    assert!(pending["actor_id"].is_null(), "{pending}");
-    let approval = pending["approval_id"]
-        .as_str()
-        .expect("approval id")
-        .to_owned();
-
-    let (status, receipt) = deployment.publish_ci(H1, json!({"status": "green"})).await;
-    assert_eq!(status, StatusCode::OK, "{receipt}");
-    let served = deployment.awaiting_approval(execution).await;
-    assert_eq!(
-        occurrence(&served)["approval_id"],
-        approval.as_str(),
-        "the occurrence keeps its id across resumptions"
-    );
-
-    let approve = json!({"decision": "approved", "reason": "reviewed the diff"});
-    let (viewer, viewer_jwt) = deployment.user("approval-viewer", &["viewer"]).await;
-    let (status, denied) = deployment
-        .decide(&viewer_jwt, execution, &approval, &approve)
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
-
+    let approval = deployment.awaiting_signoff(execution).await;
+    deployment.decided_once(execution, &approval).await;
     let verifier = deployment.verifier_of(execution).await;
-    let other = PermissionScope::Card(CardPermissionScope::family(
-        CardKind::Verifier,
-        CardName::new("other-signoff").expect("name"),
-    ));
-    deployment
-        .server
-        .seed_role(
-            "other_approver",
-            &[
-                Permission::executions_read_any(),
-                Permission::verifier_approve_any(),
-            ],
-        )
-        .await
-        .expect("role seeds");
-    let (_, misscoped) = deployment
-        .user_at("approval-misscoped", &["other_approver"], Some(&other))
-        .await;
-    let (status, denied) = deployment
-        .decide(&misscoped, execution, &approval, &approve)
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "approving another Verifier does not cover this one: {denied}"
-    );
-
-    let foreign_tenant = deployment
-        .server
-        .seed_tenant("approval-other")
-        .await
-        .expect("second tenant seeds");
-    let Bootstrap::Machine { api_key, .. } = deployment
-        .server
-        .bootstrap_service_in_tenant(foreign_tenant, "approval-other-admin", &["admin"])
-        .await
-        .expect("other tenant's admin bootstraps")
-    else {
-        panic!("service bootstrap returned a non-machine principal");
-    };
-    let foreign = deployment
-        .server
-        .exchange_api_key(&api_key)
-        .await
-        .expect("other tenant's key exchanges");
-    let (status, refused) = deployment
-        .decide(&foreign, execution, &approval, &approve)
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
-
-    let (status, refused) = deployment
-        .decide(
-            &deployment.jwt,
-            execution,
-            &Uuid::now_v7().to_string(),
-            &approve,
-        )
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
-    assert_eq!(refused["code"], "WYRD_VERIFICATION_404_APPROVAL_NOT_FOUND");
-
-    let (approver, approver_jwt) = deployment
-        .user("approval-editor", &["approver", "viewer"])
-        .await;
-    let (status, receipt) = deployment
-        .decide(&approver_jwt, execution, &approval, &approve)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{receipt}");
-    assert_eq!(receipt["approval_id"], approval.as_str());
-    assert_eq!(receipt["status"], "approved");
-    assert_eq!(receipt["actor_id"], approver.to_string());
-    assert_eq!(receipt["reason"], "reviewed the diff");
-    assert!(receipt["decided_at"].is_string(), "{receipt}");
-
-    let (status, replayed) = deployment
-        .decide(&approver_jwt, execution, &approval, &approve)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{replayed}");
-    assert_eq!(replayed, receipt, "a retry replays the durable receipt");
-    for (jwt, body) in [
-        (
-            approver_jwt.as_str(),
-            json!({"decision": "rejected", "reason": "reviewed the diff"}),
-        ),
-        (approver_jwt.as_str(), json!({"decision": "approved"})),
-        (deployment.jwt.as_str(), approve.clone()),
-    ] {
-        let (status, refused) = deployment.decide(jwt, execution, &approval, &body).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}: {refused}");
-        assert_eq!(
-            refused["code"],
-            "WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING"
-        );
-        assert_eq!(refused["details"]["status"], "approved");
-    }
-
-    let served = deployment.until(execution, "completed").await;
-    assert_eq!(served["execution_id"], execution.to_string());
-    assert_eq!(served["result"]["outcome"]["verdict"], "passed", "{served}");
-    let decided = occurrence(&served);
-    assert_eq!(decided["status"], "approved");
-    assert_eq!(decided["actor_id"], approver.to_string());
-    assert_eq!(decided["reason"], "reviewed the diff");
-    assert_eq!(decided["decided_at"], receipt["decided_at"]);
 
     deployment
         .server
@@ -473,13 +564,124 @@ async fn a_pending_approval_is_decided_once_and_resumes_the_same_execution() {
     );
     assert_eq!(occurrence(&served)["status"], "rejected");
 
-    assert_eq!(deployment.decide_audits(viewer).await, ["denied"]);
-    assert_eq!(
-        deployment.decide_audits(approver).await,
-        ["allowed"; 4],
-        "the decision, its replay and both conflicts are each checked"
-    );
     assert_eq!(deployment.decide_audits(scoped).await, ["allowed"]);
+}
+
+/// A signoff on a queue that selects progress outlives its server and a
+/// repeated webhook.
+///
+/// The server restarts while the approval alone is pending. GitHub then
+/// redelivers the webhook that opened the pull request: the review keeps its
+/// one generation, member and occurrence, what the queue selects does not
+/// move, and GitHub is sent nothing again. The approval is then [decided
+/// once](Deployment::decided_once). The same execution passes with one stored
+/// history and one result, which both published sources show.
+///
+/// # Panics
+/// Panics when either server serves the ordinary queue, or an execution,
+/// occurrence, generation, selection, send, receipt or result is repeated or
+/// replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_signoff_survives_a_restart_and_a_redelivered_webhook() {
+    let selecting = |builder: WyrdTestServerBuilder| {
+        builder
+            .with_bifrost_target_for_test(ServerTarget::Worker)
+            .with_verification_runtime_for_test()
+            .with_verification_runtime_limits_for_test(limits(Duration::from_mins(5)))
+            .with_selected_progress_for_test()
+    };
+    let deployment = Deployment::launch(selecting).await;
+    deployment.require_selected().await;
+    deployment.signoff().await;
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 1, PullRequest::open(REPOSITORY, "b1", H1));
+    let (status, delivery) = deployment.send(1, "opened").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let admitted = deployment.rows(1).await;
+    assert_eq!(admitted.len(), 1, "one execution: {admitted:?}");
+    let execution = admitted[0].execution_id;
+    let approval = deployment.awaiting_signoff(execution).await;
+    deployment.told_github(execution).await;
+    let generations = deployment.reviews(1).await;
+    assert_eq!(generations.len(), 1, "{generations:?}");
+    assert_eq!(generations[0].1, [execution]);
+    let selection = deployment.selection(execution).await;
+    let sent = deployment.mock.delivery_requests().len();
+
+    let wyrd_testing::server_journeys::github_pr::Deployment { mock, server, .. } = deployment.0;
+    let builder = selecting(WyrdTestServer::builder().with_github_app_for_test(&mock));
+    let server = Box::pin(server.restart_bound(builder))
+        .await
+        .expect("server restarts");
+    mock.set_public_url(server.base_url().expect("bound"));
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("signoff-admin", &["admin"])
+        .await
+        .expect("administrator bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let deployment =
+        Deployment(wyrd_testing::server_journeys::github_pr::Deployment { mock, server, jwt });
+    deployment.require_selected().await;
+    // The queue holds a parked execution as pending, and so it is published.
+    let (result, kinds) = deployment
+        .published(&deployment.jwt, execution, "pending")
+        .await;
+    assert_eq!(result, "-", "nothing is judged yet");
+    assert!(kinds.contains(&"input".to_owned()), "{kinds:?}");
+
+    let redelivered = deployment.mock.redeliver(&delivery).await;
+    assert_eq!(redelivered.expect("it is sent"), StatusCode::ACCEPTED);
+    assert_eq!(
+        deployment.mock.delivery_attempts(&delivery).len(),
+        2,
+        "the same delivery reached both servers"
+    );
+    assert_eq!(deployment.reviews(1).await, generations);
+    let kept = deployment.rows(1).await;
+    assert_eq!(kept.len(), 1, "no second execution: {kept:?}");
+    assert_eq!(kept[0].execution_id, execution);
+    assert_eq!(deployment.selection(execution).await, selection);
+    let served = deployment.awaiting_approval(execution).await;
+    assert_eq!(occurrence(&served)["approval_id"], approval.as_str());
+    deployment.told_github(execution).await;
+    let writes: Vec<_> = deployment.mock.delivery_requests()[sent..]
+        .iter()
+        .filter(|(_, label)| !label.starts_with("GET "))
+        .cloned()
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "GitHub is told nothing again: {writes:?}"
+    );
+
+    let passed = deployment.decided_once(execution, &approval).await;
+    assert_eq!(deployment.executions().await, 1, "no second execution");
+    let (result, kinds) = deployment
+        .published(&deployment.jwt, execution, "completed")
+        .await;
+    assert_eq!(passed["result_id"], result, "{passed}");
+    assert!(kinds.contains(&"output".to_owned()), "{kinds:?}");
+    let (last, _) = deployment.selection(execution).await;
+    let stored = deployment
+        .server
+        .retained_system_records(
+            deployment.server.data_tenant_id(),
+            format!(
+                "SELECT CAST(max(sequence) AS VARCHAR), CAST(count(DISTINCT digest) AS VARCHAR) \
+                   FROM bifrost.verification.execution_history \
+                  WHERE execution_id = '{execution}' AND kind IN ('input', 'progress')"
+            ),
+        )
+        .await
+        .expect("the history reads");
+    assert_eq!(
+        stored,
+        [[last, last + 1].map(|count| Some(count.to_string()))],
+        "one revision each, and none beside or after the selected end"
+    );
 }
 
 /// A decision accepted while independent work still runs resumes the same

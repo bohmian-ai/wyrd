@@ -106,6 +106,8 @@ export type BoardFixture = {
   readonly ingress?: Readonly<Record<string, number>>;
   /** Seeded only when a review journey is selected. */
   readonly reviews?: ReviewsFixture;
+  /** The same reviews on a server whose queue selects progress; seeded only when a journey reading them is selected. */
+  readonly selectedReviews?: ReviewsFixture;
   /** Seeded only when a delivery journey is selected. */
   readonly deliveries?: DeliveriesFixture;
 };
@@ -125,11 +127,14 @@ export function runnerEvidence<K extends keyof RunnerEvidence>(fixture: BoardFix
   return evidence as RunnerEvidence[K];
 }
 
-/** The reviewed pull request, and this fixture pointed at the server that holds it. */
-export function reviewsFixture(): { readonly fixture: BoardFixture; readonly reviews: ReviewsFixture } {
+/** The reviewed pull request under `from`, and this fixture pointed at the server that holds it. */
+export function reviewsFixture(from: 'reviews' | 'selectedReviews' = 'reviews'): {
+  readonly fixture: BoardFixture;
+  readonly reviews: ReviewsFixture;
+} {
   const board = loadFixture();
-  const { reviews } = board;
-  if (!reviews) throw new Error('WYRD_UI_BOARD.reviews was not seeded by the launcher');
+  const reviews = board[from];
+  if (!reviews) throw new Error(`WYRD_UI_BOARD.${from} was not seeded by the launcher`);
   const { server, tenantKey: key, adminKey } = reviews;
   const [first, ...rest] = board.tenants;
   return { reviews, fixture: { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] } };

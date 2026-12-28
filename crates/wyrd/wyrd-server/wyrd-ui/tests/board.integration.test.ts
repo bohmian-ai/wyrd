@@ -4696,7 +4696,7 @@ test(
 test(
   'Reviews open from Verify and an execution at the admitting set',
   async () => {
-    const { fixture, reviews } = reviewsFixture();
+    const { fixture, reviews } = reviewsFixture('selectedReviews');
     const api = await TenantApi.open(fixture);
     const tenant = api.tenant.key;
     const [older, newer] = await Promise.all([recordedMembers(api, reviews.older), recordedMembers(api, reviews.newer)]);
@@ -4757,7 +4757,8 @@ test(
       for (const href of previewed) expect(href).toContain(`${pullPath(tenant, reviews)}?generation=`);
       const named = await preview.locator('tbody a[href*="/verify/executions/"]').allTextContents();
       expect(named).toHaveLength(8);
-      for (const name of named) expect(name).toMatch(/^(refused-\d\d|[a-z]+-review)$/);
+      // One refused at admission never ran, so discovery leaves it out.
+      for (const name of named) expect(name).toMatch(/^[a-z]+-review$/);
       await captureEverywhere(j, 'repository-overview', preview, true);
     });
   },
@@ -4767,11 +4768,12 @@ test(
 test(
   "Reviews deny a Repository outside the reader's scope",
   async () => {
-    const { fixture, reviews } = reviewsFixture();
+    const { fixture, reviews } = reviewsFixture('selectedReviews');
     const api = await TenantApi.open(fixture);
     const tenant = api.tenant.key;
     const older = await recordedMembers(api, reviews.older);
     const execution = executionOf(older, 'enforced-review');
+    const refused = older[50]!.execution;
     const family = (name: string) => ({ card: { family: { kind: 'Repository', name } } });
     const [inside, outside] = await Promise.all([
       api.user('inside-reader', [{ role: 'viewer', scope: family('policy') }]),
@@ -4796,6 +4798,7 @@ test(
       for (const path of [
         pullPath(tenant, reviews, { generation: reviews.older, execution, report: 1, finding: 'F-case' }),
         consolePath(tenant, `/verify/executions/${execution}`),
+        consolePath(tenant, `/verify/executions/${refused}`, { tab: 'review' }),
       ]) {
         await j.open(path);
         await waitVisible(j.page.getByRole('alert'));
@@ -4804,7 +4807,7 @@ test(
       const bodies = await Promise.all(answers);
       expect(bodies.some((body) => body.includes('"items":[]'))).toBe(true);
       const seen = bodies.join('\n') + (await j.page.content());
-      for (const hidden of ['enforced-review', 'acme/policy', 'Ids keep their case', reviews.headSha, reviews.newer]) {
+      for (const hidden of ['enforced-review', 'refused-', 'acme/policy', 'Ids keep their case', reviews.headSha, reviews.newer]) {
         expect(seen, hidden).not.toContain(hidden);
       }
       expect(seen).not.toMatch(/"(admitted|refused)":/);

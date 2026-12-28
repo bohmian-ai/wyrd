@@ -278,8 +278,9 @@ struct PendingRow {
     card_uid: Uuid,
     /// The binding's owner.
     owner_card_uid: Option<Uuid>,
-    /// The accepted authority, whose owning root an unbound execution serves.
-    authority: Json<AcceptedAuthority>,
+    /// The accepted authority, whose owning root an unbound execution serves;
+    /// `None` for one refused at admission, which accepted none.
+    authority: Option<Json<AcceptedAuthority>>,
     /// The binding.
     binding_id: Option<Uuid>,
     /// The caller group.
@@ -340,7 +341,7 @@ impl PendingRow {
             verifier_card_uid: stored(CardUid::from_uuid(self.verifier_card_uid))?,
             verifier_version: self.verifier_version,
             card_uid: stored(CardUid::from_uuid(self.card_uid))?,
-            owner_card_uid: owner.or_else(|| self.authority.0.owning_root().cloned()),
+            owner_card_uid: owner.or_else(|| self.authority?.0.owning_root().cloned()),
             binding_id: self
                 .binding_id
                 .map(|id| stored(BindingId::new(id)))

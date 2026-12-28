@@ -168,6 +168,7 @@ acceptance remain open.
 ## TASK-013
 
 - **Candidate:** `8d5549d0f` (base `9d8a850b1f`, `main` `9d8a850b1f`)
+- **Landed:** PR #329 (`0d0c36c2ab` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 1)
 - **Closed findings:** None (zero blocking findings).
@@ -175,11 +176,8 @@ acceptance remain open.
 
 ## TASK-010
 
-- **Candidate:** `68dfec516` (rebased onto `0d0c36c2ab` as `23a3b3e52`; original base `9d8a850b1f`)
+- **Candidate:** `861b36d0d` (repair of `68dfec516` / rebased `23a3b3e52`; base `0d0c36c2ab`, `main` `0d0c36c2ab`)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
-- **Verdict:** `FIX_REQUIRED` (Round 1)
-- **Open findings:**
-  - **F1 (REQ-015 — EXPLAIN pruning):** `crates/wyrd/wyrd-testing/tests/server_verification/pg_verify_search/published.rs:760-769` checks for an execution-ID scan predicate without proving pruning. Seed independently excludable files and assert actual pruning (`unpruned` helper or equivalent scan metrics).
-  - **F2 (REQ-012 — ordinary Board `waiting` assertion):** `crates/wyrd/wyrd-testing/tests/server_platform/board_reviews.rs:466-496` replaced the review-members response's `waiting` check on both deployments. Preserve the original `waiting` assertion on the ordinary deployment and use the inspection fallback only on the selected deployment.
-  - **F3 (REQ-009/012 — approval occurrence ID):** `crates/wyrd/wyrd-testing/tests/server_verification/pg_approvals.rs:386-393` omits comparing the completed occurrence's `approval_id` against the original `approval` in `decided_once`.
-- **Cleared:** Nullable `authority` fix in `wyrd-sql/publication.rs`, frozen `VerifySql::review_association` lookup and authorization, restart/webhook-redelivery signoff journey, isolated selected `BoardReviews` deployment with both named Chromium cases, and reuse of the earlier server cases verified clean. Pre-existing selected `pending` vs ordinary `waiting` discrepancy deferred to TASK-014 activation.
+- **Verdict:** `PASS` (Round 2)
+- **Closed findings:** F1 (EXPLAIN ANALYZE file pruning across >=5 seeded files matching 1 file), F2 (restored original `waiting == 1` check on ordinary Board deployment), F3 (completed occurrence `approval_id` compared to original `approval` in `decided_once`).
+- **Summary:** Fixed nullable `authority` on refused queue rows in `wyrd-sql/publication.rs` (unblocking tenant publication when refused members exist) and `VerifySql::review_association` (reading frozen review rows directly without exposing refusals in discovery or disclosing to unauthorized readers outside the Repository), proved PR signoff restart & webhook redelivery (`pg_approvals.rs`) with selected-store confirmation before and after restart, proved both named Chromium `BoardReviews` cases on an isolated selected deployment leaving the ordinary Board server intact, and pinned refused-member lookup at `1 Bifrost / 0 PG` at 1 and 50 members with seeded file pruning. Pre-existing selected `pending` vs ordinary `waiting` discrepancy noted for TASK-014 activation.

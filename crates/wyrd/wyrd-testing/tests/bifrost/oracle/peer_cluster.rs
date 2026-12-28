@@ -87,7 +87,7 @@ impl PeerCluster {
     /// pod and its failing probes.
     pub(crate) async fn start(targets: &[ServerTarget]) -> Result<Self, JourneyError> {
         let pods: Vec<_> = targets.iter().map(|target| (*target, None)).collect();
-        Self::launch(&pods, false).await
+        Self::launch(&pods, false, false).await
     }
 
     /// Starts one pod per `(target, slot units)` pair and waits for readiness.
@@ -102,7 +102,7 @@ impl PeerCluster {
     pub(crate) async fn start_with_slots(
         pods: &[(ServerTarget, Option<usize>)],
     ) -> Result<Self, JourneyError> {
-        Self::launch(pods, false).await
+        Self::launch(pods, false, false).await
     }
 
     /// Starts every pod but the last, which stays configured and unbooted.
@@ -115,7 +115,46 @@ impl PeerCluster {
     /// Returns the same errors as [`Self::start`].
     pub(crate) async fn start_with_joiner(targets: &[ServerTarget]) -> Result<Self, JourneyError> {
         let pods: Vec<_> = targets.iter().map(|target| (*target, None)).collect();
-        Self::launch(&pods, true).await
+        Self::launch(&pods, true, false).await
+    }
+
+    /// Starts one pod per target on one store whose queue selects progress,
+    /// every pod answering the public verification sources from it.
+    ///
+    /// Creates the two Bifrost tables that store publishes for the shared
+    /// tenant, which no pod does itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::start`], a pod serving any other
+    /// store, or a table the catalog cannot create.
+    pub(crate) async fn start_selecting_progress(
+        targets: &[ServerTarget],
+    ) -> Result<Self, JourneyError> {
+        let pods: Vec<_> = targets.iter().map(|target| (*target, None)).collect();
+        let cluster = Self::launch(&pods, false, true).await?;
+        for index in 0..cluster.len() {
+            let state = cluster.server(index)?.state();
+            if !state.postgres.wyrd().selects_progress() {
+                return Err(format!("pod {index} does not serve the selecting store").into());
+            }
+        }
+        cluster.create_execution_tables(cluster.tenant()).await?;
+        Ok(cluster)
+    }
+
+    /// Creates the two tables published executions are stored in for `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog failure.
+    async fn create_execution_tables(&self, tenant: DataTenantId) -> Result<(), JourneyError> {
+        for table in ["execution_history", "executions"] {
+            self.server(0)?
+                .ensure_builtin_table_for_test(tenant, "verification", table)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Builds the spec, boots the pods, and waits for each booted pod.
@@ -127,6 +166,7 @@ impl PeerCluster {
     async fn launch(
         pods: &[(ServerTarget, Option<usize>)],
         delay_last: bool,
+        selected_progress: bool,
     ) -> Result<Self, JourneyError> {
         let targets: Vec<ServerTarget> = pods.iter().map(|(target, _)| *target).collect();
         let mut spec = BifrostClusterSpec::for_targets(&targets);
@@ -134,6 +174,9 @@ impl PeerCluster {
             if let Some(oracle) = node.oracle.as_mut() {
                 oracle.oracle_query_slot_limit = *slots;
             }
+        }
+        if selected_progress {
+            spec = spec.with_selected_progress_for_test();
         }
         let cluster = if delay_last {
             WyrdTestCluster::start_spec_delayed_last(spec).await?
@@ -1143,6 +1186,22 @@ impl PeerCluster {
     ) -> Result<secrecy::SecretString, JourneyError> {
         let tenant = self.cluster.add_tenant(name).await?;
         self.provision_api_key(tenant, name).await
+    }
+
+    /// As [`Self::provision_foreign_public_api_key`] on a cluster that
+    /// [selects progress](Self::start_selecting_progress), whose foreign tenant
+    /// can then publish executions of its own. Returns that tenant too.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tenant, table, or principal provisioning failure.
+    pub(crate) async fn provision_foreign_execution_tenant(
+        &self,
+        name: &str,
+    ) -> Result<(DataTenantId, secrecy::SecretString), JourneyError> {
+        let tenant = self.cluster.add_tenant(name).await?;
+        self.create_execution_tables(tenant).await?;
+        Ok((tenant, self.provision_api_key(tenant, name).await?))
     }
 
     /// Bootstraps one admin Service principal in `tenant` through a serving pod.

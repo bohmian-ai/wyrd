@@ -11,13 +11,15 @@ use datafusion::catalog::{
     CatalogProvider as _, MemTable, MemoryCatalogProvider, MemorySchemaProvider,
     SchemaProvider as _, TableProvider,
 };
+use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::physical_plan::ExecutionPlan as _;
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::physical_plan::{ExecutionPlan as _, displayable};
+use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
+use datafusion_distributed::NetworkBoundaryExt as _;
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -571,6 +573,75 @@ async fn shown(session: &SessionContext, source: &str) -> Vec<String> {
     let mut shown = rows.concat();
     shown.sort_unstable();
     shown
+}
+
+/// A join of a published source with a table read by several tasks plans the
+/// source on the node that judges it and the table on workers, whichever side
+/// is built and however its rows are placed.
+///
+/// # Panics
+/// Panics when a plan ships a source, which no worker can decode, or reads the
+/// table on this node.
+#[tokio::test]
+async fn a_distributed_join_ships_the_other_table_and_never_the_source() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let ids: arrow::array::ArrayRef =
+        Arc::new(arrow::array::Int64Array::from_iter_values(0..1_000));
+    let batch = RecordBatch::try_from_iter([("id", ids)]).expect("a batch");
+    for part in 0..3 {
+        let path = directory.path().join(format!("{part}.parquet"));
+        let file = std::fs::File::create(path).expect("a file");
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).expect("a writer");
+        writer.write(&batch).expect("writes");
+        writer.close().expect("closes");
+    }
+    let mut store = Store::new();
+    store.won(VISIBLE, "answer");
+    let mut state = store.session().state();
+    let options = state.config_mut().options_mut();
+    options.execution.target_partitions = 4;
+    // An equality join of any size repartitions both of its sides.
+    options.optimizer.hash_join_single_partition_threshold = 0;
+    options.optimizer.hash_join_single_partition_threshold_rows = 0;
+    let planning = crate::oracle::analytical::tests::planning_session(state);
+    let location = directory.path().to_str().expect("a UTF-8 path");
+    planning
+        .register_parquet("spread", location, ParquetReadOptions::default())
+        .await
+        .expect("the table registers");
+
+    let history = "bifrost.verification.execution_history h";
+    for (join, operator) in [
+        (
+            format!("{history} JOIN spread t ON t.id < CHAR_LENGTH(h.kind)"),
+            "NestedLoopJoinExec",
+        ),
+        (
+            format!("spread t JOIN {history} ON t.id < CHAR_LENGTH(h.kind)"),
+            "NestedLoopJoinExec",
+        ),
+        (
+            format!("{history} JOIN spread t ON t.id = CHAR_LENGTH(h.kind)"),
+            "HashJoinExec: mode=Partitioned",
+        ),
+    ] {
+        let sql = format!("SELECT t.id, COUNT(*) FROM {join} GROUP BY t.id");
+        let frame = planning.sql(&sql).await.expect("the join plans");
+        let plan = frame.create_physical_plan().await.expect("it distributes");
+        let shown = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(shown.contains(operator), "{shown}");
+        let mut remote = String::new();
+        plan.apply(|node| {
+            if node.is_network_boundary() {
+                remote += &displayable(node.as_ref()).indent(false).to_string();
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("the plan is walked");
+        assert!(!remote.contains("PublishedExec"), "ships a source: {shown}");
+        assert!(remote.contains(".parquet"), "reads the table here: {shown}");
+    }
 }
 
 /// Frames stored under another admission than the published one are no part

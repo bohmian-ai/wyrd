@@ -1876,7 +1876,7 @@ async fn prove_variant_source_transitions(spec: BifrostClusterSpec) -> Result<()
 ///
 /// Returns a client or Arrow error, and an error when the stream does not
 /// succeed or a batch does not carry a `Utf8` key and an `Int64` count.
-async fn grouped_counts(
+pub(crate) async fn grouped_counts(
     client: &WyrdClient,
     sql: String,
 ) -> Result<(Vec<(String, i64)>, QueryClass), JourneyError> {
@@ -2212,7 +2212,7 @@ async fn scoped_readers_query_only_their_parents_records_across_pods() -> Result
 ///
 /// Returns the [`grouped_counts`] failure, or an error when the query is not
 /// Analytical, no pod in `peers` leased a graph, or no peer body was polled.
-async fn peer_counts(
+pub(crate) async fn peer_counts(
     cluster: &PeerCluster,
     peers: &[usize],
     client: &WyrdClient,

@@ -7,13 +7,18 @@
 //! builder and outbox, without running anything.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
+use tokio_util::sync::CancellationToken;
 use uuid::{NoContext, Timestamp, Uuid};
 use vala_verify_history::{
-    Admission, Candidate, Disposition, Fact, Facts, HistoryKey, Lifecycle, Terminal, Won,
+    Admission, Candidate, Chain, Disposition, Fact, Facts, HistoryKey, Lifecycle, Terminal, Won,
 };
 use wyrd_runtime::resources::ByteLedger;
+use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_outbox::scribe_outbox::{ScribeTable, ScribeWrite};
 use wyrd_server_verification::inputs::InputOrigin;
 use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
@@ -26,9 +31,88 @@ use wyrd_spec::verification::{
 };
 
 use super::{VerificationFixture, drift_outcome};
+use crate::WyrdTestServer;
 
 /// The score a losing outcome records, which no winner does.
 pub const LOSING_SCORE: f64 = 99.0;
+
+/// The revision after `chain` selecting an outcome of `won`, whose one drift
+/// requirement scored `score`.
+///
+/// # Panics
+/// Panics when the revision does not encode or `chain` already ended.
+fn outcome_after(chain: &Chain, won: Won, score: f64) -> Candidate {
+    let mut facts = Facts::new(&ByteLedger::new(u64::MAX));
+    let selection = TerminalSelection {
+        result_id: won.result_id,
+        started_at: won.started_at,
+        ended_at: won.ended_at,
+        outcome: drift_outcome(won.verdict, score),
+    };
+    assert!(facts.capture_if(&Fact::Selected(Cow::Owned(selection)), |_, _| true));
+    chain.next(facts).expect("an outcome is a revision")
+}
+
+/// Store, through `server`'s Scribe, a complete outcome that lost `execution`
+/// about `parent`: a sibling of what its queue row selected, as a writer that
+/// lost its lease leaves behind. Returns the result ID only that loser names.
+///
+/// The queue row and the published lifecycle are untouched, so nothing but the
+/// selection tells the two outcomes apart. Its Scribe must share the store
+/// that holds the execution's input.
+///
+/// # Panics
+/// Panics when the queue holds no such row, its input cannot be recovered, or
+/// the outcome does not encode or is lost.
+pub async fn store_losing_outcome(
+    server: &WyrdTestServer,
+    parent: &CardUid,
+    execution: ExecutionId,
+) -> VerificationResultId {
+    let tenant = server.data_tenant_id();
+    let pool = server.pg_fixture().superuser_pool().expect("a pool opens");
+    let admission_at = sqlx::query_scalar(
+        "SELECT admission_at FROM wyrd.verification_queue WHERE execution_id = $1",
+    )
+    .bind(execution.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .expect("the queue row reads");
+    let table = |name| TableRef::new(BifrostNamespace::Verification, name);
+    let (_, read) = server
+        .system_read_authority_for_test(tenant, &[table("execution_history")])
+        .await
+        .expect("SYSTEM read authority resolves");
+    let query = AuthorizedQueryRunner::new(
+        Arc::clone(&server.state().bifrost),
+        read.into_context(),
+        CancellationToken::new(),
+    );
+    let key = HistoryKey {
+        tenant,
+        execution,
+        admission_at,
+    };
+    let stored = StoredHistory::new(query, key, ByteLedger::new(u64::MAX));
+    let frames = stored.frames(0).await.expect("the input reads");
+    let input = frames.first().expect("an input").header.pointer;
+    let input = stored.recover(input).await.expect("the input recovers");
+    let lost = Won {
+        result_id: VerificationResultId::new_v7(),
+        verdict: VerificationVerdict::Failed,
+        started_at: admission_at,
+        ended_at: Utc::now(),
+    };
+    let loser = outcome_after(&input.chain, lost, LOSING_SCORE);
+    let owner = FrameOwner {
+        parent: parent.clone(),
+        attribution: Attribution::unresolved(),
+        activity: None,
+    };
+    let frames: Vec<_> = loser.frames().collect();
+    StoredHistory::store(server.state().bifrost.scribe_outbox(), &owner, &frames).await;
+    lost.result_id
+}
 
 /// One execution a test publishes: its history when it wants the detail, and
 /// each version of its lifecycle whenever it wants that to arrive.
@@ -133,16 +217,7 @@ impl<'a> PublishedLifecycle<'a> {
     /// # Panics
     /// Panics when the revision does not encode.
     fn outcome(&self, won: Won, score: f64) -> Candidate {
-        let mut facts = Facts::new(&ByteLedger::new(u64::MAX));
-        let selection = TerminalSelection {
-            result_id: won.result_id,
-            started_at: won.started_at,
-            ended_at: won.ended_at,
-            outcome: drift_outcome(won.verdict, score),
-        };
-        assert!(facts.capture_if(&Fact::Selected(Cow::Owned(selection)), |_, _| true));
-        let next = self.input.chain().next(facts);
-        next.expect("an outcome is a revision")
+        outcome_after(&self.input.chain(), won, score)
     }
 
     /// Store the input and, once the execution ends, the outcome it won behind

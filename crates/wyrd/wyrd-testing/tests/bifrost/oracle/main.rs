@@ -33,6 +33,7 @@ mod capacity;
 mod dictionary_group;
 mod distinct_riders;
 mod distributed;
+mod execution_grants;
 mod mcp;
 mod ordered_limit;
 mod peer_cluster;

@@ -177,7 +177,16 @@ acceptance remain open.
 ## TASK-010
 
 - **Candidate:** `861b36d0d` (repair of `68dfec516` / rebased `23a3b3e52`; base `0d0c36c2ab`, `main` `0d0c36c2ab`)
+- **Landed:** PR #330 (`799107aa8c` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 2)
 - **Closed findings:** F1 (EXPLAIN ANALYZE file pruning across >=5 seeded files matching 1 file), F2 (restored original `waiting == 1` check on ordinary Board deployment), F3 (completed occurrence `approval_id` compared to original `approval` in `decided_once`).
 - **Summary:** Fixed nullable `authority` on refused queue rows in `wyrd-sql/publication.rs` (unblocking tenant publication when refused members exist) and `VerifySql::review_association` (reading frozen review rows directly without exposing refusals in discovery or disclosing to unauthorized readers outside the Repository), proved PR signoff restart & webhook redelivery (`pg_approvals.rs`) with selected-store confirmation before and after restart, proved both named Chromium `BoardReviews` cases on an isolated selected deployment leaving the ordinary Board server intact, and pinned refused-member lookup at `1 Bifrost / 0 PG` at 1 and 50 members with seeded file pruning. Pre-existing selected `pending` vs ordinary `waiting` discrepancy noted for TASK-014 activation.
+
+## TASK-011
+
+- **Candidate:** `60686ad17` (repairs of `6fc51b081` / rebased `9d1dfa766`, `037d54352`; replayed identically onto `799107aa8c` as `35f023750`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `PASS` (Round 3)
+- **Closed findings:** F1 (distributed join placement via `PublishedBoundary` + `planning_state` capping published subtrees at one task while preserving peer scans of joined tables, with broadcast & partitioned join regressions), F2 (`refusal()` immediately rejects first nonempty batch in `execution_grants.rs`), F3 (`build_node` `# Errors` rustdoc), F4 (`PublishedBoundary::task_count` `# Errors` rustdoc).
+- **Summary:** Added worked administrator grant example in `design/sql-grants.md` (kept in packet until TASK-014), reusable `wyrd_testing::verification::ExecutionGrants` helper for TASK-012, fixed distributed Oracle placement (`PublishedBoundary` + `planning_state`) for grouped reads and authorized multi-task joins over published verification sources without changing wire/codec/catalog/role defaults, and proved real cross-pod peer execution (`execution_grants::output_grants_show_only_winners_across_pods`) over direct and queued writes with losing candidates hidden before/after publication, output-only filtering, authorized multi-task joins, foreign/physical UID refusals, and revocation.

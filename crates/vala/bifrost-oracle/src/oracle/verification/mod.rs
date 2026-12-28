@@ -15,7 +15,9 @@ mod rows;
 mod sources;
 
 pub use rows::{FrameRows, LifecycleRows};
-pub(super) use sources::{PrivateTables, PublishedProvider, is_private, private_tables};
+pub(super) use sources::{
+    PrivateTables, PublishedBoundary, PublishedProvider, is_private, private_tables,
+};
 
 /// The kinds of `execution_history` rows a reader is granted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize)]

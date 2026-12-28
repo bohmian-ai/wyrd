@@ -354,7 +354,7 @@ impl AnalyticalExecutionHandle {
     /// query owns anything Analytical. It keeps the admitted query's own
     /// state, catalog, runtime, and grant-derived config, and adds what the
     /// pinned planner consults: its own planner and optimizer settings, the
-    /// union and live-leaf placement rules, and the configured scan bytes per
+    /// union, live-leaf and published-source placement rules, and the configured scan bytes per
     /// task. The logical optimizer runs in this session too, so it rewrites
     /// the plan under the settings the distributed planner expects; the
     /// planner disables physical uncorrelated scalar subqueries, for one,
@@ -380,6 +380,7 @@ impl AnalyticalExecutionHandle {
         let mut state = super::super::live::LiveUnionBoundary::install(
             datafusion::execution::session_state::SessionStateBuilder::new_from_existing(state),
         )
+        .with_physical_optimizer_rule(Arc::new(super::super::verification::PublishedBoundary))
         .with_distributed_planner()
         .build();
         let config = state.config_mut();
@@ -396,6 +397,9 @@ impl AnalyticalExecutionHandle {
         // this session's configuration, so it carries the codec without
         // installing it again.
         config.set_distributed_user_codec(super::super::vortex_scan::vortex_stage_codec());
+        config.set_distributed_desired_task_count_handler(
+            super::super::verification::PublishedBoundary::task_count,
+        );
         if let Some(bytes) = self.config.file_scan_bytes_per_task {
             config
                 .set_distributed_file_scan_config_bytes_per_partition(bytes)

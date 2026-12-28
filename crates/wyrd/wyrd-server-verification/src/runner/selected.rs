@@ -3,14 +3,16 @@
 //! [`SelectedClaim`] is a [`HostedClaim`] that differs only in where progress
 //! and input come from: Vala's [`SelectedProgress`] resumes exactly the
 //! revision the claim statement returned, and the engine runs over the
-//! admission that revision's history pins.
+//! admission that revision's history pins, a group's sources read again from
+//! the selection it holds.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use vala_verify::{ClaimHost, EngineOutcome, ReadFailure, RunState, SelectedProgress, StateError};
-use vala_verify_eval::{Decisions, DriftChecks, HostWork};
-use vala_verify_history::{HistoryKey, Pointer, Source};
+use vala_verify_eval::{Decisions, DriftChecks, HostWork, Retained};
+use vala_verify_history::{GroupSelector, HistoryKey, Pointer, Source};
+use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::auth::{Attribution, PrincipalId};
 use wyrd_spec::verification::state::{RecordedApproval, TerminalSelection};
 use wyrd_sql::queries::verifier_executions::{ClaimedProgress, Completion, ExecutionInput};
@@ -18,8 +20,21 @@ use wyrd_sql::queries::verifier_executions::{ClaimedProgress, Completion, Execut
 use super::{HostedClaim, completion};
 use crate::cache::Target;
 use crate::control::service::ScribeRecording;
+use crate::groups::values::{Slots, SourceReader};
 use crate::history::{FrameOwner, HISTORY_TABLE, ProgressLease, ScribeFrames, selected};
+use crate::published::EXECUTIONS_TABLE;
 use crate::submissions::SubmissionQueue;
+
+/// Have `completed` hold `memory`, which pays for evidence it returns.
+///
+/// # Panics
+/// Panics when the two are charged to different ledgers.
+fn keep<T>(completed: &mut Retained<T>, memory: ByteCharge) {
+    match &mut completed.memory {
+        Some(held) => held.merge(memory),
+        held => *held = Some(memory),
+    }
+}
 
 /// One claim resuming the history its queue row selects.
 pub(super) struct SelectedClaim<'a> {
@@ -40,6 +55,42 @@ impl<'a> SelectedClaim<'a> {
             key,
             selected,
         }
+    }
+
+    /// The slots of the group selection `selector` this execution was admitted
+    /// with, read as `system`.
+    ///
+    /// # Errors
+    /// Returns [`ReadFailure::Busy`] when they do not fit in memory now, and
+    /// [`ReadFailure::SourcesUnreadable`] when a source cannot be read whole.
+    /// Neither spends an attempt; the execution's deadline bounds both.
+    async fn sources(
+        &self,
+        system: PrincipalId,
+        selector: &GroupSelector,
+    ) -> Result<Slots, ReadFailure> {
+        let HostedClaim {
+            runner,
+            tenant,
+            served,
+            run,
+            ..
+        } = self.claim;
+        let unreadable = |error: &dyn std::fmt::Display| {
+            tracing::warn!(execution_id = %run.lease.execution_id, %error, "a group's selected sources cannot be read now");
+            ReadFailure::SourcesUnreadable
+        };
+        let query = runner
+            .reading(tenant, system, served, [HISTORY_TABLE, EXECUTIONS_TABLE])
+            .await
+            .map_err(|error| unreadable(&error))?;
+        SourceReader::new(&query, tenant, runner.state.resources.memory())
+            .resolve(selector)
+            .await
+            .map_err(|error| match error {
+                StateError::Busy => ReadFailure::Busy,
+                error => unreadable(&error),
+            })
     }
 }
 
@@ -93,13 +144,14 @@ impl ClaimHost for SelectedClaim<'_> {
     }
 
     /// Run the engine over the admission the restored history pins, reading
-    /// no input record: a scheduled execution scores its pinned population
-    /// and a pull request supplies its deferred evidence as [`HostedClaim`]
-    /// does.
+    /// no input record: a scheduled execution scores its pinned population,
+    /// a group judges the sources its pinned selection names, never selecting
+    /// again, and a pull request supplies its deferred evidence as
+    /// [`HostedClaim`] does.
     ///
-    /// An origin whose history pins no source evaluated here, a group's
-    /// selection included, defers as unreadable input rather than running
-    /// without it.
+    /// A group whose sources cannot be read whole now defers before anything
+    /// is judged. An origin its history does not pin is unreadable input
+    /// rather than run without it.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime with time enabled.
@@ -120,6 +172,9 @@ impl ClaimHost for SelectedClaim<'_> {
         } = self.claim;
         let engine = async {
             let spec = &verifier.spec;
+            // Declared before the lists it pays for, so they are gone first.
+            let mut memory = None;
+            let mut deferred = BTreeMap::new();
             let (drift, run_id) = match (&run.input, &state.admission().source) {
                 (ExecutionInput::Submitted { run_id }, Some(Source::Submission(_))) => {
                     (DriftChecks::default(), run_id.clone())
@@ -136,16 +191,22 @@ impl ClaimHost for SelectedClaim<'_> {
                         Err(outcome) => return outcome,
                     }
                 }
+                (ExecutionInput::Grouped, Some(Source::Group(selector))) => {
+                    match self.sources(system, selector).await {
+                        Ok(slots) => (deferred, memory) = (slots.lists, Some(slots.memory)),
+                        Err(unread) => return unread.into(),
+                    }
+                    (DriftChecks::default(), None)
+                }
                 _ => return ReadFailure::InputUnreadable.into(),
             };
-            let mut deferred = BTreeMap::new();
             if let Err(outcome) = runner
                 .deferred(tenant, run, spec, system, state, &mut deferred)
                 .await
             {
                 return outcome;
             }
-            runner
+            let mut outcome = runner
                 .dispatch(
                     tenant,
                     run,
@@ -163,7 +224,11 @@ impl ClaimHost for SelectedClaim<'_> {
                         })
                     },
                 )
-                .await
+                .await;
+            if let (EngineOutcome::Completed(completed), Some(memory)) = (&mut outcome, memory) {
+                keep(completed, memory);
+            }
+            outcome
         };
         self.claim.compute(work, engine).await
     }

@@ -399,13 +399,18 @@ pub enum ReadFailure {
     EvidenceUnreadable,
     /// The decisions of recorded approvals could not be read.
     ApprovalsUnreadable,
+    /// A source its pinned selection names could not be read whole.
+    SourcesUnreadable,
+    /// The process has no memory for what the read holds now.
+    Busy,
 }
 
 impl From<ReadFailure> for EngineOutcome {
     /// An unreadable input record retries. One not visible yet defers for its
     /// first five minutes and retries afterwards, so a record that
     /// never publishes ends the execution instead of deferring it forever.
-    /// Unreadable evidence or decisions defer.
+    /// Unreadable evidence, decisions or selected sources defer, and so does
+    /// memory pressure.
     fn from(read: ReadFailure) -> Self {
         let unavailable = |message: &str| failure(EVIDENCE_UNAVAILABLE, message);
         match read {
@@ -425,6 +430,13 @@ impl From<ReadFailure> for EngineOutcome {
             )),
             ReadFailure::ApprovalsUnreadable => Self::Deferred(unavailable(
                 "the execution's approval decisions cannot be read now",
+            )),
+            ReadFailure::SourcesUnreadable => Self::Deferred(unavailable(
+                "the execution's selected sources cannot be read now",
+            )),
+            ReadFailure::Busy => Self::Deferred(failure(
+                RUNTIME_BUSY,
+                "process memory pressure pauses the execution's reads",
             )),
         }
     }

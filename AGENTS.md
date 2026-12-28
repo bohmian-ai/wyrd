@@ -57,18 +57,9 @@ Every command runs through `mise`. Find the owning task in `mise.toml`
 `benchmark:l1:*`, `bench:l2:*`), and never replace a `mise` task with an ad hoc
 `mise exec -- cargo build` that drops its flags, features, or env contract.
 
-```bash
-mise run fmt && mise run lints          # Rust format and clippy
-mise run py:format && mise run py:lints # Python
-mise run verify:<scope>                 # capability gate, when one exists
-mise run gate                           # broad aggregate: release, CI, cross-cutting only
-mise exec -- cargo nextest run --locked -p <crate> --lib -E 'test(=module::tests::name)'
-```
-
-Other lanes: `test:wyrd`, `test:skald`, `test:vala`, `test:shared`,
-`test:sql`, `test:bifrost`, `py:test:unit`, `py:typecheck`, `codegen:check`,
-`check:deps`, `check:tenant-isolation`, `docs:check`, `check:examples`.
-`TESTING.md` maps every lane.
+Choose commands by [verification stage](TESTING.md#which-lane-do-i-run).
+For Rust, see [focused commands and their target coverage](TESTING.md#focused-rust-checks)
+before selecting a workspace gate.
 
 ## Locked decisions
 
@@ -197,10 +188,8 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
   TypeScript; never emulate either in Rust.
 - Debug with tracing on (`WYRD_LOG=info,<crate>=debug`) and read the trace
   before diagnosing. Never generate synthetic host load.
-- Follow [verification scope](TESTING.md#which-lane-do-i-run). Run the
-  smallest set covering affected behavior and required gates. Reuse valid
-  results, including named tests demonstrably covered by a required lane.
-  Reserve `gate` for broad, CI or release work.
+- [TESTING.md](TESTING.md#which-lane-do-i-run) governs check selection,
+  evidence reuse and when to expand verification.
 - Benchmarks require an explicit maintainer request for the current change.
   Do not add them to tasks, remediation, or review gates merely because code
   touches a hot path or inherited generic instructions mention benchmarks.
@@ -259,8 +248,8 @@ acceptance and release are separate. Follow the [delivery sequence](changes/spec
 and [review and remediation guidance](changes/spec-driven-development.md#review-and-remediation).
 
 A change is done when it matches the owner's local patterns, has tests at the
-right tier, regenerates contracts cleanly, and passes format, lints, and the
-targeted lanes.
+right tier, regenerates contracts cleanly and passes the applicable
+[verification gates](TESTING.md#which-lane-do-i-run).
 
 ## Tools
 

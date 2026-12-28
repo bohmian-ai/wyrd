@@ -6,12 +6,16 @@
 //! published. Versions can arrive repeated, out of order and with gaps;
 //! [`latest`] is the one rule that reads them back.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::{ExecutionId, VerificationResultId};
+use wyrd_spec::verification::execution::RequirementOutcome;
 use wyrd_spec::verification::{
-    VerificationError, VerificationExecutionStatus, VerificationVerdict,
+    TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 
 use crate::Pointer;
@@ -87,6 +91,77 @@ impl LastFact {
             verdict: selected.outcome.verdict,
             started_at: selected.started_at,
             ended_at: selected.ended_at,
+        })
+    }
+}
+
+/// What a verified winning outcome decided of each requirement, without the
+/// detail beside it.
+#[derive(Debug)]
+pub struct Judged {
+    /// The result.
+    pub result_id: VerificationResultId,
+    /// The outcome of each requirement; a requirement judged several times
+    /// has its first.
+    pub outcomes: BTreeMap<TaskId, RequirementOutcome>,
+    /// What [`Self::outcomes`] occupies, charged while it is held.
+    pub memory: ByteCharge,
+}
+
+/// A revision's last fact, decoded no further than its requirement outcomes.
+#[derive(Deserialize)]
+pub(crate) struct JudgedFact {
+    /// The selection, when the fact is one.
+    selected: Option<JudgedSelection>,
+}
+
+/// The parts of a terminal selection a dependent execution reads.
+#[derive(Deserialize)]
+struct JudgedSelection {
+    /// The result identity.
+    result_id: VerificationResultId,
+    /// The outcome.
+    outcome: JudgedOutcome,
+}
+
+/// The requirements of one outcome.
+#[derive(Deserialize)]
+struct JudgedOutcome {
+    /// Each judgment, in order.
+    requirements: Vec<Judgment>,
+}
+
+/// One requirement's judgment.
+#[derive(Deserialize)]
+struct Judgment {
+    /// The requirement.
+    id: TaskId,
+    /// What was decided.
+    outcome: RequirementOutcome,
+}
+
+impl JudgedFact {
+    /// The judgments of the outcome the fact selects, if it selects one,
+    /// keeping of `memory`, which covers the decoded fact, only what they
+    /// occupy.
+    pub(crate) fn judged(self, mut memory: ByteCharge) -> Option<Judged> {
+        /// An entry of the map and its share of a half-full node.
+        const ENTRY: usize = 3 * size_of::<(TaskId, RequirementOutcome)>();
+        let selected = self.selected?;
+        let mut outcomes = BTreeMap::new();
+        let mut kept = 0;
+        for judgment in selected.outcome.requirements {
+            let length = judgment.id.as_str().len();
+            outcomes.entry(judgment.id).or_insert_with(|| {
+                kept += (ENTRY + length.next_multiple_of(16)) as u64;
+                judgment.outcome
+            });
+        }
+        memory.shrink(memory.bytes().saturating_sub(kept));
+        Some(Judged {
+            result_id: selected.result_id,
+            outcomes,
+            memory,
         })
     }
 }

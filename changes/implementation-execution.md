@@ -77,8 +77,11 @@ follow [remediation](spec-driven-development.md#record-the-verdict-before-handof
 before attempting a redesign.
 
 A required failure stays required. Report a blocked gate and the precise
-missing access, decision or out-of-scope correction. Report unrelated
-optional failures separately.
+missing access, decision or out-of-scope correction. For an optional
+failure, compare the trace and affected path with the change first.
+Report unrelated failures separately and stop investigating them. If
+the change could cause the failure, apply [verification scope](../TESTING.md#which-lane-do-i-run)
+before running more checks.
 
 ## Repository-managed environments
 
@@ -114,8 +117,9 @@ the conflict.
 Apply [verification scope](../TESTING.md#which-lane-do-i-run) and
 [test design](../TESTING.md#writing-a-test). Prepare compatible artifacts
 once and rebuild when inputs or settings change. Reuse equivalent results.
-A failed required local check blocks handoff. Keep pending CI or integrated
-observations explicit.
+Record the coverage gap before expanding a run. A failed required local
+check blocks handoff. Once local proof passes, proceed to the final diff
+audit. Keep pending CI or integrated observations explicit.
 
 ## Final diff audit
 

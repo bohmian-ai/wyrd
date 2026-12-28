@@ -1,7 +1,8 @@
 # Testing Wyrd
 
 How the test suite is organized, which lane to run, and where a new test goes.
-The rules live in the `AGENTS.md` testing section; this file is the map.
+[AGENTS.md](AGENTS.md#testing) defines required coverage and test integrity.
+This guide governs [which checks to run at each stage](#which-lane-do-i-run).
 
 ## The three tiers
 
@@ -66,10 +67,8 @@ Keep a module under roughly 40 KB. Splitting costs one file and one `mod` line.
 
 Start with the changed behavior and its dependencies. Trace affected callers,
 contracts, shared helpers, fixtures and build inputs. Check the owning `mise`
-tasks before choosing commands. Apply required gates from repository rules and
-the approved change. Include each additional lane only for a concrete uncovered
-risk or required environment. A file in a package alone does not justify every
-lane touching that package.
+tasks before choosing commands. Run the smallest set that covers the stage,
+repository requirements, the approved change and explicit maintainer requests.
 
 | Stage | Select |
 |---|---|
@@ -79,11 +78,14 @@ lane touching that package.
 | Integrated change | Cover integration seams and run required journey lanes for shipped surfaces and applicable change gates once on the integrated candidate. |
 | CI and release | Use the scheduled or required aggregates. Reserve `mise run gate` for broad, CI or release verification. |
 
-When impact is uncertain, widen to the nearest owner or integration lane that
-covers the uncertainty. For shared auth changes include affected consumers
-even outside the diff. A local dashboard Reset fix can use the affected browser
-journey without unrelated SDK or identity lanes. Preserve stricter approved
-checks. Never omit a gate because it failed.
+Before expanding beyond the required checks, note in the existing
+[execution record](changes/implementation-execution.md#execution-record)
+what changed, which plausible failure the selected evidence would miss and
+the smallest check that would catch it. For direct work, state this in the
+conversation before running it. For example, a shared authorization
+change may affect a caller outside the diff. Nearby tests alone give no
+reason to widen a run. Once the required proof passes, stop testing and
+hand off after the diff audit. Never omit a gate because it failed.
 
 Reuse a passing result across stages when the tested behavior, dependencies,
 fixtures, assertion, configuration, features and environment remain equivalent.
@@ -98,7 +100,35 @@ pre-merge proof; their GitHub Actions workflow runs on pushes to `main` after
 merge. Performance qualification keeps its own schedule.
 
 Run Cargo-backed commands sequentially across agents sharing a checkout or
-`target/` directory: no overlapping Cargo builds, tests, lints, docs, or codegen.
+`target/` directory. Each default [Postgres wrapper](scripts/postgres/with-test-postgres.sh)
+invocation owns a separate Compose project and published ports. Independent
+runs can overlap without a global database lock. If a task explicitly shares
+a database lifecycle, schedule those users sequentially.
+
+### Focused Rust checks
+
+Choose only the commands needed for the affected targets. The first three
+operate on a single package's library with default features.
+
+```bash
+mise run dev:check -- <package>                    # compile check during development
+mise run dev:lint -- <package>                     # library Clippy
+mise run dev:test -- <package> 'test(=module::tests::name)'
+mise run dev:journey -- <target> 'test(=module::name)'  # wyrd-testing, server and Postgres
+```
+
+At handoff, lint the affected targets with their required features. Use the
+owning task when it covers them. For a binary or integration target without
+a focused lint task, select it explicitly with `--bin` or `--test`, adding
+`--features` when needed. This example lints the verification journeys.
+
+```bash
+mise exec -- cargo clippy --locked -p wyrd-testing --test server_verification -- -D warnings
+```
+
+Run workspace `lints`, `check`, `gate` or broad journey suites when required
+for the stage or requested by the maintainer. `check` already runs `lints`.
+Credit equivalent CI or integrated results once.
 
 ### Named tests
 
@@ -332,8 +362,8 @@ It runs separately in CI and is outside `gate`. Credit only checks actually
 executed by an aggregate.
 
 ```bash
-mise run fmt lints                       # relevant Rust format and lint checks
-mise run check                           # format check + workspace Clippy together
+mise run fmt:check                       # Rust formatting without edits
+mise run check                           # workspace gate including lints
 mise run py:format py:lints              # affected Python SDK sources, tests or scripts
 mise run py:typecheck                    # affected Python SDK stubs, exports or typing
 mise run ts:typecheck                    # affected TypeScript SDK, support desk or example types
@@ -584,7 +614,7 @@ by nextest. A standalone run keeps its own deployment.
   and how to add a journey.
 - `crates/vala/bifrost-oracle/tests/README.md` — the tier-2 rule and its
   subsystem groups.
-- `AGENTS.md` — the normative taxonomy and verification scope.
+- `AGENTS.md` — test tiers, coverage requirements and assertion review.
 - `benchmarks/README.md` — the benchmark experiments, their records, and
   baselines.
 - `mise.toml` — every lane, with a description on each.

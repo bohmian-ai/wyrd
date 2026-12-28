@@ -201,6 +201,86 @@ impl Worker {
     }
 }
 
+/// Hold every later park and settlement in the queue of `pool` before it
+/// touches a row, until the returned transaction ends.
+///
+/// # Panics
+/// Panics when the hold cannot be installed.
+pub(crate) async fn hold(pool: &PgPool) -> Transaction<'static, Postgres> {
+    for statement in [
+        format!(
+            "CREATE OR REPLACE FUNCTION public.hold_release() RETURNS trigger \
+             LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
+             IF current_query() LIKE '%attempts = attempts - 1%' \
+                OR current_query() LIKE '%complete_verifier_executions%' THEN \
+             PERFORM pg_advisory_xact_lock({GATE}); END IF; RETURN NULL; END $$"
+        ),
+        "CREATE OR REPLACE TRIGGER hold_release BEFORE UPDATE ON wyrd.verification_queue \
+         FOR EACH STATEMENT EXECUTE FUNCTION public.hold_release()"
+            .to_owned(),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(pool)
+            .await
+            .expect("the hold installs");
+    }
+    let mut gate = pool.begin().await.expect("the gate opens");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(GATE)
+        .execute(&mut *gate)
+        .await
+        .expect("the gate is held");
+    gate
+}
+
+/// The backend a park or settlement held by [`hold`] waits in.
+///
+/// # Panics
+/// Panics when nothing waits within [`WAIT`].
+async fn held(pool: &PgPool) -> i32 {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let waiter = sqlx::query_scalar(
+            "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 \
+             AND objid = $1::oid AND NOT granted AND database = \
+             (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1",
+        )
+        .bind(GATE)
+        .fetch_optional(pool)
+        .await
+        .expect("advisory waiters read");
+        if let Some(waiter) = waiter {
+            return waiter;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing waits at the gate"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Lose the worker `kill` ends while it waits at `gate`, so what it was about
+/// to commit never commits.
+///
+/// # Panics
+/// Panics when nothing waits at the gate or its backend survives.
+pub(crate) async fn lose(
+    pool: &PgPool,
+    kill: impl Future<Output = ()>,
+    gate: Transaction<'static, Postgres>,
+) {
+    let backend = held(pool).await;
+    kill.await;
+    let ended: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
+        .bind(backend)
+        .fetch_one(pool)
+        .await
+        .expect("the backend is terminated");
+    assert!(ended, "the lost worker's transaction ended");
+    gate.rollback().await.expect("the gate reopens");
+}
+
 /// A progress-selecting server, its counting model, and the people who
 /// submit and approve.
 struct Site {
@@ -451,80 +531,28 @@ impl Site {
         .expect("the row selects the pointer");
     }
 
-    /// Hold every later park and settlement before it touches a row, until
-    /// the returned transaction ends.
+    /// As [`hold`], for this server's queue.
     ///
     /// # Panics
-    /// Panics when the hold cannot be installed.
+    /// As [`hold`].
     async fn hold(&self) -> Transaction<'static, Postgres> {
-        for statement in [
-            format!(
-                "CREATE OR REPLACE FUNCTION public.hold_release() RETURNS trigger \
-                 LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
-                 IF current_query() LIKE '%attempts = attempts - 1%' \
-                    OR current_query() LIKE '%complete_verifier_executions%' THEN \
-                 PERFORM pg_advisory_xact_lock({GATE}); END IF; RETURN NULL; END $$"
-            ),
-            "CREATE OR REPLACE TRIGGER hold_release BEFORE UPDATE ON wyrd.verification_queue \
-             FOR EACH STATEMENT EXECUTE FUNCTION public.hold_release()"
-                .to_owned(),
-        ] {
-            sqlx::query(AssertSqlSafe(statement))
-                .execute(&self.pool)
-                .await
-                .expect("the hold installs");
-        }
-        let mut gate = self.pool.begin().await.expect("the gate opens");
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(GATE)
-            .execute(&mut *gate)
-            .await
-            .expect("the gate is held");
-        gate
+        hold(&self.pool).await
     }
 
-    /// The backend a held park or settlement waits in.
+    /// As [`held`], for this server's queue.
     ///
     /// # Panics
-    /// Panics when nothing waits within [`WAIT`].
+    /// As [`held`].
     async fn held(&self) -> i32 {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let waiter = sqlx::query_scalar(
-                "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 \
-                 AND objid = $1::oid AND NOT granted AND database = \
-                 (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1",
-            )
-            .bind(GATE)
-            .fetch_optional(&self.pool)
-            .await
-            .expect("advisory waiters read");
-            if let Some(waiter) = waiter {
-                return waiter;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "nothing waits at the gate"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        held(&self.pool).await
     }
 
-    /// Lose `worker` while it waits at `gate`, so what it was about to
-    /// commit never commits.
+    /// As [`lose`], for this server's queue.
     ///
     /// # Panics
-    /// Panics when nothing waits at the gate or its backend survives.
+    /// As [`lose`].
     async fn lose(&self, worker: Worker, gate: Transaction<'static, Postgres>) {
-        let backend = self.held().await;
-        worker.kill().await;
-        let ended: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
-            .bind(backend)
-            .fetch_one(&self.pool)
-            .await
-            .expect("the backend is terminated");
-        assert!(ended, "the lost worker's transaction ended");
-        gate.rollback().await.expect("the gate reopens");
+        lose(&self.pool, worker.kill(), gate).await;
     }
 
     /// Let a worker claim `execution` until it logs that its state is refused

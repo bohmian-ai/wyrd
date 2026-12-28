@@ -14,16 +14,20 @@ use tracing::Instrument as _;
 use vala_verify_history::{
     FRAME_BYTES, GroupSelector, HistoryKey, HistoryReader, Pointer, Source, SourceRef,
 };
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
 use wyrd_runtime::resources::ByteLedger;
-use wyrd_server_verification::StoredHistory;
 use wyrd_server_verification::fault::PublicationFault;
 use wyrd_server_verification::submissions::SubmissionSink;
-use wyrd_spec::auth::Sha256Hex;
+use wyrd_server_verification::{FrameOwner, StoredHistory};
+use wyrd_spec::auth::{Attribution, Sha256Hex};
 use wyrd_spec::ids::VerificationResultId;
 use wyrd_testing::StatementCapture;
 use wyrd_testing::server_journeys::github_pr::expire_receipts;
 
 use super::*;
+use crate::pg_durable_verifier_work::selected_progress::reads::opened;
+use crate::pg_durable_verifier_work::selected_progress::{hold, lose};
+use crate::pg_verification_routes::user;
 use crate::pg_verification_runtime::Harness;
 
 /// The table every recorded revision is stored in.
@@ -32,6 +36,8 @@ const HISTORY: &str = "bifrost.verification.execution_history";
 const EXECUTIONS: &str = "bifrost.verification.executions";
 /// The span one group's sources are selected in.
 const SELECT: &str = "verification.group.select";
+/// The span a measured detail request is sent in.
+const DETAIL: &str = "detail.request";
 
 /// One group execution as its queue row holds it.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -59,6 +65,12 @@ struct Worker {
 }
 
 impl Worker {
+    /// Lose the process with everything it holds in memory.
+    async fn kill(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+
     /// Stop claiming and let running work end.
     ///
     /// # Panics
@@ -70,6 +82,17 @@ impl Worker {
             .expect("the worker drains")
             .expect("the worker does not panic");
     }
+}
+
+/// A Service whose turns each record one fact, and whose group Verifier judges
+/// the latest.
+struct Facts {
+    /// The Service's access token.
+    token: String,
+    /// The Verifier each turn is supplied to.
+    turn: CardUid,
+    /// The Agent each turn judges.
+    agent: CardUid,
 }
 
 /// The support Service on a queue that selects progress.
@@ -125,7 +148,8 @@ impl Selecting {
         }
     }
 
-    /// Start a worker sweeping publications every `poll`.
+    /// Start a worker sweeping publications every `poll`, which gives an
+    /// execution five minutes from its creation.
     ///
     /// # Panics
     /// Panics when the runtime does not compose.
@@ -135,6 +159,7 @@ impl Selecting {
             VerificationRuntime::builder(self.support.server.state().verification_state())
                 .limits(RuntimeLimits {
                     poll_interval: poll,
+                    execution_timeout: Duration::from_mins(5),
                     ..Harness::limits()
                 })
                 .publication_fault(fault.clone())
@@ -154,13 +179,89 @@ impl Selecting {
             "group_id": group,
             "inputs": {"turn": {"kind": "json", "value": turn}},
         });
+        let path = format!("verification/{path}");
+        self.post(&self.support.service, &path, &body).await
+    }
+
+    /// Post `body` to `path` of the tenant as `jwt`, under a key of its own. An
+    /// execution's ID is derived from it, so IDs do not follow time.
+    async fn post(&self, jwt: &str, path: &str, body: &Value) -> (StatusCode, Value) {
         let request = Request::builder()
             .method(Method::POST)
-            .uri(format!("/v1/tenants/test-tenant-1/verification/{path}"))
+            .uri(format!("/v1/tenants/test-tenant-1/{path}"))
             .header(header::CONTENT_TYPE, "application/json")
+            .header("Idempotency-Key", Uuid::now_v7().to_string())
             .body(Body::from(body.to_string()))
             .expect("builds");
-        self.support.send(&self.support.service, request).await
+        self.support.send(jwt, request).await
+    }
+
+    /// Declare `input`, whose turns `turn` verifies, with its groups held.
+    ///
+    /// # Panics
+    /// Panics when it does not declare or names no such Verifier.
+    async fn facts(&self, input: &DeclarationInput, turn: &str) -> Facts {
+        let server = &self.support.server;
+        let receipt = submit(server, &self.support.admin, input).await;
+        let token = credential(server, &receipt).await;
+        hold_groups(server).await;
+        let uid = |name: &str| {
+            let mut cards = receipt.outcomes.iter().map(|outcome| &outcome.card_ref);
+            let card = cards.find(|card| card.name.as_str() == name);
+            card.and_then(|card| card.uid.clone())
+                .expect("the receipt names the Card")
+        };
+        Facts {
+            token,
+            turn: uid(turn),
+            agent: uid("assistant-agent"),
+        }
+    }
+
+    /// Enqueue a turn of `group` that records `fact`, as the Service.
+    ///
+    /// # Panics
+    /// Panics when it is not accepted.
+    async fn record(&self, facts: &Facts, group: &str, fact: &Value) -> ExecutionId {
+        let body = json!({
+            "verifier_card_uid": facts.turn,
+            "card_uid": facts.agent,
+            "group_id": group,
+            "inputs": {"fact": {"kind": "json", "value": fact}},
+        });
+        let (status, accepted) = self.post(&facts.token, "verification/enqueue", &body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        serde_json::from_value(accepted["execution_id"].clone()).expect("an execution ID")
+    }
+
+    /// What `view` of `execution`, `/details` or `/invocations`, answers the
+    /// admin.
+    ///
+    /// # Panics
+    /// Panics when it is refused.
+    async fn view(&self, execution: ExecutionId, view: &str) -> Value {
+        let request = Request::builder()
+            .uri(format!(
+                "/v1/tenants/test-tenant-1/verification/executions/{execution}{view}"
+            ))
+            .body(Body::empty())
+            .expect("builds");
+        let (status, body) = self.support.send(&self.support.admin, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// The attempts of step `step` that `execution` recorded.
+    ///
+    /// # Panics
+    /// Panics when its invocations are refused.
+    async fn attempts(&self, execution: ExecutionId, step: &str) -> Vec<Value> {
+        let page = self.view(execution, "/invocations").await;
+        let items = page["items"].as_array().expect("an invocation page");
+        let producers = items.iter().map(|item| item["producer"].clone());
+        producers
+            .filter(|producer| producer["step_id"] == step)
+            .collect()
     }
 
     /// Enqueue `turn` of `group` and return its execution, already queued.
@@ -385,12 +486,16 @@ impl Selecting {
         .expect("the queue reads")
     }
 
-    /// The selection group execution `execution` was admitted with, folded
-    /// from the stored input its queue row selects.
+    /// The stored history of group execution `execution`, where its queue row
+    /// says it is, and the input that row was admitted with.
     ///
     /// # Panics
-    /// Panics when the row selects no whole, valid group input.
-    async fn selection(&self, group: &str, execution: ExecutionId) -> GroupSelector {
+    /// Panics when the execution is not queued at an input.
+    async fn stored(
+        &self,
+        group: &str,
+        execution: ExecutionId,
+    ) -> (StoredHistory, HistoryKey, Pointer) {
         let rows = self.grouped(group).await;
         let row = rows
             .iter()
@@ -408,14 +513,23 @@ impl Selecting {
             execution,
             admission_at: row.admission_at,
         };
+        (self.history(key).await, key, input)
+    }
+
+    /// A reader of what is stored at `key`, granted both execution tables.
+    ///
+    /// # Panics
+    /// Panics when the tenant's SYSTEM principal may not read them.
+    async fn history(&self, key: HistoryKey) -> StoredHistory {
         let state = self.support.server.state();
-        let table = TableRef::new(BifrostNamespace::Verification, "execution_history");
+        let tables = ["execution_history", "executions"]
+            .map(|table| TableRef::new(BifrostNamespace::Verification, table));
         let read = SystemReadAuthority::resolve(
             &state.bifrost,
             &state.postgres,
             key.tenant,
             Some(self.system().await),
-            &[table],
+            &tables,
         )
         .await
         .expect("SYSTEM read authority resolves");
@@ -424,11 +538,61 @@ impl Selecting {
             read.into_context(),
             CancellationToken::new(),
         );
+        StoredHistory::new(query, key, ByteLedger::new(u64::MAX))
+    }
+
+    /// Store the input of `source` again as admitted `days` after it was, or
+    /// before it when negative and then ingested as long ago, and return the
+    /// day it is stored under.
+    ///
+    /// # Panics
+    /// Panics when the source or its input cannot be read or stored.
+    async fn readmit(&self, source: ExecutionId, days: i64) -> String {
+        let admission_at: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT admission_at FROM wyrd.verification_queue WHERE execution_id = $1",
+        )
+        .bind(source.as_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .expect("the source reads");
+        let key = HistoryKey {
+            tenant: self.support.server.data_tenant_id(),
+            execution: source,
+            admission_at,
+        };
+        let input = self.history(key).await.frames(0).await;
+        let mut input = input.expect("the input reads");
+        assert!(!input.is_empty(), "{source} has a stored input");
+        let admission_at = admission_at + chrono::TimeDelta::days(days);
+        for frame in &mut input {
+            frame.header.key.admission_at = admission_at;
+        }
+        let principal = self.system().await;
+        let owner = FrameOwner {
+            parent: self.support.owner.clone(),
+            attribution: Attribution::new(principal, principal),
+            activity: None,
+        };
+        let scribe = self.support.server.bifrost_scribe().expect("a Scribe");
+        let ago = u64::try_from(-days).unwrap_or_default();
+        scribe.shift_receipt_clock_back_for_test(Duration::from_hours(24 * ago));
+        let outbox = self.support.server.state().bifrost.scribe_outbox();
+        StoredHistory::store(outbox, &owner, &input).await;
+        scribe.shift_receipt_clock_back_for_test(Duration::ZERO);
+        admission_at
+            .format("/partition_start=%Y-%m-%dT")
+            .to_string()
+    }
+
+    /// The selection group execution `execution` was admitted with, folded
+    /// from the stored input its queue row selects.
+    ///
+    /// # Panics
+    /// Panics when the row selects no whole, valid group input.
+    async fn selection(&self, group: &str, execution: ExecutionId) -> GroupSelector {
+        let (stored, key, input) = self.stored(group, execution).await;
         let ledger = ByteLedger::new(u64::MAX);
-        let frames = StoredHistory::new(query, key, ByteLedger::new(u64::MAX))
-            .frames(0)
-            .await
-            .expect("the input reads");
+        let frames = stored.frames(0).await.expect("the input reads");
         let mut reader = HistoryReader::new(&ledger, &[(key, input)]).expect("the reader starts");
         for frame in frames {
             reader.push(frame);
@@ -525,6 +689,22 @@ fn lists(selector: &GroupSelector, sources: &[(ExecutionId, Option<VerificationR
     for (slot, selection) in &selector.slots {
         assert_eq!(selection.executions, sources, "{slot}");
     }
+}
+
+/// Check that `details` serves exactly `turns` and `answered` as the two slots
+/// of a conversation's group.
+///
+/// # Panics
+/// Panics when either differs or another slot is served.
+fn evidenced(details: &Value, turns: &[Value], answered: &[Value]) {
+    assert_eq!(
+        details["outcome"]["evidence"],
+        json!({
+            "turns": {"kind": "json", "value": turns},
+            "answered": {"kind": "json", "value": answered},
+        }),
+        "{details}"
+    );
 }
 
 /// A due group's selection is admitted once, whatever interrupts it. An input
@@ -650,21 +830,36 @@ async fn an_interrupted_selection_admits_its_generation_once() {
 /// the same cutoff. Another pass of the same sources selects that snapshot
 /// again, and the earlier ones keep what they selected.
 ///
+/// Another turn then arrives before any snapshot is judged. Each is judged, and
+/// inspected, on exactly the turns it lists and the outcomes of the results it
+/// names, null for the others, the stored end no snapshot had named included.
+/// Only a snapshot handed off afterwards holds the late turn.
+///
+/// What a snapshot is judged on then drives its binding, see
+/// [`Selecting::changes_verdict`], and outlives the worker judging it, see
+/// [`Selecting::survives_its_worker`].
+///
 /// # Panics
-/// Panics when a snapshot selects other executions, results or an order, or an
-/// unchanged one is admitted twice.
+/// Panics when a snapshot selects other executions, results or an order, an
+/// unchanged one is admitted twice, or one is judged on anything else.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_holds_what_was_ingested_before_it_was_due() {
     let site = Selecting::start().await;
-    let third = site.turn("cut", json!({"answer": "yes", "turn": 3})).await;
-    let first = site.turn("cut", json!({"answer": "", "turn": 1})).await;
-    let waiting = site.turn("cut", json!({"answer": "yes", "turn": 2})).await;
-    let hidden = site.turn("cut", json!({"answer": "yes", "turn": 4})).await;
+    let turns = [
+        json!({"answer": "", "turn": 1}),
+        json!({"answer": "yes", "turn": 2}),
+        json!({"answer": "yes", "turn": 3}),
+        json!({"answer": "yes", "turn": 4}),
+        json!({"answer": "yes"}),
+    ];
+    let third = site.turn("cut", turns[2].clone()).await;
+    let first = site.turn("cut", turns[0].clone()).await;
+    let waiting = site.turn("cut", turns[1].clone()).await;
+    let hidden = site.turn("cut", turns[3].clone()).await;
 
     let staged = site.support.server.stall_next_bifrost_write_into(HISTORY);
     let staged = staged.expect("Scribe stalls");
-    let unkeyed = json!({"answer": "yes"});
-    let (refused, ()) = tokio::join!(site.turn("cut", unkeyed), async {
+    let (refused, ()) = tokio::join!(site.turn("cut", turns[4].clone()), async {
         staged.wait_entered().await;
         site.set_source("deleted").await;
         staged.release();
@@ -768,7 +963,8 @@ async fn a_snapshot_holds_what_was_ingested_before_it_was_due() {
     assert!(site.ends(hidden).await[0] < late, "ingested before both");
     let joined = site.hand_off("cut", past).await;
     results.insert(hidden, site.result(hidden).await);
-    lists(&site.selection("cut", joined).await, &expected(&results));
+    let joined_cutoff = expected(&results);
+    lists(&site.selection("cut", joined).await, &joined_cutoff);
 
     site.due_at("cut", site.now().await).await;
     assert_eq!(
@@ -779,6 +975,41 @@ async fn a_snapshot_holds_what_was_ingested_before_it_was_due() {
     assert_eq!(site.grouped("cut").await.len(), 4);
     lists(&site.selection("cut", at).await, &at_cutoff);
     lists(&site.selection("cut", after).await, &after_cutoff);
+
+    let late_turn = json!({"answer": "yes", "turn": 0});
+    let late = site.turn("cut", late_turn.clone()).await;
+    site.run(&[unpublished, at, after, joined]).await;
+    let outcomes = |cutoff: &[(ExecutionId, Option<VerificationResultId>)]| {
+        let outcome = |&(execution, result): &(ExecutionId, Option<_>)| match result {
+            None => Value::Null,
+            Some(_) if execution == first => json!("failed"),
+            Some(_) => json!("passed"),
+        };
+        cutoff.iter().map(outcome).collect::<Vec<_>>()
+    };
+    let nothing_won = supplied.map(|execution| (execution, None));
+    for (snapshot, cutoff) in [
+        (unpublished, &nothing_won),
+        (at, &at_cutoff),
+        (after, &after_cutoff),
+        (joined, &joined_cutoff),
+    ] {
+        let details = site.view(snapshot, "/details").await;
+        evidenced(&details, &turns, &outcomes(cutoff));
+    }
+
+    let cumulative = site.hand_off("cut", site.now().await).await;
+    let mut listed = vec![(late, None)];
+    listed.extend(joined_cutoff);
+    lists(&site.selection("cut", cumulative).await, &listed);
+    site.run(&[cumulative]).await;
+    let mut all_turns = vec![late_turn];
+    all_turns.extend(turns);
+    let details = site.view(cumulative, "/details").await;
+    evidenced(&details, &all_turns, &outcomes(&listed));
+
+    Box::pin(site.changes_verdict()).await;
+    Box::pin(site.survives_its_worker()).await;
     site.support
         .server
         .shutdown()
@@ -1046,13 +1277,21 @@ async fn an_incomplete_selection_is_refused_five_minutes_past_due() {
 /// whether it holds one source or fifty. The statement's scans return only the
 /// owner's sources, and look for unpublished inputs among one subject's.
 ///
+/// Inspecting the judged group costs two statements, one after the other, and
+/// nothing in PostgreSQL at either size: its own history, then all of its
+/// sources. The second has the same scans at either size, each restricted to
+/// the listed executions and the selection's instants. One input and one
+/// winning revision a source leave them, and no file of an earlier or a later
+/// day is opened, though both hold a source's own ID.
+///
 /// # Panics
-/// Panics when a selection misses a source or costs anything else, or a scan
-/// is not restricted.
+/// Panics when a selection misses a source or costs anything else, a scan is
+/// not restricted, or the inspected values differ or cost more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_selection_costs_one_statement_at_any_size() {
-    let capture = StatementCapture::installed(&[SELECT]);
+    let capture = StatementCapture::installed(&[SELECT, DETAIL]);
     let site = Selecting::start().await;
+    let mut sized = Vec::new();
     for size in [1_usize, 50] {
         let group = format!("sized-{size}");
         let mut sources = Vec::new();
@@ -1097,6 +1336,7 @@ async fn a_selection_costs_one_statement_at_any_size() {
             asked.is_empty() && capture.take_tenant_bindings() == 0
         })
         .await;
+        sized.push((group, sources));
     }
 
     site.support
@@ -1138,13 +1378,108 @@ async fn a_selection_costs_one_statement_at_any_size() {
     // published, so no other payload is read to learn its group.
     let unnamed = |scan: &&&str| scan.contains(" data,") && scan.contains("[output_rows=1,");
     assert_eq!(history.iter().filter(unnamed).count(), 1, "{plan}");
+    // Wherever the column stands among the scanned ones.
+    let first_only = |scan: &str| {
+        let bounds = scan.split("AND sequence@").skip(1);
+        let mut bounds = bounds.map(|rest| rest.trim_start_matches(|at: char| at.is_ascii_digit()));
+        bounds.any(|bound| bound.starts_with(" = 0 AND"))
+    };
     for scan in history {
         assert!(scan.contains(&agent), "one subject's history: {scan}");
         assert!(scan.contains("wyrd_ingested_at@"), "cut off: {scan}");
         assert!(
-            !scan.contains(" data,") || scan.contains("AND sequence@3 = 0 AND"),
+            !scan.contains(" data,") || first_only(scan),
             "outputs keep their payload: {scan}"
         );
+    }
+
+    let consumed = site.pass().await;
+    assert!(
+        matches!(consumed[..], [GroupHandoff::AlreadyEnqueued(_)]),
+        "the planned group was due: {consumed:?}"
+    );
+    for (group, sources) in sized {
+        let size = sources.len();
+        let sources: Vec<_> = sources.into_iter().map(|(source, _)| source).collect();
+        site.run(&sources).await;
+        let execution = site.hand_off(&group, site.now().await).await;
+        let (stored, ..) = site.stored(&group, execution).await;
+        let selector = site.selection(&group, execution).await;
+        site.run(&[execution]).await;
+
+        let server = &site.support.server;
+        server.flush_bifrost().await.expect("Scribe flushes");
+        let details = site.view(execution, "/details").await;
+        // As above, a late announcement may cost one more look at a cut.
+        until("a detail always asks PostgreSQL", async || {
+            let _ = (
+                capture.take(),
+                capture.take_submissions(),
+                capture.take_tenant_bindings(),
+            );
+            let again = site
+                .view(execution, "/details")
+                .instrument(tracing::info_span!(DETAIL))
+                .await;
+            assert_eq!(again, details);
+            assert_eq!(capture.take_submissions(), 2, "at {size} sources");
+            let asked = capture.take();
+            for (_, sql) in &asked {
+                assert!(sql.contains("oracle_read_table_cut"), "{size}: {sql}");
+            }
+            asked.is_empty() && capture.take_tenant_bindings() == 0
+        })
+        .await;
+        let turns: Vec<_> = (0..size)
+            .map(|turn| json!({"answer": "yes", "turn": turn}))
+            .collect();
+        evidenced(&details, &turns, &vec![json!("passed"); size]);
+
+        let other_days = [
+            site.readmit(sources[0], -3).await,
+            site.readmit(sources[0], 3).await,
+        ];
+        server.flush_bifrost().await.expect("Scribe flushes");
+        let tenant = server.data_tenant_id();
+        let published = server
+            .published_hot_files_for_test(tenant, "bifrost.verification", "execution_history")
+            .await
+            .expect("published files read");
+        let on = |day: &String| {
+            let files = published.iter();
+            files.filter(|file| file.object_key.contains(day)).count()
+        };
+        let [earlier, later] = other_days.each_ref().map(on);
+        assert!(earlier > 0 && later > 0, "{published:?}");
+        let own_days = published.len() - earlier - later;
+
+        let plan = stored.plan_sources(&selector).await;
+        let plan = plan.expect("the read plans");
+        let scans = plan.lines().filter(|line| line.contains("DataSourceExec"));
+        let scans: Vec<_> = scans.collect();
+        assert_eq!(scans.len(), 4, "at {size} sources: {plan}");
+        for scan in &scans {
+            let (_, pushed) = scan.split_once("predicate:").expect("a pushed predicate");
+            for column in ["execution_id@", "admission_at@", "wyrd_ingested_at@"] {
+                assert!(pushed.contains(column), "{column} is not pushed: {scan}");
+            }
+        }
+        let histories = scans.iter().filter(|scan| scan.contains(" kind@"));
+        let histories: Vec<_> = histories.collect();
+        assert_eq!(histories.len(), 2, "its inputs and its winners: {plan}");
+        for scan in &histories {
+            assert!(
+                (1..=own_days).contains(&opened(scan)),
+                "a file of another day is opened: {scan}"
+            );
+        }
+        let returned = format!("metrics=[output_rows={size},");
+        let inputs = histories.iter().find(|scan| scan.contains("= input"));
+        let inputs = inputs.expect("a scan of the inputs");
+        assert!(inputs.contains(&returned), "one input a source: {inputs}");
+        let mut winners = plan.lines().filter(|line| line.contains("HashJoinExec"));
+        let winners = winners.next().expect("only the winning revisions leave");
+        assert!(winners.contains(&returned), "one a source: {winners}");
     }
     site.support
         .server
@@ -1154,6 +1489,207 @@ async fn a_selection_costs_one_statement_at_any_size() {
 }
 
 impl Selecting {
+    /// Four snapshots of one group, judged passed, failed, failed and passed,
+    /// each published with the result it settled with. Only the second and the
+    /// fourth dispatch, once each, and each names the result settled just
+    /// before its own, whether or not that one dispatched.
+    ///
+    /// # Panics
+    /// Panics when a verdict, a published winner or a dispatch differs.
+    async fn changes_verdict(&self) {
+        let desk = MockServer::start().await;
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&desk)
+            .await;
+        let connection = json!({
+            "provider": "http",
+            "name": "refund-hooks",
+            "origin": desk.uri(),
+            "auth": {"scheme": "bearer", "token": "refund-hook-token"},
+        });
+        let admin = &self.support.admin;
+        let (status, view) = self.post(admin, "operator-connections", &connection).await;
+        assert_eq!(status, StatusCode::CREATED, "{view}");
+        let refund = loaded("verify_in_real_time/refund.yaml");
+        let refund = self.facts(&refund, "refund-turn").await;
+
+        let mut settled = Vec::new();
+        for (overdue, verdict) in [
+            (false, "passed"),
+            (true, "failed"),
+            (true, "failed"),
+            (false, "passed"),
+        ] {
+            let fact = json!({"order": "A-1", "overdue": overdue});
+            self.record(&refund, "order-1", &fact).await;
+            self.move_due("order-1", self.now().await).await;
+            let execution = self.consume("order-1").await;
+            self.run(&[execution]).await;
+            let result = self.result(execution).await;
+            settled.push([
+                execution.to_string(),
+                result.to_string(),
+                verdict.to_owned(),
+            ]);
+        }
+
+        let published = self
+            .support
+            .server
+            .retained_system_records(
+                self.support.server.data_tenant_id(),
+                format!(
+                    "SELECT DISTINCT execution_id, result_id, verdict FROM {EXECUTIONS} \
+                     WHERE group_id = 'order-1' AND result_id IS NOT NULL ORDER BY execution_id"
+                ),
+            )
+            .await
+            .expect("the lifecycles read");
+        let winners: Vec<_> = settled
+            .iter()
+            .map(|winner| winner.clone().map(Some).to_vec())
+            .collect();
+        assert_eq!(published, winners, "each published its settled result");
+
+        let sent: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                        'row', execution_id::text,
+                        'execution_id', failure_context -> 'execution_id',
+                        'result_id', failure_context -> 'result_id',
+                        'verdict', failure_context -> 'verdict',
+                        'group', failure_context -> 'group')
+               FROM wyrd.operator_dispatches ORDER BY execution_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("the dispatches read");
+        let changed = [1, 3].map(|at: usize| {
+            let ([execution, result, verdict], [_, previous, was]) =
+                (&settled[at], &settled[at - 1]);
+            json!({
+                "row": execution,
+                "execution_id": execution,
+                "result_id": result,
+                "verdict": verdict,
+                "group": {
+                    "group_id": "order-1",
+                    "previous_result_id": previous,
+                    "previous_verdict": was,
+                },
+            })
+        });
+        assert_eq!(sent, changed, "only a changed verdict dispatches");
+    }
+
+    /// A worker judging a snapshot is lost after its first step was selected
+    /// and while it waits for a person. Another fact has arrived since the
+    /// handoff. The next worker takes the step's recorded output, does not run
+    /// it again, and judges the snapshot on the facts it was handed off with.
+    ///
+    /// # Panics
+    /// Panics when the step is not recorded before the loss or runs twice, or
+    /// the late fact is judged.
+    async fn survives_its_worker(&self) {
+        let facts = [1, 2].map(|order| json!({"order": order, "overdue": false}));
+        let mut signoff = loaded("verify_in_real_time/refund.yaml");
+        for card in &mut signoff.submissions {
+            let mut value = serde_json::to_value(&*card).expect("a Card serializes");
+            let spec = &mut value["spec"];
+            match card.metadata.name.as_str() {
+                "refund" => {
+                    let bound = spec["components"][0]["verified_by"].as_array_mut();
+                    for binding in bound.expect("the Agent's bindings") {
+                        let binding = binding.as_object_mut().expect("a binding");
+                        binding.remove("on_verdict_change");
+                    }
+                }
+                "refund-verifier" => {
+                    let steps = spec["steps"].as_array_mut().expect("its steps");
+                    steps.push(json!({
+                        "id": "decision",
+                        "depends_on": ["latest"],
+                        "action": {"kind": "approval", "message": "Refund this order?"},
+                    }));
+                    let requirements = spec["requirements"].as_array_mut();
+                    requirements.expect("its requirements").push(json!({
+                        "id": "handed-off",
+                        "statement": "The facts are those of the handoff",
+                        "check": {"kind": "assert", "path": "inputs.facts",
+                                  "operator": "equals", "expected": facts},
+                    }));
+                }
+                _ => {}
+            }
+            let renamed = value.to_string().replace("refund", "signoff");
+            *card = serde_json::from_str(&renamed).expect("a Card decodes");
+        }
+        let signoff = self.facts(&signoff, "signoff-turn").await;
+        for fact in &facts {
+            self.record(&signoff, "order-2", fact).await;
+        }
+        self.move_due("order-2", self.now().await).await;
+        let execution = self.consume("order-2").await;
+        self.publish().await;
+
+        let gate = hold(&self.pool).await;
+        self.resume(execution).await;
+        let worker = self.worker(Harness::limits().poll_interval);
+        lose(&self.pool, worker.kill(), gate).await;
+        let late = json!({"order": 3, "overdue": true});
+        self.record(&signoff, "order-2", &late).await;
+        let selected = self.attempts(execution, "latest").await;
+        assert_eq!(selected.len(), 1, "the step was selected: {selected:?}");
+
+        self.postpone().await;
+        let expired = sqlx::query(
+            "UPDATE wyrd.verification_queue SET lease_expires_at = statement_timestamp()
+              WHERE execution_id = $1 AND status = 'running'",
+        )
+        .bind(execution.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("the lease expires");
+        assert_eq!(expired.rows_affected(), 1, "the lost worker held it");
+        let worker = self.worker(Harness::limits().poll_interval);
+        until("the next worker never asks for the decision", async || {
+            let parked: bool = sqlx::query_scalar(
+                "SELECT status <> 'running' FROM wyrd.verification_queue
+                  WHERE execution_id = $1",
+            )
+            .bind(execution.as_uuid())
+            .fetch_one(&self.pool)
+            .await
+            .expect("the row reads");
+            parked && self.view(execution, "").await["approvals"][0].is_object()
+        })
+        .await;
+        let served = self.view(execution, "").await;
+        let approval = served["approvals"][0]["approval_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("an approval is pending: {served}"));
+        let server = &self.support.server;
+        let (_, approver) = user(server, "refund-approver", &["approver", "viewer"]).await;
+        let path = format!("verification/executions/{execution}/approvals/{approval}");
+        let decision = json!({"decision": "approved"});
+        let (status, receipt) = self.post(&approver, &path, &decision).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        until("the group never completes", async || {
+            self.completed(execution).await
+        })
+        .await;
+        self.cleared().await;
+        worker.stop().await;
+
+        assert_eq!(self.attempts(execution, "latest").await, selected);
+        let details = self.view(execution, "/details").await;
+        assert_eq!(details["outcome"]["verdict"], "passed", "{details}");
+        assert_eq!(
+            details["outcome"]["evidence"],
+            json!({"facts": {"kind": "json", "value": facts}})
+        );
+    }
+
     /// Set the registered status of the source Verifier and wait until the
     /// server drops the target it cached.
     ///

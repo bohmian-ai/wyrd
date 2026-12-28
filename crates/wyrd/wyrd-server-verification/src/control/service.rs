@@ -6,6 +6,7 @@
 //! authorization, audit, tenancy, idempotency, and error mapping have exactly
 //! one implementation.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bifrost_oracle::catalog::TableRef;
@@ -13,6 +14,7 @@ use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, SubsecRound as _, Utc};
 use tokio_util::sync::CancellationToken;
 use vala_verify::DirectError;
+use vala_verify_eval::Retained;
 use vala_verify_history::HistoryKey;
 use wyrd_runtime::outbox::OutboxFull;
 use wyrd_runtime::permission::{Action, PermissionScope, Resource};
@@ -48,6 +50,7 @@ use wyrd_sql::queries::verifier_executions::{
 use crate::cache::{Db, Target};
 use crate::domain_state::VerificationState;
 use crate::github_delivery::{GithubDeliveries, undelivered};
+use crate::groups::values::SourceReader;
 use crate::history::{FrameOwner, HISTORY_TABLE};
 use crate::hosted::blocks::HostedBlocks;
 use crate::inputs::InputResolver;
@@ -503,11 +506,15 @@ impl<'a> VerificationControl<'a> {
     /// The same authority, tenancy, and selected result as
     /// [`get_execution`](Self::get_execution), audited as its own read: the
     /// retained records decode in their authored form, so no Prompt is
-    /// compiled, rendered, or executed and nothing is rejudged.
+    /// compiled, rendered, or executed and nothing is rejudged. The details
+    /// carry the memory they occupy, which a caller holds until it encoded
+    /// them.
     ///
     /// # Errors
     /// The errors of [`Self::retained`](VerificationControl::retained), the
-    /// query error when a record read fails, and
+    /// query error when a record read fails,
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a source of a
+    /// group's pinned selection cannot be read whole now, and
     /// [`WyrdError::VerificationExecutionNotFound`] unless complete details
     /// are visible: an execution without a selected result, or one whose
     /// records are not yet or no longer readable.
@@ -515,7 +522,7 @@ impl<'a> VerificationControl<'a> {
         &self,
         caller: &Caller,
         execution_id: ExecutionId,
-    ) -> Result<VerificationDetails, WyrdError> {
+    ) -> Result<Retained<VerificationDetails>, WyrdError> {
         self.get_execution_details_pinned(caller, execution_id, None)
             .await
     }
@@ -532,7 +539,7 @@ impl<'a> VerificationControl<'a> {
         caller: &Caller,
         execution_id: ExecutionId,
         requested_result_id: Option<&str>,
-    ) -> Result<VerificationDetails, WyrdError> {
+    ) -> Result<Retained<VerificationDetails>, WyrdError> {
         let retained = self
             .retained(caller, execution_id, GET_EXECUTION_DETAILS, Action::Read)
             .await?;
@@ -544,11 +551,26 @@ impl<'a> VerificationControl<'a> {
         {
             return Err(execution_not_found(execution_id));
         }
-        let (run_id, outcome) = retained
+        // Declared before what it pays for, so that is gone first.
+        let mut memory = self.state.resources.memory().empty_charge();
+        let mut lists = BTreeMap::new();
+        if let Some(selector) = retained.selection() {
+            let tenant = caller.data_tenant_id;
+            let query = self.records(tenant, Some(caller), &HISTORY_TABLES).await?;
+            let slots = SourceReader::new(&query, tenant, memory.ledger())
+                .resolve(selector)
+                .await?;
+            memory.merge(slots.memory);
+            lists = slots.lists;
+        }
+        retained.charge_outcome(&mut memory)?;
+        let (run_id, mut outcome) = retained
             .outcome::<OutcomeDetails>()
             .await?
             .ok_or_else(|| execution_not_found(execution_id))?;
-        Ok(VerificationDetails {
+        // A declared input wins over a slot the engine added.
+        outcome.evidence.append(&mut lists);
+        let details = VerificationDetails {
             execution_id,
             run_id,
             verifier: identity.verifier.clone(),
@@ -556,6 +578,10 @@ impl<'a> VerificationControl<'a> {
             deployment_environment: identity.deployment_environment.clone(),
             review: Some(self.inspect_review(caller, identity, &outcome).await),
             outcome,
+        };
+        Ok(Retained {
+            value: details,
+            memory: Some(memory),
         })
     }
 

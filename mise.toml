@@ -1,9 +1,8 @@
 # ============================================================================
-# Canonical developer loop — these are the tasks you run directly.
-# `mise tasks` lists only these; every other task is a CI shard or invariant
-# check that runs as a `gate` dependency (still runnable by name, just hidden).
+# Choose tasks by stage and target in TESTING.md#which-lane-do-i-run.
+# Focused Rust tasks: dev:check, dev:lint, dev:test and dev:journey.
 #
-#   mise run check       Pre-commit loop: fmt --check, workspace-hack, and Clippy.
+#   mise run check       Workspace gate including all-feature, all-target Clippy.
 #   mise run gate        Full nightly/release/fallback aggregate (CI runs its gate:* shards in parallel).
 #
 #   mise run test:rust   Broad Rust aggregate.

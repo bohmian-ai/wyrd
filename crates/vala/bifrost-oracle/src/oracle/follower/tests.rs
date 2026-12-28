@@ -58,6 +58,17 @@ fn test_query_id() -> uuid::Uuid {
     uuid::Uuid::from_u128(1)
 }
 
+/// A registered table of `schema`, as a retained capture carries it.
+///
+/// # Panics
+/// Panics when the fixture table is not a Bifrost one.
+fn table_of(schema: &SchemaRef) -> RegisteredTable {
+    let table = TableRef::new(crate::namespaces::BifrostNamespace::Logs, "records");
+    let binding = crate::catalog::TenantTableBinding::resolve((DataTenantId::new_v7(), table))
+        .expect("a fixture binding");
+    RegisteredTable::for_test(binding, Arc::clone(schema))
+}
+
 /// Retains a live capture of the assignment's table on `tail` for
 /// [`test_query_id`] and returns the assignment reading that capture.
 ///
@@ -68,19 +79,21 @@ async fn reading_capture(
     mut assignment: FollowerScanAssignment,
 ) -> FollowerScanAssignment {
     // Listing takes the discovery wire spelling, without the `bifrost.` root.
-    let listed = TenantTableBinding {
+    let listed = crate::scribe::tail_rpc::binding_from_wire(&TenantTableBinding {
         namespace: assignment
             .binding
             .namespace
             .trim_start_matches("bifrost.")
             .to_owned(),
         ..assignment.binding.clone()
-    };
+    })
+    .expect("a Bifrost binding");
     let capture = tail
         .capture_active_streams(
-            &listed,
+            crate::scribe::tail_rpc::fixtures::registered(listed),
             &crate::scan_sizing::ScanScope::default(),
             test_query_id(),
+            crate::scribe::tail_rpc::fixtures::permission_digest(),
             std::time::SystemTime::now() + std::time::Duration::from_secs(60),
         )
         .await
@@ -154,6 +167,7 @@ impl FollowerSourceResolver for CountingResolver {
         _target_role: ClusterRole,
         _query_id: uuid::Uuid,
         assignment: &FollowerScanAssignment,
+        _table: &RegisteredTable,
         _payload: &RemoteScanPayload,
         _session: &SessionState,
     ) -> Result<ResolvedFollowerSource, FollowerResolutionError> {
@@ -279,6 +293,7 @@ fn authenticated<'a>(
         leader_fence: request.leader_fence.clone(),
         local_fence: request.target_fence.clone(),
         query_id: test_query_id(),
+        table: Arc::new(table_of(&Arc::new(arrow::datatypes::Schema::empty()))),
     }
 }
 
@@ -308,7 +323,7 @@ async fn scribe_provider_executes_only_its_identity_bound_scan() {
         true,
     )]));
     let fingerprint = super::super::assignment_schema_fingerprint(schema.as_ref());
-    let resolver = ScribeTailResolver::with_schema(tail, schema);
+    let resolver = ScribeTailResolver::over(tail);
     let binding = TenantTableBinding {
         tenant_id,
         namespace: "bifrost.logs".to_owned(),
@@ -330,6 +345,7 @@ async fn scribe_provider_executes_only_its_identity_bound_scan() {
             ClusterRole::Scribe,
             test_query_id(),
             &assignment(local_scribe_scan_id(&binding, stream)),
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )
@@ -352,6 +368,7 @@ async fn scribe_provider_executes_only_its_identity_bound_scan() {
             ClusterRole::Scribe,
             test_query_id(),
             &assignment(sibling),
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )
@@ -388,14 +405,11 @@ async fn scribe_resolution_failures_keep_their_class() {
         DataType::Utf8,
         true,
     )]));
-    let resolver = ScribeTailResolver::with_schema(
-        Arc::new(RecordingTail {
-            stream,
-            requests: Arc::clone(&requests),
-            batches: Vec::new(),
-        }),
-        Arc::clone(&schema),
-    );
+    let resolver = ScribeTailResolver::over(Arc::new(RecordingTail {
+        stream,
+        requests: Arc::clone(&requests),
+        batches: Vec::new(),
+    }));
     let binding = TenantTableBinding {
         tenant_id: DataTenantId::new_v7(),
         namespace: "bifrost.logs".to_owned(),
@@ -421,18 +435,26 @@ async fn scribe_resolution_failures_keep_their_class() {
     other_schema.schema_fingerprint = super::super::assignment_schema_fingerprint(&Schema::new(
         vec![Field::new("other", DataType::Utf8, false)],
     ));
-    for (refused, expected) in [(other_epoch, "source loss"), (other_schema, "fault")] {
+    let mut other_column = assignment.clone();
+    other_column.required_columns = vec!["other".to_owned()];
+    for (refused, expected) in [
+        (other_epoch, "source loss"),
+        (other_schema, "refused"),
+        (other_column, "refused"),
+    ] {
         let class = match resolver
             .resolve(
                 ClusterRole::Scribe,
                 test_query_id(),
                 &refused,
+                &table_of(&schema),
                 &RemoteScanPayload::default(),
                 &session,
             )
             .await
         {
             Err(FollowerResolutionError::SourceLoss(_)) => "source loss",
+            Err(FollowerResolutionError::Refused(_)) => "refused",
             Err(FollowerResolutionError::Fault(_)) => "fault",
             Ok(_) => "resolved",
         };
@@ -735,7 +757,7 @@ async fn scribe_provider_is_active_plus_all_unretired_immutable() {
         WriterEpoch::new(2),
     );
     let service = Arc::new(FetchLiveTailService::new(stream, memtable));
-    let resolver = ScribeTailResolver::with_schema(service, Arc::clone(&schema));
+    let resolver = ScribeTailResolver::over(service);
     let session = SessionContext::new_with_config(
         crate::resources::OracleSessionShape::for_test().session_config(),
     )
@@ -765,6 +787,7 @@ async fn scribe_provider_is_active_plus_all_unretired_immutable() {
                 },
             )
             .await,
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )
@@ -924,7 +947,7 @@ fn closure_fixture_resolver() -> (
         WriterEpoch::new(2),
     );
     let service = Arc::new(FetchLiveTailService::new(stream, memtable));
-    let resolver = ScribeTailResolver::with_schema(service, Arc::clone(&schema));
+    let resolver = ScribeTailResolver::over(service);
     (tenant_id, schema, stream, resolver)
 }
 
@@ -969,14 +992,11 @@ async fn assert_recording_tail_forwards_closure(
     session: &SessionState,
 ) {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recording = ScribeTailResolver::with_schema(
-        Arc::new(RecordingTail {
-            stream,
-            requests: Arc::clone(&requests),
-            batches: Vec::new(),
-        }),
-        Arc::clone(schema),
-    );
+    let recording = ScribeTailResolver::over(Arc::new(RecordingTail {
+        stream,
+        requests: Arc::clone(&requests),
+        batches: Vec::new(),
+    }));
     let assignment = closure_assignment(
         local_scribe_scan_id(&binding, stream),
         binding,
@@ -989,6 +1009,7 @@ async fn assert_recording_tail_forwards_closure(
             ClusterRole::Scribe,
             test_query_id(),
             &assignment,
+            &table_of(schema),
             &RemoteScanPayload::default(),
             session,
         )
@@ -1038,6 +1059,7 @@ async fn scribe_provider_projects_a_nonzero_ordinal() {
                 ),
             )
             .await,
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )
@@ -1083,6 +1105,7 @@ async fn scribe_provider_projects_a_nonzero_ordinal() {
                 closure.clone(),
                 fingerprint.clone(),
             ),
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )
@@ -1124,14 +1147,11 @@ async fn scribe_provider_forwards_the_signed_filter_as_pruning() {
     .state();
     let binding = closure_fixture_binding(tenant_id);
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recording = ScribeTailResolver::with_schema(
-        Arc::new(RecordingTail {
-            stream,
-            requests: Arc::clone(&requests),
-            batches: Vec::new(),
-        }),
-        Arc::clone(&schema),
-    );
+    let recording = ScribeTailResolver::over(Arc::new(RecordingTail {
+        stream,
+        requests: Arc::clone(&requests),
+        batches: Vec::new(),
+    }));
     let assignment = closure_assignment(
         local_scribe_scan_id(&binding, stream),
         binding,
@@ -1161,6 +1181,7 @@ async fn scribe_provider_forwards_the_signed_filter_as_pruning() {
                 ClusterRole::Scribe,
                 test_query_id(),
                 &assignment,
+                &table_of(&schema),
                 payload,
                 &session,
             )
@@ -1361,7 +1382,7 @@ type VariantRequirementsFixture = (
     Arc<std::sync::Mutex<Vec<FetchLiveTailRequest>>>,
     FollowerScanAssignment,
     SchemaRef,
-    String,
+    RegisteredTable,
 );
 
 /// Builds the Variant-schema recording resolver, assignment, and closure
@@ -1381,14 +1402,11 @@ fn variant_requirements_fixture() -> VariantRequirementsFixture {
         WriterEpoch::new(2),
     );
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recording = ScribeTailResolver::with_schema(
-        Arc::new(RecordingTail {
-            stream,
-            requests: Arc::clone(&requests),
-            batches: Vec::new(),
-        }),
-        Arc::clone(&schema),
-    );
+    let recording = ScribeTailResolver::over(Arc::new(RecordingTail {
+        stream,
+        requests: Arc::clone(&requests),
+        batches: Vec::new(),
+    }));
     let binding = closure_fixture_binding(DataTenantId::new_v7());
     let fingerprint = super::super::assignment_schema_fingerprint(schema.as_ref());
     let assignment = closure_assignment(
@@ -1396,17 +1414,18 @@ fn variant_requirements_fixture() -> VariantRequirementsFixture {
         binding,
         schema.as_ref(),
         vec!["attrs".to_owned(), "value".to_owned()],
-        fingerprint.clone(),
+        fingerprint,
     );
     let closure = signed_closure_schema(schema.as_ref(), &assignment).expect("closure");
-    (recording, requests, assignment, closure, fingerprint)
+    (recording, requests, assignment, closure, table_of(&schema))
 }
 
 #[tokio::test]
 async fn learned_variant_requirements_reach_memory() {
     use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 
-    let (recording, requests, assignment, closure, fingerprint) = variant_requirements_fixture();
+    let (recording, requests, assignment, closure, table) = variant_requirements_fixture();
+    let fingerprint = assignment.schema_fingerprint.clone();
     let context = SessionContext::new();
     let df_schema =
         datafusion::common::DFSchema::try_from(Arc::clone(&closure)).expect("closure schema");
@@ -1433,6 +1452,7 @@ async fn learned_variant_requirements_reach_memory() {
             ClusterRole::Scribe,
             test_query_id(),
             &assignment,
+            &table,
             &encode_placeholder_requirements(
                 &fingerprint,
                 &closure,
@@ -1452,6 +1472,7 @@ async fn learned_variant_requirements_reach_memory() {
             ClusterRole::Scribe,
             test_query_id(),
             &assignment,
+            &table,
             &encode_placeholder_requirements(
                 &fingerprint,
                 &closure,
@@ -1478,17 +1499,18 @@ async fn learned_variant_requirements_reach_memory() {
     );
 
     for refused in refused_variant_requirement_payloads(&fingerprint, &closure, value_expr) {
+        let resolved = recording
+            .resolve(
+                ClusterRole::Scribe,
+                test_query_id(),
+                &assignment,
+                &table,
+                &refused,
+                &session,
+            )
+            .await;
         assert!(
-            recording
-                .resolve(
-                    ClusterRole::Scribe,
-                    test_query_id(),
-                    &assignment,
-                    &refused,
-                    &session,
-                )
-                .await
-                .is_err(),
+            matches!(resolved, Err(FollowerResolutionError::Refused(_))),
             "requirements outside the closure refuse"
         );
     }
@@ -1526,14 +1548,11 @@ async fn scribe_provider_refuses_a_mismatched_full_schema_fingerprint() {
     let closure = signed_closure();
 
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let counting = ScribeTailResolver::with_schema(
-        Arc::new(RecordingTail {
-            stream,
-            requests: Arc::clone(&requests),
-            batches: Vec::new(),
-        }),
-        Arc::clone(&schema),
-    );
+    let counting = ScribeTailResolver::over(Arc::new(RecordingTail {
+        stream,
+        requests: Arc::clone(&requests),
+        batches: Vec::new(),
+    }));
     assert!(
         counting
             .resolve(
@@ -1546,6 +1565,7 @@ async fn scribe_provider_refuses_a_mismatched_full_schema_fingerprint() {
                     closure,
                     "sha256:wrong".to_owned(),
                 ),
+                &table_of(&schema),
                 &RemoteScanPayload::default(),
                 &session,
             )
@@ -1599,7 +1619,7 @@ async fn resolve_staged_fixture(
         },
     )
     .await;
-    let resolver = ScribeTailResolver::with_schema(service, Arc::clone(&schema));
+    let resolver = ScribeTailResolver::over(service);
     let assignment = FollowerScanAssignment {
         scan_id: local_scribe_scan_id(&binding, stream),
         binding,
@@ -1618,6 +1638,7 @@ async fn resolve_staged_fixture(
             ClusterRole::Scribe,
             test_query_id(),
             &assignment,
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             session,
         )
@@ -1860,6 +1881,7 @@ async fn scribe_live_sources_read_every_row_once_at_their_partition_count() {
             ClusterRole::Scribe,
             test_query_id(),
             &assignment,
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )
@@ -1879,19 +1901,17 @@ async fn scribe_live_sources_read_every_row_once_at_their_partition_count() {
     );
 
     // An empty snapshot.
-    let empty = ScribeTailResolver::with_schema(
-        Arc::new(RecordingTail {
-            stream,
-            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
-            batches: Vec::new(),
-        }),
-        Arc::clone(&schema),
-    );
+    let empty = ScribeTailResolver::over(Arc::new(RecordingTail {
+        stream,
+        requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+        batches: Vec::new(),
+    }));
     let plan = empty
         .resolve(
             ClusterRole::Scribe,
             test_query_id(),
             &assignment,
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )
@@ -1966,10 +1986,7 @@ async fn opening_a_memtable_capture_evaluates_no_row_until_pulled() {
         crate::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
         WriterEpoch::new(2),
     );
-    let resolver = ScribeTailResolver::with_schema(
-        Arc::new(FetchLiveTailService::new(stream, memtable)),
-        Arc::clone(&schema),
-    );
+    let resolver = ScribeTailResolver::over(Arc::new(FetchLiveTailService::new(stream, memtable)));
     let binding = closure_fixture_binding(tenant_id);
     let assignment = reading_capture(
         &resolver.tail,
@@ -1989,6 +2006,7 @@ async fn opening_a_memtable_capture_evaluates_no_row_until_pulled() {
             ClusterRole::Scribe,
             test_query_id(),
             &assignment,
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )
@@ -2040,10 +2058,10 @@ async fn a_memtable_leaf_keeps_its_capture_through_later_writes() {
         crate::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
         WriterEpoch::new(2),
     );
-    let resolver = ScribeTailResolver::with_schema(
-        Arc::new(FetchLiveTailService::new(stream, Arc::clone(&memtable))),
-        Arc::clone(&schema),
-    );
+    let resolver = ScribeTailResolver::over(Arc::new(FetchLiveTailService::new(
+        stream,
+        Arc::clone(&memtable),
+    )));
     let binding = closure_fixture_binding(tenant_id);
     let assignment = reading_capture(
         &resolver.tail,
@@ -2061,6 +2079,7 @@ async fn a_memtable_leaf_keeps_its_capture_through_later_writes() {
             ClusterRole::Scribe,
             test_query_id(),
             &assignment,
+            &table_of(&schema),
             &RemoteScanPayload::default(),
             &session,
         )

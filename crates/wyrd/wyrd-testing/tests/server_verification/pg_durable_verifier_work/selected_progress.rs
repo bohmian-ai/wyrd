@@ -45,7 +45,7 @@ mod faults;
 mod limits;
 mod memory;
 mod publication;
-mod reads;
+pub(crate) mod reads;
 mod settlement;
 mod visibility;
 
@@ -681,6 +681,21 @@ impl Site {
             .expect("Scribe accepts the withheld batches")
     }
 
+    /// How many rows Scribe has published into verification `table`.
+    ///
+    /// # Panics
+    /// Panics when its published files cannot be read.
+    async fn rows_stored(&self, table: &str) -> u64 {
+        let tenant = self.server.data_tenant_id();
+        self.server
+            .published_hot_files_for_test(tenant, "bifrost.verification", table)
+            .await
+            .expect("published files read")
+            .iter()
+            .map(|file| file.row_count)
+            .sum()
+    }
+
     /// Requests the model answered so far.
     ///
     /// # Panics
@@ -1109,23 +1124,18 @@ async fn a_refused_target_settles_without_an_input() {
     // An accepted sibling shows the read sees what is stored.
     let sibling = site.submit_to(&site.assertion).await;
     site.server.flush_bifrost().await.expect("inputs publish");
-    for (table, stored) in [("execution_history", 1), ("execution_inputs", 0)] {
-        let rows = site
-            .server
-            .retained_system_records(
-                site.server.data_tenant_id(),
-                format!(
-                    "SELECT execution_id FROM bifrost.verification.{table} \
-                     WHERE execution_id IN ('{execution}', '{sibling}')"
-                ),
-            )
-            .await
-            .expect("stored rows read");
-        assert_eq!(
-            rows,
-            vec![vec![Some(sibling.to_string())]; stored],
-            "{table}"
-        );
-    }
+    let rows = site
+        .server
+        .retained_system_records(
+            site.server.data_tenant_id(),
+            format!(
+                "SELECT execution_id FROM bifrost.verification.execution_history \
+                 WHERE execution_id IN ('{execution}', '{sibling}')"
+            ),
+        )
+        .await
+        .expect("stored rows read");
+    assert_eq!(rows, [[Some(sibling.to_string())]]);
+    assert_eq!(site.rows_stored("execution_inputs").await, 0);
     site.server.shutdown().await.expect("the server stops");
 }

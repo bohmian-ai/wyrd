@@ -380,14 +380,16 @@ impl TenantAuthority {
     ///
     /// The subject's current grants are bounded by the signed ceiling, the
     /// presented key's current ceiling, and every delegation actor's current
-    /// grants; actor identity alone is attribution, never authority.
+    /// grants; actor identity alone is attribution, never authority. The
+    /// authority names the revision it was compiled at.
     #[must_use]
     pub fn authorize(&self, verified: &VerifiedToken) -> Option<Principal> {
         let subject = &verified.principal;
         let account = self
             .account(subject.id)
             .filter(|a| a.kind == subject.kind.tag())?;
-        let mut authority = EffectivePermissions::new(Arc::clone(&account.grants));
+        let mut authority =
+            EffectivePermissions::new(Arc::clone(&account.grants)).at_revision(self.revision);
         if let Some(ceiling) = &verified.permission_ceiling {
             authority = authority.restricted_by(Arc::new(ceiling.clone()));
         }
@@ -2502,6 +2504,8 @@ mod tests {
             iat: chrono::Utc::now(),
         };
         verified.principal = s1.authorize(&verified).expect("authorizes against s1");
+        let revision = verified.principal.effective_permissions.revision();
+        assert_eq!(revision, Some(1), "authority names the snapshot it is from");
 
         // Matching subject, actor, and credential ceiling verify in memory.
         assert!(

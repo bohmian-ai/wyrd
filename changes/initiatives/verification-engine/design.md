@@ -132,7 +132,9 @@ writes, compatibility reader, historical import or implicit reset.
 - [Dedicated reads](../../../architecture/wyrd-security-posture.md#L317-L341)
   check current access and use the live selection, then the retained terminal
   selection after retirement. [Public SQL](../../../architecture/bifrost-design.md#L2660-L2684)
-  enforces separate grants before query operations. Queued inputs require
+  uses Oracle's managed source boundary. Enforce independent summary,
+  input, progress and output permissions and current parent access before
+  caller expressions on every tier. Queued inputs require
   published activation. Queued progress and outputs require published terminal
   selection and validated history. Preserve independent evidence and approval
   access, direct delivery visibility and all existing caller surfaces.
@@ -246,8 +248,8 @@ lifecycle while evaluation and history stay fresh.
 ## Decision record
 
 The maintainer retained the five-change sequence after runtime acceptance.
-The [original revision 7 packet](../../inactive/verification-engine/spec.md)
-is archived intact. Its eight proposed tasks, combined-branch preparation
+The original revision 7 packet is preserved in Git at
+`a0674798cbaa3b8c57315b333e7f46a00d019d0b`. Its eight proposed tasks, combined-branch preparation
 and baseline procedure are retired. Use the current architecture and
 [delivery workflow](../../spec-driven-development.md#delivery-sequence).
 Each selected change needs its own approval.
@@ -259,6 +261,6 @@ The archived IDs locate detailed decisions and failure cases.
 |---|---|
 | All changes | Preserve direct behavior and engine boundaries (VE-01, VE-27–29), affected surfaces and read budgets (VE-15, VE-20), and observable proof (VE-25). |
 | Replay | Selected identity, reconstruction, terminal values and bounded recovery (VE-04–08, VE-12, VE-21–22). |
-| Storage | Hosted admission through publication (VE-02–10), physical layout, exact queue schema and winner selection (VE-11–14), access and consumers (VE-15–20), recovery and fresh installation (VE-21–22, VE-24). |
-| Retirement | Retained access, dependencies, retry identity and cleanup (VE-16–19, VE-23). |
+| Storage | Hosted admission through publication (VE-02–10), physical layout, exact queue schema and winner selection (VE-11–14), consumers and budgets (VE-15–16, VE-18–20), [managed SQL access](#integration-activation-and-release), recovery and fresh installation (VE-21–22, VE-24). |
+| Retirement | Retained access, dependencies, retry identity and cleanup (VE-16, VE-18–19, VE-23). |
 | Performance | Preserve runtime and build thresholds (VE-26, VE-30) under the measurement policy above. |

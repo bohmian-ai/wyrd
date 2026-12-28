@@ -74,6 +74,12 @@ impl<'a> VerifySearch<'a> {
         Self { state, caller }
     }
 
+    /// Whether the store publishes the lifecycle of every execution, which
+    /// these reads then discover executions through.
+    pub(super) fn lifecycles(&self) -> bool {
+        self.state.postgres.wyrd().selects_progress()
+    }
+
     /// Execute one statement as the verified caller through the shared
     /// [`BoundedQuery`] boundary, refusing more than `max_rows` rows.
     ///
@@ -152,7 +158,8 @@ impl<'a> VerifySearch<'a> {
         request: VerifySearchRequest,
     ) -> Result<VerifySearchResponse, WyrdError> {
         let tenant = self.caller.data_tenant_id.to_string();
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?
+            .over_lifecycles(self.lifecycles());
         let page = VerifyPage::new(&request)?;
         let plan = verify.page(&tenant, &page)?;
 
@@ -209,7 +216,8 @@ impl<'a> VerifySearch<'a> {
         &self,
         request: VerifySummaryRequest,
     ) -> Result<VerifySummaryResponse, WyrdError> {
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?
+            .over_lifecycles(self.lifecycles());
         let bucket = resolve_bucket_interval(request.from, request.to);
         let wants =
             |kind: VerifySeriesKind| request.series.is_empty() || request.series.contains(&kind);
@@ -334,7 +342,8 @@ impl<'a> VerifySearch<'a> {
         &self,
         request: VerifyValuesRequest,
     ) -> Result<VerifyValuesResponse, WyrdError> {
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?
+            .over_lifecycles(self.lifecycles());
         let limit = request.limit.unwrap_or(VERIFY_FACET_DEFAULT);
         let search = request.search.as_deref();
         let tenant = self.caller.data_tenant_id.to_string();
@@ -483,7 +492,11 @@ impl<'a> VerifySearch<'a> {
         slot: &SlotName,
     ) -> Result<ExecutionInputSlotResponse, WyrdError> {
         let rows = self
-            .query(VerifySql::input_slot(execution_id, slot), 1, None)
+            .query(
+                VerifySql::input_slot(execution_id, slot, self.lifecycles()),
+                1,
+                None,
+            )
             .await?;
         let row = rows
             .first()
@@ -516,7 +529,8 @@ impl<'a> VerifySearch<'a> {
             details: serde_json::json!({ "field": "slot" }),
         })?;
         let limit = query.limit.unwrap_or(GROUP_MEMBERS_MAX);
-        let statement = VerifySql::group_members(execution_id, &slot, query.offset, limit)?;
+        let statement =
+            VerifySql::group_members(execution_id, &slot, query.offset, limit, self.lifecycles())?;
         let rows = self.query(statement, row_count(limit), None).await?;
         let parent = rows
             .first()
@@ -549,7 +563,11 @@ impl<'a> VerifySearch<'a> {
         query: &ExecutionDriftQuery,
     ) -> Result<ExecutionDriftHistoryResponse, WyrdError> {
         let rows = self
-            .query(VerifySql::drift_current(execution_id), 1, None)
+            .query(
+                VerifySql::drift_current(execution_id, self.lifecycles()),
+                1,
+                None,
+            )
             .await?;
         let own = rows
             .first()
@@ -572,7 +590,12 @@ impl<'a> VerifySearch<'a> {
         let history = match (opt_str(own, "binding_id")?, opt_ts(own, "ended_at")?) {
             (Some(binding_id), Some(ended_at)) => self
                 .query(
-                    VerifySql::drift_predecessors(&binding_id, ended_at, execution_id),
+                    VerifySql::drift_predecessors(
+                        &binding_id,
+                        ended_at,
+                        execution_id,
+                        self.lifecycles(),
+                    ),
                     row_count(DRIFT_HISTORY_LIMIT),
                     Some(DRIFT_HISTORY_LIMIT),
                 )
@@ -600,7 +623,11 @@ impl<'a> VerifySearch<'a> {
         execution_id: ExecutionId,
     ) -> Result<ExecutionReviewAssociationResponse, WyrdError> {
         let rows = self
-            .query(VerifySql::review_association(execution_id), 1, None)
+            .query(
+                VerifySql::review_association(execution_id, self.lifecycles()),
+                1,
+                None,
+            )
             .await?;
         let row = rows.first().ok_or_else(|| WyrdError::NotFound {
             message: "no pull request review association for this execution".to_owned(),

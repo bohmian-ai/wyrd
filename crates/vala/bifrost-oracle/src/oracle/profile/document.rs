@@ -64,6 +64,8 @@ pub(super) struct RequestedProfileState {
     graph: Mutex<Option<ProfileGraph>>,
     /// Permissions this attempt's reads relied on, replaced by each pin.
     sources: Mutex<Vec<wyrd_runtime::Permission>>,
+    /// Whether the snapshot must hold none of the executed operators.
+    withheld: AtomicBool,
     /// Where the finished document is recorded; `None` records nothing.
     recording: Option<ProfileRecording>,
     /// The class derived from the executed root, once one exists.
@@ -96,6 +98,7 @@ impl RequestedProfileState {
             started: Instant::now(),
             graph: Mutex::default(),
             sources: Mutex::default(),
+            withheld: AtomicBool::new(false),
             recording: None,
             class: OnceLock::new(),
             finished: AtomicBool::new(false),
@@ -121,6 +124,11 @@ impl RequestedProfileState {
         let _ = self.class.set(class);
     }
 
+    /// Sets whether the snapshot is taken without any executed operator.
+    pub(super) fn withhold_operators(&self, withhold: bool) {
+        self.withheld.store(withhold, Ordering::Release);
+    }
+
     /// Takes the one per-node snapshot of `root` if not already taken.
     pub(super) fn snapshot(&self, root: &dyn ExecutionPlan, remote_metrics_missing: bool) {
         let mut graph = self
@@ -128,18 +136,23 @@ impl RequestedProfileState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if graph.is_none() {
-            *graph = Some(ProfileGraph::of(root, remote_metrics_missing));
+            *graph = Some(if self.withheld.load(Ordering::Acquire) {
+                ProfileGraph::withheld()
+            } else {
+                ProfileGraph::of(root, remote_metrics_missing)
+            });
         }
     }
 
     /// Records the permissions the pinned cut's resolved tables were read
-    /// under. On a `published` store a verification table a statement names is
-    /// read under its own grant beside the execution read.
+    /// under. With `access`, the published executions were read under the grants
+    /// it names, and any other verification table under its own, each beside
+    /// the execution read.
     pub(super) fn record_sources(
         &self,
         context: &crate::oracle::AuthorizedQueryContext,
         resolved: &[(crate::catalog::TenantTableBinding, crate::catalog::TableUid)],
-        published: bool,
+        access: Option<crate::oracle::verification::ExecutionAccess>,
     ) {
         let permissions = &context.principal.effective_permissions;
         let executions = (
@@ -163,7 +176,7 @@ impl RequestedProfileState {
                 let named = binding.table_ref.namespace
                     == crate::namespaces::BifrostNamespace::Verification
                     && !crate::oracle::verification::is_private(&binding.table_ref);
-                if !(published && named) {
+                if access.is_none() || !named {
                     continue;
                 }
             }
@@ -172,6 +185,9 @@ impl RequestedProfileState {
                 action: wyrd_runtime::Action::Read,
                 scope: crate::oracle::resolved_table_scope(binding, table_uid),
             });
+        }
+        if let Some(access) = access {
+            required.extend(access.permissions(context.data_tenant_id));
         }
         let mut sources = self
             .sources
@@ -304,6 +320,23 @@ impl RequestedProfileState {
 }
 
 impl ProfileGraph {
+    /// The snapshot a reader some rows are hidden from gets of any root: one
+    /// node that says so and measures nothing, whatever ran.
+    fn withheld() -> Self {
+        Self {
+            nodes: vec![QueryProfileNode {
+                id: 0,
+                parent: None,
+                stage: None,
+                operator: "RestrictedExec".to_owned(),
+                label: Some("operators withheld, rows are limited to the reader".to_owned()),
+                expressions: Vec::new(),
+                metrics: Vec::new(),
+            }],
+            ..Self::default()
+        }
+    }
+
     /// Snapshots every node of `root` in depth-first order.
     ///
     /// A node past [`MAX_QUERY_PROFILE_NODES`] is counted as truncated with
@@ -707,6 +740,43 @@ mod tests {
             QueryProfileCompleteness::Complete
         );
         assert!(document.stages.is_empty());
+    }
+
+    /// A reader some rows are hidden from is told the same of any root, on the
+    /// leader or distributed, with its stage metrics or without: the document
+    /// that is returned and the one that is retained hold one `RestrictedExec`
+    /// and no operator, stage, edge, estimate or metric.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a withheld document says anything of the root that ran.
+    #[tokio::test]
+    async fn a_withheld_profile_says_nothing_of_the_root_that_ran() {
+        let root = executed_filters().await;
+        let folds: [fn(&QueryProfile, &dyn ExecutionPlan); 3] = [
+            QueryProfile::fold_root,
+            QueryProfile::fold_distributed_root,
+            QueryProfile::snapshot_unfolded,
+        ];
+        for fold in folds {
+            let profile = QueryProfile::requested(Some(RequestId::now_v7()));
+            profile.withhold_operators(true);
+            fold(&profile, root.as_ref());
+            let document = profile
+                .finish(QueryTerminalOutcome::Success, QueryClass::Analytical)
+                .expect("document");
+            let [node] = document.nodes.as_slice() else {
+                panic!("one node: {document:?}");
+            };
+            assert_eq!(node.operator, "RestrictedExec");
+            assert!(node.expressions.is_empty() && node.metrics.is_empty());
+            assert!(document.stages.is_empty() && document.edges.is_empty());
+            assert!(document.coverage.gaps.is_empty(), "{document:?}");
+            assert_eq!(
+                document.coverage.metrics,
+                QueryProfileCompleteness::Unavailable
+            );
+        }
     }
 
     /// An unrequested profile keeps no snapshot and has no document.

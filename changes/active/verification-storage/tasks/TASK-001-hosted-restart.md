@@ -32,7 +32,8 @@ Use focused checkpoints within each task.
 | [005](TASK-005-consumer-selection.md) | 002, 004 | Select group sources and activate the snapshot |
 | [006](TASK-006-github-delivery.md) | 002, 004 | Resume missing GitHub deliveries |
 | [007](TASK-007-discovery.md) | 004 | Preserve discovery windows and query costs |
-| [008](TASK-008-activate-storage.md) | 005, 006, 007 | Activate all paths together and verify integration |
+| [007 remediation](TASK-007-remediation.md) | 004 and open 007 candidate | Repair live capture authority and land with 007 |
+| [008](TASK-008-activate-storage.md) | 005, 006, 007 and its remediation | Activate all paths together and verify integration |
 
 Until 008, exercise the actual owners in isolated test composition only.
 Keep ordinary hosted service, installation, grants and registrations intact.
@@ -41,7 +42,9 @@ overlapping queue and scheduler edits in 002/003/005, PR edits in 002/006,
 outbox edits in 003/004 and shared fixtures. These and shared Cargo or Postgres lifecycles
 are scheduling conflicts, not extra dependencies.
 
-For every task use [approved revision 1](../spec.md) and [verification scope](../../../../TESTING.md#which-lane-do-i-run).
+Use the approved [spec](../spec.md) revision pinned by each task and
+follow [verification scope](../../../../TESTING.md#which-lane-do-i-run).
+Keep earlier evidence tied to the revision it tested.
 Record tested revision, command, observed result and limits in the numbered
 entries. Before 008 use the smallest owner tests and real-dependency checks
 that catch each failure. Only 001 needs the complete restart trigger here.

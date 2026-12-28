@@ -151,6 +151,7 @@ impl super::TailStreamDiscovery for NoCaptureDiscovery {
         _scope: &crate::scan_sizing::ScanScope,
         _scribes: &[super::OracleQueryParticipant],
         _query_id: uuid::Uuid,
+        _authorization: &super::boundary::AuthorizationBoundary,
         _deadline: std::time::Instant,
     ) -> Result<super::DiscoveredTail, crate::scribe::tail_rpc::TailReadError> {
         Ok(super::DiscoveredTail::default())

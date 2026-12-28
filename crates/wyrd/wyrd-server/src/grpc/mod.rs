@@ -637,7 +637,7 @@ pub fn build_peer_grpc(
     let router = match state.bifrost_ingest() {
         Some(scribe) => router
             .add_service(GrpcTransportAdmissionService::new_peer(
-                scribe_tail::ScribeTailGrpc::new(scribe.tail_service()).into_server(),
+                scribe_tail::ScribeTailGrpc::new(scribe.tail_admission()).into_server(),
                 transport.clone(),
             ))
             .add_service(GrpcTransportAdmissionService::new_peer(

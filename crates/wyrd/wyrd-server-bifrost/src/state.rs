@@ -33,6 +33,7 @@ use crate::data_root::BifrostDataRoot;
 use crate::error::BifrostBootError;
 #[cfg(any(test, feature = "test-support"))]
 use crate::oracle::SilentForwardPeer;
+use crate::oracle::TailAdmission;
 
 /// External dependency graph consumed exactly once by production Bifrost composition.
 pub struct BifrostBuildInputs {
@@ -123,8 +124,10 @@ pub struct ScribeBuildInputs {
     pub registered_role: RegisteredRole,
     /// Verifier admitting inbound peer fragment tickets.
     pub fragment_verifier: Arc<dyn PeerTicketVerifier>,
-    /// Audit sink for refused inbound fragment requests.
+    /// Audit sink for refused inbound listing and fragment requests.
     pub fragment_security_audit: Arc<dyn PeerSecurityAudit>,
+    /// Longest deadline any query runs under, which bounds a live listing.
+    pub max_query_deadline: std::time::Duration,
     /// Process drain signal, cancelled when the supervised drain begins.
     pub process_drain: CancellationToken,
     /// Whether boot already activated the fence; `false` keeps heartbeats
@@ -372,6 +375,8 @@ pub struct Scribe {
     ingest: Arc<ScribeImpl>,
     /// Exact role-local source used by private tail reads.
     tail_service: Arc<FetchLiveTailService>,
+    /// Admission every live listing of `tail_service` goes through.
+    tail_admission: Arc<TailAdmission>,
     /// Request-local governed physical-plan follower for live Scribe assignments.
     fragment_follower: Arc<PhysicalPlanFollower<ScribeTailResolver>>,
     /// Completed request-local Scribe fragment executions.
@@ -520,6 +525,7 @@ impl Scribe {
             registered_role,
             fragment_verifier,
             fragment_security_audit,
+            max_query_deadline,
             process_drain,
             activated,
         } = inputs;
@@ -528,13 +534,15 @@ impl Scribe {
                 .tail_service()
                 .expect("constructed Scribe must retain a valid UUID stream identity"),
         );
+        let tail_admission = Arc::new(TailAdmission::new(
+            Arc::clone(&tail_service),
+            Arc::clone(&catalog),
+            Arc::clone(&fragment_security_audit),
+            max_query_deadline,
+        ));
         let fragment_follower = Arc::new(PhysicalPlanFollower::new(
-            ScribeTailResolver::new(
-                Arc::clone(&tail_service),
-                Arc::clone(&catalog),
-                resources.oracle_partitioning(),
-            )
-            .with_decode_depot(resources.decode_depot()),
+            ScribeTailResolver::new(Arc::clone(&tail_service), resources.oracle_partitioning())
+                .with_decode_depot(resources.decode_depot()),
         ));
         // A WAL that faulted during boot replay never advertises ready.
         let advertise_ready = Arc::new(AtomicBool::new(
@@ -560,6 +568,7 @@ impl Scribe {
         Self {
             ingest,
             tail_service,
+            tail_admission,
             fragment_follower,
             fragment_executions: Arc::new(AtomicU64::new(0)),
             fragment_footers: Arc::new(AtomicU64::new(0)),
@@ -595,7 +604,6 @@ impl Scribe {
     }
 
     /// Borrows the Bifrost Iceberg catalog owned by this Scribe runtime.
-    #[cfg(feature = "bench")]
     #[must_use]
     pub fn catalog(&self) -> &Arc<BifrostCatalog> {
         &self.catalog
@@ -686,6 +694,12 @@ impl Scribe {
     #[must_use]
     pub fn tail_service(&self) -> Arc<FetchLiveTailService> {
         Arc::clone(&self.tail_service)
+    }
+
+    /// Returns the admission every live listing of this Scribe goes through.
+    #[must_use]
+    pub fn tail_admission(&self) -> Arc<TailAdmission> {
+        Arc::clone(&self.tail_admission)
     }
 
     /// Reports whether the ingest writer has completed recovery and can accept work.

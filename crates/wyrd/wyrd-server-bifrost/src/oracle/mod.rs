@@ -11,6 +11,7 @@ mod lifecycle_transport;
 mod peer_audit;
 mod peer_authority;
 mod peer_service;
+mod tail_admission;
 mod tail_discovery;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -31,6 +32,7 @@ pub use peer_service::{
     ScribeFragmentFault, ScribeFragmentFaultGate, arm_gated_scribe_fragment_fault_for_test,
     arm_scribe_fragment_fault_for_test,
 };
+pub use tail_admission::{TailAdmission, TailListing};
 pub use tail_discovery::RegistryTailStreamDiscovery;
 #[cfg(any(test, feature = "test-support"))]
 pub use tail_discovery::{

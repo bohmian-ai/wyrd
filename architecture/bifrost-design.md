@@ -1967,6 +1967,18 @@ server reads one row as SYSTEM with a request-id bloom predicate and a
 which the generic background expiration owner removes. Reopen authority is in
 [Resource and retained-data visibility](wyrd-security-posture.md#resource-and-retained-data-visibility).
 
+Query diagnostics inherit the caller's effective data visibility. When a query
+reads a managed source some of whose rows or record kinds are hidden from the
+caller, `EXPLAIN`, `EXPLAIN ANALYZE` and execution profiles must not disclose
+the hidden records through physical operators, estimates, scan statistics or
+intermediate metrics. Such a restricted query may represent its physical
+execution as one `RestrictedExec` and report the number of authorized rows it
+finally returned. The rule holds for retained profiles as for returned ones,
+and for distributed execution as for execution on the leader. Unrestricted
+queries keep the diagnostics described above. The existing authorization model
+alone decides what is hidden: no permission, configuration, table or policy
+framework is added.
+
 `bifrost.system.audit_log` is the authoritative retained audit history. Every
 audit event is staged in memory on the process Scribe outbox, whose one
 logical dispatcher cuts each tenant's writes into its fixed producer lanes keyed by

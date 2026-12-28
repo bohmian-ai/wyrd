@@ -1420,6 +1420,8 @@ async fn public_result_table_writes_are_refused_for_every_principal() {
         ("system", kind_context(PrincipalKind::System, wildcard())),
     ];
     for table in [
+        "bifrost.verification.executions",
+        "bifrost.verification.execution_history",
         "bifrost.verification.results",
         "bifrost.verification.execution_inputs",
         "bifrost.verification.execution_outputs",

@@ -25,7 +25,7 @@ use wyrd_spec::vala::api::{
 
 use super::codec::{OraclePhysicalExtensionCodec, RemoteScanPayload, physical_plan_fingerprint};
 use crate::catalog::layout::TimePartition;
-use crate::catalog::{BifrostCatalog, TableRef};
+use crate::catalog::{BifrostCatalogError, RegisteredTable, TableRef};
 use crate::contracts::ScribeError;
 use crate::scribe::memtable::ReadRequirements;
 use crate::scribe::tail_rpc::{FetchLiveTailRequest, FetchLiveTailService, LiveTailBatches};
@@ -56,11 +56,16 @@ pub enum PhysicalPlanFollowerError {
 ///
 /// The class is decided where the cause is known and carried unchanged to the
 /// role's dispatch mapping, which is the only place it becomes a wire
-/// outcome. A Scribe follower degrades only `SourceLoss` and fails `Fault`.
+/// outcome. A Scribe follower degrades only `SourceLoss`, audits `Refused`,
+/// and fails both it and `Fault`.
 #[derive(Debug, Error)]
 pub enum FollowerResolutionError {
-    /// Schema, projection, predicate, binding, integrity, or local execution
-    /// fault. Every untyped resolver message is this class.
+    /// The signed assignment names a schema, column, filter, or output that
+    /// this receiver's own registered table does not have.
+    #[error("{0}")]
+    Refused(String),
+    /// Catalog, storage, integrity, or local execution fault. Every untyped
+    /// resolver message is this class.
     #[error("{0}")]
     Fault(String),
     /// The assigned source no longer exists at the signed incarnation.
@@ -111,18 +116,20 @@ impl std::fmt::Debug for ResolvedFollowerSource {
 ///
 /// # Errors
 ///
-/// Returns a redacted message when a signed name is absent from the
-/// authenticated schema or names it ambiguously. None is repaired: silently deduplicating or
-/// reordering a signed assignment would read something other than what the
-/// leader signed.
+/// Returns a redacted [`FollowerResolutionError::Refused`] when a signed name
+/// is absent from the authenticated schema or names it ambiguously. None is
+/// repaired: silently deduplicating or reordering a signed assignment would
+/// read something other than what the leader signed.
 pub(super) fn signed_closure_schema(
     full_schema: &arrow::datatypes::Schema,
     assignment: &FollowerScanAssignment,
-) -> Result<SchemaRef, String> {
+) -> Result<SchemaRef, FollowerResolutionError> {
     super::exec::select_schema_by_name(full_schema, &assignment.required_columns)
         .map(|(schema, _)| schema)
         .map_err(|_| {
-            "assignment closure does not resolve against the authenticated schema".to_owned()
+            FollowerResolutionError::Refused(
+                "assignment closure does not resolve against the authenticated schema".to_owned(),
+            )
         })
 }
 
@@ -141,17 +148,21 @@ pub(super) fn signed_closure_schema(
 ///
 /// # Errors
 ///
-/// Returns a redacted message when an expression references a column outside
-/// the closure, the filter's type cannot be derived or is not Boolean, an
-/// output does not plan over the closure, or output names and expressions
-/// are not index-aligned.
+/// Returns a redacted [`FollowerResolutionError::Refused`] when an expression
+/// references a column outside the closure, the filter's type cannot be
+/// derived or is not Boolean, an output does not plan over the closure, or
+/// output names and expressions are not index-aligned.
 pub(super) fn signed_requirements(
     closure: &SchemaRef,
     payload: &RemoteScanPayload,
     context: &TaskContext,
-) -> Result<(Option<ReadRequirements>, SchemaRef), String> {
+) -> Result<(Option<ReadRequirements>, SchemaRef), FollowerResolutionError> {
     use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-    let refused = || "scan requirements do not plan over the signed closure".to_owned();
+    let refused = || {
+        FollowerResolutionError::Refused(
+            "scan requirements do not plan over the signed closure".to_owned(),
+        )
+    };
     let parse = |expr| {
         let expr = datafusion_proto::physical_plan::from_proto::parse_physical_expr(
             expr,
@@ -191,7 +202,7 @@ pub(super) fn signed_requirements(
                 .iter()
                 .zip(&outputs.names)
                 .map(|(expr, name)| Ok(ProjectionExpr::new(parse(expr)?, name.clone())))
-                .collect::<Result<Vec<_>, String>>()?,
+                .collect::<Result<Vec<_>, FollowerResolutionError>>()?,
         ),
         Some(_) => return Err(refused()),
     };
@@ -204,6 +215,10 @@ pub(super) fn signed_requirements(
 pub trait FollowerSourceResolver: Send + Sync {
     /// Resolves exactly one validated assignment for the signed target role
     /// and the authenticated query it belongs to.
+    ///
+    /// `table` is the assignment's table as the receiver's retained capture
+    /// carries it: its identity is settled, and its schema is loaded here, on
+    /// first use, behind every check of the fragment.
     ///
     /// `payload` is this assignment's signed placeholder: its exact filter
     /// and ordered outputs over the closure, which [`signed_requirements`]
@@ -225,6 +240,7 @@ pub trait FollowerSourceResolver: Send + Sync {
         target_role: ClusterRole,
         query_id: uuid::Uuid,
         assignment: &FollowerScanAssignment,
+        table: &RegisteredTable,
         payload: &RemoteScanPayload,
         session: &SessionState,
     ) -> Result<ResolvedFollowerSource, FollowerResolutionError>;
@@ -247,11 +263,12 @@ where
         target_role: ClusterRole,
         query_id: uuid::Uuid,
         assignment: &FollowerScanAssignment,
+        table: &RegisteredTable,
         payload: &RemoteScanPayload,
         session: &SessionState,
     ) -> Result<ResolvedFollowerSource, FollowerResolutionError> {
         self.as_ref()
-            .resolve(target_role, query_id, assignment, payload, session)
+            .resolve(target_role, query_id, assignment, table, payload, session)
             .await
     }
 }
@@ -318,6 +335,9 @@ pub struct AuthenticatedFollowerContext<'a> {
     /// Query recovered from checked context claims; a Scribe follower reads
     /// only captures retained for it.
     pub query_id: uuid::Uuid,
+    /// The table of the receiver's own retained capture, whose identity was
+    /// checked when it was listed; its schema is not loaded yet.
+    pub table: Arc<RegisteredTable>,
 }
 
 /// Builds the leaf for an assignment that names no files at all.
@@ -410,8 +430,6 @@ fn live_open_error(error: &ScribeError) -> FollowerResolutionError {
 pub struct ScribeTailResolver<T = FetchLiveTailService> {
     /// Existing Scribe snapshot service; this owner calls it once per assignment.
     tail: Arc<T>,
-    /// Closed source for the authenticated role-local table schema.
-    schema_source: ScribeSchemaSource,
     /// The pod's Oracle partition sizing, the one the leader sized the query
     /// with; memtable batches are dealt by it.
     partitioning: crate::resources::partitioning::OraclePartitioning,
@@ -420,35 +438,23 @@ pub struct ScribeTailResolver<T = FetchLiveTailService> {
     decode_depot: Option<crate::resources::DecodeBufferDepot>,
 }
 
-/// Closed Scribe schema source separating production catalog IO from unit fixtures.
-enum ScribeSchemaSource {
-    /// Shared tenant-qualified production catalog, whose cached current
-    /// definition answers warm resolutions without a statement.
-    Catalog(Arc<BifrostCatalog>),
-    /// Focused unit-test schema with no external catalog.
-    #[cfg(test)]
-    Fixed(arrow::datatypes::SchemaRef),
-}
-
 impl<T> std::fmt::Debug for ScribeTailResolver<T> {
-    /// Redacts the injected tail and catalog dependencies.
+    /// Redacts the injected tail dependency.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("ScribeTailResolver").finish()
     }
 }
 
 impl ScribeTailResolver<FetchLiveTailService> {
-    /// Creates a Scribe resolver from the local tail capability, shared
-    /// catalog, and the pod's Oracle partition sizing.
+    /// Creates a Scribe resolver from the local tail capability and the pod's
+    /// Oracle partition sizing.
     #[must_use]
     pub fn new(
         tail: Arc<FetchLiveTailService>,
-        catalog: Arc<BifrostCatalog>,
         partitioning: crate::resources::partitioning::OraclePartitioning,
     ) -> Self {
         Self {
             tail,
-            schema_source: ScribeSchemaSource::Catalog(catalog),
             partitioning,
             decode_depot: None,
         }
@@ -465,11 +471,10 @@ impl ScribeTailResolver<FetchLiveTailService> {
 
 #[cfg(test)]
 impl<T> ScribeTailResolver<T> {
-    /// Creates one catalog-free resolver for focused role-local provider tests.
-    pub(crate) fn with_schema(tail: Arc<T>, schema: SchemaRef) -> Self {
+    /// Creates one resolver over any live source for focused provider tests.
+    pub(crate) fn over(tail: Arc<T>) -> Self {
         Self {
             tail,
-            schema_source: ScribeSchemaSource::Fixed(schema),
             partitioning: crate::resources::partitioning::OraclePartitioning::new(
                 4,
                 crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
@@ -719,62 +724,6 @@ impl FollowerScanEvidence {
     }
 }
 
-impl<T> ScribeTailResolver<T> {
-    /// Resolves and authenticates the full table schema against the signed
-    /// assignment fingerprint, refreshing the resolver's schema cache on miss.
-    ///
-    /// # Errors
-    ///
-    /// Returns a redacted resolution error when the binding is invalid, catalog
-    /// lookup fails, or the resolved schema fingerprint differs from the
-    /// authenticated assignment.
-    async fn resolve_authenticated_schema(
-        &self,
-        assignment: &FollowerScanAssignment,
-    ) -> Result<SchemaRef, FollowerResolutionError> {
-        let full_schema = match &self.schema_source {
-            ScribeSchemaSource::Catalog(catalog) => {
-                let tenant = assignment.binding.tenant_id;
-                let table = assignment_table(&assignment.binding)?;
-                let failed = |_| {
-                    FollowerResolutionError::Fault(
-                        "authenticated Scribe schema resolution failed".to_owned(),
-                    )
-                };
-                let schema = catalog
-                    .assignment_schema(&table, tenant)
-                    .await
-                    .map_err(failed)?;
-                // A leader that planned a version this node has not heard of
-                // yet signs a different fingerprint: reload it once.
-                if super::assignment_schema_fingerprint(schema.as_ref())
-                    == assignment.schema_fingerprint
-                {
-                    schema
-                } else {
-                    catalog.evict_current_definition(&table, tenant);
-                    catalog
-                        .assignment_schema(&table, tenant)
-                        .await
-                        .map_err(failed)?
-                }
-            }
-            #[cfg(test)]
-            ScribeSchemaSource::Fixed(schema) => Arc::clone(schema),
-        };
-        // Both checks run before the live-tail snapshot, not only in `decode`
-        // after it: a mismatched assignment must never reach the tail source.
-        if super::assignment_schema_fingerprint(full_schema.as_ref())
-            != assignment.schema_fingerprint
-        {
-            return Err(FollowerResolutionError::Fault(
-                "resolved provider schema fingerprint differs from assignment".to_owned(),
-            ));
-        }
-        Ok(full_schema)
-    }
-}
-
 #[async_trait]
 impl<T> FollowerSourceResolver for ScribeTailResolver<T>
 where
@@ -786,24 +735,29 @@ where
     /// live-tail page so a distributed query, whose leader never drains a local
     /// fence, still reports the live-tail page families an operator reads.
     ///
-    /// The table schema comes from the resolver's cache when its fingerprint
-    /// equals the assignment's, and from the catalog otherwise, which then
-    /// refreshes the cache.
+    /// The table schema is the capture's, matched to the assignment's signed
+    /// fingerprint before the live read opens: a mismatched assignment never
+    /// reaches the tail source.
     ///
     /// Cancellation before the single snapshot returns exposes no batches or
     /// provider. Cancellation during provider construction drops the complete
     /// local cohort. A retry begins again from the authenticated assignment.
     ///
     /// # Errors
-    /// Returns a redacted resolution error for role/binding/range conversion, a
-    /// schema fingerprint that differs from the assignment, a closure that does
-    /// not resolve against the authenticated schema, live-tail snapshot, or
-    /// leaf construction failure (see [`Self::live_leaf`]).
+    /// Returns a redacted [`FollowerResolutionError::Refused`] when the table
+    /// has another schema fingerprint than the assignment's, or its closure or
+    /// requirements do not resolve against the authenticated schema,
+    /// [`FollowerResolutionError::SourceLoss`] for another writer epoch, and
+    /// [`FollowerResolutionError::Fault`] for a role/binding/range conversion,
+    /// catalog (a table dropped or replaced since its capture included),
+    /// live-tail snapshot, or leaf construction failure (see
+    /// [`Self::live_leaf`]).
     async fn resolve(
         &self,
         target_role: ClusterRole,
         query_id: uuid::Uuid,
         assignment: &FollowerScanAssignment,
+        table: &RegisteredTable,
         payload: &RemoteScanPayload,
         session: &SessionState,
     ) -> Result<ResolvedFollowerSource, FollowerResolutionError> {
@@ -827,7 +781,22 @@ where
             assignment_table(&assignment.binding)?,
         ))
         .map_err(|_| "Scribe tenant/table binding is invalid".to_owned())?;
-        let full_schema = self.resolve_authenticated_schema(assignment).await?;
+        let full_schema = table
+            .schema(&assignment.schema_fingerprint)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "Scribe fragment schema did not resolve");
+                let detail = "authenticated Scribe schema resolution failed".to_owned();
+                match *error {
+                    // The one cause the leader's claim decides. This Scribe
+                    // resolved the UID itself, so a table dropped or replaced
+                    // since is no violation.
+                    BifrostCatalogError::FingerprintMismatch(_) => {
+                        FollowerResolutionError::Refused(detail)
+                    }
+                    _ => FollowerResolutionError::Fault(detail),
+                }
+            })?;
         let required_schema = signed_closure_schema(full_schema.as_ref(), assignment)?;
         let (requirements, output_schema) =
             signed_requirements(&required_schema, payload, &session.task_ctx())?;
@@ -995,6 +964,7 @@ where
                     request.target_fence.role,
                     authenticated.query_id,
                     &assignment,
+                    &authenticated.table,
                     payload,
                     session,
                 )
@@ -1010,17 +980,17 @@ where
             let actual = super::assignment_schema_fingerprint(resolved.full_schema.as_ref());
             if actual != assignment.schema_fingerprint {
                 return Err(PhysicalPlanFollowerError::Resolution(
-                    FollowerResolutionError::Fault(
+                    FollowerResolutionError::Refused(
                         "resolved provider schema fingerprint differs from assignment".to_owned(),
                     ),
                 ));
             }
             let (_, expected) = signed_closure_schema(resolved.full_schema.as_ref(), &assignment)
                 .and_then(|closure| signed_requirements(&closure, payload, context))
-                .map_err(|detail| PhysicalPlanFollowerError::Resolution(detail.into()))?;
+                .map_err(PhysicalPlanFollowerError::Resolution)?;
             if resolved.plan.schema() != expected {
                 return Err(PhysicalPlanFollowerError::Resolution(
-                    FollowerResolutionError::Fault(
+                    FollowerResolutionError::Refused(
                         "resolved provider schema differs from the signed scan outputs".to_owned(),
                     ),
                 ));
@@ -1088,8 +1058,9 @@ where
     }
 
     /// Returns the directly observed resolver/decode/execution/output counts.
-    #[cfg(test)]
-    fn effect_counts(&self) -> (usize, usize, usize, usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn effect_counts(&self) -> (usize, usize, usize, usize) {
         (
             self.effects.resolver.load(Ordering::SeqCst),
             self.effects.decode.load(Ordering::SeqCst),
@@ -1326,6 +1297,7 @@ pub fn authenticated_preflight(
             _target_role: ClusterRole,
             _query_id: uuid::Uuid,
             _assignment: &FollowerScanAssignment,
+            _table: &RegisteredTable,
             _payload: &RemoteScanPayload,
             _session: &SessionState,
         ) -> Result<ResolvedFollowerSource, FollowerResolutionError> {

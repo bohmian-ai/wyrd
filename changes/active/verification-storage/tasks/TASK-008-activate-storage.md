@@ -3,9 +3,9 @@ id: TASK-008
 kind: implementation
 status: proposed
 spec: SPEC-verification-storage
-spec_revision: 1
+spec_revision: 2
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012, REQ-013, REQ-014, REQ-015]
-depends_on: [TASK-005, TASK-006, TASK-007]
+depends_on: [TASK-005, TASK-006, TASK-007, TASK-007-remediation]
 ---
 
 # Activate one hosted format on a fresh installation
@@ -38,8 +38,12 @@ on main. No benchmark or rebuild closeout gate in this packet.
    publisher, Oracle, downstream consumers and fixtures together. Remove
    superseded physical registrations, cumulative recovery, separate result
    retries and obsolete isolated wiring. Inspect normal dependencies,
-   startup and registered tables. Keep public logical names and independent
-   stores. Publish matching grant documentation. No compatibility paths.
+   startup and registered tables. Expose only the two execution names in
+   [REQ-011](../spec.md#readers-and-downstream-work). Remove superseded
+   SQL registrations and update all callers, examples and grant guidance.
+   Show how to update saved SQL for lifecycle and history, including
+   judgment filters and required grants. Preserve independent stores.
+   No compatibility paths.
 2. **REQ-001–003, REQ-008–010, REQ-015.** On empty stores run the normal
    leased sequence twice. Inspect one application, unchanged schema and
    checksums, startup rejection of incorrect schema or RLS, grants, tenant
@@ -71,6 +75,11 @@ on main. No benchmark or rebuild closeout gate in this packet.
    with facets closed. Allow at most one earlier cold session request.
    Observe actual overlap, paging,
    sorting, regrouping, uncached opening, cached reopening and closing.
+   For [007 F2](TASK-007-discovery.md#revision-for-f2--two-execution-sources-and-one-discovery-query)
+   open a running filter in Query, execute it
+   as the same scoped caller and compare expected rows on stable data.
+   Edit and rerun it. Verify ordinary grant enforcement and hidden columns
+   locally and on a peer using item 3's existing coverage.
    Match 007's statement evidence. dev:journey alone omits the SPA.
 6. **REQ-011–015.** Reconcile selected CI and integration evidence for
    HTTP, CLI, MCP and Rust, Python and TypeScript against repository

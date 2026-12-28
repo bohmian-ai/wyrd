@@ -101,14 +101,13 @@ Plan and source changes cannot silently change the reconstructed verdict.
 
 ## 2. Physical layout
 
-| New physical destination under `bifrost.verification` | Replaces | Grain |
-|---|---|---|
-| `execution_history` | `execution_inputs`, `execution_events`, `execution_outputs` | Private direct input and outcome, or queued input and immutable candidate batches, plus independent GitHub delivery facts |
-| `executions` | `results` plus discovery fields from input and lifecycle events | Narrow append-only facts for admission, externally visible transitions and selected result summary |
+| Physical destination under `bifrost.verification` | Grain |
+|---|---|
+| `execution_history` | Private direct input and outcome, or queued input and immutable candidate batches, plus independent GitHub delivery facts |
+| `executions` | Narrow append-only facts for admission, externally visible transitions and selected result summary |
 
-Keep `approvals` and `evidence` independent. Four physical verification
-tables in total. Keep File contents, GitHub membership and audit at their
-owners. Retain exact references in history. No public raw union of grants.
+Keep `approvals` and `evidence` independent. Keep File contents, GitHub
+membership and audit at their owners. Retain exact references in history. No public raw union of grants.
 
 History uses tenant, immutable execution ID, original admission bucket,
 format, kind, sequence, digest, predecessor and ordered entries. Distinguish
@@ -133,8 +132,7 @@ all earlier lifecycle facts, even a late admission. Use the [queue lifecycle ver
 for repeatable intermediate transitions, never scan order or wall-clock
 arrival. Conflicting terminal identities are integrity errors. A candidate
 alone is never proof of admission, progress, success or publication.
-Restore existing grants through separate input, progress, output and summary
-projections. Enforce tenant, current parent access and each contributing
+Authorize input, progress, output and summary independently. Enforce tenant, current parent access and each contributing
 permission before filtering, counting, paging or returning data. The trusted
 reader can assemble a granted output without exposing intermediate facts.
 

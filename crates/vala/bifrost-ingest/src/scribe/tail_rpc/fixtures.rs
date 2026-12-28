@@ -54,6 +54,21 @@ pub(crate) async fn capture_of(
         .expect("the live capture is taken")
 }
 
+/// The permission digest fixture captures are taken under.
+///
+/// # Panics
+/// Panics when the fixture text is outside the digest contract.
+#[must_use]
+pub fn permission_digest() -> wyrd_spec::vala::api::QueryAuditDigest {
+    wyrd_spec::vala::api::QueryAuditDigest::new("fixture-permissions").expect("a fixture digest")
+}
+
+/// `binding` as the registered table of a fixture capture, with no columns.
+#[must_use]
+pub fn registered(binding: super::TenantTableBinding) -> crate::catalog::RegisteredTable {
+    crate::catalog::RegisteredTable::for_test(binding, Arc::new(Schema::empty()))
+}
+
 /// Required fields that select captured columns by name, unchanged.
 ///
 /// The fields carry no field id, so their placeholder type is never
@@ -77,8 +92,8 @@ pub async fn captured(
     let capture = capture_of(service, &request.binding).await;
     let capture_id = service
         .retain(
-            request.query_id,
-            request.binding.clone(),
+            (request.query_id, permission_digest()),
+            registered(request.binding.clone()),
             capture,
             tokio::time::Instant::now() + std::time::Duration::from_secs(60),
         )

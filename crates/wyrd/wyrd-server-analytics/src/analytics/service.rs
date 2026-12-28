@@ -225,6 +225,29 @@ struct Pinned {
 /// refusal already recorded for it.
 type Pins = HashMap<AssetRevisionRef, Result<Pinned, WyrdError>>;
 
+/// Each saved chart a dashboard's panels pin, with its title, or why it cannot
+/// be drawn.
+type SavedCharts = HashMap<AssetRevisionRef, Result<(ChartDefinition, String), WyrdError>>;
+
+/// The chart `panel` draws and its title, taken from `charts` when saved.
+///
+/// # Errors
+/// The refusal recorded for its saved chart, or an internal error when that
+/// chart was not read.
+fn chart_of(
+    panel: &DashboardPanel,
+    charts: &SavedCharts,
+) -> Result<(ChartDefinition, Option<String>), WyrdError> {
+    match &panel.chart {
+        PanelChart::Inline(chart) => Ok((chart.clone(), panel.title.clone())),
+        PanelChart::Saved(reference) => charts
+            .get(reference)
+            .cloned()
+            .unwrap_or_else(|| Err(internal("a panel's saved chart was not read").0))
+            .map(|(definition, title)| (definition, panel.title.clone().or(Some(title)))),
+    }
+}
+
 /// One chart or query read, before execution.
 #[derive(Clone)]
 struct PreparedRead {
@@ -363,6 +386,12 @@ impl<'a> Analytics<'a> {
     /// Bind saved analytics to one caller.
     pub const fn new(state: &'a AnalyticsState, caller: &'a Caller) -> Self {
         Self { state, caller }
+    }
+
+    /// Whether the store publishes the lifecycle of every execution, whose
+    /// results then hold winners alone.
+    fn lifecycles(&self) -> bool {
+        self.state.postgres.wyrd().selects_progress()
     }
 
     /// True when the caller's current authority covers `permission`.
@@ -2676,7 +2705,9 @@ impl<'a> Analytics<'a> {
         let mut service = None;
         let primary = match (request.definition, &request.preset) {
             (Some(def), None) => Some(def),
-            (None, Some(DashboardPreset::HomeStarters)) => Some(home_starters_definition()),
+            (None, Some(DashboardPreset::HomeStarters)) => {
+                Some(home_starters_definition(self.lifecycles()))
+            }
             (None, Some(DashboardPreset::Service(scope))) => {
                 service = Some(&scope.service_uid);
                 None
@@ -2737,8 +2768,32 @@ impl<'a> Analytics<'a> {
             }
         }
         let now = chrono::Utc::now();
-        let mut conn = tenant_conn(&self.state.postgres, self.caller).await?;
         let mut selections = request.selections;
+        if let Some(DashboardPreset::HomeStarters) = request.preset {
+            // Its charts are built in and it names no Service, so nothing it
+            // runs is stored in PostgreSQL.
+            let dashboard = &definitions[0];
+            let range = Self::range(&selections, &dashboard.default_range, now)?;
+            let group = Group {
+                dashboard,
+                visible: None,
+                variables: Self::variables(dashboard, &selections, &BTreeMap::new())?,
+                range,
+            };
+            let (charts, queries) = (SavedCharts::new(), Pins::new());
+            let runs = self
+                .run_panels(&[group], &selections, None, &charts, &queries)
+                .await?;
+            return Ok(DashboardExecution {
+                dashboard: None,
+                asset: None,
+                family: None,
+                range,
+                bucket: range.bucket().to_owned(),
+                panels: runs.into_iter().flatten().collect(),
+            });
+        }
+        let mut conn = tenant_conn(&self.state.postgres, self.caller).await?;
         let mut starters = None;
         if let Some(uid) = service {
             let (spec, reference) = self
@@ -2755,7 +2810,7 @@ impl<'a> Analytics<'a> {
             selections.range.get_or_insert_with(|| RangeSpec::Relative {
                 last: FAMILY_DASHBOARD_RANGE.to_owned(),
             });
-            starters = Some(service_starters_definition());
+            starters = Some(service_starters_definition(self.lifecycles()));
         }
         let in_family = request.family || service.is_some();
         let population = self.population(&mut conn, &selections, in_family).await?;
@@ -2882,8 +2937,7 @@ impl<'a> Analytics<'a> {
         let pins = self
             .pins(&mut conn, &wanted, "analytics.dashboard.execute", version)
             .await?;
-        let mut charts: HashMap<AssetRevisionRef, Result<(ChartDefinition, String), WyrdError>> =
-            HashMap::new();
+        let mut charts = SavedCharts::new();
         for (reference, pin) in pins {
             let chart = pin.and_then(|Pinned { revision, .. }| {
                 let revision = revision.ok_or_else(|| not_found(reference.id.as_uuid()).0)?;
@@ -2896,18 +2950,10 @@ impl<'a> Analytics<'a> {
             });
             charts.insert(reference, chart);
         }
-        let chart_of = |panel: &DashboardPanel| match &panel.chart {
-            PanelChart::Inline(chart) => Ok((chart.clone(), panel.title.clone())),
-            PanelChart::Saved(reference) => charts
-                .get(reference)
-                .cloned()
-                .unwrap_or_else(|| Err(internal("a panel's saved chart was not read").0))
-                .map(|(definition, title)| (definition, panel.title.clone().or(Some(title)))),
-        };
         let queried = groups
             .iter()
             .flat_map(Group::shown)
-            .filter_map(|panel| chart_of(panel).ok())
+            .filter_map(|panel| chart_of(panel, &charts).ok())
             .filter_map(|(chart, _)| match chart.query {
                 ChartQuery::Saved(reference) => Some(reference),
                 ChartQuery::Inline(_) => None,
@@ -2917,7 +2963,25 @@ impl<'a> Analytics<'a> {
             .pins(&mut conn, &queried, "analytics.dashboard.execute", version)
             .await?;
         conn.commit().await.map_err(internal)?;
+        self.run_panels(groups, selections, population, &charts, &queries)
+            .await
+    }
 
+    /// Run each group's panels over the saved `charts` and `queries` they pin,
+    /// answering each group's panel executions in group order. It reads
+    /// nothing from PostgreSQL itself.
+    ///
+    /// # Errors
+    /// An internal error when a read produced no outcome. A panel whose chart
+    /// or query was refused fails alone.
+    async fn run_panels(
+        &self,
+        groups: &[Group<'_>],
+        selections: &ExecutionSelections,
+        population: Option<&ResolvedPopulation>,
+        charts: &SavedCharts,
+        queries: &Pins,
+    ) -> Result<Vec<Vec<PanelExecution>>, WyrdErrorResponse> {
         // Identical reads share one slot of `unique`, and each panel keeps its
         // read's slot.
         let mut unique: Vec<ExecutedQuery> = Vec::new();
@@ -2939,9 +3003,9 @@ impl<'a> Analytics<'a> {
             prepared.push(
                 group
                     .shown()
-                    .map(|panel| match chart_of(panel) {
+                    .map(|panel| match chart_of(panel, charts) {
                         Ok((chart, title)) => {
-                            let read = Self::chart_query(&chart, &queries)
+                            let read = Self::chart_query(&chart, queries)
                                 .map_err(|refused| refused.0)
                                 .and_then(|query| {
                                     Self::prepare(&query, Some(chart), &context, population)
@@ -3010,8 +3074,9 @@ impl<'a> Analytics<'a> {
 
 /// Built-in Home starter dashboard: operations across all named Services, and
 /// completed verifications by verdict, each execution counted once by the
-/// result its lineage selected.
-fn home_starters_definition() -> DashboardDefinition {
+/// result its lineage selected, read from the store's published `lifecycles`
+/// when it has them.
+fn home_starters_definition(lifecycles: bool) -> DashboardDefinition {
     let range_params = || {
         vec![
             ParameterBinding::RangeStart,
@@ -3032,7 +3097,9 @@ fn home_starters_definition() -> DashboardDefinition {
         "{} SELECT date_bin($3::interval, ended_at, $1::timestamptz) AS at, \
                 verdict, count(*) AS executions \
          FROM selected_results GROUP BY 1, 2 ORDER BY at, verdict",
-        ExecutionSelection::completed_range("$1", "$2").cte_sql()
+        ExecutionSelection::completed_range("$1", "$2")
+            .over_lifecycles(lifecycles)
+            .cte_sql()
     );
     DashboardDefinition {
         default_range: RangeSpec::Relative {
@@ -3140,8 +3207,9 @@ fn service_dashboard(panels: Vec<DashboardPanel>) -> DashboardDefinition {
 /// population (server and consumer spans, and roots), and selected
 /// verification results by verdict and completion time. The execution's
 /// family population restricts every scan to the Service name, and an empty
-/// bucket has no row, so a missing percentile is never zero.
-fn service_starters_definition() -> DashboardDefinition {
+/// bucket has no row, so a missing percentile is never zero. Results are read
+/// from the store's published `lifecycles` when it has them.
+fn service_starters_definition(lifecycles: bool) -> DashboardDefinition {
     let operations = |columns: &str| {
         format!(
             "SELECT date_bin($3::interval, start_time_unix_nano, $1::timestamptz) AS at, \
@@ -3157,7 +3225,9 @@ fn service_starters_definition() -> DashboardDefinition {
         "{} SELECT date_bin($3::interval, ended_at, $1::timestamptz) AS at, \
                 verdict, count(*) AS executions \
          FROM selected_results GROUP BY 1, 2 ORDER BY at, verdict",
-        ExecutionSelection::completed_range("$1", "$2").cte_sql()
+        ExecutionSelection::completed_range("$1", "$2")
+            .over_lifecycles(lifecycles)
+            .cte_sql()
     );
     let panel = |index: usize, id: &str, title: &str, sql: String, y: &[&str], unit: &str| {
         let by_verdict = unit.is_empty();
@@ -3369,7 +3439,13 @@ mod tests {
     /// Panics when a starter definition or its SQL is refused.
     #[test]
     fn built_in_starters_are_valid_dashboards() {
-        let built_in = [home_starters_definition(), service_starters_definition()];
+        let built_in = [false, true].map(|lifecycles| {
+            [
+                home_starters_definition(lifecycles),
+                service_starters_definition(lifecycles),
+            ]
+        });
+        let built_in = built_in.concat();
         for starters in &built_in {
             starters.validate().expect("valid definition");
         }

@@ -106,8 +106,59 @@ pub async fn get_by_fqn(
     .map_err(SqlError::from)
 }
 
-/// The FQN of the current tenant's table registered under `table_uid`, so a
-/// grant naming that UID can be checked against the table it claims.
+/// Namespace of the identities [`ExecutionGrant::table_uid`] derives. Changing
+/// it would orphan every grant naming one.
+const NS_EXECUTION_GRANT: uuid::Uuid =
+    uuid::Uuid::from_u128(0x6b1f_0c52_8a7e_4d39_9e64_2f5d_c0a8_7b13);
+
+/// One right a Role grants over the published records of executions.
+///
+/// Each is a table identity of its own for `bifrost_query:read`, granted
+/// alone or by a scope covering `bifrost.verification`. None is a stored
+/// table: the two SQL tables they grant are answered from private storage,
+/// whose own identities grant neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionGrant {
+    /// `executions`: what each execution is and how it stands or ended.
+    Summary,
+    /// The `input` rows of `execution_history`.
+    Input,
+    /// The `progress` rows of `execution_history`.
+    Progress,
+    /// The `output` rows of `execution_history`.
+    Output,
+}
+
+impl ExecutionGrant {
+    /// Every right.
+    pub const ALL: [Self; 4] = [Self::Summary, Self::Input, Self::Progress, Self::Output];
+
+    /// The identity a Role names to grant this in `tenant`: derived, so it is
+    /// the same before the tables exist and after a catalog is reopened.
+    #[must_use]
+    pub fn table_uid(self, tenant: DataTenantId) -> uuid::Uuid {
+        let name = match self {
+            Self::Summary => "summary",
+            Self::Input => "input",
+            Self::Progress => "progress",
+            Self::Output => "output",
+        };
+        uuid::Uuid::new_v5(&NS_EXECUTION_GRANT, format!("{tenant}/{name}").as_bytes())
+    }
+
+    /// The SQL table this grants rows of.
+    #[must_use]
+    pub const fn fqn(self) -> &'static str {
+        match self {
+            Self::Summary => "bifrost.verification.executions",
+            Self::Input | Self::Progress | Self::Output => "bifrost.verification.execution_history",
+        }
+    }
+}
+
+/// The FQN of the current tenant's table registered under `table_uid`, or
+/// that an [`ExecutionGrant`] of that identity covers, so a grant naming that
+/// UID can be checked against the table it claims.
 ///
 /// # Errors
 /// Returns [`SqlError`] when the query fails.
@@ -115,6 +166,13 @@ pub async fn table_fqn_by_uid(
     conn: &mut TenantConn<'_>,
     table_uid: uuid::Uuid,
 ) -> Result<Option<String>, SqlError> {
+    let tenant = conn.data_tenant_id();
+    if let Some(grant) = ExecutionGrant::ALL
+        .into_iter()
+        .find(|grant| grant.table_uid(tenant) == table_uid)
+    {
+        return Ok(Some(grant.fqn().to_owned()));
+    }
     sqlx::query_scalar::<_, String>("SELECT fqn FROM vala.bifrost_tables WHERE table_uid = $1")
         .bind(table_uid.as_bytes().as_slice())
         .fetch_optional(&mut **conn.transaction())
@@ -352,4 +410,30 @@ pub async fn list_tables_for_tenant(
     .fetch_all(&mut **conn.transaction())
     .await
     .map_err(SqlError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Roles store these identities, so they never change, and no two rights
+    /// or tenants share one.
+    ///
+    /// # Panics
+    /// Panics when an identity moves or two are the same.
+    #[test]
+    fn an_execution_grant_keeps_its_identity() {
+        let tenant = |id: &str| id.parse::<DataTenantId>().expect("a tenant");
+        let identities = |tenant| ExecutionGrant::ALL.map(|grant| grant.table_uid(tenant));
+        let held = identities(tenant("018f0000-0000-7000-8000-000000000001"));
+        let pinned = [
+            "a92049ef-cebb-522c-8614-db2aa96e9aea",
+            "100a1749-2056-5985-a7f5-6602ec133e09",
+            "afe4ae44-215f-5bf2-98e8-c33a76260deb",
+            "4d6f7773-98b3-5202-992e-471609931c95",
+        ];
+        assert_eq!(held.map(|uid| uid.to_string()), pinned);
+        let others = identities(tenant("018f0000-0000-7000-8000-000000000002"));
+        assert!(others.iter().all(|uid| !held.contains(uid)));
+    }
 }

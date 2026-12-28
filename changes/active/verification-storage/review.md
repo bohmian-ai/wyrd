@@ -1,9 +1,43 @@
 # Verification storage review
 
-## Task readiness
+## TASK-007 remediation readiness
+
+**READY** for [TASK-007-remediation](tasks/TASK-007-remediation.md)
+under approved revision 2. Claude Code Opus 5.6 at high effort reviewed
+the delivery sources and returned **FIX_REQUIRED** on task blob
+`ef4a02a5d`. The corrected task `30814d9b1` addresses all five findings.
+It preserves warm UID lookups across publication, forces a fresh cut on
+fingerprint mismatch, assigns refusal auditing, separates peer v6 from
+membership v1 and places successful local discovery in the registered
+Postgres fixture.
+
+The same model and effort rechecked the supplied revised task, authority
+and source excerpts against the first review and returned **READY**.
+The coordinator verified matching task blobs in both worktrees. This
+verdict covers planning only. Keep F2 and F7 open for independent review
+of the combined 007 candidate before merge and 008 activation.
+
+## Revision 2 task readiness
+
+**READY** for [TASK-007 F2](tasks/TASK-007-discovery.md#revision-for-f2--two-execution-sources-and-one-discovery-query)
+and [TASK-008](tasks/TASK-008-activate-storage.md). Independent read-only
+`wyrd-task-review` found no open planning blockers. Reviewed draft spec
+`705773b0e`, delivery task blobs `619946b6d` and `8fe1a3657` at
+`3cb740f31`, cross-checked against `main` at `024900da9` with 007
+blob `b605ab2d6`. The delivery copy preserves its execution record.
+
+Clarified task revision pins, reuse of stream revocation evidence and
+saved-query guidance. The reviewer reconfirmed READY on delivery blobs
+`632c0bbe6` (001), `9561a7c6a` (007) and `bb7fafbfa` (008), with
+no open findings. 007 owns isolated proof. 008 owns activation,
+peer execution, Chromium and shipped journeys. The maintainer approved
+[revision 2](spec.md#readers-and-downstream-work) for 007 and 008.
+F2 remains open for implementation and independent repair review.
+
+## Revision 1 task readiness
 
 **READY** for the [eight proposed tasks](tasks/TASK-001-hosted-restart.md#delivery-order-and-shared-evidence)
-under [approved revision 1](spec.md). Independent read-only review against
+under the then-approved revision 1. Independent read-only review against
 `main` at `efd727694` found no open readiness blockers. Reviewed task
 blob prefixes in order were `b7ba9fea6`, `98b9e31ae`, `48c15c170`,
 `e4c4a18e8`, `d043f8ee7`, `ff64cf490`, `3f5bdf668`, `6c3a354f9`.
@@ -66,7 +100,16 @@ acceptance remain open.
 ## TASK-006
 
 - **Candidate:** `338bce044` (repairs of `19575a1b0`, `5a182a605`; base `4a5feac04`, `main` `7ca2e2e59`)
+- **Landed:** PR #325 (`024900da9` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 3)
 - **Closed findings:** F1, F2, F3, F4.
 - **Summary:** Independent private `github_delivery` / `github_delivery_cancelled` outcomes in `execution_history` (leaving `accepted_revision` / `accepted_digest` unchanged), selective missing-delivery recovery on restart, first-outcome immutability & extraction reuse across re-park and receipt expiry, pre-mutation PR generation and access revalidation after each GitHub lookup, reservation identity without input, and REQ-015 `1 PG / 1 Bifrost / 2 waves` live-detail check at 1 and 50 outcomes verified clean.
+
+## TASK-007
+
+- **Candidate:** `543a1a8ec` (code `986c9f3f6`, `1ce030efc`; repairs of `85531a504`, `7757a57b4`, `1ddeabe5d`, `56c9d06ac`, `a6c11c632`; base `4fa28d593`, `main` `024900da9`, approved rev 2 `b218797e9`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `PASS` (Round 6 — architecture, deletion scope, simplicity, and bounded F8–F10 repairs verified clean; zero structural or local findings)
+- **Closed findings:** Round-1 F1 (scoped Drift pruning), Round-2 F3 (general diagnostic visibility rule + `RestrictedExec`), Round-2 F4 (Gate reservations), Round-2 F5 (prior acceptance evidence), Round-2/3 F6 (rustdoc `# Errors`), Round-4 F2 (SYSTEM principal + capture-time authority + deletion of tag 17), Round-4 F7 (receiver catalog cost model), Round-5 F8 (bound-tenant fragment refusal auditing + `FollowerResolutionError::Refused` separation), Round-5 F9 (capture-scoped failed schema resolution across concurrent/repeated fragments), Round-5 F10 (warm `0 + 0` SQL execution, exact returned IDs, corrupted-plan + decode/resolver counter ordering proof), and nonblocking `TASK-007-discovery.md` `@@CODE@@` cleanup.
+- **Summary:** Two execution SQL names (`executions`, `execution_history`), four independent tenant-scoped logical `TableUid` grants, shared caller-authorized Verify & Open-in-Query selection, scoped Drift pruning, general diagnostic visibility rule (`RestrictedExec`), Gate reservations, capture-time listing authorization via `TailAdmission` (for remote and local listings, binding physical UIDs separately from logical grants and deriving SYSTEM solely from `PrincipalKind::System`), `PEER_PROTOCOL_VERSION = 6` vs membership `TAIL_PROTOCOL_VERSION = 1`, refusal precedence & sibling release, capture-scoped catalog resolution honoring the cold `1 + 0` / warm `0 + 0` / UID-only post-publication `0 + <=1` / invalid `0 + 0` / single forced refresh cost model, and deletion of pending tag-17 ticket authorization and superseded helpers verified clean. Serving-only inventory preserved for `TASK-008`.

@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::catalog::{BifrostCatalog, TableRef, reset_metadata_reads_for_test};
 use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::oracle::assignment_schema_fingerprint;
+use bifrost_oracle::oracle::boundary::AuthorizationBoundary;
 use bifrost_oracle::oracle::codec::{
     OraclePhysicalExtensionCodec, RemoteSourcePlaceholderExec, physical_plan_fingerprint,
 };
@@ -12,11 +13,13 @@ use bifrost_oracle::oracle::dispatcher::PEER_PROTOCOL_VERSION;
 use bifrost_oracle::oracle::peer::{
     PeerTicketClaims, ReservationBinding, assignment_authority_digest_for, reservation_body_digest,
 };
+use bifrost_oracle::scribe::tail_rpc::{TailCapture, TailReadError, TonicTailReadTransport};
 use datafusion::common::DFSchema;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::prelude::SessionContext;
 use datafusion_proto::bytes::physical_plan_to_bytes_with_extension_codec;
+use wyrd_server_bifrost::oracle::TailListing;
 use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::{
     ClusterRole, ExecuteFragmentRequest, FollowerScanAssignment, NodeId, OracleRoleFence,
@@ -26,6 +29,7 @@ use wyrd_tonic::prost::Message as _;
 use wyrd_tonic::tonic;
 use wyrd_tonic::wyrd::v1 as proto;
 use wyrd_tonic::wyrd::v1::oracle_peer_service_client::OraclePeerServiceClient;
+use wyrd_tonic::wyrd::v1::scribe_tail_service_client::ScribeTailServiceClient;
 
 use super::support::{
     DialIdentity, PeerDial, PeerJourneyError, ReservationPlane, proto_with_context, reserve,
@@ -513,9 +517,9 @@ async fn leaf_predicates_round_trip_and_execute() {
 /// listener; the Scribe decodes it, pushes it into its staged scan with
 /// `DataFusion`'s own `FilterPushdown`, and filters its live rows with it.
 /// Exact ids prove both leaves decoded to the predicate the leader planned. A
-/// one-byte literal change under the leader's signed fragment digest, an
-/// incompatible protocol version, and a dial without a client certificate
-/// each leave the Scribe's fragment-execution counter where it was.
+/// one-byte literal change under the leader's signed fragment digest, the
+/// previous protocol version, and a dial without a client certificate each
+/// leave the Scribe's fragment-execution counter where it was.
 ///
 /// # Errors
 ///
@@ -573,10 +577,11 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
 
     // attrs.kind IN ('a', 'c') AND doc.n = 2 selects ids 1 and 3 alone.
     let columns = ["id", "attrs", "doc"];
+    let table_ref = TableRef::new(BifrostNamespace::Bifrost, table);
     let fragment = ScribeFragment::over(
         &cluster,
         &plane,
-        table,
+        &table_ref,
         &columns,
         Some("attrs['kind'] IN ('a', 'c') AND (doc ->> 'n')::bigint = 2"),
     )
@@ -588,34 +593,15 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
             .await?,
     );
 
-    let before = cluster.scribe_fragments(SCRIBE_POD)?;
-    let mut stream = client
-        .execute_fragment(fragment.request(tenant)?)
-        .await
-        .map_err(|status| format!("a correct leaf fragment was refused with {status}"))?
-        .into_inner();
-    // Each batch frame is one self-contained Arrow IPC stream.
-    let mut ids = Vec::new();
-    while let Some(frame) = stream.message().await? {
-        let Some(proto::worker_attempt_frame::Frame::ArrowIpcBatch(bytes)) = frame.frame else {
-            continue;
-        };
-        for batch in arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)? {
-            let batch = batch?;
-            let column = batch
-                .column_by_name("id")
-                .and_then(|column| column.as_any().downcast_ref::<arrow::array::Int64Array>())
-                .ok_or("the worker batch carries no Int64 id column")?;
-            ids.extend(column.values().iter().copied());
-        }
-    }
-    ids.sort_unstable();
-    if ids != [1, 3] {
-        return Err(format!("the worker filtered its live rows to {ids:?}, not [1, 3]").into());
-    }
-    if cluster.scribe_fragments(SCRIBE_POD)? != before + 1 {
-        return Err("the correct leaf fragment did not execute exactly once".into());
-    }
+    let request = fragment.request(tenant)?;
+    executes(
+        &cluster,
+        &mut client,
+        "a correct leaf fragment",
+        request,
+        &[1, 3],
+    )
+    .await?;
 
     // One byte of one literal: 'a' becomes 'b' after the leader signed. The
     // request's own fingerprint is recomputed, so only the signed fragment
@@ -623,7 +609,7 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
     let altered = ScribeFragment::over(
         &cluster,
         &plane,
-        table,
+        &table_ref,
         &columns,
         Some("attrs['kind'] IN ('b', 'c') AND (doc ->> 'n')::bigint = 2"),
     )
@@ -634,23 +620,13 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
     let refusals = [
         ("a fragment whose signed plan changed by one byte", tampered),
         (
-            "a fragment from an incompatible protocol version",
+            "a fragment from the previous protocol version",
             fragment.request_with(tenant, |claims| {
-                claims.protocol_version = claims.protocol_version.wrapping_add(1);
+                claims.protocol_version = PEER_PROTOCOL_VERSION - 1;
             })?,
         ),
     ];
-    for (description, request) in refusals {
-        let before = cluster.scribe_fragments(SCRIBE_POD)?;
-        match client.execute_fragment(request).await {
-            Err(status) if status.code() == tonic::Code::PermissionDenied => {}
-            Err(status) => return Err(format!("{description} failed with {status}").into()),
-            Ok(_) => return Err(format!("{description} opened a row stream").into()),
-        }
-        if cluster.scribe_fragments(SCRIBE_POD)? != before {
-            return Err(format!("{description} executed on the Scribe").into());
-        }
-    }
+    refuse_each(&cluster, &mut client, refusals).await?;
 
     // No client certificate: the peer plane must never read the body.
     let before = (
@@ -680,7 +656,555 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
     Ok(())
 }
 
+/// Sends each request to the Scribe and requires it to refuse it unexecuted.
+///
+/// # Errors
+///
+/// Returns a message naming the first request that is not refused as
+/// unauthorized, or that executes.
+async fn refuse_each(
+    cluster: &PeerCluster,
+    client: &mut OraclePeerServiceClient<tonic::transport::Channel>,
+    requests: impl IntoIterator<Item = (&str, proto::ExecuteFragmentRequest)>,
+) -> Result<(), PeerJourneyError> {
+    for (description, request) in requests {
+        let before = cluster.scribe_fragments(SCRIBE_POD)?;
+        match client.execute_fragment(request).await {
+            Err(status) if status.code() == tonic::Code::PermissionDenied => {}
+            Err(status) => return Err(format!("{description} failed with {status}").into()),
+            Ok(_) => return Err(format!("{description} opened a row stream").into()),
+        }
+        if cluster.scribe_fragments(SCRIBE_POD)? != before {
+            return Err(format!("{description} executed on the Scribe").into());
+        }
+    }
+    Ok(())
+}
+
+/// A Scribe judges a listing before it captures anything, resolves a table it
+/// has nothing cached of with one catalog statement there, and reads that
+/// capture's fragments without another, for no authority but the listing's.
+///
+/// # Panics
+///
+/// Panics when any claim in the journey fails, naming the claim.
+#[tokio::test]
+#[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
+async fn a_listing_settles_what_its_fragments_reuse() {
+    prove_a_listing_settles_what_its_fragments_reuse()
+        .await
+        .expect("listing and fragment journey");
+}
+
+/// Drives the listing journey against one live topology with two Scribes, one
+/// of which never writes.
+///
+/// Every request crosses the real peer listener, and every statement a Scribe
+/// issues inside a listing or a fragment is counted, whatever it reads.
+///
+/// # Errors
+///
+/// Returns the first claim that broke.
+async fn prove_a_listing_settles_what_its_fragments_reuse() -> Result<(), PeerJourneyError> {
+    let cluster = PeerCluster::start(&[
+        ServerTarget::BifrostQuery,
+        ServerTarget::BifrostQuery,
+        ServerTarget::BifrostIngest,
+        ServerTarget::BifrostIngest,
+    ])
+    .await?;
+    let plane = ReservationPlane::observe(&cluster).await?;
+    fragments_reuse_what_the_listing_resolved(&cluster, &plane).await?;
+    refused_listings_capture_nothing(&cluster).await?;
+    an_idle_scribe_keeps_the_uid_across_a_publication(&cluster).await?;
+    cluster.shutdown().await?;
+    Ok(())
+}
+
+/// A cold listing costs one statement and its fragments none, a warm one
+/// neither, and a capture whose cut was dropped before its first fragment
+/// costs that fragment one. Every fragment returns the live rows.
+///
+/// # Errors
+///
+/// Returns the first claim that broke.
+async fn fragments_reuse_what_the_listing_resolved(
+    cluster: &PeerCluster,
+    plane: &ReservationPlane,
+) -> Result<(), PeerJourneyError> {
+    let table = TableRef::new(BifrostNamespace::Bifrost, "peer_uncached_probe");
+    let tenant = cluster.tenant();
+    // Writes the live rows; its own listing is setup.
+    ScribeFragment::live(cluster, plane, &table.name).await?;
+    let catalog = catalog(cluster)?;
+    let mut client = OraclePeerServiceClient::new(
+        PeerDial::member(cluster.peer_ca(), cluster.peer_addr(SCRIBE_POD)?)
+            .connect()
+            .await?,
+    );
+    let build = || ScribeFragment::over(cluster, plane, &table, &["id"], None);
+
+    catalog.evict_current_definition(&table, tenant);
+    catalog.evict_cut(tenant, &table);
+    let (cold, listed) = ScribeCall::observe(cluster, LISTING, build()).await?;
+    listed.cost(1, "a cold listing")?;
+    let (warm, listed) = ScribeCall::observe(cluster, LISTING, build()).await?;
+    listed.cost(0, "a warm listing")?;
+    for (description, fragment) in [
+        ("a cold capture's first fragment", &cold),
+        ("a cold capture's repeated fragment", &cold),
+        ("a warm capture's fragment", &warm),
+    ] {
+        let request = fragment.request(tenant.as_uuid())?;
+        let run = executes(cluster, &mut client, description, request, &LIVE_IDS);
+        let ((), read) = ScribeCall::observe(cluster, FRAGMENT, run).await?;
+        read.cost(0, description)?;
+    }
+
+    // The UID alone is left: the listing needs no more, and the fragment's
+    // schema is the first use of a cut.
+    catalog.evict_current_definition(&table, tenant);
+    build().await?;
+    catalog.evict_cut(tenant, &table);
+    let (known, listed) = ScribeCall::observe(cluster, LISTING, build()).await?;
+    listed.cost(0, "a listing of a known UID")?;
+    for (description, statements) in [
+        ("the first fragment of a known UID", 1),
+        ("its repeated fragment", 0),
+    ] {
+        let request = known.request(tenant.as_uuid())?;
+        let run = executes(cluster, &mut client, description, request, &LIVE_IDS);
+        let ((), read) = ScribeCall::observe(cluster, FRAGMENT, run).await?;
+        read.cost(statements, description)?;
+    }
+
+    refused_fragments_stop_at_their_check(cluster, &mut client, &cold, &table).await
+}
+
+/// A fragment naming another authority than its capture's is refused before
+/// its plan is decoded or a provider resolved, and one naming a column the
+/// table lacks is refused by the resolver. Each is refused once, for no
+/// statement.
+///
+/// A plan that does not decode tells the order apart: under the capture's own
+/// authority it fails as a plan, and under another it is never looked at.
+///
+/// # Errors
+///
+/// Returns the first claim that broke.
+async fn refused_fragments_stop_at_their_check(
+    cluster: &PeerCluster,
+    client: &mut OraclePeerServiceClient<tonic::transport::Channel>,
+    valid: &ScribeFragment,
+    table: &TableRef,
+) -> Result<(), PeerJourneyError> {
+    let tenant = cluster.tenant().as_uuid();
+    let follower = cluster
+        .server(SCRIBE_POD)?
+        .state()
+        .bifrost_ingest()
+        .ok_or("the Scribe pod composes no Scribe")?
+        .fragment_follower();
+    // Another principal's boundary, itself complete, under a request that is
+    // otherwise the valid one.
+    let mut other = authority(cluster, table).await?;
+    other.revision = Some(2);
+    let substituted = ScribeFragment {
+        permission_digest: other.digest()?.as_str().to_owned(),
+        ..valid.clone()
+    };
+    let undecodable = |fragment: &ScribeFragment| {
+        let plan = b"not a plan".to_vec();
+        ScribeFragment {
+            fingerprint: physical_plan_fingerprint(&plan),
+            plan,
+            ..fragment.clone()
+        }
+    };
+    let mut absent = valid.clone();
+    absent.assignment.required_columns = vec!["absent".to_owned()];
+
+    let authority = "capture was taken under another authority";
+    for (description, fragment, reason, resolutions) in [
+        (
+            "an undecodable plan",
+            undecodable(valid),
+            "request fails its preflight",
+            0,
+        ),
+        (
+            "an undecodable plan under another authority",
+            undecodable(&substituted),
+            authority,
+            0,
+        ),
+        (
+            "a capture read under another authority",
+            substituted,
+            authority,
+            0,
+        ),
+        (
+            "a column the table lacks",
+            absent,
+            "assignment contradicts the registered table",
+            1,
+        ),
+    ] {
+        let before = follower.effect_counts();
+        let request = fragment.request(tenant)?;
+        let run = refuse_each(cluster, client, [(description, request)]);
+        let ((), refused) = ScribeCall::observe(cluster, FRAGMENT, run).await?;
+        refused.cost(0, description)?;
+        if refused.refusals != [reason] {
+            return Err(format!("{description} was refused as {:?}", refused.refusals).into());
+        }
+        let expected = (before.0 + resolutions, before.1, before.2, before.3);
+        if follower.effect_counts() != expected {
+            return Err(format!("{description} got past its check").into());
+        }
+    }
+
+    // The same counters move for the valid fragment.
+    let before = follower.effect_counts();
+    let request = valid.request(tenant)?;
+    executes(cluster, client, "the valid fragment", request, &LIVE_IDS).await?;
+    let after = follower.effect_counts();
+    if (after.0, after.1) != (before.0 + 1, before.1 + 1) {
+        return Err("a valid fragment was not resolved and decoded once".into());
+    }
+    Ok(())
+}
+
+/// A listing this Scribe can refuse on its own evidence costs no statement,
+/// one naming another UID costs the lookup alone, and an authorized listing of
+/// a table with nothing live costs that lookup, opens no document and retains
+/// nothing. Neither refusal reaches a capture.
+///
+/// # Errors
+///
+/// Returns the first claim that broke.
+async fn refused_listings_capture_nothing(cluster: &PeerCluster) -> Result<(), PeerJourneyError> {
+    let table = TableRef::new(BifrostNamespace::Bifrost, "peer_uncached_probe");
+    let idle = TableRef::new(BifrostNamespace::Bifrost, "peer_empty_probe");
+    cluster.register_table(SCRIBE_POD, &idle.name).await?;
+    let tenant = cluster.tenant();
+    let catalog = catalog(cluster)?;
+    let tail = cluster
+        .server(SCRIBE_POD)?
+        .state()
+        .bifrost_ingest()
+        .ok_or("the Scribe pod composes no Scribe")?
+        .tail_service();
+    let mut incomplete = authority(cluster, &table).await?;
+    incomplete.ceilings.clear();
+    let other = oracle_catalog(cluster)?.table_uid(&idle, tenant).await?;
+    let substituted = AuthorizationBoundary::for_test(tenant, &[(table.clone(), other)]);
+
+    for (description, boundary, statements) in [
+        ("a listing under an incomplete boundary", incomplete, 0),
+        ("a listing of another table of this name", substituted, 1),
+    ] {
+        catalog.evict_current_definition(&table, tenant);
+        catalog.evict_cut(tenant, &table);
+        let attempts = tail.capture_attempts_for_test();
+        let refused = async {
+            match list(cluster, SCRIBE_POD, &table, &boundary, uuid::Uuid::new_v4()).await? {
+                Err(TailReadError::Authorization { .. }) => Ok(()),
+                other => Err(format!("{description} ended with {other:?}").into()),
+            }
+        };
+        let ((), refused) = ScribeCall::observe(cluster, LISTING, refused).await?;
+        refused.cost(statements, description)?;
+        if tail.capture_attempts_for_test() != attempts {
+            return Err(format!("{description} captured live state").into());
+        }
+    }
+
+    let boundary = authority(cluster, &idle).await?;
+    catalog.evict_current_definition(&idle, tenant);
+    catalog.evict_cut(tenant, &idle);
+    reset_metadata_reads_for_test();
+    let listing =
+        async { Ok(list(cluster, SCRIBE_POD, &idle, &boundary, uuid::Uuid::new_v4()).await??) };
+    let (empty, listed) = ScribeCall::observe(cluster, LISTING, listing).await?;
+    listed.cost(1, "a cold listing of an idle table")?;
+    let documents = reset_metadata_reads_for_test();
+    if !empty.streams.is_empty() || empty.capture_id.is_some() || documents != 0 {
+        return Err(
+            format!("an idle table listed {empty:?} and read {documents} documents").into(),
+        );
+    }
+    Ok(())
+}
+
+/// A Scribe that never writes a table lists it for no statement after another
+/// Scribe publishes to it: the notification drops the cut and leaves the UID.
+///
+/// # Errors
+///
+/// Returns the first claim that broke.
+async fn an_idle_scribe_keeps_the_uid_across_a_publication(
+    cluster: &PeerCluster,
+) -> Result<(), PeerJourneyError> {
+    let table = TableRef::new(BifrostNamespace::Bifrost, "peer_published_probe");
+    cluster.register_table(SCRIBE_POD, &table.name).await?;
+    let tenant = cluster.tenant();
+    let boundary = authority(cluster, &table).await?;
+    let idle = cluster
+        .server(IDLE_POD)?
+        .state()
+        .bifrost_catalog()
+        .ok_or("the idle Scribe pod composes no catalog")?;
+    idle.evict_current_definition(&table, tenant);
+    idle.evict_cut(tenant, &table);
+    let listing = async || -> Result<_, PeerJourneyError> {
+        Ok(list(cluster, IDLE_POD, &table, &boundary, uuid::Uuid::new_v4()).await??)
+    };
+    let (_, first) = ScribeCall::observe(cluster, LISTING, listing()).await?;
+    first.cost(1, "an idle Scribe's first listing")?;
+
+    // The cut the idle node caches is served until the publication's own
+    // notification drops it, so a changed one proves that it arrived.
+    let tables = std::slice::from_ref(&table);
+    let before = idle.read_cut_cached(tenant, tables, None).await?;
+    cluster
+        .ingest_rows(SCRIBE_POD, &table.name, 0, 8, 2)
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while idle.read_cut_cached(tenant, tables, None).await?[0].publication_revisions
+            == before[0].publication_revisions
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok::<_, PeerJourneyError>(())
+    })
+    .await??;
+    idle.evict_cut(tenant, &table);
+    let (_, published) = ScribeCall::observe(cluster, LISTING, listing()).await?;
+    published.cost(0, "an idle Scribe's listing after a publication")
+}
+
+/// Span of one listing on the receiving Scribe.
+const LISTING: &str = "bifrost.scribe.listing";
+/// Span of one fragment on the receiving Scribe.
+const FRAGMENT: &str = "bifrost.scribe.fragment";
+/// Ids of the rows [`ScribeFragment::live`] leaves live.
+const LIVE_IDS: [i64; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+/// Second Scribe pod of a two-Scribe topology, which writes nothing.
+const IDLE_POD: usize = SCRIBE_POD + 1;
+
+/// What a Scribe recorded while it served one listing or fragment.
+struct ScribeCall {
+    /// Every SQL statement issued inside the call.
+    statements: Vec<String>,
+    /// Stated reason of every refusal inside the call.
+    refusals: Vec<String>,
+}
+
+impl ScribeCall {
+    /// Runs `call`, which makes exactly one request handled in a span named
+    /// `name`, and returns its value with what the Scribe recorded inside that
+    /// span and every span under it.
+    ///
+    /// A span keeps its first events only, and `DataFusion`'s fill the
+    /// request's own once the follower builds its session. A statement issued
+    /// while a schema resolves precedes that.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of `call`, or a message when the window holds no
+    /// such span or several.
+    async fn observe<T>(
+        cluster: &PeerCluster,
+        name: &str,
+        call: impl Future<Output = Result<T, PeerJourneyError>>,
+    ) -> Result<(T, Self), PeerJourneyError> {
+        let window = cluster.telemetry().checkpoint()?;
+        let value = call.await?;
+        let spans = cluster.telemetry().delta_since(&window)?.spans;
+        let mut requests = spans.iter().filter(|span| span.name == name);
+        let (Some(request), None) = (requests.next(), requests.next()) else {
+            return Err(format!("the window holds no single {name}").into());
+        };
+        let mut observed = Self {
+            statements: Vec::new(),
+            refusals: Vec::new(),
+        };
+        let mut open = vec![request];
+        while let Some(span) = open.pop() {
+            for event in &span.events {
+                if event
+                    .attributes
+                    .get("target")
+                    .is_some_and(|at| at == "sqlx::query")
+                {
+                    observed
+                        .statements
+                        .extend(event.attributes.get("summary").cloned());
+                }
+                observed
+                    .refusals
+                    .extend(event.attributes.get("reason").cloned());
+            }
+            open.extend(
+                spans
+                    .iter()
+                    .filter(|child| child.parent_span_id == span.span_id),
+            );
+        }
+        Ok((value, observed))
+    }
+
+    /// Requires the call to have issued exactly `statements` statements.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the call `description` and what it issued.
+    fn cost(&self, statements: usize, description: &str) -> Result<(), PeerJourneyError> {
+        if self.statements.len() == statements {
+            return Ok(());
+        }
+        Err(format!("{description} cost {:?}, not {statements}", self.statements).into())
+    }
+}
+
+/// Returns the catalog of the Scribe pod that writes.
+///
+/// # Errors
+///
+/// Returns a message when the pod is not running or composes no catalog.
+fn catalog(cluster: &PeerCluster) -> Result<&Arc<BifrostCatalog>, PeerJourneyError> {
+    let catalog = cluster.server(SCRIBE_POD)?.state().bifrost_catalog();
+    Ok(catalog.ok_or("the Scribe pod composes no catalog")?)
+}
+
+/// Returns an Oracle pod's catalog, which a leader's facts are read from so
+/// that no Scribe's cache is warmed.
+///
+/// # Errors
+///
+/// Returns a message when the pod is not running or composes no catalog.
+fn oracle_catalog(cluster: &PeerCluster) -> Result<&Arc<BifrostCatalog>, PeerJourneyError> {
+    let catalog = cluster.server(0)?.state().bifrost_catalog();
+    Ok(catalog.ok_or("the Oracle pod composes no catalog")?)
+}
+
+/// Returns the boundary of a user who may read every row of `table`.
+///
+/// # Errors
+///
+/// Returns the failure to resolve the table's UID.
+async fn authority(
+    cluster: &PeerCluster,
+    table: &TableRef,
+) -> Result<AuthorizationBoundary, PeerJourneyError> {
+    let tenant = cluster.tenant();
+    let table_uid = oracle_catalog(cluster)?.table_uid(table, tenant).await?;
+    let source = (table.clone(), table_uid);
+    Ok(AuthorizationBoundary::for_test(tenant, &[source]))
+}
+
+/// Names `table` of the cluster's tenant as a listing and an assignment do.
+fn wire_binding(cluster: &PeerCluster, table: &TableRef) -> TenantTableBinding {
+    let namespace = table.namespace.as_str();
+    TenantTableBinding {
+        tenant_id: cluster.tenant(),
+        namespace: namespace
+            .strip_prefix("bifrost.")
+            .unwrap_or(namespace)
+            .to_owned(),
+        table: table.name.clone(),
+    }
+}
+
+/// Lists `table` on the Scribe pod `index` for `query_id` as an Oracle does,
+/// over the real peer listener, and returns the Scribe's answer.
+///
+/// # Errors
+///
+/// Returns a message when the pod composes no Scribe or cannot be dialed.
+async fn list(
+    cluster: &PeerCluster,
+    index: usize,
+    table: &TableRef,
+    authorization: &AuthorizationBoundary,
+    query_id: uuid::Uuid,
+) -> Result<Result<TailCapture, TailReadError>, PeerJourneyError> {
+    let stream = cluster
+        .server(index)?
+        .state()
+        .bifrost_ingest()
+        .ok_or("the Scribe pod composes no Scribe")?
+        .tail_service()
+        .stream();
+    let request = TailListing {
+        node_id: NodeId::new(stream.node_id.as_uuid()),
+        fence: u64::try_from(stream.writer_epoch.as_i64())?,
+        binding: &wire_binding(cluster, table),
+        scope: &bifrost_oracle::scan_sizing::ScanScope::default(),
+        query_id,
+        authorization,
+        expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+    }
+    .to_wire()?;
+    let channel = PeerDial::member(cluster.peer_ca(), cluster.peer_addr(index)?)
+        .connect()
+        .await?;
+    Ok(
+        TonicTailReadTransport::new(ScribeTailServiceClient::new(channel))
+            .list_active_streams(request)
+            .await,
+    )
+}
+
+/// Sends `request` to the Scribe and requires it to execute once and return
+/// exactly the rows whose sorted `id` values are `expected`.
+///
+/// # Errors
+///
+/// Returns a message naming the request when it is refused, not executed, or
+/// returns other rows.
+async fn executes(
+    cluster: &PeerCluster,
+    client: &mut OraclePeerServiceClient<tonic::transport::Channel>,
+    description: &str,
+    request: proto::ExecuteFragmentRequest,
+    expected: &[i64],
+) -> Result<(), PeerJourneyError> {
+    let before = cluster.scribe_fragments(SCRIBE_POD)?;
+    let mut stream = client
+        .execute_fragment(request)
+        .await
+        .map_err(|status| format!("{description} was refused with {status}"))?
+        .into_inner();
+    // Each batch frame is one self-contained Arrow IPC stream.
+    let mut ids = Vec::new();
+    while let Some(frame) = stream.message().await? {
+        let Some(proto::worker_attempt_frame::Frame::ArrowIpcBatch(bytes)) = frame.frame else {
+            continue;
+        };
+        for batch in arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)? {
+            let batch = batch?;
+            let column = batch
+                .column_by_name("id")
+                .and_then(|column| column.as_any().downcast_ref::<arrow::array::Int64Array>())
+                .ok_or("the worker batch carries no Int64 id column")?;
+            ids.extend(column.values().iter().copied());
+        }
+    }
+    ids.sort_unstable();
+    if ids != expected {
+        return Err(format!("{description} returned ids {ids:?}, not {expected:?}").into());
+    }
+    if cluster.scribe_fragments(SCRIBE_POD)? != before + 1 {
+        return Err(format!("{description} did not execute").into());
+    }
+    Ok(())
+}
+
 /// One live Scribe fragment built exactly as an Oracle leader builds it.
+#[derive(Clone)]
 struct ScribeFragment {
     /// The fragment's single hot-provider assignment, owned by the real tenant.
     assignment: FollowerScanAssignment,
@@ -694,6 +1218,8 @@ struct ScribeFragment {
     target: OracleRoleFence,
     /// Query the Scribe retained the fragment's capture for.
     query_id: uuid::Uuid,
+    /// Digest of the boundary the capture was taken under.
+    permission_digest: String,
 }
 
 impl ScribeFragment {
@@ -711,11 +1237,13 @@ impl ScribeFragment {
     ) -> Result<Self, PeerJourneyError> {
         cluster.register_table(SCRIBE_POD, table).await?;
         cluster.ingest_live_rows(SCRIBE_POD, table, 0, 8, 2).await?;
-        Self::over(cluster, plane, table, &["id"], None).await
+        let table = TableRef::new(BifrostNamespace::Bifrost, table);
+        Self::over(cluster, plane, &table, &["id"], None).await
     }
 
-    /// Builds the fragment for the one live partition of an already written
-    /// `table`, reading `columns` under the SQL `predicate`, when one is given.
+    /// Lists an already written `table` on the Scribe over the peer listener
+    /// and builds the fragment for its one live partition, reading `columns`
+    /// under the SQL `predicate`, when one is given.
     ///
     /// `columns` is the signed projection closure, so it must name every
     /// predicate column; the encoded placeholder exposes exactly those
@@ -731,42 +1259,24 @@ impl ScribeFragment {
     async fn over(
         cluster: &PeerCluster,
         plane: &ReservationPlane,
-        table: &str,
+        table: &TableRef,
         columns: &[&str],
         predicate: Option<&str>,
     ) -> Result<Self, PeerJourneyError> {
-        let state = cluster.server(SCRIBE_POD)?.state();
-        let catalog = state
-            .bifrost_catalog()
-            .ok_or("the Scribe pod composes no catalog")?;
-        let scribe = state
-            .bifrost_ingest()
-            .ok_or("the Scribe pod composes no Scribe")?;
-        let tenant = cluster.tenant();
-        let table_ref = TableRef::new(BifrostNamespace::Bifrost, table);
-        let binding = TenantTableBinding {
-            tenant_id: tenant,
-            namespace: "bifrost".to_owned(),
-            table: table.to_owned(),
-        };
+        let authorization = authority(cluster, table).await?;
         let query_id = uuid::Uuid::new_v4();
-        let capture = scribe
-            .tail_service()
-            .capture_active_streams(
-                &binding,
-                &bifrost_oracle::scan_sizing::ScanScope::default(),
-                query_id,
-                std::time::SystemTime::now() + std::time::Duration::from_secs(60),
-            )
-            .await?;
-        let capture_id = capture.capture_id.unwrap_or_default();
+        let capture = list(cluster, SCRIBE_POD, table, &authorization, query_id).await??;
         let listed = capture
             .streams
             .into_iter()
             .next()
             .ok_or("the Scribe reports no live partition")?;
+        let capture_id = capture.capture_id.ok_or("nothing was captured")?;
         let (partition, stream) = (listed.time_partition, listed.stream);
-        let schema = catalog.assignment_schema(&table_ref, tenant).await?;
+        let binding = wire_binding(cluster, table);
+        let schema = oracle_catalog(cluster)?
+            .assignment_schema(table, cluster.tenant())
+            .await?;
         let schema_fingerprint = assignment_schema_fingerprint(&schema);
         let indices = columns
             .iter()
@@ -774,7 +1284,9 @@ impl ScribeFragment {
             .collect::<Result<Vec<_>, _>>()?;
         let projected = Arc::new(schema.project(&indices)?);
         let scan_id = format!(
-            "oracle:bifrost.{table}:scribe:{}:{}:live",
+            "oracle:{}.{}:scribe:{}:{}:live",
+            binding.namespace,
+            binding.table,
             stream.node_id.as_uuid(),
             stream.writer_epoch
         );
@@ -821,6 +1333,7 @@ impl ScribeFragment {
                 fencing_token: stream.writer_epoch,
             },
             query_id,
+            permission_digest: authorization.digest()?.as_str().to_owned(),
         })
     }
 
@@ -869,7 +1382,7 @@ impl ScribeFragment {
             fragment_digest: self.fingerprint.clone(),
             manifest_digest: self.fingerprint.clone(),
             projection_digest: self.fingerprint.clone(),
-            permission_digest: "journey-permissions".to_owned(),
+            permission_digest: self.permission_digest.clone(),
             assignment_authority_digest: assignment_authority_digest_for(&assignments)
                 .map_err(|error| format!("assignment-authority digest: {error:?}"))?,
         };

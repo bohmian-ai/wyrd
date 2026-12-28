@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use wyrd_runtime::Permission;
+use vala_sql::queries::olap_catalog::ExecutionGrant;
+use wyrd_runtime::{BifrostPermissionScope, BifrostTableScope, Permission};
 use wyrd_server_bifrost::config::ScribeRuntimeConfig;
 use wyrd_server_verification::authority::BackgroundAuthority;
 use wyrd_server_verification::drift::DriftEngine;
@@ -412,6 +413,33 @@ pub(crate) async fn bind_at(
         .grant_role_at(principal, role, &PermissionScope::Card(scope))
         .await
         .expect("the role binds");
+}
+
+/// Let `principal` query the published records `grant` names and no others,
+/// and return the role that does.
+///
+/// # Panics
+/// Panics when the role does not seed or bind.
+pub(crate) async fn bind_records(
+    server: &WyrdTestServer,
+    principal: &Bootstrap,
+    grant: ExecutionGrant,
+) -> String {
+    let role = format!("records_{grant:?}").to_lowercase();
+    server
+        .seed_role(&role, &[Permission::bifrost_query_read()])
+        .await
+        .expect("the role seeds");
+    let scope = PermissionScope::Bifrost(BifrostPermissionScope::Table(BifrostTableScope {
+        catalog: "bifrost".to_owned(),
+        schema: "verification".to_owned(),
+        table_uid: grant.table_uid(server.data_tenant_id()),
+    }));
+    server
+        .grant_role_at(principal, &role, &scope)
+        .await
+        .expect("the table grant binds");
+    role
 }
 
 /// Exchange a bootstrapped machine principal's API key for an access token

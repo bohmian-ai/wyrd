@@ -2826,7 +2826,10 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
     .map_err(|_| "the persisted physical template was never restored")??;
 
     // 1. First Scribe appends ever (local on node 0 + remote on node 1) are
-    //    both read on the warm path in the same TLS statement.
+    //    both read on the warm path in the same TLS statement, by a principal
+    //    who did not warm it and whose authority is of a later revision. Each
+    //    fragment presents that authority, so a listing taken under any other
+    //    would refuse it.
     let peer_footers_before = peer
         .state()
         .bifrost_ingest()
@@ -2836,9 +2839,10 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
     wyrd_server_bifrost::oracle::reset_local_tail_captures_for_test();
     crate::distributed::append_live_row(&caller, &fqn, 4, None).await?;
     crate::distributed::append_live_row(&peer_writer, &fqn, 5, None).await?;
+    let second_reader = client(node, "tls-local-selection-second").await?;
     expect_exact(
         "first small acknowledged row",
-        query_ids(&caller, &fqn, None).await?,
+        query_ids(&second_reader, &fqn, None).await?,
         &[1, 2, 3, 4, 5],
     )?;
     if wyrd_server_bifrost::oracle::reset_local_tail_captures_for_test() == 0 {

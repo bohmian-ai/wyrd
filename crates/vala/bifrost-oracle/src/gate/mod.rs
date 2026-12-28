@@ -43,8 +43,8 @@ pub use crate::otlp_contract::{IngestOutcome, LogsOutcome, MetricsOutcome};
 use crate::tables::identity::logical_data_identity;
 use crate::tables::{
     ApprovalsTable, CallsTable, DeliveriesTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, ObjectsTable, PullRequestReviewsTable,
-    ResultsTable, RumEventsTable, SeriesTable, TableError,
+    ExecutionHistoryTable, ExecutionInputsTable, ExecutionOutputsTable, ExecutionsTable,
+    ObjectsTable, PullRequestReviewsTable, ResultsTable, RumEventsTable, SeriesTable, TableError,
 };
 use wyrd_runtime::principal::CardAttribution;
 use wyrd_spec::auth::Attribution;
@@ -1324,13 +1324,20 @@ where
     decision
 }
 
-/// Whether `table` is one of the verification result, input, or event tables
-/// only the server's internal writer writes.
+/// Whether `table` is one of the verification tables only the server's internal
+/// writer writes: the execution lifecycle and its history, the result, input,
+/// output and event tables ordinary servers still serve from, and evidence,
+/// approvals and deliveries.
 ///
 /// The set is closed and owned by the table definitions themselves, so a
 /// renamed result table cannot silently fall out of the reservation.
 fn is_verification_result_table(table: &TableRef) -> bool {
     [
+        (ExecutionsTable::NAMESPACE, ExecutionsTable::NAME),
+        (
+            ExecutionHistoryTable::NAMESPACE,
+            ExecutionHistoryTable::NAME,
+        ),
         (ResultsTable::NAMESPACE, ResultsTable::NAME),
         (ExecutionInputsTable::NAMESPACE, ExecutionInputsTable::NAME),
         (

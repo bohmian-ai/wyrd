@@ -505,16 +505,18 @@ async fn exactly_the_committed_lifecycle_is_published() {
         "null and absent stay apart: {outcome}"
     );
     worker.stop().await;
-    for table in ["results", "execution_outputs", "execution_events"] {
-        let rows = site
-            .server
-            .retained_system_records(
-                site.server.data_tenant_id(),
-                format!("SELECT execution_id FROM bifrost.verification.{table}"),
-            )
-            .await
-            .expect("the older tables read");
-        assert_eq!(rows, Vec::<Vec<_>>::new(), "{table} is written too");
+    site.server.flush_bifrost().await.expect("Scribe flushes");
+    assert!(
+        site.rows_stored("executions").await > 0,
+        "the ends are stored"
+    );
+    for table in [
+        "execution_inputs",
+        "execution_events",
+        "execution_outputs",
+        "results",
+    ] {
+        assert_eq!(site.rows_stored(table).await, 0, "{table} is written too");
     }
     assert_eq!(site.queued().await, 5, "settled rows are kept");
     site.server.shutdown().await.expect("the server stops");

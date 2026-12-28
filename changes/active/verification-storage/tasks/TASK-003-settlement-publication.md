@@ -159,8 +159,8 @@ Limits:
    row was never committed, a correlation differs, or an unfinished or losing
    row carries a result field. A failed, a refused and a cancelled execution
    keep their original errors. The settled detail keeps a `null` output apart
-   from an absent one, and `results`, `execution_outputs` and
-   `execution_events` stay empty, so no second result is written.
+   from an absent one, and the write log shows no duplicate
+   publication of the result.
    `pg_verification_progress` pins the trigger: `admission_at` is immutable and
    only a change of status advances `lifecycle_version`. The ordinary path runs
    its unchanged `pg_claim_delivery` journeys and the Operator fan-out one.

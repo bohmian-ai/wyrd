@@ -1073,15 +1073,15 @@ impl QueryProfile {
     }
 
     /// Records the permissions the pinned cut's resolved tables were read
-    /// under, on a store that is `published` or not.
+    /// under, and what of the published executions as `access`.
     pub(crate) fn record_sources(
         &self,
         context: &super::AuthorizedQueryContext,
         resolved: &[(crate::catalog::TenantTableBinding, crate::catalog::TableUid)],
-        published: bool,
+        access: Option<super::verification::ExecutionAccess>,
     ) {
         if let Some(doc) = self.requested_doc.as_deref() {
-            doc.record_sources(context, resolved, published);
+            doc.record_sources(context, resolved, access);
         }
     }
 
@@ -1089,6 +1089,14 @@ impl QueryProfile {
     pub(crate) fn record_payload_read(&self) {
         if let Some(doc) = self.requested_doc.as_deref() {
             doc.record_payload_read();
+        }
+    }
+
+    /// Keeps the attempt's operators out of a requested profile when some rows
+    /// it reads are hidden from its reader, replacing what an earlier pin said.
+    pub(crate) fn withhold_operators(&self, withhold: bool) {
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.withhold_operators(withhold);
         }
     }
 

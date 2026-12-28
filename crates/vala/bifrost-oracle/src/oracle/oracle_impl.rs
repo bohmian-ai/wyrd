@@ -450,7 +450,7 @@ impl Oracle {
             uuid::Uuid::parse_str(context.request_id.as_str())
                 .map_err(|_| BifrostError::QueryExecutionFailed)?,
         );
-        let tables = self.pinned_tables(context, tables)?;
+        let (tables, access) = self.pinned_tables(context, tables)?;
         let snapshot = self.cluster.snapshot();
         let profile = profile::QueryProfile::for_attempt(
             profiled.then(|| context.request_id.clone()),
@@ -465,6 +465,7 @@ impl Oracle {
             .pin_cut(
                 context,
                 (statement, &tables),
+                access,
                 deadline,
                 &self.catalog,
                 profile,
@@ -647,7 +648,6 @@ impl Oracle {
     /// Returns [`BifrostError::QueryExecutionFailed`] when a digest input is
     /// outside the bounded audit digest contract.
     fn candidate_attempt_context(
-        _context: &AuthorizedQueryContext,
         attempt_id: QueryId,
         planned: &PlannedSqlCut,
     ) -> Result<analytical::AnalyticalAttemptContext, BifrostError> {
@@ -755,6 +755,7 @@ impl Oracle {
                 .pin_cut(
                     context,
                     (planned.statement, &tables),
+                    planned.access,
                     deadline,
                     &self.catalog,
                     Arc::clone(&planned.profile),
@@ -771,7 +772,7 @@ impl Oracle {
         query_telemetry.get_or_insert_with(|| OracleTelemetry::start_query(query_class));
         let attempt = (query_class == QueryClass::Analytical)
             .then(|| {
-                Self::candidate_attempt_context(context, participant_cut.attempt_id(), &planned)
+                Self::candidate_attempt_context(participant_cut.attempt_id(), &planned)
             })
             .transpose()?;
         Ok(ClassifiedAttempt {
@@ -1252,10 +1253,9 @@ impl Oracle {
     /// before the physical plan reads them. Returns every registered provider
     /// for that purpose.
     ///
-    /// When the cut pins the private verification tables for a reader other
-    /// than SYSTEM, they are not registered by name, and each public source
-    /// is registered as a [`verification::PublishedProvider`] over them. Its
-    /// own table is then read for nothing but its schema.
+    /// With `access`, each execution table the statement reads is registered as
+    /// a [`verification::PublishedProvider`] over the stored ones, and one it
+    /// does not read is not registered at all.
     ///
     /// # Errors
     ///
@@ -1265,10 +1265,10 @@ impl Oracle {
     async fn build_cut_providers(
         &self,
         context: &AuthorizedQueryContext,
-        cuts: &[PinnedSealedTable],
+        (cuts, access): (&[PinnedSealedTable], Option<verification::ExecutionAccess>),
         default_catalog: &str,
         default_schema: &str,
-    ) -> Result<(Vec<Arc<OracleTableProvider>>, session::QueryCatalogList), BifrostError> {
+    ) -> Result<(CutProviders, session::QueryCatalogList), BifrostError> {
         let mut providers = Vec::with_capacity(cuts.len());
         for cut in cuts {
             let hot_files = self.local_hot_sources(cut)?;
@@ -1292,25 +1292,26 @@ impl Oracle {
             .map_err(|error| map_datafusion_error(&error))?;
             providers.push((cut, Arc::new(provider)));
         }
-        let private = verification::PrivateTables::pinned(context, &providers);
-        let mut registered = Vec::with_capacity(cuts.len());
-        let mut entries: Vec<(String, String, String, Arc<dyn TableProvider>)> =
-            Vec::with_capacity(cuts.len());
+        let private = access.and_then(|access| {
+            verification::PrivateTables::pinned(context.data_tenant_id, access, &providers)
+        });
+        let mut stored = Vec::with_capacity(cuts.len());
+        let mut named = Vec::with_capacity(cuts.len());
+        let mut entries = Vec::with_capacity(cuts.len());
         for (cut, provider) in providers {
             let table = &cut.binding.table_ref;
-            let entry: Arc<dyn TableProvider> = match &private {
-                Some(_) if verification::is_private(table) => {
-                    registered.push(provider);
-                    continue;
-                }
-                Some(private) if let Some(source) = verification::PublishedSource::of(table) => {
-                    Arc::new(private.publish(source, provider.schema()))
-                }
-                _ => {
-                    registered.push(Arc::clone(&provider));
+            stored.push(Arc::clone(&provider));
+            let entry: Arc<dyn TableProvider> =
+                if access.is_some() && verification::is_private(table) {
+                    let Some(source) = private.as_ref().and_then(|tables| tables.publish(table))
+                    else {
+                        continue;
+                    };
+                    Arc::new(source)
+                } else {
                     provider
-                }
-            };
+                };
+            named.push((table.fqn(), Arc::clone(&entry)));
             let schema_name = cut
                 .binding
                 .logical_namespace
@@ -1326,7 +1327,7 @@ impl Oracle {
         }
         let catalogs =
             session::QueryCatalogList::from_tables(default_catalog, default_schema, entries);
-        Ok((registered, catalogs))
+        Ok((CutProviders { stored, named }, catalogs))
     }
 
     /// Resolves leader-local hot file locations for one pinned cut.
@@ -1486,6 +1487,7 @@ impl Oracle {
                     roster,
                     cuts,
                     LiveListingScopes::Cached(&cached.template.listing_scopes),
+                    &planned.authorization,
                     deadline,
                 )
                 .await?;
@@ -1570,7 +1572,7 @@ impl Oracle {
         Ok(Some(RetainedPhysicalPlan {
             config,
             root,
-            analyze: false,
+            answer: RootAnswer::Rows,
             live_listing_lost,
         }))
     }
@@ -1599,7 +1601,13 @@ impl Oracle {
         } else {
             let listing = planned.profile.scribe_listing.timer();
             let live = self
-                .discover_live_routes(roster, cuts, LiveListingScopes::Planned(scans), deadline)
+                .discover_live_routes(
+                    roster,
+                    cuts,
+                    LiveListingScopes::Planned(scans),
+                    &planned.authorization,
+                    deadline,
+                )
                 .await?;
             listing.done();
             live
@@ -1668,7 +1676,7 @@ impl Oracle {
         &self,
         context: &AuthorizedQueryContext,
         request: &BifrostQueryRequest,
-        cuts: &[PinnedSealedTable],
+        planned: &PlannedSqlCut,
         logical: &datafusion::logical_expr::LogicalPlan,
         scans: &sizing::OracleScans,
         (root, physical_key_parts, cap, target_partitions, sized_row_groups): (
@@ -1681,7 +1689,7 @@ impl Oracle {
     ) -> Arc<dyn ExecutionPlan> {
         if let Some(template) = prepare_cached_physical_plan(
             &root,
-            scans.snapshot_listing_scopes(cuts),
+            scans.snapshot_listing_scopes(&planned.cuts),
             target_partitions,
             sized_row_groups,
             plan_reaches_gateway_payload(logical),
@@ -1692,7 +1700,7 @@ impl Oracle {
             // so cached templates never retain mutable operator state or
             // per-query memory reservations.
             let key_parts = physical_key_parts
-                .unwrap_or_else(|| PhysicalPlanKeyParts::build(context, request, cuts));
+                .unwrap_or_else(|| PhysicalPlanKeyParts::build(context, request, planned));
             let phys_key = planner::PhysicalPlanCacheKey {
                 tenant_id: context.data_tenant_id,
                 sql: request.sql.clone(),
@@ -1720,15 +1728,15 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         planned: &PlannedSqlCut,
         cap: usize,
-    ) -> Result<(SessionContext, Vec<Arc<OracleTableProvider>>), BifrostError> {
+    ) -> Result<(SessionContext, CutProviders), BifrostError> {
         let config = self.build_session_config(cap);
         let default_catalog = config.options().catalog.default_catalog.clone();
         let default_schema = config.options().catalog.default_schema.clone();
         let providers = planned.profile.provider_setup.timer();
-        let (registered, catalogs) = self
+        let (cut_providers, catalogs) = self
             .build_cut_providers(
                 context,
-                planned.cuts.as_slice(),
+                (planned.cuts.as_slice(), planned.access),
                 &default_catalog,
                 &default_schema,
             )
@@ -1743,7 +1751,7 @@ impl Oracle {
             None => state,
         });
         providers.done();
-        Ok((planning, registered))
+        Ok((planning, cut_providers))
     }
 
     /// Runs logical planning under the query deadline, returning the logical
@@ -1759,7 +1767,7 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         request: &BifrostQueryRequest,
         planned: &PlannedSqlCut,
-        registered: &[Arc<OracleTableProvider>],
+        named: &[(String, Arc<dyn TableProvider>)],
         deadline: Instant,
     ) -> Result<(datafusion::logical_expr::LogicalPlan, bool), BifrostError> {
         let logical_planning = planned.profile.physical_planning.timer();
@@ -1775,7 +1783,8 @@ impl Oracle {
                     planner: &self.planner,
                     sql: &request.sql,
                     cuts: planned.cuts.as_slice(),
-                    registered,
+                    access: planned.access,
+                    named,
                     is_distributed: self.analytical.is_some(),
                 }),
             ),
@@ -1823,6 +1832,17 @@ impl Oracle {
         Ok(fused::fuse_vortex_plans(root))
     }
 
+    /// Builds the one physical root the pinned attempt executes, from a cached
+    /// template when one serves it, else by planning the statement.
+    ///
+    /// Returns `None` when a captured Scribe proved a pinned cut stale, so the
+    /// caller pins again. A root answers with what the request may be shown:
+    /// its rows, its operators, or for a restricted reader its row count.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stable planning, authorization, live-discovery or
+    /// [`BifrostError::QueryTimeout`] error.
     async fn build_physical_root(
         &self,
         context: &AuthorizedQueryContext,
@@ -1836,7 +1856,7 @@ impl Oracle {
         let explanation = Explanation::of(&planned.statement);
         let physical_key_parts = self
             .is_physical_template_eligible(roster, explanation, cuts)
-            .then(|| PhysicalPlanKeyParts::build(context, request, cuts));
+            .then(|| PhysicalPlanKeyParts::build(context, request, planned));
         let probed_live = if let Some(ref key_parts) = physical_key_parts {
             match self
                 .try_restore_cached_physical_root(
@@ -1855,14 +1875,14 @@ impl Oracle {
         } else {
             None
         };
-        let (planning, registered) = self.prepare_planning_session(context, planned, cap).await?;
+        let (planning, providers) = self.prepare_planning_session(context, planned, cap).await?;
         let (logical, logical_cacheable) = self
             .plan_logical_under_deadline(
                 &planning,
                 context,
                 request,
                 planned,
-                &registered,
+                &providers.named,
                 deadline,
             )
             .await?;
@@ -1873,7 +1893,7 @@ impl Oracle {
                 planned,
                 roster,
                 &scans,
-                &registered,
+                &providers.stored,
                 (probed_live, deadline),
             )
             .await?
@@ -1900,7 +1920,7 @@ impl Oracle {
             root = self.maybe_cache_physical_plan(
                 context,
                 request,
-                cuts,
+                planned,
                 &logical,
                 &scans,
                 (
@@ -1915,10 +1935,13 @@ impl Oracle {
         Ok(Some(RetainedPhysicalPlan {
             config: planning.copied_config(),
             root: match explanation {
-                Some(Explanation::Plan) => Explanation::plan_root(&logical, root.as_ref()),
+                Some(Explanation::Plan) => Explanation::plan_root(
+                    &logical,
+                    (!planned.restricted).then_some(root.as_ref()),
+                ),
                 _ => root,
             },
-            analyze: explanation == Some(Explanation::Analyze),
+            answer: RootAnswer::to(explanation, planned.restricted),
             live_listing_lost: live.listing_lost,
         }))
     }
@@ -1948,7 +1971,9 @@ impl Oracle {
     /// route carries the live bytes the query will scan.
     ///
     /// Discovery lists exactly the attempt's frozen Scribe roster; its routes
-    /// name exact Scribe incarnations and writer epochs and retain no rows. A
+    /// name exact Scribe incarnations and writer epochs and retain no rows.
+    /// Every listing carries `authorization`, the boundary this attempt was
+    /// planned under, which each Scribe validates before it captures. A
     /// stale-epoch answer means the roster itself is stale, so the attempt
     /// restarts once before any row: the roster is refrozen from a refreshed
     /// membership snapshot and every table is listed again against it, never
@@ -1972,6 +1997,7 @@ impl Oracle {
         roster: &mut OracleQueryAttemptRoster,
         cuts: &[PinnedSealedTable],
         scopes: LiveListingScopes<'_>,
+        authorization: &boundary::AuthorizationBoundary,
         deadline: Instant,
     ) -> Result<LiveDiscovery, BifrostError> {
         let (Some(discovery), Some(_)) = (
@@ -1981,14 +2007,14 @@ impl Oracle {
             return Ok(LiveDiscovery::default());
         };
         if let Some(discovered) = self
-            .list_live_routes(discovery, roster, (cuts, scopes), deadline, false)
+            .list_live_routes(discovery, roster, (cuts, scopes, authorization), deadline, false)
             .await?
         {
             return Ok(discovered);
         }
         tracing::info!("Oracle restarts live discovery once on a refrozen Scribe roster");
         *roster = self.refreeze_roster(roster).await?;
-        self.list_live_routes(discovery, roster, (cuts, scopes), deadline, true)
+        self.list_live_routes(discovery, roster, (cuts, scopes, authorization), deadline, true)
             .await?
             .ok_or(BifrostError::QueryExecutionFailed)
     }
@@ -2008,7 +2034,11 @@ impl Oracle {
         &self,
         discovery: &Arc<dyn TailStreamDiscovery>,
         roster: &OracleQueryAttemptRoster,
-        (cuts, scopes): (&[PinnedSealedTable], LiveListingScopes<'_>),
+        (cuts, scopes, authorization): (
+            &[PinnedSealedTable],
+            LiveListingScopes<'_>,
+            &boundary::AuthorizationBoundary,
+        ),
         deadline: Instant,
         stale_is_loss: bool,
     ) -> Result<Option<LiveDiscovery>, BifrostError> {
@@ -2040,6 +2070,7 @@ impl Oracle {
                     scope,
                     roster.scribes(),
                     roster.attempt_id().as_uuid(),
+                    authorization,
                     deadline,
                 )
                 .await
@@ -2173,17 +2204,10 @@ impl Oracle {
                 tenant_id: context.data_tenant_id,
                 sql: ctx.sql.to_owned(),
                 params: planner::CacheableQueryParam::from_slice(params),
-                tables: ctx
-                    .cuts
-                    .iter()
-                    .map(|cut| {
-                        (
-                            cut.table_uid,
-                            cut.iceberg_table.metadata().current_schema_id(),
-                        )
-                    })
-                    .collect(),
-                verification_scope: planner::VerificationRowScope::for_query(context, ctx.cuts),
+                tables: ctx.tables(),
+                verification_scope: planner::VerificationRowScope::for_query(
+                    context, ctx.cuts, ctx.access,
+                ),
                 service_population: planner::ServicePopulationScope::for_context(context),
                 row_limit,
                 is_distributed: ctx.is_distributed,
@@ -2191,34 +2215,18 @@ impl Oracle {
         if let (Some(ctx), Some(key)) = (&cache_ctx, &opt_key)
             && let Some(template) = ctx.planner.get_optimized_logical_plan(key)
             && let Some(rebound) =
-                rebind_logical_plan_sources(template.plan.clone(), ctx.registered)
+                rebind_logical_plan_sources(template.plan.clone(), ctx.named)
         {
             authorize_payload_columns(context, &rebound)?;
             return Ok((rebound, true));
         }
 
-        let plan = if let Some(LogicalPlanCacheContext {
-            planner,
-            sql,
-            cuts,
-            registered,
-            ..
-        }) = &cache_ctx
-        {
-            let key: planner::LogicalPlanCacheKey = (
-                (*sql).to_owned(),
-                cuts.iter()
-                    .map(|cut| {
-                        (
-                            cut.table_uid,
-                            cut.iceberg_table.metadata().current_schema_id(),
-                        )
-                    })
-                    .collect(),
-            );
-            if let Some(template) = planner.get_logical_plan(&key)
+        let plan = if let Some(ctx) = &cache_ctx {
+            let key: planner::LogicalPlanCacheKey =
+                (ctx.sql.to_owned(), ctx.tables(), ctx.access);
+            if let Some(template) = ctx.planner.get_logical_plan(&key)
                 && let Some(rebound) =
-                    rebind_logical_plan_sources(template.plan.clone(), registered)
+                    rebind_logical_plan_sources(template.plan.clone(), ctx.named)
             {
                 rebound
             } else {
@@ -2228,7 +2236,7 @@ impl Oracle {
                     .await
                     .map_err(|error| map_sql_planning_error(&error))?;
                 if let Some(template) = strip_logical_plan_sources(built.clone()) {
-                    planner.put_logical_plan(key, template);
+                    ctx.planner.put_logical_plan(key, template);
                 }
                 built
             }
@@ -2302,10 +2310,23 @@ struct LogicalPlanCacheContext<'a> {
     sql: &'a str,
     /// Pinned table cuts supplying `(TableUid, current_schema_id)` keys.
     cuts: &'a [PinnedSealedTable],
-    /// Current cut's `OracleTableProvider`s to rebind into `TableScan::source`.
-    registered: &'a [Arc<OracleTableProvider>],
+    /// What the statement may read of the published executions.
+    access: Option<verification::ExecutionAccess>,
+    /// The current cut's providers by table name, to rebind into
+    /// `TableScan::source`.
+    named: &'a [(String, Arc<dyn TableProvider>)],
     /// Whether distributed planner settings were active for this session.
     is_distributed: bool,
+}
+
+impl LogicalPlanCacheContext<'_> {
+    /// Each pinned table and the schema it is cut at, as the cache keys hold
+    /// them.
+    fn tables(&self) -> Vec<(TableUid, i32)> {
+        let schema = |cut: &PinnedSealedTable| cut.iceberg_table.metadata().current_schema_id();
+        let cuts = self.cuts.iter();
+        cuts.map(|cut| (cut.table_uid, schema(cut))).collect()
+    }
 }
 
 /// Returns whether `plan` (including subqueries) contains only immutable

@@ -25,8 +25,8 @@ isolated database and warehouse, then repeat against that installation.
 Verify the normal leased Wyrd and Vala migration sequence, one ledger
 entry for `verification_progress`, stable checksums and the final schema
 from 004. Start the server against the same installation. Confirm
-the two core destinations plus approvals and evidence and four independent
-logical grants. Reuse 004’s schema assertions and 006’s inventory checks.
+the two core destinations plus approvals and evidence and independent
+access to summary, input, progress and output. Reuse 004’s schema assertions and 006’s inventory checks.
 
 ## 2. Verify the combined flow · VE-01–25, 27–29
 

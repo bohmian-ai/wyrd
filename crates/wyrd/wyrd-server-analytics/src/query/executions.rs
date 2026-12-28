@@ -14,20 +14,62 @@
 /// consumer (`5`), or root (`parent_span_id IS NULL`) operations.
 pub const NAMED_OPERATIONS_PREDICATE: &str = "service_name IS NOT NULL AND service_name <> '' AND (kind IN (2, 5) OR parent_span_id IS NULL)";
 
-/// Registered Bifrost verification input table.
-pub const VERIFY_EXECUTION_INPUTS: &str = "bifrost.verification.execution_inputs";
+/// Input table of a store that publishes no lifecycles.
+const VERIFY_EXECUTION_INPUTS: &str = "bifrost.verification.execution_inputs";
 
-/// Registered Bifrost verification lifecycle and checkpoint event table.
-pub const VERIFY_EXECUTION_EVENTS: &str = "bifrost.verification.execution_events";
+/// Lifecycle and checkpoint event table of a store that publishes no
+/// lifecycles.
+const VERIFY_EXECUTION_EVENTS: &str = "bifrost.verification.execution_events";
 
-/// Registered Bifrost verification output table.
-pub const VERIFY_EXECUTION_OUTPUTS: &str = "bifrost.verification.execution_outputs";
+/// Output table of a store that publishes no lifecycles.
+const VERIFY_EXECUTION_OUTPUTS: &str = "bifrost.verification.execution_outputs";
 
-/// Registered Bifrost verification result table.
-pub const VERIFY_RESULTS: &str = "bifrost.verification.results";
+/// Result table of a store that publishes no lifecycles.
+const VERIFY_RESULTS: &str = "bifrost.verification.results";
+
+/// Published lifecycles: one row for each execution whose input was
+/// activated, whether or not it has ended.
+pub const VERIFY_EXECUTIONS: &str = "bifrost.verification.executions";
+
+/// Published history: one row for each input, progress record and output, told
+/// apart by `kind`.
+pub const VERIFY_EXECUTION_HISTORY: &str = "bifrost.verification.execution_history";
 
 /// Registered Bifrost GitHub pull-request review association table.
 pub const VERIFY_PR_REVIEWS: &str = "bifrost.github.pull_request_reviews";
+
+/// The relation holding the input of each execution, from the store's published
+/// history when it has `lifecycles`.
+#[must_use]
+pub fn execution_inputs(lifecycles: bool) -> String {
+    if lifecycles {
+        format!("(SELECT * FROM {VERIFY_EXECUTION_HISTORY} WHERE kind = 'input')")
+    } else {
+        VERIFY_EXECUTION_INPUTS.to_owned()
+    }
+}
+
+/// The relation holding the output of each result, from the store's published
+/// history when it has `lifecycles`, which holds a winner's alone.
+#[must_use]
+pub fn execution_outputs(lifecycles: bool) -> String {
+    if lifecycles {
+        format!("(SELECT * FROM {VERIFY_EXECUTION_HISTORY} WHERE kind = 'output')")
+    } else {
+        VERIFY_EXECUTION_OUTPUTS.to_owned()
+    }
+}
+
+/// The relation holding each result, from the store's published `lifecycles`
+/// when it has them. An execution that ended without a result is not in it.
+#[must_use]
+pub fn execution_results(lifecycles: bool) -> String {
+    if lifecycles {
+        format!("(SELECT * FROM {VERIFY_EXECUTIONS} WHERE result_id IS NOT NULL)")
+    } else {
+        VERIFY_RESULTS.to_owned()
+    }
+}
 
 /// Driving scope for the canonical selected-execution relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +115,16 @@ pub struct ExecutionSelection<'a> {
     mode: ExecutionSelectionMode<'a>,
     /// Whether to project optional pull-request review columns via a left join.
     include_reviews: bool,
+    /// Whether the store publishes each execution's lifecycle, which the
+    /// relation is then read from.
+    lifecycles: bool,
 }
+
+/// The pull-request review columns [`ExecutionSelection::with_reviews`] adds.
+const REVIEW_COLUMNS: &str = ", p.repository_policy_ref['name'] || '#' || CAST(p.pr_number AS VARCHAR) AS pull_request, \
+     p.generation AS review_set, p.head_sha AS head, \
+     p.repository_policy_ref['name'] || '@' || p.repository_policy_ref['version'] AS policy, \
+     p.pr_number, p.host AS review_host, p.repository_id AS review_repository_id";
 
 impl<'a> ExecutionSelection<'a> {
     /// Select executions whose inputs were recorded in `[from_param, to_param)`.
@@ -85,6 +136,7 @@ impl<'a> ExecutionSelection<'a> {
                 to_param,
             },
             include_reviews: false,
+            lifecycles: false,
         }
     }
 
@@ -97,6 +149,7 @@ impl<'a> ExecutionSelection<'a> {
                 to_param,
             },
             include_reviews: false,
+            lifecycles: false,
         }
     }
 
@@ -109,6 +162,7 @@ impl<'a> ExecutionSelection<'a> {
                 execution_id_params,
             },
             include_reviews: false,
+            lifecycles: false,
         }
     }
 
@@ -118,6 +172,7 @@ impl<'a> ExecutionSelection<'a> {
         Self {
             mode: ExecutionSelectionMode::BindingHistory { binding_id_param },
             include_reviews: false,
+            lifecycles: false,
         }
     }
 
@@ -130,13 +185,30 @@ impl<'a> ExecutionSelection<'a> {
         self
     }
 
+    /// Read the relation from the store's published lifecycles when it has
+    /// them.
+    ///
+    /// `executions` then takes one scan of [`VERIFY_EXECUTIONS`], whose
+    /// `admission_at` is the relation's `recorded_at`, and so does
+    /// `selected_results`, of those with a result alone.
+    #[must_use]
+    pub const fn over_lifecycles(mut self, lifecycles: bool) -> Self {
+        self.lifecycles = lifecycles;
+        self
+    }
+
     /// Emit the `WITH ...` CTE clause defining the selected relation.
     ///
     /// - For [`ExecutionSelectionMode::CompletedRange`], defines
     ///   `range_results`, `checkpoint`, and `selected_results`.
     /// - For all other modes, defines `checkpoint` and `executions`.
+    /// - [Over lifecycles](Self::over_lifecycles), defines only the last of
+    ///   either.
     #[must_use]
     pub fn cte_sql(&self) -> String {
+        if self.lifecycles {
+            return self.lifecycle_cte();
+        }
         match self.mode {
             ExecutionSelectionMode::CompletedRange {
                 from_param,
@@ -197,6 +269,77 @@ impl<'a> ExecutionSelection<'a> {
         }
     }
 
+    /// Build the clause over the published lifecycles, with the same columns
+    /// and rules as over the recorded tables.
+    fn lifecycle_cte(&self) -> String {
+        let scope = match self.mode {
+            ExecutionSelectionMode::CompletedRange {
+                from_param,
+                to_param,
+            } => {
+                return format!(
+                    "WITH selected_results AS (\
+                       SELECT execution_id, result_id, verdict, ended_at \
+                       FROM {VERIFY_EXECUTIONS} \
+                       WHERE result_id IS NOT NULL \
+                         AND ended_at >= {from_param}::timestamptz \
+                         AND ended_at < {to_param}::timestamptz\
+                     )"
+                );
+            }
+            ExecutionSelectionMode::RecordedRange {
+                from_param,
+                to_param,
+            } => format!(
+                "i.admission_at >= {from_param}::timestamptz AND i.admission_at < {to_param}::timestamptz"
+            ),
+            ExecutionSelectionMode::ExactExecutions {
+                execution_id_params,
+            } => format!("i.execution_id IN ({execution_id_params})"),
+            ExecutionSelectionMode::BindingHistory { binding_id_param } => {
+                format!("i.binding_id = {binding_id_param}")
+            }
+        };
+        let (review_cols, review_join) = self.reviews();
+        format!(
+            "WITH executions AS (\
+               SELECT i.execution_id, i.admission_at AS recorded_at, i.verifier_card_uid, \
+                 i.binding_id, i.group_id, i.origin, i.run_id, \
+                 i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, \
+                 i.workload_card_uid, \
+                 CASE WHEN i.subject_kind = 'Repository' THEN i.subject_name END AS repository, \
+                 i.service_name, i.service_version, i.deployment_environment, \
+                 i.result_id, i.verdict, i.started_at, i.ended_at, \
+                 CASE WHEN i.result_id IS NOT NULL THEN i.window_start END AS window_start, \
+                 CASE WHEN i.result_id IS NOT NULL THEN i.window_end END AS window_end, \
+                 CASE WHEN i.started_at IS NOT NULL AND i.ended_at IS NOT NULL \
+                   THEN CAST(EXTRACT(EPOCH FROM (i.ended_at - i.started_at)) * 1000.0 AS DOUBLE) \
+                 END AS duration_ms, \
+                 i.status AS status\
+                 {review_cols} \
+               FROM {VERIFY_EXECUTIONS} i\
+               {review_join} \
+               WHERE {scope}\
+             )"
+        )
+    }
+
+    /// The review columns and the join they come from, or nothing without
+    /// [`Self::with_reviews`].
+    fn reviews(&self) -> (&'static str, String) {
+        if !self.include_reviews {
+            return ("", String::new());
+        }
+        (
+            REVIEW_COLUMNS,
+            format!(
+                " LEFT JOIN {VERIFY_PR_REVIEWS} p \
+                    ON p.execution_id = i.execution_id \
+                   AND p.verifier_card_uid = i.verifier_card_uid"
+            ),
+        )
+    }
+
     /// Build the `WITH checkpoint AS (...), executions AS (...)` clause for
     /// input-driven selection modes.
     fn build_executions_cte(
@@ -205,21 +348,7 @@ impl<'a> ExecutionSelection<'a> {
         result_scope: &str,
         input_scope: &str,
     ) -> String {
-        let (review_cols, review_join) = if self.include_reviews {
-            (
-                ", p.repository_policy_ref['name'] || '#' || CAST(p.pr_number AS VARCHAR) AS pull_request, \
-                 p.generation AS review_set, p.head_sha AS head, \
-                 p.repository_policy_ref['name'] || '@' || p.repository_policy_ref['version'] AS policy, \
-                 p.pr_number, p.host AS review_host, p.repository_id AS review_repository_id",
-                format!(
-                    " LEFT JOIN {VERIFY_PR_REVIEWS} p \
-                        ON p.execution_id = i.execution_id \
-                       AND p.verifier_card_uid = i.verifier_card_uid"
-                ),
-            )
-        } else {
-            ("", String::new())
-        };
+        let (review_cols, review_join) = self.reviews();
         format!(
             "WITH checkpoint AS (\
                SELECT execution_id, \
@@ -299,5 +428,68 @@ mod tests {
             .cte_sql();
         assert!(reviewed.contains(VERIFY_PR_REVIEWS));
         assert!(reviewed.contains("AS pull_request"));
+    }
+
+    /// The columns the `executions` relation of `sql` names after its scan's
+    /// alias or an `AS`, in order.
+    ///
+    /// # Panics
+    /// Panics when `sql` defines no such relation.
+    fn columns(sql: &str) -> Vec<String> {
+        let (_, relation) = sql.split_once("executions AS (SELECT ").expect("the CTE");
+        let (listed, _) = relation.split_once(" FROM bifrost").expect("its scan");
+        let mut depth = 0_i32;
+        listed
+            .split(|character| {
+                depth += match character {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth == 0 && character == ','
+            })
+            .filter_map(|column| column.rsplit([' ', '.']).find(|name| !name.is_empty()))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every selection takes one scan of the published lifecycles, bounded by
+    /// admission alone, and offers the columns it offers over the recorded
+    /// tables, so no statement over the relation knows which it reads.
+    ///
+    /// # Panics
+    /// Panics when a selection reads another table, bounds completion, or
+    /// loses, adds or moves a column.
+    #[test]
+    fn a_published_lifecycle_answers_every_selection_in_one_scan() {
+        for (recorded, scope) in [
+            (
+                ExecutionSelection::recorded_range("$1", "$2"),
+                "WHERE i.admission_at >= $1::timestamptz AND i.admission_at < $2::timestamptz)",
+            ),
+            (
+                ExecutionSelection::recorded_range("$1", "$2").with_reviews(true),
+                "WHERE i.admission_at >= $1::timestamptz AND i.admission_at < $2::timestamptz)",
+            ),
+            (
+                ExecutionSelection::exact_executions("$1, $2"),
+                "WHERE i.execution_id IN ($1, $2))",
+            ),
+            (
+                ExecutionSelection::binding_history("$1"),
+                "WHERE i.binding_id = $1)",
+            ),
+        ] {
+            let sql = recorded.over_lifecycles(true).cte_sql();
+            assert!(sql.ends_with(scope), "{sql}");
+            assert_eq!(sql.matches("bifrost.verification.").count(), 1, "{sql}");
+            assert_eq!(columns(&sql), columns(&recorded.cte_sql()), "{sql}");
+        }
+        let completed = ExecutionSelection::completed_range("$1", "$2")
+            .over_lifecycles(true)
+            .cte_sql();
+        assert_eq!(completed.matches("bifrost.").count(), 1, "{completed}");
+        assert!(completed.contains(VERIFY_EXECUTIONS), "{completed}");
+        assert!(completed.contains("result_id IS NOT NULL"), "{completed}");
     }
 }

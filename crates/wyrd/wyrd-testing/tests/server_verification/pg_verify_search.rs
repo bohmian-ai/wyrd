@@ -46,6 +46,8 @@ use wyrd_spec::verification::search::{
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
+mod published;
+
 /// Bearer of a new user holding `roles`.
 ///
 /// # Panics
@@ -2236,8 +2238,8 @@ async fn verify_optional_plan_branches(
 
     let slot = SlotName::new("turns").expect("slot name");
     for offset in [0, 50, 500] {
-        let statement =
-            VerifySql::group_members(execution_id, &slot, offset, 50).expect("group statement");
+        let statement = VerifySql::group_members(execution_id, &slot, offset, 50, false)
+            .expect("group statement");
         assert_eq!(
             statement.params[2..],
             [

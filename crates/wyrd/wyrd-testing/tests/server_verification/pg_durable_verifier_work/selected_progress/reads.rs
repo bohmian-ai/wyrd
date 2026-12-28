@@ -123,8 +123,8 @@ impl Site {
     /// Panics when the source refuses or the plan is not text.
     async fn plan_input(&self, jwt: &str, key: &HistoryKey) -> String {
         let sql = format!(
-            "EXPLAIN ANALYZE SELECT inputs FROM bifrost.verification.execution_inputs \
-             WHERE execution_id = '{}' AND recorded_at = '{}'",
+            "EXPLAIN ANALYZE SELECT inputs FROM bifrost.verification.execution_history \
+             WHERE kind = 'input' AND execution_id = '{}' AND admission_at = '{}'",
             key.execution,
             key.admission_at
                 .to_rfc3339_opts(SecondsFormat::Micros, true),
@@ -146,7 +146,7 @@ impl Site {
 ///
 /// # Panics
 /// Panics when no scan reports it as a number.
-fn opened(plan: &str) -> usize {
+pub(crate) fn opened(plan: &str) -> usize {
     let counts = plan.split("files_opened=").skip(1).map(|rest| {
         let digits = rest.split(|next: char| !next.is_ascii_digit()).next();
         let count = digits.and_then(|digits| digits.parse::<usize>().ok());
@@ -255,7 +255,7 @@ async fn a_claim_reads_any_history_in_one_statement() {
             assert!(plan.contains(&format!("output_rows={rows},")), "{plan}");
         }
         assert_eq!(plan.matches("SortExec").count(), 1, "{plan}");
-        assert!(plan.contains("SortExec: expr=[sequence@1 DESC]"), "{plan}");
+        assert!(plan.contains("SortExec: expr=[sequence@2 DESC]"), "{plan}");
 
         for (role, permission) in [
             ("input_sql", Permission::bifrost_query_read()),

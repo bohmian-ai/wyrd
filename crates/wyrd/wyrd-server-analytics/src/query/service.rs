@@ -1,6 +1,6 @@
 //! Auth-bound adapters from Gate transports and typed plans into retained Oracle.
 
-use bifrost_oracle::oracle::OracleQueryStream;
+use bifrost_oracle::oracle::{AuthorizedQueryContext, OracleQueryStream};
 use wyrd_runtime::{Action, Permission, PermissionDenyReason, PermissionVerdict, Resource};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
@@ -245,8 +245,8 @@ pub async fn stream_scoped_query(
     } else {
         None
     };
-    let stream =
-        dispatch_admitted_query(&state, &caller, request, edge_timer, population, None).await?;
+    let context = caller.query_context(None)?.scoped_to(population);
+    let stream = dispatch_admitted_query(&state, &context, request, edge_timer).await?;
     revalidated_with_authority(stream_authority, stream).await
 }
 
@@ -275,19 +275,12 @@ pub async fn stream_query_http(
     } else {
         None
     };
-    let stream = dispatch_admitted_query(
-        &state,
-        &caller,
-        request,
-        edge_timer,
-        None,
-        fallback_trace_id,
-    )
-    .await?;
+    let context = caller.query_context(fallback_trace_id)?;
+    let stream = dispatch_admitted_query(&state, &context, request, edge_timer).await?;
     revalidated_http_with_authority(&state, stream_authority, stream).await
 }
 
-/// Dispatches an already-admitted query through Gate after `EdgeTimer` handoff.
+/// Dispatches an already-admitted query as `context` through Gate after `EdgeTimer` handoff.
 ///
 /// # Errors
 ///
@@ -295,19 +288,14 @@ pub async fn stream_query_http(
 /// pre-stream Oracle query error.
 async fn dispatch_admitted_query(
     state: &AnalyticsState,
-    caller: &Caller,
+    context: &AuthorizedQueryContext,
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
-    population: Option<wyrd_spec::analytics::ResolvedPopulation>,
-    fallback_trace_id: Option<String>,
 ) -> Result<OracleQueryStream, WyrdError> {
-    let context = caller
-        .query_context(fallback_trace_id)?
-        .scoped_to(population);
     if let Some(edge_timer) = edge_timer {
         edge_timer.hand_off();
     }
-    wyrd_server_bifrost::dispatch_authorized_query(&state.bifrost, &context, request).await
+    wyrd_server_bifrost::dispatch_authorized_query(&state.bifrost, context, request).await
 }
 
 /// Revalidates `stream_authority` after dispatch and wraps every yielded frame

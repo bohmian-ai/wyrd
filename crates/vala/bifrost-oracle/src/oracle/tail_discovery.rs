@@ -46,9 +46,12 @@ pub trait TailStreamDiscovery: Send + Sync {
     ///
     /// `scribes` is the query attempt's frozen roster; discovery never rereads
     /// membership, so every route names a participant of that one cut. Each
-    /// listing retains a capture bound to `query_id` that expires at
-    /// `deadline`. When any listing fails, the captures the others retained
-    /// are released before the error returns.
+    /// listed Scribe validates `authorization`, the boundary the query was
+    /// planned under, before it captures anything, and retains the capture
+    /// bound to `query_id` and that boundary's digest until `deadline`. When
+    /// any listing fails, the captures the others retained are released before
+    /// the error returns, and an authorization refusal is returned over any
+    /// availability or identity failure beside it.
     ///
     /// # Errors
     /// Returns the listing's [`TailReadError`] class:
@@ -65,6 +68,7 @@ pub trait TailStreamDiscovery: Send + Sync {
         scope: &crate::scan_sizing::ScanScope,
         scribes: &[OracleQueryParticipant],
         query_id: uuid::Uuid,
+        authorization: &boundary::AuthorizationBoundary,
         deadline: Instant,
     ) -> Result<DiscoveredTail, TailReadError>;
 

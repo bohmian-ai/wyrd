@@ -117,8 +117,9 @@ mise run dev:test -- <package> 'test(=module::tests::name)'
 mise run dev:journey -- <target> 'test(=module::name)'  # wyrd-testing, server and Postgres
 ```
 
-At handoff, lint the affected targets with their required features. Use the
-owning task when it covers them. For a binary or integration target without
+At handoff, lint all affected packages and targets in one Clippy command.
+Don't also run `dev:lint` or other Clippy variants. Use the owning task
+when it covers them. For a binary or integration target without
 a focused lint task, select it explicitly with `--bin` or `--test`, adding
 `--features` when needed. This example lints the verification journeys.
 

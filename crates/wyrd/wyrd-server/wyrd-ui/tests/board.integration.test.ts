@@ -25,6 +25,7 @@ import {
   serverGate,
   TenantApi,
   unique,
+  verifyFixture,
   waitVisible,
   type Bounds,
   type LogSeed,
@@ -2879,7 +2880,7 @@ test(
 test(
   'Verify budgets independent support and probe sensitivity',
   async () => {
-    const fixture = loadFixture();
+    const { fixture, verify } = verifyFixture();
     const api = await TenantApi.open(fixture);
     const tenant = api.tenant.key;
     const bounds = recentBounds();
@@ -2896,37 +2897,66 @@ test(
     await api.readable('/verification/search', { ...bounds, filters: { where_sql: where }, limit: 50 }, 5);
     const [admin, restricted] = await Promise.all([
       api.user('budget-admin'),
-      api.user('budget-restricted', [{ role: 'viewer', scope: promptScope(visible.subjectName) }]),
+      api.user('budget-restricted', [{ role: 'viewer', scope: promptScope(visible.subjectName) }, verify.summary]),
     ]);
     expect(await api.newestExecutions(seeded.subject)).toEqual(newest);
 
     await journey(fixture, async (j) => {
       const [search, summary, values] = ['/verification/search', '/verification/summary', '/verification/values'];
-      const holds = {
-        search: await holdRequest(j.page, requestTo('POST', search)),
-        summary: await holdRequest(j.page, requestTo('POST', summary)),
-        values: await holdRequest(j.page, requestTo('POST', values)),
+      const sessions = () => j.recorder.byCategory('session');
+      const reads = () => j.recorder.byCategory('product').map((each) => each.path);
+      const paths = (...names: string[]) => names.map((name) => api.path(name)).toSorted();
+      /** Open `path` in this document with the next read of each of `names` held, and return once all are waiting. */
+      const openHeld = async (path: string, ...names: string[]) => {
+        await j.recorder.waitForSettled();
+        j.recorder.reset();
+        const held = await Promise.all(names.map((name) => holdRequest(j.page, requestTo('POST', name))));
+        await j.follow(path);
+        await Promise.all(held.map(({ arrived }) => arrived));
+        return held.map(({ release }) => release);
       };
-      await j.signIn(
-        admin.username,
-        consolePath(tenant, '/verify', { ...bounds, subject: [seeded.subjectName], facets: ['status', 'verdict'] }),
+
+      // A cold document asks for the session once; nothing below asks again.
+      await j.signIn(admin.username, consolePath(tenant, '/settings/account'));
+      await j.recorder.waitForSettled();
+      j.recorder.reset();
+      await j.open(consolePath(tenant, '/settings/account'));
+      await waitVisible(j.page.getByRole('button', { name: /Signed in as/ }));
+      await j.recorder.waitForSettled();
+      expect(sessions()).toHaveLength(1);
+
+      // With every facet closed, the rows and the summary are all there is to read, together.
+      const earlier = new Date(Date.parse(bounds.from) - 60_000).toISOString();
+      const subject = [seeded.subjectName];
+      const closed = await openHeld(
+        consolePath(tenant, '/verify', { ...bounds, from: earlier, subject, facets: [] }),
+        search,
+        summary,
       );
+      for (const release of closed) release();
+      await expectVerifyIds(j, newest);
+      await j.recorder.waitForSettled();
+      expect(reads().toSorted()).toEqual(paths(search, summary));
+      expect(sessions()).toEqual([]);
+
+      const facetReads = j.bodies<{ fields: string[] }>(values);
+      const opened = consolePath(tenant, '/verify', { ...bounds, subject, facets: ['status', 'verdict'] });
       // All three reads are outstanding together, so none waits for another.
-      await Promise.all([holds.search.arrived, holds.summary.arrived, holds.values.arrived]);
+      const [releaseRows, ...releaseSupport] = await openHeld(opened, search, summary, values);
       expect(await verifyRows(j).count()).toBe(0);
-      holds.search.release();
+      releaseRows?.();
       await expectVerifyIds(j, newest);
       const supports = () => [...j.requests('POST', summary), ...j.requests('POST', values)];
       expect(supports().map((each) => each.endMs)).toEqual([null, null]);
       await waitVisible(j.page.getByText('Loading timeline…'));
-      holds.summary.release();
-      holds.values.release();
+      for (const release of releaseSupport) release();
       const timeline = plot(j, 'Verify executions timeline');
       await waitVisible(timeline);
-      await waitVisible(facet(j, 'verdict').getByRole('checkbox'));
+      for (const field of ['status', 'verdict']) await waitVisible(facet(j, field).getByRole('checkbox'));
       await j.recorder.waitForSettled();
-      const reads = j.recorder.all().filter((each) => each.path.includes('/verification/'));
-      expect(reads.map((each) => each.path).toSorted()).toEqual([search, summary, values].map((each) => api.path(each)).toSorted());
+      expect(reads().toSorted()).toEqual(paths(search, summary, values));
+      expect(facetReads.map(({ fields }) => fields.toSorted())).toEqual([['status', 'verdict']]);
+      expect(sessions()).toEqual([]);
       for (const support of supports()) {
         const rows = j.requests('POST', search)[0];
         if (!rows) throw new Error('the recorder missed the rows read');
@@ -2946,6 +2976,36 @@ test(
         { path: api.path(search), body: { ...bounds, limit: 1 } },
       );
       await expect.poll(() => j.requests('POST', search).length).toBe(2);
+
+      // Each move reads what it changes and nothing else; what was read before is not read again.
+      const costs = async (act: () => Promise<void>, shown: () => Promise<void>, ...names: string[]) => {
+        await j.recorder.waitForSettled();
+        j.recorder.reset();
+        await act();
+        await shown();
+        await j.recorder.waitForSettled();
+        expect(reads()).toEqual(paths(...names));
+        expect(sessions()).toEqual([]);
+      };
+      const toggle = (field: string) => facet(j, field).locator('> button').click();
+      const counted = (field: string) => waitVisible(facet(j, field).locator('label').first());
+      await costs(() => button(j, 'Older').click(), () => expectVerifyIds(j, seeded.newestFirst.slice(50)), search);
+      await costs(
+        () => j.page.getByRole('columnheader', { name: /^Time/ }).getByRole('button').click(),
+        () => expectVerifyIds(j, seeded.newestFirst.toReversed().slice(0, 50)),
+        search,
+      );
+      await costs(
+        () => pick(j, 'Group executions by', 'Group by Subject'),
+        () => waitVisible(j.page.getByText(`${seeded.subjectName} (50)`)),
+        search,
+      );
+      await costs(() => toggle('verifier_card_uid'), () => counted('verifier_card_uid'), values);
+      await costs(() => toggle('status'), () => expect.poll(() => facet(j, 'status').locator('label').count()).toBe(0));
+      await costs(() => toggle('status'), () => counted('status'));
+      await j.follow(opened);
+      await expectVerifyIds(j, newest);
+      await waitVisible(timeline);
 
       // Support for a brushed window that arrives after Reset cannot replace the original.
       const original = [j.param('from'), j.param('to')];
@@ -2991,6 +3051,129 @@ test(
       await expectVerifyIds(j, visibleIds);
       await waitVisible(j.page.getByText('3 executions', { exact: true }));
       await waitVisible(facet(j, 'verdict').getByText('3', { exact: true }));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/** The records of a CSV file whose every cell is quoted, the heading first. */
+function parseCsv(text: string): string[][] {
+  const records: string[][] = [[]];
+  let end = 0;
+  for (const cell of text.matchAll(/"((?:[^"]|"")*)"(,|\n|$)/g)) {
+    // Anything between two cells would be a cell that was not quoted.
+    if (cell.index !== end) throw new Error(`malformed CSV at ${end}: ${text.slice(end, end + 40)}`);
+    end += cell[0].length;
+    records.at(-1)?.push(String(cell[1]).replaceAll('""', '"'));
+    if (cell[2] === '\n') records.push([]);
+  }
+  if (end !== text.length) throw new Error(`malformed CSV at ${end}: ${text.slice(end, end + 40)}`);
+  return records;
+}
+
+test(
+  'Verify carries one authorized selection through Query to CSV',
+  async () => {
+    const { fixture, verify } = verifyFixture();
+    const api = await TenantApi.open(fixture);
+    const { running, ended, hidden } = verify;
+    const bounds = recentBounds();
+    // Running work shows no progress yet, so its published lifecycle is all either page can read.
+    const everyId = [...running, ...ended.map((each) => each.execution_id), hidden.running, hidden.ended];
+    const listed = everyId.map((id) => `'${id}'`).join(', ');
+    const recorded = await api.rows(
+      `SELECT DISTINCT execution_id FROM bifrost.verification.execution_history WHERE kind = 'progress' AND execution_id IN (${listed})`,
+    );
+    expect(recorded.map(([id]) => String(id)).toSorted()).toEqual(
+      [...ended.map((each) => each.execution_id), hidden.ended].toSorted(),
+    );
+    const published = await api.rows(
+      `SELECT execution_id FROM bifrost.verification.executions WHERE execution_id IN (${listed})`,
+    );
+    expect(published.map(([id]) => String(id)).toSorted()).toEqual(everyId.toSorted());
+
+    await journey(fixture, async (j) => {
+      const withheld = [hidden.running, hidden.ended, hidden.cardUid, hidden.service];
+      const holdsNothingWithheld = (text: string) => {
+        for (const secret of withheld) expect(text).not.toContain(secret);
+      };
+      // The storage's own selection stays private even to every column.
+      const holdsNothingPrivate = (text: string) => {
+        holdsNothingWithheld(text);
+        for (const name of ['input_digest', 'accepted_revision', 'accepted_digest']) expect(text).not.toContain(name);
+      };
+      const searched = j.page.waitForResponse((response) => requestTo('POST', '/verification/search')(response.request()));
+      await j.signIn(verify.reader, consolePath(api.tenant.key, '/verify', { ...bounds, status: ['running'] }));
+      const found = await (await searched).text();
+      holdsNothingPrivate(found);
+      const { executed_params: binds } = JSON.parse(found) as { executed_params: unknown[] };
+      expect(binds).toHaveLength(3);
+      await expectVerifyIds(j, running);
+      await waitVisible(j.page.getByText(`${running.length} executions`, { exact: true }));
+      holdsNothingWithheld(await j.page.content());
+
+      await j.page.getByRole('link', { name: 'Open in Query' }).click();
+      const sql = editor(j, 'SQL editor');
+      await expect.poll(() => sql.inputValue()).toContain('bifrost.verification.executions');
+      const opened = await sql.inputValue();
+
+      /** Run what the editor holds under Verify's own binds, and return the answer once the page shows its executions. */
+      const run = async (expected: readonly string[]) => {
+        const answered = j.page.waitForResponse((response) => requestTo('POST', '/analytics/execute')(response.request()));
+        await button(j, 'Run query').click();
+        const response = await answered;
+        const { target, selections } = response.request().postDataJSON() as {
+          target: { definition: { spec: { parameters: Array<{ name: string; default: unknown }> } } };
+          selections: { variables?: Record<string, unknown> };
+        };
+        const submitted = target.definition.spec.parameters.map((each) => ({ [each.name]: each.default }));
+        expect({ ...Object.assign({}, ...submitted), ...selections.variables }).toEqual(
+          Object.fromEntries(binds.map((bind, index) => [`p${index + 1}`, bind])),
+        );
+        const text = await response.text();
+        holdsNothingPrivate(text);
+        const { executed, outcome } = JSON.parse(text) as {
+          executed: { params: unknown[] };
+          outcome: { state: string; result: { columns: Array<{ name: string }>; rows: unknown[][] } };
+        };
+        expect(outcome.state, text).toBe('populated');
+        expect(executed.params).toEqual(binds);
+        const { rows } = outcome.result;
+        const columns = outcome.result.columns.map(({ name }) => name);
+        const of = (name: string) => rows.map((row) => row[columns.indexOf(name)]);
+        expect(of('execution_id')).toEqual(expected);
+        const shown = j.page.getByRole('region', { name: 'Result rows' }).locator('tbody tr');
+        await expect
+          .poll(() => shown.locator(`td:nth-child(${columns.indexOf('execution_id') + 2})`).allTextContents())
+          .toEqual(expected);
+        return { columns, rows, of };
+      };
+      const first = await run(running);
+      expect(new Set(first.of('status'))).toEqual(new Set(['running']));
+
+      // Edited to every column and the other statuses, under the binds it arrived with, it finds what ended.
+      const [from, to] = ['admission_at >= $1::timestamptz', 'admission_at < $2::timestamptz'];
+      for (const bind of [`i.${from}`, `i.${to}`, 'status IN ($3)']) expect(opened).toContain(bind);
+      await sql.fill(
+        `SELECT * FROM bifrost.verification.executions WHERE ${from} AND ${to} AND status NOT IN ($3) ` +
+          'ORDER BY admission_at DESC, execution_id DESC',
+      );
+      await waitVisible(j.page.getByText('Edited since last run'));
+      const rerun = await run(ended.map((each) => each.execution_id));
+      for (const field of ['status', 'verdict', 'result_id'] as const) {
+        expect(rerun.of(field), field).toEqual(ended.map((each) => each[field]));
+      }
+
+      const downloading = j.page.waitForEvent('download');
+      await button(j, 'Download CSV').click();
+      const file = await readFile(await (await downloading).path(), 'utf8');
+      holdsNothingPrivate(file);
+      const [heading, ...cells] = parseCsv(file);
+      expect(heading).toEqual(rerun.columns);
+      const written = (cell: unknown) =>
+        cell === null ? '' : typeof cell === 'object' ? JSON.stringify(cell) : String(cell);
+      expect(cells).toEqual(rerun.rows.map((row) => row.map(written)));
+      holdsNothingWithheld(await j.page.content());
     });
   },
   CASE_TIMEOUT,

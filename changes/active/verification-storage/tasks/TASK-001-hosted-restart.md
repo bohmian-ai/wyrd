@@ -33,30 +33,49 @@ Use focused checkpoints within each task.
 | [006](TASK-006-github-delivery.md) | 002, 004 | Resume missing GitHub deliveries |
 | [007](TASK-007-discovery.md) | 004 | Preserve discovery windows and query costs |
 | [007 remediation](TASK-007-remediation.md) | 004 and open 007 candidate | Repair live capture authority and land with 007 |
-| [008](TASK-008-activate-storage.md) | 005, 006, 007 and its remediation | Activate all paths together and verify integration |
+| [009](TASK-009-group-execution.md) | 005, 007 and remediation | Judge and inspect the pinned group on reclaim |
+| [010](TASK-010-review-signoff.md) | 006, 007 and remediation | Keep the admitting review and approval through restart |
+| [011](TASK-011-scoped-access.md) | 007 and remediation | Bind a logical grant and enforce it on peers |
+| [012](TASK-012-verify-query.md) | 011 | Preserve authorized Verify rows through Query and CSV |
+| [013](TASK-013-scheduled-delivery.md) | 002, 003, 004 | Deliver a scheduled result independently of publication |
+| [014](TASK-014-activate-storage.md) | 009–013 | Activate the proven consumers on ordinary fresh installs |
 
-Until 008, exercise the actual owners in isolated test composition only.
-Keep ordinary hosted service, installation, grants and registrations intact.
-No production toggle, second orchestrator, dual write or fallback. Coordinate
-overlapping queue and scheduler edits in 002/003/005, PR edits in 002/006,
-outbox edits in 003/004 and shared fixtures. These and shared Cargo or Postgres lifecycles
-are scheduling conflicts, not extra dependencies.
+### After 007
 
-Use the approved [spec](../spec.md) revision pinned by each task and
-follow [verification scope](../../../../TESTING.md#which-lane-do-i-run).
-Keep earlier evidence tied to the revision it tested.
-Record tested revision, command, observed result and limits in the numbered
-entries. Before 008 use the smallest owner tests and real-dependency checks
-that catch each failure. Only 001 needs the complete restart trigger here.
-Use `mise run dev:test -- <package> '<filter>'` for library cases and
-`mise run dev:journey -- server_verification '<filter>'` for exact server
-cases. It migrates ordinary stores first. Prove the intended isolated path
-ran. Follow [SQL rules](../../../../crates/wyrd/wyrd-sql/AGENTS.md) for SQL tests.
-Apply REQ-015 to each changed read at its owner with StatementCapture at
-1 and 50, a known lookup, expected rows, seeded EXPLAIN, pruning, waves
-and wait accounting. Keep applicable format, lint and boundary checks.
-Save broad suites, cross-surface journeys and browser traffic for 008.
-Reuse equivalent evidence once. No benchmarks or rebuild gate.
+[Revision 2](../spec.md) and the [remaining design](../design/notes.md#remaining-delivery-after-task-007)
+govern 009–014. They replace TASK-008, including references to 008 in
+earlier records. Its unmerged work is reference only. Start each PR on
+current main. Preserve existing serving behavior through 013. Use the
+real owners on the isolated installation, without a production toggle,
+compatibility path, second runner or dual writes. Confirm the selected
+queue and both Bifrost registrations on the actual server under test.
+
+Land and verify 009 first. Then 010, 011 and 013 can proceed independently.
+011 supplies the scoped reader to 012. Coordinate shared changes to the
+server builder, the 010/012 browser harness, and the 009/013 runtime and
+fixtures in merge order. These are scheduling conflicts. Serialize Cargo
+on a shared target and do not overlap shared database lifecycles. All five
+PRs must land before 014. Each owns its production logic, consumer and
+focused proof. Return an unproved behavior to its owner before activation.
+
+### Shared proof
+
+Apply [verification scope](../../../../TESTING.md#which-lane-do-i-run).
+Use exact cases with `mise run dev:test -- <package> '<filter>'` or
+`mise run dev:journey -- <target> '<filter>'` where applicable. The latter
+migrates ordinary stores first. An empty, skipped or wrong-store selection
+proves nothing. Keep existing ordinary cases working. For changed reads
+apply REQ-015 once at the owner with StatementCapture at 1 and 50, a known
+hit, expected rows, seeded EXPLAIN, pruning, waves and wait accounting.
+Keep applicable format, lint, generation and boundary checks.
+
+Use existing cases and selected CI before adding or running more. Name
+the uncovered failure or required gate before widening a run. Never sweep
+families by package or use `all()` for task evidence. After repairs repeat
+only invalidated checks. Record revision, command, observation and limits
+in the [acceptance entries](../../../implementation-execution.md#execution-record).
+Link shared results once. 014 confirms ordinary wiring and integrated
+acceptance on main retains required journeys. No benchmark or rebuild gate.
 
 ## Execution record
 

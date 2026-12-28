@@ -1761,15 +1761,18 @@ impl VerificationFixture {
         ))
     }
 
-    /// Every execution of this tenant, oldest first.
+    /// Every execution of this tenant in the queue its server serves, oldest
+    /// first.
     ///
     /// # Errors
     /// Returns [`VerificationFixtureError`] when the executions cannot be read.
     pub async fn executions(&self) -> Result<Vec<ExecutionId>, VerificationFixtureError> {
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT execution_id FROM wyrd.verifier_executions ORDER BY created_at, execution_id",
-        )
+        let ids: Vec<Uuid> = sqlx::query_scalar(if self.postgres.selects_progress() {
+            "SELECT execution_id FROM wyrd.verification_queue ORDER BY created_at, execution_id"
+        } else {
+            "SELECT execution_id FROM wyrd.verifier_executions ORDER BY created_at, execution_id"
+        })
         .fetch_all(&mut **conn.transaction())
         .await?;
         ids.into_iter()

@@ -593,34 +593,15 @@ async fn prove_leaf_predicates_round_trip_and_execute() -> Result<(), PeerJourne
             .await?,
     );
 
-    let before = cluster.scribe_fragments(SCRIBE_POD)?;
-    let mut stream = client
-        .execute_fragment(fragment.request(tenant)?)
-        .await
-        .map_err(|status| format!("a correct leaf fragment was refused with {status}"))?
-        .into_inner();
-    // Each batch frame is one self-contained Arrow IPC stream.
-    let mut ids = Vec::new();
-    while let Some(frame) = stream.message().await? {
-        let Some(proto::worker_attempt_frame::Frame::ArrowIpcBatch(bytes)) = frame.frame else {
-            continue;
-        };
-        for batch in arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)? {
-            let batch = batch?;
-            let column = batch
-                .column_by_name("id")
-                .and_then(|column| column.as_any().downcast_ref::<arrow::array::Int64Array>())
-                .ok_or("the worker batch carries no Int64 id column")?;
-            ids.extend(column.values().iter().copied());
-        }
-    }
-    ids.sort_unstable();
-    if ids != [1, 3] {
-        return Err(format!("the worker filtered its live rows to {ids:?}, not [1, 3]").into());
-    }
-    if cluster.scribe_fragments(SCRIBE_POD)? != before + 1 {
-        return Err("the correct leaf fragment did not execute exactly once".into());
-    }
+    let request = fragment.request(tenant)?;
+    executes(
+        &cluster,
+        &mut client,
+        "a correct leaf fragment",
+        request,
+        &[1, 3],
+    )
+    .await?;
 
     // One byte of one literal: 'a' becomes 'b' after the leader signed. The
     // request's own fingerprint is recomputed, so only the signed fragment
@@ -742,8 +723,7 @@ async fn prove_a_listing_settles_what_its_fragments_reuse() -> Result<(), PeerJo
 
 /// A cold listing costs one statement and its fragments none, a warm one
 /// neither, and a capture whose cut was dropped before its first fragment
-/// costs that fragment one. No fragment naming another authority reads the
-/// capture.
+/// costs that fragment one. Every fragment returns the live rows.
 ///
 /// # Errors
 ///
@@ -768,11 +748,15 @@ async fn fragments_reuse_what_the_listing_resolved(
     catalog.evict_cut(tenant, &table);
     let (cold, listed) = ScribeCall::observe(cluster, LISTING, build()).await?;
     listed.cost(1, "a cold listing")?;
-    let (_, warm) = ScribeCall::observe(cluster, LISTING, build()).await?;
-    warm.cost(0, "a warm listing")?;
-    for description in ["a first fragment", "a repeated fragment"] {
-        let request = cold.request(tenant.as_uuid())?;
-        let run = executes(cluster, &mut client, description, request);
+    let (warm, listed) = ScribeCall::observe(cluster, LISTING, build()).await?;
+    listed.cost(0, "a warm listing")?;
+    for (description, fragment) in [
+        ("a cold capture's first fragment", &cold),
+        ("a cold capture's repeated fragment", &cold),
+        ("a warm capture's fragment", &warm),
+    ] {
+        let request = fragment.request(tenant.as_uuid())?;
+        let run = executes(cluster, &mut client, description, request, &LIVE_IDS);
         let ((), read) = ScribeCall::observe(cluster, FRAGMENT, run).await?;
         read.cost(0, description)?;
     }
@@ -789,28 +773,105 @@ async fn fragments_reuse_what_the_listing_resolved(
         ("its repeated fragment", 0),
     ] {
         let request = known.request(tenant.as_uuid())?;
-        let run = executes(cluster, &mut client, description, request);
+        let run = executes(cluster, &mut client, description, request, &LIVE_IDS);
         let ((), read) = ScribeCall::observe(cluster, FRAGMENT, run).await?;
         read.cost(statements, description)?;
     }
 
+    refused_fragments_stop_at_their_check(cluster, &mut client, &cold, &table).await
+}
+
+/// A fragment naming another authority than its capture's is refused before
+/// its plan is decoded or a provider resolved, and one naming a column the
+/// table lacks is refused by the resolver. Each is refused once, for no
+/// statement.
+///
+/// A plan that does not decode tells the order apart: under the capture's own
+/// authority it fails as a plan, and under another it is never looked at.
+///
+/// # Errors
+///
+/// Returns the first claim that broke.
+async fn refused_fragments_stop_at_their_check(
+    cluster: &PeerCluster,
+    client: &mut OraclePeerServiceClient<tonic::transport::Channel>,
+    valid: &ScribeFragment,
+    table: &TableRef,
+) -> Result<(), PeerJourneyError> {
+    let tenant = cluster.tenant().as_uuid();
+    let follower = cluster
+        .server(SCRIBE_POD)?
+        .state()
+        .bifrost_ingest()
+        .ok_or("the Scribe pod composes no Scribe")?
+        .fragment_follower();
     // Another principal's boundary, itself complete, under a request that is
-    // otherwise the one just read.
-    let mut other = authority(cluster, &table).await?;
+    // otherwise the valid one.
+    let mut other = authority(cluster, table).await?;
     other.revision = Some(2);
-    let other = ScribeFragment {
+    let substituted = ScribeFragment {
         permission_digest: other.digest()?.as_str().to_owned(),
-        ..cold
+        ..valid.clone()
     };
-    let refused = [(
-        "a capture read under another authority",
-        other.request(tenant.as_uuid())?,
-    )];
-    let run = refuse_each(cluster, &mut client, refused);
-    let ((), refused) = ScribeCall::observe(cluster, FRAGMENT, run).await?;
-    refused.cost(0, "a capture read under another authority")?;
-    if refused.refusals != ["capture was taken under another authority"] {
-        return Err(format!("the fragment was refused as {:?}", refused.refusals).into());
+    let undecodable = |fragment: &ScribeFragment| {
+        let plan = b"not a plan".to_vec();
+        ScribeFragment {
+            fingerprint: physical_plan_fingerprint(&plan),
+            plan,
+            ..fragment.clone()
+        }
+    };
+    let mut absent = valid.clone();
+    absent.assignment.required_columns = vec!["absent".to_owned()];
+
+    let authority = "capture was taken under another authority";
+    for (description, fragment, reason, resolutions) in [
+        (
+            "an undecodable plan",
+            undecodable(valid),
+            "request fails its preflight",
+            0,
+        ),
+        (
+            "an undecodable plan under another authority",
+            undecodable(&substituted),
+            authority,
+            0,
+        ),
+        (
+            "a capture read under another authority",
+            substituted,
+            authority,
+            0,
+        ),
+        (
+            "a column the table lacks",
+            absent,
+            "assignment contradicts the registered table",
+            1,
+        ),
+    ] {
+        let before = follower.effect_counts();
+        let request = fragment.request(tenant)?;
+        let run = refuse_each(cluster, client, [(description, request)]);
+        let ((), refused) = ScribeCall::observe(cluster, FRAGMENT, run).await?;
+        refused.cost(0, description)?;
+        if refused.refusals != [reason] {
+            return Err(format!("{description} was refused as {:?}", refused.refusals).into());
+        }
+        let expected = (before.0 + resolutions, before.1, before.2, before.3);
+        if follower.effect_counts() != expected {
+            return Err(format!("{description} got past its check").into());
+        }
+    }
+
+    // The same counters move for the valid fragment.
+    let before = follower.effect_counts();
+    let request = valid.request(tenant)?;
+    executes(cluster, client, "the valid fragment", request, &LIVE_IDS).await?;
+    let after = follower.effect_counts();
+    if (after.0, after.1) != (before.0 + 1, before.1 + 1) {
+        return Err("a valid fragment was not resolved and decoded once".into());
     }
     Ok(())
 }
@@ -928,6 +989,8 @@ async fn an_idle_scribe_keeps_the_uid_across_a_publication(
 const LISTING: &str = "bifrost.scribe.listing";
 /// Span of one fragment on the receiving Scribe.
 const FRAGMENT: &str = "bifrost.scribe.fragment";
+/// Ids of the rows [`ScribeFragment::live`] leaves live.
+const LIVE_IDS: [i64; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 /// Second Scribe pod of a two-Scribe topology, which writes nothing.
 const IDLE_POD: usize = SCRIBE_POD + 1;
 
@@ -1095,16 +1158,19 @@ async fn list(
     )
 }
 
-/// Sends `request` to the Scribe and requires it to execute once and end.
+/// Sends `request` to the Scribe and requires it to execute once and return
+/// exactly the rows whose sorted `id` values are `expected`.
 ///
 /// # Errors
 ///
-/// Returns a message naming the request when it is refused or not executed.
+/// Returns a message naming the request when it is refused, not executed, or
+/// returns other rows.
 async fn executes(
     cluster: &PeerCluster,
     client: &mut OraclePeerServiceClient<tonic::transport::Channel>,
     description: &str,
     request: proto::ExecuteFragmentRequest,
+    expected: &[i64],
 ) -> Result<(), PeerJourneyError> {
     let before = cluster.scribe_fragments(SCRIBE_POD)?;
     let mut stream = client
@@ -1112,7 +1178,25 @@ async fn executes(
         .await
         .map_err(|status| format!("{description} was refused with {status}"))?
         .into_inner();
-    while stream.message().await?.is_some() {}
+    // Each batch frame is one self-contained Arrow IPC stream.
+    let mut ids = Vec::new();
+    while let Some(frame) = stream.message().await? {
+        let Some(proto::worker_attempt_frame::Frame::ArrowIpcBatch(bytes)) = frame.frame else {
+            continue;
+        };
+        for batch in arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)? {
+            let batch = batch?;
+            let column = batch
+                .column_by_name("id")
+                .and_then(|column| column.as_any().downcast_ref::<arrow::array::Int64Array>())
+                .ok_or("the worker batch carries no Int64 id column")?;
+            ids.extend(column.values().iter().copied());
+        }
+    }
+    ids.sort_unstable();
+    if ids != expected {
+        return Err(format!("{description} returned ids {ids:?}, not {expected:?}").into());
+    }
     if cluster.scribe_fragments(SCRIBE_POD)? != before + 1 {
         return Err(format!("{description} did not execute").into());
     }

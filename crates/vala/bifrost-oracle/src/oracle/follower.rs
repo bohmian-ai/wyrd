@@ -25,7 +25,7 @@ use wyrd_spec::vala::api::{
 
 use super::codec::{OraclePhysicalExtensionCodec, RemoteScanPayload, physical_plan_fingerprint};
 use crate::catalog::layout::TimePartition;
-use crate::catalog::{RegisteredTable, TableRef};
+use crate::catalog::{BifrostCatalogError, RegisteredTable, TableRef};
 use crate::contracts::ScribeError;
 use crate::scribe::memtable::ReadRequirements;
 use crate::scribe::tail_rpc::{FetchLiveTailRequest, FetchLiveTailService, LiveTailBatches};
@@ -56,11 +56,16 @@ pub enum PhysicalPlanFollowerError {
 ///
 /// The class is decided where the cause is known and carried unchanged to the
 /// role's dispatch mapping, which is the only place it becomes a wire
-/// outcome. A Scribe follower degrades only `SourceLoss` and fails `Fault`.
+/// outcome. A Scribe follower degrades only `SourceLoss`, audits `Refused`,
+/// and fails both it and `Fault`.
 #[derive(Debug, Error)]
 pub enum FollowerResolutionError {
-    /// Schema, projection, predicate, binding, integrity, or local execution
-    /// fault. Every untyped resolver message is this class.
+    /// The signed assignment names a schema, column, filter, or output that
+    /// this receiver's own registered table does not have.
+    #[error("{0}")]
+    Refused(String),
+    /// Catalog, storage, integrity, or local execution fault. Every untyped
+    /// resolver message is this class.
     #[error("{0}")]
     Fault(String),
     /// The assigned source no longer exists at the signed incarnation.
@@ -111,18 +116,20 @@ impl std::fmt::Debug for ResolvedFollowerSource {
 ///
 /// # Errors
 ///
-/// Returns a redacted message when a signed name is absent from the
-/// authenticated schema or names it ambiguously. None is repaired: silently deduplicating or
-/// reordering a signed assignment would read something other than what the
-/// leader signed.
+/// Returns a redacted [`FollowerResolutionError::Refused`] when a signed name
+/// is absent from the authenticated schema or names it ambiguously. None is
+/// repaired: silently deduplicating or reordering a signed assignment would
+/// read something other than what the leader signed.
 pub(super) fn signed_closure_schema(
     full_schema: &arrow::datatypes::Schema,
     assignment: &FollowerScanAssignment,
-) -> Result<SchemaRef, String> {
+) -> Result<SchemaRef, FollowerResolutionError> {
     super::exec::select_schema_by_name(full_schema, &assignment.required_columns)
         .map(|(schema, _)| schema)
         .map_err(|_| {
-            "assignment closure does not resolve against the authenticated schema".to_owned()
+            FollowerResolutionError::Refused(
+                "assignment closure does not resolve against the authenticated schema".to_owned(),
+            )
         })
 }
 
@@ -141,17 +148,21 @@ pub(super) fn signed_closure_schema(
 ///
 /// # Errors
 ///
-/// Returns a redacted message when an expression references a column outside
-/// the closure, the filter's type cannot be derived or is not Boolean, an
-/// output does not plan over the closure, or output names and expressions
-/// are not index-aligned.
+/// Returns a redacted [`FollowerResolutionError::Refused`] when an expression
+/// references a column outside the closure, the filter's type cannot be
+/// derived or is not Boolean, an output does not plan over the closure, or
+/// output names and expressions are not index-aligned.
 pub(super) fn signed_requirements(
     closure: &SchemaRef,
     payload: &RemoteScanPayload,
     context: &TaskContext,
-) -> Result<(Option<ReadRequirements>, SchemaRef), String> {
+) -> Result<(Option<ReadRequirements>, SchemaRef), FollowerResolutionError> {
     use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-    let refused = || "scan requirements do not plan over the signed closure".to_owned();
+    let refused = || {
+        FollowerResolutionError::Refused(
+            "scan requirements do not plan over the signed closure".to_owned(),
+        )
+    };
     let parse = |expr| {
         let expr = datafusion_proto::physical_plan::from_proto::parse_physical_expr(
             expr,
@@ -191,7 +202,7 @@ pub(super) fn signed_requirements(
                 .iter()
                 .zip(&outputs.names)
                 .map(|(expr, name)| Ok(ProjectionExpr::new(parse(expr)?, name.clone())))
-                .collect::<Result<Vec<_>, String>>()?,
+                .collect::<Result<Vec<_>, FollowerResolutionError>>()?,
         ),
         Some(_) => return Err(refused()),
     };
@@ -733,10 +744,14 @@ where
     /// local cohort. A retry begins again from the authenticated assignment.
     ///
     /// # Errors
-    /// Returns a redacted resolution error for role/binding/range conversion, a
-    /// schema fingerprint that differs from the assignment, a closure that does
-    /// not resolve against the authenticated schema, live-tail snapshot, or
-    /// leaf construction failure (see [`Self::live_leaf`]).
+    /// Returns a redacted [`FollowerResolutionError::Refused`] when the table
+    /// has another schema fingerprint than the assignment's, or its closure or
+    /// requirements do not resolve against the authenticated schema,
+    /// [`FollowerResolutionError::SourceLoss`] for another writer epoch, and
+    /// [`FollowerResolutionError::Fault`] for a role/binding/range conversion,
+    /// catalog (a table dropped or replaced since its capture included),
+    /// live-tail snapshot, or leaf construction failure (see
+    /// [`Self::live_leaf`]).
     async fn resolve(
         &self,
         target_role: ClusterRole,
@@ -771,9 +786,16 @@ where
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "Scribe fragment schema did not resolve");
-                FollowerResolutionError::Fault(
-                    "authenticated Scribe schema resolution failed".to_owned(),
-                )
+                let detail = "authenticated Scribe schema resolution failed".to_owned();
+                match *error {
+                    // The one cause the leader's claim decides. This Scribe
+                    // resolved the UID itself, so a table dropped or replaced
+                    // since is no violation.
+                    BifrostCatalogError::FingerprintMismatch(_) => {
+                        FollowerResolutionError::Refused(detail)
+                    }
+                    _ => FollowerResolutionError::Fault(detail),
+                }
             })?;
         let required_schema = signed_closure_schema(full_schema.as_ref(), assignment)?;
         let (requirements, output_schema) =
@@ -958,17 +980,17 @@ where
             let actual = super::assignment_schema_fingerprint(resolved.full_schema.as_ref());
             if actual != assignment.schema_fingerprint {
                 return Err(PhysicalPlanFollowerError::Resolution(
-                    FollowerResolutionError::Fault(
+                    FollowerResolutionError::Refused(
                         "resolved provider schema fingerprint differs from assignment".to_owned(),
                     ),
                 ));
             }
             let (_, expected) = signed_closure_schema(resolved.full_schema.as_ref(), &assignment)
                 .and_then(|closure| signed_requirements(&closure, payload, context))
-                .map_err(|detail| PhysicalPlanFollowerError::Resolution(detail.into()))?;
+                .map_err(PhysicalPlanFollowerError::Resolution)?;
             if resolved.plan.schema() != expected {
                 return Err(PhysicalPlanFollowerError::Resolution(
-                    FollowerResolutionError::Fault(
+                    FollowerResolutionError::Refused(
                         "resolved provider schema differs from the signed scan outputs".to_owned(),
                     ),
                 ));
@@ -1036,8 +1058,9 @@ where
     }
 
     /// Returns the directly observed resolver/decode/execution/output counts.
-    #[cfg(test)]
-    fn effect_counts(&self) -> (usize, usize, usize, usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn effect_counts(&self) -> (usize, usize, usize, usize) {
         (
             self.effects.resolver.load(Ordering::SeqCst),
             self.effects.decode.load(Ordering::SeqCst),

@@ -435,7 +435,13 @@ async fn scribe_resolution_failures_keep_their_class() {
     other_schema.schema_fingerprint = super::super::assignment_schema_fingerprint(&Schema::new(
         vec![Field::new("other", DataType::Utf8, false)],
     ));
-    for (refused, expected) in [(other_epoch, "source loss"), (other_schema, "fault")] {
+    let mut other_column = assignment.clone();
+    other_column.required_columns = vec!["other".to_owned()];
+    for (refused, expected) in [
+        (other_epoch, "source loss"),
+        (other_schema, "refused"),
+        (other_column, "refused"),
+    ] {
         let class = match resolver
             .resolve(
                 ClusterRole::Scribe,
@@ -448,6 +454,7 @@ async fn scribe_resolution_failures_keep_their_class() {
             .await
         {
             Err(FollowerResolutionError::SourceLoss(_)) => "source loss",
+            Err(FollowerResolutionError::Refused(_)) => "refused",
             Err(FollowerResolutionError::Fault(_)) => "fault",
             Ok(_) => "resolved",
         };
@@ -1492,18 +1499,18 @@ async fn learned_variant_requirements_reach_memory() {
     );
 
     for refused in refused_variant_requirement_payloads(&fingerprint, &closure, value_expr) {
+        let resolved = recording
+            .resolve(
+                ClusterRole::Scribe,
+                test_query_id(),
+                &assignment,
+                &table,
+                &refused,
+                &session,
+            )
+            .await;
         assert!(
-            recording
-                .resolve(
-                    ClusterRole::Scribe,
-                    test_query_id(),
-                    &assignment,
-                    &table,
-                    &refused,
-                    &session,
-                )
-                .await
-                .is_err(),
+            matches!(resolved, Err(FollowerResolutionError::Refused(_))),
             "requirements outside the closure refuse"
         );
     }

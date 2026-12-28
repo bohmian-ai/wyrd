@@ -25,6 +25,9 @@ enum SchemaReference {
     Unread,
 }
 
+/// The one outcome of a schema load, shared by everything that asks for it.
+type SchemaOutcome = Result<SchemaRef, Arc<BifrostCatalogError>>;
+
 /// One table whose registered UID matched the one a query pinned.
 ///
 /// Resolved once per query and table by [`BifrostCatalog::registered_table`]
@@ -44,9 +47,9 @@ pub struct RegisteredTable {
     /// Schema source known when the identity was resolved.
     reference: SchemaReference,
     /// Schema of `reference`, resolved on first use.
-    schema: OnceCell<SchemaRef>,
+    schema: OnceCell<SchemaOutcome>,
     /// Schema of the one forced fresh read a fingerprint mismatch allows.
-    refreshed: OnceCell<SchemaRef>,
+    refreshed: OnceCell<SchemaOutcome>,
 }
 
 impl std::fmt::Debug for RegisteredTable {
@@ -75,7 +78,7 @@ impl RegisteredTable {
             table_uid: TableUid::from_bytes([0; 16]),
             not_before: None,
             reference: SchemaReference::Unread,
-            schema: OnceCell::new_with(Some(schema)),
+            schema: OnceCell::new_with(Some(Ok(schema))),
             refreshed: OnceCell::new(),
         }
     }
@@ -95,7 +98,9 @@ impl RegisteredTable {
     /// fingerprint then allows one fresh cut read past every cache, since the
     /// query may have pinned an edit this node had not heard of; when that
     /// matches, the caches it disproves are evicted. Concurrent callers share
-    /// each load, and nothing is read again after it.
+    /// each load. Its outcome stands for the life of this table, a failure
+    /// included, so nothing is read again after it; only a load whose caller
+    /// was cancelled before it ended is begun anew.
     ///
     /// # Errors
     /// Returns [`BifrostCatalogError::TableNotFound`] when the table is now
@@ -103,35 +108,50 @@ impl RegisteredTable {
     /// [`BifrostCatalogError::FingerprintMismatch`] when the fresh schema also
     /// differs from `expected`, and a catalog error when the cut or its
     /// document cannot be read.
-    pub async fn schema(&self, expected: &str) -> Result<SchemaRef, BifrostCatalogError> {
+    pub async fn schema(&self, expected: &str) -> SchemaOutcome {
         let matches = |schema: &SchemaRef| {
             hex::encode(SchemaFingerprint::from_arrow_schema(schema).as_ref()) == expected
         };
-        let schema = self.schema.get_or_try_init(|| self.first_schema()).await?;
-        if matches(schema) {
-            return Ok(Arc::clone(schema));
+        let schema = self
+            .schema
+            .get_or_init(|| async { self.first_schema().await.map_err(Arc::new) })
+            .await
+            .clone()?;
+        if matches(&schema) {
+            return Ok(schema);
         }
         let refreshed = self
             .refreshed
-            .get_or_try_init(|| async {
-                let catalog = self.catalog()?;
-                let tables = std::slice::from_ref(&self.binding.table_ref);
-                let cuts = catalog.read_cut(self.binding.tenant, tables).await?;
-                let schema = self.cut_schema(catalog, cuts.first()).await?;
-                if matches(&schema) {
+            .get_or_init(|| async {
+                let schema = self.fresh_schema().await.map_err(Arc::new)?;
+                if matches(&schema)
+                    && let Some(catalog) = &self.catalog
+                {
                     let (tenant, table) = (self.binding.tenant, &self.binding.table_ref);
                     // The cut first, so that no resolution refills an identity
                     // from the cut being dropped.
                     catalog.evict_cut(tenant, table);
                     catalog.evict_current_definition(table, tenant);
                 }
-                Ok::<_, BifrostCatalogError>(schema)
+                Ok(schema)
             })
-            .await?;
-        if matches(refreshed) {
-            return Ok(Arc::clone(refreshed));
+            .await
+            .clone()?;
+        if matches(&refreshed) {
+            return Ok(refreshed);
         }
-        Err(self.fingerprint_mismatch())
+        Err(Arc::new(self.fingerprint_mismatch()))
+    }
+
+    /// Loads the schema of a cut read past every cache.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::schema`] other than a mismatch.
+    async fn fresh_schema(&self) -> Result<SchemaRef, BifrostCatalogError> {
+        let catalog = self.catalog()?;
+        let tables = std::slice::from_ref(&self.binding.table_ref);
+        let cuts = catalog.read_cut(self.binding.tenant, tables).await?;
+        self.cut_schema(catalog, cuts.first()).await
     }
 
     /// Loads the schema of [`Self::reference`].
@@ -336,7 +356,10 @@ mod tests {
     use super::super::production_pin_tests::{
         append_one_file, local_storage_owner, register_with_one_file,
     };
-    use super::super::{CUT_CHANNEL, reset_cut_reads_for_test, reset_metadata_reads_for_test};
+    use super::super::{
+        CUT_CHANNEL, inject_metadata_not_found_for_test, reset_cut_reads_for_test,
+        reset_metadata_reads_for_test,
+    };
     use super::*;
     use crate::namespaces::BifrostNamespace;
 
@@ -617,34 +640,53 @@ mod tests {
                 before.schema(&edited).await.expect("the edited schema");
                 assert_eq!(reads().0, statements);
             }
+            let mismatched = before.schema("another").await;
             assert!(matches!(
-                before.schema("another").await,
+                mismatched.as_ref().map_err(Arc::as_ref),
                 Err(BifrostCatalogError::FingerprintMismatch(_))
             ));
             assert_eq!(reads(), (0, 0));
 
             // A table replaced since it was resolved is refused before its
-            // document is opened, although the schema would match: on a first
-            // read and on the forced one alike.
-            for schema in [
-                OnceCell::new(),
-                OnceCell::new_with(Some(Arc::new(arrow::datatypes::Schema::empty()))),
+            // document is opened, although the schema would match, and a
+            // document that cannot be read fails: on a first read and on the
+            // forced one alike. The table keeps that failure, so neither
+            // concurrent nor later callers read again.
+            let first_read = OnceCell::new;
+            let forced_read =
+                || OnceCell::new_with(Some(Ok(Arc::new(arrow::datatypes::Schema::empty()))));
+            let another = TableUid::from_bytes([1; 16]);
+            for (schema, table_uid) in [
+                (first_read(), another),
+                (forced_read(), another),
+                (first_read(), node.pinned),
+                (forced_read(), node.pinned),
             ] {
-                let replaced = RegisteredTable {
+                node.forget();
+                let failing = RegisteredTable {
                     catalog: Some(Arc::clone(&node.idle)),
                     binding: node.binding.clone(),
-                    table_uid: TableUid::from_bytes([1; 16]),
+                    table_uid,
                     not_before: None,
                     reference: SchemaReference::Unread,
                     schema,
                     refreshed: OnceCell::new(),
                 };
-                assert!(matches!(
-                    replaced.schema(&edited).await,
-                    Err(BifrostCatalogError::TableNotFound(_))
-                ));
+                let replaced = table_uid == another;
+                // One missing document: a second read would succeed.
+                inject_metadata_not_found_for_test(usize::from(!replaced));
+                reads();
+                let (left, right) = tokio::join!(failing.schema(&edited), failing.schema(&edited));
+                let later = failing.schema(&edited).await;
+                for outcome in [left, right, later] {
+                    let error = outcome.expect_err("the schema does not load");
+                    match *error {
+                        BifrostCatalogError::TableNotFound(_) => assert!(replaced),
+                        BifrostCatalogError::Iceberg(_) => assert!(!replaced),
+                        ref other => panic!("the schema failed with {other:?}"),
+                    }
+                }
                 assert_eq!(reads(), (1, 0));
-                node.forget();
             }
         });
     }

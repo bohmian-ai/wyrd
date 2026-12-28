@@ -88,6 +88,35 @@ export type DeliveriesFixture = {
   readonly earlier: number;
 };
 
+/**
+ * A server whose queue selects progress, for the Verify journeys. One Service
+ * runs and has run executions a reader of it alone may query, beside those of a
+ * sibling that reader may not. Every list is newest first.
+ */
+export type VerifyFixture = {
+  readonly server: string;
+  readonly tenantKey: string;
+  readonly adminKey: string;
+  /** The assignment granting the published execution summary; it names no parent. */
+  readonly summary: { readonly role: string; readonly scope: unknown };
+  /** Signs in with the fixture password, and holds that grant over the one Service. */
+  readonly reader: string;
+  /** Still running, with nothing but their lifecycle published. */
+  readonly running: readonly string[];
+  readonly ended: ReadonlyArray<{
+    readonly execution_id: string;
+    readonly status: string;
+    readonly verdict: string | null;
+    readonly result_id: string | null;
+  }>;
+  readonly hidden: {
+    readonly service: string;
+    readonly cardUid: string;
+    readonly running: string;
+    readonly ended: string;
+  };
+};
+
 export type BoardFixture = {
   readonly origin: string;
   readonly server: string;
@@ -110,6 +139,10 @@ export type BoardFixture = {
   readonly selectedReviews?: ReviewsFixture;
   /** Seeded only when a delivery journey is selected. */
   readonly deliveries?: DeliveriesFixture;
+  /** Seeded only when a journey reading it is selected. */
+  readonly verify?: VerifyFixture;
+  /** Whether `server` publishes each execution's lifecycle. */
+  readonly publishesLifecycles?: boolean;
 };
 
 export function loadFixture(): BoardFixture {
@@ -127,6 +160,15 @@ export function runnerEvidence<K extends keyof RunnerEvidence>(fixture: BoardFix
   return evidence as RunnerEvidence[K];
 }
 
+/** `board` pointed at the server and first tenant of one of its own deployments. */
+function pointedAt(
+  board: BoardFixture,
+  { server, tenantKey: key, adminKey }: Pick<ReviewsFixture, 'server' | 'tenantKey' | 'adminKey'>,
+): BoardFixture {
+  const [first, ...rest] = board.tenants;
+  return { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] };
+}
+
 /** The reviewed pull request under `from`, and this fixture pointed at the server that holds it. */
 export function reviewsFixture(from: 'reviews' | 'selectedReviews' = 'reviews'): {
   readonly fixture: BoardFixture;
@@ -135,9 +177,7 @@ export function reviewsFixture(from: 'reviews' | 'selectedReviews' = 'reviews'):
   const board = loadFixture();
   const reviews = board[from];
   if (!reviews) throw new Error(`WYRD_UI_BOARD.${from} was not seeded by the launcher`);
-  const { server, tenantKey: key, adminKey } = reviews;
-  const [first, ...rest] = board.tenants;
-  return { reviews, fixture: { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] } };
+  return { reviews, fixture: pointedAt(board, reviews) };
 }
 
 /** The sent notifications, and this fixture pointed at the server that sent them. */
@@ -145,9 +185,15 @@ export function deliveriesFixture(): { readonly fixture: BoardFixture; readonly 
   const board = loadFixture();
   const { deliveries } = board;
   if (!deliveries) throw new Error('WYRD_UI_BOARD.deliveries was not seeded by the launcher');
-  const { server, tenantKey: key, adminKey } = deliveries;
-  const [first, ...rest] = board.tenants;
-  return { deliveries, fixture: { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] } };
+  return { deliveries, fixture: pointedAt(board, deliveries) };
+}
+
+/** The executions one reader may query, and this fixture pointed at the server that published them. */
+export function verifyFixture(): { readonly fixture: BoardFixture; readonly verify: VerifyFixture } {
+  const board = loadFixture();
+  const { verify } = board;
+  if (!verify) throw new Error('WYRD_UI_BOARD.verify was not seeded by the launcher');
+  return { verify, fixture: { ...pointedAt(board, verify), publishesLifecycles: true } };
 }
 
 /** A name no other journey on the shared server uses. */
@@ -355,9 +401,12 @@ export class TenantApi {
 
   /** The newest 50 executions of `subject`, as Bifrost recorded them. */
   async newestExecutions(subjectUid: string): Promise<string[]> {
+    const [table, admitted] = this.fixture.publishesLifecycles
+      ? ['executions', 'admission_at']
+      : ['execution_inputs', 'recorded_at'];
     const rows = await this.rows(
-      `SELECT execution_id FROM bifrost.verification.execution_inputs WHERE subject_card_uid = '${subjectUid}' ` +
-        'ORDER BY recorded_at DESC, execution_id DESC LIMIT 50',
+      `SELECT execution_id FROM bifrost.verification.${table} WHERE subject_card_uid = '${subjectUid}' ` +
+        `ORDER BY ${admitted} DESC, execution_id DESC LIMIT 50`,
     );
     return rows.map(([id]) => String(id));
   }

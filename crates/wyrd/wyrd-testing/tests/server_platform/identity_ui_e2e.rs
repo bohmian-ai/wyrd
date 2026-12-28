@@ -125,6 +125,12 @@ const REVIEW_LINKS_CASE: &str = "Reviews open from Verify and an execution at th
 /// Denies those same reviews to a reader outside their Repository.
 const REVIEW_DENIAL_CASE: &str = "Reviews deny a Repository outside the reader's scope";
 
+/// Counts what Verify's browser traffic costs on published lifecycles.
+const VERIFY_BUDGET_CASE: &str = "Verify budgets independent support and probe sensitivity";
+
+/// Follows one reader's published executions from Verify to a file.
+const VERIFY_QUERY_CASE: &str = "Verify carries one authorized selection through Query to CSV";
+
 /// Embedded SPA investigation workbench cases (`tests/board.integration.test.ts`).
 const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Execution snapshot preserves recorded member identity",
@@ -160,7 +166,8 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Metrics lifecycle same-user relogin",
     "Metrics lifecycle cross-tab logout and Back",
     "Investigation transport retries and cancellation",
-    "Verify budgets independent support and probe sensitivity",
+    VERIFY_BUDGET_CASE,
+    VERIFY_QUERY_CASE,
     "Getting started published files and return",
     "Getting started holds the approved study and works by keyboard",
     "Registry exact Card links and version bindings",
@@ -3182,6 +3189,19 @@ async fn board_ui_journey() {
         } else {
             None
         };
+        let verify = if [VERIFY_BUDGET_CASE, VERIFY_QUERY_CASE]
+            .iter()
+            .any(|case| selected_board.contains(case))
+        {
+            let verify = Box::pin(super::board_verify::BoardVerify::start(
+                BOARD_HUMAN_PASSWORD,
+            ))
+            .await;
+            board_fixture["verify"] = verify.fixture().clone();
+            Some(verify)
+        } else {
+            None
+        };
         let mut origins = vec![account_origin.as_str()];
         origins.extend(
             deliveries
@@ -3192,6 +3212,11 @@ async fn board_ui_journey() {
             reviews
                 .iter()
                 .map(super::board_reviews::BoardReviews::origin),
+        );
+        origins.extend(
+            verify
+                .as_ref()
+                .map(super::board_verify::BoardVerify::origin),
         );
 
         let exact = exact_case_filter(&selected_board);
@@ -3205,6 +3230,9 @@ async fn board_ui_journey() {
         .await;
         for reviews in reviews {
             reviews.shutdown().await;
+        }
+        if let Some(verify) = verify {
+            verify.shutdown().await;
         }
         if let Some(deliveries) = deliveries {
             if outcome.is_ok() && selected_board.contains(&DELIVERY_RETRY_CASE) {

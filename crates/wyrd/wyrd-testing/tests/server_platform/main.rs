@@ -3,6 +3,7 @@
 
 mod board_deliveries;
 mod board_reviews;
+mod board_verify;
 mod identity_e2e;
 mod identity_ui_e2e;
 mod pg_browser_sessions;

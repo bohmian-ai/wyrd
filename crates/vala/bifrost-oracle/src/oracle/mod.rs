@@ -1361,7 +1361,7 @@ pub struct PlannedSqlCut {
     /// This attempt's execution profile, shared with the returned stream.
     profile: Arc<profile::QueryProfile>,
     /// Everything that bounds what the statement may read, which live
-    /// fragments carry to their peers.
+    /// listings carry to the Scribes that validate it.
     authorization: Arc<boundary::AuthorizationBoundary>,
     /// Precomputed digest of `authorization`, reused across audit, live
     /// dispatch, and analytical attempt contexts.
@@ -1380,9 +1380,7 @@ struct CutAuditInput<'a> {
     request: &'a BifrostQueryRequest,
     /// Pinned tables being authorized.
     cuts: &'a [PinnedSealedTable],
-    /// The authorization `cuts` are read under.
-    authorization: &'a Arc<boundary::AuthorizationBoundary>,
-    /// Precomputed digest of `authorization`.
+    /// Precomputed digest of the authorization `cuts` are read under.
     permission_digest: &'a QueryAuditDigest,
     /// Server-derived query class.
     query_class: QueryClass,

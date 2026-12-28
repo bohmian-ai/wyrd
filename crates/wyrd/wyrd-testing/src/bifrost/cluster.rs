@@ -2199,6 +2199,8 @@ impl WyrdTestCluster {
         table: &str,
         time_partition: &wyrd_spec::vala::api::TimePartitionWire,
     ) -> Result<(), ClusterError> {
+        use bifrost_oracle::scribe::tail_rpc::fixtures;
+
         let canonical = table.strip_prefix("bifrost.").unwrap_or(table);
         let (namespace, table_name) = canonical.split_once('.').ok_or_else(|| {
             ClusterError::Resource("tail observation table must be namespace-qualified".to_owned())
@@ -2219,11 +2221,14 @@ impl WyrdTestCluster {
                 .map(|runtime| runtime.tail_service())
                 .ok_or_else(|| ClusterError::Resource("Scribe tail service missing".to_owned()))?;
             let query_id = uuid::Uuid::new_v4();
+            let table = bifrost_oracle::scribe::tail_rpc::binding_from_wire(&binding)
+                .map_err(|error| ClusterError::Resource(error.to_string()))?;
             let capture = source
                 .capture_active_streams(
-                    &binding,
+                    fixtures::registered(table),
                     &ScanScope::default(),
                     query_id,
+                    fixtures::permission_digest(),
                     std::time::SystemTime::now() + Duration::from_secs(5),
                 )
                 .await

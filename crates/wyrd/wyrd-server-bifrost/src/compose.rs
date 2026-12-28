@@ -677,6 +677,7 @@ async fn compose_bifrost_inner(
                 registered_role: parts.scribe_role,
                 fragment_verifier: fragment_authority,
                 fragment_security_audit,
+                max_query_deadline: bifrost_config.oracle.max_query_deadline(),
                 process_drain: shutdown.clone(),
                 activated: peer_tls.is_none(),
             })))
@@ -1034,7 +1035,7 @@ impl OracleRoleBuilder<'_> {
         ));
         let tail_discovery = Arc::new(RegistryTailStreamDiscovery::new(
             tail_tls,
-            local_scribe.as_ref().map(|scribe| scribe.tail_service()),
+            local_scribe.as_ref().map(|scribe| scribe.tail_admission()),
         ));
         let stage_authority: Arc<dyn bifrost_oracle::oracle::peer::OracleStageAuthority> =
             authority.clone();

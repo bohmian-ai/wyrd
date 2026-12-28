@@ -44,9 +44,12 @@ use crate::cluster::{BifrostPeerTls, ClusterRegistry, ClusterSnapshot, ROLE_LIVE
 /// carried over the mTLS peer channel; receivers validate every context field
 /// against their own trusted state.
 ///
-/// Protocol v6 carries the authorization boundary the permission digest stands
-/// for, which the receiver checks before it reads. A v5 peer is refused, never
-/// downgraded.
+/// Protocol v6 authorizes live reads at the listing. A listing carries a typed
+/// context and the authorization boundary its query runs under; the Scribe
+/// validates both before it captures anything and computes the permission
+/// digest itself. A fragment carries only that digest, which must equal the
+/// one retained with the capture it reads. A v5 peer, or a listing without a
+/// context, is refused, never downgraded.
 pub const PEER_PROTOCOL_VERSION: u32 = 6;
 /// Stable peer rejection hint.
 const RESERVATION_RETRY_MS: u32 = 1_000;
@@ -870,9 +873,6 @@ fn peer_ticket_claims(
         manifest_digest: fragment.plan_fingerprint.clone(),
         projection_digest: fragment.plan_fingerprint.clone(),
         permission_digest: context.permission_digest.clone(),
-        authorization: Some(super::boundary::AuthorizationBoundary::clone(
-            &context.authorization,
-        )),
         assignment_authority_digest: super::peer::assignment_authority_digest_for(
             &fragment.assignments,
         )
@@ -1736,9 +1736,8 @@ pub struct DispatchContext {
     pub tenant_id: uuid::Uuid,
     /// Admission class, carried into open-failure diagnostics.
     pub query_class: QueryClass,
-    /// Everything that bounds what the query may read.
-    pub authorization: std::sync::Arc<super::boundary::AuthorizationBoundary>,
-    /// Digest of `authorization`.
+    /// Digest of the authorization boundary the query runs under, which every
+    /// capture its fragments read was taken under.
     pub permission_digest: String,
     /// Admission-owned cancellation propagated to every stream open.
     pub cancellation: CancellationToken,

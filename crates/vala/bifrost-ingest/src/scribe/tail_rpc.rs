@@ -11,11 +11,12 @@ use std::sync::Arc;
 #[cfg(feature = "test-support")]
 use datafusion::physical_plan::SendableRecordBatchStream;
 use wyrd_spec::vala::api as tail;
+use wyrd_spec::vala::api::QueryAuditDigest;
 use wyrd_tonic::tonic::{Code, transport::Channel};
 use wyrd_tonic::wyrd::v1::scribe_tail_service_client::ScribeTailServiceClient;
 
-use crate::catalog::TenantTableBinding;
 use crate::catalog::layout::TimePartition;
+use crate::catalog::{RegisteredTable, TenantTableBinding};
 use crate::contracts::ScribeError;
 use crate::scan_sizing::ScanScope;
 use crate::scribe::hot_source::StagedSourceLease;
@@ -51,8 +52,8 @@ pub struct TonicTailReadTransport {
 }
 
 impl TonicTailReadTransport {
-    /// Captures one table's live sources for `query_id` through the private
-    /// Scribe RPC and lists the captured partitions.
+    /// Sends one listing `request`, already bound to the Scribe it addresses,
+    /// and returns the partitions that Scribe captured for its query.
     ///
     /// # Errors
     /// Returns the [`TailReadError`] class of the server status (see
@@ -61,26 +62,11 @@ impl TonicTailReadTransport {
     /// identity or capture id.
     pub async fn list_active_streams(
         &self,
-        binding: tail::TenantTableBinding,
-        scope: &ScanScope,
-        query_id: uuid::Uuid,
-        expires_at: std::time::SystemTime,
+        request: wyrd_tonic::wyrd::v1::ListActiveStreamsRequest,
     ) -> Result<TailCapture, TailReadError> {
         let mut client = self.client.clone();
-        let (columns, filters) = scope.to_wire();
-        let expires_at_unix_ms = expires_at
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-            .ok_or(TailReadError::DeadlineElapsed)?;
         let response = client
-            .list_active_streams(wyrd_tonic::wyrd::v1::ListActiveStreamsRequest {
-                binding: Some(binding.into()),
-                columns,
-                filters,
-                query_id: query_id.as_bytes().to_vec(),
-                expires_at_unix_ms,
-            })
+            .list_active_streams(request)
             .await
             .map_err(|status| tonic_error(&status))?
             .into_inner();
@@ -167,7 +153,8 @@ impl TonicTailReadTransport {
 /// The class, not the message, is what Oracle's query terminal decides on:
 /// only `Unavailable` is availability loss of the listed Scribe. A deadline
 /// stays a deadline, credential and tenant refusals stay authorization, a
-/// rejected binding stays a binding fault, and every other status, including
+/// rejected binding stays a binding fault, a failed precondition says that
+/// another Scribe incarnation answered, and every other status, including
 /// cancellation and internal Scribe state failure, is a fatal state fault.
 fn tonic_error(status: &wyrd_tonic::tonic::Status) -> TailReadError {
     let detail = status.message().to_owned();
@@ -176,6 +163,7 @@ fn tonic_error(status: &wyrd_tonic::tonic::Status) -> TailReadError {
         Code::DeadlineExceeded => TailReadError::DeadlineElapsed,
         Code::Unauthenticated | Code::PermissionDenied => TailReadError::Authorization { detail },
         Code::InvalidArgument => TailReadError::Binding,
+        Code::FailedPrecondition => TailReadError::StaleIdentity,
         _ => TailReadError::State {
             detail: status.to_string(),
         },
@@ -214,7 +202,7 @@ pub enum TailReadError {
 ///
 /// Returns [`TailReadError::Binding`] when the namespace, table, or tenant cannot
 /// form one valid local tenant/table binding.
-fn binding_from_wire(
+pub fn binding_from_wire(
     binding: &tail::TenantTableBinding,
 ) -> Result<TenantTableBinding, TailReadError> {
     let namespace = crate::namespaces::BifrostNamespace::from_domain_namespace(&binding.namespace)
@@ -482,8 +470,12 @@ pub fn observe_live_production_for_test(
 pub(crate) struct RetainedCapture {
     /// Query the capture was taken for.
     query_id: uuid::Uuid,
-    /// Tenant table the capture covers.
-    binding: TenantTableBinding,
+    /// Tenant table the capture covers, whose registered identity was checked
+    /// before the capture was taken and whose schema every fragment shares.
+    table: Arc<RegisteredTable>,
+    /// Digest of the authorization boundary this Scribe validated for the
+    /// capture; the only one a fragment may read it under.
+    permission_digest: QueryAuditDigest,
     /// The captured sources.
     capture: crate::scribe::memtable::LiveCapture,
     /// The query's monotonic deadline, the end of the capture's authority: no
@@ -500,6 +492,17 @@ impl RetainedCapture {
     fn elapsed_at(&self, now: tokio::time::Instant) -> bool {
         now >= self.deadline
     }
+}
+
+/// Why a retained capture does not serve a fragment that names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureRefusal {
+    /// This Scribe retains no such capture for the query and table: it is
+    /// unknown, released, expired, or another query's or table's.
+    NotRetained,
+    /// The capture is this query's and table's, and was taken under another
+    /// authorization boundary.
+    Authority,
 }
 
 /// Captures retained by one Scribe, shared by every tail service it builds.
@@ -520,6 +523,9 @@ pub(crate) struct CaptureTable {
     /// Capture shards selected by the capture id's low bits.
     shards: [std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Arc<RetainedCapture>>>;
         CAPTURE_SHARDS],
+    /// Captures of live state this Scribe has begun, retained or not.
+    #[cfg(any(test, feature = "test-support"))]
+    attempts: std::sync::atomic::AtomicUsize,
 }
 
 impl CaptureTable {
@@ -695,8 +701,14 @@ impl FetchLiveTailService {
         self.stream
     }
 
-    /// Captures one authenticated tenant table for `query_id` and lists the
-    /// captured partitions, each with the bytes `scope` reads there.
+    /// Captures one tenant table for `query_id` and lists the captured
+    /// partitions, each with the bytes `scope` reads there.
+    ///
+    /// The caller has already authorized the read: `table` is the registration
+    /// it matched to the query's pinned table, and `permission_digest` stands
+    /// for the authorization boundary it validated. The retained capture keeps
+    /// both, so [`Self::retained_table`] can refuse a fragment that names the
+    /// capture under another boundary and hand the table to one that does not.
     ///
     /// The capture is coherent across rollover and local publication: while
     /// a publication outcome for the table is unsettled the attempt waits for
@@ -706,26 +718,26 @@ impl FetchLiveTailService {
     /// nothing and returns no id.
     ///
     /// # Errors
-    /// Returns [`TailReadError::Binding`] for an invalid wire binding,
-    /// [`TailReadError::DeadlineElapsed`] when `expires_at` passes first, and
-    /// [`TailReadError::State`] when Scribe state cannot be captured.
+    /// Returns [`TailReadError::DeadlineElapsed`] when `expires_at` passes
+    /// first and [`TailReadError::State`] when Scribe state cannot be captured.
     ///
     /// # Cancellation
     /// Cancelling while waiting retains nothing; cancelling after the
     /// capture is retained leaves it to its release or expiry.
     pub async fn capture_active_streams(
         &self,
-        binding: &tail::TenantTableBinding,
+        table: RegisteredTable,
         scope: &ScanScope,
         query_id: uuid::Uuid,
+        permission_digest: QueryAuditDigest,
         expires_at: std::time::SystemTime,
     ) -> Result<TailCapture, TailReadError> {
-        let binding = binding_from_wire(binding)?;
+        let binding = table.binding();
         let deadline = tokio::time::Instant::now()
             + expires_at
                 .duration_since(std::time::SystemTime::now())
                 .map_err(|_| TailReadError::DeadlineElapsed)?;
-        let capture = self.capture(&binding, deadline).await?;
+        let capture = self.capture(binding, deadline).await?;
         let partitions = capture.partition_bytes(scope);
         tracing::debug!(
             tenant = %binding.tenant,
@@ -758,7 +770,7 @@ impl FetchLiveTailService {
                 bytes,
             })
             .collect();
-        let capture_id = self.retain(query_id, binding, capture, deadline)?;
+        let capture_id = self.retain((query_id, permission_digest), table, capture, deadline)?;
         Ok(TailCapture {
             capture_id: Some(capture_id),
             streams,
@@ -778,6 +790,10 @@ impl FetchLiveTailService {
         binding: &TenantTableBinding,
         deadline: tokio::time::Instant,
     ) -> Result<crate::scribe::memtable::LiveCapture, TailReadError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.captures
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let state = |error: ScribeError| TailReadError::State {
             detail: error.to_string(),
         };
@@ -824,7 +840,8 @@ impl FetchLiveTailService {
         }
     }
 
-    /// Retains `capture` for `query_id` until release or `deadline`.
+    /// Retains `capture` for its query, under the permission digest that query
+    /// runs under, until release or `deadline`.
     ///
     /// Registration and expiry are one ordered lifecycle: the capture is
     /// installed first, then refused and removed if `deadline` has already
@@ -840,15 +857,16 @@ impl FetchLiveTailService {
     /// is poisoned. The capture is dropped on either error.
     fn retain(
         &self,
-        query_id: uuid::Uuid,
-        binding: TenantTableBinding,
+        (query_id, permission_digest): (uuid::Uuid, QueryAuditDigest),
+        table: RegisteredTable,
         capture: crate::scribe::memtable::LiveCapture,
         deadline: tokio::time::Instant,
     ) -> Result<uuid::Uuid, TailReadError> {
         let capture_id = uuid::Uuid::new_v4();
         let retained = Arc::new(RetainedCapture {
             query_id,
-            binding,
+            table: Arc::new(table),
+            permission_digest,
             capture,
             deadline,
             expiry: std::sync::OnceLock::new(),
@@ -891,12 +909,61 @@ impl FetchLiveTailService {
     ) -> Result<(), TailReadError> {
         let binding = binding_from_wire(binding)?;
         if let Some(retained) = self.captures.remove(capture_id, |retained| {
-            retained.query_id == query_id && retained.binding == binding
+            retained.query_id == query_id && *retained.table.binding() == binding
         })? && let Some(expiry) = retained.expiry.get()
         {
             expiry.abort();
         }
         Ok(())
+    }
+
+    /// Returns the table of the capture `capture_id` this Scribe retains for
+    /// `query_id` and `binding`, taken under exactly `permission_digest`.
+    ///
+    /// The identity and the digest were settled when the capture was taken, so
+    /// they are this Scribe's own record of what the query may read, whatever a
+    /// later fragment states. Every fragment of a capture shares the returned
+    /// table, and with it one schema load.
+    ///
+    /// # Errors
+    /// Returns [`CaptureRefusal::NotRetained`] when the binding is invalid or
+    /// no such capture is within its deadline, and
+    /// [`CaptureRefusal::Authority`] when it was taken under another digest.
+    pub fn retained_table(
+        &self,
+        binding: &tail::TenantTableBinding,
+        query_id: uuid::Uuid,
+        capture_id: uuid::Uuid,
+        permission_digest: &str,
+    ) -> Result<Arc<RegisteredTable>, CaptureRefusal> {
+        let retained = binding_from_wire(binding)
+            .and_then(|binding| {
+                self.captures.get(capture_id, |retained| {
+                    retained.query_id == query_id && *retained.table.binding() == binding
+                })
+            })
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Scribe retained capture could not be read");
+                None
+            })
+            .filter(|retained| !retained.elapsed_at(tokio::time::Instant::now()))
+            .ok_or(CaptureRefusal::NotRetained)?;
+        if retained.permission_digest.as_str() == permission_digest {
+            Ok(Arc::clone(&retained.table))
+        } else {
+            Err(CaptureRefusal::Authority)
+        }
+    }
+
+    /// Returns how many captures of live state this Scribe has begun, whether
+    /// or not they were empty or retained, so a test can tell a listing refused
+    /// before it touched live state from one that dropped what it captured.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn capture_attempts_for_test(&self) -> usize {
+        self.captures
+            .attempts
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns how many captures this Scribe currently retains.
@@ -941,7 +1008,8 @@ impl FetchLiveTailService {
         let retained = self
             .captures
             .get(request.capture_id, |retained| {
-                retained.query_id == request.query_id && retained.binding == request.binding
+                retained.query_id == request.query_id
+                    && *retained.table.binding() == request.binding
             })
             .map_err(|error| ScribeError::Internal {
                 detail: error.to_string(),
@@ -978,11 +1046,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::fixtures::{
-        StagedGenerationFixture, capture_of, captured, named_fields, staged_generation_fixture,
-        write_staged_run,
+        StagedGenerationFixture, capture_of, captured, named_fields, permission_digest, registered,
+        staged_generation_fixture, write_staged_run,
     };
 
-    use super::{FetchLiveTailService, ScanScope, TailReadError, tonic_error};
+    use super::{CaptureRefusal, FetchLiveTailService, ScanScope, TailReadError, tonic_error};
     use crate::scribe::hot_source::HotAuthority;
     use crate::scribe::memtable::Memtable;
     use crate::scribe::wal::WalLsn;
@@ -1198,6 +1266,10 @@ mod tests {
         assert!(matches!(
             tonic_error(&Status::deadline_exceeded("late")),
             TailReadError::DeadlineElapsed
+        ));
+        assert!(matches!(
+            tonic_error(&Status::failed_precondition("restarted")),
+            TailReadError::StaleIdentity
         ));
         for fatal in [Status::cancelled("gone"), Status::internal("state")] {
             assert!(matches!(tonic_error(&fatal), TailReadError::State { .. }));
@@ -1514,6 +1586,62 @@ mod tests {
         }
     }
 
+    /// A capture authorizes a fragment only of its own query and table and only
+    /// under the permission digest it was taken for, while it is retained.
+    ///
+    /// # Panics
+    /// Panics when the capture authorizes anything else, or not its own query.
+    #[tokio::test(start_paused = true)]
+    async fn a_capture_authorizes_only_the_permission_digest_it_was_taken_for() {
+        let StagedGenerationFixture {
+            service,
+            request,
+            directory: _directory,
+            ..
+        } = staged_generation_fixture();
+        let wire = |table: &str| wyrd_spec::vala::api::TenantTableBinding {
+            tenant_id: request.binding.tenant,
+            namespace: "bifrost".to_owned(),
+            table: table.to_owned(),
+        };
+        let digest = permission_digest();
+        let capture = service
+            .capture_active_streams(
+                registered(request.binding.clone()),
+                &ScanScope::default(),
+                request.query_id,
+                digest.clone(),
+                std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+            )
+            .await
+            .expect("the live capture is taken")
+            .capture_id
+            .expect("the fixture's rows are captured");
+        let reads = |table: &str, query_id, capture_id, digest: &str| {
+            service
+                .retained_table(&wire(table), query_id, capture_id, digest)
+                .map(|table| table.binding().clone())
+        };
+        let (query, foreign) = (request.query_id, uuid::Uuid::new_v4());
+        let digest = digest.as_str();
+        assert_eq!(
+            reads("events", query, capture, digest),
+            Ok(request.binding.clone())
+        );
+        for another in ["another-digest", ""] {
+            assert_eq!(
+                reads("events", query, capture, another),
+                Err(CaptureRefusal::Authority)
+            );
+        }
+        let gone = Err(CaptureRefusal::NotRetained);
+        assert_eq!(reads("events", foreign, capture, digest), gone);
+        assert_eq!(reads("events", query, foreign, digest), gone);
+        assert_eq!(reads("others", query, capture, digest), gone);
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        assert_eq!(reads("events", query, capture, digest), gone);
+    }
+
     /// A capture whose deadline passed before it was installed is refused
     /// with no identity, and neither it nor its staged lease is left behind
     /// for a timer that already ran or never runs.
@@ -1543,8 +1671,8 @@ mod tests {
         let capture = capture_of(&service, &request.binding).await;
         assert_eq!(registry.leases(&key, generation).expect("leases"), 1);
         let refused = service.retain(
-            request.query_id,
-            request.binding.clone(),
+            (request.query_id, permission_digest()),
+            registered(request.binding.clone()),
             capture,
             tokio::time::Instant::now(),
         );
@@ -1576,8 +1704,8 @@ mod tests {
         let authority = std::time::Duration::from_millis(20);
         let capture_id = service
             .retain(
-                request.query_id,
-                request.binding.clone(),
+                (request.query_id, permission_digest()),
+                registered(request.binding.clone()),
                 capture,
                 tokio::time::Instant::now() + authority,
             )
@@ -1611,8 +1739,8 @@ mod tests {
         let deadline = std::time::Duration::from_secs(1);
         let capture_id = service
             .retain(
-                request.query_id,
-                request.binding.clone(),
+                (request.query_id, permission_digest()),
+                registered(request.binding.clone()),
                 capture,
                 tokio::time::Instant::now() + deadline,
             )

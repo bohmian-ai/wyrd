@@ -25,7 +25,7 @@ use wyrd_spec::vala::api::{
 
 use super::codec::{OraclePhysicalExtensionCodec, RemoteScanPayload, physical_plan_fingerprint};
 use crate::catalog::layout::TimePartition;
-use crate::catalog::{BifrostCatalog, TableRef};
+use crate::catalog::{RegisteredTable, TableRef};
 use crate::contracts::ScribeError;
 use crate::scribe::memtable::ReadRequirements;
 use crate::scribe::tail_rpc::{FetchLiveTailRequest, FetchLiveTailService, LiveTailBatches};
@@ -205,6 +205,10 @@ pub trait FollowerSourceResolver: Send + Sync {
     /// Resolves exactly one validated assignment for the signed target role
     /// and the authenticated query it belongs to.
     ///
+    /// `table` is the assignment's table as the receiver's retained capture
+    /// carries it: its identity is settled, and its schema is loaded here, on
+    /// first use, behind every check of the fragment.
+    ///
     /// `payload` is this assignment's signed placeholder: its exact filter
     /// and ordered outputs over the closure, which [`signed_requirements`]
     /// parses.
@@ -225,6 +229,7 @@ pub trait FollowerSourceResolver: Send + Sync {
         target_role: ClusterRole,
         query_id: uuid::Uuid,
         assignment: &FollowerScanAssignment,
+        table: &RegisteredTable,
         payload: &RemoteScanPayload,
         session: &SessionState,
     ) -> Result<ResolvedFollowerSource, FollowerResolutionError>;
@@ -247,11 +252,12 @@ where
         target_role: ClusterRole,
         query_id: uuid::Uuid,
         assignment: &FollowerScanAssignment,
+        table: &RegisteredTable,
         payload: &RemoteScanPayload,
         session: &SessionState,
     ) -> Result<ResolvedFollowerSource, FollowerResolutionError> {
         self.as_ref()
-            .resolve(target_role, query_id, assignment, payload, session)
+            .resolve(target_role, query_id, assignment, table, payload, session)
             .await
     }
 }
@@ -318,6 +324,9 @@ pub struct AuthenticatedFollowerContext<'a> {
     /// Query recovered from checked context claims; a Scribe follower reads
     /// only captures retained for it.
     pub query_id: uuid::Uuid,
+    /// The table of the receiver's own retained capture, whose identity was
+    /// checked when it was listed; its schema is not loaded yet.
+    pub table: Arc<RegisteredTable>,
 }
 
 /// Builds the leaf for an assignment that names no files at all.
@@ -410,8 +419,6 @@ fn live_open_error(error: &ScribeError) -> FollowerResolutionError {
 pub struct ScribeTailResolver<T = FetchLiveTailService> {
     /// Existing Scribe snapshot service; this owner calls it once per assignment.
     tail: Arc<T>,
-    /// Closed source for the authenticated role-local table schema.
-    schema_source: ScribeSchemaSource,
     /// The pod's Oracle partition sizing, the one the leader sized the query
     /// with; memtable batches are dealt by it.
     partitioning: crate::resources::partitioning::OraclePartitioning,
@@ -420,35 +427,23 @@ pub struct ScribeTailResolver<T = FetchLiveTailService> {
     decode_depot: Option<crate::resources::DecodeBufferDepot>,
 }
 
-/// Closed Scribe schema source separating production catalog IO from unit fixtures.
-enum ScribeSchemaSource {
-    /// Shared tenant-qualified production catalog, whose cached current
-    /// definition answers warm resolutions without a statement.
-    Catalog(Arc<BifrostCatalog>),
-    /// Focused unit-test schema with no external catalog.
-    #[cfg(test)]
-    Fixed(arrow::datatypes::SchemaRef),
-}
-
 impl<T> std::fmt::Debug for ScribeTailResolver<T> {
-    /// Redacts the injected tail and catalog dependencies.
+    /// Redacts the injected tail dependency.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("ScribeTailResolver").finish()
     }
 }
 
 impl ScribeTailResolver<FetchLiveTailService> {
-    /// Creates a Scribe resolver from the local tail capability, shared
-    /// catalog, and the pod's Oracle partition sizing.
+    /// Creates a Scribe resolver from the local tail capability and the pod's
+    /// Oracle partition sizing.
     #[must_use]
     pub fn new(
         tail: Arc<FetchLiveTailService>,
-        catalog: Arc<BifrostCatalog>,
         partitioning: crate::resources::partitioning::OraclePartitioning,
     ) -> Self {
         Self {
             tail,
-            schema_source: ScribeSchemaSource::Catalog(catalog),
             partitioning,
             decode_depot: None,
         }
@@ -465,11 +460,10 @@ impl ScribeTailResolver<FetchLiveTailService> {
 
 #[cfg(test)]
 impl<T> ScribeTailResolver<T> {
-    /// Creates one catalog-free resolver for focused role-local provider tests.
-    pub(crate) fn with_schema(tail: Arc<T>, schema: SchemaRef) -> Self {
+    /// Creates one resolver over any live source for focused provider tests.
+    pub(crate) fn over(tail: Arc<T>) -> Self {
         Self {
             tail,
-            schema_source: ScribeSchemaSource::Fixed(schema),
             partitioning: crate::resources::partitioning::OraclePartitioning::new(
                 4,
                 crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
@@ -719,62 +713,6 @@ impl FollowerScanEvidence {
     }
 }
 
-impl<T> ScribeTailResolver<T> {
-    /// Resolves and authenticates the full table schema against the signed
-    /// assignment fingerprint, refreshing the resolver's schema cache on miss.
-    ///
-    /// # Errors
-    ///
-    /// Returns a redacted resolution error when the binding is invalid, catalog
-    /// lookup fails, or the resolved schema fingerprint differs from the
-    /// authenticated assignment.
-    async fn resolve_authenticated_schema(
-        &self,
-        assignment: &FollowerScanAssignment,
-    ) -> Result<SchemaRef, FollowerResolutionError> {
-        let full_schema = match &self.schema_source {
-            ScribeSchemaSource::Catalog(catalog) => {
-                let tenant = assignment.binding.tenant_id;
-                let table = assignment_table(&assignment.binding)?;
-                let failed = |_| {
-                    FollowerResolutionError::Fault(
-                        "authenticated Scribe schema resolution failed".to_owned(),
-                    )
-                };
-                let schema = catalog
-                    .assignment_schema(&table, tenant)
-                    .await
-                    .map_err(failed)?;
-                // A leader that planned a version this node has not heard of
-                // yet signs a different fingerprint: reload it once.
-                if super::assignment_schema_fingerprint(schema.as_ref())
-                    == assignment.schema_fingerprint
-                {
-                    schema
-                } else {
-                    catalog.evict_current_definition(&table, tenant);
-                    catalog
-                        .assignment_schema(&table, tenant)
-                        .await
-                        .map_err(failed)?
-                }
-            }
-            #[cfg(test)]
-            ScribeSchemaSource::Fixed(schema) => Arc::clone(schema),
-        };
-        // Both checks run before the live-tail snapshot, not only in `decode`
-        // after it: a mismatched assignment must never reach the tail source.
-        if super::assignment_schema_fingerprint(full_schema.as_ref())
-            != assignment.schema_fingerprint
-        {
-            return Err(FollowerResolutionError::Fault(
-                "resolved provider schema fingerprint differs from assignment".to_owned(),
-            ));
-        }
-        Ok(full_schema)
-    }
-}
-
 #[async_trait]
 impl<T> FollowerSourceResolver for ScribeTailResolver<T>
 where
@@ -786,9 +724,9 @@ where
     /// live-tail page so a distributed query, whose leader never drains a local
     /// fence, still reports the live-tail page families an operator reads.
     ///
-    /// The table schema comes from the resolver's cache when its fingerprint
-    /// equals the assignment's, and from the catalog otherwise, which then
-    /// refreshes the cache.
+    /// The table schema is the capture's, matched to the assignment's signed
+    /// fingerprint before the live read opens: a mismatched assignment never
+    /// reaches the tail source.
     ///
     /// Cancellation before the single snapshot returns exposes no batches or
     /// provider. Cancellation during provider construction drops the complete
@@ -804,6 +742,7 @@ where
         target_role: ClusterRole,
         query_id: uuid::Uuid,
         assignment: &FollowerScanAssignment,
+        table: &RegisteredTable,
         payload: &RemoteScanPayload,
         session: &SessionState,
     ) -> Result<ResolvedFollowerSource, FollowerResolutionError> {
@@ -827,7 +766,15 @@ where
             assignment_table(&assignment.binding)?,
         ))
         .map_err(|_| "Scribe tenant/table binding is invalid".to_owned())?;
-        let full_schema = self.resolve_authenticated_schema(assignment).await?;
+        let full_schema = table
+            .schema(&assignment.schema_fingerprint)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "Scribe fragment schema did not resolve");
+                FollowerResolutionError::Fault(
+                    "authenticated Scribe schema resolution failed".to_owned(),
+                )
+            })?;
         let required_schema = signed_closure_schema(full_schema.as_ref(), assignment)?;
         let (requirements, output_schema) =
             signed_requirements(&required_schema, payload, &session.task_ctx())?;
@@ -995,6 +942,7 @@ where
                     request.target_fence.role,
                     authenticated.query_id,
                     &assignment,
+                    &authenticated.table,
                     payload,
                     session,
                 )
@@ -1326,6 +1274,7 @@ pub fn authenticated_preflight(
             _target_role: ClusterRole,
             _query_id: uuid::Uuid,
             _assignment: &FollowerScanAssignment,
+            _table: &RegisteredTable,
             _payload: &RemoteScanPayload,
             _session: &SessionState,
         ) -> Result<ResolvedFollowerSource, FollowerResolutionError> {

@@ -124,10 +124,16 @@ message TailStreamIdentity { string node_id = 1; uint64 writer_epoch = 2; }
 // expression in datafusion-proto bytes. Both are hints; an empty or
 // undecodable scope reports every retained byte. The listing captures the
 // table's live sources for query_id (a 16-byte UUID) and retains the capture
-// until it is released or expires_at_unix_ms passes.
+// until it is released or expires_at_unix_ms passes. authorization is the
+// canonical encoding of the boundary the query runs under. The Scribe
+// validates it before it captures and keeps its digest with the capture, the
+// only one a fragment may then read that capture under. context addresses the
+// request to one Scribe incarnation and binds its other fields; a request
+// without one is refused.
 message ListActiveStreamsRequest {
   TenantTableBinding binding = 1; repeated string columns = 2; repeated bytes filters = 3;
-  bytes query_id = 4; uint64 expires_at_unix_ms = 5;
+  bytes query_id = 4; uint64 expires_at_unix_ms = 5; bytes authorization = 6;
+  PeerContext context = 7;
 }
 // bytes estimates the in-scope live bytes the stream holds for this partition.
 message ActiveTailStream { TimePartition time_partition = 1; TailStreamIdentity stream = 2; uint64 bytes = 3; }

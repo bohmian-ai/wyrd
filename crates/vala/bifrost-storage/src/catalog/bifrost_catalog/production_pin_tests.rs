@@ -545,7 +545,7 @@ async fn planned_file_count(catalog: &BifrostCatalog, identifier: &iceberg::Tabl
 ///
 /// # Panics
 /// Panics when registration, loading, or the append fails.
-async fn register_with_one_file(
+pub(super) async fn register_with_one_file(
     catalog: &BifrostCatalog,
     tenant: DataTenantId,
     table: &TableRef,
@@ -568,6 +568,20 @@ async fn register_with_one_file(
 
     let binding = crate::catalog::TenantTableBinding::resolve((tenant, table.clone()))
         .expect("binding resolves");
+    append_one_file(catalog, &binding, "pinned.parquet").await;
+    binding
+}
+
+/// Fast-appends one fixture data file called `name` to `binding`'s table, an
+/// ordinary publication that changes no definition.
+///
+/// # Panics
+/// Panics when loading or the append fails.
+pub(super) async fn append_one_file(
+    catalog: &BifrostCatalog,
+    binding: &crate::catalog::TenantTableBinding,
+    name: &str,
+) {
     let physical = catalog
         .iceberg_catalog()
         .load_table(&binding.table_ident())
@@ -583,7 +597,7 @@ async fn register_with_one_file(
     let location = physical.metadata().location().to_owned();
     let data_file = iceberg::spec::DataFileBuilder::default()
         .content(iceberg::spec::DataContentType::Data)
-        .file_path(format!("{location}/data/pinned.parquet"))
+        .file_path(format!("{location}/data/{name}"))
         .file_format(iceberg::spec::DataFileFormat::Parquet)
         .partition(iceberg::spec::Struct::from_iter([Some(
             partition.iceberg_partition_literal(),
@@ -604,8 +618,6 @@ async fn register_with_one_file(
         .commit(catalog.iceberg_catalog().as_ref())
         .await
         .expect("fast append commits");
-
-    binding
 }
 
 /// A pinned provider resolves only against the snapshot it names.

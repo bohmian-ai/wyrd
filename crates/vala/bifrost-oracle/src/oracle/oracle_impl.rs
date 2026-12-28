@@ -804,7 +804,7 @@ impl Oracle {
             audit.context,
             audit.query_class,
             audit.admitted,
-            (audit.authorization, audit.permission_digest),
+            audit.permission_digest,
             audit.deadline,
         );
         audit_and_bind_with(
@@ -877,7 +877,6 @@ impl Oracle {
                 context,
                 request,
                 cuts: &planned.cuts,
-                authorization: &planned.authorization,
                 permission_digest: &planned.permission_digest,
                 query_class,
                 oracle_count: participant_cut.oracles().len(),
@@ -971,10 +970,7 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         query_class: QueryClass,
         admitted: &AdmittedQueryGuard,
-        (authorization, permission_digest): (
-            &Arc<boundary::AuthorizationBoundary>,
-            &QueryAuditDigest,
-        ),
+        permission_digest: &QueryAuditDigest,
         deadline: Instant,
     ) -> Option<live::LiveDispatch> {
         let dispatcher = self.fragment_dispatcher.as_ref()?;
@@ -986,7 +982,6 @@ impl Oracle {
                 leader_fence: admitted.leader.fencing_token,
                 tenant_id: context.data_tenant_id.as_uuid(),
                 query_class,
-                authorization: Arc::clone(authorization),
                 permission_digest: permission_digest.as_str().to_owned(),
                 cancellation: admitted.cancellation.clone(),
                 deadline: tokio::time::Instant::from_std(deadline),
@@ -1492,6 +1487,7 @@ impl Oracle {
                     roster,
                     cuts,
                     LiveListingScopes::Cached(&cached.template.listing_scopes),
+                    &planned.authorization,
                     deadline,
                 )
                 .await?;
@@ -1605,7 +1601,13 @@ impl Oracle {
         } else {
             let listing = planned.profile.scribe_listing.timer();
             let live = self
-                .discover_live_routes(roster, cuts, LiveListingScopes::Planned(scans), deadline)
+                .discover_live_routes(
+                    roster,
+                    cuts,
+                    LiveListingScopes::Planned(scans),
+                    &planned.authorization,
+                    deadline,
+                )
                 .await?;
             listing.done();
             live
@@ -1969,7 +1971,9 @@ impl Oracle {
     /// route carries the live bytes the query will scan.
     ///
     /// Discovery lists exactly the attempt's frozen Scribe roster; its routes
-    /// name exact Scribe incarnations and writer epochs and retain no rows. A
+    /// name exact Scribe incarnations and writer epochs and retain no rows.
+    /// Every listing carries `authorization`, the boundary this attempt was
+    /// planned under, which each Scribe validates before it captures. A
     /// stale-epoch answer means the roster itself is stale, so the attempt
     /// restarts once before any row: the roster is refrozen from a refreshed
     /// membership snapshot and every table is listed again against it, never
@@ -1993,6 +1997,7 @@ impl Oracle {
         roster: &mut OracleQueryAttemptRoster,
         cuts: &[PinnedSealedTable],
         scopes: LiveListingScopes<'_>,
+        authorization: &boundary::AuthorizationBoundary,
         deadline: Instant,
     ) -> Result<LiveDiscovery, BifrostError> {
         let (Some(discovery), Some(_)) = (
@@ -2002,14 +2007,14 @@ impl Oracle {
             return Ok(LiveDiscovery::default());
         };
         if let Some(discovered) = self
-            .list_live_routes(discovery, roster, (cuts, scopes), deadline, false)
+            .list_live_routes(discovery, roster, (cuts, scopes, authorization), deadline, false)
             .await?
         {
             return Ok(discovered);
         }
         tracing::info!("Oracle restarts live discovery once on a refrozen Scribe roster");
         *roster = self.refreeze_roster(roster).await?;
-        self.list_live_routes(discovery, roster, (cuts, scopes), deadline, true)
+        self.list_live_routes(discovery, roster, (cuts, scopes, authorization), deadline, true)
             .await?
             .ok_or(BifrostError::QueryExecutionFailed)
     }
@@ -2029,7 +2034,11 @@ impl Oracle {
         &self,
         discovery: &Arc<dyn TailStreamDiscovery>,
         roster: &OracleQueryAttemptRoster,
-        (cuts, scopes): (&[PinnedSealedTable], LiveListingScopes<'_>),
+        (cuts, scopes, authorization): (
+            &[PinnedSealedTable],
+            LiveListingScopes<'_>,
+            &boundary::AuthorizationBoundary,
+        ),
         deadline: Instant,
         stale_is_loss: bool,
     ) -> Result<Option<LiveDiscovery>, BifrostError> {
@@ -2061,6 +2070,7 @@ impl Oracle {
                     scope,
                     roster.scribes(),
                     roster.attempt_id().as_uuid(),
+                    authorization,
                     deadline,
                 )
                 .await

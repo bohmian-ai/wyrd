@@ -47,8 +47,10 @@ use crate::storage::BifrostStorage;
 use crate::tables::{BuiltinTableDefinition, builtin_table};
 use iceberg_datafusion::IcebergStaticTableProvider;
 
+mod assignment;
 mod snapshot;
 
+pub use assignment::RegisteredTable;
 pub use snapshot::{CachedPinnedSnapshot, CachedSnapshotDataFile};
 use snapshot::{SNAPSHOT_CACHE_MAX_BYTES, SnapshotCache, SnapshotCacheKey};
 
@@ -256,6 +258,18 @@ struct CachedRegistration {
     layout: PhysicalLayoutWire,
 }
 
+/// What this node holds of one table's registration.
+///
+/// A cut read names a table's UID without its other registration facts, so a
+/// node that never writes the table keeps that UID alone. Only [`Self::Full`]
+/// answers a fingerprint or layout request.
+enum RegistrationSlot {
+    /// Only the UID, learned from a cut read.
+    Identity(TableUid),
+    /// The whole registration row.
+    Full(CachedRegistration),
+}
+
 /// Redux catalog shared by Gate, Forge, Oracle, and server catalog routes.
 #[derive(Clone)]
 pub struct BifrostCatalog {
@@ -312,8 +326,8 @@ pub struct BifrostCatalog {
 /// tenant and table name.
 #[derive(Default)]
 struct CurrentEntries {
-    /// Immutable registration facts per table version.
-    registrations: HashMap<(DataTenantId, String), CachedRegistration>,
+    /// Registration facts per table version, or the UID alone.
+    registrations: HashMap<(DataTenantId, String), RegistrationSlot>,
     /// Current table definitions.
     definitions: HashMap<(DataTenantId, String), Arc<TableDefinition>>,
 }
@@ -730,7 +744,7 @@ impl BifrostCatalog {
         }
         let table_uid = TableUid::from_bytes(acquired.identity.table_uid);
         let publication_revisions = acquired.publication_revisions.clone();
-        let metadata = self.cut_metadata(&acquired).await?;
+        let metadata = self.cut_metadata(&acquired.metadata_location).await?;
         let (iceberg_table, pinned) = self
             .pinned_snapshot(&binding, table_uid, &acquired.metadata_location, metadata)
             .await?;
@@ -789,17 +803,13 @@ impl BifrostCatalog {
         })
     }
 
-    /// Returns the immutable metadata document at `acquired`'s location, read
+    /// Returns the immutable metadata document at a cut's `location`, read
     /// once per node and then served from the metadata cache.
     ///
     /// # Errors
     /// Returns [`BifrostCatalogError::Iceberg`] when the document cannot be
     /// read or parsed, including a test-injected missing document.
-    async fn cut_metadata(
-        &self,
-        acquired: &TableCut,
-    ) -> Result<TableMetadataRef, BifrostCatalogError> {
-        let location = &acquired.metadata_location;
+    async fn cut_metadata(&self, location: &str) -> Result<TableMetadataRef, BifrostCatalogError> {
         // A fault reads a document that does not exist, through the same
         // `FileIO`, so the reacquisition sees the production error shape.
         #[cfg(any(test, feature = "test-support"))]
@@ -814,12 +824,14 @@ impl BifrostCatalog {
             let missing = format!("{location}.removed");
             TableMetadata::read_from(&self.file_io, &missing).await?;
         }
-        if let Some(metadata) = self.metadata_cache.get(location) {
+        if let Some(metadata) = self.metadata_cache.get(&location.to_owned()) {
             return Ok(metadata);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        TEST_METADATA_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let metadata = Arc::new(TableMetadata::read_from(&self.file_io, location).await?);
         self.metadata_cache
-            .insert(location.clone(), Arc::clone(&metadata));
+            .insert(location.to_owned(), Arc::clone(&metadata));
         Ok(metadata)
     }
 
@@ -1386,8 +1398,8 @@ impl BifrostCatalog {
                 ))
             })?;
         let table = TableRef::new(namespace, definition.name);
-        if let Some(cached) = self.cached_registration(tenant, &table.fqn()) {
-            return Ok(cached.table_uid);
+        if let Some(table_uid) = self.cached_uid(tenant, &table.fqn()) {
+            return Ok(table_uid);
         }
         self.create_table_locked(
             CreateTableRequest {
@@ -1709,7 +1721,10 @@ impl BifrostCatalog {
         table: &TableRef,
         tenant: DataTenantId,
     ) -> Result<TableUid, BifrostCatalogError> {
-        Ok(self.registration(table, tenant).await?.table_uid)
+        match self.cached_uid(tenant, &table.fqn()) {
+            Some(table_uid) => Ok(table_uid),
+            None => Ok(self.registration(table, tenant).await?.table_uid),
+        }
     }
 
     /// Return the current definition new admission binds for one table.
@@ -1840,36 +1855,6 @@ impl BifrostCatalog {
             ))
         })?;
         Ok(SchemaFingerprint(fingerprint))
-    }
-
-    /// Return the physical Arrow schema a follower scan assignment must be
-    /// built against for one tenant-qualified table.
-    ///
-    /// This is the provider's schema including managed columns, not the
-    /// registered user schema. Both the assignment's projection closure and its
-    /// fingerprint are derived from it, and the follower re-derives the same
-    /// schema after resolution, so a caller that guesses either one is rejected.
-    ///
-    /// It is the Arrow form of the current definition's Iceberg schema, the
-    /// same conversion the scan provider applies, so it answers from this
-    /// node's cached registration and definition and issues no statement
-    /// while both are warm. A caller holding a newer fingerprint evicts the
-    /// definition with [`Self::evict_current_definition`] and asks again.
-    ///
-    /// # Errors
-    /// Returns [`BifrostCatalogError::TableNotFound`] when the tenant does not
-    /// own the registration, and a catalog error when the current definition
-    /// cannot be loaded or its schema has no Arrow form.
-    pub async fn assignment_schema(
-        &self,
-        table: &TableRef,
-        tenant: DataTenantId,
-    ) -> Result<SchemaRef, BifrostCatalogError> {
-        self.registration(table, tenant).await?;
-        let definition = self.current_definition(table, tenant).await?;
-        let schema: SchemaRef =
-            Arc::new(iceberg::arrow::schema_to_arrow_schema(&definition.schema)?);
-        Ok(crate::schema::promote_utf8_to_view(&schema))
     }
 
     /// List registrations visible under the exact tenant RLS bind.
@@ -2083,20 +2068,31 @@ impl BifrostCatalog {
         self.current.fill(generation, |entries| {
             entries
                 .registrations
-                .insert((tenant, fqn), registration.clone());
+                .insert((tenant, fqn), RegistrationSlot::Full(registration.clone()));
         });
         Ok(registration)
     }
 
-    /// Returns one table's registration when this node has already read it
-    /// and is still listening for edits.
+    /// Returns one table's registration when this node has already read all of
+    /// it and is still listening for edits.
     fn cached_registration(&self, tenant: DataTenantId, fqn: &str) -> Option<CachedRegistration> {
-        self.current.get(|entries| {
-            entries
-                .registrations
-                .get(&(tenant, fqn.to_owned()))
-                .cloned()
-        })
+        self.current.get(
+            |entries| match entries.registrations.get(&(tenant, fqn.to_owned())) {
+                Some(RegistrationSlot::Full(registration)) => Some(registration.clone()),
+                Some(RegistrationSlot::Identity(_)) | None => None,
+            },
+        )
+    }
+
+    /// Returns one table's UID when this node has already read it, alone or
+    /// with the rest of its registration, and is still listening for edits.
+    fn cached_uid(&self, tenant: DataTenantId, fqn: &str) -> Option<TableUid> {
+        self.current.get(
+            |entries| match entries.registrations.get(&(tenant, fqn.to_owned()))? {
+                RegistrationSlot::Identity(table_uid) => Some(*table_uid),
+                RegistrationSlot::Full(registration) => Some(registration.table_uid),
+            },
+        )
     }
 
     async fn lookup_table_row(

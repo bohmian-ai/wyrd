@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
-use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::catalog::RegisteredTable;
 use bifrost_oracle::oracle::dispatcher::{
     AttemptEncoder, DispatchError, EligibleSourceLossCause, LiveFrame, NativeOutputTally,
     OraclePeerTransport, PEER_PROTOCOL_VERSION, WorkerAttemptStream,
@@ -21,12 +21,14 @@ use bifrost_oracle::oracle::peer::{
     PeerSecurityAudit, PeerTicketClaims, PeerTicketVerifier, ReservationBinding,
     ReservationOperationV1,
 };
+use bifrost_oracle::scribe::tail_rpc::CaptureRefusal;
 use datafusion::error::DataFusionError;
 use futures_util::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use wyrd_runtime::resources::Workload;
+use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::BifrostSecurityViolationKind;
-use wyrd_spec::vala::api::{ClusterRole, ExecuteFragmentRequest};
+use wyrd_spec::vala::api::{ClusterRole, ExecuteFragmentRequest, FollowerScanAssignment};
 use wyrd_tonic::private_conversion::PrivateConversionError;
 use wyrd_tonic::prost::Message;
 use wyrd_tonic::tonic::{Request, Response, Status};
@@ -337,49 +339,90 @@ impl ScribeFragmentExecutor {
         Self { scribe }
     }
 
-    /// Requires the leader's authorization boundary to cover the one table
-    /// `claims` binds every assignment to, under the identity this Scribe's own
-    /// catalog registers it as.
+    /// Stages one refused fragment for audit and returns the closed outcome its
+    /// leader sees, which names no reason.
     ///
-    /// The registration comes from the node's cache, or from the one lookup the
-    /// follower's schema resolution would otherwise make.
+    /// `tenant` is the tenant this Scribe's own state has bound, if any; a
+    /// tenant only the request names is left out, so a peer cannot write into
+    /// a foreign tenant's audit chain.
+    fn refuse(
+        &self,
+        tenant: Option<DataTenantId>,
+        violation: BifrostSecurityViolationKind,
+        reason: &'static str,
+    ) -> DispatchError {
+        tracing::error!(?violation, reason, "Scribe refused a peer fragment");
+        let audit = self.scribe.fragment_security_audit();
+        match tenant {
+            Some(tenant) => audit.stage_verified_ticket_violation(tenant, violation),
+            None => audit.stage_unverified_ticket_rejection(violation),
+        }
+        DispatchError::Terminal
+    }
+
+    /// Returns the table every assignment reads, from the captures this Scribe
+    /// retains for the query.
+    ///
+    /// Listing decided what the query may read and which registered table that
+    /// is, so a fragment proves only that it reads those captures under the
+    /// same boundary. Nothing is evaluated or looked up again.
     ///
     /// # Errors
-    /// Returns [`DispatchError::Terminal`] when the table does not resolve, or
-    /// the boundary is missing, incomplete or does not cover it.
-    async fn authorize_table(
+    /// Refuses a capture this Scribe does not retain for the query and table,
+    /// and one taken under another permission digest.
+    fn captured_table(
         &self,
-        claims: &PeerTicketClaims,
-        tenant: wyrd_spec::DataTenantId,
-    ) -> Result<(), DispatchError> {
-        let refused = || {
-            tracing::error!("Scribe peer authorization boundary validation failed");
-            DispatchError::Terminal
-        };
-        let boundary = claims.authorization.as_ref().ok_or_else(refused)?;
-        let table =
-            TableRef::parse_fqn(&format!("bifrost.{}", claims.binding)).ok_or_else(refused)?;
-        let table_uid = self
-            .scribe
-            .catalog()
-            .table_uid(&table, tenant)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "Scribe peer table identity could not be resolved");
-                DispatchError::Terminal
-            })?;
-        if boundary.admits(&claims.permission_digest, tenant, &table, &table_uid) {
-            Ok(())
-        } else {
-            Err(refused())
+        tenant: DataTenantId,
+        query_id: uuid::Uuid,
+        permission_digest: &str,
+        assignments: &[FollowerScanAssignment],
+    ) -> Result<Arc<RegisteredTable>, DispatchError> {
+        let tail = self.scribe.tail_service();
+        let mut table = None;
+        for assignment in assignments {
+            let retained = assignment
+                .scribe_provider_cut
+                .as_ref()
+                .ok_or(CaptureRefusal::NotRetained)
+                .and_then(|cut| {
+                    tail.retained_table(
+                        &assignment.binding,
+                        query_id,
+                        cut.capture_id,
+                        permission_digest,
+                    )
+                })
+                .map_err(|refusal| {
+                    let violation = BifrostSecurityViolationKind::PeerAssignmentAuthority;
+                    match refusal {
+                        CaptureRefusal::NotRetained => {
+                            self.refuse(None, violation, "capture is not retained")
+                        }
+                        // The capture itself belongs to this tenant.
+                        CaptureRefusal::Authority => self.refuse(
+                            Some(tenant),
+                            violation,
+                            "capture was taken under another authority",
+                        ),
+                    }
+                })?;
+            table.get_or_insert(retained);
         }
+        table.ok_or_else(|| {
+            self.refuse(
+                None,
+                BifrostSecurityViolationKind::PeerFragment,
+                "fragment has no assignment",
+            )
+        })
     }
 
     /// Executes one Scribe-targeted physical fragment under Scribe's own fence and resources.
     ///
     /// Checks the target fence, verifies the typed peer context, validates
-    /// its claims and assignment-authority digest against the request and its
-    /// authorization boundary against this Scribe's catalog, then
+    /// its claims and assignment-authority digest against the request and
+    /// matches every assignment to a capture this Scribe retains under the
+    /// same permission digest, then
     /// charges a follower lease and returns the result schema with a stream
     /// of the result batches, closed by one [`LiveFrame::Complete`] carrying
     /// the authenticated plan fingerprint, the delivered row and native byte
@@ -387,7 +430,9 @@ impl ScribeFragmentExecutor {
     ///
     /// # Errors
     /// Returns [`DispatchError::Terminal`] for a fence, context, claims,
-    /// authorization, or preflight mismatch, and the follower's start classification otherwise.
+    /// capture, or preflight mismatch, staged once for audit, and the
+    /// follower's start classification otherwise.
+    #[tracing::instrument(name = "bifrost.scribe.fragment", skip_all)]
     pub async fn execute(
         &self,
         request: ExecuteFragmentRequest,
@@ -408,7 +453,11 @@ impl ScribeFragmentExecutor {
                 reservation_is_nil = request.reservation_id.as_uuid().is_nil(),
                 "Scribe fragment target does not match the local owner"
             );
-            return Err(DispatchError::Terminal);
+            return Err(self.refuse(
+                None,
+                BifrostSecurityViolationKind::PeerFence,
+                "target is not this Scribe",
+            ));
         }
         #[cfg(any(test, feature = "test-support"))]
         let gated_fault = take_gated_scribe_fragment_fault(local_role.key.node_id);
@@ -453,16 +502,25 @@ impl ScribeFragmentExecutor {
                 tracing::error!(?error, "Scribe peer context verification failed");
                 DispatchError::Terminal
             })?;
-        let claims = PeerTicketClaims::decode(verified.0.as_slice()).map_err(|error| {
-            tracing::error!(?error, "Scribe peer context claims decode failed");
-            DispatchError::Terminal
-        })?;
+        let malformed = || {
+            self.refuse(
+                None,
+                BifrostSecurityViolationKind::PeerSignature,
+                "claims do not decode",
+            )
+        };
+        let claims = PeerTicketClaims::decode(verified.0.as_slice()).map_err(|_| malformed())?;
         let tenant_id = uuid::Uuid::from_slice(&claims.tenant_id)
             .ok()
-            .and_then(|tenant| wyrd_spec::DataTenantId::new(tenant).ok())
-            .ok_or(DispatchError::Terminal)?;
-        let query_id =
-            uuid::Uuid::from_slice(&claims.query_id).map_err(|_| DispatchError::Terminal)?;
+            .and_then(|tenant| DataTenantId::new(tenant).ok())
+            .ok_or_else(|| {
+                self.refuse(
+                    None,
+                    BifrostSecurityViolationKind::PeerTenant,
+                    "claims name no tenant",
+                )
+            })?;
+        let query_id = uuid::Uuid::from_slice(&claims.query_id).map_err(|_| malformed())?;
         if claims.protocol_version != PEER_PROTOCOL_VERSION
             || claims.leader_node_id.as_slice() != request.leader_fence.node_id.as_uuid().as_bytes()
             || claims.leader_fence != request.leader_fence.fencing_token
@@ -479,8 +537,11 @@ impl ScribeFragmentExecutor {
                     || assignment.scribe_provider_cut.is_none()
             })
         {
-            tracing::error!("Scribe peer physical claims validation failed");
-            return Err(DispatchError::Terminal);
+            return Err(self.refuse(
+                None,
+                BifrostSecurityViolationKind::PeerFragment,
+                "claims do not describe the request",
+            ));
         }
         // Recomputed last, before any provider or tail I/O: the context names
         // the projection closure the leader intended, and
@@ -488,16 +549,24 @@ impl ScribeFragmentExecutor {
         match bifrost_oracle::oracle::peer::assignment_authority_digest_for(&request.assignments) {
             Ok(recomputed) if recomputed == claims.assignment_authority_digest => {}
             _ => {
-                tracing::error!("Scribe peer assignment-authority digest mismatch");
-                return Err(DispatchError::Terminal);
+                return Err(self.refuse(
+                    None,
+                    BifrostSecurityViolationKind::PeerAssignmentAuthority,
+                    "assignments differ from the claims",
+                ));
             }
         }
+        let table = self.captured_table(
+            tenant_id,
+            query_id,
+            &claims.permission_digest,
+            &request.assignments,
+        )?;
         let binding = request
             .assignments
             .first()
             .map(|assignment| assignment.binding.clone())
             .ok_or(DispatchError::Terminal)?;
-        self.authorize_table(&claims, tenant_id).await?;
         let authenticated = AuthenticatedFollowerContext {
             tenant_id,
             table_binding: &binding,
@@ -505,10 +574,15 @@ impl ScribeFragmentExecutor {
             leader_fence: request.leader_fence.clone(),
             local_fence: request.target_fence.clone(),
             query_id,
+            table,
         };
         authenticated_preflight(&request, &authenticated).map_err(|error| {
             tracing::error!(?error, "Scribe physical follower rejected the request");
-            DispatchError::Terminal
+            self.refuse(
+                Some(tenant_id),
+                BifrostSecurityViolationKind::PeerFragment,
+                "request fails its preflight",
+            )
         })?;
         // The Scribe follower runs the local partition count its own pod plan
         // derives, under its pool ceiling. Bytes are charged only as it grows.
@@ -718,18 +792,22 @@ impl OraclePeerService for OraclePeerGrpc {
     ///
     /// # Errors
     /// Returns a conversion, security, or execution status, and a
-    /// permission-denied status for an Oracle-target fragment.
+    /// permission-denied status for an Oracle-target fragment. A request this
+    /// adapter refuses itself is staged for audit first.
     async fn execute_fragment(
         &self,
         request: Request<proto::ExecuteFragmentRequest>,
     ) -> Result<Response<Self::ExecuteFragmentStream>, Status> {
-        let request =
-            ExecuteFragmentRequest::try_from(request.into_inner()).map_err(conversion_status)?;
+        let request = ExecuteFragmentRequest::try_from(request.into_inner()).or_else(|error| {
+            self.audit_denial(BifrostSecurityViolationKind::PeerSignature)?;
+            Err(conversion_status(error))
+        })?;
         let plan_fingerprint = request.plan_fingerprint.clone();
         let (schema, mut stream) = match request.target_fence.role {
             // Oracle peers exchange Analytical stages, never fragments.
             ClusterRole::Oracle => {
                 tracing::warn!("Oracle-target fragment refused: Oracle peers run no fragments");
+                self.audit_denial(BifrostSecurityViolationKind::PeerAudience)?;
                 Err(DispatchError::Terminal)
             }
             ClusterRole::Scribe => {
@@ -739,6 +817,7 @@ impl OraclePeerService for OraclePeerGrpc {
                         .await
                 } else {
                     tracing::error!("Scribe fragment reached a process without the Scribe owner");
+                    self.audit_denial(BifrostSecurityViolationKind::PeerAudience)?;
                     Err(DispatchError::Terminal)
                 }
             }

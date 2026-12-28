@@ -2,15 +2,16 @@
 //!
 //! Mounted only on the mutually authenticated peer listener, so every caller
 //! already presented the cluster `wyrd-peer` certificate. That admits a
-//! trusted cluster process, not a tenant. Listing returns partition metadata,
-//! never rows; user and table authorization happen at Oracle before any
-//! listing is issued, and each live fragment is checked against this Scribe's
-//! own state by the Oracle peer service.
+//! trusted cluster process, not a tenant or a table. Listing returns partition
+//! metadata, never rows, and only for a request this Scribe's
+//! [`TailAdmission`] finds covered by the query's authorization boundary; the
+//! Oracle peer service then checks each fragment against the capture a listing
+//! retained.
 
 use std::sync::Arc;
 
-use bifrost_oracle::scan_sizing::ScanScope;
-use bifrost_oracle::scribe::tail_rpc::{FetchLiveTailService, TailReadError};
+use bifrost_oracle::scribe::tail_rpc::TailReadError;
+use wyrd_server_bifrost::oracle::TailAdmission;
 use wyrd_tonic::private_conversion::PrivateConversionError;
 use wyrd_tonic::tonic::{Request, Response, Status};
 use wyrd_tonic::wyrd::v1::scribe_tail_service_server::{
@@ -23,15 +24,15 @@ use wyrd_tonic::wyrd::v1::{
 
 /// Private gRPC adapter listing this process's live Scribe streams.
 pub struct ScribeTailGrpc {
-    /// Scribe-owned live source whose active partitions are listed.
-    source: Arc<FetchLiveTailService>,
+    /// This Scribe's admission, holding the live source it lists.
+    admission: Arc<TailAdmission>,
 }
 
 impl ScribeTailGrpc {
-    /// Creates the adapter around the server's Scribe live source.
+    /// Creates the adapter around the server's Scribe listing admission.
     #[must_use]
-    pub fn new(source: Arc<FetchLiveTailService>) -> Self {
-        Self { source }
+    pub fn new(admission: Arc<TailAdmission>) -> Self {
+        Self { admission }
     }
 
     /// Returns the generated service wrapper for application-router mounting.
@@ -52,23 +53,18 @@ impl ScribeTailService for ScribeTailGrpc {
     /// nothing; cancelling after leaves it to its release or that expiry.
     ///
     /// # Errors
-    /// Returns invalid-argument for an absent or malformed binding or query
-    /// id or an invalid tail binding, deadline-exceeded when the expiry
-    /// passes before the capture is taken, and internal when Scribe state
-    /// cannot be captured.
+    /// Returns permission-denied, with no reason, for a request without a
+    /// context bound to it or whose boundary does not cover the registered
+    /// table; failed-precondition when it addresses another incarnation of this
+    /// Scribe; deadline-exceeded when the expiry passes before the capture is
+    /// taken; and internal when the catalog or Scribe state cannot be read.
     async fn list_active_streams(
         &self,
         request: Request<ListActiveStreamsRequest>,
     ) -> Result<Response<ListActiveStreamsResponse>, Status> {
-        let request = request.into_inner();
-        let binding = wire_binding(request.binding)?;
-        let query_id = uuid_field(&request.query_id, "query_id")?;
-        let expires_at =
-            std::time::UNIX_EPOCH + std::time::Duration::from_millis(request.expires_at_unix_ms);
-        let scope = ScanScope::from_wire(request.columns, &request.filters);
         let capture = self
-            .source
-            .capture_active_streams(&binding, &scope, query_id, expires_at)
+            .admission
+            .list_wire(request.into_inner())
             .await
             .map_err(tail_status)?;
         Ok(Response::new(ListActiveStreamsResponse {
@@ -105,7 +101,8 @@ impl ScribeTailService for ScribeTailGrpc {
     ) -> Result<Response<ReleaseTailCaptureResponse>, Status> {
         let request = request.into_inner();
         let binding = wire_binding(request.binding)?;
-        self.source
+        self.admission
+            .tail()
             .release_capture(
                 &binding,
                 uuid_field(&request.query_id, "query_id")?,

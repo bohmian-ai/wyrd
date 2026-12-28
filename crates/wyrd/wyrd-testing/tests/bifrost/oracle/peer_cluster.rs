@@ -574,21 +574,6 @@ impl PeerCluster {
         table: &str,
         batch: &arrow::record_batch::RecordBatch,
     ) -> Result<(), JourneyError> {
-        self.ingest_live_into(index, table_ref(table), batch).await
-    }
-
-    /// Writes `batch` into any registered `table`, a built-in one included,
-    /// as [`Self::ingest_live_batch`] does.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::ingest_live_batch`].
-    pub(crate) async fn ingest_live_into(
-        &self,
-        index: usize,
-        table: bifrost_oracle::catalog::TableRef,
-        batch: &arrow::record_batch::RecordBatch,
-    ) -> Result<(), JourneyError> {
         let mut payload = Vec::new();
         {
             let mut writer =
@@ -605,7 +590,9 @@ impl PeerCluster {
             .bifrost_catalog()
             .ok_or_else(|| format!("pod {index} composes no Bifrost catalog"))?;
         let tenant = self.tenant();
-        let (fingerprint, _) = catalog.table_registration(&table, tenant).await?;
+        let (fingerprint, _) = catalog
+            .table_registration(&table_ref(table), tenant)
+            .await?;
         let principal = wyrd_runtime::principal::Principal::new(
             wyrd_spec::auth::PrincipalId::new(uuid::Uuid::now_v7()),
             wyrd_runtime::principal::PrincipalKind::User,
@@ -615,7 +602,7 @@ impl PeerCluster {
         scribe
             .ingest_native_for_test(bifrost_oracle::scribe::NativeIngressTestFrame {
                 principal,
-                table,
+                table: table_ref(table),
                 expected_schema_fingerprint: fingerprint,
                 request_id: RequestId::now_v7(),
                 batch_id: uuid::Uuid::now_v7(),

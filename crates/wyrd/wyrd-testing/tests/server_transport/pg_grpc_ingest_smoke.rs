@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use bifrost_oracle::catalog::{CompactionRegistration, TableRef};
+use bifrost_oracle::catalog::{CompactionRegistration, TableRef, TableUid};
 use bifrost_oracle::contracts::{IngressPayload, Scribe, ScribeIngressFrame};
 use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::oracle::boundary::AuthorizationBoundary;
 use bifrost_oracle::scan_sizing::ScanScope;
 use bifrost_oracle::schema::fingerprint::SchemaFingerprint as ReduxSchemaFingerprint;
 use bifrost_oracle::scribe::{replay::replay_wal_directory, tail_rpc::TonicTailReadTransport};
+use bifrost_oracle::stream_identity::StreamIdentity;
 use bifrost_oracle::tables::{DomainTable, verification::ResultsTable};
 use bytes::Bytes;
 use chrono::Utc;
@@ -35,9 +37,10 @@ use wyrd_runtime::{
 use wyrd_server::AppState;
 use wyrd_server::grpc::{GrpcRouterConfig, build_app_grpc, build_peer_grpc, serve_grpc};
 use wyrd_server_auth::{SystemReadAuthority, SystemReadAuthorityError};
+use wyrd_server_bifrost::oracle::TailListing;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::request_id::RequestId;
-use wyrd_spec::vala::api::TenantTableBinding;
+use wyrd_spec::vala::api::{NodeId, TenantTableBinding};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 use wyrd_tonic::otlp::common::v1::{AnyValue, KeyValue, any_value};
 use wyrd_tonic::otlp::logs::v1::ResourceLogs;
@@ -55,7 +58,7 @@ use wyrd_tonic::tonic::{Code, Request, Status};
 use wyrd_tonic::tonic_health::server::health_reporter;
 use wyrd_tonic::wyrd::v1::bifrost_ingest_service_client::BifrostIngestServiceClient;
 use wyrd_tonic::wyrd::v1::scribe_tail_service_client::ScribeTailServiceClient;
-use wyrd_tonic::wyrd::v1::{InsertBatchRequest, ListActiveStreamsRequest, ProducerTraceContext};
+use wyrd_tonic::wyrd::v1::{InsertBatchRequest, ProducerTraceContext};
 
 /// Seed one additional data tenant through the composed fixture's operator.
 ///
@@ -121,18 +124,44 @@ fn tail_binding(tenant: DataTenantId) -> TenantTableBinding {
     }
 }
 
-/// Builds one raw `ListActiveStreams` request; the mTLS peer certificate is
-/// the only credential.
-fn list_request(binding: TenantTableBinding) -> Request<ListActiveStreamsRequest> {
-    Request::new(ListActiveStreamsRequest {
-        binding: Some(binding.into()),
-        query_id: uuid::Uuid::new_v4().as_bytes().to_vec(),
-        expires_at_unix_ms: u64::try_from(
-            (chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp_millis(),
-        )
-        .expect("a future deadline is positive"),
-        ..Default::default()
-    })
+/// The authority of a reader of `tenant`'s tail table as `state`'s catalog
+/// registers it.
+///
+/// # Panics
+///
+/// Panics when the server exposes no catalog or the table is not registered.
+async fn tail_authority(state: &AppState, tenant: DataTenantId) -> AuthorizationBoundary {
+    let table = TableRef::new(BifrostNamespace::Datasets, TAIL_TABLE);
+    let table_uid = state
+        .bifrost_catalog()
+        .expect("composed server exposes its Bifrost catalog")
+        .table_uid(&table, tenant)
+        .await
+        .expect("the tail table is registered");
+    AuthorizationBoundary::for_test(tenant, &[(table, table_uid)])
+}
+
+/// Names one listing of `binding` under `authorization`, addressed to the
+/// Scribe `stream` identifies.
+///
+/// # Panics
+///
+/// Panics when the fixture epoch is negative.
+fn tail_listing<'a>(
+    stream: StreamIdentity,
+    binding: &'a TenantTableBinding,
+    scope: &'a ScanScope,
+    authorization: &'a AuthorizationBoundary,
+) -> TailListing<'a> {
+    TailListing {
+        node_id: NodeId::new(stream.node_id.as_uuid()),
+        fence: u64::try_from(stream.writer_epoch.as_i64()).expect("a non-negative epoch"),
+        binding,
+        scope,
+        query_id: uuid::Uuid::new_v4(),
+        authorization,
+        expires_at: std::time::SystemTime::now() + Duration::from_secs(30),
+    }
 }
 
 /// Creates the server-verified identity used to seed the embedded Scribe.
@@ -143,6 +172,28 @@ fn test_principal(tenant: DataTenantId) -> Principal {
         tenant,
         PermissionSet::new(),
     )
+}
+
+/// Registers the tail fixture table of `tenant`.
+///
+/// # Panics
+///
+/// Panics if the composed server exposes no Bifrost catalog or refuses the
+/// registration.
+async fn register_tail_table(state: &AppState, tenant: DataTenantId) {
+    state
+        .bifrost_catalog()
+        .expect("composed server exposes its Bifrost catalog")
+        .register_dataset(
+            tenant,
+            wyrd_spec::auth::Attribution::unresolved(),
+            TableRef::new(BifrostNamespace::Datasets, TAIL_TABLE),
+            vec![Field::new("value", DataType::Int64, false)],
+            None,
+            CompactionRegistration::default(),
+        )
+        .await
+        .expect("tail fixture dataset registers for the authenticated tenant");
 }
 
 /// Seeds two logical rows through the production embedded Scribe boundary.
@@ -156,22 +207,10 @@ fn test_principal(tenant: DataTenantId) -> Principal {
 /// Panics if the composed server exposes no Bifrost catalog or Scribe, if
 /// dataset registration fails, or if Scribe does not admit both rows.
 async fn seed_tail_rows(state: &AppState, tenant: DataTenantId) {
+    register_tail_table(state, tenant).await;
     let rows = non_empty_tail_batch();
     let principal = test_principal(tenant);
     let table = TableRef::new(BifrostNamespace::Datasets, TAIL_TABLE);
-    state
-        .bifrost_catalog()
-        .expect("composed server exposes its Bifrost catalog")
-        .register_dataset(
-            tenant,
-            wyrd_spec::auth::Attribution::unresolved(),
-            table.clone(),
-            vec![Field::new("value", DataType::Int64, false)],
-            None,
-            CompactionRegistration::default(),
-        )
-        .await
-        .expect("tail fixture dataset registers for the authenticated tenant");
     let request_id = RequestId::now_v7();
     let measured_wire_bytes = rows.get_array_memory_size();
     let admission = Scribe::ingest_frame(
@@ -932,7 +971,8 @@ async fn batch_ingest_span_links_each_producer_context() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// Lists the seeded live partition through the mTLS generated-tonic client.
+/// The seeded live partition is listed alike through the mTLS generated-tonic
+/// client and by the server's own Oracle, which skips the RPC.
 ///
 /// # Panics
 /// Panics if discovery fails or names another stream than the local Scribe.
@@ -944,50 +984,54 @@ async fn scribe_tail_tonic_lists_seeded_partition() {
     let state = server.state();
     let tenant = server.data_tenant_id();
     seed_tail_rows(state, tenant).await;
-    let stream = state
+    let scribe = state
         .bifrost_ingest()
-        .expect("embedded state retains Scribe")
-        .tail_service()
-        .stream();
+        .expect("embedded state retains Scribe");
+    let stream = scribe.tail_service().stream();
 
     let (bind, shutdown, authority) = serve_peer_grpc(state).await;
     let remote = TonicTailReadTransport::new(ScribeTailServiceClient::new(
         connect_peer_channel(bind, &authority).await,
     ));
-    let streams = remote
-        .list_active_streams(
-            tail_binding(tenant),
-            &ScanScope::default(),
-            uuid::Uuid::new_v4(),
-            std::time::SystemTime::now() + std::time::Duration::from_secs(30),
-        )
-        .await
-        .expect("authorized discovery lists the seeded partition")
-        .streams;
-    assert_eq!(streams.len(), 1, "one live partition holds the seeded rows");
-    assert_eq!(
-        streams[0].stream.node_id.as_uuid(),
-        stream.node_id.as_uuid()
-    );
-    assert_eq!(
-        streams[0].stream.writer_epoch,
-        u64::try_from(stream.writer_epoch.as_i64()).expect("fixture epoch is non-negative")
-    );
+    let (binding, scope) = (tail_binding(tenant), ScanScope::default());
+    let boundary = tail_authority(state, tenant).await;
+    let listing = tail_listing(stream, &binding, &scope, &boundary);
+    let listed = [
+        remote
+            .list_active_streams(listing.to_wire().expect("the listing encodes"))
+            .await,
+        scribe
+            .tail_admission()
+            .list(tail_listing(stream, &binding, &scope, &boundary))
+            .await,
+    ];
+    for capture in listed {
+        let capture = capture.expect("authorized discovery lists the seeded partition");
+        let [listed] = capture.streams.as_slice() else {
+            panic!("one live partition holds the seeded rows: {capture:?}");
+        };
+        assert_eq!(listed.stream.node_id.as_uuid(), stream.node_id.as_uuid());
+        assert_eq!(
+            listed.stream.writer_epoch,
+            u64::try_from(stream.writer_epoch.as_i64()).expect("a non-negative epoch")
+        );
+        assert!(capture.capture_id.is_some(), "the listed rows are retained");
+    }
     shutdown.cancel();
 
     server.shutdown().await.expect("server shuts down");
 }
 
-/// Listing trusts the mTLS-authenticated internal peer and is scoped to one table.
+/// A listing reads the one registered table its authority covers. The peer
+/// certificate only reaches the endpoint: it opens no table by itself.
 ///
-/// The peer certificate is the only credential, and any cluster peer may list
-/// any tenant's table: that is the accepted listing trust model, and no ticket
-/// is presented. What it lists is still exactly the named tenant table, so
-/// another tenant's live rows and another table of the same tenant never
-/// appear.
+/// An authorized listing of an idle table reports the table's revision and
+/// retains nothing. A table that is not registered, another tenant's table and
+/// a request without its context are refused before anything is captured.
 ///
 /// # Panics
-/// Panics when a listing fails or names another tenant's or table's partitions.
+/// Panics when an authorized listing fails or names another tenant's
+/// partitions, or a refused one is answered or reaches a capture.
 #[tokio::test]
 async fn scribe_tail_listing_trusts_the_peer_and_scopes_to_the_table() {
     let server = WyrdTestServer::start_in_process()
@@ -999,42 +1043,76 @@ async fn scribe_tail_listing_trusts_the_peer_and_scopes_to_the_table() {
     seed_tenant(&server, owner_tenant, "tail-owner").await;
     seed_tenant(&server, other_tenant, "tail-other").await;
     seed_tail_rows(state, owner_tenant).await;
+    register_tail_table(state, other_tenant).await;
+    let tail = state
+        .bifrost_ingest()
+        .expect("embedded state retains Scribe")
+        .tail_service();
 
     let (bind, shutdown, authority) = serve_peer_grpc(state).await;
     let mut client = ScribeTailServiceClient::new(connect_peer_channel(bind, &authority).await);
+    let scope = ScanScope::default();
+    let owner = tail_authority(state, owner_tenant).await;
+    let other = tail_authority(state, other_tenant).await;
+    let wire = |binding: &TenantTableBinding, boundary: &AuthorizationBoundary| {
+        tail_listing(tail.stream(), binding, &scope, boundary)
+            .to_wire()
+            .expect("the listing encodes")
+    };
 
-    let owner = client
-        .list_active_streams(list_request(tail_binding(owner_tenant)))
+    let seeded = client
+        .list_active_streams(wire(&tail_binding(owner_tenant), &owner))
         .await
-        .expect("the internal peer lists the owner's table")
+        .expect("the owner's table is listed")
         .into_inner();
-    assert_eq!(
-        owner.streams.len(),
-        1,
-        "the owner's seeded partition is listed"
-    );
+    assert_eq!(seeded.streams.len(), 1, "the seeded partition is listed");
+    assert_eq!(tail.retained_captures_for_test(), 1);
 
-    let other = client
-        .list_active_streams(list_request(tail_binding(other_tenant)))
+    let idle = client
+        .list_active_streams(wire(&tail_binding(other_tenant), &other))
         .await
-        .expect("the internal peer lists another tenant's table")
-        .into_inner();
-    assert!(
-        other.streams.is_empty(),
-        "another tenant never sees the owner's rows"
-    );
-
-    let mut other_table = tail_binding(owner_tenant);
-    other_table.table = "tail_events_absent".to_owned();
-    let absent = client
-        .list_active_streams(list_request(other_table))
-        .await
-        .expect("the internal peer lists an idle table")
+        .expect("a registered idle table is listed")
         .into_inner();
     assert!(
-        absent.streams.is_empty(),
-        "another table never sees these rows"
+        idle.streams.is_empty(),
+        "another tenant's rows never appear"
     );
+    assert!(idle.capture_id.is_empty());
+    assert_eq!(tail.retained_captures_for_test(), 1);
+
+    let unregistered = TenantTableBinding {
+        table: "tail_events_absent".to_owned(),
+        ..tail_binding(owner_tenant)
+    };
+    let absent = AuthorizationBoundary::for_test(
+        owner_tenant,
+        &[(
+            TableRef::new(BifrostNamespace::Datasets, &unregistered.table),
+            TableUid::from_bytes([1; 16]),
+        )],
+    );
+    let mut bare = wire(&tail_binding(owner_tenant), &owner);
+    bare.context = None;
+    let attempts = tail.capture_attempts_for_test();
+    for (refused, request) in [
+        ("an unregistered table", wire(&unregistered, &absent)),
+        (
+            "another tenant's table",
+            wire(&tail_binding(owner_tenant), &other),
+        ),
+        ("a certificate alone", bare),
+    ] {
+        let status = client
+            .list_active_streams(request)
+            .await
+            .expect_err("the listing is refused");
+        assert_eq!(status.code(), Code::PermissionDenied, "{refused}");
+        assert_eq!(
+            status.message(),
+            "tail authorization failed: tail listing is not authorized"
+        );
+    }
+    assert_eq!(tail.capture_attempts_for_test(), attempts);
     shutdown.cancel();
 
     server.shutdown().await.expect("server shuts down");

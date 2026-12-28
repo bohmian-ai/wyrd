@@ -68,10 +68,6 @@ pub struct PeerTicketClaims {
     /// Admitted query execution deadline, independent of context acceptance expiry.
     #[prost(int64, tag = "16")]
     pub execution_deadline_unix_ms: i64,
-    /// The boundary `permission_digest` stands for. The follower recomputes
-    /// the digest from it, and refuses a table it does not cover.
-    #[prost(message, optional, tag = "17")]
-    pub authorization: Option<super::boundary::AuthorizationBoundary>,
 }
 
 impl PeerTicketClaims {
@@ -671,6 +667,115 @@ impl ReservationTicketClaims {
     }
 }
 
+/// Typed context for exactly one live listing.
+///
+/// The listing request itself names the table, scan scope, query attempt,
+/// capture expiry and canonical authorization boundary; `body_digest` binds
+/// all of them to the one Scribe incarnation this context addresses.
+#[derive(Clone, PartialEq, Message)]
+pub struct ListingTicketClaims {
+    /// Fixed private protocol version.
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    /// Scribe node UUID bytes this listing is addressed to.
+    #[prost(bytes, tag = "2")]
+    pub destination_node_id: Vec<u8>,
+    /// Scribe writer epoch, preventing a restarted Scribe from answering for
+    /// the incarnation the leader froze.
+    #[prost(uint64, tag = "3")]
+    pub destination_fence: u64,
+    /// Digest of the exact request this context authorizes, as
+    /// [`listing_body_digest`] computes it.
+    #[prost(string, tag = "4")]
+    pub body_digest: String,
+    /// Short context acceptance expiry, distinct from the capture's.
+    #[prost(int64, tag = "5")]
+    pub expires_at_ms: i64,
+}
+
+impl ListingTicketClaims {
+    /// Builds the claims for one request to the Scribe `node_id` at `fence`.
+    #[must_use]
+    pub fn new(node_id: NodeId, fence: u64, body_digest: String, expires_at_ms: i64) -> Self {
+        Self {
+            protocol_version: super::dispatcher::PEER_PROTOCOL_VERSION,
+            destination_node_id: audience_bytes(node_id),
+            destination_fence: fence,
+            body_digest,
+            expires_at_ms,
+        }
+    }
+
+    /// Encodes these claims as one bounded private-plane context.
+    ///
+    /// # Errors
+    /// Returns [`PeerSecurityError::Encoding`] when the claims exceed
+    /// [`MAX_LISTING_CONTEXT_BYTES`].
+    pub fn to_context(&self) -> Result<PeerContext, PeerSecurityError> {
+        encode_context(self, MAX_LISTING_CONTEXT_BYTES)
+    }
+
+    /// Checks the protocol, destination and body against the receiver's own
+    /// identity and the exact request it received.
+    ///
+    /// A pure comparison with no IO; the caller checks the expiry against its
+    /// own clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PeerSecurityError::Operation`] for another protocol version,
+    /// [`PeerSecurityError::Audience`] for another node,
+    /// [`PeerSecurityError::Fence`] for another writer epoch, and
+    /// [`PeerSecurityError::Body`] for a request the digest does not describe.
+    pub fn verify(
+        &self,
+        node_id: NodeId,
+        fence: u64,
+        body_digest: &str,
+    ) -> Result<(), PeerSecurityError> {
+        if self.protocol_version != super::dispatcher::PEER_PROTOCOL_VERSION {
+            return Err(PeerSecurityError::Operation);
+        }
+        if self.destination_node_id != audience_bytes(node_id) {
+            return Err(PeerSecurityError::Audience);
+        }
+        if self.destination_fence != fence {
+            return Err(PeerSecurityError::Fence);
+        }
+        if self.body_digest != body_digest {
+            return Err(PeerSecurityError::Body);
+        }
+        Ok(())
+    }
+}
+
+/// Hard cap on a listing request's body before any digest or decode, the size
+/// tonic already limits a received message to.
+pub const MAX_LISTING_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Computes the canonical digest of one listing request's raw body.
+///
+/// Both sides call this over the encoded request with its context field
+/// cleared, so a matching digest proves the Scribe is acting on exactly the
+/// request the leader described.
+///
+/// # Errors
+///
+/// Returns [`PeerSecurityError::Body`] when the body is empty or exceeds
+/// [`MAX_LISTING_BODY_BYTES`], before any hashing occurs.
+pub fn listing_body_digest(body: &[u8]) -> Result<String, PeerSecurityError> {
+    if body.is_empty() || body.len() > MAX_LISTING_BODY_BYTES {
+        return Err(PeerSecurityError::Body);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"wyrd.oracle.peer.listing.body.v1\0");
+    hash.update((body.len() as u64).to_be_bytes());
+    hash.update(body);
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// Hard cap on listing context bytes, checked before decoding.
+pub const MAX_LISTING_CONTEXT_BYTES: usize = 1024;
 /// Hard cap on fragment context bytes, checked before decoding.
 pub const MAX_FRAGMENT_CONTEXT_BYTES: usize = 16 * 1024;
 /// Hard cap on reservation context bytes; a reservation binds two fenced node

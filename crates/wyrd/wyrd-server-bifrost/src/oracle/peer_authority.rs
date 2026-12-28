@@ -91,7 +91,7 @@ impl fmt::Debug for OraclePeerAuthority {
 }
 
 /// Returns whether `expires_at_ms` is still live and within the context window.
-fn context_expiry_valid(expires_at_ms: i64, now: DateTime<Utc>) -> bool {
+pub(super) fn context_expiry_valid(expires_at_ms: i64, now: DateTime<Utc>) -> bool {
     let Some(max_expiry) = now.checked_add_signed(MAX_CONTEXT_TTL) else {
         return false;
     };
@@ -512,7 +512,7 @@ fn stage_binding_violation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use bifrost_oracle::oracle::peer::{
         PeerSecurityAudit, ReservationOperationV1, StageOperationV1,
@@ -521,13 +521,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// One captured audit call, where `None` denotes the system chain.
-    type AuditCall = (Option<DataTenantId>, BifrostSecurityViolationKind);
+    pub(in crate::oracle) type AuditCall = (Option<DataTenantId>, BifrostSecurityViolationKind);
 
     /// Captures the two audit paths without replacing authority verification.
     #[derive(Default)]
-    struct RecordingPeerAudit {
+    pub(in crate::oracle) struct RecordingPeerAudit {
         /// Ordered audit calls.
-        calls: Mutex<Vec<AuditCall>>,
+        pub(in crate::oracle) calls: Mutex<Vec<AuditCall>>,
     }
 
     impl PeerSecurityAudit for RecordingPeerAudit {
@@ -658,7 +658,6 @@ mod tests {
             projection_digest: "projection".to_owned(),
             permission_digest: "permission".to_owned(),
             assignment_authority_digest: "assignment-authority".to_owned(),
-            authorization: None,
         }
     }
 

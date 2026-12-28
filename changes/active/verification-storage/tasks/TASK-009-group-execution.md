@@ -54,8 +54,8 @@ scheduling matrix.
 
 ## Execution record
 
-Tested tree: the commit that adds this section, on
-`task/verification-storage/TASK-009` from `9fcc5f70b`. The journeys start a
+Tested tree: `13315aac3`, on `task/verification-storage/TASK-009` from
+`9fcc5f70b`. The [round 1 repair](#repair-of-review-round-1) records its own. The journeys start a
 server on the selected queue with the two private tables and assert that it
 does. No ordinary server selects them.
 
@@ -64,7 +64,6 @@ does. No ordinary server selects them.
 | `mise run dev:journey -- server_verification` selecting `a_snapshot_holds_what_was_ingested_before_it_was_due` | 1 passed |
 | `mise run dev:journey -- server_verification` with exactly `a_selection_costs_one_statement_at_any_size`, `publication::a_page_costs_two_statements_at_any_size` and `reads::a_detail_costs_one_statement_whatever_its_history` | 3 passed |
 | `mise run dev:test -- wyrd-server-verification 'test(groups::) \| test(history::) \| test(published::)'` | 15 passed |
-| `mise run dev:test -- vala-verify-history 'all()'` | 24 passed |
 | `mise run dev:test -- vala-verify 'test(claim::)'` | 21 passed |
 | `mise run lints`, before the last edit to `selected.rs` | passed |
 | `mise exec -- cargo clippy --locked -p wyrd-testing --test server_verification -- -D warnings`, after it | passed |
@@ -135,8 +134,11 @@ Where each acceptance item is proved:
 2. `a_nested_source_is_read_once_and_listed_wherever_it_is_named` and
    `a_selection_is_whole_or_deferred` cover nested reuse, repeats, a hidden
    input, winning frame and published end, pressure at three levels and the
-   return to baseline. `an_unpublished_input_defers_only_within_its_bound`
-   covers both new deferrals.
+   return to baseline. `many_sources_are_charged_before_they_are_kept` and
+   `the_directory_of_many_ends_is_charged_while_it_is_held` cover the
+   directories and published versions of many sources.
+   `an_unpublished_input_defers_only_within_its_bound` covers both new
+   deferrals.
 3. `a_selection_costs_one_statement_at_any_size` holds the table and plan
    above.
 4. The first journey also runs the refund Service: passed, failed, failed,
@@ -164,3 +166,46 @@ Limits:
   was sent.
 - Deferral under a hidden frame or memory pressure is proved at the reader and
   the outcome mapping, not through a running worker.
+
+### Repair of review round 1
+
+Tested tree: the commit that adds this section, on `843ea10f2`.
+
+**Uncharged memory.** A selection of many sources could hold more than its
+budget, because only payloads were charged. Now charged before they are made:
+
+- `EndReader`: its map, its boxed chain readers and the map of answers. The
+  answers come back in `Ends`, which owns their charge and only lends the
+  map, so neither outlives the other. The lifecycle publisher uses the same
+  reader. A page whose directory does not
+  fit is halved, as one whose frames do not fit already was.
+- `Pinned`: each source's entries in every map and list of its level and of
+  the selection, and its text in the statement, before the source is named.
+- `Level`: each published version, its error text included, before it is
+  copied out of the batch. A repeated version gives its charge back. The
+  published end is found in place, so versions are no longer cloned.
+
+Every refusal is `HistoryError::Pressure`, which defers without an attempt.
+
+**Test selection.** The `all()` row is gone. The named reader and
+winning-outcome tests below replace it.
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- vala-verify-history` selecting exactly `the_directory_of_many_ends_is_charged_while_it_is_held`, `a_judged_outcome_is_charged_for_what_it_keeps` and `an_end_is_read_from_its_selected_revision_alone` | 3 passed |
+| `mise run dev:test -- wyrd-server-verification` selecting exactly `many_sources_are_charged_before_they_are_kept`, `a_nested_source_is_read_once_and_listed_wherever_it_is_named` and `a_selection_is_whole_or_deferred` | 3 passed |
+| `mise run dev:journey -- server_verification` selecting exactly `a_snapshot_holds_what_was_ingested_before_it_was_due`, `a_selection_costs_one_statement_at_any_size`, `publication::a_page_costs_two_statements_at_any_size` and `reads::a_detail_costs_one_statement_whatever_its_history` | 4 passed |
+| `mise run dev:lint` for `vala-verify-history`, `bifrost-oracle` and `wyrd-server-verification` | passed |
+| `mise exec -- cargo clippy --locked -p vala-verify-history -p wyrd-server-verification --lib --tests -- -D warnings` | passed |
+| `mise run fmt:check`, `mise run check:tenant-isolation`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+
+`many_sources_are_charged_before_they_are_kept` resolves 50 sources, half of
+them refused with 16 KiB of error text. It is refused one byte short of its
+directories, before anything is read, and one byte short of its peak. Each
+refusal and the whole read return the ledger to zero. The test failed when
+the source entries, the error text or the release of a repeated version was
+taken out of the accounting in turn.
+
+Limits: directory charges are upper bounds computed from entry sizes, not
+allocator measurements. Refusal is proved at the reader. No running worker
+was put under pressure.

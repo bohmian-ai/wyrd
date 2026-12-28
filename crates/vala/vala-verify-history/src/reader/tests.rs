@@ -652,13 +652,20 @@ fn an_end_is_read_from_its_selected_revision_alone() {
         expected.push((key.execution, case, None));
     }
 
-    let mut reader = EndReader::new(&ledger, &wanted);
+    let mut reader = EndReader::new(&ledger, &wanted).expect("room for its directory");
     for frame in stored {
         let charge = ledger.try_charge(frame.bytes.len() as u64).expect("room");
         reader.take(HeldFrame::new(frame, charge));
     }
-    let mut read = reader.finish();
-    assert_eq!(ledger.used(), 0, "no payload outlives its revision");
+    let super::Ends {
+        mut read,
+        _memory: memory,
+    } = reader.finish();
+    assert_eq!(
+        ledger.used(),
+        memory.bytes(),
+        "no payload outlives its revision"
+    );
     assert_eq!(read.len(), expected.len());
     for (execution, case, end) in expected {
         let read = read.remove(&execution).expect("one answer each");
@@ -710,13 +717,14 @@ fn a_judged_outcome_is_charged_for_what_it_keeps() {
     };
     let won = after(&[turn(), Fact::Selected(Cow::Owned(selected))]);
     let judged = |ledger: &ByteLedger, revision: &Candidate| {
-        let mut reader = EndReader::judged(ledger, &[(key(), revision.pointer())]);
+        let selected = [(key(), revision.pointer())];
+        let mut reader = EndReader::judged(ledger, &selected)?;
         for frame in frames(revision) {
             let charge = ledger.try_charge(frame.bytes.len() as u64).expect("room");
             reader.take(HeldFrame::new(frame, charge));
         }
-        let read = reader.finish().remove(&key().execution);
-        read.expect("one answer")
+        let mut ends = reader.finish();
+        ends.drain().next().expect("one answer").1
     };
 
     let ledger = ByteLedger::new(u64::MAX);
@@ -749,7 +757,9 @@ fn a_judged_outcome_is_charged_for_what_it_keeps() {
         "{unfinished:?}"
     );
     let stored: usize = frames(&won).iter().map(|frame| frame.bytes.len()).sum();
-    let small = ByteLedger::new(stored as u64 + 1024);
+    let directory = EndReader::judged(&ledger, &[(key(), won.pointer())]).map(|_| ledger.used());
+    let directory = directory.expect("room for its directory");
+    let small = ByteLedger::new(directory + stored as u64 + 1024);
     let refused = judged(&small, &won);
     assert!(
         matches!(refused, Err(HistoryError::Pressure(_))),
@@ -760,4 +770,48 @@ fn a_judged_outcome_is_charged_for_what_it_keeps() {
         (0, 0),
         "a refusal keeps memory"
     );
+}
+
+/// The directory of many selected revisions is charged before it is made and
+/// until its answers are dropped. Without room for all of it nothing is made
+/// or kept, whichever way the revisions are to be read.
+///
+/// # Panics
+/// Panics when a directory is uncharged, made without room, or kept.
+#[test]
+fn the_directory_of_many_ends_is_charged_while_it_is_held() {
+    let input = Candidate::input(key(), &admission(), &ByteLedger::new(u64::MAX));
+    let pointer = input.expect("the input fits").pointer();
+    let selected: Vec<_> = (0..50)
+        .map(|_| {
+            let execution = ExecutionId::new_v7();
+            (HistoryKey { execution, ..key() }, pointer)
+        })
+        .collect();
+
+    let ledger = ByteLedger::new(u64::MAX);
+    let reader = EndReader::judged(&ledger, &selected).expect("room");
+    let needed = ledger.used();
+    let chains = selected.len() * size_of::<super::ChainReader>();
+    assert!(needed > chains as u64, "{needed} bytes for {chains}");
+    let ends = reader.finish();
+    assert_eq!(ends.read.len(), selected.len());
+    let answers = selected.len() * size_of::<(ExecutionId, Result<crate::Judged, HistoryError>)>();
+    assert!(ledger.used() > answers as u64, "the answers stay charged");
+    drop(ends);
+    assert_eq!(ledger.used(), 0);
+
+    let tight = ByteLedger::new(needed - 1);
+    let refused = EndReader::judged(&tight, &selected).err();
+    assert!(
+        matches!(refused, Some(HistoryError::Pressure(_))),
+        "{refused:?}"
+    );
+    let tight = ByteLedger::new(chains as u64);
+    let refused = EndReader::new(&tight, &selected).err();
+    assert!(
+        matches!(refused, Some(HistoryError::Pressure(_))),
+        "{refused:?}"
+    );
+    assert_eq!(tight.used(), 0, "a refusal keeps memory");
 }

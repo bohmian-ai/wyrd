@@ -144,15 +144,15 @@ impl Store {
         result
     }
 
-    /// Publish that the execution of `input` was refused before it activated
-    /// one.
-    fn refuse(&mut self, input: &Candidate) {
+    /// Publish that the execution of `input` was refused, for `reason`, before
+    /// it activated one.
+    fn refuse(&mut self, input: &Candidate, reason: &str) {
         let mut version = Self::version(input, 1, "errored");
         version.text.remove("input_digest");
         version.text.extend([
             ("disposition", "error".to_owned()),
             ("error_code", "WYRD_VERIFICATION_429_QUEUE_FULL".to_owned()),
-            ("error_message", "full".to_owned()),
+            ("error_message", reason.to_owned()),
         ]);
         self.rows.push(version);
     }
@@ -224,7 +224,7 @@ impl Store {
     ) -> (Result<Slots, StateError>, Vec<[Vec<ExecutionId>; 2]>) {
         let mut asked = Vec::new();
         let slots = (|| {
-            let mut pinned = Pinned::new(self.tenant, ledger, selector);
+            let mut pinned = Pinned::new(self.tenant, ledger, selector)?;
             while let Some(mut level) = pinned.level()? {
                 let inputs: Vec<_> = level.inputs.keys().copied().collect();
                 let results: Vec<_> = level.results.keys().copied().collect();
@@ -326,7 +326,7 @@ fn a_nested_source_is_read_once_and_listed_wherever_it_is_named() {
     let shared = store.turn(&json!({"answer": "yes", "turn": 2}));
     let result = store.win(&shared, "failed");
     let refused = store.turn(&json!({"answer": "refused"}));
-    store.refuse(&refused);
+    store.refuse(&refused, "full");
     let unread = store.admit(json!({}), None);
     let turns = [(&shared, Some(result)), (&refused, None)];
     let nested = selecting(&[("turns", "inputs.turn", &turns)]);
@@ -451,4 +451,87 @@ fn a_selection_is_whole_or_deferred() {
     )]);
     let (read, _) = store.resolve(&ledger, &another);
     assert!(matches!(read, Err(StateError::Corrupt(_))), "{read:?}");
+}
+
+/// Everything kept of many sources is charged before it is: the directories
+/// that name them, before anything is read, and each published version with
+/// its error text. A process one byte short of either is only busy and keeps
+/// nothing, and one with exactly that room reads every source.
+///
+/// # Panics
+/// Panics when a directory or version is uncharged, or a refusal is another
+/// failure or keeps memory.
+#[test]
+fn many_sources_are_charged_before_they_are_kept() {
+    const SOURCES: usize = 50;
+    let mut store = Store::new();
+    let reason = "x".repeat(16 * 1024);
+    let sources: Vec<_> = (0..SOURCES)
+        .map(|turn| {
+            let source = store.turn(&json!(turn));
+            let result = if turn % 2 == 0 {
+                Some(store.win(&source, "passed"))
+            } else {
+                store.refuse(&source, &reason);
+                None
+            };
+            (source, result)
+        })
+        .collect();
+    let listed: Vec<_> = sources.iter().map(|(source, won)| (source, *won)).collect();
+    let selector = selecting(&[
+        ("answered", "requirements.answered.outcome", &listed),
+        ("turns", "inputs.turn", &listed),
+    ]);
+
+    let named = |ledger: &ByteLedger| {
+        let mut pinned = Pinned::new(store.tenant, ledger, &selector)?;
+        let level = pinned.level()?;
+        Ok::<_, StateError>((level.is_some(), ledger.used()))
+    };
+    let ledger = ByteLedger::new(u64::MAX);
+    let (read, directories) = named(&ledger).expect("there is room");
+    assert!(read && directories > (SOURCES * size_of::<Entries>()) as u64);
+    assert_eq!(ledger.used(), 0);
+    let short = ByteLedger::new(directories - 1);
+    let refused = named(&short);
+    assert!(matches!(refused, Err(StateError::Busy)), "{refused:?}");
+    assert_eq!(short.used(), 0, "a refusal keeps memory");
+
+    let peak = |store: &Store| {
+        let ledger = ByteLedger::new(u64::MAX);
+        let (whole, _) = store.resolve(&ledger, &selector);
+        let whole = shown(&whole.expect("it is whole"));
+        assert_eq!(whole["turns"], json!((0..SOURCES).collect::<Vec<_>>()));
+        assert_eq!(ledger.used(), 0);
+        ledger.peak()
+    };
+    let needed = peak(&store);
+    let mut terse = store.clone();
+    for row in &mut terse.rows {
+        if let Some(reason) = row.text.get_mut("error_message") {
+            reason.truncate(1);
+        }
+    }
+    let texts = (SOURCES / 2 * (reason.len() - 1)) as u64;
+    assert!(
+        needed >= peak(&terse) + texts,
+        "a kept reason is not charged"
+    );
+    let mut repeated = store.clone();
+    let versions = store.rows.iter().filter(|row| row.part == 0);
+    repeated.rows.extend(versions.cloned());
+    assert_eq!(peak(&repeated), needed, "a repeated version stays charged");
+
+    for room in [directories, directories + texts, needed - 1] {
+        let tight = ByteLedger::new(room);
+        let (read, _) = store.resolve(&tight, &selector);
+        assert!(matches!(read, Err(StateError::Busy)), "{room}: {read:?}");
+        assert_eq!(tight.used(), 0, "a refused read of {room} keeps memory");
+    }
+    let tight = ByteLedger::new(needed);
+    let (read, _) = store.resolve(&tight, &selector);
+    assert!(read.is_ok(), "{:?}", read.err());
+    drop(read);
+    assert_eq!(tight.used(), 0);
 }

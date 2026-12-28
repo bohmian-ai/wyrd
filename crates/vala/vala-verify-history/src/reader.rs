@@ -461,6 +461,33 @@ pub struct EndReader<T = End> {
     ends: HashMap<ExecutionId, Ending<T>>,
     /// Reads a verified revision, charging what it keeps to the given charge.
     decode: fn(&Verified, ByteCharge) -> Result<T, HistoryError>,
+    /// The allocations of [`Self::ends`] and of the answers made from it.
+    memory: ByteCharge,
+}
+
+/// What each execution's revision was read as, or why it cannot be used.
+///
+/// The map stays charged for as long as it exists, so it is only lent out.
+/// What an answer itself keeps is charged by the answer.
+pub struct Ends<T = End> {
+    /// Each answer by its execution.
+    read: HashMap<ExecutionId, Result<T, HistoryError>>,
+    /// Charged for the allocation of [`Self::read`], and dropped after it.
+    _memory: ByteCharge,
+}
+
+impl<T> Ends<T> {
+    /// What the revision of `execution` was read as; `None` when it was not
+    /// selected.
+    #[must_use]
+    pub fn get(&self, execution: ExecutionId) -> Option<&Result<T, HistoryError>> {
+        self.read.get(&execution)
+    }
+
+    /// Take every answer out, leaving the map charged.
+    pub fn drain(&mut self) -> impl Iterator<Item = (ExecutionId, Result<T, HistoryError>)> + '_ {
+        self.read.drain()
+    }
 }
 
 /// One execution of an [`EndReader`].
@@ -473,30 +500,53 @@ enum Ending<T> {
 
 impl EndReader {
     /// A reader of how the revision each of `selected` names ends, charged to
-    /// `ledger`.
-    #[must_use]
-    pub fn new(ledger: &ByteLedger, selected: &[(HistoryKey, Pointer)]) -> Self {
+    /// `ledger` from the directory of them on.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::Pressure`] when that directory does not fit,
+    /// before it is allocated.
+    pub fn new(
+        ledger: &ByteLedger,
+        selected: &[(HistoryKey, Pointer)],
+    ) -> Result<Self, HistoryError> {
         Self::of(ledger, selected, |revision, _| revision.end())
     }
 }
 
 impl EndReader<Judged> {
     /// A reader of what the outcome each of `selected` names judged, charged
-    /// to `ledger`.
-    #[must_use]
-    pub fn judged(ledger: &ByteLedger, selected: &[(HistoryKey, Pointer)]) -> Self {
+    /// to `ledger` from the directory of them on.
+    ///
+    /// # Errors
+    /// As [`EndReader::new`].
+    pub fn judged(
+        ledger: &ByteLedger,
+        selected: &[(HistoryKey, Pointer)],
+    ) -> Result<Self, HistoryError> {
         Self::of(ledger, selected, Verified::judged)
     }
 }
 
 impl<T> EndReader<T> {
+    /// What the map of the answers for `count` executions allocates.
+    const fn answers(count: usize) -> u64 {
+        Footprint::directory::<(ExecutionId, Result<T, HistoryError>)>(count)
+    }
+
     /// A reader of the revision each of `selected` names, charged to `ledger`
     /// and read by `decode`.
+    ///
+    /// # Errors
+    /// As [`EndReader::new`].
     fn of(
         ledger: &ByteLedger,
         selected: &[(HistoryKey, Pointer)],
         decode: fn(&Verified, ByteCharge) -> Result<T, HistoryError>,
-    ) -> Self {
+    ) -> Result<Self, HistoryError> {
+        let count = selected.len();
+        let directory = Footprint::directory::<(ExecutionId, Ending<T>)>(count)
+            + (count * size_of::<ChainReader>()) as u64;
+        let memory = ledger.try_charge(directory + Self::answers(count))?;
         let ends = selected
             .iter()
             .map(|&(key, pointer)| {
@@ -504,7 +554,11 @@ impl<T> EndReader<T> {
                 (key.execution, Ending::Reading(Box::new(chain)))
             })
             .collect();
-        Self { ends, decode }
+        Ok(Self {
+            ends,
+            decode,
+            memory,
+        })
     }
 
     /// Take `held` when it belongs to a revision still being read and drop
@@ -541,8 +595,11 @@ impl<T> EndReader<T> {
     /// successfully, or its own [`HistoryError`]: [`HistoryError::Missing`]
     /// when its selected revision was not fully returned.
     #[must_use]
-    pub fn finish(self) -> HashMap<ExecutionId, Result<T, HistoryError>> {
-        self.ends
+    pub fn finish(self) -> Ends<T> {
+        let mut memory = self.memory;
+        let kept = Self::answers(self.ends.len());
+        let read = self
+            .ends
             .into_iter()
             .map(|(execution, ending)| {
                 let read = match ending {
@@ -553,7 +610,12 @@ impl<T> EndReader<T> {
                 };
                 (execution, read)
             })
-            .collect()
+            .collect();
+        memory.shrink(memory.bytes().saturating_sub(kept));
+        Ends {
+            read,
+            _memory: memory,
+        }
     }
 }
 

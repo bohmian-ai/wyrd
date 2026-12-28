@@ -18,7 +18,7 @@ use wyrd_spec::verification::{
     TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 
-use crate::Pointer;
+use crate::{Footprint, Pointer};
 
 /// What a verified selected revision says about its execution, without the
 /// revisions before it.
@@ -145,18 +145,17 @@ impl JudgedFact {
     /// keeping of `memory`, which covers the decoded fact, only what they
     /// occupy.
     pub(crate) fn judged(self, mut memory: ByteCharge) -> Option<Judged> {
-        /// An entry of the map and its share of a half-full node.
-        const ENTRY: usize = 3 * size_of::<(TaskId, RequirementOutcome)>();
         let selected = self.selected?;
         let mut outcomes = BTreeMap::new();
-        let mut kept = 0;
+        let mut kept: u64 = 0;
         for judgment in selected.outcome.requirements {
             let length = judgment.id.as_str().len();
             outcomes.entry(judgment.id).or_insert_with(|| {
-                kept += (ENTRY + length.next_multiple_of(16)) as u64;
+                kept += length.next_multiple_of(16) as u64;
                 judgment.outcome
             });
         }
+        kept += Footprint::directory::<(TaskId, RequirementOutcome)>(outcomes.len());
         memory.shrink(memory.bytes().saturating_sub(kept));
         Some(Judged {
             result_id: selected.result_id,

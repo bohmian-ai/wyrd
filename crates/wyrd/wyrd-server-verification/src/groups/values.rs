@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::Value;
 use vala_verify::StateError;
 use vala_verify_history::{
-    Admission, EndReader, Footprint, Frame, GroupSelector, History, HistoryError, HistoryKey,
+    Admission, EndReader, Ends, Footprint, Frame, GroupSelector, History, HistoryError, HistoryKey,
     HistoryReader, Judged, Lifecycle, Pointer, SelectionRange, SlotSelection, Source, SourceRef,
     latest,
 };
@@ -93,7 +93,7 @@ impl<'q> SourceReader<'q> {
     /// [`StateError::Incompatible`] when a source's records contradict the
     /// selection or cannot be read by this release.
     pub(crate) async fn resolve(&self, selector: &GroupSelector) -> Result<Slots, StateError> {
-        let mut pinned = Pinned::new(self.tenant, self.ledger, selector);
+        let mut pinned = Pinned::new(self.tenant, self.ledger, selector)?;
         while let Some(level) = pinned.level()? {
             let read = self.read(level).await?;
             pinned.hold(read.finish()?);
@@ -139,7 +139,7 @@ impl<'q> SourceReader<'q> {
     /// is malformed or names nothing to read.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn plan(&self, selector: &GroupSelector) -> Result<String, WyrdError> {
-        let level = Pinned::new(self.tenant, self.ledger, selector).level()?;
+        let level = Pinned::new(self.tenant, self.ledger, selector)?.level()?;
         let level = level.ok_or_else(|| StateError::Unavailable("no source".to_owned()))?;
         crate::history::explain(self.query, level.statement()).await
     }
@@ -167,6 +167,33 @@ fn invisible(execution: ExecutionId, what: &str) -> StateError {
     StateError::Unavailable(format!("the {what} of source {execution} is not visible"))
 }
 
+/// One slot of a source, or of the selection itself, as it is remembered: once
+/// as looked at, and once in each of two frontiers.
+type Reached = [(Option<ExecutionId>, SlotName); 3];
+
+/// The entries one source of a level has at most: in the level's own maps and
+/// lists, in those it is finished into, and in what the selection keeps of it.
+type Entries = (
+    (ExecutionId, Stored),
+    (ExecutionId, VerificationResultId),
+    (ExecutionId, Published),
+    (HistoryKey, Pointer),
+    (ExecutionId, History),
+    Judged,
+    (ExecutionId, Admission),
+    (VerificationResultId, Judged),
+);
+
+/// What naming one source adds to its level's statement: its quoted IDs, 40
+/// bytes at most six times, each copied at most six times while the text grows.
+const NAMED: u64 = 6 * 6 * 40;
+
+/// What another place in a list grown by doubling costs at most, its first
+/// allocation of four and the one it grows out of included.
+const fn place<T>() -> u64 {
+    4 * size_of::<T>() as u64
+}
+
 /// One selection being resolved: its sources read so far and the lists whose
 /// sources are wanted next.
 struct Pinned<'s> {
@@ -185,15 +212,28 @@ struct Pinned<'s> {
     inputs: BTreeMap<ExecutionId, Admission>,
     /// What each named result judged.
     results: BTreeMap<VerificationResultId, Judged>,
-    /// Charged for [`Self::inputs`]; each result carries its own.
+    /// Charged for [`Self::inputs`] and for every directory here and of each
+    /// level; what a result judged carries its own.
     memory: ByteCharge,
 }
 
 impl<'s> Pinned<'s> {
     /// `selector` of `tenant` with nothing read, charging `ledger`.
-    fn new(tenant: DataTenantId, ledger: &'s ByteLedger, selector: &'s GroupSelector) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`StateError::Busy`] when its slots do not fit.
+    fn new(
+        tenant: DataTenantId,
+        ledger: &'s ByteLedger,
+        selector: &'s GroupSelector,
+    ) -> Result<Self, StateError> {
         let slots = selector.slots.keys();
-        Self {
+        let names: usize = slots.clone().map(|slot| slot.as_str().len()).sum();
+        let directories = Footprint::directory::<Entries>(1)
+            + Footprint::directory::<Reached>(slots.len())
+            + names as u64;
+        let memory = ledger.try_charge(directories).map_err(HistoryError::from)?;
+        Ok(Self {
             tenant,
             ledger,
             selector,
@@ -201,14 +241,26 @@ impl<'s> Pinned<'s> {
             seen: BTreeSet::new(),
             inputs: BTreeMap::new(),
             results: BTreeMap::new(),
-            memory: ledger.empty_charge(),
-        }
+            memory,
+        })
+    }
+
+    /// Charge `memory` for one more source of the next level, before it is
+    /// named.
+    ///
+    /// # Errors
+    /// Returns [`StateError::Busy`] when it does not fit.
+    fn name(memory: &mut ByteCharge) -> Result<(), StateError> {
+        let entries = Footprint::directory::<Entries>(2) - Footprint::directory::<Entries>(1);
+        let grown = memory.try_grow(entries + NAMED);
+        Ok(grown.map_err(HistoryError::from)?)
     }
 
     /// The next level that names a source not read yet; `None` once all are.
     ///
     /// # Errors
-    /// Returns [`StateError::Corrupt`] when a selection is malformed or names
+    /// Returns [`StateError::Busy`] when its directories do not fit, and
+    /// [`StateError::Corrupt`] when a selection is malformed or names
     /// two results of one execution.
     fn level(&mut self) -> Result<Option<Level<'s>>, StateError> {
         while !self.frontier.is_empty() {
@@ -231,11 +283,20 @@ impl<'s> Pinned<'s> {
                     SourceField::Input(name) => {
                         for source in &selection.executions {
                             let execution = source.execution_id;
-                            if !self.seen.insert((execution, name.clone())) {
+                            let reached = (execution, name.clone());
+                            if self.seen.contains(&reached) {
                                 continue;
                             }
-                            if !self.inputs.contains_key(&execution) {
-                                level.inputs.entry(execution).or_default();
+                            let text = 3 * name.as_str().len() as u64;
+                            self.memory
+                                .try_grow(3 * size_of::<Reached>() as u64 + text)
+                                .map_err(HistoryError::from)?;
+                            self.seen.insert(reached);
+                            if !self.inputs.contains_key(&execution)
+                                && !level.inputs.contains_key(&execution)
+                            {
+                                Self::name(&mut self.memory)?;
+                                level.inputs.insert(execution, Stored::new());
                             }
                             self.frontier.push((Some(execution), name.clone()));
                         }
@@ -249,6 +310,9 @@ impl<'s> Pinned<'s> {
                                 continue;
                             }
                             let execution = source.execution_id;
+                            if !level.results.contains_key(&execution) {
+                                Self::name(&mut self.memory)?;
+                            }
                             if *level.results.entry(execution).or_insert(result) != result {
                                 return Err(StateError::Corrupt(format!(
                                     "two results of source {execution} are selected"
@@ -285,9 +349,13 @@ impl<'s> Pinned<'s> {
     /// # Errors
     /// Returns [`StateError::Busy`] when they do not fit beside it.
     fn slots(self) -> Result<Slots, StateError> {
-        let mut memory = self.ledger.empty_charge();
+        let slots = &self.selector.slots;
+        let names: usize = slots.keys().map(|slot| slot.as_str().len()).sum();
+        let directory = Footprint::directory::<(SlotName, InputDeclaration)>(slots.len());
+        let memory = self.ledger.try_charge(directory + names as u64);
+        let mut memory = memory.map_err(HistoryError::from)?;
         let mut lists = BTreeMap::new();
-        for (slot, selection) in &self.selector.slots {
+        for (slot, selection) in slots {
             let value = self.list(selection, &mut memory)?;
             lists.insert(slot.clone(), InputDeclaration::Json { value });
         }
@@ -382,6 +450,10 @@ type Found = (Vec<(ExecutionId, History)>, Vec<Judged>);
 /// first ingest.
 type Stored = Vec<(HistoryKey, Pointer, HistoryReader)>;
 
+/// Where one execution's history is stored and each distinct version published
+/// of it; `None` for a contradiction.
+type Published = Option<(HistoryKey, Vec<Lifecycle>)>;
+
 /// The sources of one level, and what its statement returned of them.
 struct Level<'l> {
     /// The tenant read.
@@ -394,15 +466,18 @@ struct Level<'l> {
     results: BTreeMap<ExecutionId, VerificationResultId>,
     /// What the selections naming them span together.
     range: Option<SelectionRange>,
-    /// Each distinct published version of either; `None` for a contradiction.
-    versions: BTreeMap<ExecutionId, Option<(HistoryKey, Vec<Lifecycle>)>>,
+    /// What is published of either.
+    versions: BTreeMap<ExecutionId, Published>,
     /// Reads the wanted results, once the versions selecting them are known.
     ends: Option<EndReader<Judged>>,
+    /// Charged for every version and stored input kept. What naming a source
+    /// costs is charged to its selection.
+    memory: ByteCharge,
 }
 
 impl<'l> Level<'l> {
     /// No sources of `tenant`, charging `ledger`.
-    const fn new(tenant: DataTenantId, ledger: &'l ByteLedger) -> Self {
+    fn new(tenant: DataTenantId, ledger: &'l ByteLedger) -> Self {
         Self {
             tenant,
             ledger,
@@ -411,6 +486,7 @@ impl<'l> Level<'l> {
             range: None,
             versions: BTreeMap::new(),
             ends: None,
+            memory: ledger.empty_charge(),
         }
     }
 
@@ -494,7 +570,7 @@ impl<'l> Level<'l> {
     /// reads.
     ///
     /// # Errors
-    /// Returns [`StateError::Busy`] when a frame does not fit,
+    /// Returns [`StateError::Busy`] when a version or frame does not fit,
     /// [`StateError::Unavailable`] when a column is absent or not of its
     /// type, and [`StateError::Corrupt`] when published versions contradict
     /// each other or the selection.
@@ -503,7 +579,7 @@ impl<'l> Level<'l> {
         let frames = FrameRows::new(batch).map_err(|error| undecoded(&error))?;
         for row in 0..batch.num_rows() {
             if !frames.present(row) {
-                self.version(&versions, row);
+                self.version(&versions, row)?;
                 continue;
             }
             let Some(key) = frames.key(self.tenant, row) else {
@@ -522,21 +598,31 @@ impl<'l> Level<'l> {
         Ok(())
     }
 
-    /// Take lifecycle `row` of `rows`.
-    fn version(&mut self, rows: &LifecycleRows, row: usize) {
+    /// Take lifecycle `row` of `rows`, charged before it is copied out of them
+    /// and only as long as it is kept.
+    ///
+    /// # Errors
+    /// Returns [`StateError::Busy`] when it does not fit.
+    fn version(&mut self, rows: &LifecycleRows, row: usize) -> Result<(), StateError> {
         let Some(key) = rows.key(self.tenant, row) else {
-            return;
+            return Ok(());
         };
+        let copy = place::<Lifecycle>() + rows.copied(row) as u64;
+        self.memory.try_grow(copy).map_err(HistoryError::from)?;
         let known = self.versions.entry(key.execution);
         let known = known.or_insert_with(|| Some((key, Vec::new())));
         match (known.as_mut(), rows.lifecycle(row)) {
-            (Some((named, versions)), Some(version)) if *named == key => {
-                if !versions.contains(&version) {
-                    versions.push(version);
-                }
+            (Some((named, versions)), Some(version))
+                if *named == key && !versions.contains(&version) =>
+            {
+                versions.push(version);
+                return Ok(());
             }
+            (Some((named, _)), Some(_)) if *named == key => {}
             _ => *known = None,
         }
+        self.memory.shrink(copy);
+        Ok(())
     }
 
     /// Fold input `frame` of `key` when it is wanted. Where a lifecycle names
@@ -561,6 +647,8 @@ impl<'l> Level<'l> {
         let known = if let Some(known) = known {
             known
         } else {
+            let place = place::<(HistoryKey, Pointer, HistoryReader)>();
+            self.memory.try_grow(place).map_err(HistoryError::from)?;
             let reader = HistoryReader::new(self.ledger, &[(key, pointer)])?;
             stored.push((key, pointer, reader));
             stored.len() - 1
@@ -573,16 +661,17 @@ impl<'l> Level<'l> {
     /// which are all taken by now.
     ///
     /// # Errors
-    /// Returns [`StateError::Unavailable`] when a wanted result is not
+    /// Returns [`StateError::Busy`] when its directory does not fit,
+    /// [`StateError::Unavailable`] when a wanted result is not
     /// published yet, and [`StateError::Corrupt`] when its execution's
     /// versions contradict each other or publish another end.
     fn ends(&mut self) -> Result<&mut EndReader<Judged>, StateError> {
         if self.ends.is_none() {
             let mut selected = Vec::with_capacity(self.results.len());
             for (execution, result) in &self.results {
-                let (key, ended) = self.ended(*execution)?;
+                let (key, ended) = ended(&mut self.versions, *execution)?;
                 let ended = ended.ok_or_else(|| invisible(*execution, "result"))?;
-                let (pointer, _) = won(&ended)
+                let (pointer, _) = won(ended)
                     .filter(|(_, won)| won.result_id == *result)
                     .ok_or_else(|| {
                         StateError::Corrupt(format!(
@@ -591,27 +680,10 @@ impl<'l> Level<'l> {
                     })?;
                 selected.push((key, pointer));
             }
-            self.ends = Some(EndReader::judged(self.ledger, &selected));
+            self.ends = Some(EndReader::judged(self.ledger, &selected)?);
         }
         let missing = || StateError::Unavailable("no selected result".to_owned());
         self.ends.as_mut().ok_or_else(missing)
-    }
-
-    /// Where `execution`'s history is stored and its published end, `None`
-    /// before it ended.
-    ///
-    /// # Errors
-    /// Returns [`StateError::Unavailable`] when nothing of it is published
-    /// and [`StateError::Corrupt`] when its versions contradict each other.
-    fn ended(&self, execution: ExecutionId) -> Result<(HistoryKey, Option<Lifecycle>), StateError> {
-        let published = self.versions.get(&execution);
-        let published = published.ok_or_else(|| invisible(execution, "result"))?;
-        let (key, versions) = published.as_ref().ok_or_else(|| contradicted(execution))?;
-        let mut versions = versions.clone();
-        let current = latest(&mut versions, |version| version)
-            .map_err(|error| StateError::Corrupt(format!("source {execution}: {error}")))?;
-        let ended = current.filter(|version| version.terminal.is_some());
-        Ok((*key, ended.cloned()))
     }
 
     /// Everything this level wanted, once its read ended successfully.
@@ -625,8 +697,8 @@ impl<'l> Level<'l> {
         let mut results = Vec::with_capacity(self.results.len());
         if !self.results.is_empty() {
             self.ends()?;
-            let read = self.ends.take().map(EndReader::finish).unwrap_or_default();
-            for (execution, judged) in read {
+            let mut read = self.ends.take().map(EndReader::finish);
+            for (execution, judged) in read.iter_mut().flat_map(Ends::drain) {
                 let judged = judged?;
                 if self.results.get(&execution) != Some(&judged.result_id) {
                     return Err(StateError::Corrupt(format!(
@@ -652,6 +724,24 @@ impl<'l> Level<'l> {
         }
         Ok((inputs, results))
     }
+}
+
+/// Where `execution`'s history is stored and its published end in `versions`,
+/// `None` before it ended. Its versions are only put in order, never copied.
+///
+/// # Errors
+/// Returns [`StateError::Unavailable`] when nothing of it is published
+/// and [`StateError::Corrupt`] when its versions contradict each other.
+fn ended(
+    versions: &mut BTreeMap<ExecutionId, Published>,
+    execution: ExecutionId,
+) -> Result<(HistoryKey, Option<&Lifecycle>), StateError> {
+    let published = versions.get_mut(&execution);
+    let published = published.ok_or_else(|| invisible(execution, "result"))?;
+    let (key, versions) = published.as_mut().ok_or_else(|| contradicted(execution))?;
+    let current = latest(versions, |version| version)
+        .map_err(|error| StateError::Corrupt(format!("source {execution}: {error}")))?;
+    Ok((*key, current.filter(|version| version.terminal.is_some())))
 }
 
 /// `execution`, whose published records no writer could have made together.

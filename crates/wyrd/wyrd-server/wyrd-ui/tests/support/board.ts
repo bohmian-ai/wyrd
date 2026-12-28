@@ -101,7 +101,7 @@ export type VerifyFixture = {
   readonly summary: { readonly role: string; readonly scope: unknown };
   /** Signs in with the fixture password, and holds that grant over the one Service. */
   readonly reader: string;
-  /** Still running, with nothing but their lifecycle published. */
+  /** Claimed by the runtime and still running, before any progress shows. */
   readonly running: readonly string[];
   readonly ended: ReadonlyArray<{
     readonly execution_id: string;

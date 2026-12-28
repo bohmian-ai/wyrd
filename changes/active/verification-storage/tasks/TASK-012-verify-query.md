@@ -48,9 +48,9 @@ Keep query construction at VerifySql and authorization at Oracle. Use
    **Evidence.** `Verify carries one authorized selection through Query to CSV`
    signs in a User created with `viewer` on one Service and bound to the summary
    by `ExecutionGrants`. Beside its three running and three ended executions, a
-   sibling Service has one of each. An administrator's SQL first shows all eight
-   lifecycles and history for the ended four alone, so the running ones have no
-   progress to show. Verify, the Query answer and the Query table must each hold
+   sibling Service has one of each. All eight are queued over HTTP, then claimed
+   and published by the production runtime. An administrator's SQL first shows
+   all eight lifecycles and progress for the ended four alone. Verify, the Query answer and the Query table must each hold
    the three running IDs once, in order. The statement is then edited to
    `SELECT *` over the other statuses with its original binds, and must return
    the three ended IDs with their known status, verdict and result. The
@@ -85,13 +85,11 @@ ordinary Board server is unchanged.
 
 Limits:
 
-- `PublishedLifecycle` stages the second case's executions through the
-  production row builder and outbox. No worker ran them and the queue holds no
-  row for them. This keeps the population still and guarantees that running
-  work has no history. The budget case's executions are real direct ones.
-- Oracle warns that revision 0 is not visible for each of the four running
-  executions when the administrator's check reads history. That is the state
-  the check requires.
+- The runtime claims, leases and publishes the four running executions, but
+  `EngineScript` holds each as its engine phase begins. This keeps the
+  population still and guarantees that running work has no progress. The real
+  engine judged the passed and failed ones. The cancelled one was cancelled
+  through its route while held, which logs one lost-lease warning.
 - The budget case no longer runs on the ordinary store. Other cases there still
   cover Verify's rows, summary, facets and restricted readers.
 - Neither case was run against a deliberately broken page. What each assertion

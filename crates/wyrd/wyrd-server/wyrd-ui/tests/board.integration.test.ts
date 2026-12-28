@@ -3078,11 +3078,11 @@ test(
     const api = await TenantApi.open(fixture);
     const { running, ended, hidden } = verify;
     const bounds = recentBounds();
-    // Running work has no history yet, so its published lifecycle is all either page can show.
+    // Running work shows no progress yet, so its published lifecycle is all either page can read.
     const everyId = [...running, ...ended.map((each) => each.execution_id), hidden.running, hidden.ended];
     const listed = everyId.map((id) => `'${id}'`).join(', ');
     const recorded = await api.rows(
-      `SELECT DISTINCT execution_id FROM bifrost.verification.execution_history WHERE execution_id IN (${listed})`,
+      `SELECT DISTINCT execution_id FROM bifrost.verification.execution_history WHERE kind = 'progress' AND execution_id IN (${listed})`,
     );
     expect(recorded.map(([id]) => String(id)).toSorted()).toEqual(
       [...ended.map((each) => each.execution_id), hidden.ended].toSorted(),

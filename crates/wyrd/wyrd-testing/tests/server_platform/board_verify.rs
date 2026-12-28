@@ -1,27 +1,35 @@
 //! The published executions the Board's Verify journeys read.
 //!
 //! One Wyrd server whose queue selects progress, so Verify and SQL both read
-//! published lifecycles. [`SERVICE`] has executions that still run, with
-//! nothing but their lifecycle to show for it, and others that ended. A
+//! published lifecycles. Every execution is queued over HTTP and claimed and
+//! published by the production runtime. [`SERVICE`] has executions that still
+//! run, held before their engine records any progress, and others that ended. A
 //! sibling Service has one of each, in between. The reader is granted the
-//! execution summary of the first alone. No runtime is running, so nothing
-//! here moves.
+//! execution summary of the first alone.
 
-use chrono::{Duration, Utc};
+use std::time::Duration;
+
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use vala_sql::queries::olap_catalog::ExecutionGrant;
+use vala_verify::EngineOutcome;
 use wyrd_client::WyrdClient;
 use wyrd_client::environment::Environment;
+use wyrd_server_verification::runner::EngineScript;
+use wyrd_server_verification::{RuntimeLimits, VerificationRuntime};
 use wyrd_spec::auth::{
     BindingSubject, CardPermissionScope, CreateUserRequest, PermissionScope, PrincipalKindTag,
     ScopedRoleAssignment, SecretBearer,
 };
 use wyrd_spec::envelope::CardKind;
-use wyrd_spec::ids::CardName;
-use wyrd_spec::verification::VerificationVerdict::{self, Failed, Passed};
+use wyrd_spec::ids::{CardName, CardUid};
+use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 use wyrd_testing::WyrdTestServer;
-use wyrd_testing::verification::{ExecutionGrants, PublishedLifecycle, VerificationFixture};
+use wyrd_testing::verification::{ExecutionGrants, VerificationFixture};
 
 /// The tenant the deployment serves.
 const TENANT: &str = "test-tenant-1";
@@ -31,11 +39,15 @@ const SERVICE: &str = "verify-reply";
 const SIBLING: &str = "verify-withheld";
 /// The username the reader signs in with.
 const READER: &str = "verify-reader";
+/// How long one execution may take to reach and publish a status.
+const WAIT: Duration = Duration::from_mins(1);
 
 /// A server holding both Services' published executions.
 pub(crate) struct BoardVerify {
-    /// Wyrd, which runs no queued work.
+    /// Wyrd.
     server: WyrdTestServer,
+    /// The runtime holding the running executions.
+    worker: Worker,
     /// Where the browser reaches Wyrd.
     origin: String,
     /// What the journeys need to find the executions.
@@ -75,7 +87,7 @@ impl BoardVerify {
             .bootstrap_service_in_tenant(tenant, "board-verify-admin", &["admin"])
             .await
             .expect("administrator bootstraps");
-        let mut fixture = Self::publish(&server).await;
+        let (worker, mut fixture) = Self::publish(&server, &origin).await;
         let fields = fixture.as_object_mut().expect("an object");
         fields.insert("server".to_owned(), json!(origin));
         fields.insert("tenantKey".to_owned(), json!(TENANT));
@@ -95,70 +107,63 @@ impl BoardVerify {
         );
         Self {
             server,
+            worker,
             origin,
             fixture,
         }
     }
 
-    /// Publish the executions of both Services and return their identities, and
-    /// how the first Service's ended, newest first.
+    /// Run the executions of both Services and return the runtime still holding
+    /// some, with every identity and how the first Service's ended, newest
+    /// first.
     ///
     /// # Panics
-    /// Panics when seeding or publication fails.
-    async fn publish(server: &WyrdTestServer) -> Value {
+    /// Panics when seeding fails or an execution does not reach its status.
+    async fn publish(server: &WyrdTestServer, origin: &str) -> (Worker, Value) {
         let seed = VerificationFixture::provision(server.state(), server.data_tenant_id())
             .await
             .expect("tenant provisions");
         let (own, _) = seed.service(SERVICE).await.expect("the Service registers");
         let (sibling, _) = seed.service(SIBLING).await.expect("the sibling registers");
         let verifier = seed
-            .drift_verifier("verify-latency")
+            .verifier(
+                "verify-answer",
+                &json!({
+                    "inputs": {"answer": {"type": "json"}},
+                    "requirements": [{
+                        "id": "answer-is-one",
+                        "statement": "The answer is one.",
+                        "check": {"kind": "assert", "path": "inputs.answer",
+                                  "operator": "equals", "expected": 1},
+                    }],
+                }),
+            )
             .await
             .expect("the Verifier registers");
-        let now = Utc::now();
-        let execution = |card, minutes, verdict: Option<VerificationVerdict>| {
-            let admitted = now - Duration::minutes(minutes);
-            let won = verdict.map(|verdict| (admitted + Duration::minutes(1), verdict, 1.0));
-            PublishedLifecycle::new(&seed, (card, &verifier), None, admitted, won)
-        };
-        let own_running = [10, 20, 30].map(|minutes| execution(&own, minutes, None));
-        let own_ended = [(12, Some(Passed)), (22, None), (32, Some(Failed))]
-            .map(|(minutes, verdict)| (execution(&own, minutes, verdict), verdict));
-        let hidden_running = execution(&sibling, 15, None);
-        let hidden_ended = execution(&sibling, 25, Some(Passed));
+        let worker = Worker::start(server, origin, verifier).await;
 
-        for running in own_running.iter().chain([&hidden_running]) {
-            running.publish(PublishedLifecycle::RUNNING);
-        }
-        for ended in own_ended
-            .iter()
-            .map(|(ended, _)| ended)
-            .chain([&hidden_ended])
-        {
-            ended.store_history().await;
-            ended.publish(PublishedLifecycle::ENDED);
-        }
+        // Each is published before the next is queued, which fixes their order.
+        let failed = worker.settled(&own, 0, "failed").await;
+        let oldest = worker.running(&own).await;
+        let hidden_ended = worker.settled(&sibling, 1, "passed").await;
+        let cancelled = worker.cancelled(&own).await;
+        let middle = worker.running(&own).await;
+        let hidden_running = worker.running(&sibling).await;
+        let passed = worker.settled(&own, 1, "passed").await;
+        let newest = worker.running(&own).await;
         server.flush_bifrost().await.expect("Scribe flushes");
 
-        let id = |published: &PublishedLifecycle<'_>| published.execution().to_string();
-        let ended = own_ended.each_ref().map(|(ended, verdict)| {
-            json!({
-                "execution_id": id(ended),
-                "status": if verdict.is_some() { "completed" } else { "cancelled" },
-                "verdict": verdict,
-                "result_id": ended.result(),
-            })
-        });
-        json!({
-            "running": own_running.each_ref().map(id),
-            "ended": ended,
+        let fixture = json!({
+            "running": [newest, middle, oldest],
+            "ended": [passed, cancelled, failed],
             "hidden": {
                 "service": SIBLING,
                 "cardUid": sibling,
-                "running": id(&hidden_running),
-                "ended": id(&hidden_ended),
+                "running": hidden_running,
+                "ended": hidden_ended["execution_id"],
             },
-        })
+        });
+        (worker, fixture)
     }
 
     /// Create the reader over [`SERVICE`] alone and grant it the summary, as an
@@ -222,9 +227,195 @@ impl BoardVerify {
     /// # Panics
     /// Panics when shutdown fails.
     pub(crate) async fn shutdown(self) {
+        self.worker.stop().await;
         self.server
             .shutdown()
             .await
             .expect("the Verify server shuts down");
+    }
+}
+
+/// The production runtime of one server, and the caller queueing its work.
+///
+/// The real engine judges an execution unless one is to stay running: that one
+/// is claimed and leased like any other, then held as its engine phase begins.
+struct Worker {
+    /// Holds what is to stay running.
+    script: EngineScript,
+    /// Stops the runtime.
+    stop: CancellationToken,
+    /// The runtime.
+    task: JoinHandle<()>,
+    /// Superuser access to the queue.
+    pool: PgPool,
+    /// The tenant's verification routes.
+    routes: String,
+    /// The access token of the caller.
+    token: String,
+    /// The Verifier every execution runs, which passes an answer of one.
+    verifier: CardUid,
+}
+
+impl Worker {
+    /// Start the runtime of `server`, reached at `origin`, to run `verifier`.
+    ///
+    /// # Panics
+    /// Panics when the caller is refused or the runtime does not compose.
+    async fn start(server: &WyrdTestServer, origin: &str, verifier: CardUid) -> Self {
+        let caller = server
+            .bootstrap_user("board-verify-caller", &["admin"])
+            .await
+            .expect("the caller bootstraps");
+        let script = EngineScript::default();
+        script.hold();
+        // What is held must outlast the browser.
+        let runtime = VerificationRuntime::builder(server.state().verification_state())
+            .limits(RuntimeLimits {
+                execution_timeout: Duration::from_hours(1),
+                poll_interval: Duration::from_millis(50),
+                ..RuntimeLimits::default()
+            })
+            .engine_script(script.clone())
+            .build()
+            .expect("the runtime composes");
+        let stop = CancellationToken::new();
+        Self {
+            script,
+            task: tokio::spawn(runtime.run(stop.clone())),
+            stop,
+            pool: server
+                .pg_fixture()
+                .superuser_pool()
+                .expect("superuser pool opens"),
+            routes: format!("{origin}/v1/tenants/{TENANT}/verification"),
+            token: caller.jwt().expect("a user has a token").to_owned(),
+            verifier,
+        }
+    }
+
+    /// POST `body` to the verification route `path` and return its answer.
+    ///
+    /// # Panics
+    /// Panics when the server refuses it.
+    async fn post(&self, path: &str, body: &Value) -> Value {
+        let response = reqwest::Client::new()
+            .post(format!("{}/{path}", self.routes))
+            .header("x-wyrd-access-token", format!("Bearer {}", self.token))
+            .json(body)
+            .send()
+            .await
+            .expect("the server answers");
+        let status = response.status();
+        let text = response.text().await.expect("the answer reads");
+        assert!(status.is_success(), "{path} answered {status}: {text}");
+        serde_json::from_str(&text).expect("the answer is JSON")
+    }
+
+    /// Queue one execution about `card` over `answer`.
+    ///
+    /// # Panics
+    /// Panics when the server refuses it.
+    async fn enqueue(&self, card: &CardUid, answer: i64) -> Uuid {
+        let accepted = self
+            .post(
+                "enqueue",
+                &json!({
+                    "verifier_card_uid": self.verifier,
+                    "card_uid": card,
+                    "inputs": {"answer": {"kind": "json", "value": answer}},
+                }),
+            )
+            .await;
+        serde_json::from_value(accepted["execution_id"].clone()).expect("an execution ID")
+    }
+
+    /// Wait until `execution` stands at `status` and the runtime has published
+    /// that, and return the result it settled on, if any.
+    ///
+    /// # Panics
+    /// Panics when it does not within [`WAIT`].
+    async fn published(&self, execution: Uuid, status: &str) -> Option<Uuid> {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let row: Option<(String, bool, Option<Uuid>)> = sqlx::query_as(
+                "SELECT status, publication_pending, result_id \
+                   FROM wyrd.verification_queue WHERE execution_id = $1",
+            )
+            .bind(execution)
+            .fetch_optional(&self.pool)
+            .await
+            .expect("the queue reads");
+            if let Some((at, false, result)) = &row
+                && at == status
+            {
+                return *result;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{execution} was never published {status}: {row:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Run one execution about `card` that stays running.
+    ///
+    /// # Panics
+    /// Panics when it is not claimed, held and published.
+    async fn running(&self, card: &CardUid) -> Uuid {
+        let entered = self.script.entered();
+        // Never returned: the hold outlives the execution.
+        self.script.push(EngineOutcome::Terminal(
+            VerificationExecutionStatus::Errored,
+            VerificationError {
+                code: "held".to_owned(),
+                message: "held by the Board".to_owned(),
+            },
+        ));
+        let execution = self.enqueue(card, 1).await;
+        let result = self.published(execution, "running").await;
+        assert_eq!(result, None, "running work has no result");
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while self.script.entered() == entered {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{execution} never reached its engine"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        execution
+    }
+
+    /// Let the engine judge `answer` about `card`, and return how it ended.
+    ///
+    /// # Panics
+    /// Panics when it does not complete with a result.
+    async fn settled(&self, card: &CardUid, answer: i64, verdict: &str) -> Value {
+        let execution = self.enqueue(card, answer).await;
+        let result = self.published(execution, "completed").await;
+        assert!(result.is_some(), "{execution} completed without a result");
+        json!({"execution_id": execution, "status": "completed",
+               "verdict": verdict, "result_id": result})
+    }
+
+    /// Cancel one running execution about `card`, and return how it ended.
+    ///
+    /// # Panics
+    /// Panics when it does not end cancelled and without a result.
+    async fn cancelled(&self, card: &CardUid) -> Value {
+        let execution = self.running(card).await;
+        self.post(&format!("executions/{execution}/cancel"), &json!({}))
+            .await;
+        let result = self.published(execution, "cancelled").await;
+        assert_eq!(result, None, "cancelled work has no result");
+        json!({"execution_id": execution, "status": "cancelled",
+               "verdict": null, "result_id": null})
+    }
+
+    /// Stop the runtime, abandoning what it holds.
+    async fn stop(self) {
+        self.stop.cancel();
+        self.task.abort();
+        let _ = self.task.await;
     }
 }

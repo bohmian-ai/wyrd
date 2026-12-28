@@ -613,8 +613,8 @@ impl<'a> VerifySearch<'a> {
         })
     }
 
-    /// Read the pinned pull-request review association for `execution_id`
-    /// (exactly `1` Bifrost statement).
+    /// Read the pinned pull-request review association for `execution_id`,
+    /// refused at admission or not (exactly `1` Bifrost statement).
     ///
     /// # Errors
     /// Returns authorization, not-found, projection, or Bifrost query errors.
@@ -623,11 +623,7 @@ impl<'a> VerifySearch<'a> {
         execution_id: ExecutionId,
     ) -> Result<ExecutionReviewAssociationResponse, WyrdError> {
         let rows = self
-            .query(
-                VerifySql::review_association(execution_id, self.lifecycles()),
-                1,
-                None,
-            )
+            .query(VerifySql::review_association(execution_id), 1, None)
             .await?;
         let row = rows.first().ok_or_else(|| WyrdError::NotFound {
             message: "no pull request review association for this execution".to_owned(),

@@ -15,6 +15,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::query_profile::QueryExecutionProfile;
 use wyrd_spec::verification::VerificationExecutionStatus;
+use wyrd_testing::lock_waits::forget_read_cuts;
 use wyrd_testing::principal::within_propagation;
 use wyrd_testing::verification::{LOSING_SCORE, PublishedLifecycle};
 
@@ -220,12 +221,14 @@ impl Board {
         plan.join("\n")
     }
 
-    /// Record that pull request `number` had `executions` run under the policy
-    /// of the board's own Card, whose readers may read the review.
+    /// Record that pull request `number` had `executions` admitted, or refused
+    /// when never activated, under the policy of the board's own Card, whose
+    /// readers may read the review. Returns the generation each is a member of,
+    /// in the order given.
     ///
     /// # Panics
     /// Panics when a row does not build or the outbox refuses it.
-    async fn review(&self, executions: &[&PublishedLifecycle<'_>], number: i64) {
+    async fn review(&self, executions: &[&PublishedLifecycle<'_>], number: i64) -> Vec<String> {
         let tenant = self.server.data_tenant_id();
         self.server
             .ensure_builtin_table_for_test(tenant, "github", "pull_request_reviews")
@@ -237,8 +240,17 @@ impl Board {
         };
         let policy = card("Service", "published-svc", &self.card);
         let verifier = card("Verifier", "published-verifier", &self.verifier);
+        let mut generations = Vec::new();
         for published in executions {
             let execution = published.execution();
+            let generation = Uuid::now_v7().to_string();
+            generations.push(generation.clone());
+            let (disposition, refusal) = if published.activated {
+                (AdmissionDisposition::Reserved, None)
+            } else {
+                let refusal = ("WYRD_PERMISSION_403_DENIED_RBAC", "refused");
+                (AdmissionDisposition::Refused, Some(refusal))
+            };
             let rows = PullRequestReview {
                 host: "github.com",
                 repository_id: "4242",
@@ -247,7 +259,7 @@ impl Board {
                 title: "Change",
                 full_name: "acme/api",
                 admission_cause: "opened",
-                generation: Uuid::now_v7().to_string(),
+                generation,
                 observed_at_micros: self.midnight.timestamp_micros(),
                 repository: &policy,
                 request_key: None,
@@ -255,8 +267,8 @@ impl Board {
                 members: vec![FrozenMember {
                     execution_id: execution.to_string(),
                     verifier: &verifier,
-                    disposition: AdmissionDisposition::Reserved,
-                    refusal: None,
+                    disposition,
+                    refusal,
                 }],
             }
             .rows()
@@ -276,6 +288,7 @@ impl Board {
                 assert!(staged, "the outbox accepts the review");
             }
         }
+        generations
     }
 
     /// How many published files of `table` hold admissions of the day `days`
@@ -683,6 +696,106 @@ async fn discovery_costs_the_same_at_one_and_at_fifty() {
         assert_eq!(points, (size - 1).min(30), "{history}");
         assert_eq!((spend, statements), (Spend::default(), 2), "at {size}");
     }
+    board.server.shutdown().await.expect("the server stops");
+}
+
+/// An execution refused at admission names the review that refused it, though
+/// it has no input and Verify never lists it. With one such execution and with
+/// fifty the answer is that execution's own generation, for one Bifrost
+/// statement and nothing from PostgreSQL, from one scan that rules out every
+/// file of reviews but the one holding that execution.
+/// A reader of the Repository it was admitted under is answered; a reader of
+/// another Card is told no more than for an execution that does not exist.
+///
+/// # Panics
+/// Panics when another review or none is named, the read costs or scans
+/// anything else, or a refusal tells a hidden execution from an absent one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_execution_names_the_review_that_refused_it() {
+    let capture = StatementCapture::installed(HANDLERS);
+    let board = Board::start().await;
+    let review = |execution: &str| format!("/verification/executions/{execution}/review");
+    let mut refused: Vec<(String, String)> = Vec::new();
+    for size in [1_usize, 50] {
+        for index in refused.len()..size {
+            let after = Duration::minutes(i64::try_from(index).expect("a small index"));
+            let mut execution = board.execution(&board.card, after, None);
+            execution.activated = false;
+            execution.publish(PublishedLifecycle::ENDED);
+            let generation = board.review(&[&execution], 7).await.remove(0);
+            refused.push((execution.execution().to_string(), generation));
+            // Ten to a file, no two files holding a common range of executions.
+            if index % 10 == 0 {
+                board.server.flush_bifrost().await.expect("Scribe flushes");
+            }
+        }
+        board.server.flush_bifrost().await.expect("Scribe flushes");
+        forget_read_cuts(
+            &board
+                .server
+                .pg_fixture()
+                .superuser_pool()
+                .expect("superuser pool opens"),
+        )
+        .await;
+        let (execution, generation) = &refused[0];
+        let _ = capture.take();
+        board.read(&board.admin, &review(execution), None).await;
+        assert!(
+            Spend::of(&capture.take()).catalog > 0,
+            "the capture sees lookups"
+        );
+        let (answer, spend, statements) = board.measured(capture, &review(execution), None).await;
+        assert_eq!(answer["generation"], *generation, "{answer}");
+        assert_eq!(answer["execution_id"], *execution, "{answer}");
+        assert_eq!(answer["pr_number"], 7, "{answer}");
+        assert_eq!((spend, statements), (Spend::default(), 1), "at {size}");
+    }
+    assert_eq!(
+        board.stored("executions", 0).await.1,
+        50,
+        "each refusal's end is stored"
+    );
+    let window = board.window((-1, 1), &json!({}));
+    let page = board
+        .read(&board.admin, "/verification/search", Some(window))
+        .await;
+    assert_eq!(listed(&page, "items"), ids(&[]), "{page}");
+
+    let (execution, generation) = &refused[49];
+    let sought = VerifySql::review_association(execution.parse().expect("an execution"));
+    let caller = resolve_caller_from_jwt(&board.server, &board.admin).await;
+    let plan = board.analyzed(&caller, &sought.sql, &sought.params).await;
+    let [scan] = scans(&plan)[..] else {
+        panic!("one scan: {plan}");
+    };
+    let (_, predicate) = scan.split_once("predicate: ").expect("a predicate");
+    assert!(predicate.contains("execution_id@"), "{plan}");
+    let files = board
+        .server
+        .published_hot_files_for_test(
+            board.server.data_tenant_id(),
+            "bifrost.github",
+            "pull_request_reviews",
+        )
+        .await
+        .expect("published files read");
+    assert!(files.len() >= 5, "{} files hold the reviews", files.len());
+    assert_eq!(unpruned(scan), 1, "of {} files: {plan}", files.len());
+
+    let (_, inside) = board.reader("review-reader", &[&board.card], &[]).await;
+    let answer = board.read(&inside, &review(execution), None).await;
+    assert_eq!(answer["generation"], *generation, "{answer}");
+    let (other, _) = board.fixture.service("other-svc").await.expect("service");
+    let (_, outside) = board.reader("review-stranger", &[&other], &[]).await;
+    let mut answers = Vec::new();
+    for hidden in [execution.clone(), ExecutionId::new_v7().to_string()] {
+        let path = review(&hidden);
+        let (status, answer) = send(&board.server, &outside, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+        answers.push((answer["code"].clone(), answer["detail"].clone()));
+    }
+    assert_eq!(answers[0], answers[1], "a hidden execution reads as absent");
     board.server.shutdown().await.expect("the server stops");
 }
 

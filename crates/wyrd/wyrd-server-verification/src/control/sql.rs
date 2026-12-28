@@ -13,8 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use wyrd_server_analytics::query::executions::{
-    ExecutionSelection, VERIFY_EXECUTIONS, VERIFY_PR_REVIEWS, execution_inputs, execution_outputs,
-    execution_results,
+    ExecutionSelection, VERIFY_PR_REVIEWS, execution_inputs, execution_outputs, execution_results,
 };
 use wyrd_server_analytics::query::floor::{
     ColumnKind, CompiledPredicate, PredicateSchema, compile_predicate_with_columns,
@@ -682,25 +681,20 @@ impl VerifySql {
         )
     }
 
-    /// The pull-request review that admitted one execution, which the store's
-    /// published `lifecycles` name when it has them.
+    /// The pull-request review that admitted one execution, with the Repository
+    /// it was admitted under as its recorded parent.
+    ///
+    /// It reads the frozen review alone, so it also finds an execution refused
+    /// at admission, which has no input and which discovery never lists.
     #[must_use]
-    pub fn review_association(execution_id: ExecutionId, lifecycles: bool) -> Statement {
-        let admitted = if lifecycles {
-            VERIFY_EXECUTIONS.to_owned()
-        } else {
-            execution_inputs(false)
-        };
+    pub fn review_association(execution_id: ExecutionId) -> Statement {
         Statement::new(
             format!(
-                "SELECT i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, \
-                   p.repository_policy_ref['name'] AS repository, p.host, p.repository_id, \
-                   p.generation, p.pr_number, p.head_sha \
-                 FROM {admitted} i \
-                 JOIN {VERIFY_PR_REVIEWS} p \
-                   ON p.execution_id = i.execution_id \
-                  AND p.verifier_card_uid = i.verifier_card_uid \
-                 WHERE i.execution_id = $1 AND i.origin = 'pull_request'"
+                "SELECT subject_kind, subject_name, subject_version, subject_card_uid, \
+                   repository_policy_ref['name'] AS repository, host, repository_id, \
+                   generation, pr_number, head_sha \
+                 FROM {VERIFY_PR_REVIEWS} \
+                 WHERE execution_id = $1"
             ),
             vec![QueryParam::String(execution_id.to_string())],
         )

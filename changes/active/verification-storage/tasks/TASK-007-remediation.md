@@ -231,7 +231,7 @@ Tested revision: `986c9f3f60149d398c8e356bf450dabd824a543c`, on top of
 `1a1e22946`. The starting diff was the uncommitted Round 4 repair of F2 and F7
 in the delivery worktree. That draft's own record, the "Repair of review
 round 4" section of [007](TASK-007-discovery.md), is superseded by this one.
-It is kept as found, with its unfilled `@@CODE@@` placeholder.
+A pointer to this record now replaces it there.
 
 The owner tests, `fmt:check` and `git diff --check` ran on the commit. The
 journeys and the other static checks ran just before it, on the same content.
@@ -321,3 +321,62 @@ was added.
 not rerun. Distributed row filtering, revocation across surfaces, and browser
 and SDK journeys stay with 008. No benchmark, full journey lane or `gate` ran.
 Independent review of the combined 007 candidate is still open.
+
+#### Repair of review round 5
+
+Tested revision: `1ce030efc79abd79a211dcf06c42ab3bd7d50720`. It repairs F8 to
+F10 of [review.md](../review.md). The checks ran just before the commit, on the
+same content. Results above stand for everything else and were not run again.
+
+| Command | Result |
+|---|---|
+| `mise run dev:test -- bifrost-oracle 'test(/oracle::follower::/)'` | 17 passed |
+| `mise run dev:test -- wyrd-server-bifrost 'test(/oracle::peer_service::/) + test(/oracle::tail_admission::/)'` | 6 passed |
+| `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p bifrost-storage --lib --features test-support --no-tests=fail -E 'test(/bifrost_catalog::assignment::/)'` | 3 passed |
+| `cargo nextest run --locked -P journey --test-threads 1 --run-ignored=all --no-fail-fast -p wyrd-testing --test oracle --no-tests=fail -E 'test(=peer_network::security::a_listing_settles_what_its_fragments_reuse) + test(=peer_network::security::leaf_predicates_round_trip_and_execute)'`, through `mise exec` and `with-test-postgres.sh` after `db:migrate:all:inner` | 2 passed |
+| `mise run fmt:check`, `mise run lints`, `mise run check:deps`, `mise run check:tenant-isolation`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
+
+**F8, audit.** A missing capture is audited on the tenant that an earlier
+assignment's capture bound, and on the system chain only when none has.
+`FollowerResolutionError::Refused` separates an assignment that contradicts the
+registered table (its fingerprint, columns, filter or outputs) from an
+operational `Fault`. Only `Refused` stages an audit, once, on the bound tenant.
+A table dropped or replaced after its capture stays operational: this Scribe
+resolved that UID itself, so the leader claimed nothing false.
+`a_missing_capture_is_audited_on_the_tenant_already_bound` and
+`scribe_fragment_failure_classes_survive_to_dispatch` compare the exact audits.
+`scribe_resolution_failures_keep_their_class` proves the class at its source.
+
+**F9, failed reads.** `RegisteredTable` keeps the outcome of its first read and
+of its forced one, failures included.
+`a_fingerprint_mismatch_reads_one_fresh_cut` fails each read with a replaced UID
+and with a missing document. Two concurrent calls and a later one cost one
+statement in all four cases. Only a load whose caller was cancelled starts anew.
+
+**F10, receiver cost and order.** `a_listing_settles_what_its_fragments_reuse`
+now requires ids 0 to 7 from every fragment. The warm row of the table above is
+measured: listing 0, fragment 0. Refusals, each once and at no statement:
+
+| Fragment | Refused as | Providers resolved |
+|---|---|---:|
+| Undecodable plan, own authority | `request fails its preflight` | 0 |
+| Undecodable plan, another authority | `capture was taken under another authority` | 0 |
+| Valid plan, another authority | `capture was taken under another authority` | 0 |
+| A column the table lacks | `assignment contradicts the registered table` | 1, plan not decoded |
+
+The valid fragment moves the resolver and decode counters by one each. They
+are the follower's existing counters, now readable under `test-support`.
+
+**Falsifiability.** Each temporary fault failed its test and was reverted, with
+checksums compared:
+
+| Fault | Failing test |
+|---|---|
+| A missing capture is always audited without a tenant | `a_missing_capture_is_audited_on_the_tenant_already_bound` |
+| `Refused` is not audited | `scribe_fragment_failure_classes_survive_to_dispatch` |
+| The first read's failure is not kept | `a_fingerprint_mismatch_reads_one_fresh_cut` |
+| The forced read's failure is not kept | `a_fingerprint_mismatch_reads_one_fresh_cut`, 3 statements for 1 |
+| An undecodable plan is refused before the capture is checked | `a_listing_settles_what_its_fragments_reuse` |
+
+**Limits.** No proto or transport file changed, so `server_transport` and
+`codegen:check` were not run again. Independent review of this repair is open.

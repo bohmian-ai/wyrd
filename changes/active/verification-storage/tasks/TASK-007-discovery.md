@@ -303,11 +303,11 @@ Earlier rounds' results stand for everything else and were not run again.
   | Ceilings | the digest is present and well formed |
   | Table identity | it is the one identity the peer's own catalog has for that table |
   | Published `executions` and `execution_history` | every identity is one of the tenant's grants for that table's rows; the lifecycle read beside a history alone is held under that history's grants |
-  | The same tables as stored | the authority has no revision; round 4 below requires the SYSTEM principal instead |
+  | The same tables as stored | the authority has no revision; the round 4 repair requires the SYSTEM principal instead |
   | Managed rows | they are stated when a managed table is read, and absent otherwise |
 
   The identity comes from the catalog's registration cache. While that cache
-  is not listening it cost a second statement, which round 4 below removes.
+  is not listening it cost a second statement, which the round 4 repair removes.
   `Scribe::catalog()` therefore no longer depends on the `bench` feature.
   The network fixture now sends a complete boundary. Its refusals take the
   digest anew, so only the part under test is wrong.
@@ -329,58 +329,9 @@ the peer's decision. Real distributed execution of them stays with 008.
 
 ### Repair of review round 4
 
-Tested tree: `@@CODE@@`. It repairs F2 and F7 of [review.md](../review.md).
-Earlier rounds' results stand for everything else and were not run again.
-
-| Command | Result |
-|---|---|
-| `mise run dev:test -- bifrost-oracle 'test(boundary::) + test(follower::) + test(dispatcher::) + test(oracle::tests::part1::)'` | 34 passed |
-| `mise run dev:test -- wyrd-server-bifrost 'test(peer_authority::) + test(peer_service::)'` | 7 passed |
-| `mise run dev:test -- bifrost-ingest 'test(tail_rpc::)'` | 11 passed |
-| `cargo nextest run --locked -p wyrd-testing --test oracle -P journey --test-threads 1 --run-ignored=all` through `mise exec` and `with-test-postgres.sh`, with `leaf_predicates_round_trip_and_execute`, `an_uncached_table_costs_a_fragment_one_catalog_statement` and `peer_context_refusals` of `peer_network::security` | 3 passed |
-| The same with `--test server_transport` and the two `scribe_tail_` tests of `pg_grpc_ingest_smoke` | 2 passed |
-| `mise run fmt:check`, `mise run lints`, `mise run check:tenant-isolation`, `mise run check:deps`, `mise run lint:bifrost:file-lines`, `mise exec -- git diff --check` | passed |
-| `mise run codegen:check` | passed, with the repository's pinned pnpm 11.4.0 first on `PATH`; the machine's own pnpm 9 cannot install the workspace |
-
-`peer_context_refusals`, the `server_transport` tests and `codegen:check` ran
-before the last edit, which only gave the follower's schema resolution a span.
-
-- **F2, SYSTEM.** The boundary states whether its reader is the SYSTEM
-  principal, taken from the principal's kind. Only that reader opens
-  `executions` and `execution_history` as stored. A user without a revision is
-  refused, although its digest is taken anew.
-- **F2, retained authority.** A listing carries the query's permission digest.
-  Scribe refuses an empty one and keeps it with the capture. Before it reads
-  the catalog, decodes the plan or resolves a provider, the peer requires every
-  assignment's capture to be retained for that query and table under exactly
-  the fragment's digest. A valid but wider boundary therefore no longer opens
-  a capture taken for a restricted reader.
-- **F7.** The peer judges the boundary, then the captures, from its own memory,
-  and only then the catalog. `BifrostCatalog::assignment_table` returns the
-  table's identity and schema together. The follower reads by that schema and
-  reloads it only when the leader signed another version.
-
-  With nothing cached, over the real peer listener:
-
-  | Fragment | PostgreSQL statements |
-  |---|---|
-  | An incomplete boundary | 0 |
-  | A boundary its capture was not taken under | 0 |
-  | A valid one | 1 |
-
-Each check was seen to fail its test under a temporary production fault, since
-reverted:
-
-| Fault | Failure |
-|---|---|
-| SYSTEM is inferred from a missing revision | a user without a revision opens stored executions |
-| The capture's digest is not checked | a restricted query's capture opens under a tenant-wide scope |
-| The catalog is read before the local checks | an incomplete boundary costs one statement |
-| The follower resolves its schema again | a valid fragment costs two statements |
-
-The network journey opens stored executions as SYSTEM through a boundary that
-states it. That the boundary states it for `PrincipalKind::System` alone is
-proved by the unit test, from the principal to the peer's decision.
+The draft recorded here was never pinned to a commit and is superseded. The
+Round 4 repair of F2 and F7, and its evidence, are in the
+[execution record of TASK-007-remediation](TASK-007-remediation.md#execution-record).
 
 #### Serving-only uses left for 008
 

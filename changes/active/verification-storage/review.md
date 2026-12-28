@@ -186,7 +186,18 @@ acceptance remain open.
 ## TASK-011
 
 - **Candidate:** `60686ad17` (repairs of `6fc51b081` / rebased `9d1dfa766`, `037d54352`; replayed identically onto `799107aa8c` as `35f023750`)
+- **Landed:** PR #331 (`5959d0f235` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 3)
 - **Closed findings:** F1 (distributed join placement via `PublishedBoundary` + `planning_state` capping published subtrees at one task while preserving peer scans of joined tables, with broadcast & partitioned join regressions), F2 (`refusal()` immediately rejects first nonempty batch in `execution_grants.rs`), F3 (`build_node` `# Errors` rustdoc), F4 (`PublishedBoundary::task_count` `# Errors` rustdoc).
 - **Summary:** Added worked administrator grant example in `design/sql-grants.md` (kept in packet until TASK-014), reusable `wyrd_testing::verification::ExecutionGrants` helper for TASK-012, fixed distributed Oracle placement (`PublishedBoundary` + `planning_state`) for grouped reads and authorized multi-task joins over published verification sources without changing wire/codec/catalog/role defaults, and proved real cross-pod peer execution (`execution_grants::output_grants_show_only_winners_across_pods`) over direct and queued writes with losing candidates hidden before/after publication, output-only filtering, authorized multi-task joins, foreign/physical UID refusals, and revocation.
+
+## TASK-012
+
+- **Candidate:** `a4bd27f2c` (base `5959d0f235`, `main` `5959d0f235`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Open findings:**
+  - **F1 (REQ-012 — browser bind parity):** `crates/wyrd/wyrd-server/wyrd-ui/tests/board.integration.test.ts:3105-3141` checks placeholder syntax and returned IDs without comparing `executed_params`. Capture Verify's `executed_params` and compare them against the parameters actually submitted on both Query runs.
+  - **F2 (Acceptance item 2 — private-field disclosure):** `board.integration.test.ts:3096-3153` checks `input_digest`, `accepted_revision`, and `accepted_digest` only against the CSV heading. Also assert their absence on the Verify response and both Query results alongside hidden-identity checks.
+- **Cleared:** Real request holds, overlap, exact product-request counts, shared facet values request, session budgets, interaction costs, HTTP admission/claiming/publication, scoped `ExecutionGrants`, held running executions before progress, exact ordered IDs, CSV comparison, registry selection, embedded SPA preflight, ordinary-server isolation, and Rust docs all verified clean.

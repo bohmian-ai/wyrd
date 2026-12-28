@@ -30,7 +30,7 @@ use wyrd_client::config::ClientConfig;
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
 use wyrd_client::transport::credential::ResolvedCredential;
-use wyrd_loader::{build_declaration_input, load};
+use wyrd_loader::{DeclarationInput, build_declaration_input, load};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
@@ -126,21 +126,7 @@ impl Support {
                 .and_then(|outcome| outcome.card_ref.uid.clone())
                 .expect("the receipt names the Card")
         };
-        let mut conn = server
-            .tenant_conn_for(server.data_tenant_id())
-            .await
-            .expect("tenant connection opens");
-        let held = sqlx::query(
-            "UPDATE wyrd.verification_bindings
-                SET group_end = jsonb_set(group_end, '{after}', to_jsonb($1::text))
-              WHERE activation = 'group_end'",
-        )
-        .bind(HELD)
-        .execute(&mut **conn.transaction())
-        .await
-        .expect("the group window lengthens");
-        assert!(held.rows_affected() > 0, "the fixture binds a group window");
-        conn.commit().await.expect("the group window commits");
+        hold_groups(&server).await;
         Self {
             owner: uid("support"),
             agent: uid("assistant-agent"),
@@ -566,6 +552,28 @@ impl Support {
     }
 }
 
+/// Lengthen the window of every group binding on `server` to [`HELD`].
+///
+/// # Panics
+/// Panics when the update fails or no Service binds a group.
+async fn hold_groups(server: &WyrdTestServer) {
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let held = sqlx::query(
+        "UPDATE wyrd.verification_bindings
+            SET group_end = jsonb_set(group_end, '{after}', to_jsonb($1::text))
+          WHERE activation = 'group_end'",
+    )
+    .bind(HELD)
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("the group window lengthens");
+    assert!(held.rows_affected() > 0, "the fixture binds a group window");
+    conn.commit().await.expect("the group window commits");
+}
+
 /// Declare the Service fixture at `fixture` under `fixtures/cards/` as
 /// `admin`, credential its family runtime account as an editor, and exchange
 /// its API key rooted at the declared Service, which records the Service's
@@ -581,11 +589,21 @@ async fn declare(
     fixture: &str,
 ) -> (DeclarationReceipt, String) {
     let receipt = register_card(server, admin, fixture).await;
+    let token = credential(server, &receipt).await;
+    (receipt, token)
+}
+
+/// Credential the family runtime account of the Service `receipt` declared as
+/// an editor and return its access token, rooted at that Service.
+///
+/// # Panics
+/// Panics when the credential exchange fails.
+async fn credential(server: &WyrdTestServer, receipt: &DeclarationReceipt) -> String {
     let machine = server
         .credential_registered_service(&receipt.root, &["editor"])
         .await
         .expect("Service credentials");
-    let token = server
+    server
         .exchange_api_key_for_workload(
             machine.api_key().expect("machine has an API key"),
             receipt
@@ -595,8 +613,7 @@ async fn declare(
                 .expect("the declared root has a UID"),
         )
         .await
-        .expect("rooted exchange succeeds");
-    (receipt, token)
+        .expect("rooted exchange succeeds")
 }
 
 /// Register the Card fixture at `fixture` under `fixtures/cards/` as `admin`.
@@ -604,19 +621,38 @@ async fn declare(
 /// # Panics
 /// Panics when loading or registration fails.
 async fn register_card(server: &WyrdTestServer, admin: &str, fixture: &str) -> DeclarationReceipt {
+    submit(server, admin, &loaded(fixture)).await
+}
+
+/// The Card fixture at `fixture` under `fixtures/cards/`, ready to declare.
+///
+/// # Panics
+/// Panics when it does not load.
+fn loaded(fixture: &str) -> DeclarationInput {
     let path = format!(
         "{}/../../../fixtures/cards/{fixture}",
         env!("CARGO_MANIFEST_DIR")
     );
-    let input = build_declaration_input(load(std::path::Path::new(&path)).expect("loads"))
-        .expect("registration input builds");
+    build_declaration_input(load(std::path::Path::new(&path)).expect("loads"))
+        .expect("registration input builds")
+}
+
+/// Declare `input` as `admin`.
+///
+/// # Panics
+/// Panics when registration fails.
+async fn submit(
+    server: &WyrdTestServer,
+    admin: &str,
+    input: &DeclarationInput,
+) -> DeclarationReceipt {
     Cards::connect_with(&client(
         server.base_url().expect("bound server has a URL"),
         admin,
     ))
     .await
     .expect("handle connects")
-    .declare(&input)
+    .declare(input)
     .await
     .expect("the Card declares")
 }

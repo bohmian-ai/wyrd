@@ -14,10 +14,10 @@ use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::verification::state::ExecutionState;
 
 use crate::chain::{FRAME_BYTES, frame_count};
-use crate::lifecycle::LastFact;
+use crate::lifecycle::{JudgedFact, LastFact};
 use crate::{
     Admission, Chain, End, Extent, Footprint, Frame, HISTORY_FORMAT, Header, HeldFrame, HistoryKey,
-    Pointer, fact,
+    Judged, Pointer, fact,
 };
 
 /// Why a selected history cannot be used. None of them permits an older
@@ -397,6 +397,20 @@ fn corrupt(revision: i64, reason: &str) -> HistoryError {
 }
 
 impl Verified {
+    /// The encoded last fact of this revision; `None` when it holds none.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::Corrupt`] when its facts cannot be told apart.
+    fn last(&self) -> Result<Option<&[u8]>, HistoryError> {
+        let mut last = None;
+        fact::items(&self.payload, self.header.facts, |item| {
+            last = Some(item);
+            Ok(())
+        })
+        .map_err(|reason| corrupt(self.header.pointer.revision, &reason))?;
+        Ok(last)
+    }
+
     /// What this revision says about its execution.
     ///
     /// # Errors
@@ -405,50 +419,134 @@ impl Verified {
         let Some(parent) = self.header.parent else {
             return Ok(End::admitted(self.header.pointer.digest));
         };
-        let refused = |reason: String| corrupt(self.header.pointer.revision, &reason);
-        let mut last = None;
-        fact::items(&self.payload, self.header.facts, |item| {
-            last = Some(item);
-            Ok(())
-        })
-        .map_err(refused)?;
         // A fact other than a selection has no such member, and one without
         // members is not a fact.
-        let last = last
+        let last = self
+            .last()?
             .map(serde_json::from_slice::<LastFact>)
             .transpose()
-            .map_err(|error| refused(error.to_string()))?;
+            .map_err(|error| corrupt(self.header.pointer.revision, &error.to_string()))?;
         Ok(End {
             input: parent.input,
             selected: last.and_then(LastFact::won),
         })
     }
+
+    /// What the outcome this revision selects judged, charged to the ledger of
+    /// `memory` before it is decoded.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::Pressure`] when it does not fit and
+    /// [`HistoryError::Corrupt`] when the revision does not end in an outcome.
+    fn judged(&self, mut memory: ByteCharge) -> Result<Judged, HistoryError> {
+        let refused = |reason: &str| corrupt(self.header.pointer.revision, reason);
+        let none = || refused("it does not end in an outcome");
+        let last = self.last()?.ok_or_else(none)?;
+        memory.try_grow(Footprint::decoded(last))?;
+        let fact: JudgedFact =
+            serde_json::from_slice(last).map_err(|error| refused(&error.to_string()))?;
+        fact.judged(memory).ok_or_else(none)
+    }
 }
 
-/// The selected revisions of many executions, each verified alone.
+/// The selected revisions of many executions, each verified alone and read as
+/// a `T`.
 ///
 /// It proves that a revision is the selected one and says how it ends; it
 /// does not prove that the revisions before it are readable. Each payload is
 /// released as soon as its revision is verified, so a page holds at most the
 /// revisions still arriving.
-pub struct EndReader {
+pub struct EndReader<T = End> {
     /// Each execution's selected revision, by execution.
-    ends: HashMap<ExecutionId, Ending>,
+    ends: HashMap<ExecutionId, Ending<T>>,
+    /// Reads a verified revision, charging what it keeps to the given charge.
+    decode: fn(&Verified, ByteCharge) -> Result<T, HistoryError>,
+    /// The allocations of [`Self::ends`] and of the answers made from it.
+    memory: ByteCharge,
+}
+
+/// What each execution's revision was read as, or why it cannot be used.
+///
+/// The map stays charged for as long as it exists, so it is only lent out.
+/// What an answer itself keeps is charged by the answer.
+pub struct Ends<T = End> {
+    /// Each answer by its execution.
+    read: HashMap<ExecutionId, Result<T, HistoryError>>,
+    /// Charged for the allocation of [`Self::read`], and dropped after it.
+    _memory: ByteCharge,
+}
+
+impl<T> Ends<T> {
+    /// What the revision of `execution` was read as; `None` when it was not
+    /// selected.
+    #[must_use]
+    pub fn get(&self, execution: ExecutionId) -> Option<&Result<T, HistoryError>> {
+        self.read.get(&execution)
+    }
+
+    /// Take every answer out, leaving the map charged.
+    pub fn drain(&mut self) -> impl Iterator<Item = (ExecutionId, Result<T, HistoryError>)> + '_ {
+        self.read.drain()
+    }
 }
 
 /// One execution of an [`EndReader`].
-enum Ending {
+enum Ending<T> {
     /// Its selected revision is still being read.
     Reading(Box<ChainReader>),
     /// It was read, or cannot be used.
-    Read(Result<End, HistoryError>),
+    Read(Result<T, HistoryError>),
 }
 
 impl EndReader {
-    /// A reader of the revision each of `selected` names, charged to
-    /// `ledger`.
-    #[must_use]
-    pub fn new(ledger: &ByteLedger, selected: &[(HistoryKey, Pointer)]) -> Self {
+    /// A reader of how the revision each of `selected` names ends, charged to
+    /// `ledger` from the directory of them on.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::Pressure`] when that directory does not fit,
+    /// before it is allocated.
+    pub fn new(
+        ledger: &ByteLedger,
+        selected: &[(HistoryKey, Pointer)],
+    ) -> Result<Self, HistoryError> {
+        Self::of(ledger, selected, |revision, _| revision.end())
+    }
+}
+
+impl EndReader<Judged> {
+    /// A reader of what the outcome each of `selected` names judged, charged
+    /// to `ledger` from the directory of them on.
+    ///
+    /// # Errors
+    /// As [`EndReader::new`].
+    pub fn judged(
+        ledger: &ByteLedger,
+        selected: &[(HistoryKey, Pointer)],
+    ) -> Result<Self, HistoryError> {
+        Self::of(ledger, selected, Verified::judged)
+    }
+}
+
+impl<T> EndReader<T> {
+    /// What the map of the answers for `count` executions allocates.
+    const fn answers(count: usize) -> u64 {
+        Footprint::directory::<(ExecutionId, Result<T, HistoryError>)>(count)
+    }
+
+    /// A reader of the revision each of `selected` names, charged to `ledger`
+    /// and read by `decode`.
+    ///
+    /// # Errors
+    /// As [`EndReader::new`].
+    fn of(
+        ledger: &ByteLedger,
+        selected: &[(HistoryKey, Pointer)],
+        decode: fn(&Verified, ByteCharge) -> Result<T, HistoryError>,
+    ) -> Result<Self, HistoryError> {
+        let count = selected.len();
+        let directory = Footprint::directory::<(ExecutionId, Ending<T>)>(count)
+            + (count * size_of::<ChainReader>()) as u64;
+        let memory = ledger.try_charge(directory + Self::answers(count))?;
         let ends = selected
             .iter()
             .map(|&(key, pointer)| {
@@ -456,7 +554,11 @@ impl EndReader {
                 (key.execution, Ending::Reading(Box::new(chain)))
             })
             .collect();
-        Self { ends }
+        Ok(Self {
+            ends,
+            decode,
+            memory,
+        })
     }
 
     /// Take `held` when it belongs to a revision still being read and drop
@@ -477,7 +579,11 @@ impl EndReader {
             return;
         }
         let read = match chain.push(frame, memory) {
-            Ok(()) => chain.verified.first().map(Verified::end),
+            Ok(()) => {
+                let kept = chain.memory.sibling();
+                let revision = chain.verified.first();
+                revision.map(|revision| (self.decode)(revision, kept))
+            }
             Err(error) => Some(Err(error)),
         };
         if let Some(read) = read {
@@ -485,12 +591,15 @@ impl EndReader {
         }
     }
 
-    /// Each execution's end once the read ended successfully, or its own
-    /// [`HistoryError`]: [`HistoryError::Missing`] when its selected revision
-    /// was not fully returned.
+    /// What each execution's revision was read as once the read ended
+    /// successfully, or its own [`HistoryError`]: [`HistoryError::Missing`]
+    /// when its selected revision was not fully returned.
     #[must_use]
-    pub fn finish(self) -> HashMap<ExecutionId, Result<End, HistoryError>> {
-        self.ends
+    pub fn finish(self) -> Ends<T> {
+        let mut memory = self.memory;
+        let kept = Self::answers(self.ends.len());
+        let read = self
+            .ends
             .into_iter()
             .map(|(execution, ending)| {
                 let read = match ending {
@@ -501,7 +610,12 @@ impl EndReader {
                 };
                 (execution, read)
             })
-            .collect()
+            .collect();
+        memory.shrink(memory.bytes().saturating_sub(kept));
+        Ends {
+            read,
+            _memory: memory,
+        }
     }
 }
 

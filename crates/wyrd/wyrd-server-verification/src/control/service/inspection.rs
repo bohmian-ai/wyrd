@@ -65,7 +65,10 @@ use crate::inputs::{DirectResult, InputOrigin, InputResolver};
 use crate::published::{Found, Published, PublishedReader, Summary};
 use crate::state;
 use vala_verify::StateError;
-use vala_verify_history::{Admission, Disposition, History, Terminal};
+use vala_verify_history::{
+    Admission, Disposition, Footprint, GroupSelector, History, HistoryError, Terminal,
+};
+use wyrd_runtime::resources::ByteCharge;
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
@@ -319,6 +322,9 @@ pub(super) struct Retained {
     pub(super) source: Source,
     /// With no queue row consulted, what its published summary says of it.
     pub(super) summary: Option<Summary>,
+    /// What the state and input of a selected history occupy, charged while
+    /// they are held.
+    _memory: Option<ByteCharge>,
 }
 
 /// Where an inspected execution's input and outcome are read from.
@@ -375,9 +381,11 @@ impl Retained {
         query: AuthorizedQueryRunner,
     ) -> Result<Self, StateError> {
         let (mut revision, mut state, mut admission) = (0, ExecutionState::fresh(), None);
+        let mut memory = None;
         if let Some(history) = history {
             revision = history.chain.selected().revision;
             (state, admission) = (history.state, Some(history.admission));
+            memory = Some(history.memory);
         }
         state.failure = None;
         if queued.state.status != VerificationExecutionStatus::Completed {
@@ -406,6 +414,7 @@ impl Retained {
             decisions: BTreeMap::new(),
             settled: None,
             summary: None,
+            _memory: memory,
         })
     }
 
@@ -551,6 +560,47 @@ impl Retained {
             WyrdError::internal(format!("the recorded outcome is invalid: {error}"))
         })?;
         Ok(Some((run_id.clone(), decoded)))
+    }
+
+    /// The selection a group execution was admitted with, where its history
+    /// pins it.
+    pub(super) fn selection(&self) -> Option<&GroupSelector> {
+        match &self.source {
+            Source::History {
+                admission: Some(admission),
+                ..
+            } => match &admission.source {
+                Some(vala_verify_history::Source::Group(selector)) => Some(selector),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Charge `memory` for what [`Self::outcome`] copies of a selected
+    /// history: at most two forms of its outcome and declared evidence at once.
+    ///
+    /// # Errors
+    /// Returns [`StateError::Busy`] when they do not fit now, and
+    /// [`StateError::Corrupt`] when they do not encode.
+    pub(super) fn charge_outcome(&self, memory: &mut ByteCharge) -> Result<(), StateError> {
+        let (
+            Some(selected),
+            Source::History {
+                admission: Some(admission),
+                ..
+            },
+        ) = (&self.state.terminal, &self.source)
+        else {
+            return Ok(());
+        };
+        let corrupt = |error: serde_json::Error| StateError::Corrupt(error.to_string());
+        let outcome = Footprint::of(&selected.outcome).map_err(corrupt)?;
+        let inputs = Footprint::of(&admission.inputs).map_err(corrupt)?;
+        memory
+            .try_grow(2 * (outcome.decoded + inputs.decoded))
+            .map_err(HistoryError::from)?;
+        Ok(())
     }
 
     /// The execution's exact identity, from its state or direct result.
@@ -821,6 +871,7 @@ impl<'a> VerificationControl<'a> {
             parent: Some(parent),
             source: Source::Records,
             summary: None,
+            _memory: None,
         })
     }
 
@@ -1036,9 +1087,12 @@ impl<'a> VerificationControl<'a> {
             .history
             .as_ref()
             .map_or(0, |history| history.chain.selected().revision);
-        let (mut state, admission) = found.history.map_or_else(
-            || (ExecutionState::fresh(), None),
-            |history| (history.state, Some(history.admission)),
+        let (mut state, admission, memory) = found.history.map_or_else(
+            || (ExecutionState::fresh(), None, None),
+            |history| {
+                let admission = Some(history.admission);
+                (history.state, admission, Some(history.memory))
+            },
         );
         state.failure = None;
         let identity = admission.as_ref().map(|input| input.identity.clone());
@@ -1081,6 +1135,7 @@ impl<'a> VerificationControl<'a> {
                     .then(|| found.delivery.unwrap_or_else(undelivered)),
             },
             summary: Some(found.summary),
+            _memory: memory,
         })
     }
 
@@ -1152,6 +1207,7 @@ impl<'a> VerificationControl<'a> {
                     parent: None,
                     source: Source::Records,
                     summary: None,
+                    _memory: None,
                 }
             }
         };

@@ -890,6 +890,22 @@ impl StoredHistory {
         explain(&self.query, statement).await
     }
 
+    /// As [`Self::plan`], for the statement the sources `selector` names are
+    /// read with, whichever execution this is. The query needs both history
+    /// and lifecycle reads.
+    ///
+    /// # Errors
+    /// Returns the query's refusal, and a visibility error when the selection
+    /// names nothing to read.
+    pub async fn plan_sources(
+        &self,
+        selector: &vala_verify_history::GroupSelector,
+    ) -> Result<String, WyrdError> {
+        crate::groups::values::SourceReader::new(&self.query, self.key.tenant, &self.ledger)
+            .plan(selector)
+            .await
+    }
+
     /// Store `frames` for `owner` through `outbox` as a writer stores a
     /// revision's, and wait until each is acknowledged.
     ///

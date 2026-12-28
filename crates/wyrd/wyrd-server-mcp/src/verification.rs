@@ -444,11 +444,10 @@ impl WyrdMcpHandler {
         arguments: Option<JsonMap<String, JsonValue>>,
     ) -> Result<CallToolResult, WyrdError> {
         let args: GetExecutionArgs = parse_args(arguments, GET_EXECUTION_DETAILS)?;
-        structured(
-            &VerificationControl::new(&self.state.verification_state)
-                .get_execution_details(&caller, args.execution_id)
-                .await?,
-        )
+        let details = VerificationControl::new(&self.state.verification_state)
+            .get_execution_details(&caller, args.execution_id)
+            .await?;
+        structured(&*details)
     }
 
     /// Run one verification write tool: `evidence`, `publish_evidence`,

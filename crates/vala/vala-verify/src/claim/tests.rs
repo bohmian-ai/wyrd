@@ -755,7 +755,8 @@ fn each_engine_failure_keeps_its_kind_and_reason() {
 
 /// Proves an unpublished input record waits for free only while it may
 /// still publish, and that a failed read of it always spends an attempt
-/// while unreadable evidence and decisions never do.
+/// while unreadable evidence, decisions and selected sources and memory
+/// pressure never do.
 ///
 /// # Panics
 /// Panics when a read failure ends otherwise.
@@ -773,17 +774,20 @@ fn an_unpublished_input_defers_only_within_its_bound() {
         (ReadFailure::InputUnreadable, true),
         (ReadFailure::EvidenceUnreadable, false),
         (ReadFailure::ApprovalsUnreadable, false),
+        (ReadFailure::SourcesUnreadable, false),
+        (ReadFailure::Busy, false),
     ] {
+        let code = if read == ReadFailure::Busy {
+            RUNTIME_BUSY
+        } else {
+            EVIDENCE_UNAVAILABLE
+        };
         let (retried, error) = match read.into() {
             EngineOutcome::Retry(error) => (true, error),
             EngineOutcome::Deferred(error) => (false, error),
             outcome => panic!("{read:?}: {outcome:?}"),
         };
-        assert_eq!(
-            (retried, error.code.as_str()),
-            (retries, EVIDENCE_UNAVAILABLE),
-            "{read:?}"
-        );
+        assert_eq!((retried, error.code.as_str()), (retries, code), "{read:?}");
     }
 }
 

@@ -37,9 +37,9 @@ pub use fact::{
 };
 pub use footprint::Footprint;
 pub use lifecycle::{
-    Committed, Disposition, End, Lifecycle, LifecycleError, Terminal, Won, latest,
+    Committed, Disposition, End, Judged, Lifecycle, LifecycleError, Terminal, Won, latest,
 };
-pub use reader::{EndReader, History, HistoryError, HistoryReader};
+pub use reader::{EndReader, Ends, History, HistoryError, HistoryReader};
 
 /// The complete value a checkpoint of `state` stores.
 ///

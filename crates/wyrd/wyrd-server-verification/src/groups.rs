@@ -68,6 +68,7 @@ use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_server_outbox::ResultRow;
 
 mod history;
+pub(crate) mod values;
 
 /// Why one pending group was not handed off.
 #[derive(Debug, thiserror::Error)]

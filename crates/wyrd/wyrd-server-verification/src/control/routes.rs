@@ -1041,14 +1041,14 @@ async fn get_execution_details(
     wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
     execution_id: Result<Path<(TenantKey, ExecutionId)>, PathRejection>,
     query: Result<Query<ExecutionInspectionQuery>, QueryRejection>,
-) -> Result<Json<VerificationDetails>, WyrdErrorResponse> {
+) -> Result<Response, WyrdErrorResponse> {
     let Path((_, execution_id)) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
-    Ok(Json(
-        VerificationControl::new(&state)
-            .get_execution_details_pinned(&caller, execution_id, query.result_id.as_deref())
-            .await?,
-    ))
+    let details = VerificationControl::new(&state)
+        .get_execution_details_pinned(&caller, execution_id, query.result_id.as_deref())
+        .await?;
+    // Encoded while their memory is still charged.
+    Ok(Json(&*details).into_response())
 }
 
 /// Typed paginated Verify execution search.

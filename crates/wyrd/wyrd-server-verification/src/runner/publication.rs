@@ -12,7 +12,7 @@
 //! statement, and holds no transaction, lock or connection while it reads
 //! Bifrost or waits for Scribe.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_verify::{HistoryFrames as _, StateError};
 use vala_verify_history::{
-    Committed, End, EndReader, HistoryError, HistoryKey, Lifecycle, Pointer,
+    Committed, End, EndReader, Ends, HistoryError, HistoryKey, Lifecycle, Pointer,
 };
 use wyrd_server_outbox::{ScribeTable, ScribeWrite};
 use wyrd_spec::DataTenantId;
@@ -46,9 +46,6 @@ const UNACKNOWLEDGED: usize = 512;
 
 /// Separates a lifecycle batch identity from every other digest.
 const BATCH_DOMAIN: &[u8] = b"wyrd.verification.lifecycle.v1";
-
-/// The ends of a page's selected histories, by execution.
-type Ends = HashMap<ExecutionId, Result<End, HistoryError>>;
 
 impl VerifierRunner {
     /// Publish committed lifecycle versions until `stop` is cancelled.
@@ -226,6 +223,7 @@ impl Publisher<'_> {
         system: Option<PrincipalId>,
         rows: &[PendingLifecycle],
     ) -> Result<Ends, StateError> {
+        let memory = self.runner.state.resources.memory();
         let selected: Vec<(HistoryKey, Pointer)> = rows
             .iter()
             .filter_map(|row| {
@@ -239,7 +237,7 @@ impl Publisher<'_> {
             })
             .collect();
         if selected.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(EndReader::new(memory, &selected)?.finish());
         }
         let runner = self.runner;
         let system = system.ok_or_else(|| {
@@ -249,10 +247,9 @@ impl Publisher<'_> {
             .reading(tenant, system, None, [HISTORY_TABLE])
             .await
             .map_err(|error| StateError::Unavailable(error.to_string()))?;
-        let memory = runner.state.resources.memory();
+        let mut reader = EndReader::new(memory, &selected)?;
         let mut frames =
             ScribeFrames::ends(query, &selected, memory).admitted(&runner.state, tenant);
-        let mut reader = EndReader::new(memory, &selected);
         while let Some(frame) = frames.next().await? {
             reader.take(frame);
         }
@@ -311,7 +308,7 @@ fn write(
         None => None,
         Some(input) if input.revision == 0 => Some(End::admitted(input.digest)),
         Some(selected) => Some(
-            ends.get(&row.execution_id)
+            ends.get(row.execution_id)
                 .cloned()
                 .unwrap_or_else(|| Err(missing(selected.revision)))
                 .inspect_err(|error| refused(error))

@@ -176,16 +176,20 @@ Do not migrate existing branches or rewrite history implicitly.
 
 Use [`$wyrd-deliver`](../.agents/skills/wyrd-deliver/SKILL.md) to coordinate
 the whole packet by default. Named tasks limit the scope. Resume from the
-first unfinished step for each task, respecting dependencies, explicit stops
-and action permissions. A task merge advances the plan. Only the complete
-change goes to integrated acceptance.
+first unfinished step for each task. Check the packet's delivery order
+alongside `depends_on`. If the packet says to land and verify a slice first,
+wait for that milestone before starting the later slices, even if they
+need none of its outputs. Respect explicit stops and action permissions.
+A task merge advances the plan. Only the complete change goes to integrated
+acceptance.
 
 The coordinator owns the integrated outcome, total delivery time and
 avoidable complexity. Assign one writer per slice and an independent
 read-only reviewer for the verified candidate. Retain the writer for
-repairs. Both return without delegating. Give them the desired result,
-settled constraints, current base, relevant evidence and limits. Leave
-private mechanics and focused test selection to the writer.
+repairs. Both return without delegating. Use the
+[delivery handoff](../.agents/skills/wyrd-deliver/SKILL.md#drive-the-outcome)
+to pass the assignment and its constraints. Preserve commands and gates
+explicitly required by the packet, repository or maintainer.
 
 A delivery request covers local implementation, verification, review and
 commits. Pushes, PR creation or updates, merges and deployment each need
@@ -225,9 +229,13 @@ Bound concurrency by available writers, review and build capacity. Check
 actual write sets, contracts, fixtures and test resources against active
 work. Run writers in parallel only for disjoint owners, contracts and
 write sets with independent fixtures and checks in isolated worktrees.
-Serialize coupled changes, shared packet edits and Cargo commands sharing
-a checkout or target. Recheck eligibility after each merge or blocker.
-Independent work need not wait for a whole group of PRs to finish.
+Serialize coupled changes and shared packet edits. Check the
+[runner's isolation guarantees](../TESTING.md#which-lane-do-i-run) before
+scheduling around a shared resource. Stagger conflicting work without
+inventing locks, queues or resource overrides. When builds, tests or
+indexers saturate the host, defer new heavy work across worktrees while
+independent editing and review continue. Recheck capacity and eligibility
+as work finishes or blocks.
 
 Pause only the affected work and its dependents when authority, inputs or
 a material decision are missing. Follow [failure routing](implementation-execution.md#failure-routing)
@@ -440,10 +448,13 @@ The caller records the reviewed revision, verdict and open findings in
 `review.md`. Update the same entry as findings close. Link the PR to it.
 For direct work without a packet, use the existing handoff.
 
-Before issuing a repair, distinguish a missing result from a defective
-implementation or a failed design assumption. Request missing evidence
-alone when sufficient. For a defect, give the writer the observed failure
-and required outcome. Let the writer fix the cause across affected callers.
+Distinguish missing evidence, suspected defects and failed design assumptions.
+Request missing evidence alone when sufficient. For a suspected defect,
+ask the writer during implementation or the reviewer after handoff whether
+the trigger is reachable. Before assigning a repair, give the writer the
+reachable trigger, governing requirement, expected and actual behavior and
+supporting evidence. The writer fixes the cause across affected callers
+and can correct defects found during implementation before handoff.
 Repeat invalidated checks and independent review of the repair. Apply the
 same rule to CI failures and human feedback.
 

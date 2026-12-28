@@ -37,12 +37,13 @@ use crate::inputs::Payloads;
 use crate::published::{EXECUTIONS_TABLE, absent};
 
 /// The lifecycle columns a version is decoded from, with its source tuple.
-const LIFECYCLE: &str = "lifecycle_version, status, accepted_revision, accepted_digest, \
+pub(super) const LIFECYCLE: &str = "lifecycle_version, status, accepted_revision, accepted_digest, \
      disposition, error_code, error_message, result_id, verdict, started_at, ended_at, \
      verifier_card_uid, subject_card_uid, subject_kind, subject_name";
 
 /// The header columns a frame is decoded from, with the payload's.
-const FRAME: &str = "kind, format, sequence, digest, predecessor_digest, facts, ordinal, frames";
+pub(super) const FRAME: &str =
+    "kind, format, sequence, digest, predecessor_digest, facts, ordinal, frames";
 
 /// The one statement reading `due`'s sources: every published version of its
 /// executions, then the header of every wholly stored revision of theirs and
@@ -466,7 +467,7 @@ fn first(stored: &[Stored]) -> Option<&Stored> {
 
 /// The revision a winning `version` ended at and its result; `None` for any
 /// other version.
-fn won(version: &Lifecycle) -> Option<(Pointer, vala_verify_history::Won)> {
+pub(super) fn won(version: &Lifecycle) -> Option<(Pointer, vala_verify_history::Won)> {
     match version.terminal.as_ref()? {
         Terminal {
             selected: Some(selected),

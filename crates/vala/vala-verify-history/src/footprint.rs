@@ -81,6 +81,18 @@ impl Footprint {
         Ok(scan)
     }
 
+    /// The most a map or growing list of `count` entries, each a `T`,
+    /// allocates beside what the entries point to: one node before the first,
+    /// and then places at least a third full, the ones it grows out of
+    /// included. An empty one allocates nothing.
+    #[must_use]
+    pub const fn directory<T>(count: usize) -> u64 {
+        if count == 0 {
+            return 0;
+        }
+        ((12 + 3 * count) * size_of::<T>()) as u64
+    }
+
     /// The most `item`, one encoded fact, occupies decoded.
     pub(crate) fn decoded(item: &[u8]) -> u64 {
         let mut scan = Self::default();

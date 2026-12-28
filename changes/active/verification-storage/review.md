@@ -159,7 +159,16 @@ acceptance remain open.
 ## TASK-009
 
 - **Candidate:** `2b5e00949` (repairs of `13315aac3`, `042a2b883`; base `9fcc5f70b`, `main` `9fcc5f70b`)
+- **Landed:** PR #328 (`9d8a850b1f` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 3)
 - **Closed findings:** F1 (directory/lifecycle/error-text charges, owning `Ends` struct, `runner/publication.rs` page halving), F2 (replaced `all()` with exact named history tests), F3 (rustdoc on `const SOURCES` in `groups/values/tests.rs:466`).
 - **Summary:** Shared pinned group value resolution (`groups/values.rs`) for selected runner and execution details outside the scheduling lock with level-batched reads, nested source reuse, live memory accounting for directories/buffers/decoded copies/lifecycle error text through drain (`Ends`), deferral under unreadable sources or pressure before judgment, refund `on_verdict_change` 4-snapshot dispatch proof, REQ-015 StatementCapture & seeded pruning at 1 and 50 sources, plus the seven maintainer-authorized workflow guidance updates verified clean.
+
+## TASK-013
+
+- **Candidate:** `8d5549d0f` (base `9d8a850b1f`, `main` `9d8a850b1f`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `PASS` (Round 1)
+- **Closed findings:** None (zero blocking findings).
+- **Summary:** Proved scheduled failed-verdict Operator fan-out on the selected queue and private Bifrost tables while terminal lifecycle publication is held (`pg_operator_delivery::selected::failed_verdict_reaches_every_provider_before_it_is_published`), verifying independent failing and succeeding local receivers before publication, exact published result ID/verdict after release, no duplicate judgment/occurrence/dispatch on a later tick, and preserved ordinary Operator coverage (`failed_verdict_fans_out_to_every_provider_independently`). No production edits needed; `wyrd-testing/src/verification.rs::executions()` reads whichever queue the server uses.

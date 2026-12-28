@@ -29,6 +29,7 @@ use wyrd_runtime::builtin_roles::BUILTIN_ROLES;
 use wyrd_runtime::permission::Permission;
 use wyrd_server::state::AppState;
 use wyrd_server_auth::operators::OperatorSecrets;
+use wyrd_server_verification::fault::PublicationFault;
 use wyrd_server_verification::health::RuntimeCapability;
 use wyrd_server_verification::operators::ProviderEndpoints;
 use wyrd_server_verification::runner::EngineScript;
@@ -47,7 +48,9 @@ use wyrd_sql::queries::destinations::{find_destinations, update_destination};
 use wyrd_testing::kms::{TransitFixture, transit_config};
 use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::{VerificationFixture, failing_script};
-use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
+use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer, WyrdTestServerBuilder};
+
+mod selected;
 
 /// Upper bound on every wait for the runtime to make progress.
 ///
@@ -118,6 +121,9 @@ struct Delivery {
     mock: MockServer,
     /// Start of the range every history read selects.
     since: DateTime<Utc>,
+    /// Faults on what every spawned runtime publishes; `None` leaves them the
+    /// server's own outbox.
+    publication: Option<PublicationFault>,
 }
 
 impl Delivery {
@@ -136,18 +142,25 @@ impl Delivery {
     /// # Panics
     /// Panics when startup, seeding, or a connection create fails.
     async fn start_on(kms: Option<KmsConfig>) -> Self {
-        let delivery = Self::boot_on(kms).await;
-        delivery
-            .connect(&[
-                json!({ "provider": "slack", "name": "ops-slack", "workspace_id": "T0001",
-                        "bot_token": SLACK_TOKEN }),
-                json!({ "provider": "pager_duty", "name": "ops-pagerduty",
-                        "integration_key": PAGER_KEY }),
-                json!({ "provider": "http", "name": "ops-hooks", "origin": delivery.mock.uri(),
-                        "auth": { "scheme": "header", "name": "X-Api-Key", "value": HOOK_KEY } }),
-            ])
-            .await;
-        delivery
+        Self::boot_on(kms).await.connected().await
+    }
+
+    /// This harness with the Slack, PagerDuty and HTTP connections created
+    /// against its mock provider.
+    ///
+    /// # Panics
+    /// Panics when a create is refused.
+    async fn connected(self) -> Self {
+        self.connect(&[
+            json!({ "provider": "slack", "name": "ops-slack", "workspace_id": "T0001",
+                    "bot_token": SLACK_TOKEN }),
+            json!({ "provider": "pager_duty", "name": "ops-pagerduty",
+                    "integration_key": PAGER_KEY }),
+            json!({ "provider": "http", "name": "ops-hooks", "origin": self.mock.uri(),
+                    "auth": { "scheme": "header", "name": "X-Api-Key", "value": HOOK_KEY } }),
+        ])
+        .await;
+        self
     }
 
     /// Boot a bound server, seed a Verifier and an administrator, and start
@@ -166,10 +179,18 @@ impl Delivery {
     /// Panics when startup or seeding fails.
     async fn boot_on(kms: Option<KmsConfig>) -> Self {
         let builder = WyrdTestServer::builder();
-        let builder = match kms {
+        Box::pin(Self::boot_from(match kms {
             Some(kms) => builder.with_kms_for_test(kms),
             None => builder,
-        };
+        }))
+        .await
+    }
+
+    /// [`Self::boot`] on the server `builder` describes.
+    ///
+    /// # Panics
+    /// Panics when startup or seeding fails.
+    async fn boot_from(builder: WyrdTestServerBuilder) -> Self {
         let mock = MockServer::start().await;
         let server = builder
             .with_provider_endpoints_for_test(endpoints(&mock))
@@ -204,6 +225,7 @@ impl Delivery {
             assertion,
             mock,
             since: Utc::now() - TimeDelta::hours(1),
+            publication: None,
         }
     }
 
@@ -459,6 +481,10 @@ impl Delivery {
             .provider_endpoints(endpoints);
         let builder = match secrets {
             Some(secrets) => builder.operator_secrets(secrets),
+            None => builder,
+        };
+        let builder = match &self.publication {
+            Some(fault) => builder.publication_fault(fault.clone()),
             None => builder,
         };
         let runtime = builder.build().expect("the runtime composes");
@@ -774,69 +800,7 @@ async fn wait_until(what: &str, ready: impl Fn() -> bool) {
 async fn failed_verdict_fans_out_to_every_provider_independently() {
     let logs = LogCapture::install();
     let delivery = Delivery::start().await;
-    let origin = delivery.mock.uri();
-    Mock::given(method("POST"))
-        .and(path("/slack"))
-        .and(body_partial_json(json!({ "channel": "CGONE" })))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({ "ok": false, "error": "channel_not_found" })),
-        )
-        .with_priority(1)
-        .mount(&delivery.mock)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/slack"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
-        .mount(&delivery.mock)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/pagerduty"))
-        .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "status": "success" })))
-        .mount(&delivery.mock)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/hook/limited"))
-        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "90"))
-        .mount(&delivery.mock)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/hook/moved"))
-        .respond_with(
-            ResponseTemplate::new(307).insert_header("Location", "https://elsewhere.example.com/x"),
-        )
-        .mount(&delivery.mock)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(204))
-        .mount(&delivery.mock)
-        .await;
-
-    let posted = delivery.reaction("posted", slack("C0123456789")).await;
-    let gone = delivery.reaction("gone", slack("CGONE")).await;
-    let paged = delivery
-        .reaction(
-            "paged",
-            json!({ "kind": "notify", "channel": { "kind": "pager_duty",
-                    "connection": "ops-pagerduty", "route": "retention",
-                    "severity": "warning", "summary": "{{verifier_ref}} failed" } }),
-        )
-        .await;
-    let hooked = delivery
-        .reaction("hooked", hook(&origin, "/hook/{{subject_uid}}"))
-        .await;
-    let limited = delivery
-        .reaction("limited", hook(&origin, "/hook/limited"))
-        .await;
-    let moved = delivery
-        .reaction("moved", hook(&origin, "/hook/moved"))
-        .await;
-    let owner = delivery
-        .fail_binding(
-            "owner",
-            &[&posted, &gone, &paged, &hooked, &limited, &moved],
-        )
-        .await;
+    let fan_out = delivery.fan_out().await;
     let running = delivery.spawn(
         delivery.server.state(),
         &Delivery::limits(),
@@ -844,83 +808,9 @@ async fn failed_verdict_fans_out_to_every_provider_independently() {
         &CapabilityCrash::default(),
     );
     let run = delivery.new_run(&[]).await;
-    let rows = delivery
-        .wait_dispatches(run, 6, |row| {
-            matches!(row.status.as_str(), "delivered" | "failed" | "retrying")
-        })
-        .await;
+    let rows = delivery.attempted(run).await;
     running.stop().await;
-
-    let settled = |uid: &Attached| {
-        let row = &rows[&uid.digest];
-        (row.status.as_str(), row.attempts, row.error_code.as_deref())
-    };
-    assert_eq!(settled(&posted), ("delivered", 1, None));
-    assert_eq!(settled(&gone), ("failed", 1, Some("provider_rejected")));
-    assert_eq!(settled(&paged), ("delivered", 1, None));
-    assert_eq!(settled(&hooked), ("delivered", 1, None));
-    assert_eq!(
-        settled(&limited),
-        ("retrying", 1, Some("provider_transient"))
-    );
-    assert_eq!(settled(&moved), ("failed", 1, Some("destination_rejected")));
-    let wait = rows[&limited.digest].delay.expect("retry is scheduled");
-    assert!(
-        (89.0..=91.0).contains(&wait),
-        "Retry-After 90s over the 30s backoff: {wait}"
-    );
-
-    let slack_posts = delivery.requests("/slack").await;
-    assert_eq!(slack_posts.len(), 2);
-    for post in &slack_posts {
-        assert_eq!(
-            post.headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok()),
-            Some(format!("Bearer {SLACK_TOKEN}").as_str())
-        );
-    }
-    let channels: Vec<Value> = slack_posts
-        .iter()
-        .map(|post| post.body_json::<Value>().expect("slack JSON")["channel"].clone())
-        .collect();
-    assert!(channels.contains(&json!("C0123456789")) && channels.contains(&json!("CGONE")));
-
-    let pages = delivery.requests("/pagerduty").await;
-    assert_eq!(pages.len(), 1);
-    let page: Value = pages[0].body_json().expect("pagerduty JSON");
-    assert_eq!(page["routing_key"], PAGER_KEY);
-    assert_eq!(page["event_action"], "trigger");
-    assert_eq!(
-        page["dedup_key"],
-        rows[&paged.digest].dispatch_id.to_string(),
-        "an unauthored dedup key is the stable dispatch ID"
-    );
-    assert_eq!(page["payload"]["custom_details"]["wyrd_route"], "retention");
-    assert_eq!(page["payload"]["severity"], "warning");
-
-    let hooks = delivery
-        .requests(&format!("/hook/{}", owner.as_uuid()))
-        .await;
-    assert_eq!(hooks.len(), 1, "the effective URL renders the subject UID");
-    let hook_request = &hooks[0];
-    assert_eq!(
-        hook_request
-            .headers
-            .get("x-api-key")
-            .and_then(|v| v.to_str().ok()),
-        Some(HOOK_KEY)
-    );
-    assert_eq!(
-        hook_request
-            .headers
-            .get("idempotency-key")
-            .and_then(|v| v.to_str().ok()),
-        Some(rows[&hooked.digest].dispatch_id.to_string().as_str())
-    );
-    let hook_body: Value = hook_request.body_json().expect("hook JSON");
-    assert_eq!(hook_body["verdict"], "failed");
-    assert_eq!(hook_body["execution"], run.as_uuid().to_string());
+    fan_out.check(&delivery, run, &rows).await;
 
     let settled_run = delivery.seed.execution(run).await.expect("execution reads");
     assert_eq!(settled_run.status, "completed");

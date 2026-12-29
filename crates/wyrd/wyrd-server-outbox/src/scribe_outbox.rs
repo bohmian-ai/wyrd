@@ -1,6 +1,6 @@
 //! The process's one Scribe-bound outbox: audit decisions, gateway capture,
-//! Verifier execution inputs, results, and history, and tenant copies of
-//! server spans.
+//! Verifier execution histories and lifecycles, and tenant copies of server
+//! spans.
 //!
 //! Producers stage logical [`ScribeWrite`] values on [`ScribeOutbox`] and
 //! return at once. The outbox writer hands each tenant's pending slice to
@@ -25,7 +25,7 @@
 //! `reason="unreachable"`, so later writes for the tenant continue. Each
 //! tenant's writes spread over [`SCRIBE_LANES`] lanes by request or
 //! Verifier execution, so one call's decision and capture, or one
-//! execution's inputs and result, keep their order while different calls
+//! execution's frames and lifecycle versions, keep their order while different calls
 //! and executions are written concurrently; pull request review history
 //! has a lane of its own, so no Verifier write waits behind it. These producer lanes are not
 //! Scribe shards: Scribe routes every frame it admits by its own key. Each
@@ -35,27 +35,19 @@
 //! held here is process memory: abrupt process death or the shutdown
 //! deadline loses it without changing the operation that produced it.
 //!
-//! A queued execution's inputs row, submitted, scheduled, or grouped, carries
-//! its [`Queued`] admission; once the write that holds it returns with the
-//! row acknowledged, the sink stages it as [`Acknowledged`] work on the
-//! [`SubmissionOutbox`] that admits it into the durable queue, so no
-//! execution is queued before its inputs are durable.
-//!
-//! A batch of Verifier execution events is the one write whose frame is not
-//! derived from its slice: each of its events travels alone under the batch
-//! identity the execution queue persisted before staging it and the event's
-//! position, so a resubmission from any process at any request ceiling is
-//! deduplicated, and its acknowledgement is reported back to the
-//! projector that persisted it. A queued run's result is likewise reported
-//! back once its slice is acknowledged and not lost, so the runner commits
-//! the run `completed` only after its result is durable.
+//! A Verifier execution's history frame and lifecycle version, an approval
+//! decision and every other [`ScribeWrite::Fenced`] row travels alone under
+//! the batch identity its content derives, so a resubmission from any process
+//! at any request ceiling is deduplicated. Its acknowledgement is reported
+//! back to whoever staged it, so no execution is queued before its input is
+//! durable and no revision is selected before its frames are.
 //!
 //! A sink given the Wyrd Postgres owner also schedules grouped verification:
-//! once a slice's frames are acknowledged, every grouped inputs or result row
-//! that was not lost, a supplied input's last history frame and a winning
-//! lifecycle version included, records its group's activity in one tenant
+//! once a slice's frames are acknowledged, every grouped
+//! write that was not lost, a supplied input's last history frame or a winning
+//! lifecycle version, records its group's activity in one tenant
 //! transaction through [`VerifierExecutionQueue::record_group_activity`],
-//! before any queued execution is handed off. A failed transaction fails the write, so the
+//! before the write is reported acknowledged. A failed transaction fails the write, so the
 //! outbox retries the identical slice. Activity acknowledged by Scribe but
 //! not yet recorded when the process dies is lost with the rest of the
 //! outbox.
@@ -90,36 +82,30 @@ use bifrost_oracle::tables::storage::{INTAKE_ID, ObjectsTable};
 use bifrost_oracle::tables::traces::project_resource_spans;
 use bifrost_oracle::tables::{
     ApprovalsTable, AuditLogTable, DeliveriesTable, DestinationTestsTable, DomainTable,
-    EvidenceTable, ExecutionEventsTable, ExecutionHistoryTable, ExecutionInputsTable,
-    ExecutionOutputsTable, ExecutionsTable, PullRequestReviewsTable, QueryProfilesTable,
-    ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
+    EvidenceTable, ExecutionHistoryTable, ExecutionsTable, PullRequestReviewsTable,
+    QueryProfilesTable, RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
 };
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use uuid::Uuid;
-use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::objects::StagedObject;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, count_lost};
 use wyrd_runtime::{PermissionSet, Principal, PrincipalKind};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PLATFORM_AUDIT_PRINCIPAL, PrincipalId};
-use wyrd_spec::ids::{CardUid, ExecutionId, GroupId};
+use wyrd_spec::ids::{CardUid, GroupId};
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{AuditEvent, NodeId};
 use wyrd_spec::vala::{
     ACT_PRINCIPAL_ID, RUN_ID, SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID,
     WYRD_REQUEST_ID,
 };
-use wyrd_spec::verification::VerificationError;
-use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_sql::WyrdPostgres;
-use wyrd_sql::queries::verifier_executions::{
-    CancelledExecution, GroupActivity, VerifierExecutionQueue,
-};
+use wyrd_sql::queries::verifier_executions::{GroupActivity, VerifierExecutionQueue};
 use wyrd_tonic::otlp::trace::v1::ResourceSpans;
 use wyrd_tonic::prost::Message as _;
 use wyrd_tonic::tonic::Code;
@@ -129,9 +115,6 @@ use wyrd_tonic::wyrd::v1::scribe_capture_peer_service_client::ScribeCapturePeerS
 
 use crate::capture::CallCapture;
 use crate::diagnostics::DiagnosticWriter;
-use crate::records::{
-    Checkpoint, QueuedHandoff, ResultPayload, ResultRow, checkpoint_schema, intake_batch_key,
-};
 use wyrd_server_foundation::metrics::{
     PLATFORM_DIAGNOSTICS_DROPPED_TOTAL, SCRIBE_OUTBOX_STAGE_SECONDS,
 };
@@ -169,7 +152,7 @@ pub fn keyed_lane(key: &str) -> u64 {
 
 /// The lane of every pull request review history row, apart from the
 /// hashed lanes, so a slow, refused or retried history write never holds
-/// back a Verifier execution's inputs, state or result behind it.
+/// back a Verifier execution's history or lifecycle behind it.
 pub const PULL_REQUEST_HISTORY_LANE: u64 = HASHED_LANES as u64;
 
 /// The dedicated lane of `bifrost.system.usage_hourly` deliveries, apart from
@@ -338,45 +321,13 @@ pub enum ScribeWrite {
     /// One gateway call's validated analytical record, its objects already
     /// persisted.
     Capture(Box<CallCapture>),
-    /// One Verifier judgment's output and summary rows.
-    ///
-    /// A queued result, which its runner awaits through `acked`, is
-    /// redelivered by a later attempt, so each of its rows is its own frame
-    /// whose batch id derives from the result's `result_id` and table: a
-    /// later delivery of the same selected result carries the same two
-    /// identities, Scribe's batch-id fence absorbs a row it already accepted
-    /// and refuses different rows under an accepted identity as a batch
-    /// conflict. A direct result, which nothing awaits, is delivered once and
-    /// its rows join their destinations' shared frames like any other row,
-    /// so many direct results write one batch per table.
-    Result {
-        /// The result's rows, output before the summary, each naming the
-        /// Card verified as its `subject_card_uid`.
-        payload: ResultPayload,
-        /// The run's subject and actor, which Scribe stamps on every row.
-        attribution: Attribution,
-        /// Fired once Scribe acknowledges every row of the result, and only
-        /// then; a rejected, unprojectable, or dropped write drops the sender
-        /// instead. A queued run commits `completed` only after it fires;
-        /// `None` for a write nothing awaits.
-        acked: Mutex<Option<oneshot::Sender<()>>>,
-    },
-    /// One Verifier execution's input record.
-    ExecutionInputs {
-        /// The `bifrost.verification.execution_inputs` row.
-        row: ResultRow,
-        /// The execution's subject and actor, which Scribe stamps on the row.
-        attribution: Attribution,
-        /// Producer-owned handoff staged once Scribe acknowledges the row;
-        /// `None` for a direct execution.
-        queued: Option<QueuedHandoff>,
-    },
     /// Some of one direct execution's own records, each with its destination:
     /// the frames of its history ([`ScribeTable::ExecutionHistory`]) and the
     /// one version of its lifecycle ([`ScribeTable::Executions`]).
     ///
     /// Nothing awaits it and it is delivered once, so its rows join their
-    /// destinations' shared frames, as an unawaited [`Self::Result`]'s do.
+    /// destinations' shared frames and many direct executions write one batch
+    /// per table.
     Direct {
         /// The records.
         rows: Vec<(ScribeTable, StagedRow)>,
@@ -413,49 +364,11 @@ pub enum ScribeWrite {
         /// slice by reference.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
-    /// One revision of a Verifier execution's recoverable state, staged as
-    /// its `bifrost.verification.execution_events` row.
-    ///
-    /// The revision is its own frame and its own Scribe batch, identified by
-    /// `batch` rather than by the slice, so every submission of it carries
-    /// one identity and Scribe's batch-id dedup absorbs a resubmission; a
-    /// different revision under the same identity is refused as a batch
-    /// conflict. Other executions' revisions in the slice keep their own
-    /// acceptance.
-    ExecutionState {
-        /// The revision's batch identity.
-        batch: Uuid,
-        /// The frozen revision, whose row the writer prepares as it encodes
-        /// the revision's frame.
-        checkpoint: Arc<Checkpoint>,
-        /// The execution's subject and actor, which Scribe stamps on the row.
-        attribution: Attribution,
-        /// Fired once Scribe accepts the revision's own frame, without waiting
-        /// for the slice's other frames, and only then; a refused,
-        /// unprojectable, or dropped write drops the sender instead.
-        acked: Mutex<Option<oneshot::Sender<()>>>,
-    },
-    /// One committed lifecycle transition of a queued execution, staged as
-    /// its `event = 'status'` row of `bifrost.verification.execution_events`
-    /// by [`Self::status`].
-    ///
-    /// Nothing awaits it and it fences nothing: it joins its destination's
-    /// shared frame like any ordinary row, so the status rows of many
-    /// executions write one batch, and a retry resubmits the same row, event
-    /// identity and occurrence time included. `None` when the row could not
-    /// be built, which the sink counts lost.
-    Status {
-        /// The status row.
-        row: Option<StagedRow>,
-        /// The execution's subject and actor, which Scribe stamps on the row.
-        attribution: Attribution,
-    },
     /// One first-wins acceptance, staged as its row of `table`: a
     /// subscriber's acceptance of published deferred evidence
     /// ([`ScribeTable::Evidence`]), a decision of an approval occurrence
-    /// ([`ScribeTable::Approvals`]), a GitHub delivery outcome
-    /// ([`ScribeTable::ExecutionEvents`]), one frame of an execution's history
-    /// ([`ScribeTable::ExecutionHistory`]), one version of an execution's
+    /// ([`ScribeTable::Approvals`]), one frame of an execution's history, a
+    /// GitHub delivery outcome included ([`ScribeTable::ExecutionHistory`]), one version of an execution's
     /// lifecycle ([`ScribeTable::Executions`]), one execution admitted for a pull
     /// request review generation ([`ScribeTable::PullRequestReviews`]), one
     /// notification test send ([`ScribeTable::DestinationTests`]), or one
@@ -636,6 +549,23 @@ impl From<StagedObject> for ScribeWrite {
     }
 }
 
+/// The Scribe batch identity every submission of object intake `id` carries.
+///
+/// The inventory records each confirmed effect once per intake. Every retry of
+/// one intake carries the same identity and confirmed-effect instant, so its
+/// row is identical and travels under one batch fence, which absorbs the
+/// resubmission instead of appending a duplicate fact.
+fn intake_batch_key(id: &str) -> Uuid {
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(b"wyrd.storage.object-intake.v1\0")
+        .chain_update(id.as_bytes())
+        .finalize()
+        .into();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
 /// One write's rows for one destination, before grouping.
 struct Rows {
     /// Destination table.
@@ -656,9 +586,6 @@ pub enum Part {
     Row(StagedRow),
     /// Rows a capture or span projection built.
     Batch(RecordBatch),
-    /// One execution state revision, prepared as its staged row when its
-    /// chunk is encoded.
-    Checkpoint(Arc<Checkpoint>),
 }
 
 impl Part {
@@ -668,24 +595,22 @@ impl Part {
         match self {
             Self::Row(row) => row.schema(),
             Self::Batch(batch) => batch.schema_ref(),
-            Self::Checkpoint(_) => checkpoint_schema(),
         }
     }
 
     /// How many rows this part holds.
     fn num_rows(&self) -> usize {
         match self {
-            Self::Row(_) | Self::Checkpoint(_) => 1,
+            Self::Row(_) => 1,
             Self::Batch(batch) => batch.num_rows(),
         }
     }
 
-    /// Memory the part holds: a staged row's values, a batch's retained
-    /// Arrow bytes, or a revision's [`Checkpoint::weight`].
+    /// Memory the part holds: a staged row's values or a batch's retained
+    /// Arrow bytes.
     fn bytes(&self) -> usize {
         match self {
             Self::Row(row) => row.owned_bytes(),
-            Self::Checkpoint(checkpoint) => checkpoint.weight(),
             Self::Batch(batch) => {
                 wyrd_queue::retained_bytes(batch).unwrap_or_else(|| batch.get_array_memory_size())
             }
@@ -694,8 +619,7 @@ impl Part {
 
     /// The one batch holding `parts`' rows in order, which share one schema.
     ///
-    /// A run of staged rows, each revision's prepared row among them, is
-    /// built straight into one dense batch, each column allocated once; a
+    /// A run of staged rows is built straight into one dense batch, each column allocated once; a
     /// lone batch is shared, and several batches are concatenated. Staged-row
     /// and batch destinations never overlap, so a frame never mixes the two.
     ///
@@ -708,7 +632,6 @@ impl Part {
             .iter()
             .map(|part| match part {
                 Self::Row(row) => Some(row),
-                Self::Checkpoint(checkpoint) => Some(checkpoint.row()),
                 Self::Batch(_) => None,
             })
             .collect::<Option<Vec<_>>>();
@@ -721,11 +644,9 @@ impl Part {
         let batches = parts
             .iter()
             .map(|part| match part {
-                Self::Row(_) | Self::Checkpoint(_) => {
-                    Err(arrow::error::ArrowError::InvalidArgumentError(
-                        "a frame mixes staged rows with batches".to_owned(),
-                    ))
-                }
+                Self::Row(_) => Err(arrow::error::ArrowError::InvalidArgumentError(
+                    "a frame mixes staged rows with batches".to_owned(),
+                )),
                 Self::Batch(batch) => Ok(batch.clone()),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -766,33 +687,6 @@ impl ScribeWrite {
             // Captures are projected in bulk by `ScribeSink::frames`, never
             // one call at a time.
             Self::Capture(_) => Ok(Vec::new()),
-            Self::Result {
-                payload,
-                attribution,
-                ..
-            } => payload
-                .rows()
-                .iter()
-                .map(|row| {
-                    let table = ScribeTable::from_fqn(row.table)
-                        .filter(|table| table.is_result())
-                        .ok_or("projection")?;
-                    Ok(Rows {
-                        table,
-                        attribution: *attribution,
-                        part: Part::Row(row.row.clone()),
-                    })
-                })
-                .collect(),
-            Self::ExecutionInputs {
-                row, attribution, ..
-            } => Ok(vec![Rows {
-                table: ScribeTable::from_fqn(row.table)
-                    .filter(|table| *table == ScribeTable::ExecutionInputs)
-                    .ok_or("projection")?,
-                attribution: *attribution,
-                part: Part::Row(row.row.clone()),
-            }]),
             Self::Direct { rows, attribution } => Ok(rows
                 .iter()
                 .map(|(table, row)| Rows {
@@ -814,15 +708,6 @@ impl ScribeWrite {
                 table: ScribeTable::Objects,
                 attribution: *attribution,
                 part: Part::Row(row.clone()),
-            }]),
-            Self::ExecutionState {
-                checkpoint,
-                attribution,
-                ..
-            } => Ok(vec![Rows {
-                table: ScribeTable::ExecutionEvents,
-                attribution: *attribution,
-                part: Part::Checkpoint(Arc::clone(checkpoint)),
             }]),
             Self::Fenced {
                 table,
@@ -851,11 +736,6 @@ impl ScribeWrite {
                 attribution: *attribution,
                 part: Part::Batch(StagedRow::project(rows).map_err(|_| "projection")?),
             }]),
-            Self::Status { row, attribution } => Ok(vec![Rows {
-                table: ScribeTable::ExecutionEvents,
-                attribution: *attribution,
-                part: Part::Row(row.clone().ok_or("projection")?),
-            }]),
             // The accounting writer owns usage rows; no caller is attributed.
             Self::UsageDelivery { rows, .. } => Ok(vec![Rows {
                 table: ScribeTable::UsageHourly,
@@ -870,87 +750,15 @@ impl ScribeWrite {
         }
     }
 
-    /// The status row recording that queued `execution`, run by Verifier
-    /// `verifier` over `subject` for `attribution`, entered `status` at
-    /// `occurred_at`, with the sanitized `error` a cancellation recorded.
-    ///
-    /// Its owner stages it only after the transition's transaction commits.
-    /// The row has `event = 'status'`, `status` as the status serializes, a
-    /// new event id, and `sequence` 0, which orders nothing: a reader takes
-    /// an execution's newest status by `occurred_at`. `subject_card_uid` is the
-    /// execution's subject, its trusted read parent; `value` holds `error`,
-    /// so work that never checkpointed keeps its terminal error once its
-    /// queue row is gone; every other content and correlation column is null. A status row is never a checkpoint, so
-    /// state recovery, which reads checkpoint revisions only, never sees it.
-    #[must_use]
-    pub fn status(
-        execution: ExecutionId,
-        verifier: &CardUid,
-        subject: &CardUid,
-        status: VerificationExecutionStatus,
-        error: Option<&VerificationError>,
-        attribution: Attribution,
-        occurred_at: DateTime<Utc>,
-    ) -> Self {
-        let (event_id, execution) = (Uuid::now_v7().to_string(), execution.to_string());
-        let mut value = error
-            .map(EncodedVariant::from_serialize)
-            .transpose()
-            .inspect_err(|violation| {
-                tracing::error!(?violation, %execution, "an execution status error cannot be encoded; it is recorded without one");
-            })
-            .ok()
-            .flatten();
-        let schema = checkpoint_schema();
-        let cells = schema
-            .fields()
-            .iter()
-            .map(|field| match field.name().as_str() {
-                "event_id" => Cell::text(Some(event_id.as_str())),
-                "execution_id" => Cell::text(Some(execution.as_str())),
-                "sequence" => Cell::Int(Some(0)),
-                "event" => Cell::text(Some("status")),
-                "status" => Cell::text(Some(<&'static str>::from(status))),
-                "verifier_card_uid" => Cell::text(Some(verifier.as_str())),
-                SUBJECT_CARD_UID => Cell::text(Some(subject.as_str())),
-                "value" => Cell::Variant(value.take()),
-                "occurred_at" => Cell::Micros(Some(occurred_at.timestamp_micros())),
-                "item_index" | "iteration_index" | "attempt" | "size_bytes" | "file_count" => {
-                    Cell::Int(None)
-                }
-                // Content, shared dimension, and correlation columns.
-                _ => Cell::text(None::<&str>),
-            })
-            .collect();
-        let row = StagedRow::new(Arc::clone(schema), cells)
-            .inspect_err(|error| {
-                tracing::error!(%error, %execution, "an execution status row cannot be built");
-            })
-            .ok();
-        Self::Status { row, attribution }
-    }
-
     /// The grouped source activity this write records: the owner, subject,
-    /// Verifier, and group of a supplied input record, a result's summary row,
-    /// a direct execution's lifecycle or a queued one's winning version, or
+    /// Verifier, and group of a supplied input, a direct execution's
+    /// lifecycle or a queued one's winning version, or
     /// `None` when the write is no grouped Verifier evidence or names no
     /// owner. A frame of a supplied input records it only once every frame of
-    /// that input was acknowledged. A group execution's own selector record is
-    /// not new source activity; its result is. Progress, which may never win, and a
+    /// that input was acknowledged. Progress, which may never win, and a
     /// lifecycle version without a result are not activity either.
     fn group_activity(&self) -> Option<GroupActivity> {
         let row = match self {
-            Self::ExecutionInputs { row, .. } => {
-                if row.row.text("origin") == Some("group") {
-                    return None;
-                }
-                &row.row
-            }
-            Self::Result { payload, .. } => payload
-                .rows()
-                .iter()
-                .find(|row| ScribeTable::from_fqn(row.table) == Some(ScribeTable::Results))
-                .map(|row| &row.row)?,
             Self::Direct { rows, .. } => rows
                 .iter()
                 .find(|(table, _)| *table == ScribeTable::Executions)
@@ -969,15 +777,11 @@ impl ScribeWrite {
             | Self::Capture(_)
             | Self::ServerSpans { .. }
             | Self::Object { .. }
-            | Self::ExecutionState { .. }
             | Self::Fenced { .. }
             | Self::FencedRows { .. }
             | Self::Rum { .. }
             | Self::UsageDelivery { .. }
-            | Self::StorageHourly { .. }
-            | Self::Status { .. } => {
-                return None;
-            }
+            | Self::StorageHourly { .. } => return None,
         };
         let cell = |name: &str| row.text(name);
         let group_id = GroupId::new(cell("group_id")?).ok()?;
@@ -991,7 +795,7 @@ impl ScribeWrite {
 }
 
 /// The destinations the Scribe outbox writes: retained audit history and
-/// executed query profiles, the two gateway capture tables, the four Verifier
+/// executed query profiles, the two gateway capture tables, the Verifier
 /// tables, the storage object inventory, the tenant usage table, and the pull
 /// request review generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1004,23 +808,13 @@ pub enum ScribeTable {
     Calls,
     /// `bifrost.traces.spans`, one span per captured attempt or server span.
     Spans,
-    /// `bifrost.verification.results`, one canonical summary row per judgment.
-    Results,
-    /// `bifrost.verification.execution_outputs`, one detailed output per
-    /// judgment.
-    ExecutionOutputs,
-    /// `bifrost.verification.execution_inputs`, one row per execution's inputs.
-    ExecutionInputs,
     /// `bifrost.storage.objects`, one row per completed or deleted object.
     Objects,
-    /// `bifrost.verification.execution_events`, one row per accepted
-    /// revision of an execution's recoverable state.
-    ExecutionEvents,
     /// `bifrost.verification.execution_history`, one row per frame of an
-    /// execution's private history. No ordinary store creates it.
+    /// execution's private history.
     ExecutionHistory,
     /// `bifrost.verification.executions`, one row per published lifecycle
-    /// version of an execution. No ordinary store creates it.
+    /// version of an execution.
     Executions,
     /// `bifrost.verification.evidence`, one row per subscriber acceptance of
     /// published deferred evidence.
@@ -1059,16 +853,12 @@ pub enum ScribeTable {
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 21] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
         Self::Spans,
-        Self::Results,
-        Self::ExecutionOutputs,
-        Self::ExecutionInputs,
         Self::Objects,
-        Self::ExecutionEvents,
         Self::ExecutionHistory,
         Self::Executions,
         Self::Evidence,
@@ -1095,11 +885,7 @@ impl ScribeTable {
             Self::QueryProfiles => "bifrost.system.query_profiles",
             Self::Calls => "bifrost.gateway.calls",
             Self::Spans => "bifrost.traces.spans",
-            Self::Results => "bifrost.verification.results",
-            Self::ExecutionOutputs => "bifrost.verification.execution_outputs",
-            Self::ExecutionInputs => "bifrost.verification.execution_inputs",
             Self::Objects => "bifrost.storage.objects",
-            Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::ExecutionHistory => "bifrost.verification.execution_history",
             Self::Executions => "bifrost.verification.executions",
             Self::Evidence => "bifrost.verification.evidence",
@@ -1126,16 +912,10 @@ impl ScribeTable {
         Self::ALL.into_iter().find(|table| table.fqn() == fqn)
     }
 
-    /// Whether this destination is a Verifier result table.
-    #[must_use]
-    pub const fn is_result(self) -> bool {
-        matches!(self, Self::Results | Self::ExecutionOutputs)
-    }
-
     /// Whether this destination holds the summaries that announce an
     /// execution's details, so its frames wait for every detail frame.
     const fn is_summary(self) -> bool {
-        matches!(self, Self::Results | Self::Executions)
+        matches!(self, Self::Executions)
     }
 
     /// Logical Bifrost table this destination names.
@@ -1145,17 +925,7 @@ impl ScribeTable {
             Self::QueryProfiles => TableRef::new(BifrostNamespace::Audit, QueryProfilesTable::NAME),
             Self::Calls => TableRef::new(BifrostNamespace::Gateway, CallsTable::NAME),
             Self::Spans => TableRef::new(BifrostNamespace::Traces, SpansTable::NAME),
-            Self::Results => TableRef::new(BifrostNamespace::Verification, ResultsTable::NAME),
-            Self::ExecutionOutputs => {
-                TableRef::new(BifrostNamespace::Verification, ExecutionOutputsTable::NAME)
-            }
-            Self::ExecutionInputs => {
-                TableRef::new(BifrostNamespace::Verification, ExecutionInputsTable::NAME)
-            }
             Self::Objects => TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME),
-            Self::ExecutionEvents => {
-                TableRef::new(BifrostNamespace::Verification, ExecutionEventsTable::NAME)
-            }
             Self::ExecutionHistory => {
                 TableRef::new(BifrostNamespace::Verification, ExecutionHistoryTable::NAME)
             }
@@ -1992,9 +1762,8 @@ pub type Owner = (usize, Attribution);
 
 /// One frame being assembled from consecutive rows of one destination.
 pub struct Frame {
-    /// Persisted identity of a frame that is one write's own batch, an
-    /// execution state revision's batch or a Verifier result's `result_id`,
-    /// which replaces the slice's idempotency key and position in its batch
+    /// Identity of a frame that is one write's own batch, such as a
+    /// [`ScribeWrite::Fenced`] acceptance's, which replaces the slice's idempotency key and position in its batch
     /// ids; `None` for a frame shared by the slice's writes.
     pub key: Option<Uuid>,
     /// Destination table.
@@ -2072,38 +1841,15 @@ impl ScribeSink {
     /// projected in consecutive groups whose estimated call rows, attribution
     /// included, fit `budget`, so each group's batch is built by one payload
     /// concatenation and delivered without a split; a capture larger than
-    /// `budget` is its own group. A queued Verifier result's output and
-    /// summary are each their own one-row frame keyed by its `result_id`, so
-    /// every delivery of a selected result, in any slice, resubmits the same
-    /// two batch ids and Scribe's batch-id fence keeps each row once; a direct
-    /// result, which nothing awaits, joins the shared frames. Result and
-    /// lifecycle summary frames are moved after every detail frame, so a visible
-    /// summary's details were acknowledged first. A pull-request execution's
-    /// input record is likewise its own frame keyed by its `execution_id`,
-    /// so a redelivered webhook restaging a reserved execution resubmits
-    /// the batch id its first staging used. Positions of writes that cannot be projected
-    /// are added to `lost`.
+    /// `budget` is its own group. Lifecycle frames are moved after every
+    /// detail frame, so a visible lifecycle's history was acknowledged first.
+    /// Positions of writes that cannot be projected are added to `lost`.
     pub fn frames(items: &[ScribeWrite], budget: usize, lost: &mut BTreeSet<usize>) -> Vec<Frame> {
         let mut frames: Vec<Frame> = Vec::new();
         let mut captures: Vec<(usize, &CallCapture)> = Vec::new();
         for (index, item) in items.iter().enumerate() {
             if let ScribeWrite::Capture(capture) = item {
                 captures.push((index, capture));
-                continue;
-            }
-            if let ScribeWrite::ExecutionState {
-                batch,
-                checkpoint,
-                attribution,
-                ..
-            } = item
-            {
-                frames.push(Frame {
-                    key: Some(*batch),
-                    table: ScribeTable::ExecutionEvents,
-                    parts: Arc::new(vec![Part::Checkpoint(Arc::clone(checkpoint))]),
-                    owners: vec![(index, *attribution)],
-                });
                 continue;
             }
             let rows = match item.rows() {
@@ -2114,14 +1860,6 @@ impl ScribeSink {
                 }
             };
             let key = match item {
-                ScribeWrite::Result { payload, acked, .. }
-                    if acked
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_some() =>
-                {
-                    Some(payload.result_id().as_uuid())
-                }
                 ScribeWrite::Fenced { batch, .. }
                 | ScribeWrite::FencedRows { batch, .. }
                 | ScribeWrite::Rum { batch, .. } => Some(*batch),
@@ -2132,13 +1870,6 @@ impl ScribeSink {
                 ScribeWrite::Object { row, .. } => row
                     .text(bifrost_oracle::tables::storage::INTAKE_ID)
                     .map(intake_batch_key),
-                ScribeWrite::ExecutionInputs { row, .. }
-                    if row.row.text("origin") == Some("pull_request") =>
-                {
-                    row.row
-                        .text("execution_id")
-                        .and_then(|id| Uuid::parse_str(id).ok())
-                }
                 _ => None,
             };
             for rows in rows {
@@ -2212,8 +1943,7 @@ impl ScribeSink {
     /// projected batch is measured as a whole and never divided. Cutting
     /// depends only on the rows: an identical slice always cuts identically.
     /// Skewed row sizes are left to [`Chunk::encode`]'s split by encoded size.
-    /// A keyed frame, a persisted execution event batch or one row of a
-    /// Verifier result, is cut one part per chunk whatever the budget, so
+    /// A keyed frame is cut one part per chunk whatever the budget, so
     /// each row's identity is its key and position and a replay at another
     /// request ceiling never reuses an identity for different rows.
     #[must_use]
@@ -2225,7 +1955,7 @@ impl ScribeSink {
         for (index, part) in frame.parts.iter().enumerate() {
             let part_bytes = match part {
                 Part::Row(_) => row_bytes,
-                Part::Batch(_) | Part::Checkpoint(_) => part.bytes(),
+                Part::Batch(_) => part.bytes(),
             };
             if rows > 0 && (frame.key.is_some() || bytes.saturating_add(part_bytes) > budget) {
                 chunks.push(frame.chunk(first, rows, start..index));
@@ -2478,14 +2208,6 @@ fn batch_id(
 }
 
 /// The Scribe batch id, and so the batch fence, under which `tenant`'s
-/// execution state revision staged with batch identity `key` is written: a
-/// revision is its own one-row frame and chunk.
-#[must_use]
-pub fn revision_batch_id(tenant: DataTenantId, key: Uuid) -> Uuid {
-    batch_id(tenant, ScribeTable::ExecutionEvents, (key, 0, 0), 0)
-}
-
-/// The Scribe batch id, and so the batch fence, under which `tenant`'s
 /// [`ScribeWrite::Fenced`] acceptance of `table` staged with batch identity
 /// `key` is written: an acceptance is its own one-row frame and chunk.
 pub fn fenced_batch_id(tenant: DataTenantId, table: ScribeTable, key: Uuid) -> Uuid {
@@ -2669,7 +2391,7 @@ impl ScribeSink {
     /// Records one delivered chunk: writes that could not be encoded or
     /// whose stream was rejected terminally are added to `lost`, the first
     /// retryable refusal is kept in `refused` unless an earlier one already
-    /// is, and each storage object write and execution state revision of
+    /// is, and each storage object, fenced and delivery write of
     /// `items` in an acknowledged stream is notified, except one that makes
     /// group activity, which [`Self::write`] notifies once that is recorded.
     /// A Run recording's
@@ -2698,7 +2420,6 @@ impl ScribeSink {
                                 if item.group_activity().is_some() => {}
                             Some(
                                 ScribeWrite::Object { acked, .. }
-                                | ScribeWrite::ExecutionState { acked, .. }
                                 | ScribeWrite::Fenced { acked, .. }
                                 | ScribeWrite::Rum { acked, .. }
                                 | ScribeWrite::UsageDelivery { acked, .. }
@@ -2739,16 +2460,10 @@ impl OutboxSink for ScribeSink {
     /// A gateway capture and every audit decision lane by their request
     /// correlation ID, so one call's decision and capture share a lane and
     /// different calls spread, also while a capture waits for its
-    /// objects. A Verifier execution's inputs record and its result lane by their `execution_id`, so the inputs, staged first,
-    /// commit no later than the result while different executions spread. A
-    /// queued execution's inputs record lanes by
-    /// [`SubmissionSink::admission_lane`] over the hashed lanes, so requests
-    /// sharing an idempotency key, or a tenant's scheduled and group
-    /// candidates, are acknowledged, and handed to that outbox, in arrival
-    /// order; its result is staged only
-    /// after the execution was admitted. A revision of an execution's state
-    /// lanes by its `execution_id`, so different executions' revisions are
-    /// written concurrently. A storage object write lanes by its
+    /// objects. A Verifier execution's frames and lifecycle versions lane by
+    /// its `execution_id`, so one execution's keep their order while
+    /// different executions are written concurrently. A storage object write
+    /// lanes by its
     /// `storage_path`, so one object's completion and deletion keep their
     /// order. Server spans take lane 0. A pull request review history row
     /// takes [`PULL_REQUEST_HISTORY_LANE`], which no other write shares,
@@ -2756,21 +2471,11 @@ impl OutboxSink for ScribeSink {
     /// cross-batch commit order: group lists order by the recorded input
     /// time or a declared key.
     fn lane(item: &ScribeWrite) -> u64 {
-        let execution;
         let key = match item {
             ScribeWrite::Capture(capture) => Some(capture.request_id()),
             ScribeWrite::Audit(Some(row)) | ScribeWrite::QueryProfile(Some(row)) => {
                 row.text(WYRD_REQUEST_ID)
             }
-            ScribeWrite::Result { payload, .. } => payload
-                .rows()
-                .first()
-                .and_then(|row| row.row.text("execution_id")),
-            ScribeWrite::ExecutionInputs {
-                queued: Some(queued),
-                ..
-            } => return queued.lane() % HASHED_LANES as u64,
-            ScribeWrite::ExecutionInputs { row, .. } => row.row.text("execution_id"),
             ScribeWrite::Direct { rows, .. } => {
                 rows.first().and_then(|(_, row)| row.text("execution_id"))
             }
@@ -2786,18 +2491,12 @@ impl OutboxSink for ScribeSink {
                 .and_then(|column| column.as_string_opt::<i32>())
                 .filter(|runs| !runs.is_empty())
                 .map(|runs| runs.value(0)),
-            ScribeWrite::ExecutionState { checkpoint, .. } => {
-                execution = checkpoint.execution_id().to_string();
-                Some(execution.as_str())
-            }
-            ScribeWrite::Status { row: Some(row), .. } => row.text("execution_id"),
             ScribeWrite::Rum { rows, .. } => {
                 rows.first().and_then(|row| row.text("application_id"))
             }
             ScribeWrite::UsageDelivery { .. } => return USAGE_DELIVERY_LANE,
             ScribeWrite::Audit(None)
             | ScribeWrite::QueryProfile(None)
-            | ScribeWrite::Status { row: None, .. }
             | ScribeWrite::ServerSpans { .. }
             | ScribeWrite::StorageHourly { .. } => None,
         };
@@ -2810,21 +2509,16 @@ impl OutboxSink for ScribeSink {
     /// [`StagedRow::owned_bytes`].
     fn weight(item: &ScribeWrite) -> usize {
         match item {
-            ScribeWrite::Audit(row)
-            | ScribeWrite::QueryProfile(row)
-            | ScribeWrite::Status { row, .. } => row.as_ref().map_or(0, StagedRow::owned_bytes),
-            ScribeWrite::Capture(capture) => capture.content_bytes(),
-            ScribeWrite::Result { payload, .. } => {
-                payload.rows().iter().map(ResultRow::owned_bytes).sum()
+            ScribeWrite::Audit(row) | ScribeWrite::QueryProfile(row) => {
+                row.as_ref().map_or(0, StagedRow::owned_bytes)
             }
-            ScribeWrite::ExecutionInputs { row, .. } => row.owned_bytes(),
+            ScribeWrite::Capture(capture) => capture.content_bytes(),
             ScribeWrite::Direct { rows, .. } => rows.iter().map(|(_, row)| row.owned_bytes()).sum(),
             ScribeWrite::Object { row, .. } | ScribeWrite::Fenced { row, .. } => row.owned_bytes(),
             ScribeWrite::FencedRows { rows, .. } => {
                 wyrd_queue::retained_bytes(rows).unwrap_or_else(|| rows.get_array_memory_size())
             }
             ScribeWrite::Rum { rows, .. } => rows.iter().map(StagedRow::owned_bytes).sum(),
-            ScribeWrite::ExecutionState { checkpoint, .. } => checkpoint.weight(),
             ScribeWrite::ServerSpans { spans, .. } => spans.encoded_len(),
             ScribeWrite::UsageDelivery { rows, .. } | ScribeWrite::StorageHourly { rows, .. } => {
                 rows.get_array_memory_size()
@@ -2833,7 +2527,7 @@ impl OutboxSink for ScribeSink {
     }
 
     /// Writes one tenant's slice as destination frames: every detail frame,
-    /// then, once all are acknowledged, every result summary frame.
+    /// then, once all are acknowledged, every lifecycle frame.
     ///
     /// A slice whose captures' objects are still being stored submits nothing
     /// and is retried, so a row never references an object that is not there.
@@ -2850,9 +2544,8 @@ impl OutboxSink for ScribeSink {
     /// are counted lost once the slice completes, never on a retried
     /// attempt. A process that reaches no Scribe drops the whole slice.
     /// Once the slice completes, the grouped activity of every write that was
-    /// not lost is recorded, then every queued execution whose inputs row was
-    /// not lost is staged on its [`SubmissionOutbox`] and every fenced write
-    /// still waiting is notified; a lost row queues nothing.
+    /// not lost is recorded, then every fenced write still waiting that was
+    /// not lost is notified.
     /// A failed activity transaction retries the slice before any loss is
     /// counted or reservation consumed.
     ///
@@ -2900,58 +2593,13 @@ impl OutboxSink for ScribeSink {
         self.schedule_groups(tenant, items, &lost).await?;
         count_lost::<Self>(lost.len(), LossReason::Rejected);
         for (index, item) in items.iter().enumerate() {
-            if let ScribeWrite::ExecutionInputs {
-                queued: Some(queued),
-                ..
-            } = item
-                && !lost.contains(&index)
-            {
-                queued.acknowledge(tenant);
-            }
             if let ScribeWrite::Fenced { acked, .. } = item
                 && !lost.contains(&index)
             {
                 Self::notify(acked);
             }
-            if let ScribeWrite::Result { acked, .. } = item
-                && !lost.contains(&index)
-                && let Some(sender) = acked
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-            {
-                // The waiter may have given up; it resubmits or re-executes.
-                let _ = sender.send(());
-            }
         }
         Ok(())
-    }
-}
-
-/// Stage the `cancelled` status row of every execution in `cancelled`, which
-/// a committed principal revocation or admission fence settled at
-/// `occurred_at`, without waiting.
-///
-/// The caller stages only after its transaction commits.
-pub fn stage_cancelled(
-    outbox: &ScribeOutbox,
-    tenant: DataTenantId,
-    cancelled: Vec<CancelledExecution>,
-    occurred_at: DateTime<Utc>,
-) {
-    for execution in cancelled {
-        outbox.stage(
-            tenant,
-            ScribeWrite::status(
-                execution.execution_id,
-                &execution.verifier_card_uid,
-                &execution.card_uid,
-                VerificationExecutionStatus::Cancelled,
-                execution.error.as_ref(),
-                execution.attribution,
-                occurred_at,
-            ),
-        );
     }
 }
 
@@ -2982,7 +2630,7 @@ mod unit_tests {
     use super::{
         EncodingHold, FRAMES_IN_FLIGHT, Part, SCRIBE_DELIVERIES, SCRIBE_WRITERS, ScribeOutbox,
         ScribeRoute, ScribeSink, ScribeTable, ScribeWrite, ServerSpanSink, concat_batches,
-        payload_ipc,
+        intake_batch_key, payload_ipc,
     };
     use crate::diagnostics::DiagnosticWriter;
 
@@ -3412,5 +3060,14 @@ mod unit_tests {
             concat_batches(whole.schema_ref(), &cut).expect("chunks concatenate"),
             whole
         );
+    }
+
+    #[test]
+    fn intake_batch_key_is_deterministic_and_distinct() {
+        let a = intake_batch_key("intake-1");
+        let b = intake_batch_key("intake-1");
+        let c = intake_batch_key("intake-2");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }

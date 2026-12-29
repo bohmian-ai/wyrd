@@ -407,9 +407,10 @@ uuid7_id_type!(
 uuid7_id_type!(
     /// Durable identity of one canonical Verification Result.
     ///
-    /// Minted for a completed execution's result: the row in
-    /// `bifrost.verification.results` and every detail row join on
-    /// (`data_tenant_id`, `result_id`), and the settled execution points at it.
+    /// Minted for a completed execution's result: its row in
+    /// `bifrost.verification.executions` and its output in
+    /// `bifrost.verification.execution_history` join on (`data_tenant_id`,
+    /// `result_id`), and the settled execution points at it.
     VerificationResultId
 );
 
@@ -418,8 +419,8 @@ uuid7_id_type!(
     ///
     /// The server mints it for every real-time or queued execution. One
     /// application Run can own many executions; scheduled executions have no
-    /// Run. It keys the execution's `wyrd.verifier_executions` row, its
-    /// result and input records, and its Operator dispatches. Retries and
+    /// Run. It keys the execution's `wyrd.verification_queue` row, its
+    /// published lifecycle and history, and its Operator dispatches. Retries and
     /// lease reclaims keep it.
     ExecutionId
 );

@@ -388,12 +388,6 @@ impl<'a> Analytics<'a> {
         Self { state, caller }
     }
 
-    /// Whether the store publishes the lifecycle of every execution, whose
-    /// results then hold winners alone.
-    fn lifecycles(&self) -> bool {
-        self.state.postgres.wyrd().selects_progress()
-    }
-
     /// True when the caller's current authority covers `permission`.
     fn holds(&self, permission: &Permission) -> bool {
         self.state
@@ -2705,9 +2699,7 @@ impl<'a> Analytics<'a> {
         let mut service = None;
         let primary = match (request.definition, &request.preset) {
             (Some(def), None) => Some(def),
-            (None, Some(DashboardPreset::HomeStarters)) => {
-                Some(home_starters_definition(self.lifecycles()))
-            }
+            (None, Some(DashboardPreset::HomeStarters)) => Some(home_starters_definition()),
             (None, Some(DashboardPreset::Service(scope))) => {
                 service = Some(&scope.service_uid);
                 None
@@ -2810,7 +2802,7 @@ impl<'a> Analytics<'a> {
             selections.range.get_or_insert_with(|| RangeSpec::Relative {
                 last: FAMILY_DASHBOARD_RANGE.to_owned(),
             });
-            starters = Some(service_starters_definition(self.lifecycles()));
+            starters = Some(service_starters_definition());
         }
         let in_family = request.family || service.is_some();
         let population = self.population(&mut conn, &selections, in_family).await?;
@@ -3074,9 +3066,8 @@ impl<'a> Analytics<'a> {
 
 /// Built-in Home starter dashboard: operations across all named Services, and
 /// completed verifications by verdict, each execution counted once by the
-/// result its lineage selected, read from the store's published `lifecycles`
-/// when it has them.
-fn home_starters_definition(lifecycles: bool) -> DashboardDefinition {
+/// result it selected.
+fn home_starters_definition() -> DashboardDefinition {
     let range_params = || {
         vec![
             ParameterBinding::RangeStart,
@@ -3097,9 +3088,7 @@ fn home_starters_definition(lifecycles: bool) -> DashboardDefinition {
         "{} SELECT date_bin($3::interval, ended_at, $1::timestamptz) AS at, \
                 verdict, count(*) AS executions \
          FROM selected_results GROUP BY 1, 2 ORDER BY at, verdict",
-        ExecutionSelection::completed_range("$1", "$2")
-            .over_lifecycles(lifecycles)
-            .cte_sql()
+        ExecutionSelection::completed_range("$1", "$2").cte_sql()
     );
     DashboardDefinition {
         default_range: RangeSpec::Relative {
@@ -3207,9 +3196,8 @@ fn service_dashboard(panels: Vec<DashboardPanel>) -> DashboardDefinition {
 /// population (server and consumer spans, and roots), and selected
 /// verification results by verdict and completion time. The execution's
 /// family population restricts every scan to the Service name, and an empty
-/// bucket has no row, so a missing percentile is never zero. Results are read
-/// from the store's published `lifecycles` when it has them.
-fn service_starters_definition(lifecycles: bool) -> DashboardDefinition {
+/// bucket has no row, so a missing percentile is never zero.
+fn service_starters_definition() -> DashboardDefinition {
     let operations = |columns: &str| {
         format!(
             "SELECT date_bin($3::interval, start_time_unix_nano, $1::timestamptz) AS at, \
@@ -3225,9 +3213,7 @@ fn service_starters_definition(lifecycles: bool) -> DashboardDefinition {
         "{} SELECT date_bin($3::interval, ended_at, $1::timestamptz) AS at, \
                 verdict, count(*) AS executions \
          FROM selected_results GROUP BY 1, 2 ORDER BY at, verdict",
-        ExecutionSelection::completed_range("$1", "$2")
-            .over_lifecycles(lifecycles)
-            .cte_sql()
+        ExecutionSelection::completed_range("$1", "$2").cte_sql()
     );
     let panel = |index: usize, id: &str, title: &str, sql: String, y: &[&str], unit: &str| {
         let by_verdict = unit.is_empty();
@@ -3439,13 +3425,7 @@ mod tests {
     /// Panics when a starter definition or its SQL is refused.
     #[test]
     fn built_in_starters_are_valid_dashboards() {
-        let built_in = [false, true].map(|lifecycles| {
-            [
-                home_starters_definition(lifecycles),
-                service_starters_definition(lifecycles),
-            ]
-        });
-        let built_in = built_in.concat();
+        let built_in = [home_starters_definition(), service_starters_definition()];
         for starters in &built_in {
             starters.validate().expect("valid definition");
         }

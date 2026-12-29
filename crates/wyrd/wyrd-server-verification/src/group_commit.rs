@@ -373,7 +373,7 @@ impl Flusher {
     /// writes it held stay unanswered.
     ///
     /// # Panics
-    /// Panics after taking queued writes when a test armed a flush crash
+    /// Panics after taking a queued completion when a test armed a flush crash
     /// through `CapabilityCrash::crash_next_completion_flush`.
     async fn run(self) {
         let mut batch = Vec::with_capacity(BATCH);
@@ -382,7 +382,11 @@ impl Flusher {
                 return;
             }
             #[cfg(any(test, feature = "test-support"))]
-            if let Some(crash) = self.crash.get() {
+            if let Some(crash) = self.crash.get()
+                && batch
+                    .iter()
+                    .any(|(_, write)| matches!(write, Write::Complete(_)))
+            {
                 crash.check_completion_flush();
             }
             batch.sort_by_key(|(tenant, _)| *tenant);

@@ -154,7 +154,7 @@ export async function details(id: string): Promise<VerificationDetails> {
 
 /**
  * The first retained result of `bindingId`, read back as the administrator:
- * publish captured rows until `bifrost.verification.results` names one, then
+ * publish captured rows until `bifrost.verification.executions` names one, then
  * wait for that execution's typed result by its ID.
  */
 export async function scheduledResult(
@@ -167,7 +167,7 @@ export async function scheduledResult(
   for (;;) {
     server.flushBifrost();
     const [row] = await bifrost.sql(
-      "SELECT execution_id FROM bifrost.verification.results WHERE binding_id = $1",
+      "SELECT execution_id FROM bifrost.verification.executions WHERE binding_id = $1 AND result_id IS NOT NULL",
       [bindingId],
       z.object({ execution_id: z.string() }),
     );

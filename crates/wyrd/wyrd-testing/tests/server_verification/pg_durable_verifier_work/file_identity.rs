@@ -41,7 +41,7 @@ async fn a_reclaimed_call_refuses_a_same_digest_file() {
     let first = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     for (call, path) in [
@@ -97,7 +97,7 @@ async fn a_reclaimed_call_refuses_a_same_digest_file() {
     let reclaimed = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*current,
+        &current,
         limits,
     );
     let refused = reclaimed

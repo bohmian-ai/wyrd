@@ -47,13 +47,13 @@ use wyrd_sql::queries::verification::{
 };
 use wyrd_sql::queries::verification_target::VerificationTargets;
 use wyrd_sql::queries::verifier_executions::{
-    Admitted, CancelledExecution, Cause, ClaimedExecution, Completion, DueSettlement,
-    EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionInput, ExecutionLease,
-    ExecutionOrigin, ExecutionStatus, GroupActivity, GroupSelection, PinnedGroup, Prepared,
-    PullRequestBaseline, PullRequestCause, PullRequestEnd, PullRequestHistory, PullRequestKey,
-    PullRequestPins, PullRequestTarget, QueueCounts, RetryOutcome, ScheduleOutcome, ScheduleSkip,
-    ScheduleTick, ScheduledAdmission, Settlement, Submission, SubmissionOutcome, TerminalStatus,
-    VerifierExecutionQueue,
+    AcknowledgedInput, Admitted, CancelledExecution, Cause, ClaimedExecution, Completion,
+    DueSettlement, EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionInput,
+    ExecutionLease, ExecutionOrigin, ExecutionStatus, GroupActivity, GroupSelection, PinnedGroup,
+    Prepared, PullRequestBaseline, PullRequestCause, PullRequestEnd, PullRequestHistory,
+    PullRequestKey, PullRequestPins, PullRequestTarget, QueueCounts, RetryOutcome, ScheduleOutcome,
+    ScheduleSkip, ScheduleTick, ScheduledAdmission, Settlement, Submission, SubmissionOutcome,
+    SubmittedInput, TerminalStatus, VerifierExecutionQueue,
 };
 use wyrd_sql::row_types::cards::CardStatus;
 
@@ -331,7 +331,7 @@ pub(super) async fn database_now(conn: &mut TenantConn<'_>) -> DateTime<Utc> {
 /// Panics when the update fails.
 async fn expire_deadlines(conn: &mut TenantConn<'_>, execution: ExecutionId) {
     sqlx::query(
-        "UPDATE wyrd.verifier_executions
+        "UPDATE wyrd.verification_queue
             SET lease_expires_at = CASE WHEN lease_expires_at IS NULL
                                         THEN NULL ELSE statement_timestamp() END,
                 next_attempt_at = CASE WHEN next_attempt_at IS NULL
@@ -354,7 +354,7 @@ async fn expire_deadlines(conn: &mut TenantConn<'_>, execution: ExecutionId) {
 /// Panics when the row cannot be read or is not awaiting a retry.
 async fn stored_backoff(conn: &mut TenantConn<'_>, execution: ExecutionId) -> Duration {
     let (attempt_at, updated_at): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
-        "SELECT next_attempt_at, updated_at FROM wyrd.verifier_executions WHERE execution_id = $1",
+        "SELECT next_attempt_at, updated_at FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
     .fetch_one(&mut **conn.transaction())
@@ -411,7 +411,7 @@ fn assert_next_daily_boundary(cursor: Option<DateTime<Utc>>, after: DateTime<Utc
 /// # Panics
 /// Panics when the count cannot be read.
 async fn execution_count(conn: &mut TenantConn<'_>) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM wyrd.verifier_executions")
+    sqlx::query_scalar("SELECT count(*) FROM wyrd.verification_queue")
         .fetch_one(&mut **conn.transaction())
         .await
         .expect("executions count")
@@ -463,7 +463,7 @@ async fn scheduled(
     binding: BindingId,
 ) -> ExecutionId {
     let earlier: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM wyrd.verifier_executions WHERE binding_id = $1")
+        sqlx::query_scalar("SELECT count(*) FROM wyrd.verification_queue WHERE binding_id = $1")
             .bind(binding.as_uuid())
             .fetch_one(&mut **conn.transaction())
             .await
@@ -474,12 +474,7 @@ async fn scheduled(
         end: window().end + offset,
     };
     let authority = background(conn, PrincipalId::new(Uuid::now_v7())).await;
-    match queue
-        .enqueue_scheduled(conn, binding, occurrence, &authority)
-        .await
-        .expect("scheduled execution enqueues")
-        .outcome
-    {
+    match enqueue_scheduled(queue, conn, binding, occurrence, &authority).await {
         EnqueueOutcome::Enqueued(execution_id) => execution_id,
         other => panic!("expected a new execution, got {other:?}"),
     }
@@ -499,16 +494,27 @@ async fn schedule_next_due(
         .await
         .expect("due binding claims")?;
     let authority = match due.owner() {
-        Some((owner, _root)) => Some(background(conn, owner).await),
-        None => None,
+        Some((owner, _root)) => Ok(background(conn, owner).await),
+        None => Err(ScheduleSkip::AuthorityUnavailable),
     };
-    Some(
-        queue
-            .schedule_due(conn, due, authority)
-            .await
-            .expect("due binding settles")
-            .outcome,
-    )
+    let mut admission = match queue
+        .settle_due(conn, due, authority)
+        .await
+        .expect("due binding settles")
+    {
+        DueSettlement::Settled(tick) => return Some(tick),
+        DueSettlement::Candidate(admission) => admission,
+    };
+    admission.input = Some(acknowledged());
+    match queue
+        .accept_scheduled(conn, &admission)
+        .await
+        .expect("occurrence admits")
+        .outcome
+    {
+        EnqueueOutcome::Enqueued(id) => Some(admission.tick(ScheduleOutcome::Enqueued(id))),
+        other => panic!("expected a new execution, got {other:?}"),
+    }
 }
 
 /// A request to run `verifier` on `subject` with one inline JSON input.
@@ -539,8 +545,56 @@ pub(super) fn submission(
     request: VerificationRequest,
     key: Option<&str>,
 ) -> Submission {
-    Submission::new(tenant, authority, request, None, key.map(str::to_owned))
-        .expect("request canonicalizes")
+    let mut submission = Submission::new(tenant, authority, request, None, key.map(str::to_owned))
+        .expect("request canonicalizes");
+    submission.input = Some(SubmittedInput::Acknowledged(acknowledged()));
+    submission
+}
+
+/// An input Scribe acknowledged, admitted at a fixed instant.
+///
+/// # Panics
+/// Never: the instant is valid.
+fn acknowledged() -> AcknowledgedInput {
+    AcknowledgedInput {
+        digest: [7; 32],
+        admission_at: at(1, 0, 0),
+    }
+}
+
+/// `executions` each with an acknowledged input, as a handoff activates them.
+fn handoff(executions: &[ExecutionId]) -> Vec<(ExecutionId, AcknowledgedInput)> {
+    executions.iter().map(|id| (*id, acknowledged())).collect()
+}
+
+/// Prepare one occurrence of `binding` and admit it with an acknowledged
+/// input, moving no cursor.
+///
+/// # Panics
+/// Panics when a statement fails.
+async fn enqueue_scheduled(
+    queue: &VerifierExecutionQueue,
+    conn: &mut TenantConn<'_>,
+    binding: BindingId,
+    window: DriftWindow,
+    authority: &ExecutionAuthority,
+) -> EnqueueOutcome {
+    match queue
+        .prepare_scheduled(conn, binding, window, authority, None)
+        .await
+        .expect("occurrence prepares")
+    {
+        Prepared::Candidate(mut admission) => {
+            admission.input = Some(acknowledged());
+            queue
+                .accept_scheduled(conn, &admission)
+                .await
+                .expect("occurrence admits")
+                .outcome
+        }
+        Prepared::Existing(existing) => EnqueueOutcome::AlreadyEnqueued(existing),
+        Prepared::Refused(refusal) => EnqueueOutcome::Refused(refusal),
+    }
 }
 
 /// Accept one submission as its own batch and return the writer's decision.
@@ -713,13 +767,12 @@ async fn scheduled_and_submitted_executions_freeze_their_inputs() {
     );
     assert_eq!(direct_claim.attribution, Attribution::direct(actor.id));
     assert_eq!(direct_claim.authority, authority(&actor));
-    let operators: Value = sqlx::query_scalar(
-        "SELECT operators FROM wyrd.verifier_executions WHERE execution_id = $1",
-    )
-    .bind(direct.as_uuid())
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("operators read");
+    let operators: Value =
+        sqlx::query_scalar("SELECT operators FROM wyrd.verification_queue WHERE execution_id = $1")
+            .bind(direct.as_uuid())
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("operators read");
     assert_eq!(operators, json!([]), "a submission has no Operators");
 }
 
@@ -756,11 +809,7 @@ async fn unrunnable_targets_are_refused() {
         ),
     ] {
         assert_eq!(
-            queue
-                .enqueue_scheduled(&mut conn, binding, window(), &owner_authority)
-                .await
-                .expect("enqueue answers")
-                .outcome,
+            enqueue_scheduled(&queue, &mut conn, binding, window(), &owner_authority).await,
             EnqueueOutcome::Refused(refusal)
         );
     }
@@ -928,7 +977,7 @@ async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
         "a retried conflict replays its own errored row"
     );
     let stored: (Option<String>, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT idempotency_key, request_sha256 FROM wyrd.verifier_executions \
+        "SELECT idempotency_key, request_sha256 FROM wyrd.verification_queue \
           WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
@@ -950,7 +999,7 @@ async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
         let keyed = submission(tenant, accepted, original_request.clone(), Some("retry-1"));
         let execution_id = submitted(&queue, &mut conn, &keyed).await;
         let stored: (Uuid, Uuid) = sqlx::query_as(
-            "SELECT sub_principal_id, act_principal_id FROM wyrd.verifier_executions \
+            "SELECT sub_principal_id, act_principal_id FROM wyrd.verification_queue \
               WHERE execution_id = $1",
         )
         .bind(execution_id.as_uuid())
@@ -1301,7 +1350,7 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
         .expect("group claims")
         .expect("an expired group is due");
     let snapshot = pinned(group_binding, "order-1", &[(ExecutionId::new_v7(), None)]);
-    let Prepared::Candidate(group) = queue
+    let Prepared::Candidate(mut group) = queue
         .prepare_group(
             &mut conn,
             group_binding,
@@ -1314,6 +1363,7 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
     else {
         panic!("expected a group candidate");
     };
+    group.input = Some(acknowledged());
 
     assert_eq!(revoke(&queue, &mut conn, principal).await, []);
     let scheduled = queue
@@ -1489,11 +1539,7 @@ async fn concurrent_schedulers_create_one_run_per_occurrence() {
     );
     let replay = background(&mut conn, principal).await;
     assert_eq!(
-        queue
-            .enqueue_scheduled(&mut conn, binding, occurrence, &replay)
-            .await
-            .expect("duplicate occurrence answers")
-            .outcome,
+        enqueue_scheduled(&queue, &mut conn, binding, occurrence, &replay).await,
         EnqueueOutcome::AlreadyEnqueued(execution)
     );
     assert_eq!(execution_count(&mut conn).await, 1);
@@ -1567,7 +1613,7 @@ async fn scheduler_skips_inactive_unready_and_missed_occurrences() {
 /// Panics when the execution cannot be read or holds no lease.
 async fn lease_expiry(conn: &mut TenantConn<'_>, execution: ExecutionId) -> DateTime<Utc> {
     sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "SELECT lease_expires_at FROM wyrd.verifier_executions WHERE execution_id = $1",
+        "SELECT lease_expires_at FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
     .fetch_one(&mut **conn.transaction())
@@ -1614,7 +1660,7 @@ async fn leases_renew_once_a_third_has_passed_and_never_revive() {
     );
 
     sqlx::query(
-        "UPDATE wyrd.verifier_executions \
+        "UPDATE wyrd.verification_queue \
          SET lease_expires_at = statement_timestamp() + INTERVAL '1 minute' WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
@@ -1778,7 +1824,7 @@ async fn reclaims_keep_the_admission_deadline() {
     let stale = claim(&queue, &mut conn).await;
     expire_deadlines(&mut conn, execution).await;
     sqlx::query(
-        "UPDATE wyrd.verifier_executions SET created_at = created_at - INTERVAL '1 minute' \
+        "UPDATE wyrd.verification_queue SET created_at = created_at - INTERVAL '1 minute' \
           WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
@@ -1818,14 +1864,15 @@ async fn every_attempt_claims_the_submissions_cause() {
         span_id: SpanId::from_hex("00f067aa0ba902b7").expect("span id parses"),
         sampled: true,
     };
-    let caused = Submission::new(
-        tenant,
-        authority(&actor),
-        request(&verifier, &subject),
-        Some(cause),
-        None,
-    )
-    .expect("request canonicalizes");
+    let caused = Submission {
+        cause: Some(cause),
+        ..submission(
+            tenant,
+            authority(&actor),
+            request(&verifier, &subject),
+            None,
+        )
+    };
     let execution = submitted(&queue, &mut conn, &caused).await;
 
     let first = claim(&queue, &mut conn).await;
@@ -2245,7 +2292,7 @@ async fn claim_reports_postgres_measured_queue_wait_and_age() {
     let binding = bind(&mut conn, &owner, &verifier, Vec::new()).await;
     let execution = scheduled(&queue, &mut conn, binding).await;
     sqlx::query(
-        "UPDATE wyrd.verifier_executions
+        "UPDATE wyrd.verification_queue
             SET created_at = statement_timestamp() - INTERVAL '30 seconds',
                 next_attempt_at = statement_timestamp() - INTERVAL '10 seconds'
           WHERE execution_id = $1",
@@ -2271,7 +2318,7 @@ async fn claim_reports_postgres_measured_queue_wait_and_age() {
     );
 
     sqlx::query(
-        "UPDATE wyrd.verifier_executions
+        "UPDATE wyrd.verification_queue
             SET lease_expires_at = statement_timestamp() - INTERVAL '20 seconds'
           WHERE execution_id = $1",
     )
@@ -2356,16 +2403,14 @@ async fn queue_state_is_tenant_isolated() {
             .is_none()
     );
     assert_eq!(
-        queue
-            .enqueue_scheduled(
-                &mut foreign,
-                binding,
-                window(),
-                &ExecutionAuthority::background(authority(&actor), actor.id),
-            )
-            .await
-            .expect("foreign enqueue answers")
-            .outcome,
+        enqueue_scheduled(
+            &queue,
+            &mut foreign,
+            binding,
+            window(),
+            &ExecutionAuthority::background(authority(&actor), actor.id),
+        )
+        .await,
         EnqueueOutcome::Refused(EnqueueRefusal::BindingNotFound)
     );
     assert!(
@@ -2498,8 +2543,8 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
     // so admission time decides and identity only breaks a tie.
     for (admitted_later, latest) in [("1 minute", earlier), ("0", later)] {
         sqlx::query(
-            "UPDATE wyrd.verifier_executions e SET created_at = l.created_at + $3::text::interval
-               FROM wyrd.verifier_executions l WHERE e.execution_id = $1 AND l.execution_id = $2",
+            "UPDATE wyrd.verification_queue e SET created_at = l.created_at + $3::text::interval
+               FROM wyrd.verification_queue l WHERE e.execution_id = $1 AND l.execution_id = $2",
         )
         .bind(earlier.as_uuid())
         .bind(later.as_uuid())
@@ -2569,7 +2614,7 @@ async fn database_clock_owns_verifier_queue_deadlines() {
     let (created_at, next_attempt_at, updated_at): (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) =
         sqlx::query_as(
             "SELECT created_at, next_attempt_at, updated_at \
-             FROM wyrd.verifier_executions WHERE execution_id = $1",
+             FROM wyrd.verification_queue WHERE execution_id = $1",
         )
         .bind(execution.as_uuid())
         .fetch_one(&mut **conn.transaction())
@@ -2646,7 +2691,7 @@ async fn database_clock_owns_verifier_queue_deadlines() {
     );
     let after_complete = database_now(&mut conn).await;
     let settled_at: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT settled_at FROM wyrd.verifier_executions WHERE execution_id = $1",
+        "SELECT settled_at FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
     .fetch_one(&mut **conn.transaction())
@@ -3292,12 +3337,21 @@ async fn group_snapshots_are_idempotent_and_react_in_settlement_order() {
     let authority = background(&mut conn, principal).await;
     let (one, two) = (ExecutionId::new_v7(), ExecutionId::new_v7());
     let first = pinned(binding, "order-1", &[(one, None)]);
-    let enqueue = async |conn: &mut TenantConn<'_>, pinned: &PinnedGroup| {
-        queue
-            .enqueue_group(conn, binding, pinned, &authority)
-            .await
-            .expect("group enqueue answers")
-            .outcome
+    let enqueue = async |conn: &mut TenantConn<'_>, pinned: &PinnedGroup| match queue
+        .prepare_group(conn, binding, pinned, &authority, None)
+        .await
+        .expect("group prepares")
+    {
+        Prepared::Candidate(mut admission) => {
+            admission.input = Some(acknowledged());
+            queue
+                .accept_grouped(conn, &admission)
+                .await
+                .expect("group admits")
+                .outcome
+        }
+        Prepared::Existing(existing) => EnqueueOutcome::AlreadyEnqueued(existing),
+        Prepared::Refused(refusal) => EnqueueOutcome::Refused(refusal),
     };
     let EnqueueOutcome::Enqueued(earlier) = enqueue(&mut conn, &first).await else {
         panic!("the first snapshot enqueues");
@@ -3469,7 +3523,7 @@ async fn group_snapshots_are_idempotent_and_react_in_settlement_order() {
         "SELECT status, authority IS NULL, group_snapshot_sha256 IS NULL,
                 result_id IS NULL, settled_at IS NOT NULL,
                 lease_token IS NULL AND next_attempt_at IS NULL, attempts
-           FROM wyrd.verifier_executions WHERE execution_id = $1",
+           FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(refused.as_uuid())
     .fetch_one(&mut **conn.transaction())
@@ -3515,18 +3569,19 @@ async fn group_snapshots_are_idempotent_and_react_in_settlement_order() {
     // An otherwise valid refusal admits no runnable status or any input,
     // window, record, or snapshot field, malformed or not.
     for change in [
-        "UPDATE wyrd.verifier_executions
+        "UPDATE wyrd.verification_queue
             SET status = 'pending', error = NULL, settled_at = NULL,
-                next_attempt_at = statement_timestamp()
+                next_attempt_at = statement_timestamp(), accepted_revision = 0,
+                accepted_digest = decode(repeat('00', 32), 'hex')
           WHERE execution_id = $1",
-        "UPDATE wyrd.verifier_executions
+        "UPDATE wyrd.verification_queue
             SET window_start = statement_timestamp() - INTERVAL '1 hour',
                 window_end = statement_timestamp()
           WHERE execution_id = $1",
-        "UPDATE wyrd.verifier_executions
+        "UPDATE wyrd.verification_queue
             SET input_record_id = 'record', input_event_time = statement_timestamp()
           WHERE execution_id = $1",
-        "UPDATE wyrd.verifier_executions
+        "UPDATE wyrd.verification_queue
             SET group_snapshot_sha256 = '\\x00' WHERE execution_id = $1",
     ] {
         let mut attempt = sqlx::Connection::begin(&mut **conn.transaction())
@@ -3890,7 +3945,10 @@ pub(super) async fn scheduled_candidate(
         .await
         .expect("due binding settles")
     {
-        DueSettlement::Candidate(admission) => *admission,
+        DueSettlement::Candidate(mut admission) => {
+            admission.input = Some(acknowledged());
+            *admission
+        }
         DueSettlement::Settled(tick) => panic!("expected a candidate, got {tick:?}"),
     }
 }
@@ -4117,7 +4175,10 @@ async fn acknowledged_admission_preserves_scheduling_state() {
         .await
         .expect("group prepares")
     {
-        Prepared::Candidate(admission) => admission,
+        Prepared::Candidate(mut admission) => {
+            admission.input = Some(acknowledged());
+            admission
+        }
         other => panic!("expected a group candidate, got {other:?}"),
     };
     let snapshot = |n: usize| {
@@ -4286,7 +4347,7 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
         .expect("due groups read")
         .expect("the group is due");
     let authority = background(&mut conn, member).await;
-    let Prepared::Candidate(grouped) = queue
+    let Prepared::Candidate(mut grouped) = queue
         .prepare_group(
             &mut conn,
             group_binding,
@@ -4299,6 +4360,7 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
     else {
         panic!("the group calls for a run");
     };
+    grouped.input = Some(acknowledged());
     conn.rollback().await.expect("poller rolls back");
 
     let mut foreign = fixture
@@ -4586,7 +4648,7 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
 
     assert_eq!(
         queue
-            .activate_pull_requests(&mut conn, &a[..1])
+            .activate_pull_requests(&mut conn, &handoff(&a[..1]))
             .await
             .expect("activates"),
         a[..1],
@@ -4594,7 +4656,7 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
     );
     assert_eq!(
         queue
-            .activate_pull_requests(&mut conn, &a)
+            .activate_pull_requests(&mut conn, &handoff(&a))
             .await
             .expect("replay activates"),
         a[1..],
@@ -4602,7 +4664,7 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
     );
     assert!(
         queue
-            .activate_pull_requests(&mut conn, &a)
+            .activate_pull_requests(&mut conn, &handoff(&a))
             .await
             .expect("replay activates")
             .is_empty(),
@@ -4785,7 +4847,7 @@ async fn pull_request_ends_access_loss_and_refusals_settle_durably() {
         .expect("reopened generation reserves")
         .outcome;
     queue
-        .activate_pull_requests(&mut conn, &reopened_executions)
+        .activate_pull_requests(&mut conn, &handoff(&reopened_executions))
         .await
         .expect("activates");
     assert_eq!(
@@ -4821,7 +4883,7 @@ async fn pull_request_ends_access_loss_and_refusals_settle_durably() {
         .expect("repository cancels");
     assert!(
         queue
-            .activate_pull_requests(&mut conn, &reserved)
+            .activate_pull_requests(&mut conn, &handoff(&reserved))
             .await
             .expect("activation runs")
             .is_empty(),
@@ -4847,7 +4909,7 @@ async fn running_generation(
         .expect("generation reserves")
         .outcome;
     queue
-        .activate_pull_requests(conn, &reserved)
+        .activate_pull_requests(conn, &handoff(&reserved))
         .await
         .expect("generation activates");
     let mut claims = Vec::new();
@@ -4885,7 +4947,7 @@ fn completion(
 /// Panics when the read fails or `execution` has no row visible to `conn`.
 async fn source_extracted(conn: &mut TenantConn<'_>, execution: ExecutionId) -> bool {
     sqlx::query_scalar(
-        "SELECT pr_source_extracted FROM wyrd.verifier_executions WHERE execution_id = $1",
+        "SELECT pr_source_extracted FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
     .fetch_one(&mut **conn.transaction())
@@ -4967,7 +5029,7 @@ async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_pol
         .await
         .expect("another version of the Verifier registers");
     sqlx::query(
-        "UPDATE wyrd.verifier_executions SET verifier_card_uid = $1 WHERE execution_id = $2",
+        "UPDATE wyrd.verification_queue SET verifier_card_uid = $1 WHERE execution_id = $2",
     )
     .bind(other_version.as_uuid())
     .bind(p.lease.execution_id.as_uuid())
@@ -4983,7 +5045,7 @@ async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_pol
     );
 
     sqlx::query(
-        "UPDATE wyrd.verifier_executions SET pr_source_extracted = false WHERE execution_id = $1",
+        "UPDATE wyrd.verification_queue SET pr_source_extracted = false WHERE execution_id = $1",
     )
     .bind(p.lease.execution_id.as_uuid())
     .execute(&mut **conn.transaction())

@@ -1,6 +1,6 @@
 //! The Bifrost statements behind every Verify read, and their page cursors.
 //!
-//! List, summary and facet statements select executions by input `recorded_at`
+//! List, summary and facet statements select executions by admission
 //! through the shared [`ExecutionSelection`], bound as `$1` from and `$2` to;
 //! every caller value is bound too. Pages read one row past the shown page and
 //! continue strictly after the last shown row through an opaque cursor bound to
@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use wyrd_server_analytics::query::executions::{
-    ExecutionSelection, VERIFY_PR_REVIEWS, execution_inputs, execution_outputs, execution_results,
+    EXECUTION_INPUTS, EXECUTION_OUTPUTS, EXECUTION_RESULTS, ExecutionSelection, VERIFY_PR_REVIEWS,
 };
 use wyrd_server_analytics::query::floor::{
     ColumnKind, CompiledPredicate, PredicateSchema, compile_predicate_with_columns,
@@ -172,8 +172,6 @@ pub struct VerifySql {
     filters: VerifyFilter,
     /// The caller's `WHERE` expression, compiled once.
     predicate: CompiledPredicate,
-    /// Whether statements read the store's published lifecycles.
-    lifecycles: bool,
 }
 
 impl VerifySql {
@@ -225,16 +223,7 @@ impl VerifySql {
             to,
             filters,
             predicate,
-            lifecycles: false,
         })
-    }
-
-    /// Read executions from the store's published lifecycles when it has them;
-    /// see [`ExecutionSelection::over_lifecycles`].
-    #[must_use]
-    pub const fn over_lifecycles(mut self, lifecycles: bool) -> Self {
-        self.lifecycles = lifecycles;
-        self
     }
 
     /// The shared `executions` relation over `$1..$2`, with review columns
@@ -242,7 +231,6 @@ impl VerifySql {
     fn executions(&self, reviews: bool) -> String {
         ExecutionSelection::recorded_range("$1", "$2")
             .with_reviews(reviews)
-            .over_lifecycles(self.lifecycles)
             .cte_sql()
     }
 
@@ -517,16 +505,14 @@ impl VerifySql {
     /// One named input declaration of a direct or submitted execution. Group,
     /// schedule and pull-request records hold internal selectors instead, so
     /// they match no row. An undeclared slot is SQL null; a recorded JSON null
-    /// is the text `null`. It reads the store's published `lifecycles` when it
-    /// has them.
+    /// is the text `null`.
     #[must_use]
-    pub fn input_slot(execution_id: ExecutionId, slot: &SlotName, lifecycles: bool) -> Statement {
-        let inputs = execution_inputs(lifecycles);
+    pub fn input_slot(execution_id: ExecutionId, slot: &SlotName) -> Statement {
         Statement::new(
             format!(
                 "SELECT subject_kind, subject_name, subject_version, subject_card_uid, \
                    to_json(variant_get(inputs, $2)) AS slot_value \
-                 FROM {inputs} i \
+                 FROM {EXECUTION_INPUTS} i \
                  WHERE execution_id = $1 AND origin IN ('direct', 'submitted')"
             ),
             vec![
@@ -541,9 +527,8 @@ impl VerifySql {
     ///
     /// The recorded parent and `total` appear on every row; a page with no
     /// members is one row with a null `ordinal`. `total` is null when the slot
-    /// is missing or is not a list. Members never use current result selection,
-    /// but a store with published `lifecycles` holds each execution's selected
-    /// result alone.
+    /// is missing or is not a list. A member's pinned result is shown only
+    /// while it is its execution's selected one.
     ///
     /// # Errors
     /// Returns [`WyrdError::Validation`] when `limit` is outside
@@ -553,7 +538,6 @@ impl VerifySql {
         slot: &SlotName,
         offset: u32,
         limit: u32,
-        lifecycles: bool,
     ) -> Result<Statement, WyrdError> {
         if !(1..=GROUP_MEMBERS_MAX).contains(&limit) {
             return Err(WyrdError::Validation {
@@ -567,8 +551,6 @@ impl VerifySql {
                 message: "`offset` + `limit` overflows supported bounds".to_owned(),
                 details: serde_json::json!({ "field": "offset" }),
             })?;
-        let inputs = execution_inputs(lifecycles);
-        let results = execution_results(lifecycles);
         // The casts type `range`, whose return type is unresolved over bare
         // placeholders at planning time.
         Ok(Statement::new(
@@ -576,7 +558,7 @@ impl VerifySql {
                 "WITH parent AS (\
                    SELECT subject_kind, subject_name, subject_version, subject_card_uid, \
                      variant_get(inputs, 'slots', $2, 'executions') AS members \
-                   FROM {inputs} i \
+                   FROM {EXECUTION_INPUTS} i \
                    WHERE execution_id = $1 AND origin = 'group'\
                  ) \
                  SELECT page.subject_kind, page.subject_name, page.subject_version, \
@@ -599,7 +581,7 @@ impl VerifySql {
                      SELECT unnest(range(CAST($3 AS BIGINT), CAST($4 AS BIGINT))) AS ordinal\
                    ) n ON n.ordinal < variant_array_length(p.members)\
                  ) page \
-                 LEFT JOIN {results} r \
+                 LEFT JOIN {EXECUTION_RESULTS} r \
                    ON r.execution_id = page.execution_id \
                   AND r.result_id = page.result_id \
                  ORDER BY page.ordinal"
@@ -615,26 +597,21 @@ impl VerifySql {
 
     /// The selected result of one execution, its binding and window, and the
     /// requirements it recorded; `requirements` is null when no output is
-    /// retained. It reads the store's published `lifecycles` when it has them.
+    /// retained.
+    ///
+    /// The join cannot narrow the outputs of a scoped reader, whose key is
+    /// masked; naming the execution does for every reader.
     #[must_use]
-    pub fn drift_current(execution_id: ExecutionId, lifecycles: bool) -> Statement {
-        let cte = ExecutionSelection::exact_executions("$1")
-            .over_lifecycles(lifecycles)
-            .cte_sql();
-        let outputs = execution_outputs(lifecycles);
-        let mut output = output_of("e", lifecycles);
-        if lifecycles {
-            // The join cannot narrow the outputs of a scoped reader, whose
-            // key is masked; naming the execution does for every reader.
-            output.push_str(" AND o.execution_id = $1");
-        }
+    pub fn drift_current(execution_id: ExecutionId) -> Statement {
+        let cte = ExecutionSelection::exact_executions("$1").cte_sql();
         Statement::new(
             format!(
                 "{cte} SELECT e.result_id, e.binding_id, e.ended_at, e.window_start, \
                    e.window_end, e.subject_kind, e.subject_name, e.subject_version, \
                    e.subject_card_uid, to_json(o.output -> 'requirements') AS requirements \
                  FROM executions e \
-                 LEFT JOIN {outputs} o ON {output}"
+                 LEFT JOIN {EXECUTION_OUTPUTS} o \
+                   ON o.execution_id = e.execution_id AND o.execution_id = $1"
             ),
             vec![QueryParam::String(execution_id.to_string())],
         )
@@ -643,20 +620,14 @@ impl VerifySql {
     /// The latest selected results of `binding_id` strictly before
     /// `(ended_at, execution_id)`, oldest first. The history is chosen before
     /// outputs are joined, so an unretained output leaves its place in it with
-    /// null `requirements`. It reads the store's published `lifecycles` when it
-    /// has them.
+    /// null `requirements`.
     #[must_use]
     pub fn drift_predecessors(
         binding_id: &str,
         ended_at: DateTime<Utc>,
         execution_id: ExecutionId,
-        lifecycles: bool,
     ) -> Statement {
-        let cte = ExecutionSelection::binding_history("$1")
-            .over_lifecycles(lifecycles)
-            .cte_sql();
-        let outputs = execution_outputs(lifecycles);
-        let output = output_of("p", lifecycles);
+        let cte = ExecutionSelection::binding_history("$1").cte_sql();
         Statement::new(
             format!(
                 "{cte} SELECT p.execution_id, p.ended_at, p.window_start, p.window_end, \
@@ -670,7 +641,7 @@ impl VerifySql {
                    ORDER BY ended_at DESC, execution_id DESC \
                    LIMIT {DRIFT_HISTORY_LIMIT}\
                  ) p \
-                 LEFT JOIN {outputs} o ON {output} \
+                 LEFT JOIN {EXECUTION_OUTPUTS} o ON o.execution_id = p.execution_id \
                  ORDER BY p.ended_at, p.execution_id"
             ),
             vec![
@@ -878,20 +849,6 @@ pub fn build_facet_sql(
     let Statement { sql, params } =
         VerifySql::new(from, to, filters)?.facet(field, search, limit, after)?;
     Ok((sql, params))
-}
-
-/// The condition joining output `o` to the selected result of `execution`.
-///
-/// A store with published `lifecycles` shows at most the winner's output of an
-/// execution, so its identity is enough there, and joining on that alone lets
-/// the join narrow the read of outputs to the executions it holds.
-fn output_of(execution: &str, lifecycles: bool) -> String {
-    let same = format!("o.execution_id = {execution}.execution_id");
-    if lifecycles {
-        same
-    } else {
-        format!("{same} AND o.result_id = {execution}.result_id")
-    }
 }
 
 /// ` WHERE` over the conjunction of `clauses`, or nothing when empty.

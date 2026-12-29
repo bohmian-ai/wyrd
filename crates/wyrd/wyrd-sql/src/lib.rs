@@ -155,23 +155,6 @@ pub async fn migrate(lease: &mut MigrationLease) -> Result<(), SqlError> {
         .await
 }
 
-/// Install the prospective `verification_progress` migration on a database
-/// [`migrate`] already prepared.
-///
-/// It stays outside [`MIGRATOR`], so no deployment discovers or applies it.
-/// It is recorded in the same ledger; running it again changes nothing.
-///
-/// # Errors
-/// As [`migrate`].
-#[cfg(any(test, feature = "test-support"))]
-pub async fn migrate_verification_progress(lease: &mut MigrationLease) -> Result<(), SqlError> {
-    let mut migrator = sqlx::migrate!("./prospective");
-    migrator.set_ignore_missing(true);
-    lease
-        .apply(OWNED_SCHEMAS, MIGRATION_SEARCH_PATH, &migrator)
-        .await
-}
-
 /// Prove the Wyrd schema contract holds for serving.
 ///
 /// Checks every embedded Wyrd migration and checksum and the row-level

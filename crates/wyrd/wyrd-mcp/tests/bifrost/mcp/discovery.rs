@@ -358,7 +358,7 @@ mod pg_tests {
                 "verify",
                 "submit",
                 "verification.get_execution",
-                "bifrost.verification.results",
+                "bifrost.verification.executions",
                 "Model Card",
             ] {
                 assert!(steps.contains(taught), "start teaches {taught}: {steps}");

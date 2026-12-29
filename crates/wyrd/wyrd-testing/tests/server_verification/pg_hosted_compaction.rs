@@ -14,8 +14,6 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine as _;
-use bifrost_oracle::catalog::TableRef;
-use bifrost_oracle::namespaces::BifrostNamespace;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use secrecy::SecretString;
@@ -42,7 +40,6 @@ use skald_spec::wire::openai_responses::{
 use skald_spec::{MessageNum, NativeCompactionResult, ProviderRequest, ProviderResponse};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use vala_verify::StateRow;
 use vala_verify_agent::{
     AgentCardResolver, AgentExecutor, AgentSession, AgentToolset, PromptCardResolver,
     QueuedSession, ToolSession,
@@ -63,8 +60,7 @@ use wyrd_loader::{build_declaration_input, load};
 use wyrd_runtime::{
     AcceptedAuthority, BifrostPermissionScope, BifrostTableScope, Permission, PermissionScope,
 };
-use wyrd_server_auth::{Caller, SystemReadAuthority};
-use wyrd_server_bifrost::AuthorizedQueryRunner;
+use wyrd_server_auth::Caller;
 use wyrd_server_gateway::GatewayAdministration;
 use wyrd_server_outbox::GatewayCallContext;
 use wyrd_server_verification::hosted::HostedLimits;
@@ -72,8 +68,7 @@ use wyrd_server_verification::hosted::blocks::{Execution, HostedBlocks};
 use wyrd_server_verification::hosted::evidence::TenantEvidence;
 use wyrd_server_verification::hosted::sandbox::Sandbox;
 use wyrd_server_verification::hosted::tools::HostedTools;
-use wyrd_server_verification::inputs::InputResolver;
-use wyrd_server_verification::state::{self, HostedRunState, stand_in_identity};
+use wyrd_server_verification::state::HostedRunState;
 use wyrd_server_verification::telemetry::{Envelopes, ExecutionMode};
 use wyrd_spec::auth::{Attribution, CardPermissionScope, PrincipalId};
 use wyrd_spec::card::agent::{
@@ -86,8 +81,9 @@ use wyrd_spec::ids::{CardName, CardUid, ExecutionId, ProviderDeploymentName, Slo
 use wyrd_spec::reference::InlineableRef;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::verification::execution::{InputDeclaration, Producer, RequirementOutcome};
+use wyrd_spec::verification::state::ExecutionState;
 use wyrd_spec::verification::{TaskId, VerificationVerdict};
-use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_testing::verification::VerificationFixture;
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
 use crate::pg_hosted_artifacts::user as caller_with;
@@ -647,93 +643,96 @@ fn request_contains_image_b64(request: &ProviderRequest, expected_b64: &str) -> 
     }
 }
 
-/// Resolve an [`AuthorizedQueryRunner`] authorized as `SYSTEM` to read
-/// `bifrost.verification.execution_events` and its sibling verification
-/// tables, ensuring the built-in tables are registered for `server`'s tenant.
-///
-/// # Panics
-/// Panics when ensuring built-in tables, acquiring a Postgres connection, or
-/// resolving `SYSTEM` read authority fails.
-async fn verification_query_caller(
-    server: &WyrdTestServer,
-) -> (PrincipalId, AuthorizedQueryRunner) {
-    let tenant = server.data_tenant_id();
-    server
-        .ensure_builtin_tables_for_test(tenant)
-        .await
-        .expect("built-in tables register");
-    let mut conn = server
-        .tenant_conn_for(tenant)
-        .await
-        .expect("tenant connection opens");
-    let system = system_principal_id(&mut conn)
-        .await
-        .expect("SYSTEM reads")
-        .map(PrincipalId::new)
-        .expect("the tenant has SYSTEM");
-    let tables = ["execution_inputs", "execution_outputs", "execution_events"]
-        .map(|name| TableRef::new(BifrostNamespace::Verification, name));
-    let read = SystemReadAuthority::resolve(
-        &server.state().bifrost,
-        &server.state().postgres,
-        tenant,
-        Some(system),
-        &tables,
-    )
-    .await
-    .expect("SYSTEM read authority resolves");
-    let caller = AuthorizedQueryRunner::new(
-        Arc::clone(&server.state().bifrost),
-        read.into_context(),
-        CancellationToken::new(),
-    );
-    (system, caller)
+/// The queued executions whose hosted state the journeys record, lose and
+/// recover.
+struct Queued {
+    /// The tenant's seeded state.
+    fixture: VerificationFixture,
+    /// The Verifier every execution runs.
+    verifier: CardUid,
+    /// The Service every execution judges.
+    subject: CardUid,
 }
 
-/// Build a [`StateRow`] identifying one queued execution for [`HostedRunState`]
-/// persistence and recovery tests, attributing rows to the registered
-/// `card_uid`.
-///
-/// # Panics
-/// Panics if a generated UUIDv7 fails to construct a [`CardUid`].
-fn test_state_row(execution_id: ExecutionId, card_uid: CardUid, system: PrincipalId) -> StateRow {
-    let verifier_uid = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("verifier uid");
-    StateRow {
-        execution_id,
-        identity: stand_in_identity(&verifier_uid, &card_uid),
-        verifier_uid,
-        card_uid,
-        owner_card_uid: None,
-        run_id: None,
-        deployment_environment: None,
-        attribution: Attribution::new(system, system),
+impl Queued {
+    /// Provision `server`'s tenant and the Cards its executions name.
+    ///
+    /// # Panics
+    /// Panics when the tenant or a Card does not provision.
+    async fn start(server: &WyrdTestServer) -> Self {
+        let fixture = VerificationFixture::provision(server.state(), server.data_tenant_id())
+            .await
+            .expect("the tenant provisions");
+        let verifier = fixture
+            .drift_verifier("compaction-verifier")
+            .await
+            .expect("the Verifier registers");
+        let (subject, _) = fixture
+            .service("compaction-subject")
+            .await
+            .expect("the subject registers");
+        Self {
+            fixture,
+            verifier,
+            subject,
+        }
     }
-}
 
-/// Recover a lease-fenced [`HostedRunState`] for `row` through production
-/// [`state::recover`] over `server`'s Scribe outbox and `execution_events`.
-///
-/// # Panics
-/// Panics when [`state::recover`] fails.
-async fn recover_run_state(
-    server: &WyrdTestServer,
-    row: StateRow,
-    lost: CancellationToken,
-    query: &AuthorizedQueryRunner,
-) -> Arc<HostedRunState> {
-    Arc::new(
-        state::recover(
-            server.state().verification_state(),
-            Arc::clone(server.state().bifrost.scribe_outbox()),
-            server.data_tenant_id(),
-            row,
-            Instant::now() + Duration::from_secs(300),
-            lost,
-            &InputResolver::new(query, None),
-        )
-        .await
-        .expect("RunState recovers from Bifrost"),
-    )
+    /// Submit one execution and claim it as a worker does.
+    ///
+    /// # Panics
+    /// Panics when the submission or the claim fails.
+    async fn admit(&self, server: &WyrdTestServer) -> (ExecutionId, Arc<HostedRunState>) {
+        let execution = self
+            .fixture
+            .submit(&self.verifier, &self.subject, BTreeMap::new())
+            .await
+            .expect("the execution is admitted");
+        (execution, self.claim(server, execution).await)
+    }
+
+    /// Take `execution` over from its worker, whose lease expires, and resume
+    /// the history its queue row selects.
+    ///
+    /// # Panics
+    /// Panics when the lease does not expire or the claim fails.
+    async fn recover(
+        &self,
+        server: &WyrdTestServer,
+        execution: ExecutionId,
+    ) -> Arc<HostedRunState> {
+        self.fixture
+            .expire_lease(execution)
+            .await
+            .expect("the lease expires");
+        self.claim(server, execution).await
+    }
+
+    /// Claim `execution`, the one due, and resume its selected history.
+    ///
+    /// # Panics
+    /// Panics when another execution is claimed or its history is refused.
+    async fn claim(&self, server: &WyrdTestServer, execution: ExecutionId) -> Arc<HostedRunState> {
+        let (claimed, run) = self
+            .fixture
+            .claim_state(server.state())
+            .await
+            .expect("the execution is claimed");
+        assert_eq!(claimed.lease.execution_id, execution);
+        Arc::new(run.expect("the selected history is resumed"))
+    }
+
+    /// The state `execution`'s queue row selects, read back from Bifrost.
+    ///
+    /// # Panics
+    /// Panics when it is unreadable or nothing was selected yet.
+    async fn accepted(&self, server: &WyrdTestServer, execution: ExecutionId) -> ExecutionState {
+        self.fixture
+            .execution_state(server.state(), execution)
+            .await
+            .expect("the selected state reads")
+            .expect("a revision is selected")
+    }
 }
 
 /// Build a production [`HostedTools`] bound to `caller` on `server`.
@@ -816,12 +815,11 @@ impl AgentToolset for RestoredSessionToolset {
 /// Phase 1 discovers Run A and its Artifact through compact tool discovery,
 /// inspects its ROC plot and predictions table page 1, crosses the context
 /// budget, compacts, and persists its continuation checkpoint to
-/// `bifrost.verification.execution_events` via [`HostedRunState::persisted`]. After
-/// lease loss, unaccepted writes are refused and never enter the accepted
-/// prefix. While recovering, Run B finishes with decoy evidence. Phase 2
-/// simulates a fresh replica with zero shared local directory: it recovers the
-/// accepted revision from Bifrost via [`state::accepted`] /
-/// [`state::recover`], opens a fresh [`QueuedSession`] and
+/// `bifrost.verification.execution_history` via [`HostedRunState::persisted`].
+/// Once another worker takes the execution over, what the first still writes
+/// is never selected. While recovering, Run B finishes with decoy evidence.
+/// Phase 2 simulates a fresh replica with zero shared local directory: it
+/// resumes the selected revision, opens a fresh [`QueuedSession`] and
 /// [`AgentExecutor`], recovers Run A's retained references solely from the
 /// persisted continuation (with zero externally injected references), rereads
 /// Run A's image and next table page, verifies zero replay of completed calls,
@@ -875,17 +873,12 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
         ],
     );
 
-    let (system_principal, query_caller) = verification_query_caller(&server).await;
+    let queued = Queued::start(&server).await;
 
     // Exercise both summary fallback (OpenAI Chat) and native compaction (OpenAI Responses).
     for use_native in [false, true] {
         let mode = if use_native { "native" } else { "summary" };
-        let execution_id = ExecutionId::new_v7();
-        let state_row = test_state_row(
-            execution_id,
-            artifact_a.uid.clone().expect("artifact_a uid"),
-            system_principal,
-        );
+        let (execution_id, phase1_run_state) = queued.admit(&server).await;
         let session_scope = format!("{}:{execution_id}", server.data_tenant_id());
         let step_id = TaskId::new("inspect_run_a").expect("valid task id");
         let full_session_id =
@@ -898,15 +891,7 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
         let journal = Arc::new(RecordingJournal::default());
 
         // Phase 1: production AgentExecutor + HostedTools + RunState-backed QueuedSession.
-        {
-            let phase1_lost = CancellationToken::new();
-            let phase1_run_state = recover_run_state(
-                &server,
-                state_row.clone(),
-                phase1_lost.clone(),
-                &query_caller,
-            )
-            .await;
+        let phase2_run_state = {
             let session_store = Arc::new(QueuedSession::new(Arc::clone(&phase1_run_state)));
             let hosted_tools = build_hosted_tools(&server, caller.clone()).await;
 
@@ -1375,14 +1360,7 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
                 .await
                 .expect("phase 1 compacted revision persists to Bifrost");
 
-            let (accepted_rev, accepted_state) =
-                state::accepted(execution_id, &InputResolver::new(&query_caller, None))
-                    .await
-                    .expect("accepted state reads back from Bifrost");
-            assert!(
-                accepted_rev >= 1,
-                "{mode}: accepted revision must advance after compaction"
-            );
+            let accepted_state = queued.accepted(&server, execution_id).await;
             let persisted_turns = session_store
                 .recent(&full_session_id, 50)
                 .await
@@ -1403,11 +1381,11 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
                 "{mode}: Bifrost accepted ExecutionState must hold compacted checkpoint"
             );
 
-            // Prove lease-fenced accepted-prefix semantics: after replica 1
-            // loses its lease, appending an unaccepted turn is refused and
-            // never appears in the accepted revision read from Bifrost.
-            phase1_lost.cancel();
-            let stale_append = session_store
+            // Prove lease-fenced accepted-prefix semantics: once replica 2
+            // holds the lease, a turn replica 1 appends is never selected and
+            // never appears in the state read from Bifrost.
+            let successor = queued.recover(&server, execution_id).await;
+            session_store
                 .append(
                     &full_session_id,
                     SessionTurn {
@@ -1420,30 +1398,23 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
                         compaction: None,
                     },
                 )
-                .await;
+                .await
+                .expect("the replaced worker still records in memory");
             assert!(
-                stale_append.is_err(),
-                "{mode}: lease-lost QueuedSession must refuse unaccepted writes"
+                phase1_run_state.persisted().await.is_err(),
+                "{mode}: a replaced worker's revision must not be selected"
             );
-            let (after_loss_rev, after_loss_state) =
-                state::accepted(execution_id, &InputResolver::new(&query_caller, None))
-                    .await
-                    .expect("accepted state still reads cleanly after lease loss");
             assert_eq!(
-                after_loss_rev, accepted_rev,
-                "{mode}: refused write must not advance accepted revision"
-            );
-            assert!(
-                !serde_json::to_string(&after_loss_state)
-                    .expect("state serializes")
-                    .contains("unaccepted-decoy-turn"),
-                "{mode}: unaccepted turn must never appear in accepted state"
+                queued.accepted(&server, execution_id).await,
+                accepted_state,
+                "{mode}: a replaced worker must not change the selected state"
             );
             assert!(
                 !calls_owner.settled().is_empty(),
                 "{mode}: Phase 1 tool calls must be recorded"
             );
-        }
+            successor
+        };
 
         // 2. While recovering, finish Run B (decoy plot + decoy table) in real Bifrost.
         let artifact_b = declare_run_artifact(
@@ -1464,19 +1435,11 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
         let run_b_id = run_b.summary.run_id.to_string();
 
         // 3. Phase 2 (Fresh replica recovery with ZERO shared local directory):
-        //    recover RunState directly from Bifrost (`state::recover` ->
-        //    `state::accepted`), construct a brand-new QueuedSession +
+        //    over the state the takeover resumed, construct a brand-new QueuedSession +
         //    AgentExecutor + HostedTools. Zero Run A Artifact references or
         //    cursors are injected externally; Phase 2 parses them strictly from
         //    the persisted continuation replayed in ProviderRequest.
         {
-            let phase2_run_state = recover_run_state(
-                &server,
-                state_row.clone(),
-                CancellationToken::new(),
-                &query_caller,
-            )
-            .await;
             let recovered_store = Arc::new(QueuedSession::new(Arc::clone(&phase2_run_state)));
             let hosted_tools = build_hosted_tools(&server, caller.clone()).await;
 
@@ -2237,24 +2200,10 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     let cards = Cards::connect_with(&http_client)
         .await
         .expect("cards connects");
-    let auth_subject =
-        declare_run_artifact(&cards, "auth-subject", ROC_A_PNG_B64, PREDICTIONS_A_CSV).await;
-    let (system_principal, query_caller) = verification_query_caller(&server).await;
+    let queued = Queued::start(&server).await;
 
     // Run Phase 1 of an accepted AgentExecutor invocation with RunState-backed QueuedSession.
-    let auth_execution_id = ExecutionId::new_v7();
-    let auth_state_row = test_state_row(
-        auth_execution_id,
-        auth_subject.uid.clone().expect("auth subject uid"),
-        system_principal,
-    );
-    let auth_run_state = recover_run_state(
-        &server,
-        auth_state_row.clone(),
-        CancellationToken::new(),
-        &query_caller,
-    )
-    .await;
+    let (auth_execution_id, auth_run_state) = queued.admit(&server).await;
     let auth_session = Arc::new(QueuedSession::new(Arc::clone(&auth_run_state)));
     let auth_scope = "accepted-authority-exec".to_owned();
     let auth_step_id = TaskId::new("audit_query").expect("task id");
@@ -2403,13 +2352,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     // authority still keeps its accepted scope (logs.records allowed, traces.spans
     // still denied).
     let recovered_auth_session = Arc::new(QueuedSession::new(
-        recover_run_state(
-            &server,
-            auth_state_row,
-            CancellationToken::new(),
-            &query_caller,
-        )
-        .await,
+        queued.recover(&server, auth_execution_id).await,
     ));
     assert!(
         recovered_auth_session
@@ -2609,19 +2552,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .expect("Mcp Card declares")
         .root;
 
-    let mcp_execution_id = ExecutionId::new_v7();
-    let mcp_state_row = test_state_row(
-        mcp_execution_id,
-        mcp_card.uid.clone().expect("mcp card uid"),
-        system_principal,
-    );
-    let mcp_run_state_phase1 = recover_run_state(
-        &server,
-        mcp_state_row.clone(),
-        CancellationToken::new(),
-        &query_caller,
-    )
-    .await;
+    let (mcp_execution_id, mcp_run_state_phase1) = queued.admit(&server).await;
     let mcp_caller = caller_with(
         tenant,
         [Permission::tool_invoke_any(), Permission::card_read()],
@@ -2916,13 +2847,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         },
         [],
     ));
-    let mcp_run_state_phase2 = recover_run_state(
-        &server,
-        mcp_state_row,
-        CancellationToken::new(),
-        &query_caller,
-    )
-    .await;
+    let mcp_run_state_phase2 = queued.recover(&server, mcp_execution_id).await;
     let mcp_recovered_store = Arc::new(QueuedSession::new(mcp_run_state_phase2));
     let mcp_executor2 = AgentExecutor::new(
         Arc::new(ProviderRegistry::new()),

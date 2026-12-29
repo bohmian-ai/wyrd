@@ -178,19 +178,17 @@ class Observer:
                 evidence,
             )
         evidence.sync = [
-            Judgment(row["execution_id"], row["execution_status"], row["verdict"], row["run_id"])
+            Judgment(row["execution_id"], row["status"], row["verdict"], row["run_id"])
             for row in self.rows(
-                "SELECT r.execution_id, r.execution_status, r.verdict, r.run_id "
-                "FROM bifrost.verification.results r "
-                "JOIN bifrost.verification.execution_inputs i ON i.execution_id = r.execution_id "
-                f"WHERE NOT i.queue_execution AND r.subject_card_uid IN ({cards}) LIMIT {ROW_LIMIT}",
+                "SELECT execution_id, status, verdict, run_id FROM bifrost.verification.executions "
+                f"WHERE origin = 'direct' AND subject_card_uid IN ({cards}) LIMIT {ROW_LIMIT}",
                 uids,
                 evidence,
             )
         ]
         queued = self.rows(
-            "SELECT DISTINCT execution_id FROM bifrost.verification.execution_inputs "
-            f"WHERE queue_execution AND subject_card_uid IN ({cards}) LIMIT {ROW_LIMIT}",
+            "SELECT execution_id FROM bifrost.verification.executions "
+            f"WHERE origin <> 'direct' AND subject_card_uid IN ({cards}) LIMIT {ROW_LIMIT}",
             uids,
             evidence,
         )
@@ -198,7 +196,7 @@ class Observer:
         return evidence
 
     def execution(self, execution_id: str) -> Judgment:
-        """A queued execution's server-owned status; a staged result row alone is not its outcome."""
+        """A queued execution's server-owned status; its published row can lag behind it."""
         try:
             state = Execution(execution_id, self.client).status()
         except WyrdError as error:

@@ -1,4 +1,4 @@
-//! Publication of the lifecycle versions a progress-selecting queue commits.
+//! Publication of the lifecycle versions the queue commits.
 //!
 //! The queue's own trigger numbers every committed status change and marks it
 //! pending. [`Publisher`] sweeps what is pending, joins each version with the
@@ -27,7 +27,7 @@ use vala_verify_history::{
 };
 use wyrd_server_outbox::{ScribeTable, ScribeWrite};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::PrincipalId;
+use wyrd_spec::auth::{Attribution, PrincipalId};
 use wyrd_spec::ids::ExecutionId;
 use wyrd_sql::SqlError;
 use wyrd_sql::queries::verifier_executions::{PendingLifecycle, PendingPage, PublishedLifecycle};
@@ -35,7 +35,7 @@ use wyrd_sql::queries::verifier_executions::{PendingLifecycle, PendingPage, Publ
 use super::VerifierRunner;
 use crate::control::service::CAPACITY_WAIT;
 use crate::history::{HISTORY_TABLE, ScribeFrames, pointer};
-use crate::results::{ResultPayloadBuilder, ResultRun};
+use crate::results::ResultRun;
 
 /// Most versions one page reads and publishes.
 const PAGE: u32 = 64;
@@ -153,7 +153,7 @@ impl Publisher<'_> {
     ///
     /// A page whose histories do not fit in memory now is read again half as
     /// long; a single version that does not fit is left pending.
-    #[tracing::instrument(name = "verification.publication", skip_all, fields(tenant_id = %turn.tenant))]
+    #[tracing::instrument(name = "verification.publication", skip_all)]
     async fn page(&mut self, turn: Turn) -> Option<Turn> {
         let Turn {
             tenant,
@@ -175,7 +175,7 @@ impl Publisher<'_> {
         });
         rows.retain(|row| !self.staged.contains(&(row.execution_id, row.version)));
         match self.ends(tenant, system, &rows).await {
-            Ok(ends) => self.stage(tenant, &rows, &ends).await,
+            Ok(ends) => self.stage(tenant, system, &rows, &ends).await,
             Err(StateError::Busy) if limit > 1 => {
                 return Some(Turn {
                     tenant,
@@ -262,11 +262,17 @@ impl Publisher<'_> {
     ///
     /// Each reserves its own slot, so a page larger than everything the
     /// outbox can reserve is staged as acknowledgements free slots.
-    async fn stage(&mut self, tenant: DataTenantId, rows: &[PendingLifecycle], ends: &Ends) {
+    async fn stage(
+        &mut self,
+        tenant: DataTenantId,
+        system: Option<PrincipalId>,
+        rows: &[PendingLifecycle],
+        ends: &Ends,
+    ) {
         let runner = self.runner;
         let writes: Vec<_> = rows
             .iter()
-            .filter_map(|row| Some((row, write(tenant, row, ends)?)))
+            .filter_map(|row| Some((row, write(tenant, system, row, ends)?)))
             .collect();
         let deadline = Instant::now() + CAPACITY_WAIT;
         for (row, (write, acknowledged)) in writes {
@@ -294,8 +300,12 @@ impl Publisher<'_> {
 
 /// The write of pending `row` for `tenant` with its acknowledgement, once
 /// its selected history proves it; `None`, logged, when it does not.
+///
+/// A result names `system`, which produced it for the submitter; every other
+/// version names the pair the execution was submitted under.
 fn write(
     tenant: DataTenantId,
+    system: Option<PrincipalId>,
     row: &PendingLifecycle,
     ends: &Ends,
 ) -> Option<(ScribeWrite, oneshot::Receiver<()>)> {
@@ -327,8 +337,8 @@ fn write(
         .inspect_err(|error| refused(error))
         .ok()?;
     let run = ResultRun {
-        execution_id: row.execution_id,
         run_id: row.run_id.as_ref(),
+        verifier_uid: &row.verifier_card_uid,
         verifier_version: &row.verifier_version,
         card_uid: &row.card_uid,
         subject: None,
@@ -340,21 +350,25 @@ fn write(
         window: row.window.as_ref(),
     };
     // The row's own instants, not this attempt's, so a repeat is identical.
-    let stored = ResultPayloadBuilder::new(
-        run,
-        &row.verifier_card_uid,
-        row.effective_at,
-        row.effective_at,
-    )
-    .lifecycle(&lifecycle, row.origin.into(), row.admission_at)
-    .inspect_err(|error| refused(error))
-    .ok()?;
+    let stored = run
+        .lifecycle(
+            &lifecycle,
+            row.origin.into(),
+            row.admission_at,
+            row.effective_at,
+        )
+        .inspect_err(|error| refused(error))
+        .ok()?;
+    let attribution = match (row.result_id, system) {
+        (Some(_), Some(system)) => Attribution::new(row.attribution.sub_principal_id, system),
+        _ => row.attribution,
+    };
     let (sender, acknowledged) = oneshot::channel();
     let write = ScribeWrite::Fenced {
         table: ScribeTable::Executions,
         batch: batch(tenant, row.execution_id, row.version),
-        row: stored.row,
-        attribution: row.attribution,
+        row: stored,
+        attribution,
         activity: None,
         acked: Mutex::new(Some(sender)),
     };

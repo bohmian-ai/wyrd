@@ -5,7 +5,6 @@ use wyrd_runtime::resources::ByteCharge;
 
 use super::*;
 use crate::claim::{EXECUTION_TIMED_OUT, STATE_INCOMPATIBLE};
-use crate::progress::ClaimRecording as _;
 
 /// A worker may die at any selection of an execution: before its batch is
 /// acknowledged, after that but before it is selected, or right after. The
@@ -262,12 +261,11 @@ async fn inspection_and_recovery_refuse_the_same_interrupted_reads() {
     let (lease, queued) = queue.try_claim().expect("the lease expired");
     let worker = MemoryWorker::new(&recording, &cards, &Arc::default(), true);
     let host = worker.host(&lease, &queued);
-    let identity = &cards.row.identity;
     let recover = async || {
-        let facts = worker.facts(&queued);
-        let system = cards.row.attribution.act_principal_id;
-        let cards = Some((&identity.verifier, &identity.subject));
-        host.recording().recover(&host, &facts, system, cards).await
+        let system = PrincipalId::new(uuid::Uuid::now_v7());
+        let cards = Some((&cards.identity.verifier, &cards.identity.subject));
+        let frames = host.stored_frames(system).await?;
+        host.progress(system).recover(frames, cards).await
     };
 
     history.interrupted.store(true, Ordering::SeqCst);
@@ -289,8 +287,8 @@ async fn inspection_and_recovery_refuse_the_same_interrupted_reads() {
     let inspected = history.inspect(key, selected).expect("it reads");
     let recovered = recover().await.expect("it recovers");
     assert_eq!(recovered.state, inspected.state);
-    assert_eq!(recovered.origin, inspected.admission);
-    assert_eq!(recovered.position.selected(), selected);
+    assert_eq!(recovered.admission, inspected.admission);
+    assert_eq!(recovered.chain.selected(), selected);
     assert_eq!(inspected.chain.selected(), selected);
 }
 
@@ -510,11 +508,11 @@ async fn a_history_continues_only_for_the_cards_it_was_admitted_for() {
     let crashed = Crashed::parking(&cards).await;
     let restarted = crashed.restarted();
     let mut verifier = cards.clone();
-    verifier.row.identity.verifier = reference("Verifier");
+    verifier.identity.verifier = reference("Verifier");
     let mut subject = cards.clone();
-    subject.row.identity.subject = reference("Service");
+    subject.identity.subject = reference("Service");
     for (case, other) in [("another Verifier", verifier), ("another subject", subject)] {
-        assert_ne!(other.row.identity, cards.row.identity, "{case}");
+        assert_ne!(other.identity, cards.identity, "{case}");
         deferred(case, STATE_UNAVAILABLE, &other, &restarted).await;
     }
     resumed("the admitted Cards", &cards, &whole, &crashed, &restarted).await;

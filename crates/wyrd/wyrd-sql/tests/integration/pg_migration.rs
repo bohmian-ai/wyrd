@@ -1,4 +1,4 @@
-mod pg_tests {
+pub(crate) mod pg_tests {
     //! Live Postgres migration integration test.
     //!
     //! `pg_` placement keeps these cases out of the credential-free lanes; a
@@ -39,6 +39,9 @@ mod pg_tests {
 
     /// The newest migration of the release before versioned bindings.
     const PRE_VERSIONED_BINDING_VERSION: i64 = 20_261_202_100_000;
+
+    /// The newest migration before the execution queue selects progress.
+    pub(crate) const PRE_VERIFICATION_PROGRESS_VERSION: i64 = 20_261_212_100_000;
 
     /// Earlier-release state the versioned-binding upgrade accepts whole.
     const SUPPORTED_STATE: &str = include_str!("../fixtures/pre_versioned_bindings.sql");
@@ -227,7 +230,7 @@ mod pg_tests {
     ///
     /// # Errors
     /// Returns the lease or migration failure unchanged.
-    async fn migrate_under_lease(pool: &PgPool) -> Result<(), SqlError> {
+    pub(crate) async fn migrate_under_lease(pool: &PgPool) -> Result<(), SqlError> {
         let mut lease = OperatorPool::from(pool.clone())
             .migration_lease(MIGRATION_LEASE_WAIT)
             .await?;
@@ -754,15 +757,20 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when the database cannot be created or the set does not apply.
-    async fn database_at(version: i64) -> UnmigratedDatabase {
+    pub(crate) async fn database_at(version: i64) -> UnmigratedDatabase {
         let database = UnmigratedDatabase::create()
             .await
             .expect("empty database creates");
-        let mut conn = database
-            .migrator_pool()
-            .acquire()
-            .await
-            .expect("migrator connects");
+        migrate_to(database.migrator_pool(), version).await;
+        database
+    }
+
+    /// Migrate `pool`'s database through `version` and no further.
+    ///
+    /// # Panics
+    /// Panics when the set does not apply.
+    async fn migrate_to(pool: &PgPool, version: i64) {
+        let mut conn = pool.acquire().await.expect("migrator connects");
         for statement in [
             "CREATE SCHEMA IF NOT EXISTS platform",
             "CREATE SCHEMA IF NOT EXISTS wyrd",
@@ -778,7 +786,6 @@ mod pg_tests {
             .await
             .expect("migrates through the earlier version");
         conn.close().await.expect("bootstrap connection closes");
-        database
     }
 
     /// Insert one legacy Human trusted issuer as the previous release stored it.
@@ -1216,9 +1223,7 @@ mod pg_tests {
             assert_eq!(versioned_binding_snapshot(pool).await, before, "{cause}");
         }
 
-        migrate_under_lease(pool)
-            .await
-            .expect("supported state upgrades");
+        migrate_to(pool, PRE_VERIFICATION_PROGRESS_VERSION).await;
         let tenant_owned = |rows: Vec<Value>| -> Vec<Value> {
             rows.into_iter()
                 .filter(|row| row["builtin"] != Value::Bool(true))
@@ -1229,6 +1234,10 @@ mod pg_tests {
             tenant_owned(before),
             "versions, jobs, grants and history survive unchanged"
         );
+        migrate_under_lease(pool)
+            .await
+            .expect_err("a populated queue is never given invented history");
+        assert_regclass_exists(pool, "wyrd.verification_queue", false).await;
         let viewer: Value = sqlx::query_scalar(
             "SELECT permissions FROM wyrd.auth_roles WHERE builtin AND name = 'viewer'",
         )

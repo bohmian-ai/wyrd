@@ -9,7 +9,7 @@ use vala_verify_agent::{
     ToolSession, WyrdGatewayCall, WyrdGatewayCaller,
 };
 use vala_verify_eval::{BlockClock, CallInput, Decisions, DriftChecks, EffectBound, HostWork};
-use wyrd_spec::auth::{Attribution, PrincipalId, Sha256Hex};
+use wyrd_spec::auth::{PrincipalId, Sha256Hex};
 use wyrd_spec::card::agent::{BuiltinTool, McpSelection};
 use wyrd_spec::ids::{EvidenceId, SlotName};
 use wyrd_spec::verification::TaskId;
@@ -17,7 +17,8 @@ use wyrd_spec::verification::execution::{
     ApprovalReceipt, ApprovalStatus, InputDeclaration, Producer, StepStatus,
 };
 use wyrd_spec::verification::state::{
-    ApprovalOccurrence, ControlRecord, ExecutionState, InvocationRecord, RecordedApproval,
+    ApprovalOccurrence, ControlRecord, ExecutionIdentity, ExecutionState, InvocationRecord,
+    RecordedApproval,
 };
 
 use vala_verify_history::Facts;
@@ -25,11 +26,11 @@ use vala_verify_history::Facts;
 use super::*;
 use crate::claim::{RUNTIME_BUSY, STATE_UNAVAILABLE};
 use crate::dispatch::tests::{Consumed, MemoryScope, sessions};
-use crate::state::tests::{report, row};
+use crate::state::tests::report;
 use crate::{
     Claim, ClaimFacts, ClaimHost, ClaimTarget, Dispatcher, EngineOutcome, PublicationAcceptance,
     PublicationBudget, PublicationCall, ReadFailure, RunState, SelectedProgress, StateError,
-    StateRow, approval_id,
+    approval_id,
 };
 
 mod limits;
@@ -59,9 +60,6 @@ const BOUND: EffectBound = EffectBound {
 /// What the queue is told about every execution here; its input is in its
 /// history.
 const QUEUED: &str = "dependent";
-
-/// How a claim here records and recovers its execution.
-pub(crate) type Progress = SelectedProgress<MemoryRecording, MemoryLease>;
 
 /// The engine over an in-memory queue whose process judges nothing directly.
 type WorkerEngine = VerificationEngine<(), MemoryRecording, MemoryQueue>;
@@ -103,7 +101,7 @@ struct Agents {
     /// Copies runs made of their admitted input.
     copies: AtomicUsize,
     /// The live state of the last claim that reached them.
-    live: Mutex<Option<Arc<RunState<Progress>>>>,
+    live: Mutex<Option<Arc<RunState<MemoryRecording>>>>,
 }
 
 impl Agents {
@@ -221,7 +219,7 @@ struct ClaimTools {
     /// What every session counts in.
     agents: Arc<Agents>,
     /// The state publications are accepted into.
-    run: Arc<RunState<Progress>>,
+    run: Arc<RunState<MemoryRecording>>,
 }
 
 #[async_trait]
@@ -274,7 +272,7 @@ struct ClaimTool {
     /// What its runs count in.
     agents: Arc<Agents>,
     /// The state its publications are accepted into.
-    run: Arc<RunState<Progress>>,
+    run: Arc<RunState<MemoryRecording>>,
     /// The [`label`] of the invocation it serves.
     label: String,
     /// The attempt it reads and publishes as.
@@ -381,8 +379,8 @@ impl AgentTool for ClaimTool {
 /// What the registry holds for one execution.
 #[derive(Clone)]
 struct Cards {
-    /// The registered Cards' and principals' identities.
-    row: StateRow,
+    /// The registered Cards' exact references.
+    identity: ExecutionIdentity,
     /// The registered Verifier's spec.
     spec: Arc<VerifierSpec>,
 }
@@ -394,7 +392,13 @@ struct Cards {
 fn registered(spec: Value) -> Cards {
     let spec: VerifierSpec = serde_json::from_value(spec).expect("Verifier spec");
     Cards {
-        row: row(),
+        identity: ExecutionIdentity {
+            verifier: reference("Verifier"),
+            subject: reference("Service"),
+            deployment_environment: None,
+            group_id: None,
+            owner_card_uid: None,
+        },
         spec: Arc::new(spec),
     }
 }
@@ -403,8 +407,8 @@ fn registered(spec: Value) -> Cards {
 pub(crate) struct MemoryWorker {
     /// Where claims read and write their state and results.
     recording: MemoryRecording,
-    /// The registered Cards and principals.
-    cards: StateRow,
+    /// The registered Cards' exact references.
+    identity: ExecutionIdentity,
     /// The registered Verifier's spec.
     spec: Arc<VerifierSpec>,
     /// Runs every Agent step.
@@ -430,7 +434,7 @@ impl MemoryWorker {
     ) -> Arc<Self> {
         Arc::new(Self {
             recording: recording.clone(),
-            cards: cards.row.clone(),
+            identity: cards.identity.clone(),
             spec: Arc::clone(&cards.spec),
             agents: Arc::clone(agents),
             approved,
@@ -503,24 +507,15 @@ impl MemoryWorker {
     }
 
     /// What a claim taken now froze about `queued`.
-    fn facts(&self, queued: &Queued) -> ClaimFacts<'_> {
-        let (cards, claimed_at) = (&self.cards, Instant::now());
+    fn facts(queued: &Queued) -> ClaimFacts {
+        let claimed_at = Instant::now();
         let age = claimed_at - queued.admitted;
         let attempts = |count: u32| i32::try_from(count).unwrap_or(i32::MAX);
         ClaimFacts {
-            tenant: queued.tenant,
             execution_id: queued.execution_id,
-            verifier_uid: &cards.verifier_uid,
-            card_uid: &cards.card_uid,
-            owner_card_uid: None,
-            run_id: None,
-            group_id: None,
-            deployment_environment: None,
-            subject: cards.attribution.sub_principal_id,
             attempt: attempts(queued.attempts),
             max_attempts: attempts(ATTEMPTS),
             exhausted: queued.attempts > ATTEMPTS,
-            claimed_before: queued.leased,
             claimed_at,
             age,
             remaining: TIMEOUT.saturating_sub(age),
@@ -563,15 +558,14 @@ impl MemoryWorker {
             .lock()
             .expect("held leases")
             .insert(lease.token, lost.clone());
-        let cards = &self.cards;
         let claim = Claim {
-            facts: self.facts(&queued),
-            system: Some(cards.attribution.act_principal_id),
+            facts: Self::facts(&queued),
+            system: Some(PrincipalId::new(uuid::Uuid::now_v7())),
             target: ClaimTarget::Ready {
                 target: &self.spec,
                 spec: &self.spec,
-                verifier: &cards.identity.verifier,
-                subject: &cards.identity.subject,
+                verifier: &self.identity.verifier,
+                subject: &self.identity.subject,
             },
             lost,
             stop,
@@ -621,11 +615,11 @@ impl MemoryClaim<'_> {
 
 impl ClaimHost for MemoryClaim<'_> {
     type Target = Arc<VerifierSpec>;
-    type Recording = Progress;
+    type Recording = MemoryRecording;
     type Queue = MemoryQueue;
 
     /// The worker's storage, advanced under this claim's lease.
-    fn recording(&self) -> Progress {
+    fn progress(&self, _system: PrincipalId) -> SelectedProgress<MemoryRecording> {
         let recording = self.worker.recording.clone();
         SelectedProgress::new(recording, (), self.lease.clone(), self.key, self.selected)
     }
@@ -637,7 +631,7 @@ impl ClaimHost for MemoryClaim<'_> {
     ///
     /// # Panics
     /// Panics when the storage is poisoned.
-    async fn stored_state(&self, _system: PrincipalId) -> Result<MemoryFrames, StateError> {
+    async fn stored_frames(&self, _system: PrincipalId) -> Result<MemoryFrames, StateError> {
         let history = &self.worker.recording.history;
         let _answer = history.answering.acquire().await.expect("reads stay open");
         Ok(history.read())
@@ -654,7 +648,7 @@ impl ClaimHost for MemoryClaim<'_> {
         &self,
         spec: &Arc<VerifierSpec>,
         _system: PrincipalId,
-        state: &Arc<RunState<Progress>>,
+        state: &Arc<RunState<MemoryRecording>>,
         work: &HostWork,
         defer_unlanded_traces: bool,
     ) -> EngineOutcome {
@@ -719,13 +713,9 @@ impl ClaimHost for MemoryClaim<'_> {
 
     /// Complete by the selection's result identity, noting the selection the
     /// claim settles with. Nothing else records it.
-    fn result(
-        &self,
-        selected: &TerminalSelection,
-        _attribution: Attribution,
-    ) -> Option<(VerificationResultId, ())> {
+    fn completion(&self, selected: &TerminalSelection) -> VerificationResultId {
         self.worker.recording.results.note(selected.clone());
-        Some((selected.result_id, ()))
+        selected.result_id
     }
 }
 
@@ -932,7 +922,7 @@ fn submit_over(engine: &WorkerEngine, cards: &Cards, answer: Value) -> HistoryKe
         admission_at: DateTime::UNIX_EPOCH,
     };
     let input = Admission {
-        identity: cards.row.identity.clone(),
+        identity: cards.identity.clone(),
         inputs: serde_json::from_value(json!({
             "answer": { "kind": "json", "value": answer }
         }))
@@ -942,7 +932,7 @@ fn submit_over(engine: &WorkerEngine, cards: &Cards, answer: Value) -> HistoryKe
     };
     let reservation = engine.reserve_submission().expect("capacity");
     engine
-        .submit_history(reservation, key, &(), &cards.spec, &input, QUEUED)
+        .submit_history(|| Ok(reservation), key, &(), &cards.spec, &input, QUEUED)
         .expect("the input is staged");
     engine.recording.history.acknowledge();
     key

@@ -87,7 +87,7 @@ impl PeerCluster {
     /// pod and its failing probes.
     pub(crate) async fn start(targets: &[ServerTarget]) -> Result<Self, JourneyError> {
         let pods: Vec<_> = targets.iter().map(|target| (*target, None)).collect();
-        Self::launch(&pods, false, false).await
+        Self::launch(&pods, false).await
     }
 
     /// Starts one pod per `(target, slot units)` pair and waits for readiness.
@@ -102,7 +102,7 @@ impl PeerCluster {
     pub(crate) async fn start_with_slots(
         pods: &[(ServerTarget, Option<usize>)],
     ) -> Result<Self, JourneyError> {
-        Self::launch(pods, false, false).await
+        Self::launch(pods, false).await
     }
 
     /// Starts every pod but the last, which stays configured and unbooted.
@@ -115,30 +115,20 @@ impl PeerCluster {
     /// Returns the same errors as [`Self::start`].
     pub(crate) async fn start_with_joiner(targets: &[ServerTarget]) -> Result<Self, JourneyError> {
         let pods: Vec<_> = targets.iter().map(|target| (*target, None)).collect();
-        Self::launch(&pods, true, false).await
+        Self::launch(&pods, true).await
     }
 
-    /// Starts one pod per target on one store whose queue selects progress,
-    /// every pod answering the public verification sources from it.
-    ///
-    /// Creates the two Bifrost tables that store publishes for the shared
-    /// tenant, which no pod does itself.
+    /// Starts one pod per target, with the two tables published executions are
+    /// stored in, which no pod creates itself, for the shared tenant.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::start`], a pod serving any other
-    /// store, or a table the catalog cannot create.
-    pub(crate) async fn start_selecting_progress(
+    /// Returns the same errors as [`Self::start`], or a table the catalog
+    /// cannot create.
+    pub(crate) async fn start_with_executions(
         targets: &[ServerTarget],
     ) -> Result<Self, JourneyError> {
-        let pods: Vec<_> = targets.iter().map(|target| (*target, None)).collect();
-        let cluster = Self::launch(&pods, false, true).await?;
-        for index in 0..cluster.len() {
-            let state = cluster.server(index)?.state();
-            if !state.postgres.wyrd().selects_progress() {
-                return Err(format!("pod {index} does not serve the selecting store").into());
-            }
-        }
+        let cluster = Self::start(targets).await?;
         cluster.create_execution_tables(cluster.tenant()).await?;
         Ok(cluster)
     }
@@ -166,7 +156,6 @@ impl PeerCluster {
     async fn launch(
         pods: &[(ServerTarget, Option<usize>)],
         delay_last: bool,
-        selected_progress: bool,
     ) -> Result<Self, JourneyError> {
         let targets: Vec<ServerTarget> = pods.iter().map(|(target, _)| *target).collect();
         let mut spec = BifrostClusterSpec::for_targets(&targets);
@@ -174,9 +163,6 @@ impl PeerCluster {
             if let Some(oracle) = node.oracle.as_mut() {
                 oracle.oracle_query_slot_limit = *slots;
             }
-        }
-        if selected_progress {
-            spec = spec.with_selected_progress_for_test();
         }
         let cluster = if delay_last {
             WyrdTestCluster::start_spec_delayed_last(spec).await?
@@ -1188,8 +1174,8 @@ impl PeerCluster {
         self.provision_api_key(tenant, name).await
     }
 
-    /// As [`Self::provision_foreign_public_api_key`] on a cluster that
-    /// [selects progress](Self::start_selecting_progress), whose foreign tenant
+    /// As [`Self::provision_foreign_public_api_key`] on a cluster started
+    /// [with executions](Self::start_with_executions), whose foreign tenant
     /// can then publish executions of its own. Returns that tenant too.
     ///
     /// # Errors

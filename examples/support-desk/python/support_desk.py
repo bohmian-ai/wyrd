@@ -226,7 +226,8 @@ def explain(client: WyrdClient, run_id: str) -> dict[str, Any]:
         "FROM bifrost.datasets.tickets t "
         "JOIN bifrost.traces.spans s ON s.run_id = t.run_id "
         "JOIN bifrost.gateway.calls g ON g.run_id = t.run_id "
-        "JOIN bifrost.verification.results r ON r.run_id = t.run_id "
+        "JOIN bifrost.verification.executions r "
+        "ON r.run_id = t.run_id AND r.result_id IS NOT NULL "
         f"WHERE t.run_id = '{run_id}' AND s.name = 'support-desk.request' "
         "ORDER BY g.call_id LIMIT 1"
     )

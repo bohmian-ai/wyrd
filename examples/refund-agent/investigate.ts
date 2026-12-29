@@ -4,8 +4,8 @@ import { Bifrost, Cards, verify } from "wyrd-ai";
 import { z } from "zod";
 
 const FAILED = `
-SELECT execution_id FROM bifrost.verification.results
-WHERE verifier_card_uid = $1 AND verdict = 'failed'
+SELECT execution_id FROM bifrost.verification.executions
+WHERE verifier_card_uid = $1 AND result_id IS NOT NULL AND verdict = 'failed'
 ORDER BY ended_at DESC LIMIT 1
 `;
 const bifrost = await Bifrost.connect();

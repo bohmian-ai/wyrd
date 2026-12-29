@@ -28,7 +28,7 @@ use monty_pool::PoolError;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-use vala_verify::{ClaimRecording, Dispatcher, ExecutionScope, RunState};
+use vala_verify::{Dispatcher, ExecutionScope};
 use vala_verify_agent::{
     AgentCardResolver, AgentResources, AgentToolset, EvidenceMedia, PreparedSchemas, ToolSession,
 };
@@ -53,9 +53,9 @@ use super::sandbox::{CodeExecutor, Sandbox};
 use super::tools::HostedTools;
 use super::traces::CallerTraces;
 use super::workspace::Workspaces;
-use crate::control::service::ScribeRecording;
 use crate::domain_state::VerificationState;
 use crate::gateway_caller::ServerWyrdGatewayCaller;
+use crate::state::HostedRunState;
 use crate::telemetry::{Envelopes, ExecutionMode};
 use wyrd_runtime::resources::{ProcessResources, Workload};
 use wyrd_server_auth::Caller;
@@ -86,7 +86,7 @@ pub struct HostedBlocks {
 }
 
 /// The per-execution inputs an engine is bound to.
-pub struct Execution<'a, W: ClaimRecording = ScribeRecording> {
+pub struct Execution<'a> {
     /// The accepted authority every Card, evidence, query, tool, and model
     /// call is authorized and audited as.
     pub caller: &'a Caller,
@@ -111,7 +111,7 @@ pub struct Execution<'a, W: ClaimRecording = ScribeRecording> {
     pub envelopes: Envelopes,
     /// The execution state whose accepted publications workspaces mount;
     /// `None` for an engine bound to no execution.
-    pub execution: Option<Arc<RunState<W>>>,
+    pub execution: Option<Arc<HostedRunState>>,
     /// The accepted execution mode, which labels the execution's model
     /// calls.
     pub mode: ExecutionMode,
@@ -226,11 +226,7 @@ impl HostedBlocks {
     /// of its mode's model-call permits while it goes through the in-process
     /// gateway as that caller, attributed to `execution.subject`. Every
     /// block's run interval is recorded on `execution.clock`.
-    pub fn engine<W: ClaimRecording>(
-        &self,
-        state: &VerificationState,
-        execution: Execution<'_, W>,
-    ) -> VerificationGraph {
+    pub fn engine(&self, state: &VerificationState, execution: Execution<'_>) -> VerificationGraph {
         let caller = execution.caller;
         let evidence = TenantEvidence::new(
             state.clone(),
@@ -276,7 +272,7 @@ impl HostedBlocks {
 /// interleaved executions never exchange authority, evidence, publications,
 /// or Python budgets. It owns nothing that owns it: the [`Dispatcher`] holds
 /// it, and so does the Agent executor, as its toolset.
-struct ExecutionBinding<W: ClaimRecording> {
+struct ExecutionBinding {
     /// Server state every Card, evidence, query, tool, and model call uses.
     state: VerificationState,
     /// The accepted caller every one of them is authorized and audited as.
@@ -290,16 +286,16 @@ struct ExecutionBinding<W: ClaimRecording> {
     routes: BTreeMap<TaskId, ExecutionRoute>,
     /// The execution state `publish` accepts into; `None` for an engine
     /// bound to no execution.
-    execution: Option<Arc<RunState<W>>>,
+    execution: Option<Arc<HostedRunState>>,
     /// The accepted execution mode, which names its model-call permits.
     mode: ExecutionMode,
     /// The execution's envelope record, on which tools and model calls are
     /// timed.
     envelopes: Envelopes,
     /// The execution's pinned evidence.
-    evidence: Arc<TenantEvidence<W>>,
+    evidence: Arc<TenantEvidence>,
     /// Runs `code` blocks in the process sandbox over `evidence`.
-    code: CodeExecutor<W>,
+    code: CodeExecutor,
     /// The process workspaces.
     workspaces: Arc<Workspaces>,
     /// The process Python sandbox pool.
@@ -312,7 +308,7 @@ struct ExecutionBinding<W: ClaimRecording> {
     schemas: Arc<PreparedSchemas>,
     /// The execution's built-in tools, built when an Agent first opens a
     /// tool session; they keep each action's Python budget across attempts.
-    tools: OnceLock<HostedTools<W>>,
+    tools: OnceLock<HostedTools>,
     /// The execution's trace reader, built on its first trace read.
     traces: OnceLock<CallerTraces>,
     /// The accepted PR source a `pull_request` extractor reads.
@@ -378,9 +374,9 @@ pub async fn as_admitted_operation<F: Future>(
     Ok(operation.scope(run).await)
 }
 
-impl<W: ClaimRecording> ExecutionBinding<W> {
+impl ExecutionBinding {
     /// The execution's built-in tools, built on first use.
-    fn tools(&self) -> &HostedTools<W> {
+    fn tools(&self) -> &HostedTools {
         self.tools.get_or_init(|| {
             let tools = HostedTools::new(
                 self.state.clone(),
@@ -400,7 +396,7 @@ impl<W: ClaimRecording> ExecutionBinding<W> {
 }
 
 #[async_trait]
-impl<W: ClaimRecording> AgentToolset for ExecutionBinding<W> {
+impl AgentToolset for ExecutionBinding {
     /// Open the tool session through the execution's built-in tools; see
     /// [`HostedTools`].
     ///
@@ -422,7 +418,7 @@ impl<W: ClaimRecording> AgentToolset for ExecutionBinding<W> {
 }
 
 #[async_trait]
-impl<W: ClaimRecording> TraceSource for ExecutionBinding<W> {
+impl TraceSource for ExecutionBinding {
     /// Read `trace_id` as the execution's caller; see [`CallerTraces`].
     ///
     /// # Errors
@@ -466,7 +462,7 @@ const fn extract_bound(limits: &HostedLimits) -> EffectBound {
     EffectBound::returning(limits.extract_text_max_bytes as u64)
 }
 
-impl<W: ClaimRecording> ExecutionScope for ExecutionBinding<W> {
+impl ExecutionScope for ExecutionBinding {
     type PullRequest = PullRequestSource;
 
     /// The execution's [`TenantEvidence`].
@@ -526,7 +522,10 @@ impl<W: ClaimRecording> ExecutionScope for ExecutionBinding<W> {
                 tenant,
                 self.execution.as_ref().map(|run| run.execution_id()),
             )),
-            session: self.execution.as_ref().map(RunState::agent_session),
+            session: self
+                .execution
+                .as_ref()
+                .map(vala_verify::RunState::agent_session),
         }
     }
 
@@ -950,7 +949,7 @@ mod pg_tests {
             let (outcome, allocated) = CountingAllocator::measure(|| {
                 let engine = blocks.engine(
                     &state,
-                    Execution::<ScribeRecording> {
+                    Execution {
                         caller: &caller,
                         verifier: &uid,
                         routes: &routes,

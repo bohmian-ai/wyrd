@@ -142,7 +142,7 @@ async function assertCalledAsSystem(executionId: string, principal: string, run:
   const joined = await (await Bifrost.connect()).sql(
     `SELECT r.sub_principal_id AS result_subject, r.act_principal_id AS result_actor, r.run_id AS result_run,
             c.sub_principal_id AS call_subject, c.act_principal_id AS call_actor, c.run_id AS call_run
-       FROM bifrost.verification.results r
+       FROM bifrost.verification.executions r
        JOIN bifrost.gateway.calls c ON c.subject_card_uid = r.subject_card_uid
       WHERE r.execution_id = $1`,
     [executionId],
@@ -468,7 +468,7 @@ test("retired verification contracts are refused", async ({ server, assistant })
     expect(retired).not.toContain("accepted");
     expect(retired).toEqual(await refusals("bifrost.absent", name));
   }
-  await bifrost.sql("SELECT COUNT(*) AS n FROM bifrost.verification.results");
+  await bifrost.sql("SELECT COUNT(*) AS n FROM bifrost.verification.executions");
 });
 
 test("exact verifier grant verifies only that verifier", async ({ server, assistant }) => {
@@ -679,11 +679,19 @@ test("grouped refund changes verdict", async ({ server }) => {
     [5, "failed", ["latest-not-overdue"], 0],
     [6, "passed", ["latest-not-overdue"], 1],
   ]);
-  const history = await (await Bifrost.connect()).sql(
-    "SELECT execution_id, result_id, verdict FROM bifrost.verification.results WHERE binding_id = $1 ORDER BY ended_at",
-    [bindingId],
-    z.object({ execution_id: z.string(), result_id: z.string(), verdict: z.string() }),
-  );
+  const bifrost = await Bifrost.connect();
+  const published = async () => {
+    server.flushBifrost();
+    return bifrost.sql(
+      "SELECT execution_id, result_id, verdict FROM bifrost.verification.executions WHERE binding_id = $1 AND result_id IS NOT NULL ORDER BY ended_at",
+      [bindingId],
+      z.object({ execution_id: z.string(), result_id: z.string(), verdict: z.string() }),
+    );
+  };
+  await expect
+    .poll(async () => (await published()).map((row) => row.result_id), { timeout: WAIT_MS })
+    .toEqual(expect.arrayContaining([promised, corrected, unchanged, recovered].map((each) => each.result_id)));
+  const history = await published();
   expect(
     history.map((row) => [row.execution_id, row.verdict]),
     "every execution stays retained",
@@ -963,7 +971,7 @@ const Retained = z.object({ execution_id: z.string() });
 async function groupExecutions(server: { flushBifrost(): void }, bindingId: string): Promise<string[]> {
   server.flushBifrost();
   const rows = await (await Bifrost.connect()).sql(
-    "SELECT execution_id FROM bifrost.verification.results WHERE binding_id = $1 ORDER BY ended_at",
+    "SELECT execution_id FROM bifrost.verification.executions WHERE binding_id = $1 AND result_id IS NOT NULL ORDER BY ended_at",
     [bindingId],
     Retained,
   );
@@ -1037,7 +1045,7 @@ test("grouped conversations coexist with drift", async ({ server, state: drift }
     "conv-b": [2, { kind: "json", value: [turn("b1"), turn("")] }, "failed"],
   });
   const ungrouped = await (await Bifrost.connect()).sql(
-    "SELECT execution_id FROM bifrost.verification.results WHERE execution_id = $1 AND group_id IS NULL",
+    "SELECT execution_id FROM bifrost.verification.executions WHERE execution_id = $1 AND group_id IS NULL",
     [solo.execution_id],
     Retained,
   );
@@ -1188,7 +1196,7 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
 
   server.flushBifrost();
   const rows = await (await Bifrost.connect()).sql(
-    "SELECT count(*) AS n FROM bifrost.verification.execution_inputs",
+    "SELECT count(*) AS n FROM bifrost.verification.executions",
     [],
     z.object({ n: z.coerce.number() }),
   );

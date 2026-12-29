@@ -326,7 +326,7 @@ mod pg_tests {
                 "unknown field in a join",
                 serde_json::json!({"sql": format!(
                     "SELECT t.valeu, t.valeu AS again FROM {table} t JOIN {table} u ON t.id = u.id \
-                     JOIN bifrost.verification.results v ON v.result_id = u.value"
+                     JOIN bifrost.verification.executions v ON v.result_id = u.value"
                 )}),
                 "WYRD_VALA_400_QUERY_INVALID_SQL",
             ),

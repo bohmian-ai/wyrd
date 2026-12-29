@@ -11,6 +11,7 @@
 
 use std::time::Duration;
 
+use vala_sql::queries::olap_catalog::ExecutionGrant;
 use wyrd_client::Bifrost;
 use wyrd_client::bifrost::BifrostClientError;
 use wyrd_runtime::Permission;
@@ -21,6 +22,7 @@ use wyrd_spec::vala::query_profile::{
     QueryExecutionProfile, QueryProfileCompleteness, QueryProfileGap, QueryProfileHistoryEntry,
 };
 use wyrd_testing::WyrdTestServer;
+use wyrd_testing::verification::execution_read;
 
 use crate::analytical_activation::sdk_code;
 use crate::peer_cluster::PeerCluster;
@@ -386,7 +388,7 @@ async fn prove_incomplete_sources_not_retained() -> Result<(), JourneyError> {
 
     let server = WyrdTestServer::builder().start_bound().await?;
     let tenant = server.data_tenant_id();
-    for (namespace, name) in [("verification", "results"), ("logs", "records")] {
+    for (namespace, name) in [("verification", "executions"), ("logs", "records")] {
         server
             .ensure_builtin_table_for_test(tenant, namespace, name)
             .await?;
@@ -412,6 +414,7 @@ async fn prove_incomplete_sources_not_retained() -> Result<(), JourneyError> {
             }),
         ),
     };
+    sources.push(execution_read(tenant, ExecutionGrant::Summary));
     server.seed_role("profile_many_sources", &sources).await?;
     server.seed_role("profile_admission", &[admission]).await?;
     let creator = server
@@ -431,7 +434,7 @@ async fn prove_incomplete_sources_not_retained() -> Result<(), JourneyError> {
 
     let overflowing = creator_bifrost
         .sql_profiled(
-            "SELECT COUNT(*) AS results FROM bifrost.verification.results",
+            "SELECT COUNT(*) AS results FROM bifrost.verification.executions",
             &[],
         )
         .await?;

@@ -81,7 +81,7 @@ async fn queued_acceptance_survives_response_loss() {
     let held = assistant
         .deployment
         .server()
-        .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
+        .stall_next_bifrost_write_into("bifrost.verification.execution_history")
         .expect("the server runs Scribe");
     let unacknowledged =
         enqueue_response(&service, &assistant.deployment, "durable-0002", &body("no")).await;

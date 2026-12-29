@@ -24,7 +24,7 @@ use bifrost_oracle::scan_sizing::ScanScope;
 use bifrost_oracle::schema::fingerprint::SchemaFingerprint as ReduxSchemaFingerprint;
 use bifrost_oracle::scribe::{replay::replay_wal_directory, tail_rpc::TonicTailReadTransport};
 use bifrost_oracle::stream_identity::StreamIdentity;
-use bifrost_oracle::tables::{DomainTable, verification::ResultsTable};
+use bifrost_oracle::tables::{DomainTable, verification::ExecutionsTable};
 use bytes::Bytes;
 use chrono::Utc;
 use tokio_util::sync::CancellationToken;
@@ -1118,10 +1118,10 @@ async fn scribe_tail_listing_trusts_the_peer_and_scopes_to_the_table() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// Encodes one complete `bifrost.verification.results` row with `subject_card_uid`.
+/// Encodes one well-formed `bifrost.verification.executions` row with `subject_card_uid`.
 ///
 /// Carries every authored column of the built-in result table, taken from
-/// [`ResultsTable::arrow_fields`] so the row tracks the canonical declaration:
+/// [`ExecutionsTable::arrow_fields`] so the row tracks the canonical declaration:
 /// a completed passing result, every optional column
 /// null, and `subject_card_uid` in the correlation column.
 ///
@@ -1129,7 +1129,7 @@ async fn scribe_tail_listing_trusts_the_peer_and_scopes_to_the_table() {
 ///
 /// Panics when the fixed Arrow batch or IPC stream cannot be constructed.
 fn verification_result_ipc(subject_card_uid: &str) -> Vec<u8> {
-    let mut fields = ResultsTable::arrow_fields();
+    let mut fields = ExecutionsTable::arrow_fields();
     fields.push(Field::new("subject_card_uid", DataType::Utf8, true));
     let now = Utc::now().timestamp_micros();
     let columns: Vec<ArrayRef> = fields
@@ -1138,10 +1138,15 @@ fn verification_result_ipc(subject_card_uid: &str) -> Vec<u8> {
             ("result_id" | "execution_id" | "verifier_card_uid", _) => {
                 Arc::new(StringArray::from(vec![uuid::Uuid::now_v7().to_string()])) as ArrayRef
             }
-            ("execution_status", _) => Arc::new(StringArray::from(vec!["completed"])),
+            ("lifecycle_version", _) => Arc::new(Int64Array::from(vec![1])),
+            ("origin", _) => Arc::new(StringArray::from(vec!["public"])),
+            ("status", _) => Arc::new(StringArray::from(vec!["completed"])),
             ("verdict", _) => Arc::new(StringArray::from(vec!["passed"])),
             ("verifier_version", _) => Arc::new(StringArray::from(vec!["1.0.0"])),
-            ("started_at" | "ended_at", data_type) => Arc::new(
+            (
+                "admission_at" | "effective_at" | "recorded_at" | "started_at" | "ended_at",
+                data_type,
+            ) => Arc::new(
                 TimestampMicrosecondArray::from(vec![now]).with_data_type(data_type.clone()),
             ),
             ("subject_card_uid", _) => Arc::new(StringArray::from(vec![subject_card_uid])),
@@ -1242,7 +1247,7 @@ impl ResultTableHarness {
         .expect("system principal provisions");
         conn.commit().await.expect("provisioning commits");
         server
-            .ensure_builtin_table_for_test(tenant, "verification", "results")
+            .ensure_builtin_table_for_test(tenant, "verification", "executions")
             .await
             .expect("result table provisions");
         let assertion_pool = server
@@ -1315,7 +1320,7 @@ impl ResultTableHarness {
     /// # Panics
     ///
     /// Panics when the retained decisions differ from `expected` or the
-    /// acknowledged WAL replays any `results` or `execution_outputs` record.
+    /// acknowledged WAL replays any `executions` or `execution_history` record.
     async fn assert_only_denials_and_no_durable_result(
         &self,
         expected: Vec<(String, String, String)>,
@@ -1330,7 +1335,7 @@ impl ResultTableHarness {
         let durable_results = replayed
             .values()
             .filter(|stream| {
-                ["results", "execution_outputs"].contains(&stream.seal_key.table.name.as_str())
+                ["executions", "execution_history"].contains(&stream.seal_key.table.name.as_str())
             })
             .map(|stream| stream.data_records.len())
             .sum::<usize>();
@@ -1401,8 +1406,8 @@ async fn public_result_writes_are_refused_over_grpc() {
     ];
     let mut expected = Vec::new();
     for table in [
-        "bifrost.verification.results",
-        "bifrost.verification.execution_outputs",
+        "bifrost.verification.executions",
+        "bifrost.verification.execution_history",
     ] {
         for (kind, jwt) in &writers {
             let refused = insert_as(
@@ -1538,7 +1543,7 @@ async fn system_read_authority_reads_only_the_named_table() {
     query("SELECT COUNT(*) AS n FROM bifrost.drift.observations")
         .await
         .expect("the authority reads its observation table");
-    let denied = query("SELECT COUNT(*) AS n FROM bifrost.verification.results")
+    let denied = query("SELECT COUNT(*) AS n FROM bifrost.verification.executions")
         .await
         .expect_err("the authority is refused another table");
     assert_eq!(
@@ -1633,7 +1638,7 @@ async fn forged_tenant_result_writes_are_refused() {
         let refused = insert_as(
             harness.bind,
             &jwt,
-            "bifrost.verification.results",
+            "bifrost.verification.executions",
             verification_result_ipc(&Uuid::now_v7().to_string()),
         )
         .await

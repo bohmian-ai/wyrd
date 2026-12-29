@@ -344,13 +344,8 @@ async fn unreadable_history_is_named_and_costs_nothing() {
     site.store(&newer).await;
     site.repoint(execution, newer[0].header.pointer).await;
     let incompatible = "execution_state_incompatible";
-    site.refused(
-        &logs,
-        execution,
-        incompatible,
-        "execution state format 2 is not a format",
-    )
-    .await;
+    site.refused(&logs, execution, incompatible, "is in history format 2")
+        .await;
 
     let last = successor(&genuine.chain());
     let mut corrupt: Vec<_> = genuine

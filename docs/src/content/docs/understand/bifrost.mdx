@@ -10,7 +10,8 @@ Bifrost is the analytical warehouse inside every Wyrd server. Observations, verd
 
 ```sql
 SELECT verdict, count(*) AS executions
-FROM bifrost.verification.results
+FROM bifrost.verification.executions
+WHERE result_id IS NOT NULL
 GROUP BY verdict
 ```
 
@@ -38,6 +39,29 @@ Every pod runs the same `wyrd-server` binary, and `WYRD_TARGET` picks which part
 ## Two ways in
 
 Inside a running service, `run.observe.*` writes rows tied to the run and the exact Card version. For batch jobs, backfills, and notebooks, the `Bifrost` client registers tables, writes rows, and queries them. SQL is read-only.
+
+## Execution records
+
+Two tables hold what SQL can read about Verifier executions:
+
+| Table | One row per | Holds |
+| --- | --- | --- |
+| `bifrost.verification.executions` | Execution, in its latest published status | Status, Verifier, subject, run, group and window, and a judged one's `result_id`, `verdict` and times |
+| `bifrost.verification.execution_history` | Record of an execution, named by `kind` | `input`: what it was given. `progress`: what an ended queued execution recorded. `output`: each requirement's outcome, the steps and the evidence |
+
+A running, cancelled or errored execution has a row in `executions` and no result, so a query over judgments filters `result_id IS NOT NULL` before it counts, orders, limits or joins:
+
+```sql
+SELECT r.verdict, h.output
+FROM bifrost.verification.executions r
+JOIN bifrost.verification.execution_history h ON h.result_id = r.result_id
+WHERE r.result_id IS NOT NULL AND r.verdict = 'failed'
+ORDER BY r.ended_at DESC LIMIT 20
+```
+
+A published row can trail the live execution, and a result can appear before its details.
+
+The same filter belongs in a saved query. A saved query, chart or dashboard runs with the access of whoever opens it, so two readers can see different rows. [Permissions](/operate/grant-and-inspect-permissions/#grant-sql-access-to-execution-records) shows how to grant one kind of record alone.
 
 ## Written versus queryable
 

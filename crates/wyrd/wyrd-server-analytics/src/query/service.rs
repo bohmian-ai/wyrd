@@ -789,6 +789,8 @@ pub async fn validate_predicate(
         .describe_table(&table, caller.data_tenant_id)
         .await
         .map_err(|error| WyrdError::from(error.into_public()))?;
+    let description =
+        bifrost_oracle::oracle::verification::describe_published(&table, description)?;
     let payload = table.fqn() == format!("bifrost.{}.{}", CallsTable::NAMESPACE, CallsTable::NAME)
         && !granted(&Permission::gateway_payload_read());
     let expression = crate::query::floor::normalize_predicate(&request.expression, |name| {

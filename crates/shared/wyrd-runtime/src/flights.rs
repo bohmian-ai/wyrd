@@ -9,9 +9,19 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 /// One keyed in-flight load, whose result every participant shares.
-type Load<T> = Arc<tokio::sync::OnceCell<T>>;
+type Load<T> = Arc<InFlight<T>>;
+
+/// What the participants of one load share.
+struct InFlight<T> {
+    /// When the load's first participant opened it, before any participant
+    /// ran it, so its result is never older than this.
+    started: Instant,
+    /// The load's result, once a participant finished it.
+    result: tokio::sync::OnceCell<T>,
+}
 
 /// Keyed in-flight loads: concurrent misses of one key share one load and
 /// its result.
@@ -51,8 +61,23 @@ impl<K: Eq + Hash + Clone, T: Clone> Flights<K, T> {
     /// a participant that joins a load in flight drops its own unpolled.
     /// Dropping the returned future leaves the load to its peers.
     pub async fn share(&self, key: K, load: impl Future<Output = T>) -> T {
-        let participant = Participant::join(&self.loads, key);
-        let loaded = participant.load().get_or_init(|| load).await.clone();
+        self.share_since(key, None, load).await
+    }
+
+    /// Like [`Self::share`], but never joins a load that began before
+    /// `not_before`.
+    ///
+    /// When the load in flight is older than that, this call opens a new one
+    /// without waiting for it. Later callers join the new load, and the older
+    /// one still answers the callers already waiting on it.
+    pub async fn share_since(
+        &self,
+        key: K,
+        not_before: Option<Instant>,
+        load: impl Future<Output = T>,
+    ) -> T {
+        let participant = Participant::join(&self.loads, key, not_before);
+        let loaded = participant.load().result.get_or_init(|| load).await.clone();
         participant.finish();
         loaded
     }
@@ -74,11 +99,22 @@ struct Participant<'a, K: Eq + Hash, T> {
 }
 
 impl<'a, K: Eq + Hash + Clone, T> Participant<'a, K, T> {
-    /// Joins `key`'s in-flight load in `loads`, starting a new one when
-    /// none is in flight.
-    fn join(loads: &'a Mutex<HashMap<K, Load<T>>>, key: K) -> Self {
+    /// Joins `key`'s in-flight load in `loads`, replacing it with a new one
+    /// when none is in flight or it began before `not_before`.
+    fn join(loads: &'a Mutex<HashMap<K, Load<T>>>, key: K, not_before: Option<Instant>) -> Self {
         let mut map = loads.lock().unwrap_or_else(PoisonError::into_inner);
-        let load = Arc::clone(map.entry(key.clone()).or_default());
+        let joinable = map
+            .get(&key)
+            .filter(|load| not_before.is_none_or(|bound| load.started >= bound))
+            .map(Arc::clone);
+        let load = joinable.unwrap_or_else(|| {
+            let opened = Arc::new(InFlight {
+                started: Instant::now(),
+                result: tokio::sync::OnceCell::new(),
+            });
+            map.insert(key.clone(), Arc::clone(&opened));
+            opened
+        });
         Self {
             loads,
             key,
@@ -133,8 +169,10 @@ impl<K: Eq + Hash, T> Drop for Participant<'_, K, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
 
     use tokio::sync::Notify;
 
@@ -142,7 +180,15 @@ mod tests {
 
     type Shared = Arc<Flights<u8, Result<u32, &'static str>>>;
 
+    /// Polls `call` once and reports whether it is still waiting.
+    async fn waits(call: &mut (impl Future + Unpin)) -> bool {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *call).poll(cx).is_pending())).await
+    }
+
     /// How many calls hold `key`'s load in flight.
+    ///
+    /// # Panics
+    /// Panics only if a thread panicked while holding the loads lock.
     fn participants(flights: &Shared, key: u8) -> usize {
         flights
             .loads
@@ -174,6 +220,9 @@ mod tests {
     }
 
     /// Waits until `count` calls participate in key 1.
+    ///
+    /// # Panics
+    /// Panics only if a thread panicked while holding the loads lock.
     async fn joined(flights: &Shared, count: usize) {
         while participants(flights, 1) != count {
             tokio::task::yield_now().await;
@@ -182,6 +231,10 @@ mod tests {
 
     /// Concurrent calls of one key run one load and share its result, and
     /// the next call after it ended loads again.
+    ///
+    /// # Panics
+    /// Panics when the calls run more than one load, get another result, or
+    /// leave the ended load behind.
     #[tokio::test]
     async fn concurrent_misses_share_one_load() {
         let (flights, loads, release) =
@@ -198,8 +251,54 @@ mod tests {
         assert_eq!(participants(&flights, 1), 0, "the ended load is removed");
     }
 
+    /// A call bounded after the load in flight began opens its own at once,
+    /// later calls join that one, and the older load ending neither disturbs
+    /// it nor leaves an entry behind.
+    ///
+    /// # Panics
+    /// Panics when a call shares a load older than its bound, misses the
+    /// replacement, or leaves an entry behind.
+    #[tokio::test]
+    async fn a_stricter_bound_replaces_the_older_load() {
+        let flights = Flights::<u8, u32>::default();
+        let pending = |value, gate: Arc<Notify>| async move {
+            gate.notified().await;
+            value
+        };
+        let (old_gate, new_gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let mut old = Box::pin(flights.share(1, pending(1, Arc::clone(&old_gate))));
+        assert!(waits(&mut old).await);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        let bound = Some(std::time::Instant::now());
+        let mut strict = Box::pin(flights.share_since(1, bound, pending(2, Arc::clone(&new_gate))));
+        assert!(waits(&mut strict).await);
+        let mut peer = Box::pin(flights.share_since(1, bound, async { 3 }));
+        assert!(
+            waits(&mut peer).await,
+            "an equally strict call joins the replacement"
+        );
+
+        old_gate.notify_one();
+        assert_eq!(old.await, 1, "the older load answers its own caller");
+        let mut late = Box::pin(flights.share(1, async { 4 }));
+        assert!(
+            waits(&mut late).await,
+            "the older load ending keeps the replacement joinable"
+        );
+        new_gate.notify_one();
+        assert_eq!((strict.await, peer.await, late.await), (2, 2, 2));
+        assert!(
+            flights.loads.lock().expect("loads").is_empty(),
+            "no replaced entry is left"
+        );
+    }
+
     /// A failure reaches every waiting call and is not kept: the next call
     /// loads again and can succeed.
+    ///
+    /// # Panics
+    /// Panics when a waiting call misses the failure or a later call gets it.
     #[tokio::test]
     async fn failures_are_shared_then_retried() {
         let (flights, loads, release) =
@@ -221,6 +320,9 @@ mod tests {
 
     /// A cancelled initializer passes the load to a live peer, and the last
     /// cancelled participant leaves no entry behind.
+    ///
+    /// # Panics
+    /// Panics when the live peer is stranded or an abandoned entry is left.
     #[tokio::test]
     async fn cancellation_passes_the_load_or_retires_it() {
         let (flights, loads, release) =

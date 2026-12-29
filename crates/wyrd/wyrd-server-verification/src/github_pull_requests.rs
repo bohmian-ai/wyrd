@@ -29,10 +29,10 @@
 //!    activation committed, the generation's rows of
 //!    `bifrost.github.pull_request_reviews`, one per execution, are staged
 //!    as first-wins frames that nothing waits for: PR history never holds
-//!    back admission, input records or activation. On a queue that selects
-//!    progress the input is the execution's history, activation selects it as
-//!    revision zero, and a reserved execution whose Verifier could never
-//!    record its run is settled as errored instead.
+//!    back admission, input records or activation. The input record is
+//!    revision zero of the execution's history, which activation selects, and
+//!    a reserved execution whose Verifier could never record its run is
+//!    settled as errored instead.
 //!
 //! GitHub never redelivers a failed delivery itself.
 //! [`GithubConnections::recover_deliveries`] scans the App's own delivery
@@ -55,27 +55,25 @@ use wyrd_spec::github_connection::{
 };
 use wyrd_spec::ids::{CardName, CardUid, ExecutionId, IdempotencyKey, RepositoryId};
 use wyrd_spec::verification::VerificationError;
-use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_spec::verification::execution::{PullRequestActivation, PullRequestRef};
 use wyrd_spec::verification::state::ExecutionIdentity;
 use wyrd_sql::queries::cards::{card_scopes, repository_family_name, selected_repository};
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Admitted, PullRequestAdmission, PullRequestCause, PullRequestEnd,
-    PullRequestExecution, PullRequestGeneration, PullRequestKey, PullRequestPins,
-    PullRequestTarget, SubmissionOutcome, VerifierExecutionQueue,
+    Admission, PullRequestAdmission, PullRequestCause, PullRequestEnd, PullRequestExecution,
+    PullRequestGeneration, PullRequestKey, PullRequestPins, PullRequestTarget, SubmissionOutcome,
+    VerifierExecutionQueue,
 };
 
 use crate::authority::{AuthorityRefusal, BackgroundAuthority};
 use crate::domain_state::VerificationState;
 use crate::history::FrameOwner;
-use crate::results::{InputRecord, ResultPayloadBuilder, ResultRun};
 use crate::submissions::{AdmissionReply, Queued};
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
 use wyrd_server_foundation::registry_db_error;
 use wyrd_server_github::app::{GithubApp, PullRequestBody, unavailable};
 use wyrd_server_github::connections::{GithubConnections, InstallationAccess};
-use wyrd_server_outbox::{ScribeTable, ScribeWrite, stage_cancelled};
+use wyrd_server_outbox::{ScribeTable, ScribeWrite};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::github_installations::GithubSlotBinding;
 
@@ -492,18 +490,11 @@ impl<'a> GithubPullRequests<'a> {
                     .deactivate_pull_request(&mut conn, key, observed_at, end)
                     .await
                     .map_err(registry_db_error)?;
-                let occurred_at = chrono::Utc::now();
                 conn.commit().await.map_err(registry_db_error)?;
                 tracing::info!(
                     ?end,
                     cancelled = cancelled.len(),
                     "pull request deactivated"
-                );
-                stage_cancelled(
-                    self.state.bifrost.scribe_outbox(),
-                    tenant,
-                    cancelled,
-                    occurred_at,
                 );
                 return Ok(None);
             }
@@ -540,7 +531,6 @@ impl<'a> GithubPullRequests<'a> {
             title,
             full_name,
         };
-        let mut fenced = Vec::new();
         let replay = requester.is_none()
             && history.current.as_ref().is_some_and(|generation| {
                 !generation.deactivated && generation.reviews(&pins.source)
@@ -562,49 +552,31 @@ impl<'a> GithubPullRequests<'a> {
                         )
                         .await
                         .map_err(registry_db_error)?;
-                    let occurred_at = chrono::Utc::now();
                     conn.commit().await.map_err(registry_db_error)?;
                     tracing::info!(
                         superseded = superseded.len(),
                         "no selected Repository binds this repository's pull requests"
                     );
-                    stage_cancelled(
-                        self.state.bifrost.scribe_outbox(),
-                        tenant,
-                        superseded,
-                        occurred_at,
-                    );
                     return Ok(None);
                 }
             };
-            let Admitted {
-                outcome: (reserved, superseded),
-                cancelled,
-            } = queue
+            let (reserved, superseded) = queue
                 .reserve_pull_request(&mut conn, &pins, observed_at, &targets)
                 .await
-                .map_err(registry_db_error)?;
+                .map_err(registry_db_error)?
+                .outcome;
             tracing::info!(
                 reserved = reserved.len(),
                 superseded = superseded.len(),
                 "pull request generation admitted"
             );
-            fenced = superseded;
-            fenced.extend(cancelled);
         }
         let generation = queue
             .lock_pull_request(&mut conn, key)
             .await
             .map_err(registry_db_error)?
             .current;
-        let occurred_at = chrono::Utc::now();
         conn.commit().await.map_err(registry_db_error)?;
-        stage_cancelled(
-            self.state.bifrost.scribe_outbox(),
-            tenant,
-            fenced,
-            occurred_at,
-        );
         match generation {
             Some(generation) => {
                 let executions = self.hand_off(tenant, &generation).await?;
@@ -759,29 +731,22 @@ impl<'a> GithubPullRequests<'a> {
         ))
     }
 
-    /// Stage the input record of every still-reserved, refused or cancelled
-    /// execution of `generation`, wait until the queue writer activated or
-    /// durably retained each, then stage the generation's review rows.
+    /// Stage the input of every still-reserved execution of `generation`,
+    /// wait until the queue writer activated or refused each, then stage the
+    /// generation's review rows.
     ///
     /// The outbox hands a queued execution to its queue only once the whole
-    /// write holding its input record completes, so the review rows are
+    /// write holding its input completes, so the review rows are
     /// staged after every activation and never awaited: PR history can delay
     /// or fail nothing the handoff waits for. A handoff that stops earlier
     /// records no rows until a replay completes it; a replay offers
     /// identical rows under the same batch identities, even when no input
     /// remains to stage, and Scribe keeps each once.
     ///
-    /// A cancelled member may have been superseded before its handoff was
-    /// retained, so a replay of its generation, such as a retried review
-    /// request key, retains it then; its activation is a no-op. An active
-    /// member was activated only after its record was retained, so it is
-    /// not staged again.
-    ///
-    /// Each record is built from the generation's stored pins and
-    /// observation time only, so a replay stages byte-identical rows under
-    /// the same batch identities and Scribe keeps each once. A refused
-    /// member also stages its `errored` status at the observation time; its
-    /// activation is a no-op, so it never becomes runnable.
+    /// Each input is built from the generation's stored pins and
+    /// observation time only, so a replay stages byte-identical frames under
+    /// the same batch identities and Scribe keeps each once. A refused or
+    /// cancelled member can never run and has none.
     ///
     /// # Errors
     /// Returns [`WyrdError::ServiceUnavailable`] when this process queues no
@@ -792,19 +757,16 @@ impl<'a> GithubPullRequests<'a> {
         tenant: DataTenantId,
         generation: &PullRequestGeneration,
     ) -> Result<Vec<ExecutionId>, WyrdError> {
-        let unretained = || {
-            generation.executions.iter().filter(|execution| {
-                execution.reserved
-                    || execution.refused
-                    || execution.status == VerificationExecutionStatus::Cancelled
-            })
-        };
         let executions: Vec<ExecutionId> = generation
             .executions
             .iter()
             .map(|execution| execution.execution_id)
             .collect();
-        if unretained().next().is_none() {
+        if !generation
+            .executions
+            .iter()
+            .any(|execution| execution.reserved)
+        {
             self.record_review(tenant, generation);
             return Ok(executions);
         }
@@ -816,79 +778,12 @@ impl<'a> GithubPullRequests<'a> {
         if !scribe.sink().reaches_scribe() {
             return Err(unavailable());
         }
-        let replies = if self.state.postgres.wyrd().selects_progress() {
-            self.stage_histories(tenant, generation).await?
-        } else {
-            self.stage_records(tenant, generation, unretained())?
-        };
-        for execution in unretained().filter(|execution| execution.refused) {
-            self.stage_status(tenant, generation, execution, execution.status);
-        }
+        let replies = self.stage_histories(tenant, generation).await?;
         for admitted in replies {
             admitted.await.map_err(|_lost| unavailable())?;
         }
         self.record_review(tenant, generation);
         Ok(executions)
-    }
-
-    /// Stage the input record of each of `members` and return where its
-    /// admission is answered.
-    ///
-    /// # Errors
-    /// Returns the staging refusal, with nothing staged, or an internal error
-    /// for an unencodable record.
-    fn stage_records<'g>(
-        &self,
-        tenant: DataTenantId,
-        generation: &PullRequestGeneration,
-        members: impl Iterator<Item = &'g PullRequestExecution>,
-    ) -> Result<Vec<oneshot::Receiver<SubmissionOutcome>>, WyrdError> {
-        // Every member's capacity is held before any input is staged, so a
-        // full outbox refuses the generation whole.
-        let reserved = members
-            .map(|execution| Ok((execution, self.state.verification.reserve_submission()?)))
-            .collect::<Result<Vec<_>, WyrdError>>()?;
-        let mut replies = Vec::with_capacity(reserved.len());
-        for (execution, capacity) in reserved {
-            let row = ResultPayloadBuilder::new(
-                ResultRun {
-                    execution_id: execution.execution_id,
-                    run_id: None,
-                    // The inputs row records no Verifier version.
-                    verifier_version: "",
-                    card_uid: &execution.card_uid,
-                    subject: execution.subject.as_ref(),
-                    owner_card_uid: Some(&execution.owner_card_uid),
-                    group_id: None,
-                    deployment_environment: None,
-                    binding_id: Some(execution.binding_id),
-                    trigger: None,
-                    window: None,
-                },
-                &execution.verifier_card_uid,
-                generation.observed_at,
-                generation.observed_at,
-            )
-            .inputs(InputRecord::PullRequest(&generation.pins.source))
-            .map_err(|error| WyrdError::internal(error.to_string()))?;
-            let (reply, admitted) = AdmissionReply::channel();
-            self.state.verification.submit(
-                capacity,
-                tenant,
-                row,
-                Queued {
-                    admission: Admission::PullRequest(PullRequestAdmission {
-                        execution_id: execution.execution_id,
-                        attribution: execution.attribution,
-                        input: None,
-                    }),
-                    claim: None,
-                    reply: Some(reply),
-                },
-            );
-            replies.push(admitted);
-        }
-        Ok(replies)
     }
 
     /// Stage the first revision of every still-reserved member's history,
@@ -936,7 +831,8 @@ impl<'a> GithubPullRequests<'a> {
                 Err(refusal) => refused.push((execution, refusal.error())),
             }
         }
-        // As the ordinary handoff, all capacity is held before any staging.
+        // All capacity is held before any staging, so a full outbox refuses
+        // the generation whole.
         let runnable = runnable
             .into_iter()
             .map(|(execution, target)| Ok((execution, target, verification.reserve_submission()?)))
@@ -974,7 +870,14 @@ impl<'a> GithubPullRequests<'a> {
                 claim: None,
                 reply: Some(reply),
             };
-            match verification.submit_history(capacity, key, &owner, &target.spec, &input, queued) {
+            match verification.submit_history(
+                || Ok(capacity),
+                key,
+                &owner,
+                &target.spec,
+                &input,
+                queued,
+            ) {
                 Ok(()) => replies.push(admitted),
                 Err(error @ WyrdError::VerificationInputTooLarge { .. }) => refused.push((
                     execution,
@@ -986,19 +889,17 @@ impl<'a> GithubPullRequests<'a> {
                 Err(error) => return Err(error),
             }
         }
-        self.refuse_reserved(tenant, generation, &refused).await?;
+        self.refuse_reserved(tenant, &refused).await?;
         Ok(replies)
     }
 
-    /// Settle each of `refused`, still reserved, `errored` with its error and
-    /// stage the status of those this call settled.
+    /// Settle each of `refused`, still reserved, `errored` with its error.
     ///
     /// # Errors
     /// Returns a registry error when the settlement cannot be committed.
     async fn refuse_reserved(
         &self,
         tenant: DataTenantId,
-        generation: &PullRequestGeneration,
         refused: &[(&PullRequestExecution, VerificationError)],
     ) -> Result<(), WyrdError> {
         if refused.is_empty() {
@@ -1015,40 +916,11 @@ impl<'a> GithubPullRequests<'a> {
             .tenant_conn(tenant)
             .await
             .map_err(registry_db_error)?;
-        let settled = VerifierExecutionQueue::default()
+        VerifierExecutionQueue::default()
             .refuse_reserved_pull_requests(&mut conn, &errors)
             .await
             .map_err(registry_db_error)?;
-        conn.commit().await.map_err(registry_db_error)?;
-        for (execution, _) in refused {
-            if settled.contains(&execution.execution_id) {
-                let errored = VerificationExecutionStatus::Errored;
-                self.stage_status(tenant, generation, execution, errored);
-            }
-        }
-        Ok(())
-    }
-
-    /// Stage `execution`'s `status` at `generation`'s observation time.
-    fn stage_status(
-        &self,
-        tenant: DataTenantId,
-        generation: &PullRequestGeneration,
-        execution: &PullRequestExecution,
-        status: VerificationExecutionStatus,
-    ) {
-        self.state.bifrost.scribe_outbox().stage(
-            tenant,
-            ScribeWrite::status(
-                execution.execution_id,
-                &execution.verifier_card_uid,
-                &execution.card_uid,
-                status,
-                None,
-                execution.attribution,
-                generation.observed_at,
-            ),
-        );
+        conn.commit().await.map_err(registry_db_error)
     }
 
     /// Stage `generation`'s `bifrost.github.pull_request_reviews` rows, one

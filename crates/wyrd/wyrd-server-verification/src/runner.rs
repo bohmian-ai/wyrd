@@ -12,11 +12,11 @@
 //! is driven by [`Claim::run`], which owns recovery, the attempt limit,
 //! failure classification, parking, delivery and which one transition the
 //! claim ends in, while still holding its claim permit and its renewed
-//! lease. This runner supplies what it works with: [`HostedClaim`] reads,
-//! computes and builds a selected outcome into one result payload attributed
-//! to the execution's subject and SYSTEM, the process [`ScribeOutbox`]
-//! records it, and [`HostedLease`] commits the transition in one transaction
-//! fenced by the claim's lease token. While an execution is in
+//! lease. This runner supplies what it works with: [`HostedClaim`] resumes
+//! the history the execution's queue row selects and computes over the input
+//! it pins, the process [`ScribeOutbox`] records what it adds, and
+//! [`HostedLease`] commits the transition in one transaction fenced by the
+//! claim's lease token. While an execution is in
 //! flight its lease is renewed by [`LeaseRenewal`]. Claims, renewals, and
 //! settlements are engine mechanics, not authorization decisions, so none of
 //! them writes audit.
@@ -33,8 +33,6 @@ use std::time::Instant;
 
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
-use chrono::{DateTime, Utc};
-use serde_json::Value;
 use tokio::sync::Semaphore;
 #[cfg(any(test, feature = "test-support"))]
 use tokio::sync::watch::Sender;
@@ -42,25 +40,22 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use tracing::field::Empty;
 use vala_verify::{
-    Claim, ClaimFacts, ClaimHost, ClaimRecording, ClaimSettlement, ClaimTarget, EngineOutcome,
-    ReadFailure, Requeue, RunState, Settled, StateError, VerificationQueue as _,
+    Claim, ClaimFacts, ClaimSettlement, ClaimTarget, EngineOutcome, ReadFailure, Requeue, Settled,
+    VerificationQueue as _,
 };
 use vala_verify_eval::{Decisions, DriftChecks, EngineError, HostWork, VerificationGraph};
 use wyrd_runtime::AcceptedAuthority;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{Attribution, CardPermissionScope, PrincipalId};
+use wyrd_spec::auth::{CardPermissionScope, PrincipalId};
 use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::card::verifier::VerifierSpec;
-use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::{ApprovalId, CardUid, SlotName};
-use wyrd_spec::reference::CardRef;
+use wyrd_spec::ids::{ApprovalId, SlotName};
 use wyrd_spec::vala::ids::RunId;
+use wyrd_spec::verification::VerificationError;
 use wyrd_spec::verification::execution::InputDeclaration;
-use wyrd_spec::verification::state::{RecordedApproval, TerminalSelection};
-use wyrd_spec::verification::{DriftWindow, VerificationError};
+use wyrd_spec::verification::state::RecordedApproval;
 use wyrd_spec::verification::{TaskId, VerificationExecutionStatus, VerifierReadiness};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
-use wyrd_sql::queries::cards::get_card_for_reconciliation;
 use wyrd_sql::queries::verifier_executions::{
     ClaimedExecution, Completion, EnqueueRefusal, ExecutionInput, RetryOutcome, Settlement,
     TerminalStatus, VerifierExecutionQueue,
@@ -71,18 +66,15 @@ use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 use super::CapabilityCrash;
 use super::RuntimeLimits;
 use super::approvals::ApprovalDecisions;
-use super::cache::{Db, Target, exact_ref};
+use super::cache::{Db, Target};
 use super::claims::{ClaimLoop, LeasedWork};
-use super::control::service::ScribeRecording;
 use super::drift::DriftEngine;
-use super::engines;
 use super::evidence::{DeferredEvidence, EvidenceSource};
 use super::group_commit::{CommitError, GroupCommit};
 use super::health::RuntimeCapability;
 use super::hosted::blocks::{Execution, HostedBlocks};
-use super::inputs::{InputResolver, InputRow};
+use super::inputs::InputResolver;
 use super::leases::LeaseRenewal;
-use super::results::{ResultPayloadBuilder, ResultRun};
 use super::state::HostedRunState;
 use super::submissions::SubmissionQueue;
 use super::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
@@ -92,12 +84,12 @@ use wyrd_server_auth::Caller;
 use wyrd_server_auth::{SystemReadAuthority, SystemReadAuthorityError};
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_github::extraction::PullRequestSource;
-use wyrd_server_outbox::{GatewayCallContext, ResultPayload, ScribeOutbox, ScribeWrite};
+use wyrd_server_outbox::{GatewayCallContext, ScribeOutbox};
 
+mod claim;
 mod publication;
-mod selected;
 
-use selected::SelectedClaim;
+use claim::HostedClaim;
 
 /// Stable error code when the exact Verifier Card cannot be loaded or is not
 /// a Verifier.
@@ -113,16 +105,12 @@ pub const VERIFIER_UNAVAILABLE: &str = "verifier_unavailable";
 pub struct AttemptClaim {
     /// The claimed execution.
     run: ClaimedExecution,
-    /// The exact Verifier, or why the run cannot run and what recording
-    /// that needs.
+    /// The exact Verifier, or why the run cannot run.
     verifier: Result<Arc<Target>, Refused>,
     /// When the claim transaction started and finished resolving the
     /// Verifier, recorded as the attempt's `load` phase. The start anchors
     /// the claimed remaining deadline, so loading and handoff spend it.
     loaded: (Instant, Instant),
-    /// When the claim statement put the run in `running`, staged as its
-    /// status row once the claim commits.
-    claimed_at: DateTime<Utc>,
     /// The attempt's root span.
     span: tracing::Span,
 }
@@ -131,234 +119,15 @@ pub struct AttemptClaim {
 pub struct Refused {
     /// The error the execution ends with.
     error: VerificationError,
-    /// What recording it needs.
-    custody: Custody,
-}
-
-/// What recording the terminal decision of an execution without a resolved
-/// target needs, read in its claim transaction.
-pub struct Custody {
-    /// The tenant SYSTEM principal the record is written as, when active.
+    /// The tenant SYSTEM principal its decision is recorded as, when active.
     system: Option<PrincipalId>,
-    /// The exact Verifier and subject Cards, deleted ones included, for an
-    /// identity the state does not hold yet; `None` when either is unreadable.
-    cards: Option<(CardRef, CardRef)>,
 }
-
-/// A claimed execution's prepared input: its drift checks, pinned evidence,
-/// accepted routes, and application Run.
-type Prepared = (
-    DriftChecks,
-    BTreeMap<SlotName, InputDeclaration>,
-    BTreeMap<TaskId, ExecutionRoute>,
-    Option<RunId>,
-);
 
 /// A claim's graph restored from its state, and the evidence it runs over.
-type Restored<W> = (
-    VerificationGraph<RunState<W>>,
+type Restored = (
+    VerificationGraph<HostedRunState>,
     BTreeMap<SlotName, InputDeclaration>,
 );
-
-/// One claim's authorized reads, engine and result encoding, supplied to the
-/// claim's operation.
-struct HostedClaim<'a> {
-    /// The runner whose stores, blocks and outbox the claim uses.
-    runner: &'a VerifierRunner,
-    /// The execution's tenant.
-    tenant: DataTenantId,
-    /// The claimed execution.
-    run: &'a ClaimedExecution,
-    /// The accepted authority the state's recovery read serves; `None` for a
-    /// refused target, whose record serves no one.
-    served: Option<&'a AcceptedAuthority>,
-    /// The attempt's telemetry.
-    telemetry: &'a ExecutionTelemetry,
-}
-
-impl ClaimHost for HostedClaim<'_> {
-    type Target = Arc<Target>;
-    type Recording = ScribeRecording;
-    type Queue = SubmissionQueue;
-
-    /// The process Scribe outbox, preparing revisions on its shared lanes.
-    fn recording(&self) -> ScribeRecording {
-        ScribeRecording::new(
-            Arc::clone(&self.runner.outbox),
-            self.runner.state.resources.workloads().clone(),
-        )
-    }
-
-    /// Read the newest revision as new Verification work: pressure admits it
-    /// now or the attempt defers, exactly as the engine's own reads do, so a
-    /// paused process never queues queries for work it would not run.
-    ///
-    /// # Errors
-    /// Returns [`StateError::Busy`] when pressure refuses the read, and
-    /// [`StateError::Unavailable`] when its authority or query fails.
-    ///
-    /// # Panics
-    /// Panics outside a Tokio runtime with time enabled.
-    async fn stored_state(&self, system: PrincipalId) -> Result<Option<(i64, Value)>, StateError> {
-        let runner = self.runner;
-        crate::hosted::blocks::as_admitted_operation(
-            &runner.state,
-            self.tenant,
-            tokio::time::Instant::now(),
-            async {
-                let query = runner
-                    .reader(self.tenant, system, self.served)
-                    .await
-                    .map_err(|error| StateError::Unavailable(error.to_string()))?;
-                InputResolver::new(&query, None)
-                    .latest_state(self.run.lease.execution_id)
-                    .await
-                    .map_err(|error| StateError::Unavailable(error.to_string()))
-            },
-        )
-        .await
-        .map_err(|_| StateError::Busy)?
-    }
-
-    /// Prepare the claimed execution's frozen input, then run the engine
-    /// over it, both in its `engine` phase. Under `test-support` a scripted
-    /// outcome, when queued, replaces both.
-    ///
-    /// # Panics
-    /// Panics outside a Tokio runtime with time enabled.
-    async fn execute(
-        &self,
-        verifier: &Arc<Target>,
-        system: PrincipalId,
-        state: &Arc<HostedRunState>,
-        work: &HostWork,
-        defer_unlanded_traces: bool,
-    ) -> EngineOutcome {
-        let Self {
-            runner,
-            tenant,
-            run,
-            telemetry,
-            ..
-        } = *self;
-        let engine = async {
-            let prepared = match runner
-                .prepare(tenant, run, &verifier.spec, system, telemetry)
-                .await
-            {
-                Ok(mut prepared) => runner
-                    .deferred(tenant, run, &verifier.spec, system, state, &mut prepared.1)
-                    .await
-                    .map(|()| prepared),
-                Err(outcome) => Err(outcome),
-            };
-            match prepared {
-                Ok((drift, evidence, routes, run_id)) => {
-                    runner
-                        .dispatch(
-                            tenant,
-                            run,
-                            verifier,
-                            system,
-                            state,
-                            telemetry,
-                            work,
-                            defer_unlanded_traces,
-                            (drift, &routes, run_id),
-                            |engine| Ok((state.restore(engine)?, evidence)),
-                        )
-                        .await
-                }
-                Err(outcome) => outcome,
-            }
-        };
-        self.compute(work, engine).await
-    }
-
-    /// The claimed execution's accepted decisions, read as its engine reads
-    /// them.
-    ///
-    /// # Errors
-    /// Returns [`ReadFailure::ApprovalsUnreadable`] when a decision cannot be
-    /// read now or is not visible yet.
-    async fn decisions(
-        &self,
-        system: PrincipalId,
-        recorded: &[RecordedApproval],
-    ) -> Result<Decisions, ReadFailure> {
-        self.runner
-            .decisions(self.tenant, self.run, system, recorded)
-            .await
-    }
-
-    /// Build `selected` into the payload carrying its result ID and interval,
-    /// and the completion that records them under the claim's lease.
-    fn result(
-        &self,
-        selected: &TerminalSelection,
-        attribution: Attribution,
-    ) -> Option<(Completion, (ResultPayload, Attribution))> {
-        let (run, outcome) = (self.run, &selected.outcome);
-        let payload = ResultPayloadBuilder::new(
-            result_run(run),
-            &run.verifier_card_uid,
-            selected.started_at,
-            selected.ended_at,
-        )
-        .build_as(selected.result_id, outcome)
-        .inspect_err(|error| {
-            tracing::warn!(execution_id = %run.lease.execution_id, %error, "verification result encoding failed");
-        })
-        .ok()?;
-        Some((completion(run, selected), (payload, attribution)))
-    }
-}
-
-impl HostedClaim<'_> {
-    /// Run `engine`, the whole attempt with its input reads, in the claim's
-    /// `engine` phase as one operation that pressure admits now or defers,
-    /// leaving to `work` the host work it does not await. Under
-    /// `test-support` a scripted outcome, when queued, replaces it.
-    ///
-    /// # Panics
-    /// Panics outside a Tokio runtime with time enabled.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            unused_variables,
-            reason = "only a scripted outcome leaves host work here"
-        )
-    )]
-    async fn compute(
-        &self,
-        work: &HostWork,
-        engine: impl Future<Output = EngineOutcome> + Send,
-    ) -> EngineOutcome {
-        let runner = self.runner;
-        #[cfg(any(test, feature = "test-support"))]
-        let engine = async {
-            if let Some(script) = &runner.script
-                && let Some(outcome) = script.next(work).await
-            {
-                return outcome;
-            }
-            engine.await
-        };
-        let engine = Box::pin(crate::hosted::blocks::as_admitted_operation(
-            &runner.state,
-            self.tenant,
-            tokio::time::Instant::now(),
-            engine,
-        ));
-        self.telemetry
-            .phase(
-                Phase::Engine,
-                engine.instrument(tracing::info_span!("verification.engine")),
-            )
-            .await
-            .unwrap_or_else(|error| EngineOutcome::classify(self.run.lease.execution_id, error))
-    }
-}
 
 /// One claimed execution's lease, whose token fences its settlement.
 pub(crate) struct HostedLease {
@@ -445,57 +214,13 @@ impl LateRelease<'_> {
     }
 }
 
-/// The completion that settles claimed `run` with `selected`.
-fn completion(run: &ClaimedExecution, selected: &TerminalSelection) -> Completion {
-    let outcome = &selected.outcome;
-    Completion {
-        lease: run.lease,
-        result_id: selected.result_id,
-        verdict: outcome.verdict,
-        summary: engines::summary(outcome),
-        drift: engines::drift_counts(outcome),
-        pr_source_extracted: engines::pr_source_extracted(outcome),
-    }
-}
-
-/// The identities every result row of claimed `run` repeats.
-fn result_run(run: &ClaimedExecution) -> ResultRun<'_> {
-    let (run_id, window) = input_parts(&run.input);
-    ResultRun {
-        execution_id: run.lease.execution_id,
-        run_id,
-        verifier_version: &run.verifier_version,
-        card_uid: &run.card_uid,
-        subject: None,
-        owner_card_uid: owner(run),
-        group_id: run.group_id.as_ref(),
-        deployment_environment: run.deployment_environment.as_deref(),
-        binding_id: run.binding_id,
-        trigger: run.trigger.as_ref(),
-        window,
-    }
-}
-
 /// The facts claimed `run` froze, whose deadline is anchored at `claimed_at`.
-fn claim_facts(
-    tenant: DataTenantId,
-    run: &ClaimedExecution,
-    claimed_at: tokio::time::Instant,
-) -> ClaimFacts<'_> {
+const fn claim_facts(run: &ClaimedExecution, claimed_at: tokio::time::Instant) -> ClaimFacts {
     ClaimFacts {
-        tenant,
         execution_id: run.lease.execution_id,
-        verifier_uid: &run.verifier_card_uid,
-        card_uid: &run.card_uid,
-        owner_card_uid: owner(run),
-        run_id: input_parts(&run.input).0,
-        group_id: run.group_id.as_ref(),
-        deployment_environment: run.deployment_environment.as_deref(),
-        subject: run.attribution.sub_principal_id,
         attempt: run.attempt,
         max_attempts: run.max_attempts,
         exhausted: run.exhausted,
-        claimed_before: run.claimed_before,
         claimed_at,
         age: run.age,
         remaining: run.remaining,
@@ -517,7 +242,7 @@ pub struct VerifierRunner {
     queue: VerifierExecutionQueue,
     /// Shared claim loop owning durable claims, shutdown, and drain.
     claims: ClaimLoop,
-    /// The process's Scribe outbox every result is staged on.
+    /// The process's Scribe outbox every history is recorded on.
     outbox: Arc<ScribeOutbox>,
     /// Scorer of a scheduled window's drift requirements.
     drift: DriftEngine,
@@ -639,21 +364,14 @@ impl VerifierRunner {
 
     /// Renew the lease of every in-flight execution until `stop` is
     /// cancelled; the engine cancels it once [`Self::run_claims`] returned.
-    /// A queue that selects progress also has its lifecycle versions
-    /// published until then, those of draining claims included.
+    /// Lifecycle versions are published until then too, those of draining
+    /// claims included.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime with time enabled, or when the
     /// held-lease lock is poisoned.
     pub(crate) async fn run_renewals(&self, stop: CancellationToken) {
-        if self.postgres.selects_progress() {
-            tokio::join!(
-                self.renewal.run(stop.clone()),
-                self.run_publication(stop.clone())
-            );
-        } else {
-            self.renewal.run(stop).await;
-        }
+        tokio::join!(self.renewal.run(stop.clone()), self.run_publication(stop));
     }
 
     /// Resolve the claimed execution's target inside the claim transaction,
@@ -697,47 +415,6 @@ impl VerifierRunner {
         }))
     }
 
-    /// Read the claimed execution's frozen input before its engine runs.
-    ///
-    /// A scheduled window first scores every drift requirement over its
-    /// frozen population as the tenant's SYSTEM read authority, then runs
-    /// with no pinned evidence; a submission runs over its recorded inputs
-    /// and route overrides; a group selection runs over its resolved source
-    /// lists; all three are read from the execution's input record on every
-    /// attempt.
-    ///
-    /// # Errors
-    /// Returns the [`EngineOutcome`] the execution ends this attempt in.
-    async fn prepare(
-        &self,
-        tenant: DataTenantId,
-        run: &ClaimedExecution,
-        spec: &Arc<VerifierSpec>,
-        system: PrincipalId,
-        telemetry: &ExecutionTelemetry,
-    ) -> Result<Prepared, EngineOutcome> {
-        Ok(match &run.input {
-            ExecutionInput::Scheduled { .. } => {
-                let selected = self
-                    .recorded(tenant, run, system, async |_, row| row.schedule().map(Some))
-                    .await?;
-                let drift = self
-                    .drift
-                    .checks(tenant, run, system, spec, &selected, telemetry)
-                    .await?;
-                (drift, BTreeMap::new(), BTreeMap::new(), None)
-            }
-            ExecutionInput::Submitted { run_id } => {
-                let (evidence, routes) = self.supplied(tenant, run, system).await?;
-                (DriftChecks::default(), evidence, routes, run_id.clone())
-            }
-            ExecutionInput::Grouped | ExecutionInput::PullRequest { .. } => {
-                let (evidence, routes) = self.supplied(tenant, run, system).await?;
-                (DriftChecks::default(), evidence, routes, None)
-            }
-        })
-    }
-
     /// Supply each deferred input `spec` declares and `evidence` lacks from
     /// the evidence the execution's exact Verifier accepted for its pull
     /// request's head commit, recording each acceptance in `state`.
@@ -755,13 +432,13 @@ impl VerifierRunner {
     /// # Panics
     /// Panics outside a Tokio runtime when an acceptance must start the
     /// state's background flush.
-    async fn deferred<W: ClaimRecording>(
+    async fn deferred(
         &self,
         tenant: DataTenantId,
         run: &ClaimedExecution,
         spec: &VerifierSpec,
         system: PrincipalId,
-        state: &RunState<W>,
+        state: &HostedRunState,
         evidence: &mut BTreeMap<SlotName, InputDeclaration>,
     ) -> Result<(), EngineOutcome> {
         let ExecutionInput::PullRequest { pull_request } = &run.input else {
@@ -838,13 +515,13 @@ impl VerifierRunner {
         clippy::too_many_arguments,
         reason = "one claimed attempt's tenant, claim, Verifier, principal, state, telemetry, host work, trace policy, input, and restore"
     )]
-    async fn dispatch<W: ClaimRecording>(
+    async fn dispatch(
         &self,
         tenant: DataTenantId,
         run: &ClaimedExecution,
         verifier: &Target,
         system: PrincipalId,
-        state: &Arc<RunState<W>>,
+        state: &Arc<HostedRunState>,
         telemetry: &ExecutionTelemetry,
         work: &HostWork,
         defer_unlanded_traces: bool,
@@ -853,7 +530,7 @@ impl VerifierRunner {
             &BTreeMap<TaskId, ExecutionRoute>,
             Option<RunId>,
         ),
-        restore: impl FnOnce(VerificationGraph) -> Result<Restored<W>, EngineError>,
+        restore: impl FnOnce(VerificationGraph) -> Result<Restored, EngineError>,
     ) -> EngineOutcome {
         let caller = Caller::accepted(&run.authority, system);
         let verifier_scope = CardPermissionScope::version(
@@ -970,71 +647,7 @@ impl VerifierRunner {
             .collect())
     }
 
-    /// Resolve a submitted or group execution's evidence and accepted routes
-    /// from its input record through [`Self::recorded`].
-    ///
-    /// # Errors
-    /// As [`Self::recorded`].
-    async fn supplied(
-        &self,
-        tenant: DataTenantId,
-        run: &ClaimedExecution,
-        system: PrincipalId,
-    ) -> Result<
-        (
-            BTreeMap<SlotName, InputDeclaration>,
-            BTreeMap<TaskId, ExecutionRoute>,
-        ),
-        ReadFailure,
-    > {
-        self.recorded(tenant, run, system, async |records, row| {
-            let routes = row.routes()?;
-            Ok(records
-                .evidence(&row)
-                .await?
-                .map(|evidence| (evidence, routes)))
-        })
-        .await
-    }
-
-    /// Read the execution's input record as the tenant's `system` principal
-    /// granted only the verification input and output tables and serving the
-    /// accepted authority, and resolve it through `resolve`, which answers
-    /// `None` while a record it needs is not visible.
-    ///
-    /// # Errors
-    /// Returns [`ReadFailure::InputUnpublished`] while a record is not
-    /// visible, and [`ReadFailure::InputUnreadable`] when a read fails.
-    async fn recorded<T>(
-        &self,
-        tenant: DataTenantId,
-        run: &ClaimedExecution,
-        system: PrincipalId,
-        resolve: impl AsyncFnOnce(&InputResolver<'_>, InputRow) -> Result<Option<T>, WyrdError>,
-    ) -> Result<T, ReadFailure> {
-        let unreadable = |error: &dyn std::fmt::Display| {
-            tracing::warn!(execution_id = %run.lease.execution_id, %error, "the execution's input record cannot be read");
-            ReadFailure::InputUnreadable
-        };
-        let unpublished = || ReadFailure::InputUnpublished { age: run.age };
-        let query = self
-            .reader(tenant, system, Some(&run.authority))
-            .await
-            .map_err(|error| unreadable(&error))?;
-        let records = InputResolver::new(&query, None);
-        let row = records
-            .record(run.lease.execution_id)
-            .await
-            .map_err(|error| unreadable(&error))?
-            .ok_or_else(unpublished)?;
-        resolve(&records, row)
-            .await
-            .map_err(|error| unreadable(&error))?
-            .ok_or_else(unpublished)
-    }
-
-    /// [`Self::reading`] of the verification input, output, execution state,
-    /// deferred evidence, and approval decision tables.
+    /// [`Self::reading`] of the deferred evidence and approval decision tables.
     ///
     /// # Errors
     /// As [`Self::reading`].
@@ -1044,14 +657,8 @@ impl VerifierRunner {
         system: PrincipalId,
         served: Option<&AcceptedAuthority>,
     ) -> Result<AuthorizedQueryRunner, SystemReadAuthorityError> {
-        let tables = [
-            "execution_inputs",
-            "execution_outputs",
-            "execution_events",
-            "evidence",
-            "approvals",
-        ];
-        self.reading(tenant, system, served, tables).await
+        self.reading(tenant, system, served, ["evidence", "approvals"])
+            .await
     }
 
     /// A query caller reading as the tenant's `system` principal, granted only
@@ -1090,12 +697,13 @@ impl VerifierRunner {
     /// Apply `settlement` to claimed `run` in one tenant transaction fenced by
     /// its lease token, and report what was committed.
     ///
-    /// Once it commits, the status it recorded is staged on the Scribe outbox
-    /// as the execution's status row, stamped with the instant this
-    /// settlement began; a stale lease and a failed transaction stage
-    /// nothing. Staging never waits, and a lost row fails nothing. A row that
-    /// selects its progress stages nothing: its queue marked the change for
-    /// [`Self::run_publication`].
+    /// The queue marks the committed change for [`Self::run_publication`].
+    ///
+    /// A completion first joins the group commit through [`GroupCommit`],
+    /// which settles it in one transaction with the tenant's other completing
+    /// runs. A failed batch returns its error, so the claim's next offer
+    /// joins a later batch; only when no flush task remains does the run
+    /// settle alone.
     ///
     /// # Errors
     /// Returns [`CommitError`] when the transaction or the batch holding the
@@ -1109,64 +717,16 @@ impl VerifierRunner {
         run: &ClaimedExecution,
         settlement: &ClaimSettlement<Completion>,
     ) -> Result<Settled, CommitError> {
-        let occurred_at = Utc::now();
-        let (settled, status) = self.apply(tenant, run, settlement).await?;
-        if let Some(status) = status
-            && run.progress.is_none()
-        {
-            self.outbox.stage(
-                tenant,
-                ScribeWrite::status(
-                    run.lease.execution_id,
-                    &run.verifier_card_uid,
-                    &run.card_uid,
-                    status,
-                    None,
-                    run.attribution,
-                    occurred_at,
-                ),
-            );
-        }
-        Ok(settled)
-    }
-
-    /// Commit `settlement` for claimed `run`, returning what it committed and
-    /// the status that recorded, `None` for a stale lease.
-    ///
-    /// A completion first joins the group commit through [`GroupCommit`],
-    /// which settles it in one transaction with the tenant's other completing
-    /// runs. A failed batch returns its error, so the claim's next offer
-    /// joins a later batch; only when no flush task remains does the run
-    /// settle alone.
-    ///
-    /// # Errors
-    /// As [`Self::settle`].
-    ///
-    /// # Panics
-    /// As [`Self::settle`].
-    async fn apply(
-        &self,
-        tenant: DataTenantId,
-        run: &ClaimedExecution,
-        settlement: &ClaimSettlement<Completion>,
-    ) -> Result<Recorded, CommitError> {
         if let ClaimSettlement::Complete(completion) = settlement
             && let Some(settled) = self.commits.complete(tenant, completion.clone()).await?
         {
-            return Ok(recorded(
-                settled,
-                Settled::Completed,
-                VerificationExecutionStatus::Completed,
-            ));
+            return Ok(applied(settled, Settled::Completed));
         }
         Ok(self.settle_alone(tenant, run, settlement).await?)
     }
 
     /// Apply `settlement` to claimed `run` in its own tenant transaction,
-    /// outside the group commit, answering as [`Self::apply`] does.
-    ///
-    /// A park records `waiting`, which the queue never stores: it returns the
-    /// run as `pending` or `retrying` until a wake or recheck claims it.
+    /// outside the group commit, answering as [`Self::settle`] does.
     ///
     /// # Errors
     /// Returns [`SqlError`] when the transaction fails; nothing is applied.
@@ -1178,14 +738,13 @@ impl VerifierRunner {
         tenant: DataTenantId,
         run: &ClaimedExecution,
         settlement: &ClaimSettlement<Completion>,
-    ) -> Result<Recorded, SqlError> {
+    ) -> Result<Settled, SqlError> {
         let lease = run.lease;
         let mut conn = self.postgres.tenant_conn(tenant).await?;
         let outcome = match settlement {
-            ClaimSettlement::Complete(completion) => recorded(
+            ClaimSettlement::Complete(completion) => applied(
                 self.queue.complete(&mut conn, completion).await?,
                 Settled::Completed,
-                VerificationExecutionStatus::Completed,
             ),
             ClaimSettlement::Requeue(Requeue::Retry(error)) => {
                 tracing::warn!(
@@ -1195,26 +754,18 @@ impl VerifierRunner {
                     "verification attempt failed"
                 );
                 match self.queue.retry(&mut conn, lease, error).await? {
-                    RetryOutcome::Scheduled(_) => (
-                        Settled::Retrying,
-                        Some(VerificationExecutionStatus::Retrying),
-                    ),
-                    RetryOutcome::Exhausted => (
-                        Settled::Exhausted,
-                        Some(VerificationExecutionStatus::Errored),
-                    ),
-                    RetryOutcome::StaleLease => (Settled::Stale, None),
+                    RetryOutcome::Scheduled(_) => Settled::Retrying,
+                    RetryOutcome::Exhausted => Settled::Exhausted,
+                    RetryOutcome::StaleLease => Settled::Stale,
                 }
             }
             ClaimSettlement::Terminate(status, error) => {
                 let terminal = terminal_status(*status);
-                let status = execution_status(terminal);
-                recorded(
+                applied(
                     self.queue
                         .terminate(&mut conn, lease, terminal, error)
                         .await?,
-                    Settled::Terminated(status),
-                    status,
+                    Settled::Terminated(execution_status(terminal)),
                 )
             }
             ClaimSettlement::Release => released(
@@ -1238,10 +789,10 @@ impl VerifierRunner {
             ClaimSettlement::Requeue(Requeue::Park(recheck)) => {
                 let recheck = chrono::Duration::from_std(*recheck)
                     .unwrap_or_else(|_| chrono::Duration::zero());
-                match self.queue.release(&mut conn, lease, recheck).await? {
-                    Some(_) => (Settled::Parked, Some(VerificationExecutionStatus::Waiting)),
-                    None => (Settled::Stale, None),
-                }
+                released(
+                    self.queue.release(&mut conn, lease, recheck).await?,
+                    Settled::Parked,
+                )
             }
         };
         conn.commit().await?;
@@ -1277,7 +828,7 @@ impl LeasedWork for VerifierRunner {
     /// Claim up to `limit` of the tenant's runnable runs in one statement,
     /// each under its own fresh lease, and resolve what each needs in the
     /// same transaction. A run whose target is refused reads the tenant
-    /// SYSTEM principal and exact Cards its record needs.
+    /// SYSTEM principal its record needs.
     ///
     /// Each claimed run gets its `verification.attempt` span only once its
     /// row names the run's scrubbed identity and cause, so
@@ -1303,7 +854,6 @@ impl LeasedWork for VerifierRunner {
         let deadline = chrono::Duration::from_std(self.limits.execution_timeout)
             .unwrap_or_else(|_| chrono::Duration::minutes(5));
         let claimed = self.queue.claim(conn, lease, deadline, limit).await?;
-        let claimed_at = Utc::now();
         let statement_us = u64::try_from(resolving.elapsed().as_micros()).unwrap_or(u64::MAX);
         let batch = claimed.len();
         for run in claimed {
@@ -1331,7 +881,10 @@ impl LeasedWork for VerifierRunner {
                     Ok(target) => Ok(target),
                     Err(error) => Err(Refused {
                         error,
-                        custody: custody(conn, &run.verifier_card_uid, &run.card_uid).await?,
+                        system: system_principal_id(conn)
+                            .await
+                            .map_err(SqlError::Query)?
+                            .map(PrincipalId::new),
                     }),
                 };
                 // Bound before `verification.load` ends, so the load span is routed too.
@@ -1352,7 +905,6 @@ impl LeasedWork for VerifierRunner {
                 run,
                 verifier,
                 loaded: (resolving, Instant::now()),
-                claimed_at,
                 span,
             });
         }
@@ -1381,13 +933,11 @@ impl LeasedWork for VerifierRunner {
         abandon: CancellationToken,
         spawned_at: Instant,
     ) -> bool {
-        self.running(tenant, &claim);
         let AttemptClaim {
             run,
             verifier,
             loaded,
             span,
-            ..
         } = claim;
         span.record(
             "task_start_delay_us",
@@ -1415,7 +965,6 @@ impl LeasedWork for VerifierRunner {
     /// # Panics
     /// As [`LateRelease::settle`].
     async fn release_late(&self, tenant: DataTenantId, claim: &AttemptClaim) {
-        self.running(tenant, claim);
         let run = &claim.run;
         let late = LateRelease {
             runner: self,
@@ -1433,31 +982,6 @@ impl LeasedWork for VerifierRunner {
                 tracing::error!(execution_id = %run.lease.execution_id, %error, "releasing a claim committed after shutdown failed; the lease will expire");
             }
         }
-    }
-}
-
-impl VerifierRunner {
-    /// Stage committed `claim`'s `running` status row, stamped with the
-    /// instant its claim statement ran, so a cancellation committed after
-    /// the claim but before this call still records after it. As
-    /// [`Self::settle`], a row that selects its progress stages nothing.
-    fn running(&self, tenant: DataTenantId, claim: &AttemptClaim) {
-        let run = &claim.run;
-        if run.progress.is_some() {
-            return;
-        }
-        self.outbox.stage(
-            tenant,
-            ScribeWrite::status(
-                run.lease.execution_id,
-                &run.verifier_card_uid,
-                &run.card_uid,
-                VerificationExecutionStatus::Running,
-                None,
-                run.attribution,
-                claim.claimed_at,
-            ),
-        );
     }
 }
 
@@ -1501,13 +1025,8 @@ impl HostedLease {
         telemetry.record_phase(Phase::Load, loaded.0, loaded.1);
         let origin = run.origin.as_str();
         let held = runner.renewal.hold(tenant, run.lease.token, &abandon);
-        let host = HostedClaim {
-            runner,
-            tenant,
-            run,
-            served: verifier.is_ok().then_some(&run.authority),
-            telemetry: &telemetry,
-        };
+        let served = verifier.is_ok().then_some(&run.authority);
+        let host = HostedClaim::new(runner, tenant, run, served, &telemetry);
         let (system, target) = match verifier {
             Ok(ref target) => (
                 target.system_principal,
@@ -1518,26 +1037,17 @@ impl HostedLease {
                     subject: &target.subject,
                 },
             ),
-            Err(Refused {
-                error,
-                custody: Custody { system, cards },
-            }) => (system, ClaimTarget::Refused { error, cards }),
+            Err(Refused { error, system }) => (system, ClaimTarget::Refused { error }),
         };
         let claim = Claim {
-            facts: claim_facts(tenant, run, claimed_at),
+            facts: claim_facts(run, claimed_at),
             system: system_principal(system),
             target,
             lost: held.lost().clone(),
             stop,
             abandon,
         };
-        let settled = match run.progress {
-            Some(progress) => {
-                let host = SelectedClaim::new(host, progress);
-                claim.run(&host, &mut self).await
-            }
-            None => claim.run(&host, &mut self).await,
-        };
+        let settled = claim.run(&host, &mut self).await;
         drop(held);
         let refused = self.settling.is_some_and(|settling| {
             telemetry.record_phase(Phase::Settlement, settling.started, Instant::now());
@@ -1588,83 +1098,26 @@ impl HostedLease {
     }
 }
 
-/// What recording the decision of an execution that will not compute needs,
-/// read on `conn`: the tenant SYSTEM principal and the exact `verifier` and
-/// `subject` Cards, deleted ones included. An unreadable Card is logged and
-/// leaves the Cards out.
-///
-/// # Errors
-/// Returns [`SqlError`] when the SYSTEM principal read fails.
-async fn custody(
-    conn: &mut TenantConn<'_>,
-    verifier: &CardUid,
-    subject: &CardUid,
-) -> Result<Custody, SqlError> {
-    let system = system_principal_id(conn)
-        .await
-        .map_err(SqlError::Query)?
-        .map(PrincipalId::new);
-    let mut cards = Vec::with_capacity(2);
-    for uid in [verifier, subject] {
-        match get_card_for_reconciliation(conn, uid).await {
-            Ok(row) => cards.push(exact_ref(&row)),
-            Err(error) => {
-                tracing::warn!(card_uid = %uid, %error, "an execution's Card cannot be read for its terminal record");
-            }
-        }
-    }
-    let cards = <[CardRef; 2]>::try_from(cards)
-        .ok()
-        .map(|[verifier, subject]| (verifier, subject));
-    Ok(Custody { system, cards })
-}
-
-/// The application Run and scheduled window `input` froze.
-const fn input_parts(input: &ExecutionInput) -> (Option<&RunId>, Option<&DriftWindow>) {
-    match input {
-        ExecutionInput::Scheduled { window } => (None, Some(window)),
-        ExecutionInput::Submitted { run_id } => (run_id.as_ref(), None),
-        ExecutionInput::Grouped | ExecutionInput::PullRequest { .. } => (None, None),
-    }
-}
-
-/// The owner Service `run`'s rows record: the binding owner, else the
-/// accepted caller's owning root.
-fn owner(run: &ClaimedExecution) -> Option<&wyrd_spec::ids::CardUid> {
-    run.owner_card_uid
-        .as_ref()
-        .or_else(|| run.authority.owning_root())
-}
-
 /// `system`, when it is an active `UUIDv7` SYSTEM principal an execution can
 /// run and be attributed as.
 fn system_principal(system: Option<PrincipalId>) -> Option<PrincipalId> {
     system.filter(|principal| principal.as_uuid().get_version_num() == 7)
 }
 
-/// What a settlement committed and the status it recorded, `None` when it
-/// changed nothing.
-type Recorded = (Settled, Option<VerificationExecutionStatus>);
-
-/// `settled` recording `status` when `settlement` applied, else a stale
-/// lease recording nothing.
-const fn recorded(
-    settlement: Settlement,
-    settled: Settled,
-    status: VerificationExecutionStatus,
-) -> Recorded {
+/// `settled` when `settlement` applied, else a stale lease.
+const fn applied(settlement: Settlement, settled: Settled) -> Settled {
     match settlement {
-        Settlement::Applied => (settled, Some(status)),
-        Settlement::StaleLease => (Settled::Stale, None),
+        Settlement::Applied => settled,
+        Settlement::StaleLease => Settled::Stale,
     }
 }
 
-/// `settled` recording the status a release returned the run to, else a
-/// stale lease recording nothing.
-const fn released(status: Option<VerificationExecutionStatus>, settled: Settled) -> Recorded {
+/// `settled` when a release returned the run to the queue, else a stale
+/// lease.
+const fn released(status: Option<VerificationExecutionStatus>, settled: Settled) -> Settled {
     match status {
-        Some(_) => (settled, status),
-        None => (Settled::Stale, None),
+        Some(_) => settled,
+        None => Settled::Stale,
     }
 }
 

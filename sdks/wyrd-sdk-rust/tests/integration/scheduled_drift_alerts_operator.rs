@@ -253,7 +253,7 @@ async fn failed_schedule_alerts_on_the_connection_origin() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn passing_window_alerts_no_one() {
-    /// One `bifrost.verification.execution_inputs` row.
+    /// One execution's input record.
     #[derive(serde::Deserialize)]
     struct Recorded {
         /// How the execution was created.
@@ -288,8 +288,8 @@ async fn passing_window_alerts_no_one() {
     .expect("Bifrost connects");
     let records: Vec<Recorded> = bifrost
         .sql_as(
-            "SELECT origin, inputs FROM bifrost.verification.execution_inputs \
-             WHERE execution_id = $1",
+            "SELECT origin, inputs FROM bifrost.verification.execution_history \
+             WHERE kind = 'input' AND execution_id = $1",
             &[wyrd_ai::bifrost::QueryParam::String(
                 result.execution_id.to_string(),
             )],

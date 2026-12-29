@@ -39,9 +39,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::Instrument as _;
-use vala_verify::{
-    ClaimRecording, PublicationHost, PublicationSource, PublishCall, Publisher, RunState,
-};
+use vala_verify::{PublicationHost, PublicationSource, PublishCall, Publisher};
 use vala_verify_agent::{
     AgentToolset, CodeTool, ExternalBinding, ToolBridge, ToolLimits, ToolSession, carry_permit,
     hold_permit, tool_error,
@@ -75,6 +73,7 @@ use super::sandbox::Sandbox;
 use super::workspace::{OpenedFile, Search, View, Workspace, Workspaces};
 use crate::control::service::ScribeRecording;
 use crate::domain_state::VerificationState;
+use crate::state::HostedRunState;
 use crate::telemetry::{Envelope, Envelopes};
 use wyrd_server_analytics::bifrost::service;
 use wyrd_server_analytics::mcp_tools::{DescribeTableArguments, compact_entry};
@@ -90,13 +89,13 @@ use wyrd_server_registry::mcp_tools::experiments::for_run;
 const OPERATION: &str = "verification.tool.invoke";
 
 /// Built-in tools for one verification's Agent steps.
-pub struct HostedTools<W: ClaimRecording = ScribeRecording> {
+pub struct HostedTools {
     /// Server state the authorized owners read through.
     state: VerificationState,
     /// The verification's accepted caller; every tool call runs as it.
     caller: Caller,
     /// The verification's pinned evidence, for workspaces.
-    evidence: Arc<TenantEvidence<W>>,
+    evidence: Arc<TenantEvidence>,
     /// Process-wide workspace admission.
     workspaces: Arc<Workspaces>,
     /// The process-wide Python sandbox.
@@ -106,21 +105,21 @@ pub struct HostedTools<W: ClaimRecording = ScribeRecording> {
     code_budgets: Mutex<BTreeMap<TaskId, Arc<Mutex<Duration>>>>,
     /// The execution state `publish` accepts into; `None` for tools bound
     /// to no execution, which cannot publish.
-    execution: Option<Arc<RunState<W>>>,
+    execution: Option<Arc<HostedRunState>>,
     /// Limits in force.
     limits: HostedLimits,
     /// The execution's record of workspace, tool, and sandbox time.
     envelopes: Envelopes,
 }
 
-impl<W: ClaimRecording> HostedTools<W> {
+impl HostedTools {
     /// Tools running as `caller` over `evidence` for one execution; each
     /// action's Python budget starts full here and only ever shrinks.
     #[must_use]
     pub fn new(
         state: VerificationState,
         caller: Caller,
-        evidence: Arc<TenantEvidence<W>>,
+        evidence: Arc<TenantEvidence>,
         workspaces: Arc<Workspaces>,
         sandbox: Arc<Sandbox>,
         limits: HostedLimits,
@@ -140,7 +139,7 @@ impl<W: ClaimRecording> HostedTools<W> {
 
     /// These tools, publishing into the execution state `execution` writes.
     #[must_use]
-    pub fn with_execution(mut self, execution: Arc<RunState<W>>) -> Self {
+    pub fn with_execution(mut self, execution: Arc<HostedRunState>) -> Self {
         self.execution = Some(execution);
         self
     }
@@ -165,7 +164,7 @@ impl<W: ClaimRecording> HostedTools<W> {
     }
 }
 
-impl<W: ClaimRecording> HostedTools<W> {
+impl HostedTools {
     /// The servers `sources` select, bound as one attempt opens its tools:
     /// each source resolves its exact `Mcp` Card in the caller's tenant
     /// once, then discovers the server's tools and keeps the selected ones.
@@ -216,7 +215,7 @@ struct Pinned {
 }
 
 #[async_trait]
-impl<W: ClaimRecording> AgentToolset for HostedTools<W> {
+impl AgentToolset for HostedTools {
     /// Materialize the workspace when a declared tool runs in one, then
     /// bind each declared tool to this attempt. `fs.write`, `code.run`, and
     /// `publish` alone get private scratch without a declared input mount.
@@ -343,7 +342,7 @@ impl<W: ClaimRecording> AgentToolset for HostedTools<W> {
 }
 
 /// One Agent step attempt's tool state; dropped with its session.
-struct Invocation<W: ClaimRecording> {
+struct Invocation {
     /// Server state.
     state: VerificationState,
     /// The accepted caller.
@@ -361,7 +360,7 @@ struct Invocation<W: ClaimRecording> {
     producer: Option<Producer>,
     /// The step attempt's publisher into its execution, when `publish` is
     /// declared.
-    publisher: Option<Publisher<W>>,
+    publisher: Option<Publisher<ScribeRecording>>,
     /// Limits in force.
     limits: HostedLimits,
     /// Blocking work the attempt's calls started; the session waits for it
@@ -373,7 +372,7 @@ struct Invocation<W: ClaimRecording> {
     references: EvidenceReferences,
     /// The execution's evidence reader, through which every Artifact file
     /// is listed and read under the caller's audited `card:read`.
-    evidence: Arc<TenantEvidence<W>>,
+    evidence: Arc<TenantEvidence>,
     /// Files registered MCP servers returned to this attempt.
     external: Arc<ExternalFiles>,
     /// Process memory the content this attempt delivered to its model
@@ -381,7 +380,7 @@ struct Invocation<W: ClaimRecording> {
     delivered: Arc<Delivered>,
 }
 
-impl<W: ClaimRecording> Invocation<W> {
+impl Invocation {
     /// Run `tool` with `args` as the accepted caller for provider tool call
     /// `call_id`, when it is known, timed as one [`Envelope::Tool`], keeping
     /// only its JSON value; `code.run` gets `bridge` for its nested
@@ -1131,7 +1130,7 @@ impl<W: ClaimRecording> Invocation<W> {
     }
 }
 
-impl<W: ClaimRecording> PublicationHost<W> for Invocation<W> {
+impl PublicationHost<ScribeRecording> for Invocation {
     type Error = ToolError;
 
     /// Retain `path` of the attempt's workspace; see [`Publications::path`].
@@ -1145,7 +1144,7 @@ impl<W: ClaimRecording> PublicationHost<W> for Invocation<W> {
     /// flush need.
     async fn publish_path(
         &self,
-        run: &RunState<W>,
+        run: &HostedRunState,
         call: &PublishCall,
         path: &str,
     ) -> Result<PublicationKind, ToolError> {
@@ -1164,7 +1163,7 @@ impl<W: ClaimRecording> PublicationHost<W> for Invocation<W> {
     /// background flush.
     fn publish_json(
         &self,
-        run: &RunState<W>,
+        run: &HostedRunState,
         call: &PublishCall,
         value: Value,
     ) -> Result<PublicationKind, ToolError> {
@@ -1271,7 +1270,7 @@ fn repr(value: &MontyObject, max: usize) -> (String, bool) {
 }
 
 /// One declared built-in bound to an invocation.
-struct Builtin<W: ClaimRecording> {
+struct Builtin {
     /// The built-in.
     tool: BuiltinTool,
     /// What the model is told it does.
@@ -1279,11 +1278,11 @@ struct Builtin<W: ClaimRecording> {
     /// Its closed argument schema.
     input_schema: Value,
     /// The invocation it runs in.
-    invocation: Arc<Invocation<W>>,
+    invocation: Arc<Invocation>,
 }
 
 #[async_trait]
-impl<W: ClaimRecording> AgentTool for Builtin<W> {
+impl AgentTool for Builtin {
     /// The wire name; the Agent executor renames it for providers.
     fn name(&self) -> &str {
         self.tool.as_str()
@@ -1339,7 +1338,7 @@ impl<W: ClaimRecording> AgentTool for Builtin<W> {
 }
 
 /// One tool of a registered external MCP server bound to an invocation.
-struct Remote<W: ClaimRecording> {
+struct Remote {
     /// Provider-safe qualified name, `<card>_<tool>`.
     name: String,
     /// What the server says the tool does.
@@ -1354,11 +1353,11 @@ struct Remote<W: ClaimRecording> {
     /// The pinned Card the call goes to.
     card: CardRef,
     /// The invocation it runs in.
-    invocation: Arc<Invocation<W>>,
+    invocation: Arc<Invocation>,
 }
 
 #[async_trait]
-impl<W: ClaimRecording> AgentTool for Remote<W> {
+impl AgentTool for Remote {
     /// The provider-safe qualified name.
     fn name(&self) -> &str {
         &self.name
@@ -1401,7 +1400,7 @@ impl<W: ClaimRecording> AgentTool for Remote<W> {
 }
 
 #[async_trait]
-impl<W: ClaimRecording> CodeTool for Invocation<W> {
+impl CodeTool for Invocation {
     /// Authorize, then run `code.run` with `bridge` serving its nested calls.
     ///
     /// # Errors

@@ -183,7 +183,7 @@ SELECT pg_notify('wyrd_authorization', data_tenant_id::text || ':' || revision::
 
 /// Cancels the workspace's unfinished executions and tells their runners.
 const STOP_WORK_SQL: &str = r#"
-UPDATE wyrd.verifier_executions
+UPDATE wyrd.verification_queue
    SET status = 'cancelled', lease_expires_at = NULL, next_attempt_at = NULL,
        error = '{"code":"workspace_deleting","message":"the workspace is being deleted"}'::jsonb,
        settled_at = statement_timestamp(), updated_at = statement_timestamp()

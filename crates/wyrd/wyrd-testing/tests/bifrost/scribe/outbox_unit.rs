@@ -21,7 +21,7 @@ mod tests {
     use wyrd_spec::card::drift::DriftMethod;
     use wyrd_spec::card::verifier::Check;
     use wyrd_spec::gateway::{GatewayCaptureMode, GatewayPayloadField};
-    use wyrd_spec::ids::{CardUid, ExecutionId, FeatureName};
+    use wyrd_spec::ids::{CardUid, ExecutionId, FeatureName, VerificationResultId};
     use wyrd_spec::request_id::RequestId;
     use wyrd_spec::vala::api::{
         AuditEvent, AuditOutcome, ClusterCapabilities, ClusterNodeKey, ClusterRole,
@@ -33,7 +33,7 @@ mod tests {
         RequirementResult,
     };
     use wyrd_spec::verification::{
-        DriftReport, DriftVerdict, DriftWindow, FeatureDriftReport, VerificationVerdict,
+        DriftReport, DriftVerdict, FeatureDriftReport, VerificationVerdict,
     };
     use wyrd_tonic::tonic::{Code, Request, Response, Status};
     use wyrd_tonic::wyrd::v1::scribe_capture_peer_service_server::{
@@ -59,10 +59,11 @@ mod tests {
     use wyrd_server_gateway::capture::capture_fixtures::{facts, policy};
     use wyrd_server_outbox::CallCapture;
     use wyrd_server_outbox::recording::{Received, RecordingScribe, TableGate};
-    use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+    use wyrd_server_verification::results::ResultRun;
     use wyrd_spec::storage::{
         ObjectDetail, ObjectFact, ObjectOrigin, ObjectState, StorageBackendKind,
     };
+    use wyrd_testing::verification::{RecordedExecution, recorded};
 
     /// One validated `Metadata` capture for `tenant`: a call row naming its
     /// own admitting request and one attempt span.
@@ -156,8 +157,8 @@ mod tests {
         )
     }
 
-    /// One unscored Drift judgment of `subject` by a fresh Verifier: its
-    /// summary row only, attributed to `attribution`.
+    /// One unscored Drift judgment of `subject` by a fresh Verifier, attributed
+    /// to `attribution`.
     ///
     /// # Panics
     ///
@@ -189,11 +190,13 @@ mod tests {
         )
     }
 
-    /// [`drift_result`] as the judgment of execution `execution_id`.
+    /// [`drift_result`] as the outcome of direct execution `execution_id`: the
+    /// one frame its history ends in and the lifecycle summary selecting it,
+    /// without its input.
     ///
     /// # Panics
     ///
-    /// Panics when the payload does not build.
+    /// Panics when a record does not build.
     fn execution_result(
         execution_id: ExecutionId,
         subject: &CardUid,
@@ -201,12 +204,52 @@ mod tests {
         features: usize,
         reason_bytes: usize,
     ) -> ScribeWrite {
-        let verifier = uid();
-        let now = Utc::now();
-        let window = DriftWindow {
-            start: now - chrono::Duration::hours(1),
-            end: now,
+        let outcome = drift_outcome(features, reason_bytes);
+        direct(execution_id, subject, attribution, &outcome, false)
+    }
+
+    /// The records of direct execution `execution_id` of `subject` ending with
+    /// `outcome`: its input alone when `input` is set, and everything after it
+    /// otherwise.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a record does not build.
+    fn direct(
+        execution_id: ExecutionId,
+        subject: &CardUid,
+        attribution: Attribution,
+        outcome: &ExecutedOutcome,
+        input: bool,
+    ) -> ScribeWrite {
+        let (verifier, at) = (uid(), Utc::now());
+        let run = ResultRun {
+            run_id: None,
+            verifier_uid: &verifier,
+            verifier_version: "1.0.0",
+            card_uid: subject,
+            subject: None,
+            owner_card_uid: None,
+            group_id: None,
+            deployment_environment: None,
+            binding_id: None,
+            trigger: None,
+            window: None,
         };
+        let mut rows = RecordedExecution::new(DataTenantId::new_v7(), run, at)
+            .identified(execution_id)
+            .completed(VerificationResultId::new_v7(), (at, at), outcome);
+        rows.retain(|(_, row)| (row.text("kind") == Some("input")) == input);
+        recorded(rows, attribution)
+    }
+
+    /// One failed Drift requirement that scored `features` features and gives a
+    /// reason of `reason_bytes` characters.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a static name or check does not decode.
+    fn drift_outcome(features: usize, reason_bytes: usize) -> ExecutedOutcome {
         let features = (0..features)
             .map(|feature| {
                 let name = FeatureName::new(format!("f{feature:04}")).expect("feature name");
@@ -220,7 +263,7 @@ mod tests {
                 (name, report)
             })
             .collect();
-        let outcome = ExecutedOutcome {
+        ExecutedOutcome {
             verdict: VerificationVerdict::Failed,
             requirements: vec![ExecutedRequirement {
                 result: RequirementResult {
@@ -250,31 +293,6 @@ mod tests {
             }],
             steps: Vec::new(),
             evidence: std::collections::BTreeMap::new(),
-        };
-        let payload = ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id,
-                run_id: None,
-                verifier_version: "1.0.0",
-                card_uid: subject,
-                subject: None,
-                owner_card_uid: None,
-                group_id: None,
-                deployment_environment: None,
-                binding_id: None,
-                trigger: None,
-                window: Some(&window),
-            },
-            &verifier,
-            now,
-            now,
-        )
-        .build(&outcome)
-        .expect("a Drift result builds");
-        ScribeWrite::Result {
-            payload,
-            attribution,
-            acked: Mutex::new(None),
         }
     }
 
@@ -290,7 +308,7 @@ mod tests {
 
     /// Proves one tenant slice becomes one frame per destination whatever
     /// its callers: three direct results of one run attribution are one
-    /// output frame and one summary frame scoped to the Cards verified, two
+    /// history frame and one summary frame scoped to the Cards verified, two
     /// calls of different callers admitted under different requests share
     /// one row frame and one span frame, every row carrying its own write's
     /// subject and actor and naming its own admitting request, and the
@@ -343,8 +361,8 @@ mod tests {
             [
                 ("bifrost.gateway.calls", 2),
                 ("bifrost.traces.spans", 2),
-                ("bifrost.verification.execution_outputs", 3),
-                ("bifrost.verification.results", 3),
+                ("bifrost.verification.execution_history", 3),
+                ("bifrost.verification.executions", 3),
             ]
         );
         let (judgments, captures): (Vec<_>, Vec<_>) = received
@@ -443,135 +461,61 @@ mod tests {
         assert_eq!(ScribeSink::lane(&ScribeWrite::Audit(None)), 0);
     }
 
-    /// A queued execution's inputs record never takes the pull request
-    /// history lane, so held PR history never delays verification
-    /// admission, and every submission under one key keeps one lane, so its
-    /// retries are acknowledged in arrival order.
+    /// No execution's history frame takes the lane of pull request history,
+    /// which no Verifier stage may wait for.
     ///
     /// # Panics
     ///
-    /// Panics when a queued inputs record selects the history lane or one
-    /// key's records are split across lanes.
+    /// Panics when a frame selects that lane.
     #[test]
-    fn queued_inputs_stay_off_the_history_lane() {
-        use wyrd_sql::queries::verifier_executions::{Admission, Submission};
-
+    fn execution_frames_stay_off_the_pull_request_history_lane() {
         use wyrd_server_outbox::PULL_REQUEST_HISTORY_LANE;
-        use wyrd_server_verification::submissions::test_submissions as submissions;
-        use wyrd_server_verification::submissions::{Queued, QueuedInput};
 
-        let lane = |submission: Submission| {
-            let ScribeWrite::ExecutionInputs { row, .. } =
-                direct_inputs(submission.execution_id, background())
-            else {
-                unreachable!("direct_inputs builds an inputs record");
-            };
-            let queued = Queued {
-                admission: Admission::Submitted(submission),
-                claim: None,
-                reply: None,
-            };
-            let write = QueuedInput::new(row, &queued).into_write(|_tenant| {});
-            ScribeSink::lane(&write) % SCRIBE_LANES as u64
-        };
-        let mut homes: HashMap<String, u64> = HashMap::new();
-        for submission in submissions(256, Some(31)) {
-            let key = submission.key.as_ref().expect("keyed").key.clone();
-            let lane = lane(submission);
+        for _ in 0..256 {
+            let (frame, _) = revision(ExecutionId::new_v7(), 0);
             assert_ne!(
-                lane, PULL_REQUEST_HISTORY_LANE,
-                "a keyed submission took PR history"
-            );
-            assert_eq!(*homes.entry(key).or_insert(lane), lane, "a key was split");
-        }
-        for submission in submissions(256, None) {
-            assert_ne!(
-                lane(submission),
-                PULL_REQUEST_HISTORY_LANE,
-                "an unkeyed submission took PR history"
+                ScribeSink::lane(&frame) % SCRIBE_LANES as u64,
+                PULL_REQUEST_HISTORY_LANE
             );
         }
     }
 
-    /// One direct execution's inputs record with no declarations, attributed
-    /// to `attribution` and queueing nothing.
+    /// One direct execution's input with no declarations, attributed to
+    /// `attribution`.
     ///
     /// # Panics
     ///
     /// Panics when the record does not build.
     fn direct_inputs(execution_id: ExecutionId, attribution: Attribution) -> ScribeWrite {
-        let (verifier, subject, now) = (uid(), uid(), Utc::now());
-        let row = ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id,
-                run_id: None,
-                verifier_version: "1.0.0",
-                card_uid: &subject,
-                subject: None,
-                owner_card_uid: None,
-                group_id: None,
-                deployment_environment: None,
-                binding_id: None,
-                trigger: None,
-                window: None,
-            },
-            &verifier,
-            now,
-            now,
-        )
-        .inputs(InputRecord::Direct(&std::collections::BTreeMap::new()))
-        .expect("a direct inputs record builds");
-        ScribeWrite::ExecutionInputs {
-            row,
+        direct(
+            execution_id,
+            &uid(),
             attribution,
-            queued: None,
-        }
-    }
-
-    /// One revision of `execution_id`'s state, and the receiver its
-    /// acceptance fires.
-    ///
-    /// # Panics
-    /// Panics when a fresh `UUIDv7` is not a valid Card UID, or a stand-in
-    /// identity's static name or version fails to parse; neither happens.
-    fn execution_state(
-        execution_id: ExecutionId,
-    ) -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
-        execution_state_of(
-            execution_id,
-            wyrd_spec::verification::state::ExecutionState::fresh(),
+            &drift_outcome(0, 0),
+            true,
         )
     }
 
-    /// Revision 1 of `execution_id`'s `state`, and the receiver its
-    /// acceptance fires.
+    /// One awaited revision of queued execution `execution_id`'s history whose
+    /// reason is `reason_bytes` characters, and the receiver its acceptance
+    /// fires.
     ///
     /// # Panics
-    /// Panics when a fresh `UUIDv7` is not a valid Card UID, or a stand-in
-    /// identity's static name or version fails to parse; neither happens.
-    fn execution_state_of(
+    ///
+    /// Panics when the revision takes more than one frame.
+    fn revision(
         execution_id: ExecutionId,
-        state: wyrd_spec::verification::state::ExecutionState,
+        reason_bytes: usize,
     ) -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
-        let (verifier, subject) = (uid(), uid());
-        let row = vala_verify::StateRow {
-            execution_id,
-            identity: wyrd_server_verification::state::stand_in_identity(&verifier, &subject),
-            verifier_uid: verifier,
-            card_uid: subject,
-            owner_card_uid: None,
-            run_id: None,
-            deployment_environment: None,
-            attribution: background(),
-        };
+        let write = execution_result(execution_id, &uid(), background(), 0, reason_bytes);
+        let [row, _] = <[StagedRow; 2]>::try_from(staged(&write)).expect("one frame, one summary");
         let (sender, acked) = tokio::sync::oneshot::channel();
-        let write = ScribeWrite::ExecutionState {
+        let write = ScribeWrite::Fenced {
+            table: ScribeTable::ExecutionHistory,
             batch: uuid::Uuid::now_v7(),
-            checkpoint: Arc::new(
-                wyrd_server_verification::state::build_checkpoint(1, &state, &row)
-                    .expect("the state prepares"),
-            ),
+            row,
             attribution: background(),
+            activity: None,
             acked: Mutex::new(Some(sender)),
         };
         (write, acked)
@@ -584,17 +528,14 @@ mod tests {
     /// Panics when the write stages no rows.
     fn staged(write: &ScribeWrite) -> Vec<StagedRow> {
         match write {
-            ScribeWrite::Result { payload, .. } => {
-                payload.rows().iter().map(|row| row.row.clone()).collect()
-            }
-            ScribeWrite::ExecutionInputs { row, .. } => vec![row.row.clone()],
+            ScribeWrite::Direct { rows, .. } => rows.iter().map(|(_, row)| row.clone()).collect(),
             ScribeWrite::Audit(Some(row)) => vec![row.clone()],
             _ => panic!("not a staged write"),
         }
     }
 
     /// Proves a staged audit or Verifier write is charged the memory its
-    /// staged rows hold, and that a large output stays charged at least its
+    /// staged rows hold, and that a large outcome stays charged at least its
     /// value's bytes.
     ///
     /// # Panics
@@ -617,12 +558,9 @@ mod tests {
         assert!(ScribeSink::weight(&drift_result(&uid(), background(), 0, reason)) > reason);
     }
 
-    /// Proves a revision is charged the variable values it retains: a
-    /// requirement settlement capturing a large actual value, data, and
-    /// reason, and the terminal outcome repeating them, charge at least
-    /// those bytes without any publication, so an outbox of exactly that
-    /// charge refuses another reservation while the revision waits and
-    /// admits one once it is written; the process memory ledger holds the
+    /// Proves a revision is charged the content it retains, so an outbox of
+    /// exactly that charge refuses another reservation while the revision waits
+    /// and admits one once it is written; the process memory ledger holds the
     /// same charge while it waits and nothing once it is written.
     ///
     /// # Panics
@@ -631,71 +569,13 @@ mod tests {
     /// while it waits, none is once it is written, or the process ledger
     /// differs from the revision's charge.
     #[tokio::test]
-    async fn checkpoint_charge_tracks_variable_settlements() {
-        let value = 64 * 1024;
-        let requirement = ExecutedRequirement {
-            result: RequirementResult {
-                id: TaskId::new("judge").expect("task id"),
-                step: None,
-                item_index: None,
-                iteration_index: None,
-                statement: "judge".to_owned(),
-                outcome: RequirementOutcome::Passed,
-                reason: "r".repeat(value),
-                actual: Some(serde_json::Value::String("a".repeat(value))),
-                citations: Vec::new(),
-                rejected_citations: Vec::new(),
-                data: Some(serde_json::Map::from_iter([(
-                    "d".to_owned(),
-                    serde_json::Value::String("d".repeat(value)),
-                )])),
-                detail: None,
-            },
-            check: serde_json::from_value::<Check>(serde_json::json!({
-                "kind": "assert", "path": "inputs.x", "operator": "equals", "expected": true
-            }))
-            .expect("assert check decodes"),
-            provenance: None,
-            tool_calls: Vec::new(),
-        };
-        let mut state = wyrd_spec::verification::state::ExecutionState::fresh();
-        state
-            .invocations
-            .push(wyrd_spec::verification::state::InvocationRecord {
-                sequence: 1,
-                producer: wyrd_spec::verification::execution::Producer {
-                    step_id: requirement.result.id.clone(),
-                    item_index: None,
-                    iteration_index: None,
-                    attempt: 1,
-                },
-                settlement: Some(
-                    wyrd_spec::verification::execution::InvocationSettlement::Requirement {
-                        result: Box::new(requirement.clone()),
-                    },
-                ),
-                tool_calls_spent: 0,
-                released: false,
-            });
-        state.terminal = Some(wyrd_spec::verification::state::TerminalSelection {
-            result_id: wyrd_spec::ids::VerificationResultId::new_v7(),
-            started_at: Utc::now(),
-            ended_at: Utc::now(),
-            outcome: ExecutedOutcome {
-                verdict: VerificationVerdict::Passed,
-                requirements: vec![requirement],
-                steps: Vec::new(),
-                evidence: std::collections::BTreeMap::new(),
-            },
-        });
-        let (write, acked) = execution_state_of(ExecutionId::new_v7(), state);
+    async fn a_waiting_revision_holds_its_whole_charge() {
+        let reason = 64 * 1024;
+        let (write, acked) = revision(ExecutionId::new_v7(), reason);
         let weight = ScribeSink::weight(&write);
-        assert!(
-            weight >= 6 * value,
-            "a revision is charged its six {value}-byte values, not {weight}"
-        );
+        assert!(weight >= reason, "undercharged: {weight}");
 
-        let scribe = Arc::new(TableGate::new(ScribeTable::ExecutionEvents));
+        let scribe = Arc::new(TableGate::new(ScribeTable::ExecutionHistory));
         let memory = wyrd_runtime::resources::ByteLedger::new(u64::MAX);
         let outbox = ScribeSink::bounded_outbox(
             Some(ScribeRoute::Local(Arc::clone(&scribe) as _, None)),
@@ -902,16 +782,15 @@ mod tests {
             seen,
             [
                 (ScribeTable::AuditLog, vec![0, 3]),
-                (ScribeTable::ExecutionOutputs, vec![1, 4]),
-                (ScribeTable::ExecutionInputs, vec![2]),
+                (ScribeTable::ExecutionHistory, vec![1, 2, 4]),
                 (ScribeTable::Calls, vec![5]),
                 (ScribeTable::Spans, vec![5]),
-                (ScribeTable::Results, vec![1, 4]),
+                (ScribeTable::Executions, vec![1, 4]),
             ]
         );
     }
 
-    /// Proves one Verifier execution's inputs record, state revisions, and
+    /// Proves one Verifier execution's input, awaited revisions, and
     /// result share a lane whatever the attempt or Card judged, while
     /// different executions of one tenant spread over several.
     ///
@@ -925,7 +804,7 @@ mod tests {
             .map(|_| {
                 let execution = ExecutionId::new_v7();
                 let lane = ScribeSink::lane(&direct_inputs(execution, background()));
-                assert_eq!(ScribeSink::lane(&execution_state(execution).0), lane);
+                assert_eq!(ScribeSink::lane(&revision(execution, 0).0), lane);
                 for _ in 0..2 {
                     let attempt = execution_result(execution, &uid(), background(), 0, 0);
                     assert_eq!(ScribeSink::lane(&attempt), lane);
@@ -936,7 +815,7 @@ mod tests {
         assert!(lanes.len() > 1, "one tenant's executions spread over lanes");
     }
 
-    /// Proves a state revision is acknowledged once its own frame is,
+    /// Proves a revision is acknowledged once its own frame is,
     /// while another frame of its slice is still held in Scribe.
     ///
     /// # Panics
@@ -948,7 +827,7 @@ mod tests {
         let scribe = Arc::new(TableGate::new(ScribeTable::Objects));
         let outbox = ScribeSink::local_outbox(Arc::clone(&scribe) as _, None);
         let tenant = DataTenantId::new_v7();
-        let (revision, acked) = execution_state(ExecutionId::new_v7());
+        let (revision, acked) = revision(ExecutionId::new_v7(), 0);
         let slice = vec![object("held").0, revision];
         let writing = tokio::spawn({
             let outbox = Arc::clone(&outbox);
@@ -1071,7 +950,7 @@ mod tests {
     /// result is staged behind it, another execution in another lane of the
     /// same tenant and an execution of another tenant are written in full
     /// meanwhile, and once released A's inputs frame, whose ACK is lost, is
-    /// replayed under the same batch id before A's output and then its
+    /// replayed under the same batch id before A's outcome and then its
     /// summary are submitted.
     ///
     /// # Panics
@@ -1112,7 +991,7 @@ mod tests {
         let summaries = |frames: &[Received]| {
             frames
                 .iter()
-                .filter(|frame| frame.table == "bifrost.verification.results")
+                .filter(|frame| frame.table == "bifrost.verification.executions")
                 .count()
         };
         scribe.until(|frames| summaries(frames) == 2).await;
@@ -1142,15 +1021,19 @@ mod tests {
         assert_eq!(
             tables,
             [
-                "bifrost.verification.execution_inputs",
-                "bifrost.verification.execution_inputs",
-                "bifrost.verification.execution_outputs",
-                "bifrost.verification.results",
+                "bifrost.verification.execution_history",
+                "bifrost.verification.execution_history",
+                "bifrost.verification.execution_history",
+                "bifrost.verification.executions",
             ]
         );
         assert_eq!(
             frames[0].batch_id, frames[1].batch_id,
             "the replay is identical"
+        );
+        assert_ne!(
+            frames[1].batch_id, frames[2].batch_id,
+            "the outcome follows"
         );
         assert_eq!(summaries(&scribe.inner.received()), 3);
     }
@@ -1377,8 +1260,8 @@ mod tests {
             let written = [
                 "bifrost.gateway.calls",
                 "bifrost.traces.spans",
-                "bifrost.verification.execution_inputs",
-                "bifrost.verification.results",
+                "bifrost.verification.execution_history",
+                "bifrost.verification.executions",
             ]
             .iter()
             .all(|table| tables.contains(*table));
@@ -1546,127 +1429,25 @@ mod tests {
         assert_eq!(held, submitted[..2].iter().copied().collect::<HashSet<_>>());
     }
 
-    /// Proves status rows of several executions travel as one ordinary
-    /// shared execution-events frame, each row keeping its own attribution
-    /// and its status, sequence 0, and occurrence time, and that a refused
-    /// attempt and a redelivery resubmit the identical frame under one batch
-    /// id with the same event identities.
+    /// Proves an awaited revision keeps its write identity however it is
+    /// staged: written in three slices, alongside or after other revisions and
+    /// in either order, it is its own one-row frame under one batch id carrying
+    /// the same encoded row every time, and other revisions keep their own ids.
     ///
     /// # Panics
     ///
-    /// Panics when the rows split across frames, lose their attribution, or
-    /// change on resubmission.
+    /// Panics when a resubmission changes a revision's identity or row, two
+    /// revisions share an identity, or a frame holds another row.
     #[tokio::test]
-    async fn status_rows_share_one_frame_and_keep_identity_on_retry() {
-        use wyrd_spec::verification::VerificationExecutionStatus as Status;
-        let scribe = Arc::new(RecordingScribe::default());
-        scribe.refuse_next(ScribeError::IngestBusy {
-            table: ScribeTable::ExecutionEvents.fqn().to_owned(),
-        });
-        let outbox = ScribeSink::local_outbox(Arc::clone(&scribe) as _, None);
-        let tenant = DataTenantId::new_v7();
-        let callers = [background(), background(), background()];
-        let statuses = [Status::Running, Status::Waiting, Status::Cancelled];
-        let at = Utc::now();
-        let slice: Vec<ScribeWrite> = callers
-            .iter()
-            .zip(statuses)
-            .map(|(caller, status)| {
-                ScribeWrite::status(
-                    ExecutionId::new_v7(),
-                    &uid(),
-                    &uid(),
-                    status,
-                    None,
-                    *caller,
-                    at,
-                )
-            })
-            .collect();
-        let key = uuid::Uuid::now_v7();
-        assert!(
-            outbox.sink().write(tenant, key, &slice).await.is_err(),
-            "the refused attempt fails the slice"
-        );
-        for _ in 0..2 {
-            outbox
-                .sink()
-                .write(tenant, key, &slice)
-                .await
-                .expect("the retry is written");
-        }
-
-        let submitted = scribe.submitted();
-        assert_eq!(submitted.len(), 3, "one frame per attempt");
-        assert!(submitted.iter().all(|batch| *batch == submitted[0]));
-        let received = scribe.received();
-        assert_eq!(received.len(), 2);
-        assert_eq!(received[0].ipc, received[1].ipc, "the rows are unchanged");
-        let frame = &received[0];
-        assert_eq!(frame.table, ScribeTable::ExecutionEvents.fqn());
-        assert_eq!(frame.rows, 3);
-        assert_eq!(frame.pairs, callers);
-        let batch = StreamReader::try_new(std::io::Cursor::new(frame.ipc.clone()), None)
-            .expect("the frame opens")
-            .next()
-            .expect("the frame has a batch")
-            .expect("the batch decodes");
-        let text = |name: &str| -> Vec<Option<String>> {
-            let column = arrow::compute::cast(
-                batch.column_by_name(name).expect("the column is present"),
-                &arrow::datatypes::DataType::Utf8,
-            )
-            .expect("the column casts");
-            column
-                .as_string::<i32>()
-                .iter()
-                .map(|value| value.map(str::to_owned))
-                .collect()
-        };
-        assert_eq!(text("event"), vec![Some("status".to_owned()); 3]);
-        assert_eq!(
-            text("status"),
-            ["running", "waiting", "cancelled"].map(|word| Some(word.to_owned()))
-        );
-        assert_eq!(text("sequence"), vec![Some("0".to_owned()); 3]);
-        assert_eq!(text("reason"), vec![None; 3]);
-        assert_eq!(
-            batch.column_by_name("value").expect("value").null_count(),
-            3
-        );
-        let micros = batch
-            .column_by_name("occurred_at")
-            .expect("occurred_at")
-            .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
-            .values()
-            .to_vec();
-        assert_eq!(micros, vec![at.timestamp_micros(); 3]);
-        let ids = text("event_id");
-        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
-    }
-
-    /// Proves a queued result keeps its write identities however it is
-    /// staged: written in three slices, alongside or after other results and
-    /// in either order, its output and its summary are each their own
-    /// one-row frame under one batch id per table, carrying the same
-    /// encoded rows every time, the two tables' ids differ, and other
-    /// results keep their own ids. Five result writes cost ten frames.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a resubmission changes a result's identity or rows, two
-    /// results or tables share an identity, or a frame holds another row.
-    #[tokio::test]
-    async fn result_redelivery_keeps_batch_identity() {
+    async fn a_resubmitted_revision_keeps_its_batch_identity() {
         let scribe = Arc::new(RecordingScribe::default());
         let outbox = ScribeSink::local_outbox(Arc::clone(&scribe) as _, None);
         let tenant = DataTenantId::new_v7();
-        let attribution = background();
-        let [selected, other, later] = [(); 3].map(|()| result(&uid(), attribution));
+        let [selected, other, later] = [(); 3].map(|()| revision(ExecutionId::new_v7(), 0).0);
         let slices = [
-            vec![awaited(copied(&selected)), awaited(other)],
-            vec![awaited(later), awaited(copied(&selected))],
-            vec![awaited(selected)],
+            vec![copied(&selected), other],
+            vec![later, copied(&selected)],
+            vec![selected],
         ];
         for slice in &slices {
             outbox
@@ -1677,33 +1458,33 @@ mod tests {
         }
 
         let received = scribe.received();
-        assert_eq!(received.len(), 10, "two one-row frames per result write");
-        let mut identities = HashMap::<(String, String), HashSet<_>>::new();
+        assert_eq!(received.len(), 5, "one one-row frame per write");
+        let mut identities = HashMap::<String, HashSet<_>>::new();
         for frame in &received {
-            let [result_id] = frame_results(frame).try_into().expect("one row per frame");
+            let [digest] = frame_digests(frame).try_into().expect("one row per frame");
             identities
-                .entry((frame.table.clone(), result_id))
+                .entry(digest)
                 .or_default()
                 .insert((frame.batch_id, frame.ipc.clone()));
         }
-        assert_eq!(identities.len(), 6, "three results in two tables");
+        assert_eq!(identities.len(), 3, "three revisions");
         assert!(
             identities.values().all(|written| written.len() == 1),
-            "every write of a result carries one identity and its rows: {identities:?}"
+            "every write of a revision carries one identity and its row: {identities:?}"
         );
         let ids = identities
             .values()
             .flatten()
             .map(|(batch_id, _)| *batch_id)
             .collect::<HashSet<_>>();
-        assert_eq!(ids.len(), 6, "no two results or tables share an identity");
+        assert_eq!(ids.len(), 3, "no two revisions share an identity");
     }
 
-    /// Proves direct results deliver as destination batches beside a queued
-    /// one: a slice of 64 direct executions' inputs and results and one
-    /// queued result is one inputs frame, one output frame, and one summary
-    /// frame of 64 rows each plus the queued result's two keyed one-row
-    /// frames, every summary frame after every detail frame. When Scribe
+    /// Proves direct results deliver as destination batches beside an awaited
+    /// revision: a slice of 64 direct executions' inputs and results and one
+    /// revision is one history frame of 128 rows and one summary frame of 64
+    /// plus the revision's own one-row frame, the summary frame after every
+    /// history frame. When Scribe
     /// refuses a frame retryably, writing the slice again under its key
     /// resubmits every frame under its original batch id and Scribe holds
     /// every row once.
@@ -1716,7 +1497,7 @@ mod tests {
     async fn direct_results_deliver_as_destination_batches() {
         let scribe = Arc::new(RecordingScribe::default());
         scribe.refuse_next(ScribeError::IngestBusy {
-            table: "bifrost.verification.execution_inputs".to_owned(),
+            table: "bifrost.verification.execution_history".to_owned(),
         });
         let outbox = ScribeSink::local_outbox(Arc::clone(&scribe) as _, None);
         let tenant = DataTenantId::new_v7();
@@ -1726,7 +1507,7 @@ mod tests {
             slice.push(direct_inputs(ExecutionId::new_v7(), attribution));
             slice.push(result(&uid(), attribution));
         }
-        slice.push(awaited(result(&uid(), background())));
+        slice.push(revision(ExecutionId::new_v7(), 0).0);
         let key = uuid::Uuid::now_v7();
         outbox
             .sink()
@@ -1748,15 +1529,13 @@ mod tests {
         assert_eq!(
             shape,
             [
-                ("bifrost.verification.execution_inputs", 64),
-                ("bifrost.verification.execution_outputs", 1),
-                ("bifrost.verification.execution_outputs", 64),
-                ("bifrost.verification.results", 1),
-                ("bifrost.verification.results", 64),
+                ("bifrost.verification.execution_history", 1),
+                ("bifrost.verification.execution_history", 128),
+                ("bifrost.verification.executions", 64),
             ]
         );
         let submitted = scribe.submitted();
-        let (first, retry) = submitted.split_at(submitted.len() - 5);
+        let (first, retry) = submitted.split_at(submitted.len() - 3);
         assert!(!first.is_empty(), "the refused attempt submitted frames");
         assert!(
             first.iter().all(|id| retry.contains(id)),
@@ -1774,12 +1553,12 @@ mod tests {
             .collect::<Vec<_>>();
         let summaries = tables
             .iter()
-            .position(|table| *table == "bifrost.verification.results")
+            .position(|table| *table == "bifrost.verification.executions")
             .expect("summaries are submitted");
         assert!(
             tables[summaries..]
                 .iter()
-                .all(|table| *table == "bifrost.verification.results"),
+                .all(|table| *table == "bifrost.verification.executions"),
             "every summary follows every detail: {tables:?}"
         );
     }
@@ -1990,10 +1769,10 @@ mod tests {
     const DETAIL_RESULTS: usize = 8;
 
     /// Reason length of each [`detail`] judgment's one requirement.
-    const DETAIL_REASON_BYTES: usize = 4096;
+    const DETAIL_REASON_BYTES: usize = 16 * 1024;
 
     /// [`DETAIL_RESULTS`] judgments attributed to `attribution`, whose
-    /// output rows split into several frames under [`SMALL_REQUEST_BYTES`].
+    /// history rows split into several frames under [`SMALL_REQUEST_BYTES`].
     /// They are attempts of `execution`, so they share one lane and are
     /// written as one slice.
     fn detail(attribution: Attribution, execution: ExecutionId) -> Vec<ScribeWrite> {
@@ -2024,32 +1803,32 @@ mod tests {
             .collect()
     }
 
-    /// The result ID of every output row in `frames`, in order.
+    /// The digest of every history row in `frames`, in order.
     ///
     /// # Panics
     ///
     /// Panics when an item frame does not decode.
-    fn output_results(frames: &[Received]) -> Vec<String> {
+    fn history_digests(frames: &[Received]) -> Vec<String> {
         frames
             .iter()
-            .filter(|frame| frame.table == "bifrost.verification.execution_outputs")
-            .flat_map(frame_results)
+            .filter(|frame| frame.table == "bifrost.verification.execution_history")
+            .flat_map(frame_digests)
             .collect()
     }
 
-    /// The result ID of every row of the Verifier result `frame`, in order.
+    /// The digest of every row of the history `frame`, in order.
     ///
     /// # Panics
     ///
     /// Panics when the frame does not decode.
-    fn frame_results(frame: &Received) -> Vec<String> {
+    fn frame_digests(frame: &Received) -> Vec<String> {
         StreamReader::try_new(std::io::Cursor::new(frame.ipc.clone()), None)
             .expect("a result frame opens")
             .flat_map(|batch| {
                 let batch = batch.expect("a result batch decodes");
                 let ids = batch
-                    .column_by_name("result_id")
-                    .expect("result_id column")
+                    .column_by_name("digest")
+                    .expect("digest column")
                     .as_string::<i32>()
                     .clone();
                 (0..ids.len())
@@ -2059,15 +1838,15 @@ mod tests {
             .collect()
     }
 
-    /// Asserts `frames` carry `results` output rows, each result once, in
+    /// Asserts `frames` carry `results` history rows, each result once, in
     /// more than one frame within the small ceiling's budget, and that every
-    /// output frame precedes every summary frame. Output frames are in flight
+    /// history frame precedes every summary frame. History frames are in flight
     /// together, so rows are compared without order.
     ///
     /// # Panics
     ///
     /// Panics when a row is missing or repeated, a frame is over budget, or
-    /// a summary precedes an output.
+    /// a summary precedes a history frame.
     fn assert_bounded_detail(frames: &[Received], results: usize) {
         let tables = frames
             .iter()
@@ -2075,21 +1854,21 @@ mod tests {
             .collect::<Vec<_>>();
         let split = tables
             .iter()
-            .position(|table| *table == "bifrost.verification.results")
+            .position(|table| *table == "bifrost.verification.executions")
             .expect("summaries were written");
         let (items, summaries) = tables.split_at(split);
         assert!(
             summaries
                 .iter()
-                .all(|table| *table == "bifrost.verification.results"),
-            "every summary follows every output: {tables:?}"
+                .all(|table| *table == "bifrost.verification.executions"),
+            "every summary follows every history frame: {tables:?}"
         );
         assert!(
             items.len() > 1
                 && items
                     .iter()
-                    .all(|table| *table == "bifrost.verification.execution_outputs"),
-            "the outputs split into several frames before the summaries: {tables:?}"
+                    .all(|table| *table == "bifrost.verification.execution_history"),
+            "the histories split into several frames before the summaries: {tables:?}"
         );
         assert!(
             frames
@@ -2101,12 +1880,12 @@ mod tests {
                 .map(|frame| (frame.table.as_str(), frame.ipc.len()))
                 .collect::<Vec<_>>()
         );
-        let rows = output_results(frames);
-        assert_eq!(rows.len(), results, "every output row once");
+        let rows = history_digests(frames);
+        assert_eq!(rows.len(), results, "every history row once");
         assert_eq!(
             rows.iter().collect::<HashSet<_>>().len(),
             results,
-            "no output row repeats"
+            "no history row repeats"
         );
     }
 
@@ -2338,7 +2117,7 @@ mod tests {
         }
     }
 
-    /// Proves verification outputs larger than one frame under a lowered
+    /// Proves verification histories larger than one frame under a lowered
     /// Scribe ceiling reach the local Scribe as bounded frames carrying
     /// every row once before the summaries, and that after a lost
     /// ACK the identical slice resubmits identical frame ids.
@@ -2382,61 +2161,36 @@ mod tests {
         assert_bounded_detail(&frames, DETAIL_RESULTS);
     }
 
-    /// Verifier result `write` awaited as a queued runner awaits its
-    /// delivery, which keys its frames by its result.
+    /// A copy of the Verifier `write`, sharing its staged rows and awaited by
+    /// nobody.
     ///
     /// # Panics
     ///
-    /// Panics when `write` is not a Verifier result.
-    fn awaited(write: ScribeWrite) -> ScribeWrite {
-        let ScribeWrite::Result {
-            payload,
-            attribution,
-            ..
-        } = write
-        else {
-            panic!("not a Verifier result");
-        };
-        let (sender, _) = tokio::sync::oneshot::channel();
-        ScribeWrite::Result {
-            payload,
-            attribution,
-            acked: Mutex::new(Some(sender)),
-        }
-    }
-
-    /// A copy of the Verifier `write`, sharing its staged rows.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `write` is not an unqueued Verifier write.
+    /// Panics when `write` is not a Verifier write.
     fn copied(write: &ScribeWrite) -> ScribeWrite {
         match write {
-            ScribeWrite::Result {
-                payload,
-                attribution,
-                ..
-            } => ScribeWrite::Result {
-                payload: payload.clone(),
-                attribution: *attribution,
-                acked: Mutex::new(None),
-            },
-            ScribeWrite::ExecutionInputs {
+            ScribeWrite::Direct { rows, attribution } => recorded(rows.clone(), *attribution),
+            ScribeWrite::Fenced {
+                table,
+                batch,
                 row,
                 attribution,
-                queued: None,
-            } => ScribeWrite::ExecutionInputs {
+                ..
+            } => ScribeWrite::Fenced {
+                table: *table,
+                batch: *batch,
                 row: row.clone(),
                 attribution: *attribution,
-                queued: None,
+                activity: None,
+                acked: Mutex::new(None),
             },
-            _ => panic!("not an unqueued Verifier write"),
+            _ => panic!("not a Verifier write"),
         }
     }
 
     /// Proves the pod's own Scribe and a peer Scribe receive the same
     /// prepared frames: an execution's inputs record, then in a separate
-    /// slice its oversized outputs and summaries, each lose one ACK and
+    /// slice its oversized outcomes and summaries, each lose one ACK and
     /// replay under the frame ids they first carried, and both routes retain
     /// the same frames, each carrying the same rows, attribution, and encoded
     /// stream within the budget, every
@@ -2521,14 +2275,12 @@ mod tests {
                 .collect::<Vec<_>>();
             captured.sort_unstable_by(|ours, theirs| ours.0.cmp(&theirs.0));
             assert_eq!(captured.len(), 2, "{captured:?}");
-            let (inputs_frames, detail): (Vec<_>, Vec<_>) = judged
+            // The input settled before anything after it was staged.
+            let (input, detail) = judged.split_first().expect("the input was written");
+            assert_eq!(input.rows, 1);
+            assert_bounded_detail(detail, DETAIL_RESULTS);
+            let mut frames = judged
                 .into_iter()
-                .partition(|frame| frame.table == "bifrost.verification.execution_inputs");
-            assert_eq!(inputs_frames.len(), 1);
-            assert_bounded_detail(&detail, DETAIL_RESULTS);
-            let mut frames = inputs_frames
-                .into_iter()
-                .chain(detail)
                 .map(|frame| {
                     assert!(frame.pairs.iter().all(|pair| *pair == attribution));
                     (frame.table, frame.rows, frame.ipc)
@@ -2776,7 +2528,7 @@ mod tests {
         );
         assert_eq!(outbox.sink().available_deliveries(), SCRIBE_DELIVERIES);
         assert_eq!(
-            output_results(&retained(scribe.inner.received())).len(),
+            history_digests(&retained(scribe.inner.received())).len(),
             tenants.len() * 8 * DETAIL_RESULTS
         );
     }
@@ -2824,7 +2576,7 @@ mod tests {
         );
         let summaries = frames
             .iter()
-            .position(|frame| frame.table == "bifrost.verification.results")
+            .position(|frame| frame.table == "bifrost.verification.executions")
             .expect("summaries were written");
         let rows = |table: &str| {
             frames
@@ -2836,20 +2588,20 @@ mod tests {
         assert!(
             frames[summaries..]
                 .iter()
-                .all(|frame| frame.table == "bifrost.verification.results"),
-            "every summary follows every output frame"
+                .all(|frame| frame.table == "bifrost.verification.executions"),
+            "every summary follows every history frame"
         );
         assert_eq!(
-            rows("bifrost.verification.execution_outputs"),
+            rows("bifrost.verification.execution_history"),
             ROUNDS * DETAIL_RESULTS
         );
         assert_eq!(
-            rows("bifrost.verification.results"),
+            rows("bifrost.verification.executions"),
             ROUNDS * DETAIL_RESULTS
         );
     }
 
-    /// Proves a single output row larger than the budget is still submitted
+    /// Proves a single history row larger than the budget is still submitted
     /// alone and whole, and a terminal Scribe size refusal consumes it
     /// without retry while its summary is still written.
     ///
@@ -2876,7 +2628,7 @@ mod tests {
         assert_eq!(
             scribe.attempts(),
             2,
-            "the output and summary rows are each submitted once, whole"
+            "the history and summary rows are each submitted once, whole"
         );
         let received = scribe.received();
         assert_eq!(
@@ -2884,8 +2636,8 @@ mod tests {
                 .iter()
                 .map(|frame| frame.table.as_str())
                 .collect::<Vec<_>>(),
-            ["bifrost.verification.results"],
-            "the refused output row is consumed"
+            ["bifrost.verification.executions"],
+            "the refused history row is consumed"
         );
     }
 

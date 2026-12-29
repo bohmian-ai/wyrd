@@ -5,10 +5,9 @@
 //! validate and change the live state in memory under a short lock and return
 //! at once: no step waits for a lease confirmation, recording capacity, or a
 //! write. A background flush persists the state through the claim's
-//! [`ClaimRecording`]: it freezes every change so far into the next
-//! revision, one at a time, so changes made while a revision is in
-//! flight coalesce into the one after it. The recording decides whether a
-//! revision holds the complete state or only the changes since the last.
+//! [`SelectedProgress`]: it freezes every change since the last revision into
+//! the next one, one at a time, so changes made while a revision is in
+//! flight coalesce into the one after it.
 //!
 //! One content is accepted for a revision and any other is refused, so a
 //! writer resumed from an older revision than the accepted one is refused
@@ -27,31 +26,26 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use vala_verify_agent::{AgentSession, QueuedSession, SessionState};
 use vala_verify_eval::{Checkpoints, EngineError, Growth, Retained, VerificationGraph};
-use vala_verify_history::{Admission, Fact, HistoryError};
+use vala_verify_history::{Admission, Chain, Fact, History, HistoryError, HistoryKey};
 use wyrd_runtime::resources::ByteCharge;
-use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{Attribution, Sha256Hex};
+use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::{
-    ApprovalId, CardUid, EvidenceId, ExecutionId, SlotName, VerificationResultId,
-};
+use wyrd_spec::ids::{ApprovalId, EvidenceId, ExecutionId, SlotName, VerificationResultId};
 use wyrd_spec::storage::StoredObjectRef;
-use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::verification::execution::{
     ExecutedOutcome, InputDeclaration, InputWait, InvocationSettlement, Producer, Publication,
     PublicationKind,
 };
 use wyrd_spec::verification::state::{
-    AcceptedPublication, ApprovalOccurrence, ControlRecord, ExecutionIdentity, ExecutionState,
-    ExecutionStateError, InvocationRecord, RecordedApproval, TerminalFailure, TerminalSelection,
+    AcceptedPublication, ApprovalOccurrence, ControlRecord, ExecutionState, InvocationRecord,
+    RecordedApproval, TerminalFailure, TerminalSelection,
 };
 use wyrd_spec::verification::{TaskId, VerificationError, VerificationExecutionStatus};
 
-use crate::account::{Need, Reserved};
+use crate::account::{HistoryAccount, Need, Reserved};
 use crate::claim::exhausted;
-use crate::progress::{Captured, ClaimRecording, Recovered};
-use crate::{HistoryLease, HistoryRecording, SelectedProgress, VerificationRecording};
+use crate::{HistoryRecording, SelectedProgress};
 
 /// The server-issued id of `execution`'s approval `occurrence`: derived from
 /// the step, fanout item, and repeat iteration, so distinct occurrences never
@@ -95,8 +89,8 @@ pub enum StateError {
     #[error("the execution state is unavailable: {0}")]
     Unavailable(String),
     /// The accepted revision is in a format this worker does not run.
-    #[error(transparent)]
-    Incompatible(#[from] ExecutionStateError),
+    #[error("the execution state is unreadable here: {0}")]
+    Incompatible(String),
     /// The accepted history contradicts its own selection. Nothing runs until
     /// the original history is readable again.
     #[error("the execution state is corrupt: {0}")]
@@ -119,11 +113,7 @@ impl From<HistoryError> for StateError {
     fn from(error: HistoryError) -> Self {
         match error {
             HistoryError::Missing { .. } => Self::Unavailable(error.to_string()),
-            HistoryError::Incompatible { found, .. } => {
-                Self::Incompatible(ExecutionStateError::Incompatible {
-                    found: found.into(),
-                })
-            }
+            HistoryError::Incompatible { .. } => Self::Incompatible(error.to_string()),
             HistoryError::Pressure(_) => Self::Busy,
             HistoryError::Corrupt { .. } => Self::Corrupt(error.to_string()),
         }
@@ -138,45 +128,6 @@ pub enum Decision {
     Selected(Retained<TerminalSelection>),
     /// How the execution ended without an outcome.
     Failed(TerminalFailure),
-}
-
-/// The execution identities every revision's row records.
-#[derive(Debug, Clone)]
-pub struct StateRow {
-    /// The execution.
-    pub execution_id: ExecutionId,
-    /// The Verifier running it.
-    pub verifier_uid: CardUid,
-    /// The Card verified.
-    pub card_uid: CardUid,
-    /// The owner Service, when known.
-    pub owner_card_uid: Option<CardUid>,
-    /// The application Run judged, when there is one.
-    pub run_id: Option<RunId>,
-    /// The accepted deployment environment tag.
-    pub deployment_environment: Option<String>,
-    /// The execution's subject and actor, which the host stamps on each row.
-    pub attribution: Attribution,
-    /// The exact identity every revision records.
-    pub identity: ExecutionIdentity,
-}
-
-/// One complete revision of an execution's state, frozen for its host to
-/// store.
-///
-/// It owns everything the write needs, so preparing it holds no lock and
-/// outlives the claim that froze it when the host cannot stop at once.
-#[derive(Debug)]
-pub struct CheckpointRecord {
-    /// The execution's tenant.
-    pub tenant: DataTenantId,
-    /// The identities the revision's row records.
-    pub row: Arc<StateRow>,
-    /// The revision, one after the last accepted.
-    pub revision: i64,
-    /// The complete state, with the charge of its copied buffers, which is
-    /// released when the host drops it.
-    pub state: Retained<ExecutionState>,
 }
 
 /// The call that asks to accept one publication.
@@ -234,23 +185,20 @@ pub enum PublicationAcceptance {
 }
 
 /// The live state, and how much of it the host accepted from this writer.
-struct Held<W: ClaimRecording> {
+struct Held {
     /// The live state steps read and change.
     state: ExecutionState,
-    /// What the changes no revision holds yet were, as the recording needs
-    /// them.
-    captured: W::Captured,
+    /// The changes no revision holds yet, within the history's limits.
+    captured: HistoryAccount,
     /// The buffers `state` was recovered with.
-    _recovered: Option<ByteCharge>,
-    /// Hosted outputs retained by this claim's invocation settlements.
-    action_memory: Option<ByteCharge>,
-    /// Hosted outputs moved into the terminal selection.
-    terminal_memory: Option<ByteCharge>,
+    _recovered: ByteCharge,
     /// Changes applied to `state` since the claim; a change's ticket is this
     /// count once it is applied.
     changes: u64,
+    /// Whether the history the claim found selected ends in a wait.
+    parked: bool,
     /// Where the accepted revision ends.
-    position: W::Position,
+    position: Chain,
     /// The last change the accepted revision holds.
     covered: u64,
     /// Whether the background flush is running; at most one per writer, so
@@ -261,50 +209,18 @@ struct Held<W: ClaimRecording> {
     broken: bool,
 }
 
-impl<W: ClaimRecording> Held<W> {
-    /// `state`, accepted at `position` and holding `memory`, with nothing
-    /// pending in `captured`.
-    const fn new(
-        state: ExecutionState,
-        position: W::Position,
-        memory: Option<ByteCharge>,
-        captured: W::Captured,
-    ) -> Self {
-        Self {
-            state,
-            captured,
-            _recovered: memory,
-            action_memory: None,
-            terminal_memory: None,
-            changes: 0,
-            position,
-            covered: 0,
-            writing: false,
-            broken: false,
-        }
-    }
-
-    /// Mandatory settlement cannot be refused after acceptance. Account
-    /// for the copied buffers before cloning and release them with the copy.
-    fn settlement_memory(&self, include_actions: bool) -> Option<ByteCharge> {
-        let terminal = self.terminal_memory.as_ref();
-        let actions = self.action_memory.as_ref().filter(|_| include_actions);
-        let mut copy = terminal.or(actions)?.sibling();
-        copy.grow_infallible(
-            terminal.map_or(0, ByteCharge::bytes) + actions.map_or(0, ByteCharge::bytes),
-        );
-        Some(copy)
-    }
-
+impl Held {
     /// A copy of the live terminal decision, if one has been recorded.
     fn decision(&self) -> Option<Decision> {
         self.state
             .terminal
             .as_ref()
             .map(|selection| {
-                let copied = self.captured.copied(selection);
+                // Charged even past the ledger's limit: the decision is
+                // already made.
+                let copy = HistoryAccount::decoded(selection);
                 Decision::Selected(Retained {
-                    memory: copied.or_else(|| self.settlement_memory(false)),
+                    memory: Some(self.captured.ledger().charge_infallible(copy)),
                     value: selection.clone(),
                 })
             })
@@ -314,19 +230,15 @@ impl<W: ClaimRecording> Held<W> {
 
 /// One writer's live state and its background persistence: everything a
 /// revision is written with, shared with the flush that writes it.
-struct Writer<W: ClaimRecording> {
-    /// The host recording every revision is written through.
-    recording: W,
-    /// The execution's tenant.
-    tenant: DataTenantId,
-    /// The identities every revision's row records.
-    row: Arc<StateRow>,
+struct Writer<W: HistoryRecording> {
+    /// The progress every revision is written through.
+    progress: SelectedProgress<W>,
     /// The execution's lease-loss token, which ends its writes and fails its
     /// later changes.
     lost: CancellationToken,
     /// The live state and its acceptance, locked only to read or change
     /// memory, never across a host call.
-    held: Mutex<Held<W>>,
+    held: Mutex<Held>,
     /// Notified whenever the flush accepts a revision, breaks, or stops.
     flushed: Notify,
     /// Notified whenever kept room is released, or none can be kept again:
@@ -334,15 +246,15 @@ struct Writer<W: ClaimRecording> {
     released: Notify,
 }
 
-impl<W: ClaimRecording> Writer<W> {
+impl<W: HistoryRecording> Writer<W> {
     /// The live state under its short lock.
-    fn lock(&self) -> MutexGuard<'_, Held<W>> {
+    fn lock(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether this writer may change the state: nothing broke it and its
     /// lease has not been lost.
-    fn current(&self, held: &Held<W>) -> bool {
+    fn current(&self, held: &Held) -> bool {
         !held.broken && !self.lost.is_cancelled()
     }
 
@@ -351,7 +263,7 @@ impl<W: ClaimRecording> Writer<W> {
     /// # Errors
     /// Returns the reason when it does not fit what an execution records;
     /// whatever waits for room then ends too.
-    fn capture(&self, captured: &mut W::Captured, fact: &Fact<'_>) -> Result<(), String> {
+    fn capture(&self, captured: &mut HistoryAccount, fact: &Fact<'_>) -> Result<(), String> {
         if captured.capture(fact) {
             return Ok(());
         }
@@ -364,7 +276,7 @@ impl<W: ClaimRecording> Writer<W> {
     ///
     /// # Panics
     /// Panics outside a Tokio runtime, where the flush cannot start.
-    fn changed(self: &Arc<Self>, held: &mut Held<W>) {
+    fn changed(self: &Arc<Self>, held: &mut Held) {
         held.changes += 1;
         if !held.writing {
             held.writing = true;
@@ -396,7 +308,7 @@ impl<W: ClaimRecording> Writer<W> {
                     held.position = position;
                     held.covered = covered;
                 } else {
-                    tracing::warn!(execution_id = %self.row.execution_id, after = ?held.position, lease_lost = self.lost.is_cancelled(), "the next execution state revision was not accepted; its writer stops");
+                    tracing::warn!(execution_id = %self.progress.key().execution, after = ?held.position, lease_lost = self.lost.is_cancelled(), "the next execution state revision was not accepted; its writer stops");
                     held.broken = true;
                     self.released.notify_waiters();
                 }
@@ -411,29 +323,20 @@ impl<W: ClaimRecording> Writer<W> {
     /// Capacity is reserved before the revision is frozen, so it holds every
     /// change made while waiting for it. Only freezing takes the state's
     /// lock.
-    async fn write_next(&self) -> Option<(W::Position, u64)> {
+    async fn write_next(&self) -> Option<(Chain, u64)> {
         let reservation = tokio::select! {
             biased;
             () = self.lost.cancelled() => return None,
-            reservation = self.recording.reserve() => reservation,
+            reservation = self.progress.reserve() => reservation,
         };
-        let (covered, frozen) = {
+        let (covered, chain, facts) = {
             let mut held = self.lock();
-            let captured = held.captured.take();
-            let frozen =
-                self.recording
-                    .freeze(self.tenant, &self.row, held.position, captured, || {
-                        Retained {
-                            memory: held.settlement_memory(true),
-                            value: held.state.clone(),
-                        }
-                    });
-            (held.changes, frozen)
+            (held.changes, held.position, held.captured.freeze())
         };
         tokio::select! {
             biased;
             () = self.lost.cancelled() => None,
-            position = self.recording.persist(reservation, frozen) => {
+            position = self.progress.persist(reservation, chain, facts) => {
                 position.map(|position| (position, covered))
             }
         }
@@ -441,14 +344,14 @@ impl<W: ClaimRecording> Writer<W> {
 }
 
 /// Room kept in one writer's history until dropped.
-pub struct KeptRoom<W: ClaimRecording> {
+pub struct KeptRoom<W: HistoryRecording> {
     /// The writer keeping it.
     writer: Arc<Writer<W>>,
     /// Its id there.
     id: u64,
 }
 
-impl<W: ClaimRecording> Drop for KeptRoom<W> {
+impl<W: HistoryRecording> Drop for KeptRoom<W> {
     /// Give back what was not used and wake whoever waits for room.
     fn drop(&mut self) {
         self.writer.lock().captured.release(self.id);
@@ -461,43 +364,16 @@ impl<W: ClaimRecording> Drop for KeptRoom<W> {
 /// Steps change the live state in memory and return at once; a background
 /// flush persists it as revisions through the claim's recording `W`. Whatever
 /// ends a claim awaits [`Self::persisted`] off its computation.
-pub struct RunState<W: ClaimRecording> {
+pub struct RunState<W: HistoryRecording> {
     /// The live state and its background persistence.
     writer: Arc<Writer<W>>,
-    /// What the execution was admitted with, when its recording holds it.
-    origin: Arc<W::Origin>,
+    /// What the execution was admitted with, as its selected history pins it.
+    origin: Arc<Admission>,
     /// The instant this writer's attempt ends.
     deadline: tokio::time::Instant,
 }
 
-impl<W: VerificationRecording + 'static> RunState<W> {
-    /// A writer of `tenant`'s execution state for one claim, resuming
-    /// `accepted`, its newest accepted revision and state, and writing each
-    /// later revision through `recording`.
-    ///
-    /// It records `row`'s identity unless the state already holds one. The
-    /// claim's attempt ends at `deadline`, and `lost` is its lease-loss
-    /// token. The live state is a small graph left to aggregate pressure;
-    /// only retained outputs and written revisions are charged.
-    pub fn new(
-        recording: W,
-        tenant: DataTenantId,
-        row: StateRow,
-        (position, state): (i64, ExecutionState),
-        deadline: tokio::time::Instant,
-        lost: CancellationToken,
-    ) -> Self {
-        let accepted = Recovered {
-            position,
-            state,
-            origin: (),
-            memory: None,
-        };
-        Self::resume(recording, tenant, row, accepted, deadline, lost)
-    }
-}
-
-impl<W: HistoryRecording, L: HistoryLease> RunState<SelectedProgress<W, L>> {
+impl<W: HistoryRecording> RunState<W> {
     /// What the execution was admitted with, as its selected history pins it.
     #[must_use]
     pub fn admission(&self) -> &Admission {
@@ -518,34 +394,40 @@ impl<W: HistoryRecording, L: HistoryLease> RunState<SelectedProgress<W, L>> {
         let engine = self.restore(engine)?;
         Ok((engine, copy(&self.origin)))
     }
-}
 
-impl<W: ClaimRecording> RunState<W> {
-    /// A writer resuming `accepted`, as [`Self::new`] does.
-    pub(crate) fn resume(
-        recording: W,
-        tenant: DataTenantId,
-        row: StateRow,
-        accepted: Recovered<W>,
+    /// The writer of the claim that holds `progress`, resuming `accepted`,
+    /// the history it found selected. The claim's attempt ends at `deadline`,
+    /// and `lost` is its lease-loss token.
+    pub fn resume(
+        progress: SelectedProgress<W>,
+        accepted: History,
         deadline: tokio::time::Instant,
         lost: CancellationToken,
     ) -> Self {
-        let Recovered {
-            position,
-            mut state,
-            origin,
+        let History {
+            chain,
+            admission,
+            state,
+            parked,
             memory,
         } = accepted;
-        state.identity.get_or_insert_with(|| row.identity.clone());
-        let captured = recording.captured(&position, &state);
+        let held = Held {
+            captured: HistoryAccount::new(progress.ledger(), chain.extent(), &state),
+            state,
+            _recovered: memory,
+            changes: 0,
+            parked,
+            position: chain,
+            covered: 0,
+            writing: false,
+            broken: false,
+        };
         Self {
-            origin: Arc::new(origin),
+            origin: Arc::new(admission),
             writer: Arc::new(Writer {
-                recording,
-                tenant,
-                row: Arc::new(row),
+                progress,
                 lost,
-                held: Mutex::new(Held::new(state, position, memory, captured)),
+                held: Mutex::new(held),
                 flushed: Notify::new(),
                 released: Notify::new(),
             }),
@@ -576,17 +458,15 @@ impl<W: ClaimRecording> RunState<W> {
         self.writer.lock().state.clone()
     }
 
+    /// The execution this live state belongs to.
+    fn key(&self) -> HistoryKey {
+        self.writer.progress.key()
+    }
+
     /// The execution identifier this live state belongs to.
     #[must_use]
     pub fn execution_id(&self) -> ExecutionId {
-        self.writer.row.execution_id
-    }
-
-    /// The subject and actor every revision, and the execution's result, are
-    /// attributed to.
-    #[must_use]
-    pub fn attribution(&self) -> Attribution {
-        self.writer.row.attribution
+        self.key().execution
     }
 
     /// Account for what the outcome repeats of `spec`, which runs next.
@@ -633,16 +513,16 @@ impl<W: ClaimRecording> RunState<W> {
     /// an earlier one recorded.
     #[must_use]
     pub fn agent_session(self: &Arc<Self>) -> (Arc<dyn AgentSession>, String) {
-        let Writer { tenant, row, .. } = &*self.writer;
+        let key = self.key();
         (
             Arc::new(QueuedSession::new(Arc::clone(self))),
-            format!("{tenant}:{}", row.execution_id),
+            format!("{}:{}", key.tenant, key.execution),
         )
     }
 
     /// `engine` restoring this execution from the live state and recording
-    /// into it. Where memory is limited, what the run copies of the state
-    /// and the input is charged before it is copied.
+    /// into it. What the run copies of the state and the input is charged
+    /// before it is copied.
     ///
     /// # Errors
     /// Returns [`EngineError::Busy`], having copied nothing, when the process
@@ -659,11 +539,13 @@ impl<W: ClaimRecording> RunState<W> {
             &state.agent_sessions,
             &*self.origin,
         );
-        let memory = held.captured.restored(&restored).map_err(|_| {
+        // The run makes two copies of it.
+        let copies = HistoryAccount::decoded(&restored).saturating_mul(2);
+        let memory = held.captured.ledger().try_charge(copies).map_err(|_| {
             EngineError::Busy("the process has no memory to restore the execution".to_owned())
         })?;
         Ok(engine
-            .with_restored_memory(memory)
+            .with_restored_memory(Some(memory))
             .with_checkpoints(Arc::clone(self), state))
     }
 
@@ -777,8 +659,6 @@ impl<W: ClaimRecording> RunState<W> {
                     .close(&Fact::Selected(Cow::Borrowed(&selected.value)))
                 {
                     held.state.terminal = Some(selected.value);
-                    // A limited history already charged its own copy.
-                    held.terminal_memory = selected.memory.filter(|_| !W::Captured::LIMITED);
                     None
                 } else {
                     Some(TerminalFailure {
@@ -789,9 +669,7 @@ impl<W: ClaimRecording> RunState<W> {
                 }
             }
             Decision::Failed(mut failure) => {
-                if W::Captured::LIMITED {
-                    bound_message(&mut failure.error.message);
-                }
+                bound_message(&mut failure.error.message);
                 Some(failure)
             }
         };
@@ -817,6 +695,10 @@ impl<W: ClaimRecording> RunState<W> {
     /// the same occurrence keeps one id across attempts and a decision can
     /// only address an occurrence this execution recorded.
     ///
+    /// The wait is the last fact recorded, so the end of the history alone
+    /// says that the execution is parked. A claim that only rechecked what the
+    /// one before it waits for records nothing.
+    ///
     /// # Errors
     /// Returns [`StateError::Stale`] once the writer broke or lost its
     /// lease.
@@ -833,22 +715,21 @@ impl<W: ClaimRecording> RunState<W> {
         if !self.writer.current(&held) {
             return Err(StateError::Stale);
         }
+        let recheck = held.parked && held.changes == 0;
         let Held {
             state, captured, ..
         } = &mut *held;
-        let mut changed = state.waiting != waiting;
-        if changed {
-            self.writer
-                .capture(captured, &Fact::Waiting(Cow::Borrowed(&waiting)))
-                .map_err(|_| StateError::Stale)?;
-            state.waiting = waiting;
-        }
+        let mut changed = !recheck || state.waiting != waiting;
         for occurrence in approvals {
             changed |= self
                 .record_approval(state, captured, occurrence)
                 .map_err(|_| StateError::Stale)?;
         }
         if changed {
+            self.writer
+                .capture(captured, &Fact::Waiting(Cow::Borrowed(&waiting)))
+                .map_err(|_| StateError::Stale)?;
+            state.waiting = waiting;
             self.writer.changed(&mut held);
         }
         Ok(())
@@ -1001,23 +882,7 @@ impl<W: ClaimRecording> RunState<W> {
     /// background flush.
     fn change(
         &self,
-        change: impl FnOnce(&mut ExecutionState, &mut W::Captured) -> Result<bool, String>,
-    ) -> Result<(), String> {
-        self.change_with_memory(None, change)
-    }
-
-    /// Transfer newly retained buffers under the same lock as their state.
-    ///
-    /// # Errors
-    /// Refused or stale changes leave the live state's accounting untouched.
-    ///
-    /// # Panics
-    /// Panics outside a Tokio runtime when the change must start the
-    /// background flush.
-    fn change_with_memory(
-        &self,
-        memory: Option<ByteCharge>,
-        change: impl FnOnce(&mut ExecutionState, &mut W::Captured) -> Result<bool, String>,
+        change: impl FnOnce(&mut ExecutionState, &mut HistoryAccount) -> Result<bool, String>,
     ) -> Result<(), String> {
         let mut held = self.writer.lock();
         if !self.writer.current(&held) {
@@ -1027,13 +892,6 @@ impl<W: ClaimRecording> RunState<W> {
             state, captured, ..
         } = &mut *held;
         if change(state, captured)? {
-            // A limited history already charged its own copy.
-            if let Some(charge) = memory.filter(|_| !W::Captured::LIMITED) {
-                match &mut held.action_memory {
-                    Some(held) => held.merge(charge),
-                    None => held.action_memory = Some(charge),
-                }
-            }
             self.writer.changed(&mut held);
         }
         Ok(())
@@ -1047,7 +905,7 @@ impl<W: ClaimRecording> RunState<W> {
     fn record_approval(
         &self,
         state: &mut ExecutionState,
-        captured: &mut W::Captured,
+        captured: &mut HistoryAccount,
         occurrence: ApprovalOccurrence,
     ) -> Result<bool, String> {
         if state
@@ -1058,7 +916,7 @@ impl<W: ClaimRecording> RunState<W> {
             return Ok(false);
         }
         let recorded = RecordedApproval {
-            approval_id: approval_id(self.writer.row.execution_id, &occurrence),
+            approval_id: approval_id(self.key().execution, &occurrence),
             occurrence,
         };
         self.writer
@@ -1068,7 +926,7 @@ impl<W: ClaimRecording> RunState<W> {
     }
 }
 
-/// Most bytes of a failure's message a limited history keeps: with every
+/// Most bytes of a failure's message a history keeps: with every
 /// byte escaped, the failure still fits what is reserved for it.
 const FAILURE_MESSAGE_BYTES: usize = 8 * 1024;
 
@@ -1111,8 +969,8 @@ fn receipt(
         })
 }
 
-impl<W: ClaimRecording> Checkpoints for RunState<W> {
-    const LIMITED: bool = W::Captured::LIMITED;
+impl<W: HistoryRecording> Checkpoints for RunState<W> {
+    const LIMITED: bool = true;
 
     type Room = KeptRoom<W>;
 
@@ -1314,7 +1172,8 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
         producer: &Producer,
         settled: Retained<InvocationSettlement>,
     ) -> Result<(), String> {
-        self.change_with_memory(settled.memory, |state, captured| {
+        // The history charges its own copy, so the settlement's is released.
+        self.change(|state, captured| {
             let record = state
                 .invocations
                 .iter_mut()
@@ -1400,8 +1259,8 @@ impl<W: ClaimRecording> Checkpoints for RunState<W> {
     }
 }
 
-impl<W: ClaimRecording> SessionState for RunState<W> {
-    const LIMITED: bool = W::Captured::LIMITED;
+impl<W: HistoryRecording> SessionState for RunState<W> {
+    const LIMITED: bool = true;
 
     /// The live state's checkpoint, which may not be accepted yet.
     fn checkpoint(&self, session_id: &str) -> Option<serde_json::Value> {

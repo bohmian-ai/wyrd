@@ -109,7 +109,7 @@ Every row the Run produced carries its `run_id`, so one query joins the ticket, 
 SELECT t.question, t.answer, g.call_id, r.verdict
 FROM bifrost.datasets.tickets t
 JOIN bifrost.gateway.calls g ON g.run_id = t.run_id
-JOIN bifrost.verification.results r ON r.run_id = t.run_id
+JOIN bifrost.verification.executions r ON r.run_id = t.run_id AND r.result_id IS NOT NULL
 WHERE t.run_id = $1
 ```
 

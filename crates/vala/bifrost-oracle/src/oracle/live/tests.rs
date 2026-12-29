@@ -263,6 +263,101 @@ fn installed_chain_rejects_a_lost_ordering() {
     );
 }
 
+/// A branch ordered only by constants keeps its union ordered.
+///
+/// The first branch has a literal for every sort key and the second sorts
+/// published rows beside a live leaf, so the merge above them needs no sort
+/// of the first, whether or not it holds a live leaf too. The merge must
+/// still be satisfied after the boundary, which an analytical plan runs
+/// twice.
+///
+/// # Panics
+/// Panics when a fixture cannot be built or the rewritten plan is refused.
+#[test]
+fn a_constant_branch_keeps_its_union_ordered() {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
+    use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+    use datafusion::physical_plan::union::UnionExec;
+    use datafusion::scalar::ScalarValue;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+    )
+    .expect("the batch builds");
+    let published = || -> Arc<dyn ExecutionPlan> {
+        MemorySourceConfig::try_new_exec(
+            &[vec![batch.clone()], vec![batch.clone()]],
+            Arc::clone(&schema),
+            None,
+        )
+        .expect("the published scan builds")
+    };
+    let live = Arc::new(LiveScribeExec::new(
+        crate::oracle::exec::tests::one_live_route(wyrd_spec::DataTenantId::new_v7()),
+        crate::catalog::TimeAxis::new(
+            crate::oracle::exec::tests::FIXTURE_TIME_COLUMN,
+            crate::catalog::TimeGranularity::Hour,
+        ),
+        "f".repeat(64),
+        vec!["v".to_owned()],
+        Arc::clone(&schema),
+        1,
+    ));
+    let sources = || {
+        UnionExec::try_new(vec![
+            published(),
+            Arc::clone(&live) as Arc<dyn ExecutionPlan>,
+        ])
+        .expect("the sources unite")
+    };
+    let projected = |part: i64, v: Arc<dyn PhysicalExpr>, input| -> Arc<dyn ExecutionPlan> {
+        Arc::new(
+            ProjectionExec::try_new(
+                [
+                    ProjectionExpr::new(Arc::new(Literal::new(part.into())), "part"),
+                    ProjectionExpr::new(v, "v"),
+                ],
+                input,
+            )
+            .expect("the projection plans"),
+        )
+    };
+    let key = |name: &str, at| PhysicalSortExpr::new_default(Arc::new(Column::new(name, at)));
+    let options = ConfigOptions::default();
+    for constant in [published(), sources()] {
+        let absent = Arc::new(CastExpr::new(
+            Arc::new(Literal::new(ScalarValue::Null)),
+            DataType::Int64,
+            None,
+        ));
+        let sorted = SortExec::new(
+            LexOrdering::new([key("v", 1)]).expect("one sort key orders"),
+            projected(1, Arc::new(Column::new("v", 0)), sources()),
+        )
+        .with_preserve_partitioning(true);
+        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(SortPreservingMergeExec::new(
+            LexOrdering::new([key("part", 0), key("v", 1)]).expect("two sort keys order"),
+            UnionExec::try_new(vec![projected(0, absent, constant), Arc::new(sorted)])
+                .expect("the union plans"),
+        ));
+        check_plan_tree_sanity(&plan, &options.optimizer).expect("the merge starts out ordered");
+        for pass in 1..=2 {
+            plan = LiveUnionBoundary
+                .optimize(plan, &options)
+                .expect("the boundary rewrites the plan");
+            check_plan_tree_sanity(&plan, &options.optimizer)
+                .unwrap_or_else(|error| panic!("pass {pass} loses the ordering: {error}"));
+        }
+    }
+}
+
 /// A scalar-subquery conjunct stays on the live leaf without deferring
 /// static pruning, and each execution ships its resolved value.
 ///

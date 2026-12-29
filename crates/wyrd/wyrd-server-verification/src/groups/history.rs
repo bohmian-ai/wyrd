@@ -1,5 +1,5 @@
-//! A group's sources where the queue selects progress: published lifecycle
-//! versions and the stored history they name, read in one statement.
+//! A group's sources: published lifecycle versions and the stored history
+//! they name, read in one statement.
 //!
 //! The lifecycle rows discover the group's executions, whatever became of
 //! them; a history row names no group. The headers of their stored revisions

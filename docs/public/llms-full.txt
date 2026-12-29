@@ -1021,7 +1021,7 @@ Save this query as `stored-verdicts.sql`, with `<uid>` replaced by the Service's
 
 ```sql title="stored-verdicts.sql"
 -- Replace <uid> with the Service's metadata.uid from wyrd get.
-SELECT result_id, execution_id, run_id, subject_card_uid, verifier_card_uid, verdict FROM bifrost.verification.results WHERE subject_card_uid = '<uid>' ORDER BY ended_at DESC LIMIT 20
+SELECT result_id, execution_id, run_id, subject_card_uid, verifier_card_uid, verdict FROM bifrost.verification.executions WHERE subject_card_uid = '<uid>' AND result_id IS NOT NULL ORDER BY ended_at DESC LIMIT 20
 
 ```
 
@@ -2356,7 +2356,7 @@ Reading a pull request's execution, its results, and its evidence needs `executi
 
 To review a pull request again without a new commit, send `POST /v1/tenants/{tenantKey}/integrations/github/pull-requests/reviews` with its `host`, `repository_id` and `number` and an `Idempotency-Key`, or call `review_pull_request` on `GithubConnection` in an SDK or `github_connection.review_pull_request` over MCP. Wyrd admits a new generation under the selected policy, supersedes the older one, and returns the `generation` and every member execution, refused ones included. A retry with the same key returns the same generation, even after the head moves. It needs `cards:read`, and `verifier:run` on every selected Verifier. A pull request that is closed, a draft, missing, or bound to no Verifier answers `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE` with `details.reason`, and nothing is admitted.
 
-Every member, refused ones included, keeps its pins in `bifrost.verification.execution_inputs` with origin `pull_request`, and its `recorded_at` is the time its generation observed the pull request. The current set is the generation with the latest `recorded_at`. A set is complete only when every execution its generation admitted has a record; fewer visible records mean its handoff has not finished.
+Every member, refused ones included, keeps its pins in the `inputs` of its `input` row in `bifrost.verification.execution_history` with origin `pull_request`, and its `admission_at` is the time its generation observed the pull request. The current set is the generation with the latest `admission_at`. A set is complete only when every execution its generation admitted has a record; fewer visible records mean its handoff has not finished.
 
 Opening, reopening, marking ready for review, pushing commits and changing the base branch queue a new run. Draft pull requests and title or description edits queue nothing. An unfinished run that no longer applies ends `cancelled` with one of these error codes and keeps its pins:
 
@@ -2494,7 +2494,7 @@ Every row the Run produced carries its `run_id`, so one query joins the ticket, 
 SELECT t.question, t.answer, g.call_id, r.verdict
 FROM bifrost.datasets.tickets t
 JOIN bifrost.gateway.calls g ON g.run_id = t.run_id
-JOIN bifrost.verification.results r ON r.run_id = t.run_id
+JOIN bifrost.verification.executions r ON r.run_id = t.run_id AND r.result_id IS NOT NULL
 WHERE t.run_id = $1
 ```
 
@@ -3489,7 +3489,7 @@ for reply in replies:
 # whole-conversation runs on its own, 10 minutes after the last reply.
 ```
 
-New replies in the group push the session check back. Its verdict is stored in `bifrost.verification.results` with the `group_id`.
+New replies in the group push the session check back. Its verdict is stored in `bifrost.verification.executions` with the `group_id`.
 
 ## Drift
 
@@ -4334,7 +4334,7 @@ Finish [Verify an agent's workflow](/wyrd/build-and-verify/verify/verify-an-agen
 
 ## 1. Write the investigation
 
-The program finds the newest failed `refund-workflow` result in `bifrost.verification.results`, then reads its execution's details and prints each requirement that did not pass:
+The program finds the newest failed `refund-workflow` result in `bifrost.verification.executions`, then reads its execution's details and prints each requirement that did not pass:
 
 **Python**
 
@@ -4347,8 +4347,8 @@ from wyrd.cards import CardRef, Cards
 from wyrd.verify import Execution
 
 FAILED = """
-SELECT execution_id FROM bifrost.verification.results
-WHERE verifier_card_uid = $1 AND verdict = 'failed'
+SELECT execution_id FROM bifrost.verification.executions
+WHERE verifier_card_uid = $1 AND result_id IS NOT NULL AND verdict = 'failed'
 ORDER BY ended_at DESC LIMIT 1
 """
 
@@ -4393,8 +4393,9 @@ use wyrd_ai::serde_json::json;
 use wyrd_ai::verify::Execution;
 
 /// The newest failed result judged by one Verifier, by its Card uid.
-const FAILED: &str = "SELECT execution_id FROM bifrost.verification.results \
-    WHERE verifier_card_uid = $1 AND verdict = 'failed' ORDER BY ended_at DESC LIMIT 1";
+const FAILED: &str = "SELECT execution_id FROM bifrost.verification.executions \
+    WHERE verifier_card_uid = $1 AND result_id IS NOT NULL AND verdict = 'failed' \
+    ORDER BY ended_at DESC LIMIT 1";
 
 /// One stored result row.
 #[derive(Deserialize)]
@@ -4492,8 +4493,8 @@ import { Bifrost, Cards, verify } from "wyrd-ai";
 import { z } from "zod";
 
 const FAILED = `
-SELECT execution_id FROM bifrost.verification.results
-WHERE verifier_card_uid = $1 AND verdict = 'failed'
+SELECT execution_id FROM bifrost.verification.executions
+WHERE verifier_card_uid = $1 AND result_id IS NOT NULL AND verdict = 'failed'
 ORDER BY ended_at DESC LIMIT 1
 `;
 const bifrost = await Bifrost.connect();
@@ -4717,8 +4718,8 @@ from wyrd.cards import CardRef, Cards
 
 RECENT = """
 SELECT to_char(window_start, '%H:%M') AS opened, to_char(window_end, '%H:%M') AS closed, verdict
-FROM bifrost.verification.results
-WHERE verifier_card_uid = $1 AND subject_card_uid = $2
+FROM bifrost.verification.executions
+WHERE verifier_card_uid = $1 AND subject_card_uid = $2 AND result_id IS NOT NULL
 ORDER BY window_start DESC LIMIT 3
 """
 
@@ -4786,8 +4787,8 @@ use wyrd_ai::cards::{CardKind, CardSelector, Cards};
 /// by their Card uids, with their UTC times as `HH:MM`.
 const RECENT: &str = "SELECT to_char(window_start, '%H:%M') AS opened, \
     to_char(window_end, '%H:%M') AS closed, verdict \
-    FROM bifrost.verification.results \
-    WHERE verifier_card_uid = $1 AND subject_card_uid = $2 \
+    FROM bifrost.verification.executions \
+    WHERE verifier_card_uid = $1 AND subject_card_uid = $2 AND result_id IS NOT NULL \
     ORDER BY window_start DESC LIMIT 3";
 
 /// One judged window.
@@ -4861,8 +4862,8 @@ import { z } from "zod";
 
 const RECENT = `
 SELECT to_char(window_start, '%H:%M') AS opened, to_char(window_end, '%H:%M') AS closed, verdict
-FROM bifrost.verification.results
-WHERE verifier_card_uid = $1 AND subject_card_uid = $2
+FROM bifrost.verification.executions
+WHERE verifier_card_uid = $1 AND subject_card_uid = $2 AND result_id IS NOT NULL
 ORDER BY window_start DESC LIMIT 3
 `;
 const Row = z.object({ opened: z.string(), closed: z.string(), verdict: z.string() });
@@ -6846,6 +6847,45 @@ No scope is preselected. A Card family covers every version of that Card, includ
 
 A person who opens a page they have no access to sees **Copy access request**. It copies their account, the tenant, the action and the link they opened, for them to send you in your own channel. Wyrd sends nothing and keeps no record of it, and the text is the same whether the target is hidden or does not exist.
 
+## Grant SQL access to execution records
+
+SQL over Verifier executions needs two grants: `bifrost_query:read` on the kind of record, and `executions:read` on each execution's subject. A query over a table the reader has no grant on is refused. Rows whose subject the reader may not see are left out.
+
+To grant one kind alone, bind a role at that kind's identity:
+
+| Record | Read from | Name |
+| --- | --- | --- |
+| Status and verdict | `executions` | `summary` |
+| Inputs | `execution_history`, kind `input` | `input` |
+| Recorded progress | `execution_history`, kind `progress` | `progress` |
+| Requirement outcomes, steps and evidence | `execution_history`, kind `output` | `output` |
+
+An identity belongs to one tenant. It is the version 5 UUID, in the namespace below, of the tenant ID, a slash and the name. Signed in as a tenant administrator, `Principals.me` returns the tenant ID. This prints the identity of `output`:
+
+```bash
+python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.UUID("6b1f0c52-8a7e-4d39-9e64-2f5dc0a87b13"), sys.argv[1]))' "<tenant-id>/output"
+```
+
+Define a role that can only query, bind it at that identity, then bind the subject:
+
+```bash
+wyrd principal access put-role --role execution_records --operation bifrost_query:read
+wyrd principal access grant --principal <principal-id> --kind service \
+  --grant 'execution_records:{"bifrost":{"table":{"catalog":"bifrost","schema":"verification","table_uid":"<identity>"}}}'
+wyrd principal access grant --principal <principal-id> --kind service \
+  --grant viewer:Service/support-reply
+```
+
+The reader now sees the outputs of `support-reply`:
+
+```sql
+SELECT execution_id, result_id, output FROM bifrost.verification.execution_history
+```
+
+With either binding missing or revoked, it sees none. `SELECT *` and `COUNT(*)` cover only the kinds granted. A history grant does not cover `executions`.
+
+A saved query runs with the reader's own access, so sharing one grants nothing.
+
 ## 3. Cut a principal off
 
 To stop a principal entirely, suspend it:
@@ -7671,7 +7711,7 @@ The whole call is bounded by `WYRD_VERIFICATION_TIMEOUT_MS`, 60 seconds by defau
 
 Wyrd returns the verdict, then writes its record in the background, so storage does not slow the request. Once committed to Bifrost's write-ahead log, the record is durable; a server stop or write failure before that can lose it. Either way, the verdict the application received stands.
 
-Stored results live in three Bifrost tables, all queryable with SQL: each result's summary in `bifrost.verification.results`, its requirement outcomes and steps in `bifrost.verification.execution_outputs`, and its inputs in `bifrost.verification.execution_inputs`. The result the call returns is compact: the verdict and each requirement's outcome. The checks, provenance, step outputs, and pinned evidence stay in storage for later inspection, as the Quickstart's [stored verdicts](/wyrd/get-started/quickstart/#4-confirm-the-stored-verdicts) step shows. [Runs and evidence](/wyrd/understand/runs-observations-and-evidence/) and [Bifrost](/wyrd/understand/bifrost/) explain retention and query visibility.
+SQL reads them from two Bifrost tables: `bifrost.verification.executions` holds each execution's status and verdict, and `bifrost.verification.execution_history` its inputs, recorded progress, requirement outcomes and steps. [Execution records](/wyrd/understand/bifrost/#execution-records) shows how they join. The result the call returns is compact: the verdict and each requirement's outcome. The checks, provenance, step outputs, and pinned evidence stay in storage for later inspection, as the Quickstart's [stored verdicts](/wyrd/get-started/quickstart/#4-confirm-the-stored-verdicts) step shows. [Runs and evidence](/wyrd/understand/runs-observations-and-evidence/) and [Bifrost](/wyrd/understand/bifrost/) explain retention and query visibility.
 
 Every stored result names the exact Verifier and subject versions it judged, including the policy file the Verifier version mounted. Declaring a new Verifier version for a changed policy does not retarget old results: those judged by `release-check@0.1.0` still name the original policy, so a past decision can be traced to the policy it applied. [Cards and versions](/wyrd/understand/cards-versions-and-relationships/) explains versioning.
 
@@ -7727,7 +7767,7 @@ Observations go to Bifrost, the Wyrd data plane:
 | --- | --- |
 | `bifrost.write(row)` | The active `bifrost.datasets.<name>` table |
 | `bifrost.write_to(table, row)` | The named `bifrost.datasets.<name>` table |
-| `observe.verify` and `observe.submit` | `bifrost.verification.execution_inputs` and `bifrost.verification.results` |
+| `observe.verify` and `observe.submit` | `bifrost.verification.executions` and `bifrost.verification.execution_history` |
 | Drift samples, with `observe.submit` | `bifrost.drift.observations` |
 | OpenTelemetry spans, metrics, and logs | `bifrost.traces.spans`, `bifrost.metrics.points`, and `bifrost.logs.records` |
 
@@ -7748,7 +7788,7 @@ Observations and verdicts share `run_id`, so one SQL query joins what a run saw 
 ```sql
 SELECT t.question, t.answer, r.verdict, r.verifier_version
 FROM bifrost.datasets.tickets AS t
-JOIN bifrost.verification.results AS r ON r.run_id = t.run_id
+JOIN bifrost.verification.executions AS r ON r.run_id = t.run_id AND r.result_id IS NOT NULL
 ```
 
 ## Next
@@ -7824,7 +7864,8 @@ Bifrost is the analytical warehouse inside every Wyrd server. Observations, verd
 
 ```sql
 SELECT verdict, count(*) AS executions
-FROM bifrost.verification.results
+FROM bifrost.verification.executions
+WHERE result_id IS NOT NULL
 GROUP BY verdict
 ```
 
@@ -7852,6 +7893,29 @@ _Diagram `bifrost-pods`: see the web page._
 ## Two ways in
 
 Inside a running service, `run.observe.*` writes rows tied to the run and the exact Card version. For batch jobs, backfills, and notebooks, the `Bifrost` client registers tables, writes rows, and queries them. SQL is read-only.
+
+## Execution records
+
+Two tables hold what SQL can read about Verifier executions:
+
+| Table | One row per | Holds |
+| --- | --- | --- |
+| `bifrost.verification.executions` | Execution, in its latest published status | Status, Verifier, subject, run, group and window, and a judged one's `result_id`, `verdict` and times |
+| `bifrost.verification.execution_history` | Record of an execution, named by `kind` | `input`: what it was given. `progress`: what an ended queued execution recorded. `output`: each requirement's outcome, the steps and the evidence |
+
+A running, cancelled or errored execution has a row in `executions` and no result, so a query over judgments filters `result_id IS NOT NULL` before it counts, orders, limits or joins:
+
+```sql
+SELECT r.verdict, h.output
+FROM bifrost.verification.executions r
+JOIN bifrost.verification.execution_history h ON h.result_id = r.result_id
+WHERE r.result_id IS NOT NULL AND r.verdict = 'failed'
+ORDER BY r.ended_at DESC LIMIT 20
+```
+
+A published row can trail the live execution, and a result can appear before its details.
+
+The same filter belongs in a saved query. A saved query, chart or dashboard runs with the access of whoever opens it, so two readers can see different rows. [Permissions](/wyrd/operate/grant-and-inspect-permissions/#grant-sql-access-to-execution-records) shows how to grant one kind of record alone.
 
 ## Written versus queryable
 
@@ -8024,7 +8088,7 @@ They keep their versions. Every result names the exact Verifier and subject vers
 
 ## Where is the evidence kept?
 
-Each result's summary goes to `bifrost.verification.results`, its requirement outcomes and steps to `bifrost.verification.execution_outputs`, and the pinned inputs to `bifrost.verification.execution_inputs`, all queryable with SQL. The server writes them in the background after it answers. A record is durable once committed to Bifrost's write-ahead log; a server stop or write failure before that can lose it. [What Wyrd retains](/wyrd/understand/how-verification-works/#what-wyrd-retains-and-how-requirements-change) explains the boundary.
+Each execution's status and verdict go to `bifrost.verification.executions`, and its pinned inputs, requirement outcomes and steps to `bifrost.verification.execution_history`, both queryable with SQL. The server writes them in the background after it answers. A record is durable once committed to Bifrost's write-ahead log; a server stop or write failure before that can lose it. [What Wyrd retains](/wyrd/understand/how-verification-works/#what-wyrd-retains-and-how-requirements-change) explains the boundary.
 
 ## Which languages are supported?
 

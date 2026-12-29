@@ -535,7 +535,7 @@ async fn scoped_callers_finish_while_recording_is_held() {
     ]))
     .expect("client");
     let request = BifrostQueryRequest {
-        sql: "SELECT COUNT(*) AS n FROM bifrost.verification.results".to_owned(),
+        sql: "SELECT COUNT(*) AS n FROM bifrost.verification.executions".to_owned(),
         params: Vec::new(),
         deadline_ms: Some(30000),
         profile: false,
@@ -614,7 +614,6 @@ async fn a_held_history_never_delays_the_reply() {
     const HOLD: Duration = Duration::from_secs(3);
     let capture = StatementCapture::installed(&["direct.request", "verification.handle"]);
     let server = WyrdTestServer::builder()
-        .with_selected_progress_for_test()
         .with_wal_sync_delay(HOLD)
         .start_bound()
         .await
@@ -804,33 +803,36 @@ async fn failed_delivery_never_reaches_the_caller_and_records_once() {
         "{details}"
     );
     // The details merge both records, so each is also read as stored.
-    let stored = async |table: &str, column: &str| {
+    let stored = async |column: &str, records: &str| {
         let rows = server
             .retained_records(
                 server.data_tenant_id(),
                 format!(
-                    "SELECT {column} FROM bifrost.verification.{table} \
-                     WHERE execution_id = '{execution}'"
+                    "SELECT {column} FROM bifrost.verification.{records} \
+                     AND execution_id = '{execution}'"
                 ),
             )
             .await
             .expect("recorded rows read");
-        assert_eq!(rows.len(), 1, "one {table} row");
+        assert_eq!(rows.len(), 1, "one {column}");
         rows[0][0].clone().expect("a stored value")
     };
-    let inputs: Value =
-        serde_json::from_str(&stored("execution_inputs", "inputs").await).expect("inputs are JSON");
+    let inputs = stored("inputs", "execution_history WHERE kind = 'input'").await;
+    let inputs: Value = serde_json::from_str(&inputs).expect("inputs are JSON");
     assert_eq!(
         inputs,
         json!({"claim": claim}),
         "only the caller's declarations"
     );
-    let output: Value = serde_json::from_str(&stored("execution_outputs", "output").await)
-        .expect("the output is JSON");
+    let output = stored("output", "execution_history WHERE kind = 'output'").await;
+    let output: Value = serde_json::from_str(&output).expect("the output is JSON");
     assert_eq!(
         output["evidence"],
         json!({"attachment_0": attachment}),
         "only the evidence the engine added"
     );
-    assert_eq!(stored("results", "verdict").await, "passed");
+    assert_eq!(
+        stored("verdict", "executions WHERE result_id IS NOT NULL").await,
+        "passed"
+    );
 }

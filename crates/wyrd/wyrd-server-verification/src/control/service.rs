@@ -49,13 +49,10 @@ use wyrd_sql::queries::verifier_executions::{
 
 use crate::cache::{Db, Target};
 use crate::domain_state::VerificationState;
-use crate::github_delivery::{GithubDeliveries, undelivered};
 use crate::groups::values::SourceReader;
 use crate::history::{FrameOwner, HISTORY_TABLE};
 use crate::hosted::blocks::HostedBlocks;
-use crate::inputs::InputResolver;
 use crate::published::EXECUTIONS_TABLE;
-use crate::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
 use crate::submissions::{AdmissionReply, Queued};
 use crate::telemetry::{ExecutionMode, ExecutionTelemetry};
 use wyrd_server_auth::Caller;
@@ -78,7 +75,6 @@ mod inspection;
 
 pub use direct::ScribeRecording;
 pub(crate) use direct::{CAPACITY_WAIT, HostedEngine};
-use inspection::Source;
 pub(crate) use inspection::{InputDownload, Presented};
 
 use direct::DirectCall;
@@ -113,34 +109,14 @@ const EXECUTE: &str = "verification.execute";
 /// Audit operation of a background submission.
 const ENQUEUE: &str = "verification.enqueue";
 
-/// Every public record table of an execution.
-const RECORD_TABLES: [&str; 6] = [
-    "execution_inputs",
-    "results",
-    "execution_outputs",
-    "execution_events",
-    "evidence",
-    "approvals",
-];
+/// The table approval decisions are read from.
+const APPROVAL_TABLES: [&str; 1] = ["approvals"];
+
+/// The table accepted deferred evidence is read from.
+const EVIDENCE_TABLES: [&str; 1] = ["evidence"];
 
 /// The two tables a selected history and its published ends are stored in.
 const HISTORY_TABLES: [&str; 2] = [HISTORY_TABLE, EXECUTIONS_TABLE];
-
-/// Map an inputs or result encoding failure to its public error.
-///
-/// A Variant limit is the caller's oversized input; every other failure is
-/// a server defect.
-fn payload_error(error: &ResultPayloadError) -> WyrdError {
-    match error {
-        ResultPayloadError::Variant(_) => WyrdError::VerificationInputTooLarge {
-            message: format!("the verification inputs cannot be recorded: {error}"),
-            details: serde_json::json!({}),
-        },
-        _ => WyrdError::internal(format!(
-            "the verification record cannot be encoded: {error}"
-        )),
-    }
-}
 
 /// Seconds a caller refused staging capacity waits before retrying.
 const STAGING_RETRY_AFTER_SECONDS: u64 = 1;
@@ -319,30 +295,18 @@ impl<'a> VerificationControl<'a> {
     ///
     /// Reads the execution as [`Self::retained`](VerificationControl::retained)
     /// does, for direct and queued work alike and whether or not its queue
-    /// row remains, authorizing `verifier:read` on its exact Verifier. A
-    /// direct execution reads as completed once its published result is
-    /// visible, with that result. A queued execution's status, error, and
-    /// result come from the accepted state: a selected
-    /// outcome is read back from its result records under the result
-    /// identity the state selected, with the Verifier and subject the state
-    /// recorded, so a deleted Card or a removed queue row changes nothing; a
-    /// recorded failure answers its status and error. A selected outcome
-    /// answers the queue's status until its queue row commits completion
-    /// with the dispatches; otherwise only unfinished work answers the
-    /// queue's status. Dispatches and a group execution's source
-    /// selection are read from the queue row and the input record. Once the
-    /// queue row is gone, a `pull_request` execution's PR source, generation
-    /// and members are read from its input record, so its recorded GitHub
-    /// delivery is still read for its accepted revision. A result
-    /// Scribe has not yet published leaves `result` absent, so the caller
-    /// polls again. The result is the compact decision: its stored checks
-    /// are skipped, never decoded or compiled.
+    /// row remains, authorizing `executions:read` on its trusted parent. A
+    /// published end answers with its status, error and result; otherwise the
+    /// queue row does, and an outcome its history selected is returned only
+    /// once the row commits completion with the dispatches. A deleted Card or
+    /// a removed queue row changes nothing. Until an end is published or
+    /// committed `result` is absent, so the caller polls again. The result is
+    /// the compact decision: its stored checks are skipped, never decoded or
+    /// compiled.
     ///
     /// # Errors
-    /// The errors of [`Self::retained`](VerificationControl::retained), the
-    /// query error when a record read fails, and
-    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when an execution with no
-    /// queue row has no visible input record.
+    /// The errors of [`Self::retained`](VerificationControl::retained), and a
+    /// registry error when its dispatches cannot be read.
     pub async fn get_execution(
         &self,
         caller: &Caller,
@@ -368,7 +332,6 @@ impl<'a> VerificationControl<'a> {
         let retained = self
             .retained(caller, execution_id, GET_EXECUTION, Action::Read)
             .await?;
-        let records = InputResolver::new(&retained.query, None);
         let identity = retained.identity();
         let summary = retained.summary.clone().unwrap_or_default();
         let selected_result_id = retained.result_id();
@@ -391,7 +354,9 @@ impl<'a> VerificationControl<'a> {
                 group_id: identity
                     .and_then(|identity| identity.group_id.clone())
                     .or(summary.group_id),
-                owner_card_uid: identity.and_then(|identity| identity.owner_card_uid.clone()),
+                owner_card_uid: identity
+                    .and_then(|identity| identity.owner_card_uid.clone())
+                    .or(summary.owner),
                 group: None,
                 pull_request: None,
                 waiting: std::collections::BTreeSet::new(),
@@ -407,55 +372,24 @@ impl<'a> VerificationControl<'a> {
         if retained.dispatched() {
             state.dispatches = self.dispatches(caller, execution_id).await?;
         }
-        let grouped = state.group_id.is_some() && state.owner_card_uid.is_some();
-        let queue_free = retained.queued.is_none() && retained.direct.is_none();
-        let recorded = matches!(retained.source, Source::Records);
-        if let Source::History {
-            admission: Some(admission),
-            ..
-        } = &retained.source
+        match retained
+            .admission
+            .as_ref()
+            .and_then(|input| input.source.as_ref())
         {
-            match &admission.source {
-                Some(vala_verify_history::Source::PullRequest(pins)) => {
-                    state.pull_request = Some(pins.clone());
-                }
-                Some(vala_verify_history::Source::Group(selector)) => {
-                    state.group = Some(selector.snapshot());
-                }
-                _ => {}
+            Some(vala_verify_history::Source::PullRequest(pins)) => {
+                state.pull_request = Some(pins.clone());
             }
+            Some(vala_verify_history::Source::Group(selector)) => {
+                state.group = Some(selector.snapshot());
+            }
+            _ => {}
         }
-        let record = if recorded && (grouped || queue_free) {
-            records.record(execution_id).await?
-        } else {
-            None
-        };
-        if recorded && queue_free {
-            // With no queue row, the input record Scribe acknowledged before
-            // queueing is the one retained source of the PR association.
-            let record = record
-                .as_ref()
-                .ok_or(BifrostError::QueryVisibilityUnavailable)?;
-            state.pull_request = record.pull_request()?;
-        }
-        if let Source::History { delivery, .. } = &retained.source {
-            state.github_delivery.clone_from(delivery);
-        } else if state.pull_request.is_some() {
-            let recorded = GithubDeliveries::new(self.state, caller.data_tenant_id)
-                .recorded(&records, execution_id, retained.revision, state.status)
-                .await?;
-            state.github_delivery = Some(recorded.unwrap_or_else(undelivered));
-        }
+        state.github_delivery.clone_from(&retained.delivery);
         if let Some(failure) = &retained.state.failure {
             state.error = Some(failure.error.clone());
         } else if let Some((_, error)) = &retained.settled {
             state.error.clone_from(error);
-        }
-        if recorded && grouped {
-            state.group = match &record {
-                Some(record) => record.group()?.map(|selector| selector.snapshot()),
-                None => None,
-            };
         }
         if let Some(identity) = identity {
             state.verifier_card_uid = identity.verifier.uid.clone();
@@ -465,8 +399,7 @@ impl<'a> VerificationControl<'a> {
         };
         state.result_id = Some(result_id.to_string());
         state.result = retained
-            .outcome()
-            .await?
+            .outcome()?
             .map(|(run_id, outcome)| VerificationResult {
                 execution_id,
                 run_id,
@@ -565,8 +498,7 @@ impl<'a> VerificationControl<'a> {
         }
         retained.charge_outcome(&mut memory)?;
         let (run_id, mut outcome) = retained
-            .outcome::<OutcomeDetails>()
-            .await?
+            .outcome::<OutcomeDetails>()?
             .ok_or_else(|| execution_not_found(execution_id))?;
         // A declared input wins over a slot the engine added.
         outcome.evidence.append(&mut lists);
@@ -897,10 +829,6 @@ impl<'a> VerificationControl<'a> {
             )
             .await
             .map_err(registry_db_error)?;
-        let subject = target
-            .as_ref()
-            .ok()
-            .map(|target| CardPermissionScope::exact(&target.subject, request.card_uid.clone()));
         let required = match &target {
             Ok(target) => Permission::verifier_run(CardPermissionScope::exact(
                 &target.verifier,
@@ -935,13 +863,9 @@ impl<'a> VerificationControl<'a> {
         })?;
         let execution_id = submission.execution_id;
         let (reply, admitted) = AdmissionReply::channel();
-        if self.state.postgres.wyrd().selects_progress() {
-            match target {
-                Ok(target) => self.submit_selected(caller, &target, submission, reply)?,
-                Err(refusal) => self.submit_refused(caller, refusal, submission, reply)?,
-            }
-        } else {
-            self.submit_recorded(caller, subject.as_ref(), submission, reply)?;
+        match target {
+            Ok(target) => self.submit_selected(caller, &target, submission, reply)?,
+            Err(refusal) => self.submit_refused(caller, refusal, submission, reply)?,
         }
         match admitted.await {
             Ok(SubmissionOutcome::Accepted | SubmissionOutcome::Refused(_)) => {
@@ -984,7 +908,6 @@ impl<'a> VerificationControl<'a> {
         mut submission: Submission,
         reply: AdmissionReply,
     ) -> Result<(), WyrdError> {
-        let capacity = self.state.verification.reserve_submission()?;
         let request = &mut submission.request;
         let input = vala_verify_history::Admission {
             identity: ExecutionIdentity {
@@ -1022,7 +945,7 @@ impl<'a> VerificationControl<'a> {
             &input,
         );
         self.state.verification.submit_history(
-            capacity,
+            || self.state.verification.reserve_submission(),
             key,
             &owner,
             &target.spec,
@@ -1059,66 +982,6 @@ impl<'a> VerificationControl<'a> {
         self.state.verification.submit_refused(
             capacity,
             caller.data_tenant_id,
-            Queued {
-                admission: Admission::Submitted(submission),
-                claim: None,
-                reply: Some(reply),
-            },
-        );
-        Ok(())
-    }
-
-    /// Stage `submission`'s values as its execution's inputs row, naming
-    /// `subject` when its Card resolved, and admit it. The row is encoded
-    /// before any slot is reserved, so an input that cannot be recorded is
-    /// refused as such however full the outbox is.
-    ///
-    /// # Errors
-    /// Returns [`WyrdError::VerificationInputTooLarge`] for inputs past a
-    /// Variant limit, an internal error when the row cannot be encoded, and
-    /// [`WyrdError::VerificationStagingFull`] when an outbox has no slot.
-    fn submit_recorded(
-        &self,
-        caller: &Caller,
-        subject: Option<&CardPermissionScope>,
-        submission: Submission,
-        reply: AdmissionReply,
-    ) -> Result<(), WyrdError> {
-        let now = Utc::now();
-        let row = ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id: submission.execution_id,
-                run_id: submission.request.run_id.as_ref(),
-                // The inputs row records no Verifier version.
-                verifier_version: "",
-                card_uid: &submission.request.card_uid,
-                subject,
-                owner_card_uid: wyrd_runtime::owning_root(
-                    &caller.principal,
-                    &caller.delegation_chain,
-                ),
-                group_id: submission.request.group_id.as_ref(),
-                deployment_environment: submission.request.deployment_environment.as_deref(),
-                binding_id: None,
-                trigger: None,
-                window: None,
-            },
-            &submission.request.verifier_card_uid,
-            now,
-            now,
-        )
-        .inputs(InputRecord::Submitted(&submission))
-        .map_err(|error| payload_error(&error))?;
-        // The staged row is the one store of the submission's values; the
-        // acknowledged handoff carries only its coordination identity.
-        let mut submission = submission;
-        std::mem::take(&mut submission.request.inputs);
-        std::mem::take(&mut submission.request.execution_route_overrides);
-        let capacity = self.state.verification.reserve_submission()?;
-        self.state.verification.submit(
-            capacity,
-            caller.data_tenant_id,
-            row,
             Queued {
                 admission: Admission::Submitted(submission),
                 claim: None,

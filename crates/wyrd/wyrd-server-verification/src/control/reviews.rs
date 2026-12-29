@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use wyrd_server_analytics::query::executions::{
-    ExecutionSelection, VERIFY_PR_REVIEWS, execution_outputs,
+    EXECUTION_OUTPUTS, ExecutionSelection, VERIFY_PR_REVIEWS,
 };
 use wyrd_server_analytics::query::{
     RowMap, Statement, bind_i64, bind_in_list, bind_str, bind_ts, opt_json_value, opt_str,
@@ -202,14 +202,11 @@ pub fn build_members_sql(
     ))
 }
 
-/// The selected lifecycle state and result of exactly `executions`, from the
-/// store's published `lifecycles` when it has them.
-fn build_executions_sql(executions: &[String], lifecycles: bool) -> Statement {
+/// The selected lifecycle state and result of exactly `executions`.
+fn build_executions_sql(executions: &[String]) -> Statement {
     let mut params = Vec::new();
     let ids = bind_in_list(&mut params, executions);
-    let cte = ExecutionSelection::exact_executions(&ids)
-        .over_lifecycles(lifecycles)
-        .cte_sql();
+    let cte = ExecutionSelection::exact_executions(&ids).cte_sql();
     Statement::new(
         format!(
             "{cte} SELECT execution_id, verifier_card_uid, status, verdict, result_id \
@@ -219,16 +216,14 @@ fn build_executions_sql(executions: &[String], lifecycles: bool) -> Statement {
     )
 }
 
-/// The requirements exactly `results` recorded, from the store's published
-/// `lifecycles` when it has them.
-fn build_judgments_sql(results: &[String], lifecycles: bool) -> Statement {
-    let outputs = execution_outputs(lifecycles);
+/// The requirements exactly `results` recorded.
+fn build_judgments_sql(results: &[String]) -> Statement {
     let mut params = Vec::new();
     let ids = bind_in_list(&mut params, results);
     Statement::new(
         format!(
             "SELECT execution_id, result_id, to_json(output -> 'requirements') AS requirements \
-             FROM {outputs} o WHERE result_id IN ({ids})"
+             FROM {EXECUTION_OUTPUTS} o WHERE result_id IN ({ids})"
         ),
         params,
     )
@@ -342,11 +337,7 @@ impl VerifySearch<'_> {
             .map(|member| member.execution_id.to_string())
             .collect();
         let mut recorded = self
-            .query(
-                build_executions_sql(&ids, self.lifecycles()),
-                ids.len(),
-                None,
-            )
+            .query(build_executions_sql(&ids), ids.len(), None)
             .await?
             .iter()
             .map(|row| {
@@ -388,11 +379,7 @@ impl VerifySearch<'_> {
             return Ok(());
         }
         let mut failed = self
-            .query(
-                build_judgments_sql(&results, self.lifecycles()),
-                results.len(),
-                None,
-            )
+            .query(build_judgments_sql(&results), results.len(), None)
             .await?
             .iter()
             .map(|row| {

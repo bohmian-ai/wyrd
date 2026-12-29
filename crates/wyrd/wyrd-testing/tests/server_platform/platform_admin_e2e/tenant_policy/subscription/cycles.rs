@@ -1063,7 +1063,8 @@ async fn a_lower_plan_waits_for_renewal_and_can_be_undone() {
     let query = Request::post("/v1/tenants/test-tenant-1/query")
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
+            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.executions" })
+                .to_string(),
         ))
         .expect("request builds");
     let answer = srv

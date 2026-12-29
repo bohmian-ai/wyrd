@@ -173,7 +173,7 @@ mod tests {
 
     /// Proves the peer service accepts exactly the audit log (for a tenant or
     /// the system owner), the two capture destinations, and the Verifier
-    /// result and execution input tables, and refuses the reserved system tenant elsewhere, every other
+    /// execution tables, and refuses the reserved system tenant elsewhere, every other
     /// table, and malformed ids, all before any Scribe work.
     ///
     /// # Panics
@@ -187,9 +187,8 @@ mod tests {
             (DataTenantId::SYSTEM_OWNER, "bifrost.system.audit_log"),
             (tenant, "bifrost.gateway.calls"),
             (tenant, "bifrost.traces.spans"),
-            (tenant, "bifrost.verification.results"),
-            (tenant, "bifrost.verification.execution_outputs"),
-            (tenant, "bifrost.verification.execution_inputs"),
+            (tenant, "bifrost.verification.executions"),
+            (tenant, "bifrost.verification.execution_history"),
         ] {
             let batch = ScribeCapturePeerGrpc::batch(request(tenant, table)).expect("accepted");
             assert_eq!((batch.tenant, batch.table.fqn()), (tenant, table));
@@ -200,7 +199,10 @@ mod tests {
                 Code::PermissionDenied,
             ),
             (
-                request(DataTenantId::SYSTEM_OWNER, "bifrost.verification.results"),
+                request(
+                    DataTenantId::SYSTEM_OWNER,
+                    "bifrost.verification.executions",
+                ),
                 Code::PermissionDenied,
             ),
             (

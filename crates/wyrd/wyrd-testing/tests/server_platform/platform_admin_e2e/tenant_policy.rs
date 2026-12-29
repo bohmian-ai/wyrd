@@ -1672,7 +1672,7 @@ async fn policy_reads_cost_fixed_statements_however_many_rules() {
         let request = Request::post("/v1/tenants/test-tenant-1/query")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" })
+                json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.executions" })
                     .to_string(),
             ))
             .expect("request builds");

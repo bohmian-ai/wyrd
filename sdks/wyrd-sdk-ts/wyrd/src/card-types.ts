@@ -3863,8 +3863,8 @@ export interface ExecutedQuery {
  *
  * The server mints it for every real-time or queued execution. One
  * application Run can own many executions; scheduled executions have no
- * Run. It keys the execution's `wyrd.verifier_executions` row, its
- * result and input records, and its Operator dispatches. Retries and
+ * Run. It keys the execution's `wyrd.verification_queue` row, its
+ * published lifecycle and history, and its Operator dispatches. Retries and
  * lease reclaims keep it.
  */
 export type ExecutionId = string;
@@ -5881,8 +5881,8 @@ export interface HardwareRecording {
 }
 
 /**
- * How far one execution's history has been projected into
- * `bifrost.verification.execution_events`.
+ * How far one execution's progress has been recorded in
+ * `bifrost.verification.execution_history`.
  *
  * Projection lag delays history only: invocation progress and publications
  * read from the execution's records whatever this reports.
@@ -14830,9 +14830,10 @@ export interface VerificationResult {
 /**
  * Durable identity of one canonical Verification Result.
  *
- * Minted for a completed execution's result: the row in
- * `bifrost.verification.results` and every detail row join on
- * (`data_tenant_id`, `result_id`), and the settled execution points at it.
+ * Minted for a completed execution's result: its row in
+ * `bifrost.verification.executions` and its output in
+ * `bifrost.verification.execution_history` join on (`data_tenant_id`,
+ * `result_id`), and the settled execution points at it.
  */
 export type VerificationResultId = string;
 

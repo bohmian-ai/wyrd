@@ -2035,8 +2035,8 @@ async fn published_workers_and_live_scribes_share_one_plan() -> Result<(), Journ
 }
 
 /// Per-parent verification counts, shaped for [`grouped_counts`].
-const RESULTS_BY_PARENT: &str = "SELECT subject_name AS filter_key, COUNT(*) AS matched \
-     FROM bifrost.verification.results GROUP BY subject_name ORDER BY subject_name";
+const EXECUTIONS_BY_PARENT: &str = "SELECT subject_name AS filter_key, COUNT(*) AS matched \
+     FROM bifrost.verification.executions GROUP BY subject_name ORDER BY subject_name";
 
 /// A Viewer bound at one Service family, and another bound at one exact
 /// version of a second Service, each query through the distributed Oracle
@@ -2059,14 +2059,14 @@ const RESULTS_BY_PARENT: &str = "SELECT subject_name AS filter_key, COUNT(*) AS 
 #[tokio::test]
 #[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
 async fn scoped_readers_query_only_their_parents_records_across_pods() -> Result<(), JourneyError> {
-    use wyrd_client::Principals;
-    use wyrd_client::principals::{
-        CreateServicePrincipalRequest, PermissionScope, ScopedRoleAssignment,
-    };
+    use vala_sql::queries::olap_catalog::ExecutionGrant;
+    use wyrd_client::environment::Environment;
+    use wyrd_client::principals::CreateServicePrincipalRequest;
     use wyrd_client::state::{DeclareOptions, WyrdState};
-    use wyrd_spec::auth::CardPermissionScope;
+    use wyrd_spec::auth::{BindingSubject, CardPermissionScope, PrincipalKindTag};
     use wyrd_spec::envelope::CardKind;
     use wyrd_spec::ids::CardName;
+    use wyrd_testing::verification::ExecutionGrants;
 
     /// Query-only pod every reader's query enters.
     const COORDINATOR: usize = 0;
@@ -2115,18 +2115,30 @@ async fn scoped_readers_query_only_their_parents_records_across_pods() -> Result
     }
     cluster.refresh_snapshots().await?;
 
-    let principals = Principals::connect_with(&producer).await?;
+    // A parent's Viewer reads its executions only beside a summary grant.
+    let server = cluster.server(PRODUCER)?;
+    let user = server.bootstrap_user("access-admin", &["admin"]).await?;
+    let signed_in = WyrdClient::from_environment(Environment::from([
+        ("WYRD_SERVER_URL", server.base_url().ok_or("no public URL")?),
+        ("WYRD_ACCESS_TOKEN", user.jwt().ok_or("no access token")?),
+    ]))?;
+    let grants = ExecutionGrants::connect_with(&signed_in).await?;
     let viewer = async |name: &str, scope: CardPermissionScope| -> Result<_, JourneyError> {
-        let created = principals
+        let created = grants
+            .principals()
             .create_service_principal(&CreateServicePrincipalRequest {
                 name: name.to_owned(),
-                assignments: vec![ScopedRoleAssignment {
-                    role: "viewer".to_owned(),
-                    scope: PermissionScope::Card(scope),
-                }],
+                assignments: Vec::new(),
                 description: None,
                 workload_restriction: None,
             })
+            .await?;
+        let subject = BindingSubject::Principal {
+            id: created.principal_id,
+            kind: PrincipalKindTag::Service,
+        };
+        grants
+            .bind(&subject, &[scope], &[ExecutionGrant::Summary])
             .await?;
         public_client(
             cluster.server(COORDINATOR)?,
@@ -2152,7 +2164,7 @@ async fn scoped_readers_query_only_their_parents_records_across_pods() -> Result
     .await?;
     let admin = public_client(cluster.server(COORDINATOR)?, &admin_key)?;
 
-    let everything = peer_counts(&cluster, &PEERS, &admin, RESULTS_BY_PARENT).await?;
+    let everything = peer_counts(&cluster, &PEERS, &admin, EXECUTIONS_BY_PARENT).await?;
     let names: Vec<&str> = everything.iter().map(|(name, _)| name.as_str()).collect();
     if names != ["other-reply", "support-reply"] || everything.iter().any(|(_, n)| *n == 0) {
         return Err(format!("the administrator must see both parents, saw {everything:?}").into());
@@ -2166,7 +2178,7 @@ async fn scoped_readers_query_only_their_parents_records_across_pods() -> Result
             .filter(|(name, _)| name == visible)
             .cloned()
             .collect();
-        let seen = peer_counts(&cluster, &PEERS, reader, RESULTS_BY_PARENT).await?;
+        let seen = peer_counts(&cluster, &PEERS, reader, EXECUTIONS_BY_PARENT).await?;
         if seen != expected {
             return Err(format!("{visible} reader expected {expected:?}, saw {seen:?}").into());
         }
@@ -2176,7 +2188,7 @@ async fn scoped_readers_query_only_their_parents_records_across_pods() -> Result
             reader,
             &format!(
                 "SELECT subject_name AS filter_key, COUNT(*) AS matched \
-                 FROM bifrost.verification.results WHERE subject_name = '{hidden}' \
+                 FROM bifrost.verification.executions WHERE subject_name = '{hidden}' \
                  GROUP BY subject_name"
             ),
         )
@@ -2190,7 +2202,7 @@ async fn scoped_readers_query_only_their_parents_records_across_pods() -> Result
             reader,
             &format!(
                 "SELECT '{hidden}' AS filter_key, COUNT(*) AS matched \
-                 FROM bifrost.verification.results WHERE subject_name = '{hidden}'"
+                 FROM bifrost.verification.executions WHERE subject_name = '{hidden}'"
             ),
         )
         .await?;

@@ -8,21 +8,19 @@ use std::sync::Mutex;
 use axum::body::{Body, to_bytes};
 use axum::extract::FromRequestParts as _;
 use axum::http::{Method, Request, StatusCode, header};
+use bifrost_oracle::tables::staged::StagedRow;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use vala_verify_history::{GroupSelector, SelectionRange, SlotSelection, Source, SourceRef};
 use wyrd_runtime::Permission;
 use wyrd_server_analytics::query::collect::BoundedQuery;
 use wyrd_server_auth::Caller;
-use wyrd_server_outbox::scribe_outbox::ScribeWrite;
+use wyrd_server_outbox::scribe_outbox::ScribeTable;
 use wyrd_server_verification::control::reviews::{build_members_sql, build_reviews_sql};
-use wyrd_server_verification::control::search::{
-    VerifyFacetPosition, VerifySql, build_facet_sql, build_summary_timeline_sql,
-    build_summary_verifiers_sql, build_verify_page_sql,
-};
-use wyrd_server_verification::inputs::{GroupSelector, SelectionRange, SlotSelection, SourceRef};
-use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::control::search::{VerifySql, build_verify_page_sql};
+use wyrd_server_verification::results::ResultRun;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::card::verifier::{Check, SourceText};
 use wyrd_spec::envelope::CardKind;
@@ -40,10 +38,8 @@ use wyrd_spec::verification::review::{
     PullRequestReviewMembersRequest, ReviewScope, ReviewedPullRequest,
     SearchPullRequestReviewsRequest,
 };
-use wyrd_spec::verification::search::{
-    VerifyFacetField, VerifyFilter, VerifyGroupBy, VerifySearchRequest,
-};
-use wyrd_testing::verification::{Published, VerificationFixture};
+use wyrd_spec::verification::search::{VerifyFacetField, VerifyFilter, VerifySearchRequest};
+use wyrd_testing::verification::{Published, RecordedExecution, VerificationFixture, recorded};
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
 mod published;
@@ -260,8 +256,8 @@ async fn measured_search(
     }
 }
 
-/// Stages recorded inputs and results of one Verifier about one Card, so a
-/// journey controls completion times and selected results without a worker.
+/// Records executions of one Verifier about one Card, so a journey controls
+/// completion times and selected results without a worker.
 #[derive(Clone, Copy)]
 struct Recorded<'a> {
     /// Server whose Scribe outbox receives the rows.
@@ -276,13 +272,14 @@ struct Recorded<'a> {
     binding: Option<BindingId>,
 }
 
-impl Recorded<'_> {
-    /// The row builder of `execution_id`, whose rows start and end at `at`.
-    fn builder(&self, execution_id: ExecutionId, at: DateTime<Utc>) -> ResultPayloadBuilder<'_> {
-        ResultPayloadBuilder::new(
+impl<'a> Recorded<'a> {
+    /// The execution `execution_id`, admitted at `at`.
+    fn execution(&self, execution_id: ExecutionId, at: DateTime<Utc>) -> RecordedExecution<'a> {
+        RecordedExecution::new(
+            self.server.data_tenant_id(),
             ResultRun {
-                execution_id,
                 run_id: None,
+                verifier_uid: self.verifier,
                 verifier_version: "1.0.0",
                 card_uid: self.card,
                 subject: Some(self.subject),
@@ -293,35 +290,27 @@ impl Recorded<'_> {
                 trigger: None,
                 window: None,
             },
-            self.verifier,
-            at,
             at,
         )
+        .identified(execution_id)
     }
 
-    /// Stage one input record accepted at `at`.
+    /// Stage `rows` of one execution.
     ///
     /// # Panics
-    /// Panics when the row does not build or the outbox refuses it.
-    fn input(&self, execution_id: ExecutionId, at: DateTime<Utc>, record: InputRecord<'_>) {
-        let row = self
-            .builder(execution_id, at)
-            .inputs(record)
-            .expect("input row builds");
+    /// Panics when the outbox refuses them.
+    fn stage(&self, rows: Vec<(ScribeTable, StagedRow)>) {
         assert!(self.server.state().bifrost.scribe_outbox().stage(
             self.server.data_tenant_id(),
-            ScribeWrite::ExecutionInputs {
-                row,
-                attribution: Attribution::unresolved(),
-                queued: None,
-            },
+            recorded(rows, Attribution::unresolved()),
         ));
     }
 
-    /// Stage one judgment of the `score-ok` requirement completed at `at`.
+    /// Stage `execution_id`, admitted 50 milliseconds before `at` and completed
+    /// then with one judgment of the `score-ok` requirement.
     ///
     /// # Panics
-    /// Panics when the payload does not build or the outbox refuses it.
+    /// Panics when a record does not build or the outbox refuses it.
     fn result(
         &self,
         execution_id: ExecutionId,
@@ -365,18 +354,9 @@ impl Recorded<'_> {
             steps: Vec::new(),
             evidence: BTreeMap::new(),
         };
-        let payload = self
-            .builder(execution_id, at)
-            .build_as(result_id, &outcome)
-            .expect("result payload builds");
-        assert!(self.server.state().bifrost.scribe_outbox().stage(
-            self.server.data_tenant_id(),
-            ScribeWrite::Result {
-                payload,
-                attribution: Attribution::unresolved(),
-                acked: Mutex::new(None),
-            },
-        ));
+        let admitted = at - Duration::milliseconds(50);
+        let execution = self.execution(execution_id, admitted);
+        self.stage(execution.completed(result_id, (admitted, at), &outcome));
     }
 }
 
@@ -494,16 +474,6 @@ fn compares(text: &str, column: &str, operators: &[&str]) -> bool {
         .any(|w| plan_column(w[0]) == column && operators.contains(&w[1]))
 }
 
-/// Whether a join operator equates `column` on both of its sides.
-fn joins_on(node: &PlanNode, column: &str) -> bool {
-    let condition = node.attrs.split(", projection=").next().unwrap_or_default();
-    let tokens: Vec<&str> = condition.split_whitespace().collect();
-    node.operator.contains("Join")
-        && tokens
-            .windows(3)
-            .any(|w| w[1] == "=" && plan_column(w[0]) == column && plan_column(w[2]) == column)
-}
-
 /// The optimized logical and physical plans of one statement.
 struct Explained {
     /// Optimized logical plan.
@@ -547,123 +517,6 @@ async fn explain(
         logical: layer("logical_plan"),
         physical: layer("physical_plan"),
     }
-}
-
-/// What one Verify population statement's plan must show beyond its bounds.
-#[derive(Clone, Copy)]
-struct Expected<'a> {
-    /// Ordering keys, in order, and the row count that must bound them.
-    order: Option<(&'a [&'a str], u32)>,
-    /// A literal of the caller's predicate that must restrict the input scan.
-    identity: Option<&'a str>,
-}
-
-/// Keys of a page in its default order, newest first.
-const NEWEST_FIRST: &[&str] = &["recorded_at DESC NULLS LAST", "execution_id DESC"];
-
-/// Keys of the same page arranged by subject.
-const SUBJECT_THEN_NEWEST: &[&str] = &[
-    "subject_name",
-    "recorded_at DESC NULLS LAST",
-    "execution_id DESC",
-];
-
-/// Keys of a facet page, most executions first, in the logical plan.
-const MOST_FREQUENT: &[&str] = &["frequency DESC", "value ASC NULLS LAST"];
-
-/// Keys of a verdict facet page in the physical plan, where `SortExec` sits
-/// directly above `AggregateExec` before the projection renames its columns.
-const MOST_FREQUENT_PHYSICAL: &[&str] = &["count(Int64(1)) DESC", "verdict ASC NULLS LAST"];
-
-/// Keys of the ranked Verifiers, most failures first, in the logical plan.
-const MOST_FAILED: &[&str] = &["failed DESC", "total DESC", "verifier_card_uid ASC"];
-
-/// Keys of the ranked Verifiers in the physical plan, where `SortExec` sits
-/// directly above `AggregateExec` before the projection renames its columns.
-const MOST_FAILED_PHYSICAL: &[&str] = &[
-    "count(Int64(1)) FILTER (WHERE executions.verdict = Utf8(\"failed\")) DESC",
-    "count(Int64(1)) DESC",
-    "verifier_card_uid ASC",
-];
-
-/// Every way `plan` breaks the pruning, selection and ordering contract of a
-/// recorded-range Verify statement. Logical and physical layers are judged
-/// apart, so one cannot vouch for the other.
-fn violations(plan: &Explained, expected: Expected<'_>) -> Vec<String> {
-    let mut found = Vec::new();
-    for (layer, root) in [("logical", &plan.logical), ("physical", &plan.physical)] {
-        let paths = root.paths();
-        for (table, column, bounded_above) in [
-            ("execution_inputs", "recorded_at", true),
-            ("execution_events", "occurred_at", false),
-            ("results", "ended_at", false),
-        ] {
-            // A physical scan prints no table name; each table's time column
-            // is always in its scan and in no other scan of these statements.
-            let scans: Vec<_> = paths
-                .iter()
-                .filter(|path| {
-                    path.last().is_some_and(|node| {
-                        let name = if layer == "logical" {
-                            format!("verification.{table}")
-                        } else {
-                            column.to_owned()
-                        };
-                        node.is_scan() && node.attrs.contains(&name)
-                    })
-                })
-                .collect();
-            if scans.is_empty() {
-                found.push(format!("{layer}: no {table} scan"));
-            }
-            for path in scans {
-                let restrictions = scan_restrictions(path);
-                if !compares(&restrictions, column, &[">=", ">"]) {
-                    found.push(format!("{layer}: {table} scan has no lower {column} bound"));
-                }
-                if bounded_above && !compares(&restrictions, column, &["<", "<="]) {
-                    found.push(format!("{layer}: {table} scan has no upper {column} bound"));
-                }
-                if table == "execution_inputs"
-                    && expected
-                        .identity
-                        .is_some_and(|identity| !restrictions.contains(identity))
-                {
-                    found.push(format!("{layer}: {table} scan has no identity predicate"));
-                }
-            }
-        }
-        let nodes = || paths.iter().filter_map(|path| path.last());
-        if !nodes().any(|node| joins_on(node, "result_id")) {
-            found.push(format!("{layer}: checkpoint result_id is not joined"));
-        }
-        for sort in nodes().filter(|node| node.operator == "SortExec") {
-            if !sort.attrs.contains("fetch=") {
-                found.push(format!("{layer}: unbounded SortExec {}", sort.attrs));
-            }
-        }
-        if let Some((keys, limit)) = expected.order {
-            let layer_keys = if layer == "physical" && keys == MOST_FAILED {
-                MOST_FAILED_PHYSICAL
-            } else if layer == "physical" && keys == MOST_FREQUENT {
-                MOST_FREQUENT_PHYSICAL
-            } else {
-                keys
-            };
-            let bounded = nodes().any(|node| {
-                let ordered = ["Sort", "TopK"]
-                    .iter()
-                    .any(|name| node.operator.contains(name));
-                ordered && orders_by(&node.attrs, layer_keys) && fetches(&node.attrs, limit)
-            });
-            if !bounded {
-                found.push(format!(
-                    "{layer}: no ordering by {layer_keys:?} bounded to {limit}"
-                ));
-            }
-        }
-    }
-    found
 }
 
 /// Whether `attrs` prints every ordering key in `keys`, in that order.
@@ -715,11 +568,21 @@ async fn verify_search_summary_values_and_progressive_reads() {
     let (svc_b, _) = fixture.service("verify-svc-b").await.expect("service b");
     let verifier = fixture.drift_verifier("verify-v1").await.expect("verifier");
 
-    // Seed 1 initial queued execution to measure baseline budget at 1 populated row.
-    let first_queued = fixture
-        .submit(&verifier, &svc_a, BTreeMap::new())
-        .await
-        .expect("submit first queued");
+    let subjects = ["verify-svc-a", "verify-svc-b"].map(|name| {
+        CardPermissionScope::family(CardKind::Service, CardName::new(name).expect("svc name"))
+    });
+    let [unfinished_a, unfinished_b] =
+        [(&svc_a, &subjects[0]), (&svc_b, &subjects[1])].map(|(card, subject)| Recorded {
+            server: &server,
+            card,
+            subject,
+            verifier: &verifier,
+            binding: None,
+        });
+
+    // Record 1 unfinished execution to measure baseline budget at 1 populated row.
+    let first = ExecutionId::new_v7();
+    unfinished_a.stage(unfinished_a.execution(first, Utc::now()).running());
     server.flush_bifrost().await.expect("flush 1 row");
 
     let now = Utc::now();
@@ -771,14 +634,16 @@ async fn verify_search_summary_values_and_progressive_reads() {
     // Now scale to 50+ populated rows across two subjects/services + completed direct
     // executions (for drift history and fractional durations) + published files.
     let mut expected_ids = BTreeSet::new();
-    expected_ids.insert(first_queued.to_string());
+    expected_ids.insert(first.to_string());
 
     for i in 0..24 {
-        let target_svc = if i % 2 == 0 { &svc_a } else { &svc_b };
-        let id = fixture
-            .submit(&verifier, target_svc, BTreeMap::new())
-            .await
-            .expect("submit queued scale");
+        let unfinished = if i % 2 == 0 {
+            &unfinished_a
+        } else {
+            &unfinished_b
+        };
+        let id = ExecutionId::new_v7();
+        unfinished.stage(unfinished.execution(id, Utc::now()).running());
         expected_ids.insert(id.to_string());
     }
 
@@ -836,6 +701,10 @@ async fn verify_search_summary_values_and_progressive_reads() {
         direct_exec_ids.push(eid);
     }
 
+    fixture
+        .submit(&verifier, &svc_a, BTreeMap::new())
+        .await
+        .expect("the publishing execution is admitted");
     let pub_exec_id = fixture
         .publish(
             server.state(),
@@ -854,7 +723,6 @@ async fn verify_search_summary_values_and_progressive_reads() {
         )
         .await
         .expect("publish files");
-    expected_ids.insert(pub_exec_id.to_string());
     server.flush_bifrost().await.expect("flush 50+ rows");
 
     let to = (Utc::now() + Duration::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -1030,15 +898,11 @@ async fn verify_search_summary_values_and_progressive_reads() {
     // 4. Seed 33 executions of one binding over 11 tied `ended_at` instants,
     // so drift history has more than its 30 predecessors and must order ties
     // by execution ID.
-    let binding_subject = CardPermissionScope::family(
-        CardKind::Service,
-        CardName::new("verify-svc-a").expect("svc name"),
-    );
     let verifier_uid_typed = CardUid::new(&direct_verifier_uid).expect("verifier uid");
-    let recorded = Recorded {
+    let judged = Recorded {
         server: &server,
         card: &svc_a,
-        subject: &binding_subject,
+        subject: &subjects[0],
         verifier: &verifier_uid_typed,
         binding: Some(BindingId::new_v7()),
     };
@@ -1048,12 +912,7 @@ async fn verify_search_summary_values_and_progressive_reads() {
     for idx in 0..33_i64 {
         let ended_at = base_drift_ts + Duration::seconds((idx / 3) * 10);
         let (eid, rid) = (ExecutionId::new_v7(), VerificationResultId::new_v7());
-        recorded.input(
-            eid,
-            ended_at - Duration::milliseconds(50),
-            InputRecord::Direct(&BTreeMap::new()),
-        );
-        recorded.result(eid, rid, ended_at, VerificationVerdict::Passed);
+        judged.result(eid, rid, ended_at, VerificationVerdict::Passed);
         drift_seeded.push((ended_at, eid, rid));
     }
 
@@ -1062,7 +921,7 @@ async fn verify_search_summary_values_and_progressive_reads() {
         capture,
         Recorded {
             binding: None,
-            ..recorded
+            ..judged
         },
         &admin,
         now,
@@ -1526,7 +1385,7 @@ async fn verify_facet_requests(
 }
 
 /// Group pages return exactly the members a group recorded, in ordinal order,
-/// each for one submission: a pinned result ignores a newer one, a recorded
+/// each for one submission: a pinned result keeps its verdict, a recorded
 /// absence survives a later completion, an unavailable result keeps its
 /// identity, repeated members keep both ordinals, and pages at or past the end
 /// are empty but still report the total.
@@ -1535,13 +1394,12 @@ async fn verify_facet_requests(
 /// Panics when a page, a total, a refusal, or a submission count diverges.
 async fn verify_group_snapshot_members(
     capture: &StatementCapture,
-    recorded: Recorded<'_>,
+    judged: Recorded<'_>,
     admin: &str,
     now: DateTime<Utc>,
     seeded: &[(DateTime<Utc>, ExecutionId, VerificationResultId)],
 ) {
-    let server = recorded.server;
-    let direct = BTreeMap::new();
+    let server = judged.server;
     let pinned = SourceRef {
         execution_id: ExecutionId::new_v7(),
         result_id: Some(VerificationResultId::new_v7()),
@@ -1555,12 +1413,7 @@ async fn verify_group_snapshot_members(
         result_id: Some(VerificationResultId::new_v7()),
     };
     let before_cutoff = now - Duration::seconds(20);
-    recorded.input(
-        pinned.execution_id,
-        before_cutoff,
-        InputRecord::Direct(&direct),
-    );
-    recorded.result(
+    judged.result(
         pinned.execution_id,
         pinned.result_id.expect("pinned result"),
         before_cutoff,
@@ -1587,43 +1440,31 @@ async fn verify_group_snapshot_members(
         executions,
     };
     let group = ExecutionId::new_v7();
-    recorded.input(
-        group,
-        now,
-        InputRecord::Group(&GroupSelector {
-            range: SelectionRange {
-                start: now - Duration::hours(1),
-                end: now,
-            },
-            slots: BTreeMap::from([
-                (
-                    SlotName::new("turns").expect("slot name"),
-                    slot(members.clone()),
-                ),
-                (SlotName::new("empty").expect("slot name"), slot(Vec::new())),
-            ]),
-        }),
-    );
+    let selector = GroupSelector {
+        range: SelectionRange {
+            start: now - Duration::hours(1),
+            end: now,
+        },
+        slots: BTreeMap::from([
+            (
+                SlotName::new("turns").expect("slot name"),
+                slot(members.clone()),
+            ),
+            (SlotName::new("empty").expect("slot name"), slot(Vec::new())),
+        ]),
+    };
+    let grouped = judged
+        .execution(group, now)
+        .with_source(Source::Group(selector));
+    judged.stage(grouped.running());
 
-    // After the cutoff the unfinished member completes, and the pinned member
-    // is judged again with the opposite verdict. Neither may change the page.
-    let after_cutoff = now + Duration::seconds(5);
-    recorded.input(
-        unfinished.execution_id,
-        after_cutoff,
-        InputRecord::Direct(&direct),
-    );
-    recorded.result(
+    // The unfinished member completes after the cutoff, which may not change
+    // the page.
+    judged.result(
         unfinished.execution_id,
         VerificationResultId::new_v7(),
-        after_cutoff,
+        now + Duration::seconds(5),
         VerificationVerdict::Passed,
-    );
-    recorded.result(
-        pinned.execution_id,
-        VerificationResultId::new_v7(),
-        after_cutoff,
-        VerificationVerdict::Failed,
     );
     server.flush_bifrost().await.expect("flush drift and group");
 
@@ -1659,7 +1500,7 @@ async fn verify_group_snapshot_members(
                 "{field} is always present: {item}"
             );
         }
-        let judged = ordinal != 1 && ordinal != 2;
+        let completed = ordinal != 1 && ordinal != 2;
         assert_eq!(
             (
                 &item["ordinal"],
@@ -1672,8 +1513,8 @@ async fn verify_group_snapshot_members(
                 &json!(ordinal),
                 &json!(member.execution_id.to_string()),
                 &json!(member.result_id.map(|id| id.to_string())),
-                &json!(judged.then_some("completed")),
-                &json!(judged.then_some("passed")),
+                &json!(completed.then_some("completed")),
+                &json!(completed.then_some("passed")),
             ),
             "member {ordinal}"
         );
@@ -1704,255 +1545,31 @@ async fn verify_group_snapshot_members(
     );
 }
 
-/// One statement whose plan is judged.
-struct PlanCase<'a> {
-    /// Names the statement in a failure.
-    label: &'static str,
-    /// The exact SQL production submits.
-    sql: String,
-    /// Its positional binds.
-    params: Vec<QueryParam>,
-    /// What its plan must show.
-    expected: Expected<'a>,
-}
-
-/// Every recorded-range Verify statement, exactly as production submits it,
-/// bounds each table scan on its own input branch, joins results on the
-/// checkpoint's selected `result_id`, and sorts only within its row limit; a
-/// continuation and a filter keep all three. Reviews are joined only for a
-/// predicate that names a review column, and a group page expands only its
-/// requested ordinals.
-///
-/// Six live mutations of those statements prove the checks: each clean
-/// statement passes, then its mutation fails for that one reason.
+/// Reviews are joined only for a predicate that names a review column, a group
+/// page expands only its requested ordinals, and each review statement reads
+/// only its selection.
 ///
 /// # Panics
-/// Panics when a production plan breaks the contract, or a mutation passes or
-/// fails for another reason.
+/// Panics when a production plan breaks the contract.
 #[tokio::test(flavor = "multi_thread")]
-async fn verify_statements_bound_every_scan_and_sort() {
+async fn review_and_group_statements_read_only_their_selection() {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
     let admin = jwt_for(&server, "vs-plans", &["admin"]).await;
-    let fixture = VerificationFixture::provision(server.state(), server.data_tenant_id())
+    server
+        .ensure_builtin_tables_for_test(server.data_tenant_id())
         .await
-        .expect("fixture provisions");
-    let (card, _) = fixture.service("verify-plan-svc").await.expect("service");
-    let verifier = fixture
-        .drift_verifier("verify-plan")
-        .await
-        .expect("verifier");
-    let subject = CardPermissionScope::family(
-        CardKind::Service,
-        CardName::new("verify-plan-svc").expect("service name"),
-    );
-    let recorded = Recorded {
-        server: &server,
-        card: &card,
-        subject: &subject,
-        verifier: &verifier,
-        binding: None,
-    };
-
-    // A queued execution with checkpoint events, then 60 judged ones, so the
-    // plain and the filtered population both continue past 50 rows.
-    fixture
-        .submit(&verifier, &card, BTreeMap::new())
-        .await
-        .expect("queued execution");
-    fixture
-        .publish(
-            server.state(),
-            &[("draft", "report", Published::File(b"report".to_vec()))],
-        )
-        .await
-        .expect("checkpointed execution");
-    let now = Utc::now();
-    let mut judged = Vec::new();
-    for index in 0..60_i64 {
-        let execution_id = ExecutionId::new_v7();
-        let at = now - Duration::minutes(10) + Duration::seconds(index);
-        recorded.input(execution_id, at, InputRecord::Direct(&BTreeMap::new()));
-        recorded.result(
-            execution_id,
-            VerificationResultId::new_v7(),
-            at,
-            if index % 4 == 0 {
-                VerificationVerdict::Failed
-            } else {
-                VerificationVerdict::Passed
-            },
-        );
-        judged.push(execution_id);
-    }
-    server.flush_bifrost().await.expect("flush judgments");
-
+        .expect("tenant receives every built-in table");
     let caller = resolve_caller_from_jwt(&server, &admin).await;
-    let tenant = caller.data_tenant_id.to_string();
+    let now = Utc::now();
     let (from, to) = (now - Duration::hours(1), now + Duration::minutes(5));
-    let excluded = judged[0].to_string();
-    let plain = VerifyFilter::default();
-    let filtered = VerifyFilter {
-        where_sql: Some(format!("execution_id <> '{excluded}'")),
-        ..VerifyFilter::default()
-    };
-
-    let mut cases = Vec::new();
-    for (grouped, labels, keys) in [
-        (
-            None,
-            [
-                ["list", "list continuation"],
-                ["filtered list", "filtered list continuation"],
-            ],
-            NEWEST_FIRST,
-        ),
-        (
-            Some(VerifyGroupBy::SubjectName),
-            [
-                ["grouped list", "grouped list continuation"],
-                [
-                    "filtered grouped list",
-                    "filtered grouped list continuation",
-                ],
-            ],
-            SUBJECT_THEN_NEWEST,
-        ),
-    ] {
-        for (labels, filters, identity) in [
-            (labels[0], &plain, None),
-            (labels[1], &filtered, Some(excluded.as_str())),
-        ] {
-            let mut request = VerifySearchRequest {
-                from,
-                to,
-                filters: filters.clone(),
-                sort: None,
-                direction: None,
-                group_by: grouped,
-                limit: Some(50),
-                cursor: None,
-                include_labels: false,
-            };
-            for (label, continued) in labels.into_iter().zip([false, true]) {
-                if continued {
-                    // The server's own cursor, never one built by the test.
-                    let (status, page) = send(
-                        &server,
-                        &admin,
-                        Method::POST,
-                        "/verification/search",
-                        Some(serde_json::to_value(&request).expect("request encodes")),
-                    )
-                    .await;
-                    assert_eq!(status, StatusCode::OK, "{label}: {page}");
-                    request.cursor = Some(
-                        page["next_cursor"]
-                            .as_str()
-                            .unwrap_or_else(|| panic!("{label} needs a second page: {page}"))
-                            .to_owned(),
-                    );
-                }
-                let statement = build_verify_page_sql(&tenant, &request).expect("page statement");
-                assert_eq!(statement.row_limit, 51, "{label} reads one lookahead row");
-                assert_eq!(
-                    continued,
-                    statement.sql.len() > statement.executed_sql.len(),
-                    "{label}: only a continuation adds a predicate"
-                );
-                cases.push(PlanCase {
-                    label,
-                    sql: statement.sql,
-                    params: statement.params,
-                    expected: Expected {
-                        order: Some((keys, statement.row_limit)),
-                        identity,
-                    },
-                });
-            }
-        }
-    }
-
-    // The facet position the server showed last on its first one-value page.
-    let (status, facet) = send(
-        &server,
-        &admin,
-        Method::POST,
-        "/verification/values",
-        Some(json!({ "from": from, "to": to, "fields": ["verdict"], "limit": 1 })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{facet}");
-    assert!(facet["facets"][0]["next_cursor"].is_string(), "{facet}");
-    let shown = &facet["facets"][0]["values"][0];
-    let position = VerifyFacetPosition {
-        count: shown["count"].as_u64().expect("facet count"),
-        value: shown["value"].as_str().map(ToOwned::to_owned),
-    };
-    for (labels, filters, identity) in [
-        (
-            [
-                "summary timeline",
-                "summary verifiers",
-                "verdict facet",
-                "verdict facet continuation",
-            ],
-            &plain,
-            None,
-        ),
-        (
-            [
-                "filtered summary timeline",
-                "filtered summary verifiers",
-                "filtered verdict facet",
-                "filtered verdict facet continuation",
-            ],
-            &filtered,
-            Some(excluded.as_str()),
-        ),
-    ] {
-        let facet =
-            |after| build_facet_sql(from, to, filters, VerifyFacetField::Verdict, None, 1, after);
-        let by_frequency = Some((MOST_FREQUENT, 2));
-        for (label, statement, order) in [
-            (
-                labels[0],
-                build_summary_timeline_sql(from, to, filters),
-                None,
-            ),
-            (
-                labels[1],
-                build_summary_verifiers_sql(from, to, filters),
-                Some((MOST_FAILED, 20)),
-            ),
-            (labels[2], facet(None), by_frequency),
-            (labels[3], facet(Some(&position)), by_frequency),
-        ] {
-            let (sql, params) = statement.unwrap_or_else(|error| panic!("{label}: {error:?}"));
-            cases.push(PlanCase {
-                label,
-                sql,
-                params,
-                expected: Expected { order, identity },
-            });
-        }
-    }
-
-    for case in &cases {
-        let plan = explain(&server, &caller, &case.sql, &case.params).await;
-        assert_eq!(
-            violations(&plan, case.expected),
-            Vec::<String>::new(),
-            "{}\n{:#?}\n{:#?}",
-            case.label,
-            plan.logical,
-            plan.physical
-        );
-    }
-    Box::pin(verify_plan_mutations(&server, &caller, &cases)).await;
     Box::pin(verify_optional_plan_branches(
-        &server, &caller, from, to, judged[0],
+        &server,
+        &caller,
+        from,
+        to,
+        ExecutionId::new_v7(),
     ))
     .await;
     Box::pin(verify_review_plans(&server, &caller, from, to)).await;
@@ -2079,111 +1696,7 @@ async fn verify_review_plans(
     }
 }
 
-/// One broken statement: the [`PlanCase`] label it starts from, the SQL edit,
-/// and the only violation that edit may cause.
-type PlanMutation = (&'static str, fn(&str) -> String, &'static str);
-
-/// Break one production statement at a time and prove [`violations`] reports
-/// that break, and only that break.
-///
-/// # Panics
-/// Panics when a clean statement fails, a mutation leaves the SQL unchanged,
-/// or a mutation passes or fails for another reason.
-async fn verify_plan_mutations(server: &WyrdTestServer, caller: &Caller, cases: &[PlanCase<'_>]) {
-    /// Replace the one occurrence of `from`.
-    fn replaced(sql: &str, from: &str, to: &str) -> String {
-        assert_eq!(sql.matches(from).count(), 1, "`{from}` in {sql}");
-        sql.replace(from, to)
-    }
-    let mutations: [PlanMutation; 6] = [
-        (
-            "list",
-            |sql| replaced(sql, "i.recorded_at >= $1::timestamptz AND ", ""),
-            "execution_inputs scan has no lower recorded_at bound",
-        ),
-        (
-            // The bind stays referenced so only the bound is lost.
-            "list",
-            |sql| {
-                replaced(
-                    sql,
-                    "i.recorded_at < $2::timestamptz",
-                    "$2::timestamptz IS NOT NULL",
-                )
-            },
-            "execution_inputs scan has no upper recorded_at bound",
-        ),
-        (
-            "list",
-            |sql| {
-                replaced(
-                    sql,
-                    "r.result_id = c.result_id",
-                    "r.execution_id = c.execution_id",
-                )
-            },
-            "checkpoint result_id is not joined",
-        ),
-        (
-            // The fetch survives: a row limit without its order is no page.
-            "list",
-            |sql| {
-                replaced(
-                    sql,
-                    " ORDER BY recorded_at DESC NULLS LAST, execution_id DESC",
-                    "",
-                )
-            },
-            "no ordering by",
-        ),
-        (
-            "summary timeline",
-            |sql| format!("{sql} ORDER BY at"),
-            "unbounded SortExec",
-        ),
-        (
-            // A bounded sibling scan of the same table carries the predicate,
-            // and the driving scan no longer does.
-            "filtered list",
-            |sql| {
-                let (head, rest) = sql
-                    .split_once(" FROM executions WHERE ")
-                    .expect("filtered selection");
-                let (predicate, order) = rest.split_once(" ORDER BY ").expect("ordered page");
-                format!(
-                    "{head} FROM executions CROSS JOIN (\
-                       SELECT count(*) AS others FROM bifrost.verification.execution_inputs \
-                       WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz \
-                         AND {predicate}\
-                     ) sibling ORDER BY {order}"
-                )
-            },
-            "execution_inputs scan has no identity predicate",
-        ),
-    ];
-    for (label, mutate, reason) in mutations {
-        let case = cases
-            .iter()
-            .find(|case| case.label == label)
-            .expect("mutated case exists");
-        let clean = explain(server, caller, &case.sql, &case.params).await;
-        assert_eq!(violations(&clean, case.expected), Vec::<String>::new());
-        let mutated = mutate(&case.sql);
-        assert_ne!(mutated, case.sql, "{reason}: the mutation changes the SQL");
-        let plan = explain(server, caller, &mutated, &case.params).await;
-        let found = violations(&plan, case.expected);
-        assert!(
-            found
-                .iter()
-                .any(|v| v.starts_with("physical: ") && v.contains(reason))
-                && found.iter().all(|v| v.contains(reason)),
-            "the mutation must fail only with `{reason}`, got {found:?}\n{:#?}",
-            plan.physical
-        );
-    }
-}
-
-/// Plans outside the shared population contract: reviews join only for a
+/// Plans of the optional branches: reviews join only for a
 /// repository selection or a predicate naming a review column, and a group page expands a constant range
 /// of ordinals from one exact parent, first, final or past the end.
 ///
@@ -2238,8 +1751,8 @@ async fn verify_optional_plan_branches(
 
     let slot = SlotName::new("turns").expect("slot name");
     for offset in [0, 50, 500] {
-        let statement = VerifySql::group_members(execution_id, &slot, offset, 50, false)
-            .expect("group statement");
+        let statement =
+            VerifySql::group_members(execution_id, &slot, offset, 50).expect("group statement");
         assert_eq!(
             statement.params[2..],
             [

@@ -1,5 +1,4 @@
-//! Groups selected from published lifecycles and stored history, on a queue
-//! that selects progress.
+//! Groups selected from published lifecycles and stored history.
 //!
 //! The server runs no worker of its own. A test starts one only to publish or
 //! run sources, with every group still held, and stops it before it brings a
@@ -7,6 +6,8 @@
 
 use std::cell::Cell;
 
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
@@ -16,6 +17,8 @@ use vala_verify_history::{
 };
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
 use wyrd_runtime::resources::ByteLedger;
+use wyrd_server_auth::SystemReadAuthority;
+use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_verification::fault::PublicationFault;
 use wyrd_server_verification::submissions::SubmissionSink;
 use wyrd_server_verification::{FrameOwner, StoredHistory};
@@ -95,7 +98,7 @@ struct Facts {
     agent: CardUid,
 }
 
-/// The support Service on a queue that selects progress.
+/// The support Service, whose groups each test selects itself.
 struct Selecting {
     /// The Service and its server.
     support: Support,
@@ -116,28 +119,14 @@ async fn until(what: &str, done: impl AsyncFn() -> bool) {
 }
 
 impl Selecting {
-    /// Start the server on the isolated queue with the support Service.
+    /// Start the server with the support Service.
     ///
     /// # Panics
-    /// Panics when the server does not serve that queue or a fixture fails.
+    /// Panics when the server does not start or a fixture fails.
     async fn start() -> Self {
-        let server = Box::pin(
-            WyrdTestServer::builder()
-                .with_selected_progress_for_test()
-                .start_bound(),
-        )
-        .await
-        .expect("bound server starts");
-        assert!(
-            server.state().postgres.wyrd().selects_progress(),
-            "the isolated queue is installed"
-        );
-        for table in ["execution_history", "executions"] {
-            server
-                .ensure_builtin_table_for_test(server.data_tenant_id(), "verification", table)
-                .await
-                .expect("the isolated table exists");
-        }
+        let server = Box::pin(WyrdTestServer::builder().start_bound())
+            .await
+            .expect("bound server starts");
         let pool = server
             .pg_fixture()
             .superuser_pool()

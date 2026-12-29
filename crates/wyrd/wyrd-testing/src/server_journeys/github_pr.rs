@@ -266,36 +266,6 @@ impl Deployment {
             .expect("delivery sends")
     }
 
-    /// The table holding this server's executions: the queue that selects
-    /// progress when its isolated store is installed.
-    #[must_use]
-    pub fn queue(&self) -> &'static str {
-        if self.server.state().postgres.wyrd().selects_progress() {
-            "wyrd.verification_queue"
-        } else {
-            "wyrd.verifier_executions"
-        }
-    }
-
-    /// Require that this server's executions select progress, and create the
-    /// two tables their published records go to. A restarted server is asked
-    /// again, since its builder must select progress too.
-    ///
-    /// # Panics
-    /// Panics when the server serves the ordinary queue or a table is not made.
-    pub async fn require_selected(&self) {
-        assert!(
-            self.server.state().postgres.wyrd().selects_progress(),
-            "the isolated queue is installed"
-        );
-        for table in ["execution_history", "executions"] {
-            self.server
-                .ensure_builtin_table_for_test(self.server.data_tenant_id(), "verification", table)
-                .await
-                .expect("the isolated table exists");
-        }
-    }
-
     /// What `jwt` reads of `execution` in the two published sources, once its
     /// newest lifecycle stands at `status`: the result that lifecycle names, or
     /// `-`, and the kinds of its selected history, in order.
@@ -345,15 +315,14 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+        let rows = sqlx::query_as::<_, Row>(
             "SELECT execution_id, status, error->>'code' AS code,
                     pull_request->'head'->>'sha' AS head,
                     next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
-               FROM {}
+               FROM wyrd.verification_queue
               WHERE origin = 'pull_request' AND (pull_request->>'number')::bigint = $1
               ORDER BY pr_observed_at, binding_id",
-            self.queue()
-        )))
+        )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
         .await
@@ -362,11 +331,11 @@ impl Deployment {
         rows
     }
 
-    /// Wait until the newest recorded status of every one of `executions`, read
+    /// Wait until the published status of every one of `executions`, read
     /// through the editor's SDK Bifrost query, is `expected`.
     ///
     /// # Panics
-    /// Panics when the query fails or any newest status still differs after ten
+    /// Panics when the query fails or any status still differs after ten
     /// seconds.
     pub async fn await_newest(&self, executions: &[Uuid], expected: &str) {
         self.await_newest_as(&self.jwt, executions, expected).await;
@@ -383,12 +352,8 @@ impl Deployment {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT e.execution_id, e.status FROM bifrost.verification.execution_events e \
-             JOIN (SELECT execution_id, max(occurred_at) AS occurred_at \
-                     FROM bifrost.verification.execution_events \
-                    WHERE event = 'status' GROUP BY execution_id) l \
-               ON e.execution_id = l.execution_id AND e.occurred_at = l.occurred_at \
-            WHERE e.event = 'status' AND e.execution_id IN ({ids})"
+            "SELECT execution_id, status FROM bifrost.verification.executions \
+              WHERE execution_id IN ({ids})"
         );
         let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
         loop {
@@ -405,7 +370,7 @@ impl Deployment {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "newest statuses never all became {expected}: {newest:?}"
+                "published statuses never all became {expected}: {newest:?}"
             );
             tokio::time::sleep(StdDuration::from_millis(50)).await;
         }
@@ -514,15 +479,14 @@ impl Deployment {
     /// Panics when the read fails.
     pub async fn frozen(&self, number: u64) -> Vec<(String, String, String)> {
         let mut conn = self.conn().await;
-        let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let rows = sqlx::query_as(
             "SELECT v.name, v.version, o.version
-               FROM {} e
+               FROM wyrd.verification_queue e
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                JOIN wyrd.cards o ON o.card_uid = e.owner_card_uid
               WHERE e.origin = 'pull_request' AND (e.pull_request->>'number')::bigint = $1
               ORDER BY e.pr_observed_at, e.binding_id",
-            self.queue()
-        )))
+        )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
         .await
@@ -531,18 +495,17 @@ impl Deployment {
         rows
     }
 
-    /// The served status of `execution`. A queue that selects progress may
-    /// select a revision before it is visible; that one refusal is read again.
+    /// The served status of `execution`. The queue may select a revision before
+    /// it is visible; that one refusal is read again.
     ///
     /// # Panics
     /// Panics when the read fails otherwise, or stays unavailable for a minute.
     pub async fn status(&self, execution: Uuid) -> Value {
-        let selects = self.server.state().postgres.wyrd().selects_progress();
         let deadline = tokio::time::Instant::now() + StdDuration::from_mins(1);
         loop {
             let (status, served) = self.inspect(execution).await;
             let unavailable = served["code"] == "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
-            if !(selects && unavailable && tokio::time::Instant::now() < deadline) {
+            if !(unavailable && tokio::time::Instant::now() < deadline) {
                 assert_eq!(status, StatusCode::OK, "{served}");
                 return served;
             }
@@ -725,9 +688,9 @@ impl Deployment {
             .sql_as(
                 &format!(
                     "SELECT execution_id, workload_card_uid, inputs, \
-                            CAST(recorded_at AS VARCHAR) AS recorded_at \
-                       FROM bifrost.verification.execution_inputs \
-                      WHERE origin = 'pull_request' AND ({predicate}) ORDER BY execution_id"
+                            CAST(admission_at AS VARCHAR) AS recorded_at \
+                       FROM bifrost.verification.execution_history \
+                      WHERE kind = 'input' AND origin = 'pull_request' AND ({predicate}) ORDER BY execution_id"
                 ),
                 &[],
             )
@@ -887,8 +850,7 @@ impl Deployment {
     /// Panics when the read fails.
     pub async fn executions(&self) -> i64 {
         let mut conn = self.conn().await;
-        let sql = format!("SELECT count(*) FROM {}", self.queue());
-        let (count,) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let (count,) = sqlx::query_as("SELECT count(*) FROM wyrd.verification_queue")
             .fetch_one(&mut **conn.transaction())
             .await
             .expect("executions count");
@@ -902,13 +864,12 @@ impl Deployment {
     /// Panics when the read fails.
     pub async fn spent(&self, execution: Uuid) -> (i32, String) {
         let mut conn = self.conn().await;
-        let spent = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let spent = sqlx::query_as(
             "SELECT e.attempts, v.version
-               FROM {} e
+               FROM wyrd.verification_queue e
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
               WHERE e.execution_id = $1",
-            self.queue()
-        )))
+        )
         .bind(execution)
         .fetch_one(&mut **conn.transaction())
         .await

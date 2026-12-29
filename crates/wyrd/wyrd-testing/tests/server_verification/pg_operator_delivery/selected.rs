@@ -1,8 +1,8 @@
-//! One scheduled verdict delivered while discovery still lacks it, on a queue
-//! that selects progress.
+//! One scheduled verdict delivered to every receiver while discovery still
+//! lacks it.
 //!
 //! [`FanOut`] is the binding, receivers and expectations this journey shares
-//! with the ordinary one, so both stores answer the same assertions.
+//! with the one that watches the logs for credentials.
 
 use wyrd_client::environment::Environment;
 use wyrd_client::{Bifrost, WyrdClient, bifrost::rows::text};
@@ -125,25 +125,14 @@ impl Delivery {
         .await
     }
 
-    /// Start a server on a queue that selects progress, with the providers
-    /// connected and what its runtimes publish under the returned fault.
+    /// Start a server with the providers connected and what its runtimes
+    /// publish under the returned fault.
     ///
     /// # Panics
-    /// Panics when the server does not serve that queue or a fixture fails.
-    async fn start_selecting() -> (Self, PublicationFault) {
-        let builder = WyrdTestServer::builder().with_selected_progress_for_test();
+    /// Panics when the server does not start or a fixture fails.
+    async fn start_withholding() -> (Self, PublicationFault) {
+        let builder = WyrdTestServer::builder();
         let mut delivery = Box::pin(Self::boot_from(builder)).await.connected().await;
-        assert!(
-            delivery.server.state().postgres.wyrd().selects_progress(),
-            "the isolated queue is installed"
-        );
-        for table in ["execution_history", "executions"] {
-            delivery
-                .server
-                .ensure_builtin_table_for_test(delivery.seed.tenant(), "verification", table)
-                .await
-                .expect("the isolated table exists");
-        }
         let fault = PublicationFault::default();
         delivery.publication = Some(fault.clone());
         (delivery, fault)
@@ -383,7 +372,7 @@ impl FanOut {
 /// dispatch or a request.
 #[tokio::test]
 async fn failed_verdict_reaches_every_provider_before_it_is_published() {
-    let (delivery, fault) = Delivery::start_selecting().await;
+    let (delivery, fault) = Delivery::start_withholding().await;
     // One outcome more than there are occurrences, so a repeated judgment
     // takes it and is counted.
     let script = failing_script(4);

@@ -60,6 +60,8 @@ pub struct History {
     pub admission: Admission,
     /// The state its facts make.
     pub state: ExecutionState,
+    /// Whether it ends in a wait; see [`End::parked`].
+    pub parked: bool,
     /// The most [`Self::admission`] and [`Self::state`] occupy, charged while
     /// they are held.
     pub memory: ByteCharge,
@@ -304,7 +306,9 @@ impl ChainReader {
             });
         }
         let missing = HistoryError::Missing { revision: 0 };
-        let selected = self.verified.first().ok_or(missing.clone())?.header.pointer;
+        let newest = self.verified.first().ok_or(missing.clone())?;
+        let selected = newest.header.pointer;
+        let parked = newest.end()?.parked;
         let root = self.verified.pop().ok_or(missing)?;
         let refused = |header: &Header, reason: String| HistoryError::Corrupt {
             revision: header.pointer.revision,
@@ -357,6 +361,7 @@ impl ChainReader {
             },
             admission,
             state,
+            parked,
             memory: self.memory,
         })
     }
@@ -428,6 +433,7 @@ impl Verified {
             .map_err(|error| corrupt(self.header.pointer.revision, &error.to_string()))?;
         Ok(End {
             input: parent.input,
+            parked: last.as_ref().is_some_and(LastFact::parks),
             selected: last.and_then(LastFact::won),
         })
     }

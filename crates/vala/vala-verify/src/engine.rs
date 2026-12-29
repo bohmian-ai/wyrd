@@ -11,7 +11,7 @@
 //! host's per-request context, so one handle serves requests that borrow
 //! different callers without holding any of them.
 //!
-//! Queued work has one way in, [`VerificationEngine::submit`]: its input is
+//! Queued work has one way in, [`VerificationEngine::submit_history`]: its input is
 //! staged carrying the only call that can admit it, which the host makes once
 //! that input is durable. Work therefore never becomes runnable ahead of its
 //! own input, whichever producer queued it. It has one way out,
@@ -45,7 +45,6 @@ use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 use crate::account::possible;
 use crate::claim::Requeue;
 use crate::progress::{HistoryQueue, HistoryRecording};
-use crate::state::CheckpointRecord;
 
 /// The exact Verifier and subject one direct execution resolved, borrowed
 /// from the host's target.
@@ -167,11 +166,10 @@ pub struct DirectRecord<'a> {
 
 /// Bounded, asynchronous recording of one host.
 ///
-/// Recording an execution's input and result never waits: the host delivers,
-/// retries and accounts for each after the call returns. Only a claim waits:
-/// [`Self::reserve_checkpoint`] and [`Self::record_checkpoint`] in the
-/// background flush of its [`RunState`](crate::RunState), never while a step
-/// runs, and [`Self::record_result`] once its execution has ended.
+/// Recording an execution's input and a direct result never waits: the host
+/// delivers, retries and accounts for each after the call returns. Only the
+/// background flush of a claim's [`RunState`](crate::RunState) waits for
+/// [`Self::reserve_checkpoint`], never a step it runs.
 pub trait VerificationRecording: Send + Sync {
     /// The host's context of one direct request, such as its caller.
     type Call<'a>: Sync;
@@ -180,9 +178,6 @@ pub trait VerificationRecording: Send + Sync {
     /// dropped unused.
     type Reservation: Send;
 
-    /// One queued execution's input record.
-    type Input: Send;
-
     /// Capacity for one queued execution's input, released when dropped
     /// unused.
     type InputReservation: Send;
@@ -190,9 +185,6 @@ pub trait VerificationRecording: Send + Sync {
     /// Capacity for one revision of an execution's state, released when
     /// dropped unused.
     type CheckpointReservation: Send;
-
-    /// One claimed execution's built result.
-    type Result: Send;
 
     /// Reserve capacity for the input and the result together, or neither.
     ///
@@ -218,54 +210,15 @@ pub trait VerificationRecording: Send + Sync {
     /// hold it.
     fn reserve_input(&self) -> Result<Self::InputReservation, WyrdError>;
 
-    /// Stage `tenant`'s `input` on the capacity `reservation` holds.
-    ///
-    /// The host calls `acknowledged` with the input's tenant once this input
-    /// is durable, and drops it uncalled when the input is lost.
-    fn stage_input(
-        &self,
-        reservation: Self::InputReservation,
-        tenant: DataTenantId,
-        input: Self::Input,
-        acknowledged: impl FnOnce(DataTenantId) + Send + 'static,
-    );
-
     /// Reserve capacity for one revision, waiting while there is none, so a
     /// revision is never shed. Dropping the future stops waiting.
     fn reserve_checkpoint(&self) -> impl Future<Output = Self::CheckpointReservation> + Send;
-
-    /// Write `record` on the capacity `reservation` holds and return whether
-    /// it is now the accepted content of its revision.
-    ///
-    /// The host retries a physical write itself. It returns `false` when the
-    /// revision already holds other content, cannot be encoded, or its
-    /// acceptance is unknown; the claim then writes nothing more. Dropping
-    /// the future abandons a revision not staged yet, though work the host
-    /// cannot stop may hold `record` until it ends.
-    fn record_checkpoint(
-        &self,
-        reservation: Self::CheckpointReservation,
-        record: CheckpointRecord,
-    ) -> impl Future<Output = bool> + Send;
-
-    /// Record `tenant`'s claimed `result`, waiting for capacity so it is
-    /// never shed, and return whether every row of it is durable.
-    ///
-    /// The host resends the identical rows itself. It returns `false` when
-    /// the result was refused or its acknowledgement was lost; a later claim
-    /// then delivers the same selected result again. Dropping the future
-    /// while it waits for capacity records nothing.
-    fn record_result(
-        &self,
-        tenant: DataTenantId,
-        result: Self::Result,
-    ) -> impl Future<Output = bool> + Send;
 }
 
 /// The one transition a claim ends its execution's lease with.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClaimSettlement<C> {
-    /// Its selected result is durable: complete the execution with it.
+    /// Its selected outcome is durable: complete the execution with it.
     Complete(C),
     /// End it `cancelled`, `timed_out` or `errored`, without a verdict.
     Terminate(VerificationExecutionStatus, VerificationError),
@@ -350,8 +303,8 @@ pub trait VerificationQueue: Send + Sync {
 
     /// Hand `tenant`'s `admission` to the queue on the capacity `reservation`
     /// holds, without waiting for it to commit. The engine calls this only
-    /// from the acknowledgement of the execution's own input, or for a refused
-    /// execution that records none.
+    /// for a refused execution that records no input; every other is
+    /// [activated](HistoryQueue::activate).
     fn admit(reservation: Self::Reservation, tenant: DataTenantId, admission: Self::Admission);
 
     /// Commit `settlement` if `lease` still holds its execution, and report
@@ -402,7 +355,7 @@ pub trait VerificationQueue: Send + Sync {
 /// Capacity to submit one queued execution, from
 /// [`VerificationEngine::reserve_submission`].
 ///
-/// [`VerificationEngine::submit`] consumes it; dropping it releases both
+/// [`VerificationEngine::submit_history`] consumes it; dropping it releases both
 /// halves.
 #[must_use = "dropping the reservation releases its capacity"]
 pub struct SubmissionReservation<W: VerificationRecording, Q: VerificationQueue> {
@@ -535,7 +488,8 @@ impl<R, W: VerificationRecording, Q: VerificationQueue> VerificationEngine<R, W,
     /// claims or stages anything: a queue slot, then its input's slot.
     ///
     /// Producers that must not claim a source they cannot hand off reserve
-    /// first; the capacity is held until [`Self::submit`] or its drop.
+    /// first; the capacity is held until [`Self::submit_history`] or its
+    /// drop.
     ///
     /// # Errors
     /// Returns the queue's or the recording's refusal, holding neither slot.
@@ -543,28 +497,6 @@ impl<R, W: VerificationRecording, Q: VerificationQueue> VerificationEngine<R, W,
         let queue = self.queue.reserve()?;
         let input = self.recording.reserve_input()?;
         Ok(SubmissionReservation { queue, input })
-    }
-
-    /// Stage `tenant`'s `input` and admit `admission` once that input is
-    /// durable.
-    ///
-    /// This returns when the input is staged; the execution is not queued
-    /// yet. The admission and its queue slot travel with the input, so only
-    /// that input's acknowledgement can admit them, at most once, and a lost
-    /// input drops them: the slot is released and whoever awaits the
-    /// admission sees it gone.
-    pub fn submit(
-        &self,
-        reservation: SubmissionReservation<W, Q>,
-        tenant: DataTenantId,
-        input: W::Input,
-        admission: Q::Admission,
-    ) {
-        let SubmissionReservation { queue, input: slot } = reservation;
-        self.recording
-            .stage_input(slot, tenant, input, move |tenant| {
-                Q::admit(queue, tenant, admission);
-            });
     }
 
     /// Hand the queue an execution of `tenant` the host refused before it
@@ -707,25 +639,29 @@ impl<R, W: HistoryRecording, Q: HistoryQueue> VerificationEngine<R, W, Q> {
     /// history, stored for `owner`, and activate `admission` with exactly that
     /// revision selected, once every frame of it is acknowledged.
     ///
-    /// Like [`Self::submit`], this returns when the input is staged, only
+    /// This returns when the input is staged; the execution is not queued
+    /// yet. The admission and its queue slot travel with the input, so only
     /// its own acknowledgements activate it, at most once, and a lost input
-    /// releases everything it held.
+    /// releases everything it held: whoever awaits the admission sees it gone.
+    ///
+    /// `reserve` gives the capacity, once the input is known to fit: an input
+    /// no retry can record is never refused as pressure.
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationInputTooLarge`] when the input cannot
     /// be recorded, or leaves no room for what `spec` records at the least,
-    /// and the host's refusal when it cannot stage every frame. Either way
+    /// and the host's refusal when `reserve` finds no capacity or it cannot
+    /// stage every frame. Either way
     /// nothing is staged or held.
     pub fn submit_history(
         &self,
-        reservation: SubmissionReservation<W, Q>,
+        reserve: impl FnOnce() -> Result<SubmissionReservation<W, Q>, WyrdError>,
         key: HistoryKey,
         owner: &W::Owner,
         spec: &VerifierSpec,
         input: &Admission,
         admission: Q::Admission,
     ) -> Result<(), WyrdError> {
-        let SubmissionReservation { queue, input: slot } = reservation;
         let too_large = |reason: String| WyrdError::VerificationInputTooLarge {
             message: "the verification input cannot be recorded".to_owned(),
             details: serde_json::json!({ "reason": reason }),
@@ -737,6 +673,7 @@ impl<R, W: HistoryRecording, Q: HistoryQueue> VerificationEngine<R, W, Q> {
                 "the Verifier over this input exceeds what one execution can record".to_owned(),
             ));
         }
+        let SubmissionReservation { queue, input: slot } = reserve()?;
         let selected = candidate.pointer();
         let mut unacknowledged: BTreeSet<_> = candidate.frames().map(|frame| frame.id()).collect();
         let mut activation = Some((queue, admission));

@@ -866,7 +866,7 @@ mod tests {
         let (local, peer) = run_masked_plan_local_and_peer(
             &session,
             &family,
-            "SELECT result_id FROM bifrost.verification.results",
+            "SELECT result_id FROM bifrost.verification.approvals",
         )
         .await;
         assert_eq!(text(&local.1), [Some("p1".to_owned())]);
@@ -876,7 +876,7 @@ mod tests {
         let (local, peer) = run_masked_plan_local_and_peer(
             &session,
             &family,
-            "SELECT detail -> 'head' ->> 'sha' FROM bifrost.verification.results",
+            "SELECT detail -> 'head' ->> 'sha' FROM bifrost.verification.approvals",
         )
         .await;
         assert_eq!(text(&local.1), [Some("a1".to_owned())]);
@@ -886,7 +886,7 @@ mod tests {
         let (local, peer) = run_masked_plan_local_and_peer(
             &session,
             &family,
-            "SELECT result_id FROM bifrost.verification.results \
+            "SELECT result_id FROM bifrost.verification.approvals \
              WHERE detail -> 'head' ->> 'sha' = 'a1'",
         )
         .await;
@@ -898,7 +898,7 @@ mod tests {
         let (local, peer) = run_masked_plan_local_and_peer(
             &session,
             &family,
-            "SELECT detail FROM bifrost.verification.results",
+            "SELECT detail FROM bifrost.verification.approvals",
         )
         .await;
         assert_eq!(local.1.len(), 1);

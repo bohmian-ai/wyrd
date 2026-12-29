@@ -47,7 +47,7 @@ async function windowVerdict(server: { flushBifrost(): void }, uid: string, at: 
     server.flushBifrost();
     const rows = await bifrost.sql(
       "SELECT to_unixtime(window_start) AS opened, to_unixtime(window_end) AS closed, verdict" +
-        " FROM bifrost.verification.results WHERE verifier_card_uid = $1",
+        " FROM bifrost.verification.executions WHERE verifier_card_uid = $1 AND result_id IS NOT NULL",
       [uid],
       z.object({ opened: z.coerce.number(), closed: z.coerce.number(), verdict: z.string() }),
     );

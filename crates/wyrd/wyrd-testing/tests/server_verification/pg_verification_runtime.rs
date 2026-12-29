@@ -8,7 +8,7 @@
 //! places the row itself in the past through the fixture. Results are staged
 //! on a Scribe outbox writing to the server's own Scribe, wrapped in a
 //! [`PublicationFault`] that records every submitted batch; execution state is
-//! read back from `wyrd.verifier_executions` and audit from the tenant's retained
+//! read back from `wyrd.verification_queue` and audit from the tenant's retained
 //! `bifrost.system.audit_log` history.
 
 use std::collections::BTreeMap;
@@ -30,19 +30,16 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_verify::EngineOutcome;
 use wyrd_runtime::{Permission, PermissionSet};
-use wyrd_server_outbox::scribe_outbox::ScribeWrite;
 use wyrd_server_verification::authority::BackgroundAuthority;
 use wyrd_server_verification::drift::{DRIFT_INVALID, DriftEngine};
 use wyrd_server_verification::fault::{PublicationFault, SentBatch};
 use wyrd_server_verification::fitter::{BaselineFitter, FitGate};
 use wyrd_server_verification::groups::GroupPoller;
 use wyrd_server_verification::health::RuntimeCapability;
-use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
 use wyrd_server_verification::runner::{EngineScript, VERIFIER_UNAVAILABLE};
 use wyrd_server_verification::scheduler::{GroupHandoff, VerificationScheduler};
 use wyrd_server_verification::{CapabilityCrash, RuntimeLimits, VerificationRuntime};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::Attribution;
 use wyrd_spec::card::drift::DriftMethod;
 use wyrd_spec::card::trigger::TriggerDuration;
 use wyrd_spec::card::verifier::{Check, DriftBaselineState, OWNER_OCCURRENCE_KEY};
@@ -70,7 +67,7 @@ use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::{ExecutionRow, VerificationFixture};
 
-use sent_batches::{sent_result_id, sent_values};
+use sent_batches::{SentVersion, sent_values, sent_versions};
 
 mod sent_batches;
 
@@ -80,14 +77,11 @@ mod sent_batches;
 /// ends, so a scheduled-execution wait must outlast that claim delay.
 pub(crate) const WAIT: Duration = Duration::from_mins(1);
 
-/// Summary table every completed result ends with.
-const RESULTS: &str = "bifrost.verification.results";
+/// The table every published version of an execution's lifecycle lands in.
+const EXECUTIONS: &str = "bifrost.verification.executions";
 
-/// Output table every completed result's summary follows.
-const OUTPUTS: &str = "bifrost.verification.execution_outputs";
-
-/// History table execution events are projected into beside results.
-const EVENTS: &str = "bifrost.verification.execution_events";
+/// The table every recorded revision of an execution lands in.
+const HISTORY: &str = "bifrost.verification.execution_history";
 
 /// One bound server, one seeded tenant, and the controls a runtime is built with.
 pub(crate) struct Harness {
@@ -363,89 +357,84 @@ impl Harness {
         wait_execution_in(&self.seed, execution, done).await
     }
 
-    /// The destination table of every result batch the runtime submitted to
+    /// Every version of an execution's lifecycle the runtime submitted to
     /// Scribe once its outbox settles, in submission order, resends included.
-    /// Execution history batches are projected independently of results and
-    /// are left out.
-    async fn writes(&self) -> Vec<String> {
-        self.fault
-            .sent()
+    async fn versions(&self) -> Vec<SentVersion> {
+        sent_to(&self.fault, EXECUTIONS)
             .await
-            .into_iter()
-            .map(|sent| sent.table)
-            .filter(|table| table != EVENTS)
+            .iter()
+            .flat_map(sent_versions)
             .collect()
     }
 
-    /// The status words the runtime recorded for `execution` once the outbox
-    /// settles, ordered by occurrence, each submitted batch counted once.
+    /// The distinct results the runtime published, in submission order, once
+    /// there are at least `count`. Publication follows the settlement, so a
+    /// count of zero proves an absence only once the runtime has stopped.
     ///
     /// # Panics
-    /// Panics when a submitted execution-events batch does not decode.
-    async fn statuses(&self, execution: ExecutionId) -> Vec<String> {
-        let mut batches = std::collections::HashSet::new();
-        let mut statuses = Vec::new();
-        for sent in sent_to(&self.fault, EVENTS).await {
-            if !batches.insert(sent.batch_id) {
-                continue;
-            }
-            let reader =
-                arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(&sent.bytes), None)
-                    .expect("a sent batch is an Arrow IPC stream");
-            for batch in reader {
-                let batch = batch.expect("the stream decodes");
-                let text = |column: &str, row: usize| {
-                    arrow::util::display::array_value_to_string(
-                        batch.column_by_name(column).expect("the column is present"),
-                        row,
-                    )
-                    .expect("the value renders")
-                };
-                for row in 0..batch.num_rows() {
-                    if text("event", row) == "status"
-                        && text("execution_id", row) == execution.to_string()
-                    {
-                        statuses.push((text("occurred_at", row), text("status", row)));
-                    }
+    /// Panics when fewer are published within [`WAIT`].
+    pub(crate) async fn results(&self, count: usize) -> Vec<Uuid> {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let mut results = Vec::new();
+            for version in self.versions().await {
+                if let Some(result) = version.result_id
+                    && !results.contains(&result)
+                {
+                    results.push(result);
                 }
             }
+            if results.len() >= count {
+                return results;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "only {results:?} of {count} results are published"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        statuses.sort();
-        statuses.into_iter().map(|(_, status)| status).collect()
     }
 
-    /// Settle the runtime's result outbox, flush the server's Scribe, and
-    /// count the tenant's durable rows per `namespace.table`.
-    ///
-    /// The runtime writes results through the fault outbox, which the
-    /// server flush does not settle, so it settles first. Counts come from
-    /// the published file list, so a replay Scribe deduplicated contributes
-    /// no rows while a fresh batch does.
+    /// The status of the newest version published so far of `execution`.
     ///
     /// # Panics
-    /// Panics when staged results stay unwritten, or the flush or the
-    /// file-list read fails.
-    async fn durable_rows(&self) -> BTreeMap<String, i64> {
-        self.fault.sent().await;
-        self.server
-            .flush_bifrost()
+    /// Panics when it published none.
+    async fn published(&self, execution: ExecutionId) -> String {
+        self.versions()
             .await
-            .expect("Scribe flushes the published results");
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT namespace || '.' || table_name, SUM(row_count)::bigint \
-             FROM vala.file_list WHERE data_tenant_id = $1 GROUP BY 1",
-        )
-        .bind(self.seed.tenant().as_uuid())
-        .fetch_all(&self.assertion)
-        .await
-        .expect("durable row counts");
-        rows.into_iter().collect()
+            .into_iter()
+            .filter(|version| version.execution_id == execution.as_uuid())
+            .max_by_key(|version| version.lifecycle_version)
+            .expect("a version is published")
+            .status
+    }
+
+    /// Wait until the newest version published of `execution` is `status`.
+    ///
+    /// A runtime stops without publishing the versions it still owes, so call
+    /// this before stopping it.
+    ///
+    /// # Panics
+    /// Panics when it is not published within [`WAIT`].
+    async fn wait_published(&self, execution: ExecutionId, status: &str) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let published = self.published(execution).await;
+            if published == status {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{execution} is published {published}, not {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Open a superuser transaction holding `SHARE` on `table`.
     ///
     /// Reads still proceed, but every insert or update of `table` blocks until
-    /// the returned transaction ends. On `wyrd.verifier_executions` this parks
+    /// the returned transaction ends. On `wyrd.verification_queue` this parks
     /// a scheduler occurrence transaction at its enqueue and a runner claim
     /// transaction at its first update; on `wyrd.drift_baselines` it parks a
     /// fitter claim transaction. Each stays inside its uncommitted tenant
@@ -574,7 +563,7 @@ impl Harness {
     /// Panics when the execution cannot be read.
     pub(crate) async fn lease(&self, run: ExecutionId) -> (Option<Uuid>, Option<DateTime<Utc>>) {
         sqlx::query_as(
-            "SELECT lease_token, lease_expires_at FROM wyrd.verifier_executions \
+            "SELECT lease_token, lease_expires_at FROM wyrd.verification_queue \
              WHERE execution_id = $1",
         )
         .bind(run.as_uuid())
@@ -584,9 +573,9 @@ impl Harness {
     }
 
     /// Record every committed update of a queue row from now on, as its
-    /// status, through a test-only trigger. A
-    /// rolled-back update records nothing, so [`Self::commits`] reads the
-    /// transactions that actually committed.
+    /// status, through a test-only trigger. A rolled-back update records
+    /// nothing, so [`Self::commits`] reads the transactions that actually
+    /// committed. Acknowledging a published version is not recorded.
     ///
     /// # Panics
     /// Panics when the log or its trigger cannot be installed.
@@ -598,8 +587,9 @@ impl Harness {
              SECURITY DEFINER AS $$ BEGIN INSERT INTO public.queue_commits \
              (execution_id, status) VALUES (NEW.execution_id, NEW.status); \
              RETURN NEW; END $$",
-            "CREATE TRIGGER log_queue_commit AFTER UPDATE ON wyrd.verifier_executions \
-             FOR EACH ROW EXECUTE FUNCTION public.log_queue_commit()",
+            "CREATE TRIGGER log_queue_commit AFTER UPDATE ON wyrd.verification_queue \
+             FOR EACH ROW WHEN (NEW.publication_pending OR NOT OLD.publication_pending) \
+             EXECUTE FUNCTION public.log_queue_commit()",
         ] {
             sqlx::query(statement)
                 .execute(&self.assertion)
@@ -657,38 +647,6 @@ impl Harness {
             (Some(&self.verifier), Some(&self.subject)),
             "the failure records the execution's identity"
         );
-    }
-
-    /// The number of retained outputs and the verdict of every retained
-    /// summary naming `result_id`, once the result outbox has settled and
-    /// Scribe has flushed.
-    ///
-    /// # Panics
-    /// Panics when the outbox does not settle or a retained read fails.
-    pub(crate) async fn retained_result(&self, result_id: &str) -> (usize, Vec<String>) {
-        self.durable_rows().await;
-        let read = async |sql: String| {
-            self.server
-                .retained_records(self.seed.tenant(), sql)
-                .await
-                .expect("the retained result reads")
-        };
-        let outputs = read(format!(
-            "SELECT CAST(result_id AS VARCHAR) FROM {OUTPUTS} \
-             WHERE CAST(result_id AS VARCHAR) = '{result_id}'"
-        ))
-        .await;
-        let summaries = read(format!(
-            "SELECT verdict FROM {RESULTS} WHERE CAST(result_id AS VARCHAR) = '{result_id}'"
-        ))
-        .await;
-        (
-            outputs.len(),
-            summaries
-                .into_iter()
-                .map(|row| row[0].clone().unwrap_or_default())
-                .collect(),
-        )
     }
 }
 
@@ -907,15 +865,14 @@ async fn sent_to(fault: &PublicationFault, table: &str) -> Vec<SentBatch> {
         .collect()
 }
 
-/// A completed Drift run writes its output and then its summary
-/// through the internal result writer, completes with a result, and
+/// A completed Drift run publishes the one result it completes with and
 /// records the runtime metrics.
 ///
 /// # Panics
-/// Panics when the run does not complete, the writes differ in order, kind,
-/// or count, or a metric is missing.
+/// Panics when the run does not complete, another result is published, or a
+/// metric is missing.
 #[tokio::test]
-async fn completed_run_publishes_details_then_summary_and_records_metrics() {
+async fn completed_run_publishes_its_result_and_records_metrics() {
     let metrics = wyrd_server::app::metrics::install_recorder().expect("recorder installs");
     let harness = Harness::start().await;
     let script = EngineScript::default();
@@ -925,15 +882,9 @@ async fn completed_run_publishes_details_then_summary_and_records_metrics() {
 
     let row = harness.wait_execution(run, status("completed")).await;
     assert_eq!(row.attempts, 1);
-    assert!(
-        row.result_id.is_some(),
-        "a completed run points at its result"
-    );
+    let result = row.result_id.expect("a completed run points at its result");
     assert_eq!(row.error_code, None);
-    assert_eq!(
-        harness.writes().await,
-        vec![OUTPUTS.to_owned(), RESULTS.to_owned()]
-    );
+    assert_eq!(harness.results(1).await, [result]);
     runtime.stop().await;
 
     let rendered = metrics.render();
@@ -1220,27 +1171,6 @@ async fn attempts_record_queue_wait_phases_terminal_latency_and_one_trace() {
     }
 }
 
-/// An unscored Drift execution still publishes its output, then its summary.
-///
-/// # Panics
-/// Panics when the run does not complete or anything but one output and one
-/// summary is written.
-#[tokio::test]
-async fn unscored_drift_publishes_its_output_then_summary() {
-    let harness = Harness::start().await;
-    let script = EngineScript::default();
-    script.push(EngineOutcome::Completed(unscored_report()));
-    let runtime = harness.spawn(&Harness::limits(), &script);
-    let run = harness.submit().await;
-
-    harness.wait_execution(run, status("completed")).await;
-    assert_eq!(
-        harness.writes().await,
-        vec![OUTPUTS.to_owned(), RESULTS.to_owned()]
-    );
-    runtime.stop().await;
-}
-
 /// Every execution origin publishes each fact once: one input record, one
 /// output record, and one payload-free summary, with no input payload in
 /// PostgreSQL.
@@ -1313,6 +1243,7 @@ async fn verification_records_have_one_payload_owner() {
     harness.wait_execution(submitted, status("completed")).await;
     let scheduled = harness.schedule("records-owner", &harness.verifier).await;
     harness.wait_execution(scheduled, status("completed")).await;
+    harness.results(2).await;
     runtime.stop().await;
     harness
         .server
@@ -1332,7 +1263,7 @@ async fn verification_records_have_one_payload_owner() {
     };
     let inputs = rows(format!(
         "SELECT CAST(execution_id AS VARCHAR) AS execution, origin, inputs \
-         FROM bifrost.verification.execution_inputs WHERE execution_id IN ({listed}) \
+         FROM {HISTORY} WHERE kind = 'input' AND execution_id IN ({listed}) \
          ORDER BY origin"
     ))
     .await;
@@ -1367,9 +1298,9 @@ async fn verification_records_have_one_payload_owner() {
     let outputs = rows(format!(
         "SELECT CAST(o.execution_id AS VARCHAR) AS execution, \
          CAST(o.result_id AS VARCHAR) AS output, CAST(r.result_id AS VARCHAR) AS summary \
-         FROM bifrost.verification.execution_outputs o \
-         LEFT JOIN bifrost.verification.results r ON r.result_id = o.result_id \
-         WHERE o.execution_id IN ({listed})"
+         FROM {HISTORY} o \
+         LEFT JOIN {EXECUTIONS} r ON r.result_id = o.result_id \
+         WHERE o.kind = 'output' AND o.execution_id IN ({listed})"
     ))
     .await;
     assert_eq!(outputs.len(), 3, "one output per execution: {outputs:?}");
@@ -1380,8 +1311,8 @@ async fn verification_records_have_one_payload_owner() {
         "each output names its one summary: {outputs:?}"
     );
     let summaries = rows(format!(
-        "SELECT CAST(result_id AS VARCHAR) FROM bifrost.verification.results \
-         WHERE execution_id IN ({listed})"
+        "SELECT CAST(result_id AS VARCHAR) FROM {EXECUTIONS} \
+         WHERE result_id IS NOT NULL AND execution_id IN ({listed})"
     ))
     .await;
     assert_eq!(
@@ -1392,7 +1323,7 @@ async fn verification_records_have_one_payload_owner() {
 
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT column_name::text FROM information_schema.columns \
-         WHERE table_schema = 'wyrd' AND table_name = 'verifier_executions' \
+         WHERE table_schema = 'wyrd' AND table_name = 'verification_queue' \
            AND column_name IN ('inputs', 'route_overrides', 'group_sources')",
     )
     .fetch_all(&harness.assertion)
@@ -1478,27 +1409,24 @@ async fn unscorable_verifier_errors_without_publishing() {
     let row = harness.wait_execution(run, status("errored")).await;
     assert_eq!(row.error_code.as_deref(), Some(DRIFT_INVALID));
     assert_eq!(row.result_id, None, "no verdict is fabricated");
-    assert!(harness.writes().await.is_empty());
     runtime.stop().await;
+    assert!(harness.results(0).await.is_empty());
 }
 
 /// A run commits `completed` only once Scribe acknowledges its result: while
 /// the result is held before Scribe the run stays `running` with no selected
-/// result, and completes on its first attempt once released. A result Scribe
-/// rejects retries the run within its attempt budget, and the next claim
-/// delivers the same selected result; a result still unacknowledged at the
-/// deadline keeps the run waiting for it rather than timing out an outcome
-/// its state already selected.
+/// result, and completes on its first attempt once released. A result still
+/// unacknowledged at the deadline keeps the run waiting for it rather than
+/// timing out an outcome it already decided.
 ///
 /// # Panics
-/// Panics when a run completes before its result is acknowledged, a
-/// rejected result is not delivered again under its identity, or an
+/// Panics when a run completes before its result is acknowledged, or an
 /// unacknowledged one ends the run at its deadline.
 #[tokio::test]
 async fn completion_waits_for_the_durable_result() {
     let harness = Harness::start().await;
     let script = EngineScript::default();
-    for _ in 0..4 {
+    for _ in 0..2 {
         script.push(EngineOutcome::Completed(unscored_report()));
     }
     let runtime = harness.spawn(
@@ -1509,7 +1437,7 @@ async fn completion_waits_for_the_durable_result() {
         &script,
     );
 
-    let hold = harness.fault.hold_next(OUTPUTS);
+    let hold = harness.fault.hold_next(HISTORY);
     let run = harness.submit().await;
     tokio::time::timeout(WAIT, hold.arrived())
         .await
@@ -1525,19 +1453,7 @@ async fn completion_waits_for_the_durable_result() {
     assert_eq!(row.attempts, 1);
     assert!(row.result_id.is_some());
 
-    harness.fault.reject_next(OUTPUTS);
-    let run = harness.submit().await;
-    let row = harness.wait_execution(run, status("completed")).await;
-    assert_eq!(row.attempts, 2, "the rejected delivery is retried");
-    let outputs = sent_to(&harness.fault, OUTPUTS).await;
-    let delivered: Vec<_> = outputs[1..].iter().map(sent_result_id).collect();
-    assert_eq!(
-        delivered,
-        vec![row.result_id.expect("a result").to_string(); 2],
-        "the rejected result is delivered again under its identity"
-    );
-
-    let hold = harness.fault.hold_next(OUTPUTS);
+    let hold = harness.fault.hold_next(HISTORY);
     let run = harness.submit().await;
     tokio::time::timeout(WAIT, hold.arrived())
         .await
@@ -1546,7 +1462,7 @@ async fn completion_waits_for_the_durable_result() {
     loop {
         let passed: bool = sqlx::query_scalar(
             "SELECT created_at + INTERVAL '5 seconds' < statement_timestamp() \
-             FROM wyrd.verifier_executions \
+             FROM wyrd.verification_queue \
              WHERE execution_id = $1",
         )
         .bind(run.as_uuid())
@@ -1572,74 +1488,6 @@ async fn completion_waits_for_the_durable_result() {
     let row = harness.wait_execution(run, status("completed")).await;
     assert_eq!((row.attempts, row.error_code), (1, None));
     runtime.stop().await;
-}
-
-/// A result batch Scribe durably accepted but whose acknowledgement was lost
-/// makes the outbox resend the identical slice: the output and summary frames
-/// are resubmitted with the same table, batch ID, and Arrow bytes, and Scribe
-/// acknowledges each replay without a second row. The run completes on its
-/// first attempt once its result is staged.
-///
-/// # Panics
-/// Panics when the run retries or fails, a replay differs from its original
-/// batch, or Scribe keeps a duplicate summary or output row.
-#[tokio::test]
-async fn lost_result_ack_replays_the_identical_sealed_batch_and_scribe_deduplicates() {
-    let harness = Harness::start().await;
-    let script = EngineScript::default();
-    script.push(EngineOutcome::Completed(drifting_report()));
-    let fault = &harness.fault;
-    fault.lose_ack_next(RESULTS);
-    let runtime = RunningRuntime::spawn(harness.runtime(
-        &Harness::limits(),
-        &script,
-        &CapabilityCrash::default(),
-    ));
-    let run = harness.submit().await;
-
-    let row = harness.wait_execution(run, status("completed")).await;
-    assert_eq!(row.attempts, 1, "staging settles the run in one attempt");
-    assert!(row.result_id.is_some());
-    let summaries = sent_to(fault, RESULTS).await;
-    assert_eq!(
-        summaries.len(),
-        2,
-        "the unacknowledged summary was resent once"
-    );
-    assert_eq!(
-        summaries[0], summaries[1],
-        "the replay carries the identical table, batch ID, and sealed bytes"
-    );
-    let details = sent_to(fault, OUTPUTS).await;
-    assert_eq!(
-        details.len(),
-        2,
-        "the retried slice resends its acknowledged output frame"
-    );
-    assert_eq!(details[0], details[1], "the output replay is identical");
-    assert_ne!(details[0].batch_id, summaries[0].batch_id);
-    assert_eq!(
-        harness.writes().await,
-        vec![
-            OUTPUTS.to_owned(),
-            RESULTS.to_owned(),
-            OUTPUTS.to_owned(),
-            RESULTS.to_owned()
-        ],
-        "each submission, replay included, is recorded in slice order"
-    );
-    runtime.stop().await;
-    let rows = harness.durable_rows().await;
-    assert_eq!(
-        rows.get(RESULTS),
-        Some(&1),
-        "Scribe deduplicated the replayed summary: {rows:?}"
-    );
-    assert_eq!(
-        rows.get(OUTPUTS),
-        Some(&1),
-        "Scribe deduplicated the replayed output: {rows:?}"
-    );
 }
 
 /// Retryable engine failures back off and exhaust the attempt budget into
@@ -1672,17 +1520,9 @@ async fn retryable_engine_failures_exhaust_to_errored() {
     let row = harness.wait_execution(run, status("errored")).await;
     assert_eq!(row.attempts, 3);
     assert_eq!(row.error_code.as_deref(), Some("engine_unavailable"));
-    // The errored row commits before its status event is staged, so join the
-    // workers before reading what they recorded.
+    harness.wait_published(run, "errored").await;
     runtime.stop().await;
-    assert!(harness.writes().await.is_empty());
-    assert_eq!(
-        harness.statuses(run).await,
-        [
-            "running", "retrying", "running", "retrying", "running", "errored"
-        ],
-        "each claim and settlement records its status, and exhaustion records errored"
-    );
+    assert!(harness.results(0).await.is_empty());
 }
 
 /// A File with no completed upload record is not ready rather than judged:
@@ -1845,8 +1685,8 @@ async fn cancellation_and_deadline_settle_without_a_verdict() {
     assert_eq!(row.error_code.as_deref(), Some("execution_timed_out"));
     assert_eq!(row.result_id, None);
     script.release();
-    assert!(harness.writes().await.is_empty());
     runtime.stop().await;
+    assert!(harness.results(0).await.is_empty());
 }
 
 /// An execution whose engine reaches its deadline while host work it
@@ -1904,8 +1744,8 @@ async fn deadline_terminal_waits_for_started_host_work() {
     assert_eq!(row.error_code.as_deref(), Some("execution_timed_out"));
     assert_eq!(row.result_id, None);
     script.release();
-    assert!(harness.writes().await.is_empty());
     runtime.stop().await;
+    assert!(harness.results(0).await.is_empty());
 }
 
 /// Target loading spends the claimed deadline: a run whose Verifier read
@@ -2057,7 +1897,7 @@ async fn verifier_runs_execute_beyond_the_former_permit_ceilings() {
 ///
 /// # Panics
 /// Panics when a run is executed twice or not at all, one runtime claims
-/// nothing, a run needs a second attempt, or the durable summaries differ
+/// nothing, a run needs a second attempt, or the published results differ
 /// from the run count.
 #[tokio::test]
 async fn two_replicas_claim_each_queued_run_exactly_once() {
@@ -2094,11 +1934,10 @@ async fn two_replicas_claim_each_queued_run_exactly_once() {
         assert_eq!(row.attempts, 1, "one claim per run: {row:?}");
     }
     assert_eq!(executed(), RUNS, "no run executes twice");
-    let rows = harness.durable_rows().await;
     assert_eq!(
-        rows.get(RESULTS),
-        Some(&i64::try_from(RUNS).expect("run count fits")),
-        "one durable summary per run: {rows:?}"
+        harness.results(RUNS).await.len(),
+        RUNS,
+        "one published result per run"
     );
     for replica in replicas {
         replica.stop().await;
@@ -2150,7 +1989,7 @@ async fn a_flooding_tenant_does_not_delay_another_tenants_run() {
 
     let (_, quiet_lease) = harness.lease(quiet_run).await;
     let ahead: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM wyrd.verifier_executions \
+        "SELECT COUNT(*) FROM wyrd.verification_queue \
          WHERE data_tenant_id = $1 AND lease_expires_at < $2",
     )
     .bind(harness.seed.tenant().as_uuid())
@@ -2312,9 +2151,9 @@ async fn expired_lease_is_reclaimed_and_the_stale_holder_is_fenced() {
     stale_script.release();
     stale.stop().await;
     assert_eq!(
-        harness.writes().await,
-        vec![OUTPUTS.to_owned(), RESULTS.to_owned()],
-        "only the fresh claimant's result reaches Bifrost"
+        harness.results(1).await,
+        [row.result_id.expect("a completed run has a result")],
+        "only the fresh claimant's result is published"
     );
     assert_eq!(
         harness.seed.execution(run).await.expect("execution reads"),
@@ -2324,35 +2163,34 @@ async fn expired_lease_is_reclaimed_and_the_stale_holder_is_fenced() {
     fresh.stop().await;
 }
 
-/// An attempt whose result was staged but whose settlement never commits
-/// hands its selected result to the reclaiming attempt: the reclaim runs no
-/// engine, re-delivers the result under the same identity, and the status
-/// read returns that selected verdict.
+/// An attempt whose result was selected but whose settlement never commits
+/// hands it to the reclaiming attempt: the reclaim runs no engine, completes
+/// with the same result, and the status read returns that selected verdict.
 ///
 /// # Panics
-/// Panics as [`redelivers_the_selected_result`] does.
+/// Panics as [`settles_the_selected_result`] does.
 #[tokio::test]
-async fn reclaimed_attempt_after_a_failed_settlement_redelivers_the_selected_result() {
-    redelivers_the_selected_result(false).await;
+async fn reclaimed_attempt_after_a_failed_settlement_completes_the_selected_result() {
+    settles_the_selected_result(false).await;
 }
 
-/// A final attempt whose result was staged but whose settlement never
+/// A final attempt whose result was selected but whose settlement never
 /// commits is reconciled before exhaustion: the exhausted reclaim counts no
 /// attempt, runs no engine, and completes with the selected result.
 ///
 /// # Panics
-/// Panics as [`redelivers_the_selected_result`] does.
+/// Panics as [`settles_the_selected_result`] does.
 #[tokio::test]
 async fn final_attempt_after_a_failed_settlement_completes_instead_of_exhausting() {
-    redelivers_the_selected_result(true).await;
+    settles_the_selected_result(true).await;
 }
 
-/// Fail the first attempt's settlement after its result was staged, on the
+/// Fail the first attempt's settlement after its result was selected, on the
 /// final attempt when `final_attempt`, and prove the reclaim completes the
 /// execution with that result.
 ///
 /// A test-only deferred constraint trigger fails every completing commit made
-/// under the first attempt's lease token, so its result reaches Scribe while
+/// under the first attempt's lease token, so its result is selected while
 /// its settlement rolls back; the lease is then expired and a fresh runner,
 /// scripted with a different verdict, reclaims and completes the execution.
 ///
@@ -2361,9 +2199,11 @@ async fn final_attempt_after_a_failed_settlement_completes_instead_of_exhausting
 /// on its reclaim, the reclaim counts the wrong attempt, runs its engine, or
 /// mints another result identity, or the status read returns another
 /// outcome.
-async fn redelivers_the_selected_result(final_attempt: bool) {
+async fn settles_the_selected_result(final_attempt: bool) {
     let harness = Harness::start().await;
     let (run, stale) = stage_unsettled_result(&harness, final_attempt).await;
+    let selected = harness.state(run).await.terminal;
+    let selected = selected.expect("a result is selected").result_id.as_uuid();
     harness.expire(run).await;
     let winner = EngineScript::default();
     winner.push(EngineOutcome::Completed(unscored_report()));
@@ -2374,24 +2214,17 @@ async fn redelivers_the_selected_result(final_attempt: bool) {
         if final_attempt { 1 } else { 2 },
         "only a reclaim within the budget counts an attempt"
     );
+    assert_eq!(
+        harness.results(1).await,
+        [selected],
+        "the selected result alone is published"
+    );
     stale.stop().await;
     fresh.stop().await;
 
     assert_eq!(winner.entered(), 0, "the reclaim runs no engine");
-    let summaries = sent_to(&harness.fault, RESULTS).await;
-    assert_eq!(summaries.len(), 2, "both attempts delivered the summary");
-    assert_eq!(
-        summaries[0], summaries[1],
-        "the reclaim re-delivers the selected identity, times and detail"
-    );
-    let first = sent_result_id(&summaries[0]);
-    assert_eq!(row.result_id.map(|id| id.to_string()), Some(first.clone()));
-    let outputs = sent_to(&harness.fault, OUTPUTS).await;
-    assert_eq!(outputs.len(), 2, "both attempts delivered the output");
-    assert_eq!(outputs[0], outputs[1], "the output is identical");
-    assert_eq!(sent_result_id(&outputs[0]), first);
+    assert_eq!(row.result_id, Some(selected));
 
-    harness.durable_rows().await;
     let reader = harness
         .server
         .bootstrap_user("result-reader", &["viewer"])
@@ -2420,96 +2253,6 @@ async fn redelivers_the_selected_result(final_attempt: bool) {
     assert_eq!(
         state["result"]["outcome"]["verdict"], "failed",
         "the selected verdict is read: {state}"
-    );
-}
-
-/// A final attempt whose selected result was staged but whose settlement
-/// never commits is not exhausted while its state cannot be read or its
-/// result cannot be staged: an exhausted reclaim that cannot read its state
-/// leaves its lease to expire without computing, counting an attempt, or
-/// settling, and a reclaim that meets a full outbox holds its claim and
-/// waits for capacity in background, then completes the execution with the
-/// selected result instead of erroring.
-///
-/// The source outage fails the next Bifrost query, the reclaim's read of its
-/// accepted revision, so the reclaim reports the state unusable. The
-/// capacity outage holds the
-/// whole reservable item share of the server's shared Scribe outbox, which
-/// the recovery runtime stages through; it is released once the reclaim has
-/// committed its claim.
-///
-/// # Panics
-/// Panics as [`stage_unsettled_result`] does, when the share cannot be held, a reclaim never meets its outage or settles or
-/// computes while blocked, or the execution does not complete on its first
-/// attempt with the selected result.
-#[tokio::test]
-async fn exhausted_reconciliation_survives_source_and_capacity_outage() {
-    let logs = LogCapture::install();
-    let harness = Harness::start().await;
-    harness.log_commits().await;
-    let (run, stale) = stage_unsettled_result(&harness, true).await;
-    harness.expire(run).await;
-    harness.server.fail_next_query_after_schema();
-    let winner = EngineScript::default();
-    winner.push(EngineOutcome::Completed(unscored_report()));
-    let fresh = harness.spawn(&Harness::limits(), &winner);
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while !logs.text().contains("the execution state cannot be used") {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for the reclaim to meet the outage"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    fresh.stop().await;
-    stale.stop().await;
-
-    let outbox = harness.server.state().bifrost.scribe_outbox();
-    let full = outbox
-        .reserve(usize::MAX)
-        .expect_err("no reservation holds every slot");
-    let share = outbox
-        .reserve(full.limit - full.admitted)
-        .expect("the free reservable share is held");
-    assert!(outbox.reserve(1).is_err(), "the reservable share is full");
-    let before = harness.commits(run).await.len();
-    harness.expire(run).await;
-    let recovery = RunningRuntime::spawn(
-        VerificationRuntime::builder(harness.server.state().verification_state())
-            .limits(Harness::limits())
-            .engine_script(winner.clone())
-            .build()
-            .expect("the recovery runtime composes"),
-    );
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while harness.commits(run).await.len() == before {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for the reclaim to commit its claim"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let row = harness.seed.execution(run).await.expect("execution reads");
-    assert_eq!(
-        (row.status.as_str(), row.attempts),
-        ("running", 1),
-        "a reclaim waiting for capacity neither settles nor counts an attempt"
-    );
-    let commits = harness.commits(run).await;
-    assert!(
-        commits[before..].iter().all(|commit| commit == "running"),
-        "the blocked reclaim commits only its claim: {commits:?}"
-    );
-    drop(share);
-    let row = harness.wait_execution(run, status("completed")).await;
-    recovery.stop().await;
-    assert_eq!(row.attempts, 1, "no reclaim counts an attempt");
-    assert_eq!(winner.entered(), 0, "no reclaim computes");
-    let summaries = sent_to(&harness.fault, RESULTS).await;
-    assert_eq!(
-        row.result_id.map(|id| id.to_string()),
-        Some(sent_result_id(&summaries[0])),
-        "the execution completes with the selected result"
     );
 }
 
@@ -2561,7 +2304,7 @@ async fn result_delivery_drains_while_pressure_stays_critical() {
         ("running", None),
         "the result still waits in the claim's custody"
     );
-    assert!(sent_to(&harness.fault, RESULTS).await.is_empty());
+    assert!(harness.results(0).await.is_empty());
     drop(share);
     let row = harness.wait_execution(run, status("completed")).await;
     assert_eq!(
@@ -2569,19 +2312,15 @@ async fn result_delivery_drains_while_pressure_stays_critical() {
         PressureState::Critical,
         "the result drained under critical pressure"
     );
-    runtime.stop().await;
+    // Publication reads history, which critical pressure refuses until later.
     overcommitted.set(0);
-    assert_eq!(row.attempts, 1, "the delivery was never cancelled");
-    let sent: Vec<String> = sent_to(&harness.fault, RESULTS)
-        .await
-        .iter()
-        .map(sent_result_id)
-        .collect();
-    let result = row.result_id.map(|id| id.to_string());
-    assert!(
-        result.as_ref().is_some_and(|id| sent.contains(id)),
-        "the execution completes with a result Scribe received: {result:?} of {sent:?}"
+    assert_eq!(
+        harness.results(1).await,
+        [row.result_id.expect("a completed run has a result")],
+        "the execution completes with the result Scribe received"
     );
+    runtime.stop().await;
+    assert_eq!(row.attempts, 1, "the delivery was never cancelled");
 }
 
 /// While Scribe cannot accept queued work, finished queued results are held
@@ -2685,19 +2424,15 @@ async fn held_persistence_bounds_queued_custody_by_claim_permits() {
     for run in &runs {
         completed.push(harness.wait_execution(*run, status("completed")).await);
     }
+    let sent = harness.results(runs.len()).await;
     runtime.stop().await;
     assert_eq!(script.entered(), 3, "nothing computes twice");
-    let sent: std::collections::BTreeSet<String> = sent_to(&harness.fault, RESULTS)
-        .await
-        .iter()
-        .map(sent_result_id)
-        .collect();
+    assert_eq!(sent.len(), runs.len(), "nothing is published twice");
     for (run, row) in runs.iter().zip(&completed) {
         assert_eq!(row.attempts, 1, "{run} completes on its first attempt");
-        let result = row.result_id.map(|id| id.to_string());
         assert!(
-            result.as_ref().is_some_and(|id| sent.contains(id)),
-            "{run} completes with a result Scribe received: {result:?} of {sent:?}"
+            row.result_id.is_some_and(|id| sent.contains(&id)),
+            "{run} completes with a result Scribe received: {row:?} of {sent:?}"
         );
         let commits = harness.commits(*run).await;
         assert!(
@@ -2738,7 +2473,7 @@ async fn failed_group_commits_retry_as_groups() {
          RAISE EXCEPTION 'test-only batched completion failure'; END IF; \
          INSERT INTO public.completion_paths VALUES (NEW.execution_id, batched); \
          RETURN NEW; END $$",
-        "CREATE TRIGGER fail_first_batch BEFORE UPDATE ON wyrd.verifier_executions \
+        "CREATE TRIGGER fail_first_batch BEFORE UPDATE ON wyrd.verification_queue \
          FOR EACH ROW WHEN (NEW.status = 'completed') \
          EXECUTE FUNCTION public.fail_first_batch()",
     ] {
@@ -2762,6 +2497,7 @@ async fn failed_group_commits_retry_as_groups() {
     for run in &runs {
         let row = harness.wait_execution(*run, status("completed")).await;
         assert_eq!(row.attempts, 1, "{run} completes on its first attempt");
+        harness.wait_published(*run, "completed").await;
     }
     runtime.stop().await;
     let failures: i64 = sqlx::query_scalar("SELECT last_value FROM public.batch_failures")
@@ -2781,13 +2517,6 @@ async fn failed_group_commits_retry_as_groups() {
         paths, expected,
         "every run commits once through the batched statement"
     );
-    for run in &runs {
-        assert_eq!(
-            harness.statuses(*run).await,
-            ["running", "completed"],
-            "{run} records completed once, for its committed batch only"
-        );
-    }
 }
 
 /// A completion whose group-commit flush task is gone settles alone and
@@ -2809,8 +2538,8 @@ async fn a_completion_without_its_flush_task_settles_alone_and_records_completed
          SECURITY DEFINER AS $$ BEGIN INSERT INTO public.completion_paths VALUES \
          (NEW.execution_id, current_query() LIKE '%complete_verifier_executions%'); \
          RETURN NEW; END $$",
-        "CREATE TRIGGER record_completion_path BEFORE UPDATE ON wyrd.verifier_executions \
-         FOR EACH ROW WHEN (NEW.status = 'completed') \
+        "CREATE TRIGGER record_completion_path BEFORE UPDATE ON wyrd.verification_queue \
+         FOR EACH ROW WHEN (NEW.status = 'completed' AND OLD.status <> 'completed') \
          EXECUTE FUNCTION public.record_completion_path()",
     ] {
         sqlx::query(statement)
@@ -2826,6 +2555,7 @@ async fn a_completion_without_its_flush_task_settles_alone_and_records_completed
     let runtime = RunningRuntime::spawn(harness.runtime(&Harness::limits(), &script, &crash));
     let row = harness.wait_execution(run, status("completed")).await;
     assert_eq!(row.attempts, 1, "the fallback settles the same attempt");
+    harness.wait_published(run, "completed").await;
     runtime.stop().await;
     let paths: Vec<(Uuid, bool)> =
         sqlx::query_as("SELECT execution_id, batched FROM public.completion_paths")
@@ -2837,24 +2567,19 @@ async fn a_completion_without_its_flush_task_settles_alone_and_records_completed
         [(run.as_uuid(), false)],
         "the run completed through the single-run statement"
     );
-    assert_eq!(
-        harness.statuses(run).await,
-        ["running", "completed"],
-        "the single settlement records the completion"
-    );
 }
 
-/// Stage `harness`'s submitted execution's selected result while its
-/// settlement never commits, on its final attempt when `final_attempt`, and
+/// Select `harness`'s submitted execution's result while its settlement
+/// never commits, on its final attempt when `final_attempt`, and
 /// return the execution and its stopping runtime.
 ///
 /// A test-only deferred constraint trigger fails every completing commit
-/// made under the first attempt's lease token, so its result reaches Scribe
+/// made under the first attempt's lease token, so its result is selected
 /// while its settlement rolls back; the runtime's claim loop is closed, so
 /// only a fresh runtime reclaims the execution once its lease is expired.
 ///
 /// # Panics
-/// Panics when the fault cannot be installed or the result is never staged.
+/// Panics when the fault cannot be installed or the result is never selected.
 async fn stage_unsettled_result(
     harness: &Harness,
     final_attempt: bool,
@@ -2873,7 +2598,7 @@ async fn stage_unsettled_result(
          LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected settlement failure'; END $$"
             .to_owned(),
         format!(
-            "CREATE CONSTRAINT TRIGGER fail_settlement AFTER UPDATE ON wyrd.verifier_executions \
+            "CREATE CONSTRAINT TRIGGER fail_settlement AFTER UPDATE ON wyrd.verification_queue \
              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
              WHEN (NEW.status = 'completed' AND OLD.lease_token = '{token}'::uuid) \
              EXECUTE FUNCTION public.fail_settlement()"
@@ -2886,7 +2611,7 @@ async fn stage_unsettled_result(
     }
     if final_attempt {
         sqlx::query(
-            "UPDATE wyrd.verifier_executions SET max_attempts = attempts WHERE execution_id = $1",
+            "UPDATE wyrd.verification_queue SET max_attempts = attempts WHERE execution_id = $1",
         )
         .bind(run.as_uuid())
         .execute(&harness.assertion)
@@ -2895,10 +2620,16 @@ async fn stage_unsettled_result(
     }
     abandoned.release();
     let deadline = tokio::time::Instant::now() + WAIT;
-    while !harness.writes().await.iter().any(|table| table == RESULTS) {
+    while harness
+        .seed
+        .execution_state(harness.server.state(), run)
+        .await
+        .expect("the execution state reads")
+        .is_none_or(|state| state.terminal.is_none())
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for the abandoned result to be staged"
+            "timed out waiting for the abandoned result to be selected"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -2989,10 +2720,7 @@ async fn terminal_failures_use_one_acknowledged_settlement() {
             harness.expire(run).await;
         }
         wait_until("the claim", || script.entered() == entered + claims).await;
-        // Flush the claim's `running` status row, so the hold takes the
-        // failure's state revision.
-        harness.fault.sent().await;
-        let hold = harness.fault.hold_next(EVENTS);
+        let hold = harness.fault.hold_next(HISTORY);
         if !timeout {
             script.release();
         }
@@ -3026,7 +2754,7 @@ async fn terminal_failures_use_one_acknowledged_settlement() {
         (1, Some("engine_unavailable"))
     );
     runtime.stop().await;
-    assert!(harness.writes().await.is_empty(), "no result is written");
+    assert!(harness.results(0).await.is_empty(), "no result is written");
 }
 
 /// A terminal failure accepted in the execution's state is never recomputed:
@@ -3068,7 +2796,7 @@ async fn terminal_failure_reclaims_without_reentering_the_engine() {
          LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected termination failure'; END $$"
             .to_owned(),
         format!(
-            "CREATE CONSTRAINT TRIGGER fail_termination AFTER UPDATE ON wyrd.verifier_executions \
+            "CREATE CONSTRAINT TRIGGER fail_termination AFTER UPDATE ON wyrd.verification_queue \
              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
              WHEN (NEW.status = 'errored' AND OLD.lease_token = '{token}'::uuid) \
              EXECUTE FUNCTION public.fail_termination()"
@@ -3079,18 +2807,34 @@ async fn terminal_failure_reclaims_without_reentering_the_engine() {
             .await
             .expect("the termination fault installs");
     }
-    let claimed = sent_to(&harness.fault, EVENTS).await.len();
+    let claimed = sent_to(&harness.fault, HISTORY).await.len();
     failing.release();
     let deadline = tokio::time::Instant::now() + WAIT;
-    while sent_to(&harness.fault, EVENTS).await.len() == claimed {
+    while sent_to(&harness.fault, HISTORY).await.len() == claimed {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for the failure to reach the state"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // The failure is stored before the queue selects it.
+    let failed = loop {
+        let state = harness
+            .seed
+            .execution_state(harness.server.state(), run)
+            .await
+            .expect("the execution state reads");
+        if let Some(state) = state.filter(|state| state.failure.is_some()) {
+            break state;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the failure to be selected"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
     stale.stop.cancel();
-    harness.assert_failure(&harness.state(run).await, "errored", "engine_refused");
+    harness.assert_failure(&failed, "errored", "engine_refused");
     assert_eq!(
         harness
             .seed
@@ -3113,135 +2857,8 @@ async fn terminal_failure_reclaims_without_reentering_the_engine() {
     assert_eq!(row.result_id, None);
     assert_one_settlement(&harness.commits(run).await, "errored");
     assert_eq!(winner.entered(), 0, "the reclaim runs no engine");
-    assert!(harness.writes().await.is_empty(), "no result is written");
+    assert!(harness.results(0).await.is_empty(), "no result is written");
     harness.assert_failure(&harness.state(run).await, "errored", "engine_refused");
-}
-
-/// A selected result delivered again by a later claim is retained once.
-///
-/// First the attempt's result is accepted while its settlement fails, and a
-/// fresh runtime reclaims and completes the execution. Then another
-/// execution's output is accepted while its summary is refused, the
-/// runtime stops, and a fresh runtime delivers the result again. Each
-/// redelivery runs no engine, resends every record under its first batch ID
-/// and bytes, and leaves exactly one output and one summary retained under
-/// the selected result identity. Last, different rows staged under that
-/// accepted identity are refused: they are never acknowledged and the
-/// retained result is unchanged.
-///
-/// # Panics
-/// Panics when a redelivery computes, changes an identity or its rows,
-/// leaves a duplicate or missing record, or a conflicting write is
-/// acknowledged or replaces the retained result.
-#[tokio::test]
-async fn result_redelivery_is_idempotent_after_restart() {
-    let harness = Harness::start().await;
-    let (settled, stale) = stage_unsettled_result(&harness, false).await;
-    harness.expire(settled).await;
-    let reclaim = EngineScript::default();
-    reclaim.push(EngineOutcome::Completed(unscored_report()));
-    let fresh = harness.spawn(&Harness::limits(), &reclaim);
-    let row = harness.wait_execution(settled, status("completed")).await;
-    stale.stop().await;
-    fresh.stop().await;
-    assert_eq!(reclaim.entered(), 0, "the reclaim runs no engine");
-    let id = row.result_id.expect("a completed result").to_string();
-    assert_eq!(
-        harness.retained_result(&id).await,
-        (1, vec!["failed".to_owned()]),
-        "the settled result is retained once"
-    );
-    for table in [OUTPUTS, RESULTS] {
-        let sent = sent_to(&harness.fault, table).await;
-        assert_eq!(sent.len(), 2, "both claims delivered {table}");
-        assert_eq!(sent[0], sent[1], "the redelivery repeats {table}'s batch");
-        assert_eq!(sent_result_id(&sent[0]), id);
-    }
-
-    let partial = EngineScript::default();
-    partial.hold();
-    partial.push(EngineOutcome::Completed(drifting_report()));
-    let interrupted = harness.spawn(&Harness::limits(), &partial);
-    let run = harness.submit().await;
-    wait_until("the partial claim", || partial.entered() == 1).await;
-    harness.fault.reject_next(RESULTS);
-    interrupted.stop.cancel();
-    partial.release();
-    interrupted.stop().await;
-    let selected = harness
-        .state(run)
-        .await
-        .terminal
-        .expect("the selection is accepted before its result");
-    let id = selected.result_id.to_string();
-    assert_eq!(
-        harness.retained_result(&id).await,
-        (1, Vec::new()),
-        "only the output was accepted"
-    );
-    let redelivery = EngineScript::default();
-    let restarted = harness.spawn(&Harness::limits(), &redelivery);
-    let row = harness.wait_execution(run, status("completed")).await;
-    restarted.stop().await;
-    assert_eq!(redelivery.entered(), 0, "the redelivery runs no engine");
-    assert_eq!(row.result_id.map(|id| id.to_string()), Some(id.clone()));
-    assert_eq!(
-        harness.retained_result(&id).await,
-        (1, vec!["failed".to_owned()]),
-        "the interrupted result is retained once"
-    );
-    for table in [OUTPUTS, RESULTS] {
-        let sent = sent_to(&harness.fault, table)
-            .await
-            .into_iter()
-            .filter(|sent| sent_result_id(sent) == id)
-            .collect::<Vec<_>>();
-        assert_eq!(sent.len(), 2, "both claims delivered {table}");
-        assert_eq!(sent[0], sent[1], "the redelivery repeats {table}'s batch");
-    }
-
-    let now = Utc::now();
-    let conflicting = ResultPayloadBuilder::new(
-        ResultRun {
-            execution_id: run,
-            run_id: None,
-            verifier_version: "0.0.0",
-            card_uid: &harness.subject,
-            subject: None,
-            owner_card_uid: None,
-            group_id: None,
-            deployment_environment: None,
-            binding_id: None,
-            trigger: None,
-            window: None,
-        },
-        &harness.verifier,
-        now,
-        now,
-    )
-    .build_as(selected.result_id, &unscored_report())
-    .expect("the conflicting result builds");
-    let (sender, acked) = tokio::sync::oneshot::channel();
-    harness.server.state().bifrost.scribe_outbox().stage(
-        harness.seed.tenant(),
-        ScribeWrite::Result {
-            payload: conflicting,
-            attribution: Attribution::unresolved(),
-            acked: std::sync::Mutex::new(Some(sender)),
-        },
-    );
-    assert!(
-        tokio::time::timeout(WAIT, acked)
-            .await
-            .expect("the conflicting write is answered")
-            .is_err(),
-        "different rows under an accepted identity are never acknowledged"
-    );
-    assert_eq!(
-        harness.retained_result(&id).await,
-        (1, vec!["failed".to_owned()]),
-        "the accepted result is not replaced"
-    );
 }
 
 /// A crashed runner degrades health, is restarted, and — once the lost lease
@@ -3292,8 +2909,8 @@ async fn crashed_runner_restarts_and_reclaims_without_duplicates() {
     let row = harness.wait_execution(run, status("completed")).await;
     assert_eq!(row.attempts, 2);
     assert_eq!(
-        harness.writes().await,
-        vec![OUTPUTS.to_owned(), RESULTS.to_owned()]
+        harness.results(1).await,
+        [row.result_id.expect("a completed run has a result")]
     );
 
     let rendered = metrics.render();
@@ -3375,7 +2992,7 @@ async fn shutdown_stops_claims_drains_bounded_and_restart_recovers_identity() {
             "{run} holds no live lease"
         );
     }
-    assert!(harness.writes().await.is_empty());
+    assert!(harness.results(0).await.is_empty());
 
     script.release();
     let restarted = harness.spawn(&Harness::limits(), &script);
@@ -3429,7 +3046,7 @@ async fn shutdown_releases_runs_still_in_flight_after_the_grace() {
             .health
             .is_up(RuntimeCapability::Runner)
     );
-    assert!(harness.writes().await.is_empty());
+    assert!(harness.results(0).await.is_empty());
 }
 
 /// Shutdown waits for a run that finishes within the drain grace and lets it
@@ -3453,10 +3070,14 @@ async fn shutdown_drains_runs_that_finish_within_the_grace() {
     stopping.await.expect("the runtime stops");
     let row = harness.seed.execution(run).await.expect("execution reads");
     assert_eq!(row.status, "completed");
+    // What the stopped runtime had not published, the next one does.
+    let restarted = harness.spawn(&Harness::limits(), &script);
     assert_eq!(
-        harness.writes().await,
-        vec![OUTPUTS.to_owned(), RESULTS.to_owned()]
+        harness.results(1).await,
+        [row.result_id.expect("a completed run has a result")]
     );
+    restarted.stop().await;
+    assert_eq!(script.entered(), 1, "nothing computes twice");
 }
 
 /// Concurrent runtimes ticking the same due occurrences of an Agent declared
@@ -3561,7 +3182,7 @@ async fn schedulers_create_one_run_per_occurrence_across_ticks_and_restart() {
         sqlx::query_as(
             "SELECT binding_id, owner_card_uid, card_uid, window_end, sub_principal_id, \
                     act_principal_id \
-             FROM wyrd.verifier_executions",
+             FROM wyrd.verification_queue",
         )
         .fetch_all(&harness.assertion)
         .await
@@ -3683,9 +3304,6 @@ async fn cancelled_scheduler_rolls_back_its_blocked_occurrence() {
     );
 }
 
-/// Fully qualified table every queued execution's input record lands in.
-const INPUTS: &str = "bifrost.verification.execution_inputs";
-
 impl Harness {
     /// A scheduler over this server's Postgres, Scribe outbox, and tenant
     /// issuer, run pass by pass by the test with no runner composed.
@@ -3791,13 +3409,9 @@ async fn exhausted_ingress_budget_skips_scheduled_occurrences() {
     script.push(EngineOutcome::Completed(drifting_report()));
     let runtime = harness.spawn(&Harness::limits(), &script);
     let row = harness.wait_execution(accepted, status("completed")).await;
-    assert!(
-        row.result_id.is_some(),
-        "the accepted run writes its result"
-    );
     assert_eq!(
-        harness.writes().await,
-        vec![OUTPUTS.to_owned(), RESULTS.to_owned()],
+        harness.results(1).await,
+        [row.result_id.expect("the accepted run has a result")],
         "the budget refuses none of the accepted run's writes"
     );
     runtime.stop().await;
@@ -3871,7 +3485,7 @@ async fn queued_origins_require_their_own_input_ack() {
 
     let stall = harness
         .server
-        .stall_next_bifrost_write_into(INPUTS)
+        .stall_next_bifrost_write_into(HISTORY)
         .expect("Scribe stalls");
     let ticks = Harness::due_pass(&scheduler).await;
     let [tick] = ticks.as_slice() else {
@@ -4122,11 +3736,9 @@ async fn cancelled_runner_rolls_back_its_blocked_claim() {
     let script = EngineScript::default();
     script.push(EngineOutcome::Completed(unscored_report()));
 
-    let blocker = harness.block_writes("wyrd.verifier_executions").await;
+    let blocker = harness.block_writes("wyrd.verification_queue").await;
     let runtime = harness.spawn(&Harness::limits(), &script);
-    let pid = harness
-        .wait_blocked_writer("wyrd.verifier_executions")
-        .await;
+    let pid = harness.wait_blocked_writer("wyrd.verification_queue").await;
 
     runtime.stop().await;
     blocker.rollback().await.expect("blocker releases");
@@ -4139,7 +3751,7 @@ async fn cancelled_runner_rolls_back_its_blocked_claim() {
         "the claim rolled back: no lease and no charged attempt"
     );
     assert_eq!(script.entered(), 0, "nothing executed");
-    assert!(harness.writes().await.is_empty(), "nothing published");
+    assert!(harness.results(0).await.is_empty(), "nothing published");
 }
 
 /// Advisory lock key the commit-race test's deferred trigger waits on.
@@ -4177,7 +3789,7 @@ async fn claim_committed_after_cancellation_is_released_unexecuted() {
     // The run ID is a typed UUID the test minted, not caller input.
     sqlx::query(AssertSqlSafe(format!(
         "CREATE CONSTRAINT TRIGGER test_hold_claim_commit \
-         AFTER UPDATE ON wyrd.verifier_executions \
+         AFTER UPDATE ON wyrd.verification_queue \
          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
          WHEN (NEW.execution_id = '{run}'::uuid AND NEW.status = 'running') \
          EXECUTE FUNCTION wyrd.test_hold_claim_commit('{CLAIM_COMMIT_LOCK}')"
@@ -4217,14 +3829,14 @@ async fn claim_committed_after_cancellation_is_released_unexecuted() {
     );
     assert_eq!(expires, None, "the released run holds no live lease");
     assert_eq!(script.entered(), 0, "the released claim never executed");
-    assert!(harness.writes().await.is_empty(), "nothing published");
+    assert!(harness.results(0).await.is_empty(), "nothing published");
     assert_eq!(
-        harness.statuses(run).await,
-        ["running", "pending"],
-        "the release records the status it returned the run to"
+        harness.published(run).await,
+        "pending",
+        "the released claim is never published as running"
     );
 
-    sqlx::query("DROP TRIGGER test_hold_claim_commit ON wyrd.verifier_executions")
+    sqlx::query("DROP TRIGGER test_hold_claim_commit ON wyrd.verification_queue")
         .execute(&harness.assertion)
         .await
         .expect("hold trigger drops");
@@ -4590,11 +4202,9 @@ async fn a_parked_attempt_keeps_its_claim_until_acknowledged() {
     ));
     let runtime = harness.spawn(&Harness::limits(), &script);
     wait_until("the claim", || script.entered() == 1).await;
-    // Flush the claim's `running` status row, so the stall takes the park.
-    harness.fault.sent().await;
     let stall = harness
         .server
-        .stall_next_bifrost_write_into("bifrost.verification.execution_events")
+        .stall_next_bifrost_write_into(HISTORY)
         .expect("Scribe stalls");
     script.release();
     stall.wait_entered().await;
@@ -4602,7 +4212,7 @@ async fn a_parked_attempt_keeps_its_claim_until_acknowledged() {
     let leased = || {
         sqlx::query_as::<_, (String, bool)>(
             "SELECT status, lease_expires_at IS NOT NULL
-               FROM wyrd.verifier_executions WHERE execution_id = $1",
+               FROM wyrd.verification_queue WHERE execution_id = $1",
         )
         .bind(run.as_uuid())
         .fetch_one(&pool)
@@ -4783,6 +4393,12 @@ async fn claim_first_round(tenants: usize, slots: usize) {
     for _ in 0..tenants {
         script.push(EngineOutcome::Completed(unscored_report()));
     }
+    // A claim passes over a row the publisher is clearing until the next
+    // round, so nothing is left to publish before the first one.
+    sqlx::query("UPDATE wyrd.verification_queue SET publication_pending = false")
+        .execute(&harness.assertion)
+        .await
+        .expect("the admissions count as published");
     // The deadline counts from admission, and seeding many tenants can
     // outlast the harness timeout before the runner starts.
     let limits = RuntimeLimits {
@@ -4865,8 +4481,9 @@ async fn verification_targets_are_cached_and_a_deleted_card_errors() {
     }
     assert_eq!(script.entered(), 2, "a deleted Card's run never executes");
     assert_eq!(
-        harness.writes().await,
-        [OUTPUTS, RESULTS, OUTPUTS, RESULTS].map(str::to_owned)
+        harness.results(2).await.len(),
+        2,
+        "only the first two runs publish a result"
     );
 }
 
@@ -4909,7 +4526,7 @@ async fn renewal_keeps_a_long_run_and_a_taken_token_cancels_it() {
     assert!(renewed_expiry > claimed_expiry, "renewal extends the lease");
 
     sqlx::query(
-        "UPDATE wyrd.verifier_executions SET lease_token = gen_random_uuid() \
+        "UPDATE wyrd.verification_queue SET lease_token = gen_random_uuid() \
          WHERE execution_id = $1",
     )
     .bind(run.as_uuid())
@@ -4922,11 +4539,11 @@ async fn renewal_keeps_a_long_run_and_a_taken_token_cancels_it() {
     .await;
     script.release();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        harness.writes().await.is_empty(),
-        "cancelled work writes nothing"
-    );
     runtime.stop().await;
+    assert!(
+        harness.results(0).await.is_empty(),
+        "cancelled work publishes no result"
+    );
 }
 
 /// Two hundred held runs released at once on the eight-connection test pool
@@ -6014,7 +5631,7 @@ async fn stored_authority(
     execution: ExecutionId,
 ) -> (serde_json::Value, (Uuid, Uuid)) {
     let (authority, sub, act) = sqlx::query_as(
-        "SELECT authority, sub_principal_id, act_principal_id FROM wyrd.verifier_executions \
+        "SELECT authority, sub_principal_id, act_principal_id FROM wyrd.verification_queue \
          WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
@@ -6228,6 +5845,7 @@ async fn accepted_authority_survives_account_and_context_changes() {
     harness.expire(run).await;
     let restarted = harness.spawn(&Harness::limits(), &script);
     let row = harness.wait_execution(run, status("completed")).await;
+    assert_eq!(harness.results(1).await.len(), 1, "one result is published");
     restarted.stop().await;
     assert_eq!(row.attempts, 2, "the restarted runtime reclaims the retry");
     assert_eq!(
@@ -6235,15 +5853,13 @@ async fn accepted_authority_survives_account_and_context_changes() {
         snapshot,
         "claim, retry, and restart reuse exactly the accepted snapshot"
     );
-    let results = sent_to(&harness.fault, RESULTS).await;
-    let [result] = results.as_slice() else {
-        panic!("one result is published: {}", results.len());
-    };
-    assert_eq!(
-        sent_values(result, "workload_card_uid"),
-        std::collections::BTreeSet::from([harness.subject.to_string()]),
-        "the shared component's other owner never becomes the result owner"
-    );
+    for sent in sent_to(&harness.fault, EXECUTIONS).await {
+        assert_eq!(
+            sent_values(&sent, "workload_card_uid"),
+            std::collections::BTreeSet::from([harness.subject.to_string()]),
+            "the shared component's other owner never becomes the result owner"
+        );
+    }
 }
 
 /// Every recorded workload activity of the harness tenant as
@@ -6501,7 +6117,7 @@ async fn only_associated_account_activity_activates_exact_root() {
         replica.stop().await;
     }
     let runs: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT binding_id, sub_principal_id FROM wyrd.verifier_executions \
+        "SELECT binding_id, sub_principal_id FROM wyrd.verification_queue \
          WHERE data_tenant_id = $1",
     )
     .bind(harness.seed.tenant().as_uuid())
@@ -6524,9 +6140,7 @@ async fn only_associated_account_activity_activates_exact_root() {
 /// `staging`; every one is accepted. An empty tag is refused with
 /// `WYRD_SPEC_400_VALIDATION` before any execution exists. The runtime stops
 /// with every accepted execution unfinished; a fresh runtime completes them,
-/// and status reads and the retained `execution_inputs`, `execution_outputs`,
-/// and `results` rows
-/// return each one's own subject and exactly its supplied tag, and every
+/// and status reads and the retained summary, input and output rows return each one's own subject and exactly its supplied tag, and every
 /// retained row names the owning Service and its own subject by kind, name,
 /// and version.
 ///
@@ -6677,7 +6291,7 @@ async fn configured_service_context_survives_acceptance_and_restart() {
 
     for (run, subject, supplied, _) in &accepted {
         let (environment, card_uid): (Option<String>, Uuid) = sqlx::query_as(
-            "SELECT deployment_environment, card_uid FROM wyrd.verifier_executions \
+            "SELECT deployment_environment, card_uid FROM wyrd.verification_queue \
              WHERE execution_id = $1",
         )
         .bind(run.as_uuid())
@@ -6705,8 +6319,13 @@ async fn configured_service_context_survives_acceptance_and_restart() {
     for (run, ..) in &accepted {
         harness.wait_execution(*run, status("completed")).await;
     }
+    harness.results(accepted.len()).await;
     restarted.stop().await;
-    harness.durable_rows().await;
+    harness
+        .server
+        .flush_bifrost()
+        .await
+        .expect("Scribe flushes");
     for (run, subject, supplied, [kind, name]) in &accepted {
         let (code, state) = send(
             server,
@@ -6727,19 +6346,23 @@ async fn configured_service_context_survives_acceptance_and_restart() {
             subject.as_str(),
             "{state}"
         );
-        for table in ["execution_inputs", "execution_outputs", "results"] {
+        for records in [
+            "executions WHERE result_id IS NOT NULL",
+            "execution_history WHERE kind = 'input'",
+            "execution_history WHERE kind = 'output'",
+        ] {
             let stored = server
                 .retained_records(
                     server.data_tenant_id(),
                     format!(
                         "SELECT service_name, service_version, deployment_environment, \
                          subject_kind, subject_name, subject_version \
-                         FROM bifrost.verification.{table} WHERE execution_id = '{run}'"
+                         FROM bifrost.verification.{records} AND execution_id = '{run}'"
                     ),
                 )
                 .await
                 .expect("stored rows read");
-            assert!(!stored.is_empty(), "{run} has a {table} row");
+            assert!(!stored.is_empty(), "{run} has a row of {records}");
             for row in stored {
                 assert_eq!(
                     row,
@@ -6752,7 +6375,7 @@ async fn configured_service_context_survives_acceptance_and_restart() {
                         Some("1.0.0"),
                     ]
                     .map(|value| value.map(str::to_owned)),
-                    "{table} row of {run}"
+                    "{records} of {run}"
                 );
             }
         }
@@ -6910,7 +6533,7 @@ impl Harness {
                     'key', idempotency_key, 'sha', request_sha256, \
                     'max_attempts', max_attempts, 'verifier', verifier_card_uid, \
                     'card', card_uid, 'created_at', created_at) \
-             FROM wyrd.verifier_executions WHERE execution_id = $1",
+             FROM wyrd.verification_queue WHERE execution_id = $1",
         )
         .bind(execution.as_uuid())
         .fetch_one(&self.assertion)
@@ -6926,7 +6549,7 @@ impl Harness {
     async fn retry_delay(&self, execution: ExecutionId) -> i64 {
         sqlx::query_scalar(
             "SELECT EXTRACT(EPOCH FROM next_attempt_at - updated_at)::bigint \
-             FROM wyrd.verifier_executions WHERE execution_id = $1",
+             FROM wyrd.verification_queue WHERE execution_id = $1",
         )
         .bind(execution.as_uuid())
         .fetch_one(&self.assertion)
@@ -6934,34 +6557,14 @@ impl Harness {
         .expect("the retry deadline reads")
     }
 
-    /// The verdict of every submitted result row naming `result`; one
-    /// batch may carry several executions' results.
-    ///
-    /// # Panics
-    /// Panics when a submitted batch is not an Arrow IPC stream with
-    /// `result_id` and `verdict` columns.
+    /// The verdict of every published version naming `result`.
     async fn verdicts(&self, result: Uuid) -> Vec<String> {
-        let render = |batch: &arrow::record_batch::RecordBatch, column: &str, row| {
-            let array = batch
-                .column_by_name(column)
-                .unwrap_or_else(|| panic!("a {column} column"));
-            arrow::util::display::array_value_to_string(array, row).expect("the value renders")
-        };
-        let mut verdicts = Vec::new();
-        for sent in sent_to(&self.fault, RESULTS).await {
-            let reader =
-                arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(&sent.bytes), None)
-                    .expect("a sent batch is an Arrow IPC stream");
-            for batch in reader {
-                let batch = batch.expect("the stream decodes");
-                for row in 0..batch.num_rows() {
-                    if render(&batch, "result_id", row) == result.to_string() {
-                        verdicts.push(render(&batch, "verdict", row));
-                    }
-                }
-            }
-        }
-        verdicts
+        self.versions()
+            .await
+            .into_iter()
+            .filter(|version| version.result_id == Some(result))
+            .map(|version| version.verdict)
+            .collect()
     }
 }
 
@@ -7025,7 +6628,10 @@ async fn missing_trace_retries_same_execution() {
         .await;
     assert_eq!(row.error_code.as_deref(), Some("evidence_unavailable"));
     assert_eq!(harness.retry_delay(run).await, 60);
-    assert!(harness.writes().await.is_empty(), "no intermediate result");
+    assert!(
+        harness.results(0).await.is_empty(),
+        "no intermediate result"
+    );
 
     harness
         .export_spans(
@@ -7042,15 +6648,11 @@ async fn missing_trace_retries_same_execution() {
         .await
         .expect("retry is due");
     let row = harness.wait_execution(run, status("completed")).await;
-    runtime.stop().await;
     assert_eq!((row.attempts, row.error_code), (3, None));
     let result = row.result_id.expect("a completed run has a result");
+    assert_eq!(harness.results(1).await, [result], "one final result");
+    runtime.stop().await;
     assert_eq!(harness.verdicts(result).await, ["passed"]);
-    assert_eq!(
-        harness.writes().await,
-        [OUTPUTS, RESULTS],
-        "one final result"
-    );
     assert_eq!(harness.accepted(run).await, accepted);
 }
 
@@ -7121,21 +6723,24 @@ async fn missing_trace_exhaustion_keeps_decision_rule() {
                 .expect("retry is due");
         }
     }
+    let mut results = Vec::new();
     for (run, verdict) in &runs {
         let row = harness.wait_execution(*run, status("completed")).await;
         assert_eq!((row.attempts, row.error_code), (3, None));
-        let result = row.result_id.expect("a completed run has a result");
-        assert_eq!(harness.verdicts(result).await, [*verdict]);
+        results.push((
+            row.result_id.expect("a completed run has a result"),
+            *verdict,
+        ));
     }
-    runtime.stop().await;
-    assert!(
-        harness
-            .writes()
-            .await
-            .iter()
-            .all(|table| [OUTPUTS, RESULTS].contains(&table.as_str())),
-        "only final results are written; group commit may batch them"
+    assert_eq!(
+        harness.results(results.len()).await.len(),
+        results.len(),
+        "only final results are published"
     );
+    runtime.stop().await;
+    for (result, verdict) in results {
+        assert_eq!(harness.verdicts(result).await, [verdict]);
+    }
 }
 
 /// Only queued not-yet-landed evidence retries (REQ-045/046, AC-017/020).
@@ -7278,7 +6883,7 @@ async fn trace_unavailability_preserves_execution_mode() {
         ),
     ];
     let runtime = harness.spawn(&Harness::limits(), &EngineScript::default());
-    let mut verdicts = Vec::new();
+    let mut judged = Vec::new();
     for (case, run, settled, code) in cases {
         let run = run.expect("submission is accepted");
         let row = harness
@@ -7292,10 +6897,14 @@ async fn trace_unavailability_preserves_execution_mode() {
             "{case}"
         );
         if let Some(result) = row.result_id {
-            verdicts.push((case, harness.verdicts(result).await));
+            judged.push((case, result));
         }
     }
     runtime.stop().await;
+    let mut verdicts = Vec::new();
+    for (case, result) in judged {
+        verdicts.push((case, harness.verdicts(result).await));
+    }
     assert_eq!(
         verdicts,
         [

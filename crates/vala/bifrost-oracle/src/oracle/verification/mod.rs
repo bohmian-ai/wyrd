@@ -9,12 +9,12 @@ use wyrd_spec::DataTenantId;
 
 use super::{AuthorizedQueryContext, BifrostError, Oracle};
 use crate::catalog::{TableRef, TableUid};
-use crate::namespaces::BifrostNamespace;
 
 mod rows;
 mod sources;
 
 pub use rows::{FrameRows, LifecycleRows};
+pub use sources::describe_published;
 pub(super) use sources::{
     PrivateTables, PublishedBoundary, PublishedProvider, is_private, private_tables,
 };
@@ -136,23 +136,6 @@ fn read_of(tenant: DataTenantId, grant: ExecutionGrant) -> Permission {
     Permission::bifrost_query_read().at(table.permission_scope(&uid))
 }
 
-/// Whether `table` is one of the execution tables the two published sources
-/// replace.
-fn is_replaced(table: &TableRef) -> bool {
-    use crate::tables::{
-        DomainTable as _, ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable,
-        ResultsTable,
-    };
-    table.namespace == BifrostNamespace::Verification
-        && [
-            ExecutionInputsTable::NAME,
-            ExecutionEventsTable::NAME,
-            ExecutionOutputsTable::NAME,
-            ResultsTable::NAME,
-        ]
-        .contains(&table.name.as_str())
-}
-
 impl Oracle {
     /// Shows a restricted reader's operators in its plans and profiles, or
     /// withholds them again. What a scoped read opens is otherwise invisible,
@@ -164,49 +147,23 @@ impl Oracle {
             .store(reveal, std::sync::atomic::Ordering::Release);
     }
 
-    /// Answers `executions` and `execution_history` from the published
-    /// lifecycle and selected history of an isolated store.
-    #[cfg(feature = "test-support")]
-    pub fn publish_verification_sources_for_test(&self) {
-        self.planner
-            .published_sources
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
     /// The tables a statement naming `tables` pins for `context`, and what it
     /// may read of the published executions.
     ///
     /// Only SYSTEM reads the two private verification tables as they are
-    /// stored. On a store that publishes them, any other reader gets a source
-    /// derived from them under the same names, so naming the history pins the
-    /// lifecycle beside it. The tables they replace are not there for anyone.
+    /// stored. Any other reader gets a source derived from them under the same
+    /// names, so naming the history pins the lifecycle beside it.
     ///
     /// # Errors
     ///
     /// Returns [`BifrostError::QueryForbidden`] when the statement names one
-    /// of the two without a grant of it, or on a store that does not publish
-    /// them, and [`BifrostError::TableNotFound`] for a table they replace on
-    /// one that does.
+    /// of the two without a grant of it.
     pub(super) fn pinned_tables(
         &self,
         context: &AuthorizedQueryContext,
         tables: Arc<Vec<TableRef>>,
     ) -> Result<(Arc<Vec<TableRef>>, Option<ExecutionAccess>), BifrostError> {
-        let published = self.planner.publishes_sources();
-        if published && let Some(table) = tables.iter().find(|table| is_replaced(table)) {
-            return Err(BifrostError::TableNotFound { table: table.fqn() });
-        }
         if context.principal.kind == wyrd_runtime::PrincipalKind::System {
-            return Ok((tables, None));
-        }
-        if !published {
-            if tables.iter().any(is_private) {
-                tracing::warn!(
-                    request_id = %context.request_id,
-                    "Oracle refused a direct query over a private verification table"
-                );
-                return Err(BifrostError::QueryForbidden);
-            }
             return Ok((tables, None));
         }
         let access = ExecutionAccess::resolve(context, &tables)?;

@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, SubsecRound as _, Utc};
 
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
@@ -20,24 +20,26 @@ use serde_json::Value;
 use sqlx::Error as SqlxError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_verify::{EngineOutcome, PublishCall, StateError, StateRow, approval_id};
+use vala_verify::{EngineOutcome, PublishCall, StateError, approval_id};
 use vala_verify_eval::Checkpoints as _;
+use vala_verify_history::{Admission, Candidate, HistoryKey, Pointer, Source, Submitted};
 use wyrd_runtime::principal::{Principal, PrincipalId, PrincipalKind};
+use wyrd_runtime::resources::ByteLedger;
 use wyrd_runtime::{AcceptedAuthority, Permission, PermissionSet};
 use wyrd_server::AppState;
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
-use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeWrite};
+use wyrd_server_outbox::scribe_outbox::ScribeOutbox;
 use wyrd_server_registry::cards::resolve::ReactionResources;
 use wyrd_server_registry::cards::service::declare_card;
 use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::hosted::publications::Publications;
 use wyrd_server_verification::hosted::workspace::Workspace;
-use wyrd_server_verification::inputs::InputResolver;
-use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::results::ResultRun;
 use wyrd_server_verification::runner::EngineScript;
-use wyrd_server_verification::state::{HostedRunState, accepted, recover};
+use wyrd_server_verification::state::HostedRunState;
+use wyrd_server_verification::{FrameOwner, StoredHistory};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PermissionScope};
 use wyrd_spec::card::drift::DriftMethod;
@@ -47,6 +49,7 @@ use wyrd_spec::envelope::{Card, CardKind, SpecHash};
 use wyrd_spec::ids::{
     ApprovalId, BindingId, CardUid, DestinationName, ExecutionId, FeatureName, SlotName,
 };
+use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{DeclarationOperationId, DeclareCardRequest};
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::verification::execution::{
@@ -68,16 +71,20 @@ use wyrd_sql::queries::verification::{
     record_machine_authentication, reference_destinations,
 };
 use wyrd_sql::queries::verifier_executions::{
-    ClaimedExecution, Submission, SubmissionOutcome, VerifierExecutionQueue,
+    AcknowledgedInput, ClaimedExecution, Submission, SubmissionOutcome, SubmittedInput,
+    VerifierExecutionQueue,
 };
 use wyrd_sql::row_types::cards::CardStatus;
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
 mod grants;
 mod lifecycle;
+mod recorded;
 
-pub use grants::ExecutionGrants;
+pub use grants::{ExecutionGrants, execution_read};
 pub use lifecycle::{LOSING_SCORE, PublishedLifecycle, store_losing_outcome};
+pub use recorded::{RecordedExecution, execution_at, recorded};
+pub use vala_sql::queries::olap_catalog::ExecutionGrant;
 
 /// An outcome of `verdict` whose one `drift` requirement scored the `latency`
 /// feature `score` against a threshold of one.
@@ -198,8 +205,7 @@ pub struct VerificationFixture {
     /// Wyrd Postgres owner; every statement runs in a tenant transaction it
     /// opens.
     postgres: WyrdPostgres,
-    /// The server's Scribe outbox, which stages each submission's input
-    /// record.
+    /// The server's Scribe outbox, which stores each submission's input.
     outbox: Arc<ScribeOutbox>,
     /// The tenant under test.
     tenant: DataTenantId,
@@ -729,7 +735,7 @@ impl VerificationFixture {
     ) -> Result<(), VerificationFixtureError> {
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
         sqlx::query(
-            "UPDATE wyrd.verifier_executions \
+            "UPDATE wyrd.verification_queue \
                 SET lease_expires_at = CASE WHEN lease_expires_at IS NULL \
                                             THEN NULL ELSE statement_timestamp() END, \
                     next_attempt_at = CASE WHEN next_attempt_at IS NULL \
@@ -759,7 +765,7 @@ impl VerificationFixture {
     ) -> Result<(), VerificationFixtureError> {
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
         sqlx::query(
-            "UPDATE wyrd.verifier_executions SET next_attempt_at = statement_timestamp() \
+            "UPDATE wyrd.verification_queue SET next_attempt_at = statement_timestamp() \
               WHERE execution_id = $1 AND status = 'retrying'",
         )
         .bind(execution.as_uuid())
@@ -813,7 +819,7 @@ impl VerificationFixture {
     ) -> Result<(), VerificationFixtureError> {
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
         let deleted = sqlx::query(
-            "DELETE FROM wyrd.verifier_executions WHERE execution_id = $1 \
+            "DELETE FROM wyrd.verification_queue WHERE execution_id = $1 \
                 AND status IN ('completed', 'errored', 'cancelled', 'timed_out')",
         )
         .bind(execution.as_uuid())
@@ -862,68 +868,77 @@ impl VerificationFixture {
     }
 
     /// Accept one caller submission of `verifier` about `subject` over
-    /// `inputs` into the queue, as the batched writer would once Scribe
-    /// acknowledged its inputs, due at database statement time. Its input
-    /// record is staged on the server's Scribe outbox first; a runner that
-    /// claims it before the record is visible defers it.
+    /// `inputs` into the queue, as the batched writer does once Scribe
+    /// acknowledged its input, due at database statement time.
     ///
     /// The submission runs under the fixture actor's authority.
     ///
     /// # Errors
     /// Returns [`VerificationFixtureError::NotEnqueued`] when the queue does
     /// not accept it as new, or a connection or statement error.
+    ///
+    /// # Panics
+    /// Panics when the outbox is full or loses the input.
     pub async fn submit(
         &self,
         verifier: &CardUid,
         subject: &CardUid,
         inputs: BTreeMap<SlotName, InputDeclaration>,
     ) -> Result<ExecutionId, VerificationFixtureError> {
-        let submission = Submission::new(
+        let refused = |error: &dyn std::fmt::Debug| {
+            VerificationFixtureError::NotEnqueued(format!("{error:?}"))
+        };
+        let authority = AcceptedAuthority::new(&self.actor, &[]).map_err(|e| refused(&e))?;
+        let mut submission = Submission::new(
             self.tenant,
-            AcceptedAuthority::new(&self.actor, &[])
-                .map_err(|e| VerificationFixtureError::Card(e.to_string()))?,
+            authority.clone(),
             VerificationRequest {
                 verifier_card_uid: verifier.clone(),
                 card_uid: subject.clone(),
                 run_id: None,
                 group_id: None,
-                inputs,
+                inputs: inputs.clone(),
                 execution_route_overrides: BTreeMap::new(),
                 deployment_environment: None,
             },
             None,
             None,
         )
-        .map_err(|error| VerificationFixtureError::NotEnqueued(error.to_string()))?;
-        let now = Utc::now();
-        let row = ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id: submission.execution_id,
-                run_id: None,
-                verifier_version: "",
-                card_uid: subject,
-                subject: None,
-                owner_card_uid: None,
-                group_id: None,
+        .map_err(|e| refused(&e))?;
+        let admission = Admission {
+            identity: ExecutionIdentity {
+                verifier: self.reference(verifier).await?,
+                subject: self.reference(subject).await?,
                 deployment_environment: None,
-                binding_id: None,
-                trigger: None,
-                window: None,
+                group_id: None,
+                owner_card_uid: None,
             },
-            verifier,
-            now,
-            now,
-        )
-        .inputs(InputRecord::Submitted(&submission))
-        .map_err(|error| VerificationFixtureError::NotEnqueued(error.to_string()))?;
-        self.outbox.stage(
-            self.tenant,
-            ScribeWrite::ExecutionInputs {
-                row,
-                attribution: Attribution::new(self.actor.id, self.actor.id),
-                queued: None,
-            },
-        );
+            inputs,
+            routes: BTreeMap::new(),
+            source: Some(Source::Submission(Box::new(Submitted {
+                idempotency_key: None,
+                request_sha256: None,
+                authority,
+            }))),
+        };
+        let key = HistoryKey {
+            tenant: self.tenant,
+            execution: submission.execution_id,
+            admission_at: Utc::now().trunc_subsecs(6),
+        };
+        let input = Candidate::input(key, &admission, &ByteLedger::new(u64::MAX))
+            .map_err(|e| refused(&e))?;
+        let owner = FrameOwner {
+            parent: subject.clone(),
+            attribution: submission.authority.attribution(),
+            activity: None,
+        };
+        let frames: Vec<_> = input.frames().collect();
+        StoredHistory::store(&self.outbox, &owner, &frames).await;
+        submission.input = Some(SubmittedInput::Acknowledged(AcknowledgedInput {
+            digest: *input.pointer().digest.as_bytes(),
+            admission_at: key.admission_at,
+        }));
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
         let outcomes = VerifierExecutionQueue::default()
             .accept_submissions(
@@ -1176,10 +1191,7 @@ impl VerificationFixture {
         subject: &CardUid,
         verifier: &CardUid,
     ) -> Result<Value, VerificationFixtureError> {
-        use std::sync::Mutex;
-        use wyrd_server_verification::inputs::{
-            GroupSelector, SelectionRange, SlotSelection, SourceRef,
-        };
+        use vala_verify_history::{GroupSelector, SelectionRange, SlotSelection, SourceRef};
         use wyrd_spec::card::verifier::SourceText;
         use wyrd_spec::ids::VerificationResultId;
         use wyrd_spec::verification::execution::{ExecutedOutcome, StepResult, StepStatus};
@@ -1199,15 +1211,12 @@ impl VerificationFixture {
                 VerificationFixtureError::Card(format!("subject {subject} has no Card scope"))
             })?
         };
-        let stage_input = |execution_id: ExecutionId,
-                           verifier_uid: &CardUid,
-                           at: chrono::DateTime<Utc>,
-                           record: InputRecord<'_>|
-         -> Result<(), VerificationFixtureError> {
-            let row = ResultPayloadBuilder::new(
+        let recording = |verifier_uid, at| {
+            RecordedExecution::new(
+                self.tenant,
                 ResultRun {
-                    execution_id,
                     run_id: None,
+                    verifier_uid,
                     verifier_version: "1.0.0",
                     card_uid: subject,
                     subject: Some(&subject_scope),
@@ -1218,71 +1227,23 @@ impl VerificationFixture {
                     trigger: None,
                     window: None,
                 },
-                verifier_uid,
-                at,
                 at,
             )
-            .inputs(record)
-            .map_err(|e| refused(&e))?;
-            if !self.outbox.stage(
-                self.tenant,
-                ScribeWrite::ExecutionInputs {
-                    row,
-                    attribution: Attribution::new(self.actor.id, self.actor.id),
-                    queued: None,
-                },
-            ) {
-                return Err(VerificationFixtureError::Card(
-                    "scribe outbox refused execution_inputs row".to_owned(),
-                ));
-            }
-            Ok(())
         };
-        let stage_result = |execution_id: ExecutionId,
-                            verifier_uid: &CardUid,
-                            result_id: VerificationResultId,
-                            at: chrono::DateTime<Utc>,
-                            outcome: &ExecutedOutcome|
-         -> Result<(), VerificationFixtureError> {
-            let payload = ResultPayloadBuilder::new(
-                ResultRun {
-                    execution_id,
-                    run_id: None,
-                    verifier_version: "1.0.0",
-                    card_uid: subject,
-                    subject: Some(&subject_scope),
-                    owner_card_uid: Some(subject),
-                    group_id: None,
-                    deployment_environment: Some("prod"),
-                    binding_id: None,
-                    trigger: None,
-                    window: None,
-                },
-                verifier_uid,
-                at,
-                at,
-            )
-            .build_as(result_id, outcome)
-            .map_err(|e| refused(&e))?;
-            if !self.outbox.stage(
-                self.tenant,
-                ScribeWrite::Result {
-                    payload,
-                    attribution: Attribution::new(self.actor.id, self.actor.id),
-                    acked: Mutex::new(None),
-                },
-            ) {
-                return Err(VerificationFixtureError::Card(
-                    "scribe outbox refused verification result".to_owned(),
-                ));
+        let stage = |rows| {
+            let attribution = Attribution::new(self.actor.id, self.actor.id);
+            if self.outbox.stage(self.tenant, recorded(rows, attribution)) {
+                Ok(())
+            } else {
+                Err(VerificationFixtureError::Card(
+                    "the Scribe outbox refused an execution".to_owned(),
+                ))
             }
-            Ok(())
         };
 
         let now = Utc::now();
         let before_cutoff = now - chrono::Duration::seconds(30);
         let after_cutoff = now - chrono::Duration::seconds(5);
-        let direct = BTreeMap::new();
         let passed_outcome = ExecutedOutcome {
             verdict: VerificationVerdict::Passed,
             requirements: Vec::new(),
@@ -1291,31 +1252,22 @@ impl VerificationFixture {
         };
 
         // 1. Group snapshot: one recorded member and one absent member that completes later.
-        let recorded_exec_id = ExecutionId::new_v7();
+        let member = recording(verifier, before_cutoff);
+        let recorded_exec_id = member.execution();
         let recorded_result_id = VerificationResultId::new_v7();
-        let absent_exec_id = ExecutionId::new_v7();
-        let absent_result_id = VerificationResultId::new_v7();
-        let group_exec_id = ExecutionId::new_v7();
-        let group_result_id = VerificationResultId::new_v7();
-        stage_input(
-            recorded_exec_id,
-            verifier,
-            before_cutoff,
-            InputRecord::Direct(&direct),
-        )?;
-        stage_result(
-            recorded_exec_id,
-            verifier,
+        let absent = recording(verifier, before_cutoff);
+        let absent_exec_id = absent.execution();
+        stage(member.completed(
             recorded_result_id,
-            before_cutoff,
+            (before_cutoff, before_cutoff),
             &passed_outcome,
-        )?;
-        stage_input(
-            absent_exec_id,
-            verifier,
-            before_cutoff,
-            InputRecord::Direct(&direct),
-        )?;
+        ))?;
+        // The absent member completes after the group cutoff.
+        stage(absent.completed(
+            VerificationResultId::new_v7(),
+            (after_cutoff, after_cutoff),
+            &passed_outcome,
+        ))?;
         let members_slot = SlotName::new("members").map_err(|e| refused(&e))?;
         let slot_ref: SourceText =
             serde_json::from_value(serde_json::json!("inputs.members")).map_err(|e| refused(&e))?;
@@ -1341,27 +1293,14 @@ impl VerificationFixture {
                 },
             )]),
         };
-        stage_input(
-            group_exec_id,
-            verifier,
-            now - chrono::Duration::seconds(15),
-            InputRecord::Group(&selector),
-        )?;
-        stage_result(
-            group_exec_id,
-            verifier,
-            group_result_id,
-            now - chrono::Duration::seconds(15),
+        let group_at = now - chrono::Duration::seconds(15);
+        let group = recording(verifier, group_at).with_source(Source::Group(selector));
+        let group_exec_id = group.execution();
+        stage(group.completed(
+            VerificationResultId::new_v7(),
+            (group_at, group_at),
             &passed_outcome,
-        )?;
-        // Absent member completes AFTER the group cutoff.
-        stage_result(
-            absent_exec_id,
-            verifier,
-            absent_result_id,
-            after_cutoff,
-            &passed_outcome,
-        )?;
+        ))?;
 
         // 2. Review report: failed decoy step + succeeded fanout step selecting item 1.
         let review_verifier = self
@@ -1417,8 +1356,6 @@ impl VerificationFixture {
                 "remediation": null
             }]
         });
-        let report_exec_id = ExecutionId::new_v7();
-        let report_result_id = VerificationResultId::new_v7();
         let report_outcome = ExecutedOutcome {
             verdict: VerificationVerdict::Failed,
             requirements: Vec::new(),
@@ -1446,19 +1383,13 @@ impl VerificationFixture {
             ],
             evidence: BTreeMap::new(),
         };
-        stage_input(
-            report_exec_id,
-            &review_verifier,
-            after_cutoff,
-            InputRecord::Direct(&direct),
-        )?;
-        stage_result(
-            report_exec_id,
-            &review_verifier,
-            report_result_id,
-            after_cutoff,
+        let report = recording(&review_verifier, after_cutoff);
+        let report_exec_id = report.execution();
+        stage(report.completed(
+            VerificationResultId::new_v7(),
+            (after_cutoff, after_cutoff),
             &report_outcome,
-        )?;
+        ))?;
 
         // 3. Publications: JSON value + directory entry at (item = 0, iter = 0, attempt = 1).
         self.submit(verifier, subject, BTreeMap::new()).await?;
@@ -1612,7 +1543,7 @@ impl VerificationFixture {
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
         let (status, attempts, result_id, error_code) = sqlx::query_as(
             "SELECT status, attempts, result_id, error->>'code' \
-             FROM wyrd.verifier_executions WHERE execution_id = $1",
+             FROM wyrd.verification_queue WHERE execution_id = $1",
         )
         .bind(execution.as_uuid())
         .fetch_one(&mut **conn.transaction())
@@ -1637,11 +1568,26 @@ impl VerificationFixture {
         state: &AppState,
         execution: ExecutionId,
     ) -> Result<Option<ExecutionState>, VerificationFixtureError> {
-        let query = self.system_query(state).await?;
-        let accepted = accepted(execution, &InputResolver::new(&query, None))
-            .await
-            .map_err(|error| VerificationFixtureError::Card(format!("{error:?}")))?;
-        Ok((accepted.0 > 0).then_some(accepted.1))
+        let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+        let (admission_at, revision, digest): (_, _, Vec<u8>) = sqlx::query_as(
+            "SELECT admission_at, accepted_revision, accepted_digest \
+             FROM wyrd.verification_queue WHERE execution_id = $1",
+        )
+        .bind(execution.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await?;
+        conn.commit().await?;
+        let refused =
+            |error: &dyn std::fmt::Debug| VerificationFixtureError::Card(format!("{error:?}"));
+        let selected = Pointer {
+            revision,
+            digest: <[u8; 32]>::try_from(digest)
+                .map_err(|e| refused(&e))?
+                .into(),
+        };
+        let stored = self.stored(state, execution, admission_at).await?;
+        let history = stored.recover(selected).await.map_err(|e| refused(&e))?;
+        Ok((revision > 0).then_some(history.state))
     }
 
     /// Claim the tenant's next due execution as a worker would, then
@@ -1671,46 +1617,24 @@ impl VerificationFixture {
             .ok_or_else(|| {
                 VerificationFixtureError::NotEnqueued("nothing is claimable".to_owned())
             })?;
-        let mut exact = async |uid| {
-            get_card_by_uid(&mut conn, uid)
-                .await
-                .map(|card| wyrd_spec::reference::CardRef {
-                    kind: card.kind,
-                    name: card.name,
-                    version: card.version,
-                    uid: Some(card.card_uid),
-                })
-                .map_err(|error| VerificationFixtureError::Card(error.to_string()))
-        };
-        let verifier = exact(&claimed.verifier_card_uid).await?;
-        let subject = exact(&claimed.card_uid).await?;
         conn.commit().await?;
-        let query = self.system_query(state).await?;
-        let run = recover(
-            state.verification_state(),
-            Arc::clone(state.bifrost.scribe_outbox()),
-            self.tenant,
-            StateRow {
-                execution_id: claimed.lease.execution_id,
-                verifier_uid: claimed.verifier_card_uid.clone(),
-                card_uid: claimed.card_uid.clone(),
-                owner_card_uid: claimed.owner_card_uid.clone(),
-                run_id: None,
-                deployment_environment: claimed.deployment_environment.clone(),
-                attribution: claimed.attribution,
-                identity: ExecutionIdentity {
-                    verifier,
-                    subject,
-                    deployment_environment: claimed.deployment_environment.clone(),
-                    group_id: claimed.group_id.clone(),
-                    owner_card_uid: claimed.owner_card_uid.clone(),
-                },
-            },
-            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-            CancellationToken::new(),
-            &InputResolver::new(&query, None),
-        )
-        .await;
+        let stored = self
+            .stored(
+                state,
+                claimed.lease.execution_id,
+                claimed.progress.admission_at,
+            )
+            .await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let run = stored
+            .resume(
+                state.verification_state(),
+                Arc::clone(state.bifrost.scribe_outbox()),
+                &claimed,
+                deadline,
+                CancellationToken::new(),
+            )
+            .await;
         Ok((claimed, run))
     }
 
@@ -1725,7 +1649,7 @@ impl VerificationFixture {
     ) -> Result<(), VerificationFixtureError> {
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
         sqlx::query(
-            "UPDATE wyrd.verifier_executions SET lease_expires_at = statement_timestamp() \
+            "UPDATE wyrd.verification_queue SET lease_expires_at = statement_timestamp() \
              WHERE execution_id = $1",
         )
         .bind(execution.as_uuid())
@@ -1735,7 +1659,48 @@ impl VerificationFixture {
         Ok(())
     }
 
-    /// A query caller reading the tenant's execution records as its SYSTEM
+    /// The registered `card` named exactly.
+    ///
+    /// # Errors
+    /// Returns [`VerificationFixtureError`] when it cannot be read.
+    async fn reference(&self, card: &CardUid) -> Result<CardRef, VerificationFixtureError> {
+        let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+        let card = get_card_by_uid(&mut conn, card)
+            .await
+            .map_err(|error| VerificationFixtureError::Card(error.to_string()))?;
+        conn.commit().await?;
+        Ok(CardRef {
+            kind: card.kind,
+            name: card.name,
+            version: card.version,
+            uid: Some(card.card_uid),
+        })
+    }
+
+    /// The stored history of `execution`, admitted at `admission_at`, read
+    /// through `state` as the tenant's SYSTEM principal.
+    ///
+    /// # Errors
+    /// Returns [`VerificationFixtureError`] when the read authority does not
+    /// resolve.
+    async fn stored(
+        &self,
+        state: &AppState,
+        execution: ExecutionId,
+        admission_at: DateTime<Utc>,
+    ) -> Result<StoredHistory, VerificationFixtureError> {
+        Ok(StoredHistory::new(
+            self.system_query(state).await?,
+            HistoryKey {
+                tenant: self.tenant,
+                execution,
+                admission_at,
+            },
+            ByteLedger::new(u64::MAX),
+        ))
+    }
+
+    /// A query caller reading the tenant's execution histories as its SYSTEM
     /// principal.
     ///
     /// # Errors
@@ -1745,8 +1710,10 @@ impl VerificationFixture {
         &self,
         state: &AppState,
     ) -> Result<AuthorizedQueryRunner, VerificationFixtureError> {
-        let tables = ["execution_inputs", "execution_outputs", "execution_events"]
-            .map(|name| TableRef::new(BifrostNamespace::Verification, name));
+        let tables = [TableRef::new(
+            BifrostNamespace::Verification,
+            "execution_history",
+        )];
         let read = SystemReadAuthority::resolve(
             &state.bifrost,
             &state.postgres,
@@ -1763,18 +1730,15 @@ impl VerificationFixture {
         ))
     }
 
-    /// Every execution of this tenant in the queue its server serves, oldest
-    /// first.
+    /// Every execution of this tenant, oldest first.
     ///
     /// # Errors
     /// Returns [`VerificationFixtureError`] when the executions cannot be read.
     pub async fn executions(&self) -> Result<Vec<ExecutionId>, VerificationFixtureError> {
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
-        let ids: Vec<Uuid> = sqlx::query_scalar(if self.postgres.selects_progress() {
-            "SELECT execution_id FROM wyrd.verification_queue ORDER BY created_at, execution_id"
-        } else {
-            "SELECT execution_id FROM wyrd.verifier_executions ORDER BY created_at, execution_id"
-        })
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT execution_id FROM wyrd.verification_queue ORDER BY created_at, execution_id",
+        )
         .fetch_all(&mut **conn.transaction())
         .await?;
         ids.into_iter()

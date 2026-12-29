@@ -57,6 +57,45 @@ No scope is preselected. A Card family covers every version of that Card, includ
 
 A person who opens a page they have no access to sees **Copy access request**. It copies their account, the tenant, the action and the link they opened, for them to send you in your own channel. Wyrd sends nothing and keeps no record of it, and the text is the same whether the target is hidden or does not exist.
 
+## Grant SQL access to execution records
+
+SQL over Verifier executions needs two grants: `bifrost_query:read` on the kind of record, and `executions:read` on each execution's subject. A query over a table the reader has no grant on is refused. Rows whose subject the reader may not see are left out.
+
+To grant one kind alone, bind a role at that kind's identity:
+
+| Record | Read from | Name |
+| --- | --- | --- |
+| Status and verdict | `executions` | `summary` |
+| Inputs | `execution_history`, kind `input` | `input` |
+| Recorded progress | `execution_history`, kind `progress` | `progress` |
+| Requirement outcomes, steps and evidence | `execution_history`, kind `output` | `output` |
+
+An identity belongs to one tenant. It is the version 5 UUID, in the namespace below, of the tenant ID, a slash and the name. Signed in as a tenant administrator, `Principals.me` returns the tenant ID. This prints the identity of `output`:
+
+```bash
+python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.UUID("6b1f0c52-8a7e-4d39-9e64-2f5dc0a87b13"), sys.argv[1]))' "<tenant-id>/output"
+```
+
+Define a role that can only query, bind it at that identity, then bind the subject:
+
+```bash
+wyrd principal access put-role --role execution_records --operation bifrost_query:read
+wyrd principal access grant --principal <principal-id> --kind service \
+  --grant 'execution_records:{"bifrost":{"table":{"catalog":"bifrost","schema":"verification","table_uid":"<identity>"}}}'
+wyrd principal access grant --principal <principal-id> --kind service \
+  --grant viewer:Service/support-reply
+```
+
+The reader now sees the outputs of `support-reply`:
+
+```sql
+SELECT execution_id, result_id, output FROM bifrost.verification.execution_history
+```
+
+With either binding missing or revoked, it sees none. `SELECT *` and `COUNT(*)` cover only the kinds granted. A history grant does not cover `executions`.
+
+A saved query runs with the reader's own access, so sharing one grants nothing.
+
 ## 3. Cut a principal off
 
 To stop a principal entirely, suspend it:

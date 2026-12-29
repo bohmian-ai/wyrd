@@ -185,7 +185,7 @@ impl Deployment {
     /// Panics when the read fails.
     async fn executions(&self) -> i64 {
         let mut conn = self.conn().await;
-        let (count,) = sqlx::query_as("SELECT count(*) FROM wyrd.verifier_executions")
+        let (count,) = sqlx::query_as("SELECT count(*) FROM wyrd.verification_queue")
             .fetch_one(&mut **conn.transaction())
             .await
             .expect("executions count");
@@ -201,7 +201,7 @@ impl Deployment {
         let mut conn = self.conn().await;
         let spent = sqlx::query_as(
             "SELECT e.attempts, v.version
-               FROM wyrd.verifier_executions e
+               FROM wyrd.verification_queue e
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
               WHERE e.execution_id = $1",
         )
@@ -578,7 +578,7 @@ async fn task_input_waits_are_reported_while_an_independent_step_runs() {
     );
 
     let mut conn = deployment.conn().await;
-    let deleted = sqlx::query("DELETE FROM wyrd.verifier_executions WHERE execution_id = $1")
+    let deleted = sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
         .bind(execution)
         .execute(&mut **conn.transaction())
         .await
@@ -823,7 +823,7 @@ async fn a_parked_execution_releases_compute_before_its_park_is_acknowledged() {
         .expect("earlier writes reach Scribe");
     let stall = deployment
         .server
-        .stall_next_bifrost_write_into("bifrost.verification.execution_events")
+        .stall_next_bifrost_write_into("bifrost.verification.execution_history")
         .expect("Scribe stalls");
     drop(held);
     stall.wait_entered().await;
@@ -949,7 +949,7 @@ spec:
         .expect("earlier writes reach Scribe");
     let stall = deployment
         .server
-        .stall_next_bifrost_write_into("bifrost.verification.execution_events")
+        .stall_next_bifrost_write_into("bifrost.verification.execution_history")
         .expect("Scribe stalls");
     drop(held);
     stall.wait_entered().await;
@@ -1037,7 +1037,7 @@ async fn a_resumed_execution_keeps_its_admission_deadline() {
     let mut conn = deployment.conn().await;
     let (lived,): (f64,) = sqlx::query_as(
         "SELECT EXTRACT(EPOCH FROM updated_at - created_at)::float8
-           FROM wyrd.verifier_executions WHERE execution_id = $1",
+           FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution)
     .fetch_one(&mut **conn.transaction())

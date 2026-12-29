@@ -226,7 +226,8 @@ const EVIDENCE: &str = "\
     FROM bifrost.datasets.tickets t \
     JOIN bifrost.traces.spans s ON s.run_id = t.run_id \
     JOIN bifrost.gateway.calls g ON g.run_id = t.run_id \
-    JOIN bifrost.verification.results r ON r.run_id = t.run_id \
+    JOIN bifrost.verification.executions r \
+      ON r.run_id = t.run_id AND r.result_id IS NOT NULL \
     WHERE t.run_id = $1 AND s.name LIKE 'support-desk.%'";
 
 /// One joined evidence row.

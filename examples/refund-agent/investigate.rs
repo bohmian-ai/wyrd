@@ -12,8 +12,9 @@ use wyrd_ai::serde_json::json;
 use wyrd_ai::verify::Execution;
 
 /// The newest failed result judged by one Verifier, by its Card uid.
-const FAILED: &str = "SELECT execution_id FROM bifrost.verification.results \
-    WHERE verifier_card_uid = $1 AND verdict = 'failed' ORDER BY ended_at DESC LIMIT 1";
+const FAILED: &str = "SELECT execution_id FROM bifrost.verification.executions \
+    WHERE verifier_card_uid = $1 AND result_id IS NOT NULL AND verdict = 'failed' \
+    ORDER BY ended_at DESC LIMIT 1";
 
 /// One stored result row.
 #[derive(Deserialize)]

@@ -42,7 +42,7 @@ export const verificationPaths: SequenceSpec = {
           to: 'bif',
           kind: 'best',
           label: 'inputs + result rows',
-          say: 'Before replying, the server stages the pinned inputs and the result on the Scribe outbox; Scribe writes them to <code>bifrost.verification.execution_inputs</code> and <code>bifrost.verification.results</code> afterward. No work is queued.'
+          say: 'Before replying, the server stages the pinned inputs and the result on the Scribe outbox; Scribe writes them to <code>bifrost.verification.execution_history</code> and <code>bifrost.verification.executions</code> afterward. No work is queued.'
         }
       ]
     },
@@ -65,7 +65,7 @@ export const verificationPaths: SequenceSpec = {
           to: 'bif',
           kind: 'data',
           label: 'result row · verdict',
-          say: 'The result is written to <code>bifrost.verification.results</code>. <code>wait</code> polls the execution until the result is visible.'
+          say: 'The result is written to <code>bifrost.verification.execution_history</code>, then published to <code>bifrost.verification.executions</code>. <code>wait</code> polls the execution until the result is visible.'
         },
         {
           from: 'srv',
@@ -154,7 +154,7 @@ export const runLifecycle: DiagramSpec = {
           w: 92,
           h: 54,
           title: 'verdict',
-          detail: verdict('Read from the result', 'The result’s <code>outcome.verdict</code>, also stored in <code>bifrost.verification.results</code>.', 'Only on <code>failed</code>', 'Read the requirement breakdown.')
+          detail: verdict('Read from the result', 'The result’s <code>outcome.verdict</code>, also stored in <code>bifrost.verification.executions</code>.', 'Only on <code>failed</code>', 'Read the requirement breakdown.')
         },
         state('passed', 700, 14, 'ok', '✓', verdict(badge('ok', '✓', 'passed'), 'The behavior met the standard.', 'None', 'Nothing.'), 140, 44),
         state(

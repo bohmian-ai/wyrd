@@ -704,7 +704,8 @@ mod pg_tests {
     /// An enqueued execution becomes visible only once the queue accepts its
     /// submission, so a not-found read is retried until the deadline; a
     /// `completed` execution may briefly lack its result, so that is retried
-    /// too.
+    /// too, as is a read the execution advanced past, which is refused as
+    /// unavailable.
     ///
     /// # Errors
     ///
@@ -726,7 +727,11 @@ mod pg_tests {
                 Ok(result) if result.is_error != Some(true) => Some(structured(result)?),
                 other => {
                     let refused = rendered(other)?;
-                    if !refused.contains("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND") {
+                    let retryable = [
+                        "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
+                        "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE",
+                    ];
+                    if !retryable.iter().any(|code| refused.contains(code)) {
                         return Err(refused.into());
                     }
                     None
@@ -889,8 +894,8 @@ mod pg_tests {
         let summary = rows(
             &agent_client,
             format!(
-                "SELECT execution_status, verdict, subject_card_uid, workload_card_uid, binding_id \
-                 FROM bifrost.verification.results WHERE execution_id = '{execution_id}'"
+                "SELECT status, verdict, subject_card_uid, workload_card_uid, binding_id \
+                 FROM bifrost.verification.executions WHERE execution_id = '{execution_id}'"
             ),
         )
         .await?;
@@ -941,7 +946,7 @@ mod pg_tests {
         );
         let foreign_rows = rows(
             &foreign_client,
-            "SELECT result_id FROM bifrost.verification.results".to_owned(),
+            "SELECT result_id FROM bifrost.verification.executions".to_owned(),
         )
         .await?;
         assert_eq!(
@@ -1716,8 +1721,8 @@ mod pg_tests {
         let inputs = rows(
             &client,
             format!(
-                "SELECT origin, inputs FROM bifrost.verification.execution_inputs \
-                 WHERE execution_id = '{execution_id}'"
+                "SELECT origin, inputs FROM bifrost.verification.execution_history \
+                 WHERE kind = 'input' AND execution_id = '{execution_id}'"
             ),
         )
         .await?;
@@ -1730,8 +1735,8 @@ mod pg_tests {
         let outputs = rows(
             &client,
             format!(
-                "SELECT o.output FROM bifrost.verification.results r \
-                 JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id \
+                "SELECT o.output FROM bifrost.verification.executions r \
+                 JOIN bifrost.verification.execution_history o ON o.result_id = r.result_id \
                  WHERE r.execution_id = '{execution_id}'"
             ),
         )
@@ -1867,7 +1872,8 @@ mod pg_tests {
             &agent_client,
             format!(
                 "SELECT to_json(output -> 'requirements' -> 0 -> 'data') \
-                 FROM bifrost.verification.execution_outputs WHERE execution_id = '{execution_id}'"
+                 FROM bifrost.verification.execution_history \
+                 WHERE kind = 'output' AND execution_id = '{execution_id}'"
             ),
         )
         .await?;
@@ -1890,7 +1896,7 @@ mod pg_tests {
                 .call_tool(call(
                     QUERY,
                     serde_json::json!({
-                        "sql": format!("SELECT output FROM bifrost.verification.execution_outputs WHERE execution_id = '{execution_id}'"),
+                        "sql": format!("SELECT output FROM bifrost.verification.execution_history WHERE execution_id = '{execution_id}'"),
                         "max_rows": 1
                     }),
                 )?)
@@ -4275,7 +4281,7 @@ mod pg_tests {
         let persisted = rows(
             &agent_client,
             format!(
-                "SELECT execution_id, group_id FROM bifrost.verification.results \
+                "SELECT execution_id, group_id FROM bifrost.verification.executions \
                  WHERE execution_id IN ('{first}', '{solo}', '{group_execution_id}') ORDER BY ended_at"
             ),
         )
@@ -4695,15 +4701,15 @@ mod pg_tests {
         drop(share);
 
         server.flush_bifrost().await?;
-        let staged = rows(
-            &agent_client,
-            "SELECT count(*) FROM bifrost.verification.execution_inputs".to_owned(),
-        )
-        .await?;
-        assert_eq!(
-            staged,
-            serde_json::json!([[0]]),
-            "a refused call stages nothing"
+        let staged = server
+            .retained_system_records(
+                server.data_tenant_id(),
+                "SELECT execution_id FROM bifrost.verification.execution_history".to_owned(),
+            )
+            .await?;
+        assert!(
+            staged.is_empty(),
+            "a refused call stages nothing: {staged:?}"
         );
         agent_client.cancel().await?;
         Ok(())
@@ -4715,7 +4721,7 @@ mod pg_tests {
     /// Against `configured-service`: the Service check and the Agent
     /// component's check run directly and queued under `prod`, `staging`, and
     /// no tag, with the same verdict; each result, `verification.get_execution`
-    /// read, and stored `execution_inputs` and `results` row carries exactly
+    /// read, and stored summary and history row carries exactly
     /// the supplied tag, or none.
     ///
     /// # Errors
@@ -4817,11 +4823,11 @@ mod pg_tests {
 
         server.flush_bifrost().await?;
         for (execution_id, environment) in recorded {
-            for table in ["execution_inputs", "results"] {
+            for table in ["execution_history", "executions"] {
                 let stored = rows(
                     &caller_client,
                     format!(
-                        "SELECT deployment_environment FROM bifrost.verification.{table} \
+                        "SELECT DISTINCT deployment_environment FROM bifrost.verification.{table} \
                          WHERE execution_id = '{execution_id}'"
                     ),
                 )
@@ -4829,7 +4835,7 @@ mod pg_tests {
                 assert_eq!(
                     stored,
                     serde_json::json!([[environment]]),
-                    "{table} row of {execution_id}"
+                    "{table} rows of {execution_id}"
                 );
             }
         }
@@ -6459,6 +6465,8 @@ mod pg_tests {
 
         /// Wait until `execution_id`'s invocation listing, read over MCP,
         /// holds an attempt of `step` that `reached` accepts, and return it.
+        /// A listing the execution advanced past is refused as unavailable and
+        /// read again.
         ///
         /// # Errors
         ///
@@ -6472,14 +6480,23 @@ mod pg_tests {
         ) -> Result<JsonValue, McpJourneyError> {
             let deadline = tokio::time::Instant::now() + SETTLE;
             loop {
-                let page = structured(
-                    self.agent
-                        .call_tool(call(
-                            "verification.list_invocations",
-                            serde_json::json!({ "execution_id": execution_id, "limit": 200 }),
-                        )?)
-                        .await?,
-                )?;
+                let read = self
+                    .agent
+                    .call_tool(call(
+                        "verification.list_invocations",
+                        serde_json::json!({ "execution_id": execution_id, "limit": 200 }),
+                    )?)
+                    .await;
+                let page = match read {
+                    Ok(result) if result.is_error != Some(true) => structured(result)?,
+                    other => {
+                        let refused = rendered(other)?;
+                        if !refused.contains("WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE") {
+                            return Err(refused.into());
+                        }
+                        JsonValue::Null
+                    }
+                };
                 if let Some(invocation) =
                     page["items"]
                         .as_array()
@@ -7539,8 +7556,8 @@ mod pg_tests {
         let retained = rows(
             &granted,
             format!(
-                "SELECT to_json(output) FROM bifrost.verification.execution_outputs \
-                 WHERE execution_id = '{execution_id}'"
+                "SELECT to_json(output) FROM bifrost.verification.execution_history \
+                 WHERE kind = 'output' AND execution_id = '{execution_id}'"
             ),
         )
         .await?;

@@ -154,8 +154,6 @@ pub struct BifrostClusterSpec {
     gateway_provider_root: Option<url::Url>,
     /// Whether every node keeps its own sampled server diagnostics.
     self_collect_server_traces: bool,
-    /// Whether every node shares one store whose queue selects progress.
-    selected_progress: bool,
 }
 
 /// The exact Bifrost owners of one `bifrost-maintenance` node.
@@ -249,21 +247,6 @@ impl BifrostClusterSpec {
         self
     }
 
-    /// Boots every node on one fresh database holding the prospective
-    /// `verification_progress` migration, answering the public verification
-    /// SQL sources from the histories it selects.
-    ///
-    /// Delegates to
-    /// [`crate::server::WyrdTestServerBuilder::with_selected_progress_for_test`]
-    /// on every start and restart, so the pod that writes, the one that plans
-    /// a query and the ones that execute it never disagree on the format. As
-    /// there, a test creates the two Bifrost tables itself.
-    #[must_use]
-    pub fn with_selected_progress_for_test(mut self) -> Self {
-        self.selected_progress = true;
-        self
-    }
-
     /// Applies one raw process observation to every Oracle node.
     ///
     /// Restarted nodes retain this observation and rerun the production policy;
@@ -306,7 +289,6 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
-            selected_progress: false,
         }
     }
 
@@ -331,7 +313,6 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
-            selected_progress: false,
         }
     }
 
@@ -358,7 +339,6 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
-            selected_progress: false,
         }
     }
 
@@ -383,7 +363,6 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
-            selected_progress: false,
         }
     }
 
@@ -429,7 +408,6 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
-            selected_progress: false,
         }
     }
 
@@ -455,7 +433,6 @@ impl BifrostClusterSpec {
             oracle_runtime: None,
             gateway_provider_root: None,
             self_collect_server_traces: false,
-            selected_progress: false,
         }
     }
 
@@ -931,8 +908,6 @@ pub struct WyrdTestCluster {
     gateway_provider_root: Option<url::Url>,
     /// Whether every node start and restart keeps its own server diagnostics.
     self_collect_server_traces: bool,
-    /// Whether every node start and restart selects progress on the shared store.
-    selected_progress: bool,
     /// Scoped transport fault state.
     faults: OracleFaultController,
     /// Read-only process telemetry handle.
@@ -1740,18 +1715,14 @@ impl WyrdTestCluster {
         let oracle_runtime = spec.oracle_runtime.clone();
         let gateway_provider_root = spec.gateway_provider_root.clone();
         let self_collect_server_traces = spec.self_collect_server_traces;
-        let selected_progress = spec.selected_progress;
         let process = process_telemetry()?;
         // `explicit_root` is the storage root to reuse (a shared or a
         // caller-declared dedicated root); `None` selects a temporary root.
         let (fixture, explicit_root) = match resource_source {
             ClusterResourceSource::Owned { dedicated_root } => {
-                let fixture = if selected_progress {
-                    PgFixture::start_selecting_progress().await
-                } else {
-                    PgFixture::start().await
-                };
-                let fixture = fixture.map_err(|error| ClusterError::Resource(error.to_string()))?;
+                let fixture = PgFixture::start()
+                    .await
+                    .map_err(|error| ClusterError::Resource(error.to_string()))?;
                 (Arc::new(fixture), dedicated_root)
             }
         };
@@ -1868,7 +1839,6 @@ impl WyrdTestCluster {
             oracle_runtime,
             gateway_provider_root,
             self_collect_server_traces,
-            selected_progress,
             faults: OracleFaultController::default(),
             telemetry: process.forge_capture.clone(),
             oracle_peer_tls,
@@ -1951,9 +1921,6 @@ impl WyrdTestCluster {
         }
         if self.self_collect_server_traces {
             builder = builder.with_server_trace_self_collection_for_test();
-        }
-        if self.selected_progress {
-            builder = builder.with_selected_progress_for_test();
         }
         builder = builder.with_forge_process_role_for_test(resources.process_role);
         builder = builder.with_forge_interval(self.forge_interval);

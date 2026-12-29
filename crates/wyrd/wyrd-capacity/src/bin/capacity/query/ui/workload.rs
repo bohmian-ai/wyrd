@@ -233,24 +233,18 @@ impl Ui {
         let deadline = Instant::now() + VISIBLE_WAIT;
         loop {
             let calls = count("bifrost.gateway.calls").await?;
-            let results = count("bifrost.verification.results").await?;
-            let completed = count(
-                "(SELECT DISTINCT execution_id FROM bifrost.verification.execution_events \
-                 WHERE event = 'status' AND status = 'completed')",
-            )
-            .await?;
+            let results =
+                count("bifrost.verification.executions WHERE result_id IS NOT NULL").await?;
             if calls == i64::from(seed::CALLS)
                 && results == i64::from(seed::DIRECT + seed::SUBMITTED)
-                && completed >= i64::from(seed::SUBMITTED)
             {
                 break;
             }
             if Instant::now() >= deadline {
                 return Err(ExperimentError::workload(format!(
-                    "after {VISIBLE_WAIT:?} {calls} of {} calls, {results} of {} results and {completed} of {} completed statuses are visible",
+                    "after {VISIBLE_WAIT:?} {calls} of {} calls and {results} of {} results are visible",
                     seed::CALLS,
-                    seed::DIRECT + seed::SUBMITTED,
-                    seed::SUBMITTED
+                    seed::DIRECT + seed::SUBMITTED
                 )));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

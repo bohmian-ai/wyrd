@@ -9,25 +9,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{SubsecRound as _, Utc};
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use chrono::SubsecRound as _;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::Instrument as _;
 use vala_verify::{
-    CheckpointRecord, DirectRecord, DirectTarget, ExecutionResources, VerificationEngine,
-    VerificationRecording,
+    DirectRecord, DirectTarget, ExecutionResources, VerificationEngine, VerificationRecording,
 };
 use vala_verify_eval::{DriftChecks, VerificationGraph};
 use vala_verify_history::{Admission, HistoryKey};
 use wyrd_runtime::Permission;
 use wyrd_runtime::outbox::{LossReason, Reservation, count_lost};
-use wyrd_runtime::resources::{Workload, WorkloadManager};
+use wyrd_runtime::resources::WorkloadManager;
 use wyrd_server_auth::Caller;
 use wyrd_server_http::middleware::edge_timeout::EdgeTimer;
-use wyrd_server_outbox::{
-    GatewayCallContext, ResultPayload, ScribeOutbox, ScribeSink, ScribeTable, ScribeWrite,
-};
-use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{Attribution, CardPermissionScope};
+use wyrd_server_outbox::{GatewayCallContext, ScribeOutbox, ScribeSink, ScribeTable, ScribeWrite};
+use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{ExecutionId, VerificationResultId};
 use wyrd_spec::tenant_policy::BudgetedResource;
@@ -39,9 +35,8 @@ use crate::cache::Target;
 use crate::history::DirectHistory;
 use crate::hosted::blocks::{Execution, HostedBlocks, as_one_operation};
 use crate::inputs::InputOrigin;
-use crate::results::{InputRecord, ResultPayloadBuilder, ResultRun};
-use crate::state::{build_checkpoint, revision_batch};
-use crate::submissions::{QueuedInput, SubmissionQueue};
+use crate::results::ResultRun;
+use crate::submissions::SubmissionQueue;
 use crate::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
 
 /// How long a claim's record waits for outbox capacity in one reservation
@@ -214,7 +209,7 @@ impl ExecutionResources<DirectCall<'_>> for Arc<HostedBlocks> {
         Ok(call.telemetry.time(Phase::Setup, || {
             self.engine(
                 call.control.state,
-                Execution::<ScribeRecording> {
+                Execution {
                     caller: &executor,
                     verifier: &target.scope,
                     routes: &request.execution_route_overrides,
@@ -253,20 +248,18 @@ impl ExecutionResources<DirectCall<'_>> for Arc<HostedBlocks> {
     }
 }
 
-/// Records direct executions, queued inputs and the state of claimed
-/// executions as Bifrost rows on the process Scribe outbox.
+/// Records direct executions and the histories of queued ones as Bifrost rows
+/// on the process Scribe outbox.
 pub struct ScribeRecording {
     /// The process outbox, which delivers, retries and accounts for every
     /// staged row.
     pub(crate) outbox: Arc<ScribeOutbox>,
-    /// The process workloads whose CPU lanes prepare each state revision as
-    /// its tenant's verification work.
+    /// The process workloads whose memory ledger every history is charged to.
     pub(crate) workloads: WorkloadManager,
 }
 
 impl ScribeRecording {
-    /// Recording on `outbox`, preparing state revisions on `workloads`' CPU
-    /// lanes.
+    /// Recording on `outbox`, charging `workloads`' memory ledger.
     #[must_use]
     pub const fn new(outbox: Arc<ScribeOutbox>, workloads: WorkloadManager) -> Self {
         Self { outbox, workloads }
@@ -318,14 +311,18 @@ impl ScribeRecording {
             self.workloads.memory(),
         )
         .map_err(|error| error.to_string())?;
-        let summary =
-            ResultPayloadBuilder::new(run, &request.verifier_card_uid, ended_at, ended_at)
-                .lifecycle(history.lifecycle(), InputOrigin::Direct, started_at)
-                .map_err(|error| error.to_string())?;
+        let summary = run
+            .lifecycle(
+                history.lifecycle(),
+                InputOrigin::Direct,
+                started_at,
+                ended_at,
+            )
+            .map_err(|error| error.to_string())?;
         let [input, mut outcome] = history
             .rows(&request.card_uid)
             .map_err(|error| error.to_string())?;
-        outcome.push((ScribeTable::Executions, summary.row));
+        outcome.push((ScribeTable::Executions, summary));
         let attribution = caller.attribution();
         Ok([input, outcome].map(|rows| ScribeWrite::Direct { rows, attribution }))
     }
@@ -334,12 +331,10 @@ impl ScribeRecording {
 impl VerificationRecording for ScribeRecording {
     type Call<'a> = DirectCall<'a>;
     type Reservation = Reservation<ScribeSink>;
-    type Input = QueuedInput;
     type InputReservation = Reservation<ScribeSink>;
     type CheckpointReservation = Reservation<ScribeSink>;
-    type Result = (ResultPayload, Attribution);
 
-    /// Reserve the inputs and result rows together, without waiting.
+    /// Reserve the input and outcome records together, without waiting.
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationStagingFull`], reserving nothing,
@@ -350,19 +345,15 @@ impl VerificationRecording for ScribeRecording {
         })
     }
 
-    /// Stage the inputs and result rows on the reserved slots.
+    /// Stage the execution's own history and published lifecycle on the
+    /// reserved slots.
     ///
-    /// The payload mints its own result identity, spans `started_at` to now,
-    /// and correlates with the execution through its ID. Its rows name the
-    /// subject as `subject_card_uid` and the exact Verifier as
-    /// `verifier_card_uid`, are attributed to the caller, carry the caller's
-    /// application Run, group, and authenticated owner Service, and have no
-    /// binding or Trigger. The inputs row never queues work. The verdict is
-    /// already decided, so an unbuildable payload is logged, counted lost and
-    /// not recorded.
-    ///
-    /// Where the store keeps selected histories, the same two slots carry the
-    /// execution's own history and published lifecycle instead.
+    /// Its rows name the subject as `subject_card_uid` and the exact Verifier
+    /// as `verifier_card_uid`, are attributed to the caller, carry the
+    /// caller's application Run, group, and authenticated owner Service, and
+    /// have no binding or Trigger. The verdict is already decided, so a
+    /// record that cannot be encoded is logged, counted lost and not
+    /// recorded.
     fn record(
         &self,
         call: &DirectCall<'_>,
@@ -373,16 +364,15 @@ impl VerificationRecording for ScribeRecording {
             execution_id,
             request,
             target,
-            outcome,
-            started_at,
+            ..
         } = record;
         let caller = call.caller;
         call.telemetry.time(Phase::Stage, || {
             let verifier_version = target.verifier.version.to_string();
             let subject = CardPermissionScope::exact(target.subject, request.card_uid.clone());
             let run = ResultRun {
-                execution_id,
                 run_id: request.run_id.as_ref(),
+                verifier_uid: &request.verifier_card_uid,
                 verifier_version: &verifier_version,
                 card_uid: &request.card_uid,
                 subject: Some(&subject),
@@ -396,36 +386,7 @@ impl VerificationRecording for ScribeRecording {
                 trigger: None,
                 window: None,
             };
-            let attribution = caller.attribution();
-            let built = if call.control.state.postgres.wyrd().selects_progress() {
-                self.history(caller, run, record)
-            } else {
-                let builder = ResultPayloadBuilder::new(
-                    run,
-                    &request.verifier_card_uid,
-                    started_at,
-                    Utc::now(),
-                );
-                builder
-                    .inputs(InputRecord::Direct(&request.inputs))
-                    .and_then(|row| Ok((row, builder.build(outcome)?)))
-                    .map(|(row, payload)| {
-                        [
-                            ScribeWrite::ExecutionInputs {
-                                row,
-                                attribution,
-                                queued: None,
-                            },
-                            ScribeWrite::Result {
-                                payload,
-                                attribution,
-                                acked: std::sync::Mutex::new(None),
-                            },
-                        ]
-                    })
-                    .map_err(|error| error.to_string())
-            };
-            match built {
+            match self.history(caller, run, record) {
                 Ok(writes) => {
                     for write in writes {
                         reservation.stage(caller.data_tenant_id, write);
@@ -439,25 +400,13 @@ impl VerificationRecording for ScribeRecording {
         });
     }
 
-    /// Reserve one inputs row.
+    /// Reserve the input's first frame.
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationStagingFull`] when the outbox lacks
     /// the item or bytes.
     fn reserve_input(&self) -> Result<Reservation<ScribeSink>, WyrdError> {
         self.outbox.reserve(1).map_err(staging_full)
-    }
-
-    /// Stage the inputs row on its reserved slot; Scribe's acknowledgement of
-    /// that row calls `acknowledged`.
-    fn stage_input(
-        &self,
-        reservation: Reservation<ScribeSink>,
-        tenant: DataTenantId,
-        input: QueuedInput,
-        acknowledged: impl FnOnce(DataTenantId) + Send + 'static,
-    ) {
-        reservation.stage(tenant, input.into_write(acknowledged));
     }
 
     /// Reserve one outbox slot, waiting again whenever a bounded wait finds
@@ -469,81 +418,5 @@ impl VerificationRecording for ScribeRecording {
                 return slot;
             }
         }
-    }
-
-    /// Prepare the revision's row, stage it at once under its batch identity,
-    /// and wait for Scribe to accept it.
-    ///
-    /// Preparation runs on the blocking pool, holding a shared CPU lane as
-    /// the tenant's verification work only while it encodes. It is mandatory
-    /// drain, so it begins without admission and memory pressure never holds
-    /// it. Staging charges exactly the prepared row to the outbox and the
-    /// process memory ledger until it is written. A revision that cannot be
-    /// prepared is logged and not accepted.
-    async fn record_checkpoint(
-        &self,
-        reservation: Reservation<ScribeSink>,
-        record: CheckpointRecord,
-    ) -> bool {
-        let CheckpointRecord {
-            tenant,
-            row,
-            revision,
-            state,
-        } = record;
-        let execution_id = row.execution_id;
-        let attribution = row.attribution;
-        let work = self
-            .workloads
-            .begin(Workload::Verification, Some(tenant), None);
-        let workloads = self.workloads.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            workloads
-                .lanes()
-                .run_blocking(work.context(), || build_checkpoint(revision, &state, &row))
-        })
-        .await
-        .unwrap_or_else(|error| Err(error.to_string()));
-        let checkpoint = match prepared {
-            Ok(checkpoint) => checkpoint,
-            Err(error) => {
-                tracing::warn!(%execution_id, revision, %error, "an execution state revision cannot be prepared");
-                return false;
-            }
-        };
-        let (sender, acked) = oneshot::channel();
-        reservation.stage(
-            tenant,
-            ScribeWrite::ExecutionState {
-                batch: revision_batch(execution_id, revision),
-                checkpoint: Arc::new(checkpoint),
-                attribution,
-                acked: std::sync::Mutex::new(Some(sender)),
-            },
-        );
-        acked.await.is_ok()
-    }
-
-    /// Stage the result's rows on a slot once the outbox has one, and wait
-    /// for Scribe to acknowledge every row.
-    ///
-    /// # Panics
-    /// Panics outside a Tokio runtime with time enabled.
-    async fn record_result(
-        &self,
-        tenant: DataTenantId,
-        (payload, attribution): (ResultPayload, Attribution),
-    ) -> bool {
-        let slot = self.reserve_checkpoint().await;
-        let (sender, acked) = oneshot::channel();
-        slot.stage(
-            tenant,
-            ScribeWrite::Result {
-                payload,
-                attribution,
-                acked: std::sync::Mutex::new(Some(sender)),
-            },
-        );
-        acked.await.is_ok()
     }
 }

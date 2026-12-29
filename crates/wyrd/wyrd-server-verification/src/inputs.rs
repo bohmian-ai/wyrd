@@ -1,47 +1,30 @@
-//! One verification execution's input record and the one resolver that
-//! turns it into the evidence the execution judges.
+//! How executions are admitted, and the reader of the records kept beside
+//! their histories.
 //!
-//! Every execution has exactly one logical `bifrost.verification.execution_inputs`
-//! record. A direct or submitted record holds the exact named input
-//! declarations; a group record holds a [`GroupSelector`] naming each source
-//! slot's ordered executions and selected results; a scheduled drift record
-//! holds a [`ScheduleSelector`] freezing the window's observation membership.
-//! No record copies another record's values. [`InputResolver`] is the one
-//! reader the runner, the group poller, and result readback share: it reads a
-//! record by execution ID and resolves a group selection from its sources'
-//! input and output records, recursively for a chained group. A record or
-//! source not visible yet resolves to `None`, never to fabricated evidence.
+//! An execution's admitted input is revision zero of its own history and is
+//! read there. [`InputResolver`] reads the two records other callers accept
+//! for it: published deferred evidence and approval decisions. One not visible
+//! yet is absent, never fabricated.
 
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::pin::Pin;
 
 use arrow::array::{Array, RecordBatch};
 use arrow::util::display::array_value_to_string;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use serde_json::Value;
 use wyrd_spec::auth::{CardPermissionScope, PrincipalId};
-use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::card::verifier::SourceField;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::{
-    ApprovalId, CardName, CardUid, EvidenceId, ExecutionId, GroupId, SlotName, VerificationResultId,
-};
+use wyrd_spec::ids::{ApprovalId, CardName, CardUid, EvidenceId, ExecutionId, SlotName};
 use wyrd_spec::vala::api::BifrostQueryRequest;
-use wyrd_spec::vala::ids::RunId;
-use wyrd_spec::verification::execution::{
-    ApprovalReceipt, ApprovalStatus, GithubDelivery, InputDeclaration, PullRequestActivation,
-};
-use wyrd_spec::verification::{TaskId, VerificationError, VerificationExecutionStatus};
+use wyrd_spec::verification::execution::{ApprovalReceipt, ApprovalStatus};
 
 use super::drift::ObservationWindow;
-use vala_verify_history::ScheduleSelector;
 pub use vala_verify_history::{GroupSelector, SelectionRange, SlotSelection, SourceRef};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_sql::queries::verifier_executions::ExecutionOrigin;
 
-/// How an execution was created, recorded as its input record's `origin`.
+/// How an execution was created, recorded as its lifecycle's `origin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputOrigin {
     /// A synchronous direct verification, which has no queue row.
@@ -96,97 +79,8 @@ impl InputOrigin {
     }
 }
 
-/// The part of a submitted record's `activation` a queued execution runs
-/// with: the accepted per-task route overrides.
-#[derive(Debug, Deserialize)]
-struct StoredActivation {
-    /// Per-task Agent route overrides the submission carried.
-    route_overrides: BTreeMap<TaskId, ExecutionRoute>,
-}
-
-/// One execution's input record as stored.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InputRow {
-    /// How the execution was created.
-    pub origin: InputOrigin,
-    /// The `inputs` Variant: declarations or a selector.
-    pub inputs: Value,
-    /// The `activation` Variant of a submitted record, else null.
-    pub activation: Value,
-}
-
-impl InputRow {
-    /// A submitted record's accepted route overrides; empty for any other
-    /// origin.
-    ///
-    /// # Errors
-    /// Returns an internal error when the stored activation is malformed.
-    pub fn routes(&self) -> Result<BTreeMap<TaskId, ExecutionRoute>, WyrdError> {
-        if self.activation.is_null() {
-            return Ok(BTreeMap::new());
-        }
-        let stored: StoredActivation = decode(self.activation.clone())?;
-        Ok(stored.route_overrides)
-    }
-
-    /// A schedule record's frozen selector.
-    ///
-    /// # Errors
-    /// Returns an internal error when the record is not a well-formed
-    /// schedule selector.
-    pub fn schedule(&self) -> Result<ScheduleSelector, WyrdError> {
-        match self.origin {
-            InputOrigin::Schedule => decode(self.inputs.clone()),
-            origin => Err(invalid(format!(
-                "a {origin:?} record has no schedule selector"
-            ))),
-        }
-    }
-
-    /// A group record's selector, `None` for any other origin.
-    ///
-    /// # Errors
-    /// Returns an internal error when the stored selector is malformed.
-    pub fn group(&self) -> Result<Option<GroupSelector>, WyrdError> {
-        match self.origin {
-            InputOrigin::Group => decode(self.inputs.clone()).map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    /// A pull-request record's frozen source pins its extractor reads,
-    /// `None` for any other origin.
-    ///
-    /// # Errors
-    /// Returns an internal error when the stored pins are malformed.
-    pub fn pull_request(&self) -> Result<Option<PullRequestActivation>, WyrdError> {
-        match self.origin {
-            InputOrigin::PullRequest => decode(self.inputs.clone()).map(Some),
-            _ => Ok(None),
-        }
-    }
-}
-
-/// The published summary identities of one direct execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirectResult {
-    /// Its one result.
-    pub result_id: VerificationResultId,
-    /// The exact Verifier.
-    pub verifier_card_uid: CardUid,
-    /// The Card verified.
-    pub card_uid: CardUid,
-    /// The caller group, when the request named one.
-    pub group_id: Option<GroupId>,
-    /// The deployment environment tag the request carried.
-    pub deployment_environment: Option<String>,
-}
-
-/// The boxed future of a recursive resolution.
-type Resolving<'a, T> = Pin<Box<dyn Future<Output = Result<T, WyrdError>> + Send + 'a>>;
-
-/// The one reader of input and output records, bound to the query caller
-/// whose authority every statement runs under.
+/// The one reader of deferred evidence and approval decisions, bound to the
+/// query caller whose authority every statement runs under.
 pub struct InputResolver<'q> {
     /// The authenticated caller or internal read principal.
     query: &'q AuthorizedQueryRunner,
@@ -199,152 +93,6 @@ impl<'q> InputResolver<'q> {
     #[must_use]
     pub const fn new(query: &'q AuthorizedQueryRunner, deadline_ms: Option<i64>) -> Self {
         Self { query, deadline_ms }
-    }
-
-    /// The input record of `execution`, `None` while it is not visible.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when the
-    /// stored record is malformed.
-    pub async fn record(&self, execution: ExecutionId) -> Result<Option<InputRow>, WyrdError> {
-        let rows = self
-            .records(&format!("execution_id = {}", quote(&execution.to_string())))
-            .await?;
-        Ok(rows.into_values().next())
-    }
-
-    /// The newest revision of `execution`'s state a query can see and its
-    /// value; `None` while none is visible.
-    ///
-    /// A revision Scribe accepted but no query sees yet, such as one a Scribe
-    /// unavailable to the read still holds, is not returned: the older
-    /// revision is. A writer resuming from it cannot overwrite the held one,
-    /// because the held revision's batch id refuses its different rows.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when the
-    /// stored row is malformed.
-    pub async fn latest_state(
-        &self,
-        execution: ExecutionId,
-    ) -> Result<Option<(i64, Value)>, WyrdError> {
-        let batches = self
-            .rows(&format!(
-                "SELECT sequence, value FROM bifrost.verification.execution_events \
-                 WHERE execution_id = {} AND event = 'checkpoint' \
-                 ORDER BY sequence DESC LIMIT 1",
-                quote(&execution.to_string())
-            ))
-            .await?;
-        let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
-            return Ok(None);
-        };
-        let revision = text(batch, "sequence", 0)?
-            .parse()
-            .map_err(|error: std::num::ParseIntError| invalid(error.to_string()))?;
-        Ok(Some((revision, variant(batch, "value", 0)?)))
-    }
-
-    /// The read parent `execution`'s input record retains: its subject's
-    /// exact scope from the recorded `subject_card_uid`, `subject_kind` and
-    /// `subject_name`; `None` while no record is visible or it names no kind
-    /// and name.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when the
-    /// stored row is malformed.
-    pub(crate) async fn parent(
-        &self,
-        execution: ExecutionId,
-    ) -> Result<Option<CardPermissionScope>, WyrdError> {
-        let batches = self
-            .rows(&format!(
-                "SELECT subject_card_uid, subject_kind, subject_name \
-                 FROM bifrost.verification.execution_inputs WHERE execution_id = {} LIMIT 1",
-                quote(&execution.to_string())
-            ))
-            .await?;
-        let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
-            return Ok(None);
-        };
-        parent(batch, 0)
-    }
-
-    /// The newest lifecycle status `execution`'s queue owners recorded, by
-    /// `occurred_at`, with the sanitized error a cancellation recorded;
-    /// `None` while no status row is visible.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when the
-    /// stored row is malformed.
-    pub(crate) async fn settled(
-        &self,
-        execution: ExecutionId,
-    ) -> Result<Option<(VerificationExecutionStatus, Option<VerificationError>)>, WyrdError> {
-        let batches = self
-            .rows(&format!(
-                "SELECT status, value FROM bifrost.verification.execution_events \
-                 WHERE execution_id = {} AND event = 'status' \
-                 ORDER BY occurred_at DESC, event_id DESC LIMIT 1",
-                quote(&execution.to_string())
-            ))
-            .await?;
-        let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
-            return Ok(None);
-        };
-        let status = serde_json::from_value(Value::String(text(batch, "status", 0)?))
-            .map_err(|error| invalid(error.to_string()))?;
-        let error = match variant(batch, "value", 0)? {
-            Value::Null => None,
-            value => {
-                Some(serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?)
-            }
-        };
-        Ok(Some((status, error)))
-    }
-
-    /// The GitHub delivery outcome `event` recorded for `execution`'s state
-    /// at exactly `revision`; `None` while no such row is visible.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when the
-    /// stored row is malformed.
-    pub(crate) async fn delivery(
-        &self,
-        execution: ExecutionId,
-        revision: i64,
-        event: &str,
-    ) -> Result<Option<GithubDelivery>, WyrdError> {
-        let batches = self
-            .rows(&format!(
-                "SELECT status, reason, value FROM bifrost.verification.execution_events \
-                 WHERE execution_id = {} AND sequence = {revision} AND event = {}",
-                quote(&execution.to_string()),
-                quote(event)
-            ))
-            .await?;
-        let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
-            return Ok(None);
-        };
-        let malformed =
-            |error: serde_json::Error| WyrdError::internal(format!("GitHub delivery row: {error}"));
-        let reason = (!column(batch, "reason")?.is_null(0))
-            .then(|| text(batch, "reason", 0))
-            .transpose()?;
-        let problems = variant(batch, "value", 0)?;
-        Ok(Some(GithubDelivery {
-            status: serde_json::from_value(Value::String(text(batch, "status", 0)?))
-                .map_err(malformed)?,
-            reason: reason
-                .map(|reason| serde_json::from_value(Value::String(reason)))
-                .transpose()
-                .map_err(malformed)?,
-            problems: if problems.is_null() {
-                Vec::new()
-            } else {
-                serde_json::from_value(problems).map_err(malformed)?
-            },
-        }))
     }
 
     /// Every visible acceptance of deferred evidence for `input` of `source`,
@@ -444,285 +192,6 @@ impl<'q> InputResolver<'q> {
         Ok(found)
     }
 
-    /// The evidence `row` judges: a supplied record's declarations, a
-    /// group's resolved slot lists, or the empty map of a schedule or a pull
-    /// request, whose pins the claim carries. `None` while a
-    /// group source's input or selected output is not visible.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when a
-    /// stored record or declaration is malformed.
-    pub fn evidence<'a>(
-        &'a self,
-        row: &'a InputRow,
-    ) -> Resolving<'a, Option<BTreeMap<SlotName, InputDeclaration>>> {
-        Box::pin(async move {
-            match row.origin {
-                InputOrigin::Direct | InputOrigin::Submitted => {
-                    decode(row.inputs.clone()).map(Some)
-                }
-                InputOrigin::Schedule | InputOrigin::PullRequest => Ok(Some(BTreeMap::new())),
-                InputOrigin::Group => {
-                    let selector: GroupSelector = decode(row.inputs.clone())?;
-                    self.slots(&selector.slots).await
-                }
-            }
-        })
-    }
-
-    /// Resolve `slots` into one ordered JSON list per slot, one value per
-    /// source in list order: a JSON input unwraps to its value, a trace
-    /// input to its trace ID, a file or Artifact input is its declaration,
-    /// and an outcome is the named requirement's outcome in the selected
-    /// result, null when the source has none. Output records are read only
-    /// when a slot names an outcome. `None` while any source's input record,
-    /// or a needed selected output, is not visible.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when a
-    /// source declaration or stored record is malformed.
-    pub async fn slots(
-        &self,
-        slots: &BTreeMap<SlotName, SlotSelection>,
-    ) -> Result<Option<BTreeMap<SlotName, InputDeclaration>>, WyrdError> {
-        let sources: Vec<SourceRef> = slots
-            .values()
-            .flat_map(|slot| slot.executions.iter().copied())
-            .collect();
-        let outcomes = slots.values().any(|slot| {
-            matches!(
-                slot.reference.parse().map(|reference| reference.field),
-                Ok(SourceField::Outcome(_))
-            )
-        });
-        let mut payloads = Payloads::default();
-        if !sources.is_empty() {
-            // ponytail: one IN list per resolution, growing with the group;
-            // page it if a large group's statement exceeds the query bounds.
-            let executions = list(sources.iter().map(|source| source.execution_id.to_string()));
-            for (execution, row) in self
-                .records(&format!("execution_id IN ({executions})"))
-                .await?
-            {
-                let value = match row.origin {
-                    InputOrigin::Group => match self.evidence(&row).await? {
-                        Some(evidence) => serde_json::to_value(evidence)
-                            .map_err(|error| invalid(error.to_string()))?,
-                        None => return Ok(None),
-                    },
-                    _ => row.inputs,
-                };
-                payloads.inputs.insert(execution, value);
-            }
-            let selected: BTreeMap<VerificationResultId, ExecutionId> = sources
-                .iter()
-                .filter(|_| outcomes)
-                .filter_map(|source| Some((source.result_id?, source.execution_id)))
-                .collect();
-            if !selected.is_empty() {
-                let results = list(selected.keys().map(ToString::to_string));
-                let outputs = self
-                    .rows(&format!(
-                        "SELECT result_id, output FROM bifrost.verification.execution_outputs \
-                         WHERE result_id IN ({results})"
-                    ))
-                    .await?;
-                for batch in &outputs {
-                    for row in 0..batch.num_rows() {
-                        let result: VerificationResultId =
-                            text(batch, "result_id", row)?.parse().map_err(
-                                |error: wyrd_spec::ids::IdError| invalid(error.to_string()),
-                            )?;
-                        if let Some(execution) = selected.get(&result) {
-                            payloads
-                                .outcomes
-                                .insert(*execution, variant(batch, "output", row)?);
-                        }
-                    }
-                }
-                if selected
-                    .values()
-                    .any(|execution| !payloads.outcomes.contains_key(execution))
-                {
-                    return Ok(None);
-                }
-            }
-            if sources
-                .iter()
-                .any(|source| !payloads.inputs.contains_key(&source.execution_id))
-            {
-                return Ok(None);
-            }
-        }
-        let mut resolved = BTreeMap::new();
-        for (slot, selection) in slots {
-            let field = selection
-                .reference
-                .parse()
-                .map_err(|error| invalid(error.to_string()))?
-                .field;
-            let values = selection
-                .executions
-                .iter()
-                .map(|source| payloads.value(source.execution_id, &field))
-                .collect();
-            resolved.insert(
-                slot.clone(),
-                InputDeclaration::Json {
-                    value: Value::Array(values),
-                },
-            );
-        }
-        Ok(Some(resolved))
-    }
-
-    /// One published result's application Run and outcome, decoded as `O`:
-    /// the verdict from its summary, requirements and steps from its output
-    /// record, and evidence resolved from its execution's input record,
-    /// beside the attachment and consumed slots the output record holds. A
-    /// compact `O` skips the stored checks, steps, and evidence; a
-    /// descriptive one keeps them in their authored form. Neither compiles a
-    /// Prompt. `None` until all three records and every group source are
-    /// visible, including a tenant whose tables no result has created.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when a
-    /// stored record does not decode.
-    pub async fn result<O: serde::de::DeserializeOwned>(
-        &self,
-        result_id: VerificationResultId,
-    ) -> Result<Option<(Option<RunId>, O)>, WyrdError> {
-        let batches = self
-            .rows(&format!(
-                "SELECT r.verdict, r.run_id, o.output, i.origin, i.inputs, i.activation \
-                 FROM bifrost.verification.results r \
-                 JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id \
-                 JOIN bifrost.verification.execution_inputs i \
-                 ON i.execution_id = r.execution_id \
-                 WHERE r.result_id = {} LIMIT 1",
-                quote(&result_id.to_string())
-            ))
-            .await?;
-        let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
-            return Ok(None);
-        };
-        let row = InputRow {
-            origin: InputOrigin::parse(&text(batch, "origin", 0)?)
-                .ok_or_else(|| invalid("unknown input origin".to_owned()))?,
-            inputs: variant(batch, "inputs", 0)?,
-            activation: Value::Null,
-        };
-        let Some(mut evidence) = self.evidence(&row).await? else {
-            return Ok(None);
-        };
-        let mut outcome = variant(batch, "output", 0)?;
-        let Value::Object(fields) = &mut outcome else {
-            return Err(invalid("output is not an object".to_owned()));
-        };
-        if let Some(added) = fields.remove("evidence") {
-            let added: BTreeMap<SlotName, InputDeclaration> = decode(added)?;
-            for (slot, original) in added {
-                evidence.entry(slot).or_insert(original);
-            }
-        }
-        fields.insert(
-            "verdict".to_owned(),
-            Value::String(text(batch, "verdict", 0)?),
-        );
-        fields.insert(
-            "evidence".to_owned(),
-            serde_json::to_value(evidence).map_err(|error| invalid(error.to_string()))?,
-        );
-        let run_id = (!column(batch, "run_id")?.is_null(0))
-            .then(|| text(batch, "run_id", 0).map(RunId::from_string))
-            .transpose()?;
-        Ok(Some((run_id, decode(outcome)?)))
-    }
-
-    /// The published summary of a direct execution, which has no queue row
-    /// or execution state: only a result whose input record has the `direct`
-    /// origin, so a queued execution is never read this way. `None` until
-    /// both are visible.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when a
-    /// stored identity is malformed.
-    pub async fn direct(&self, execution: ExecutionId) -> Result<Option<DirectResult>, WyrdError> {
-        let batches = self
-            .rows(&format!(
-                "SELECT r.result_id, r.verifier_card_uid, r.subject_card_uid, r.group_id, \
-                 r.deployment_environment FROM bifrost.verification.results r \
-                 JOIN bifrost.verification.execution_inputs i \
-                 ON i.execution_id = r.execution_id \
-                 WHERE r.execution_id = {} AND i.origin = 'direct' LIMIT 1",
-                quote(&execution.to_string())
-            ))
-            .await?;
-        let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
-            return Ok(None);
-        };
-        let optional = |name: &str| {
-            (!column(batch, name)?.is_null(0))
-                .then(|| text(batch, name, 0))
-                .transpose()
-        };
-        let card = |name: &str| {
-            CardUid::new(text(batch, name, 0)?).map_err(|error| invalid(error.to_string()))
-        };
-        Ok(Some(DirectResult {
-            result_id: text(batch, "result_id", 0)?
-                .parse()
-                .map_err(|error: wyrd_spec::ids::IdError| invalid(error.to_string()))?,
-            verifier_card_uid: card("verifier_card_uid")?,
-            card_uid: card("subject_card_uid")?,
-            group_id: optional("group_id")?
-                .map(|group| GroupId::new(group).map_err(|error| invalid(error.to_string())))
-                .transpose()?,
-            deployment_environment: optional("deployment_environment")?,
-        }))
-    }
-
-    /// The input records matching `filter`, first visible row per execution.
-    ///
-    /// # Errors
-    /// Returns the query refusal or failure, and an internal error when a
-    /// row is malformed.
-    async fn records(&self, filter: &str) -> Result<BTreeMap<ExecutionId, InputRow>, WyrdError> {
-        let batches = self
-            .rows(&format!(
-                "SELECT execution_id, origin, inputs, activation \
-                 FROM bifrost.verification.execution_inputs WHERE {filter}"
-            ))
-            .await?;
-        let mut records = BTreeMap::new();
-        for batch in &batches {
-            for row in 0..batch.num_rows() {
-                let execution: ExecutionId = text(batch, "execution_id", row)?
-                    .parse()
-                    .map_err(|error: wyrd_spec::ids::IdError| invalid(error.to_string()))?;
-                if records.contains_key(&execution) {
-                    continue;
-                }
-                let origin = InputOrigin::parse(&text(batch, "origin", row)?)
-                    .ok_or_else(|| invalid("unknown input origin".to_owned()))?;
-                let activation = if column(batch, "activation")?.is_null(row) {
-                    Value::Null
-                } else {
-                    variant(batch, "activation", row)?
-                };
-                records.insert(
-                    execution,
-                    InputRow {
-                        origin,
-                        inputs: variant(batch, "inputs", row)?,
-                        activation,
-                    },
-                );
-            }
-        }
-        Ok(records)
-    }
-
     /// Run `sql`, collecting its batches; a table the tenant never created
     /// reads as no rows.
     ///
@@ -793,14 +262,6 @@ impl Payloads {
         };
         found.cloned().unwrap_or(Value::Null)
     }
-}
-
-/// `values` as a comma-separated list of escaped SQL string literals.
-fn list(values: impl Iterator<Item = String>) -> String {
-    values
-        .map(|value| quote(&value))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// `value` as an escaped SQL string literal.
@@ -913,6 +374,7 @@ mod tests {
     //! Pure value mapping of resolved sources.
 
     use serde_json::json;
+    use wyrd_spec::verification::TaskId;
 
     use super::*;
 

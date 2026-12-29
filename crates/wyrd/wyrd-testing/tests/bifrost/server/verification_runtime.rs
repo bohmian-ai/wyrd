@@ -38,10 +38,10 @@ use wyrd_runtime::permission::PermissionSet;
 use wyrd_runtime::{Permission, Principal, PrincipalKind};
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_foundation::LimitsConfig;
-use wyrd_server_outbox::scribe_outbox::{ScribeSink, ScribeWrite};
+use wyrd_server_outbox::scribe_outbox::ScribeSink;
 use wyrd_server_verification::health::RuntimeCapability;
 use wyrd_server_verification::hosted::HostedLimits;
-use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::results::ResultRun;
 use wyrd_server_verification::runner::EngineScript;
 use wyrd_server_verification::{RuntimeLimits, VerificationRuntime};
 use wyrd_spec::DataTenantId;
@@ -74,7 +74,7 @@ use wyrd_spec::verification::{
 use wyrd_testing::bifrost::{BifrostClusterSpec, RawIngest, WyrdTestCluster, canonical_signals};
 use wyrd_testing::gateway_capture::GatewayCapture;
 use wyrd_testing::listener_stall::ListenerStallProxy;
-use wyrd_testing::verification::{ExecutionRow, VerificationFixture};
+use wyrd_testing::verification::{ExecutionRow, RecordedExecution, VerificationFixture, recorded};
 use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
 use wyrd_types::variant::{variant_field, variant_storage_type};
 
@@ -337,6 +337,7 @@ async fn two_bindings_share_one_client_observation() -> Result<(), ServerJourney
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    oracle.await_executions_published().await?;
     stop.cancel();
     tokio::time::timeout(WAIT, task).await??;
     // Each run stages its result on the Oracle node's outbox after settling;
@@ -395,7 +396,7 @@ async fn two_bindings_share_one_client_observation() -> Result<(), ServerJourney
             tenant,
             format!(
                 "SELECT verifier_card_uid, {SUBJECT_CARD_UID}, verdict, {RUN_ID} \
-                 FROM bifrost.verification.results WHERE binding_id = '{binding}'"
+                 FROM bifrost.verification.executions WHERE binding_id = '{binding}'"
             ),
         )
         .await?;
@@ -469,26 +470,24 @@ fn observation_batch(
 
 /// The analytical layout of verification results across UTC days.
 ///
-/// The tenant SYSTEM writer publishes three results through the public
-/// Bifrost facade, flushing after each so every result is its own file: a
-/// Drift result whose output row is acknowledged on one receipt day and
-/// whose summary is acknowledged on the next, a Drift result whose event time
-/// is the previous UTC day, and an unscored result. Each result's one output
-/// row is retrieved by `result_id` alone from both daily partitions; the
-/// straddling result's summary and output each partition on their own
-/// `ended_at` though their `wyrd_ingested_at` receipts fall on different
-/// days. Every published Parquet file of
-/// the two tables carries a physical Bloom filter for every default Bloom
-/// column of its table's layout, and Oracle's scan metrics show a day-range
-/// predicate dropping the previous day's file and a `result_id` lookup
-/// selecting strictly fewer files or row groups than a full scan.
+/// The tenant SYSTEM writer publishes three executions through the production
+/// outbox, flushing after each so every one is its own file: one whose history
+/// is acknowledged on one receipt day and whose summary is acknowledged on the
+/// next, one admitted the previous UTC day, and one unscored. Each result's one
+/// output row is retrieved by `result_id` alone from both daily partitions; the
+/// straddling execution's summary and history both partition on its
+/// `admission_at` though they are received on different days. Every published
+/// file of the two tables carries a physical Bloom filter for every default
+/// Bloom column of its table's layout, and Oracle's scan metrics show a
+/// day-range predicate dropping the previous day's file and an `execution_id`
+/// lookup selecting strictly fewer files or row groups than a full scan.
 ///
 /// # Errors
 /// Returns cluster, seeding, minting, publication, telemetry, or query
 /// errors, or a description of the first expectation that does not hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the serialized Postgres-backed journey lane"]
-async fn result_layout_partitions_blooms_and_prunes_by_result() -> Result<(), ServerJourneyError> {
+async fn execution_layout_partitions_blooms_and_prunes() -> Result<(), ServerJourneyError> {
     let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::one_mixed()).await?;
     let journey = ResultLayoutJourney::start(&cluster).await?;
     let now = Utc::now();
@@ -498,11 +497,11 @@ async fn result_layout_partitions_blooms_and_prunes_by_result() -> Result<(), Se
     let unscored = journey.publish(now, Report::Unscored, false).await?;
     cluster.refresh_oracle_snapshots().await?;
 
-    for result in [&straddling, &previous_day, &unscored] {
+    for (_, result) in [&straddling, &previous_day, &unscored] {
         let outputs = journey
             .texts(format!(
-                "SELECT result_id FROM bifrost.verification.execution_outputs \
-                 WHERE result_id = '{result}'"
+                "SELECT result_id FROM bifrost.verification.execution_history \
+                 WHERE kind = 'output' AND result_id = '{result}'"
             ))
             .await?;
         if outputs.len() != 1 {
@@ -513,56 +512,34 @@ async fn result_layout_partitions_blooms_and_prunes_by_result() -> Result<(), Se
         }
     }
 
-    // Both tables' time column is `ended_at`. Each projects its time column
-    // first and its receipt instant second.
-    let times = |time_column: &str, table: &str| {
-        format!(
-            "SELECT CAST({time_column} AS BIGINT) AS time, \
-             CAST({WYRD_INGESTED_AT} AS BIGINT) AS ingested \
-             FROM {table} WHERE result_id = '{straddling}'"
-        )
-    };
+    // The summary is received a day after the history it announces, and both
+    // stay in the partition of the day the execution was admitted.
     let summary = journey
-        .texts(times("ended_at", "bifrost.verification.results"))
+        .texts(format!(
+            "SELECT CAST(admission_at AS BIGINT), CAST({WYRD_INGESTED_AT} AS BIGINT) \
+             FROM bifrost.verification.executions WHERE execution_id = '{}'",
+            straddling.0
+        ))
         .await?;
-    let details = journey
-        .texts(times("ended_at", "bifrost.verification.execution_outputs"))
-        .await?;
+    let [summary] = summary.as_slice() else {
+        return Err(format!("one straddling summary expected, saw {summary:?}").into());
+    };
     let micros = |value: &Option<String>| -> Result<i64, ServerJourneyError> {
         Ok(value.as_deref().ok_or("null timestamp")?.parse()?)
     };
     let day = |micros: i64| micros.div_euclid(86_400_000_000);
-    let [summary] = summary.as_slice() else {
-        return Err(format!("one straddling summary expected, saw {summary:?}").into());
-    };
     if micros(&summary[0])? != now.timestamp_micros() {
-        return Err(format!(
-            "the summary must partition on its own ended_at: {summary:?} ended {now}"
-        )
-        .into());
+        return Err(format!("{summary:?} was admitted at {now}").into());
     }
-    let [detail] = details.as_slice() else {
-        return Err(format!("one straddling output expected, saw {details:?}").into());
-    };
-    if micros(&detail[0])? != now.timestamp_micros() {
-        return Err(format!(
-            "the output must partition on its own ended_at: {detail:?} ended {now}"
-        )
-        .into());
-    }
-    if day(micros(&detail[1])?) == day(micros(&summary[1])?) {
-        return Err(format!(
-            "the output and summary ACKs must fall on different receipt days: \
-             {summary:?} {detail:?}"
-        )
-        .into());
+    if day(micros(&summary[1])?) != day(now.timestamp_micros()) + 1 {
+        return Err(format!("the summary was not received a day later: {summary:?}").into());
     }
 
     journey.assert_blooms()?;
 
     let unfiltered = journey
         .scan(
-            "SELECT result_id FROM bifrost.verification.results".to_owned(),
+            "SELECT result_id FROM bifrost.verification.executions".to_owned(),
             3,
         )
         .await?;
@@ -575,8 +552,8 @@ async fn result_layout_partitions_blooms_and_prunes_by_result() -> Result<(), Se
     let current_day = journey
         .scan(
             format!(
-                "SELECT result_id FROM bifrost.verification.results \
-                 WHERE ended_at >= TIMESTAMP '{today}'"
+                "SELECT result_id FROM bifrost.verification.executions \
+                 WHERE admission_at >= TIMESTAMP '{today}'"
             ),
             2,
         )
@@ -588,18 +565,20 @@ async fn result_layout_partitions_blooms_and_prunes_by_result() -> Result<(), Se
         )
         .into());
     }
-    let by_result = journey
+    let by_execution = journey
         .scan(
             format!(
-                "SELECT result_id FROM bifrost.verification.results WHERE result_id = '{straddling}'"
+                "SELECT result_id FROM bifrost.verification.executions \
+                 WHERE execution_id = '{}'",
+                straddling.0
             ),
             1,
         )
         .await?;
-    if !(by_result.files < unfiltered.files || by_result.row_groups < unfiltered.row_groups) {
+    if !(by_execution.files < unfiltered.files || by_execution.row_groups < unfiltered.row_groups) {
         return Err(format!(
-            "a result_id lookup must select strictly fewer files or row groups: \
-             by-result {by_result:?} unfiltered {unfiltered:?}"
+            "an execution_id lookup must select strictly fewer files or row groups: \
+             by-execution {by_execution:?} unfiltered {unfiltered:?}"
         )
         .into());
     }
@@ -729,7 +708,7 @@ struct ResultLayoutJourney<'a> {
 
 impl<'a> ResultLayoutJourney<'a> {
     /// Provision the tenant's SYSTEM principal, a subject and a Verifier, and
-    /// the two result tables.
+    /// the two execution tables.
     ///
     /// # Errors
     /// Returns a seeding or provisioning error.
@@ -741,8 +720,8 @@ impl<'a> ResultLayoutJourney<'a> {
         let uid = seed.drift_verifier("layout-drift").await?;
         let verifier: CardRef = format!("Verifier/layout-drift@1.0.0#{uid}").parse()?;
         for (namespace, name) in [
-            ("verification", "results"),
-            ("verification", "execution_outputs"),
+            ("verification", "executions"),
+            ("verification", "execution_history"),
         ] {
             server
                 .ensure_builtin_table_for_test(tenant, namespace, name)
@@ -758,13 +737,12 @@ impl<'a> ResultLayoutJourney<'a> {
         })
     }
 
-    /// Publish one result that starts and ends at `event_time` through the
-    /// production payload builder and a Scribe outbox, and flush it into its
-    /// own file; returns its `result_id`. The summary's `ended_at` therefore
-    /// names its partition.
+    /// Publish one direct execution admitted and ended at `event_time` through
+    /// the production records and a Scribe outbox, and flush it into its own
+    /// files; returns it and its `result_id`.
     ///
     /// With `straddle`, Scribe's receipt clock moves one day ahead after the
-    /// output batch is acknowledged and before the summary is sent, so the
+    /// history is acknowledged and before the summary is sent, so the
     /// two ACKs fall on different UTC receipt days; the shift is cleared
     /// before returning.
     ///
@@ -776,7 +754,7 @@ impl<'a> ResultLayoutJourney<'a> {
         event_time: DateTime<Utc>,
         report: Report,
         straddle: bool,
-    ) -> Result<VerificationResultId, ServerJourneyError> {
+    ) -> Result<(ExecutionId, VerificationResultId), ServerJourneyError> {
         let window = DriftWindow {
             start: event_time - chrono::Duration::hours(1),
             end: event_time,
@@ -790,26 +768,6 @@ impl<'a> ResultLayoutJourney<'a> {
             .uid
             .as_ref()
             .ok_or("the Verifier has no UID")?;
-        let payload = ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id: ExecutionId::new_v7(),
-                run_id: None,
-                verifier_version: "1.0.0",
-                card_uid: &self.subject,
-                subject: None,
-                owner_card_uid: Some(&self.subject),
-                group_id: None,
-                deployment_environment: None,
-                binding_id: Some(BindingId::new_v7()),
-                trigger: None,
-                window: Some(&window),
-            },
-            verifier_uid,
-            event_time,
-            event_time,
-        )
-        .build(&outcome)?;
-        let result = payload.result_id();
         let scribe = self
             .server
             .bifrost_scribe()
@@ -821,23 +779,36 @@ impl<'a> ResultLayoutJourney<'a> {
             }),
             Some(self.server.pg_fixture().wyrd_postgres().clone()),
         );
-        outbox.stage(
+        let run = ResultRun {
+            run_id: None,
+            verifier_uid,
+            verifier_version: "1.0.0",
+            card_uid: &self.subject,
+            subject: None,
+            owner_card_uid: Some(&self.subject),
+            group_id: None,
+            deployment_environment: None,
+            binding_id: Some(BindingId::new_v7()),
+            trigger: None,
+            window: Some(&window),
+        };
+        let published = stage_recorded(
+            &outbox,
             self.tenant,
-            ScribeWrite::Result {
-                payload,
-                attribution: Attribution::direct(self.system),
-                acked: std::sync::Mutex::new(None),
-            },
+            run,
+            event_time,
+            Attribution::direct(self.system),
+            &outcome,
         );
         let lost = outbox
             .shutdown(std::time::Instant::now() + Duration::from_secs(30))
             .await;
         if lost != 0 {
-            return Err("the staged result was never written".into());
+            return Err("the staged execution was never written".into());
         }
         scribe.shift_receipt_clock_for_test(Duration::ZERO);
         self.server.flush_bifrost().await?;
-        Ok(result)
+        Ok(published)
     }
 
     /// Every row of `sql` over published data, each column cast to text.
@@ -874,18 +845,18 @@ impl<'a> ResultLayoutJourney<'a> {
     /// no file or the first declared column without a Bloom filter.
     fn assert_blooms(&self) -> Result<(), ServerJourneyError> {
         use bifrost_oracle::tables::DomainTable;
-        use bifrost_oracle::tables::verification::{ExecutionOutputsTable, ResultsTable};
+        use bifrost_oracle::tables::verification::{ExecutionHistoryTable, ExecutionsTable};
 
         let tables = [
             (
-                "bifrost.verification.results",
-                "execution_status",
-                ResultsTable::physical_layout().bloom_columns,
+                "bifrost.verification.executions",
+                "lifecycle_version",
+                ExecutionsTable::physical_layout().bloom_columns,
             ),
             (
-                "bifrost.verification.execution_outputs",
-                "output",
-                ExecutionOutputsTable::physical_layout().bloom_columns,
+                "bifrost.verification.execution_history",
+                "predecessor_digest",
+                ExecutionHistoryTable::physical_layout().bloom_columns,
             ),
         ];
         let mut found = [0_usize; 2];
@@ -936,7 +907,7 @@ impl<'a> ResultLayoutJourney<'a> {
 }
 
 /// Scribe decorator that moves the receipt clock one day ahead just before
-/// the summary frame, so a straddling result's output and summary ACKs fall
+/// the summary frame, so a straddling execution's history and summary ACKs fall
 /// on different UTC receipt days.
 struct StraddleScribe {
     /// The mixed node's real Scribe.
@@ -958,7 +929,7 @@ impl Scribe for StraddleScribe {
     /// # Errors
     /// Returns the real Scribe's outcome.
     async fn ingest_frame(&self, frame: ScribeIngressFrame) -> Result<FrameAdmission, ScribeError> {
-        if self.straddle && frame.table.fqn() == "bifrost.verification.results" {
+        if self.straddle && frame.table.fqn() == "bifrost.verification.executions" {
             self.inner.shift_receipt_clock_for_test(DAY);
         }
         self.inner.ingest_frame(frame).await
@@ -975,6 +946,24 @@ impl Scribe for StraddleScribe {
     ) -> Result<TableUid, ScribeError> {
         self.inner.resolve_write_table(tenant, table).await
     }
+}
+
+/// Stage the whole history of one direct execution of `run` on `outbox`,
+/// admitted at `at` with no inputs and ended there with `outcome`; returns it
+/// and its result.
+fn stage_recorded(
+    outbox: &wyrd_server_outbox::scribe_outbox::ScribeOutbox,
+    tenant: DataTenantId,
+    run: ResultRun<'_>,
+    at: DateTime<Utc>,
+    attribution: Attribution,
+    outcome: &ExecutedOutcome,
+) -> (ExecutionId, VerificationResultId) {
+    let execution = RecordedExecution::new(tenant, run, at);
+    let result = VerificationResultId::new_v7();
+    let rows = execution.completed(result, (at, at), outcome);
+    outbox.stage(tenant, recorded(rows, attribution));
+    (execution.execution(), result)
 }
 
 /// Run `sql` through `server`'s scheduled query entry for `tenant` against
@@ -1047,7 +1036,7 @@ async fn query_rows(
 /// Drift outcome as the tenant SYSTEM writer; a real gateway call is captured
 /// with its request and response payloads; and an audit decision with a
 /// structured detail is staged on the Scribe outbox and retained. Each
-/// result's `execution_outputs` `output` Variant, joined to its summary by
+/// result's `execution_history` `output` Variant, joined to its summary by
 /// `result_id`, decodes to the producer's native requirements and steps
 /// JSON both before and after the flush, and the summary's `verdict` column
 /// names the outcome's verdict. A second gateway call the upstream refuses is captured
@@ -1068,8 +1057,8 @@ async fn typed_builtin_payloads_are_queryable() -> Result<(), ServerJourneyError
     let call = journey.gateway.capture_call().await?;
     let decision = journey.stage_audit_decision().await?;
     let outcomes_sql = format!(
-        "SELECT r.result_id, r.verdict, o.output FROM bifrost.verification.results r \
-         JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id \
+        "SELECT r.result_id, r.verdict, o.output FROM bifrost.verification.executions r \
+         JOIN bifrost.verification.execution_history o ON o.result_id = r.result_id \
          WHERE r.result_id IN ('{}', '{}') ORDER BY r.result_id",
         results.scored_drift.0, results.unscored_drift.0
     );
@@ -1079,6 +1068,7 @@ async fn typed_builtin_payloads_are_queryable() -> Result<(), ServerJourneyError
                 json!(result.to_string()),
                 json!(<&'static str>::from(outcome.verdict)),
                 json!({
+                    "evidence": outcome.evidence,
                     "requirements": outcome.requirements,
                     "steps": outcome.steps,
                 }),
@@ -1314,16 +1304,18 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
         .collect::<Vec<_>>()
         .join(", ");
     // Oracle refuses a direct query of executed query profiles, notification
-    // tests, and delivery outcomes to all but the System principal, so those
+    // tests, and delivery outcomes to all but the System principal, and
+    // publishes execution history without its writer's principals, so those
     // tables' envelopes are only described.
-    let system_only = [
+    let described_only = [
         "bifrost.system.query_profiles",
         "bifrost.system.destination_tests",
         "bifrost.verification.deliveries",
+        EXECUTION_HISTORY,
     ];
     for fqn in fqns
         .iter()
-        .filter(|fqn| !system_only.contains(&fqn.as_str()))
+        .filter(|fqn| !described_only.contains(&fqn.as_str()))
     {
         journey
             .rows(format!("SELECT {managed} FROM {fqn} LIMIT 1"))
@@ -1352,7 +1344,7 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
         "result envelope",
         &journey
             .rows(format!(
-                "SELECT {envelope} FROM bifrost.verification.results WHERE result_id = '{}'",
+                "SELECT {envelope} FROM bifrost.verification.executions WHERE result_id = '{}'",
                 results.scored_drift.0
             ))
             .await?,
@@ -1405,9 +1397,9 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
 /// Two root Services of different families and versions, each acting through
 /// its own runtime account under its own deployment environment, judge the
 /// same shared Agent component with one Drift Verifier. Each stages its
-/// pinned inputs row and its result through the production payload builder
-/// on the process outbox before one flush, so their rows travel together.
-/// Every retained `execution_inputs`, `results`, and `execution_outputs` row
+/// whole history through the production records on the process outbox before
+/// one flush, so their rows travel together. Every `executions` and
+/// `execution_history` row
 /// names its own owning Service as workload and by name and version, its own
 /// account pair and environment, and the shared Agent by UID, kind, name,
 /// and version; no row takes another producer's or the delivering worker's
@@ -1450,9 +1442,8 @@ async fn trusted_delivery_preserves_each_origin() -> Result<(), ServerJourneyErr
         .await?;
     let verifier = seed.drift_verifier("origin-drift").await?;
     for (namespace, name) in [
-        ("verification", "execution_inputs"),
-        ("verification", "results"),
-        ("verification", "execution_outputs"),
+        ("verification", "executions"),
+        ("verification", "execution_history"),
     ] {
         server
             .ensure_builtin_table_for_test(tenant, namespace, name)
@@ -1470,40 +1461,26 @@ async fn trusted_delivery_preserves_each_origin() -> Result<(), ServerJourneyErr
         ("origin-checkout", "1.0.0", "prod"),
     ] {
         let (root, account) = seed.release(name, version).await?;
-        let builder = ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id: ExecutionId::new_v7(),
-                run_id: None,
-                verifier_version: "1.0.0",
-                card_uid: &agent,
-                subject: None,
-                owner_card_uid: Some(&root),
-                group_id: None,
-                deployment_environment: Some(environment),
-                binding_id: Some(BindingId::new_v7()),
-                trigger: None,
-                window: Some(&window),
-            },
-            &verifier,
-            now,
-            now,
-        );
-        let attribution = Attribution::direct(account);
-        outbox.stage(
+        let run = ResultRun {
+            run_id: None,
+            verifier_uid: &verifier,
+            verifier_version: "1.0.0",
+            card_uid: &agent,
+            subject: None,
+            owner_card_uid: Some(&root),
+            group_id: None,
+            deployment_environment: Some(environment),
+            binding_id: Some(BindingId::new_v7()),
+            trigger: None,
+            window: Some(&window),
+        };
+        stage_recorded(
+            outbox,
             tenant,
-            ScribeWrite::ExecutionInputs {
-                row: builder.inputs(InputRecord::Direct(&BTreeMap::new()))?,
-                attribution,
-                queued: None,
-            },
-        );
-        outbox.stage(
-            tenant,
-            ScribeWrite::Result {
-                payload: builder.build(&drift_outcome(Some(two_feature_report()?))?)?,
-                attribution,
-                acked: std::sync::Mutex::new(None),
-            },
+            run,
+            now,
+            Attribution::direct(account),
+            &drift_outcome(Some(two_feature_report()?))?,
         );
         expected.push(
             [
@@ -1524,25 +1501,38 @@ async fn trusted_delivery_preserves_each_origin() -> Result<(), ServerJourneyErr
     }
     server.flush_bifrost().await?;
 
-    let judged = format!("verifier_card_uid = '{verifier}'");
-    let output =
-        format!("result_id IN (SELECT result_id FROM bifrost.verification.results WHERE {judged})");
-    for (table, predicate) in [
-        ("bifrost.verification.execution_inputs", &judged),
-        ("bifrost.verification.results", &judged),
-        ("bifrost.verification.execution_outputs", &output),
-    ] {
+    let origin = format!(
+        "{WORKLOAD_CARD_UID}, {SUBJECT_CARD_UID}, service_name, service_version, \
+         deployment_environment, subject_kind, subject_name, subject_version"
+    );
+    let shared: Vec<_> = expected
+        .iter()
+        .map(|row: &Vec<Value>| [&row[..2], &row[4..]].concat())
+        .collect();
+    expect_eq(
+        "executions origins",
+        &journey
+            .rows(format!(
+                "SELECT {WORKLOAD_CARD_UID}, {SUBJECT_CARD_UID}, {SUB_PRINCIPAL_ID}, \
+                 {ACT_PRINCIPAL_ID}, service_name, service_version, deployment_environment, \
+                 subject_kind, subject_name, subject_version \
+                 FROM bifrost.verification.executions \
+                 WHERE verifier_card_uid = '{verifier}' ORDER BY service_name"
+            ))
+            .await?,
+        &expected,
+    )?;
+    for kind in ["input", "output"] {
         expect_eq(
-            &format!("{table} origins"),
+            &format!("{kind} origins"),
             &journey
                 .rows(format!(
-                    "SELECT DISTINCT {WORKLOAD_CARD_UID}, {SUBJECT_CARD_UID}, \
-                     {SUB_PRINCIPAL_ID}, {ACT_PRINCIPAL_ID}, service_name, service_version, \
-                     deployment_environment, subject_kind, subject_name, subject_version \
-                     FROM {table} WHERE {predicate} ORDER BY service_name"
+                    "SELECT {origin} FROM bifrost.verification.execution_history \
+                     WHERE kind = '{kind}' AND verifier_card_uid = '{verifier}' \
+                     ORDER BY service_name"
                 ))
                 .await?,
-            &expected,
+            &shared,
         )?;
     }
 
@@ -1572,7 +1562,7 @@ async fn trusted_delivery_preserves_each_origin() -> Result<(), ServerJourneyErr
 /// row whose Variant holds an out-of-range integer beside an over-deep branch
 /// is refused for numeric range in both key orders, and also when the integer
 /// sits inside the over-deep branch, before any ACK; that JSON row encodes
-/// against `bifrost.verification.execution_inputs` on the client.
+/// against `bifrost.verification.evidence` on the client.
 /// `bifrost.traces.spans` covers the Variant nested in `events`, with a missing
 /// marker and with foreign extension metadata, named by its top-level column.
 /// A non-Variant type change on a signal column is refused as a
@@ -2089,7 +2079,10 @@ const RECORDS: &str = "bifrost.logs.records";
 
 /// The server-written built-in the public JSON-row facade encodes against;
 /// its Variant refusals surface on the client before anything is queued.
-const EXECUTION_INPUTS: &str = "bifrost.verification.execution_inputs";
+const EVIDENCE: &str = "bifrost.verification.evidence";
+
+/// The built-in an execution's input is written to before it is queued.
+const EXECUTION_HISTORY: &str = "bifrost.verification.execution_history";
 
 /// The signal built-in whose nested `events` Variant the journey writes.
 const SPANS: &str = "bifrost.traces.spans";
@@ -2213,12 +2206,12 @@ impl VariantAdmissionJourney {
         })
     }
 
-    /// Require that each JSON execution inputs row is refused before any ACK with
+    /// Require that each JSON evidence row is refused before any ACK with
     /// the exact Variant error the revision-13 order selects.
     ///
     /// Numeric range outranks depth in both key orders and inside the
     /// over-depth container; valid JSON nested 129 and 10,000 levels deep
-    /// is too deep rather than invalid; and an `inputs` value whose built
+    /// is too deep rather than invalid; and a `value` whose built
     /// bytes already exceed the size limit reports size beside a refused
     /// number or an over-depth sibling. Each row goes through the public
     /// facade's JSON-row path with its integer token intact, and the refusal
@@ -2234,13 +2227,13 @@ impl VariantAdmissionJourney {
         };
         let deep = nested("1", 65);
         let numeric = |path: String| BifrostError::VariantNumericOutOfRange {
-            field: "inputs".to_owned(),
+            field: "value".to_owned(),
             row: 0,
             path,
             numeric_kind: "integer".to_owned(),
         };
         let too_deep = BifrostError::VariantTooDeep {
-            field: "inputs".to_owned(),
+            field: "value".to_owned(),
             row: 0,
             path: "/0".repeat(64),
             depth: VARIANT_MAX_DEPTH + 1,
@@ -2252,17 +2245,17 @@ impl VariantAdmissionJourney {
         );
         // The exact byte count is whatever the shared owner built before
         // refusing; the facade must surface that size error unchanged.
-        let too_large = |inputs: String| -> Result<(String, BifrostError), ServerJourneyError> {
-            let error = EncodedVariant::from_json_text(&inputs)
+        let too_large = |value: String| -> Result<(String, BifrostError), ServerJourneyError> {
+            let error = EncodedVariant::from_json_text(&value)
                 .err()
                 .ok_or("the oversized row encodes")?
-                .into_error("inputs", 0);
+                .into_error("value", 0);
             expect_eq(
                 "the oversized row's error",
                 &error.code(),
                 &"WYRD_VALA_413_VARIANT_TOO_LARGE",
             )?;
-            Ok((inputs, error))
+            Ok((value, error))
         };
         let cases = [
             (
@@ -2284,22 +2277,22 @@ impl VariantAdmissionJourney {
             ))?,
             too_large(format!(r#"{{"big": {big}, "other": {deep}}}"#))?,
         ];
-        for (inputs, expected) in cases {
+        for (value, expected) in cases {
             let bifrost = Bifrost::connect_with(&self.client, BifrostOptions::default()).await?;
-            let table = bifrost.writer_table(EXECUTION_INPUTS).await?;
+            let table = bifrost.writer_table(EVIDENCE).await?;
             let fields = table
                 .user_schema()
                 .fields()
                 .iter()
                 .map(|field| {
-                    let value = match field.data_type() {
-                        _ if field.name() == "inputs" => inputs.clone(),
+                    let cell = match field.data_type() {
+                        _ if field.name() == "value" => value.clone(),
                         _ if field.is_nullable() => "null".to_owned(),
                         DataType::Boolean => "false".to_owned(),
                         DataType::Timestamp(..) => format!("\"{}\"", Utc::now().to_rfc3339()),
                         _ => format!("\"{}\"", self.session("refused")),
                     };
-                    format!("{}: {value}", Value::from(field.name().as_str()))
+                    format!("{}: {cell}", Value::from(field.name().as_str()))
                 })
                 .collect::<Vec<_>>();
             let refused = bifrost
@@ -2750,8 +2743,8 @@ impl TypedPayloadJourney {
         let (subject, _) = seed.service("typed-subject").await?;
         let uid = seed.drift_verifier("typed-drift").await?;
         for (namespace, name) in [
-            ("verification", "results"),
-            ("verification", "execution_outputs"),
+            ("verification", "executions"),
+            ("verification", "execution_history"),
         ] {
             self.gateway
                 .server
@@ -2768,33 +2761,26 @@ impl TypedPayloadJourney {
             drift_outcome(Some(two_feature_report()?))?,
             drift_outcome(None)?,
         ] {
-            let payload = ResultPayloadBuilder::new(
-                ResultRun {
-                    execution_id: ExecutionId::new_v7(),
-                    run_id: None,
-                    verifier_version: "1.0.0",
-                    card_uid: &subject,
-                    subject: None,
-                    owner_card_uid: Some(&subject),
-                    group_id: None,
-                    deployment_environment: None,
-                    binding_id: Some(BindingId::new_v7()),
-                    trigger: None,
-                    window: Some(&window),
-                },
-                &uid,
-                now,
-                now,
-            )
-            .build(&outcome)?;
-            let result = payload.result_id();
-            self.gateway.server.state().bifrost.scribe_outbox().stage(
+            let run = ResultRun {
+                run_id: None,
+                verifier_uid: &uid,
+                verifier_version: "1.0.0",
+                card_uid: &subject,
+                subject: None,
+                owner_card_uid: Some(&subject),
+                group_id: None,
+                deployment_environment: None,
+                binding_id: Some(BindingId::new_v7()),
+                trigger: None,
+                window: Some(&window),
+            };
+            let (_, result) = stage_recorded(
+                self.gateway.server.state().bifrost.scribe_outbox(),
                 self.gateway.tenant,
-                ScribeWrite::Result {
-                    payload,
-                    attribution: Attribution::direct(PrincipalId::new(seed.system_principal())),
-                    acked: std::sync::Mutex::new(None),
-                },
+                run,
+                now,
+                Attribution::direct(PrincipalId::new(seed.system_principal())),
+                &outcome,
             );
             published.push((result, outcome));
         }
@@ -3080,7 +3066,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
     let stored = async || -> Result<(uuid::Uuid, uuid::Uuid, Value), ServerJourneyError> {
         Ok(sqlx::query_as(
             "SELECT sub_principal_id, act_principal_id, authority \
-             FROM wyrd.verifier_executions WHERE execution_id = $1",
+             FROM wyrd.verification_queue WHERE execution_id = $1",
         )
         .bind(execution.as_uuid())
         .fetch_one(&superuser)
@@ -3139,6 +3125,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             };
+            server.await_executions_published().await?;
             stop.cancel();
             tokio::time::timeout(WAIT, task).await??;
             Ok(row)
@@ -3178,7 +3165,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
         &server,
         tenant,
         format!(
-            "SELECT result_id FROM bifrost.verification.results WHERE result_id = '{result}' \
+            "SELECT result_id FROM bifrost.verification.executions WHERE result_id = '{result}' \
              AND {SUB_PRINCIPAL_ID} = '{a_id}' AND {ACT_PRINCIPAL_ID} = '{system}'"
         ),
     )
@@ -3380,16 +3367,6 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
 /// cancels queued work and reads the retained status rows.
 const STATUS_RUNNER: &str = "status_runner";
 
-/// Every status event of one execution, as Verify reads the newest: the
-/// newest row per execution with `event = 'status'`, by `occurred_at`.
-const NEWEST_STATUS_SQL: &str = "SELECT e.execution_id, e.status \
-     FROM bifrost.verification.execution_events e \
-     JOIN (SELECT execution_id, max(occurred_at) AS occurred_at \
-             FROM bifrost.verification.execution_events \
-            WHERE event = 'status' GROUP BY execution_id) l \
-       ON e.execution_id = l.execution_id AND e.occurred_at = l.occurred_at \
-    WHERE e.event = 'status'";
-
 /// One queued-status journey: a bound server, a Service submitter whose SDK
 /// client runs the assertion Verifier against a Service subject over the
 /// public routes, and an administrator who may revoke the submitter and who
@@ -3587,39 +3564,21 @@ impl StatusJourney {
         Ok(rows)
     }
 
-    /// How many published results `bifrost.verification.results` holds for
-    /// `execution`.
+    /// How many published results `execution` has.
     ///
     /// # Errors
     /// Returns the query error.
     async fn results(&self, execution: ExecutionId) -> Result<usize, ServerJourneyError> {
         Ok(self
             .texts(format!(
-                "SELECT CAST(result_id AS VARCHAR) FROM bifrost.verification.results \
-                  WHERE CAST(execution_id AS VARCHAR) = '{execution}'"
+                "SELECT CAST(result_id AS VARCHAR) FROM bifrost.verification.executions \
+                  WHERE CAST(execution_id AS VARCHAR) = '{execution}' AND result_id IS NOT NULL"
             ))
             .await?
             .len())
     }
 
-    /// The recorded status words of `execution`, oldest first.
-    ///
-    /// # Errors
-    /// Returns the query error.
-    async fn history(&self, execution: ExecutionId) -> Result<Vec<String>, ServerJourneyError> {
-        Ok(self
-            .texts(format!(
-                "SELECT status FROM bifrost.verification.execution_events \
-                 WHERE event = 'status' AND execution_id = '{execution}' ORDER BY occurred_at"
-            ))
-            .await?
-            .into_iter()
-            .map(|row| row.into_iter().flatten().collect())
-            .collect())
-    }
-
-    /// The newest recorded status of each of `executions`, read with the
-    /// query shape Verify lists them by.
+    /// The published status of each of `executions`.
     ///
     /// # Errors
     /// Returns the query error.
@@ -3634,7 +3593,10 @@ impl StatusJourney {
             .join(", ");
         let mut newest = BTreeMap::new();
         for row in self
-            .texts(format!("{NEWEST_STATUS_SQL} AND e.execution_id IN ({ids})"))
+            .texts(format!(
+                "SELECT execution_id, status FROM bifrost.verification.executions \
+                 WHERE execution_id IN ({ids})"
+            ))
             .await?
         {
             if let [Some(execution), Some(status)] = row.as_slice() {
@@ -3662,40 +3624,7 @@ impl StatusJourney {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "{execution} never listed {status}: {newest:?}, history {:?}",
-                    self.history(execution).await?
-                )
-                .into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Wait until every write staged so far reached Scribe, then require
-    /// `execution`'s recorded status words to be exactly `expected`.
-    ///
-    /// # Errors
-    /// Returns the query error, or a description when the history differs.
-    async fn assert_history(
-        &self,
-        execution: ExecutionId,
-        expected: &[&str],
-    ) -> Result<(), ServerJourneyError> {
-        self.server
-            .state()
-            .bifrost
-            .scribe_outbox()
-            .settle(std::time::Instant::now() + WAIT)
-            .await;
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let history = self.history(execution).await?;
-            if history == expected {
-                return Ok(());
-            }
-            if history.len() > expected.len() || tokio::time::Instant::now() >= deadline {
-                return Err(format!("{execution} recorded {history:?}, not {expected:?}").into());
+                return Err(format!("{execution} never listed {status}: {newest:?}").into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -3730,13 +3659,13 @@ fn batch_texts(batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>, ServerJo
 /// Cancelling pending queued work records its `cancelled` status
 /// (REQ-015, AC-010).
 ///
-/// With no runner, a Service enqueues one assertion over the public route
-/// and cancels it over the public route. Verify's newest-status query lists
-/// it `cancelled`; its one status row carries `sequence` 0, the execution's
-/// Verifier and stored subject and actor, the sanitized cancellation error as
-/// its value, and no other content or correlation; the public execution view
-/// agrees. Cancelling it again answers `cancelled` and records
-/// no second row.
+/// Before any runtime starts, a Service enqueues one assertion over the public
+/// route and cancels it over the public route. The runtime then publishes it
+/// `cancelled` at its second version, with the execution's Verifier and stored
+/// subject and actor, the cancellation's error, the Service that submitted it,
+/// and no result or Run;
+/// the public execution view agrees. Cancelling it again answers `cancelled`
+/// and publishes no further version.
 ///
 /// # Errors
 /// Returns server, route, query, or fixture errors, or a description of the
@@ -3749,6 +3678,8 @@ async fn pending_cancellation_records_cancelled_status() -> Result<(), ServerJou
     if journey.cancel(execution).await? != "cancelled" {
         return Err("the pending execution was not cancelled".into());
     }
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(journey.runtime(&EngineScript::default())?.run(stop.clone()));
     journey.await_newest(execution, "cancelled").await?;
 
     let mut conn = journey
@@ -3757,33 +3688,33 @@ async fn pending_cancellation_records_cancelled_status() -> Result<(), ServerJou
         .await?;
     let (subject, actor): (String, String) = sqlx::query_as(
         "SELECT sub_principal_id::text, act_principal_id::text \
-           FROM wyrd.verifier_executions WHERE execution_id = $1",
+           FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
     .fetch_one(&mut **conn.transaction())
     .await?;
     drop(conn);
-    let rows = journey
-        .texts(format!(
-            "SELECT sequence, verifier_card_uid, {SUB_PRINCIPAL_ID}, {ACT_PRINCIPAL_ID}, \
-                    step_id, item_index, iteration_index, attempt, publication_name, \
-                    publication_kind, size_bytes, file_count, sha256, reason, \
-                    CAST(workload_card_uid AS VARCHAR), CAST(subject_card_uid AS VARCHAR), \
-                    run_id, value IS NULL \
-               FROM bifrost.verification.execution_events \
-              WHERE event = 'status' AND execution_id = '{execution}'"
-        ))
-        .await?;
-    let mut expected = vec![
-        Some("0".to_owned()),
+    let published = format!(
+        "SELECT lifecycle_version, verifier_card_uid, {SUB_PRINCIPAL_ID}, {ACT_PRINCIPAL_ID}, \
+                CAST(subject_card_uid AS VARCHAR), error_code IS NULL, result_id, verdict, \
+                CAST(workload_card_uid AS VARCHAR), run_id \
+           FROM bifrost.verification.executions WHERE execution_id = '{execution}'"
+    );
+    let expected = vec![
+        Some("2".to_owned()),
         Some(journey.verifier.to_string()),
         Some(subject),
         Some(actor),
+        Some(journey.subject.to_string()),
+        Some("false".to_owned()),
+        None,
+        None,
+        Some(journey.subject.to_string()),
+        None,
     ];
-    expected.extend(std::iter::repeat_n(None, 11));
-    expected.extend([Some(journey.subject.to_string()), None]);
-    expected.push(Some("false".to_owned()));
-    expect_eq("the cancelled status row", &rows, &vec![expected])?;
+    let expected = vec![expected];
+    let rows = journey.texts(published.clone()).await?;
+    expect_eq("the cancelled execution", &rows, &expected)?;
     if journey.inspected(execution).await? != "cancelled" {
         return Err("the execution view disagrees with the listed status".into());
     }
@@ -3791,7 +3722,11 @@ async fn pending_cancellation_records_cancelled_status() -> Result<(), ServerJou
     if journey.cancel(execution).await? != "cancelled" {
         return Err("a repeated cancel changed the settled status".into());
     }
-    journey.assert_history(execution, &["cancelled"]).await?;
+    // Stopping the runtime publishes whatever is still pending.
+    stop.cancel();
+    tokio::time::timeout(WAIT, task).await??;
+    let rows = journey.texts(published).await?;
+    expect_eq("the execution cancelled again", &rows, &expected)?;
     journey.server.shutdown().await?;
     Ok(())
 }
@@ -3800,9 +3735,8 @@ async fn pending_cancellation_records_cancelled_status() -> Result<(), ServerJou
 /// AC-010).
 ///
 /// One runtime with one execution slot takes scripted outcomes. A completed
-/// execution records `running` then `completed`; an errored and a timed out
-/// one record their terminal word. A deferred one is released `pending` and
-/// then completes. A retried one lists `retrying` while its backoff holds,
+/// execution lists `completed`, and an errored and a timed out one their
+/// terminal word. A deferred one still completes. A retried one lists `retrying` while its backoff holds,
 /// then completes. One held in the engine lists `running` until it is
 /// released. Executions parked on an unpublished deferred input and on an
 /// undecided approval list `waiting`, a word the queue never stores.
@@ -3825,9 +3759,6 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
     script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let completed = journey.enqueue().await?;
     journey.await_newest(completed, "completed").await?;
-    journey
-        .assert_history(completed, &["running", "completed"])
-        .await?;
 
     for (status, word) in [
         (VerificationExecutionStatus::Errored, "errored"),
@@ -3836,15 +3767,11 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
         script.push_unheld(EngineOutcome::Terminal(status, failure(word)));
         let ended = journey.enqueue().await?;
         journey.await_newest(ended, word).await?;
-        journey.assert_history(ended, &["running", word]).await?;
     }
 
     script.push_unheld(EngineOutcome::Deferred(failure("backpressure")));
     let deferred = journey.enqueue().await?;
     journey.await_newest(deferred, "completed").await?;
-    journey
-        .assert_history(deferred, &["running", "pending", "running", "completed"])
-        .await?;
 
     script.hold();
     script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
@@ -3870,12 +3797,6 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
     ));
     let approval = journey.enqueue().await?;
     journey.await_newest(approval, "waiting").await?;
-    journey
-        .assert_history(input, &["running", "waiting"])
-        .await?;
-    journey
-        .assert_history(approval, &["running", "waiting"])
-        .await?;
     if journey.seed.execution(input).await?.status == "waiting" {
         return Err("the queue stored the display-only waiting word".into());
     }
@@ -3884,9 +3805,6 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
     let retried = journey.enqueue().await?;
     journey.await_newest(retried, "retrying").await?;
     journey.await_newest(retried, "completed").await?;
-    journey
-        .assert_history(retried, &["running", "retrying", "running", "completed"])
-        .await?;
     stop.cancel();
     tokio::time::timeout(WAIT, task).await??;
     journey.server.shutdown().await?;
@@ -3934,9 +3852,6 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
     if journey.seed.execution(stopped).await?.status != "cancelled" {
         return Err("the cancelled execution committed late work".into());
     }
-    journey
-        .assert_history(stopped, &["running", "cancelled"])
-        .await?;
 
     script.hold();
     script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
@@ -3954,10 +3869,6 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
     if journey.seed.execution(active).await?.status != "cancelled" {
         return Err("the revoked execution committed late work".into());
     }
-    journey
-        .assert_history(active, &["running", "cancelled"])
-        .await?;
-    journey.assert_history(waiting, &["cancelled"]).await?;
     journey.server.flush_bifrost().await?;
     if journey.results(probe).await? != 1 {
         return Err("the completed probe published no result".into());
@@ -3979,7 +3890,7 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
 /// accepted its authority but nothing is queued yet. An administrator then
 /// revokes the submitter through the public principal route, and the held
 /// write is released: the admission that queues the execution cancels it in
-/// the same transaction, and its one status row is `cancelled`.
+/// the same transaction, and a runtime then publishes it `cancelled`.
 ///
 /// # Errors
 /// Returns server, route, query, or fixture errors, or a description of the
@@ -3990,7 +3901,7 @@ async fn admission_after_revocation_records_cancelled_status() -> Result<(), Ser
     let journey = StatusJourney::start("admission-fence").await?;
     let held = journey
         .server
-        .stall_next_bifrost_write_into(EXECUTION_INPUTS)?;
+        .stall_next_bifrost_write_into(EXECUTION_HISTORY)?;
     let fenced = {
         let submitted = journey.enqueue();
         tokio::pin!(submitted);
@@ -4010,11 +3921,14 @@ async fn admission_after_revocation_records_cancelled_status() -> Result<(), Ser
         held.release();
         submitted.await?
     };
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(journey.runtime(&EngineScript::default())?.run(stop.clone()));
     journey.await_newest(fenced, "cancelled").await?;
-    journey.assert_history(fenced, &["cancelled"]).await?;
     if journey.seed.execution(fenced).await?.status != "cancelled" {
         return Err("the admission did not fence the revoked submitter".into());
     }
+    stop.cancel();
+    tokio::time::timeout(WAIT, task).await??;
     journey.server.shutdown().await?;
     Ok(())
 }
@@ -4194,6 +4108,7 @@ async fn scheduled_owner_authority_is_retained() -> Result<(), ServerJourneyErro
     let stop = CancellationToken::new();
     let task = tokio::spawn(runtime.run(stop.clone()));
     let (execution, row) = first_settled(&seed, &["pending", "running", "retrying"]).await?;
+    server.await_executions_published().await?;
     stop.cancel();
     tokio::time::timeout(WAIT, task).await??;
     let ("completed", Some(result)) = (row.status.as_str(), row.result_id) else {
@@ -4202,7 +4117,7 @@ async fn scheduled_owner_authority_is_retained() -> Result<(), ServerJourneyErro
 
     let (owner_id, system) = (owner_principal.as_uuid(), seed.system_principal());
     let (sub, act, authority): (uuid::Uuid, uuid::Uuid, Value) = sqlx::query_as(
-        "SELECT sub_principal_id, act_principal_id, authority FROM wyrd.verifier_executions \
+        "SELECT sub_principal_id, act_principal_id, authority FROM wyrd.verification_queue \
          WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
@@ -4253,7 +4168,7 @@ async fn scheduled_owner_authority_is_retained() -> Result<(), ServerJourneyErro
         &server,
         tenant,
         format!(
-            "SELECT result_id FROM bifrost.verification.results WHERE result_id = '{result}' \
+            "SELECT result_id FROM bifrost.verification.executions WHERE result_id = '{result}' \
              AND binding_id = '{binding}' AND {SUB_PRINCIPAL_ID} = '{owner_id}' \
              AND {ACT_PRINCIPAL_ID} = '{system}'"
         ),
@@ -5592,7 +5507,7 @@ async fn shared_shutdown_drains_producers_workers_and_acknowledgements()
     let server = Box::pin(server.restart_bound(builder())).await?;
     let superuser = server.pg_fixture().superuser_pool()?;
     let queued: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM wyrd.verifier_executions WHERE execution_id = $1")
+        sqlx::query_scalar("SELECT count(*) FROM wyrd.verification_queue WHERE execution_id = $1")
             .bind(execution)
             .fetch_one(&superuser)
             .await?;
@@ -6583,8 +6498,8 @@ async fn published_results(
         server,
         server.data_tenant_id(),
         format!(
-            "SELECT {SUBJECT_CARD_UID}, verdict FROM bifrost.verification.results \
-             WHERE CAST(execution_id AS VARCHAR) = '{execution}'"
+            "SELECT {SUBJECT_CARD_UID}, verdict FROM bifrost.verification.executions \
+             WHERE CAST(execution_id AS VARCHAR) = '{execution}' AND result_id IS NOT NULL"
         ),
     )
     .await
@@ -6943,10 +6858,10 @@ fn timestamp(at: DateTime<Utc>) -> String {
 /// The audit log's FQN.
 const AUDIT_LOG: &str = "bifrost.system.audit_log";
 
-/// The nine attributable signal and evidence built-ins, with the time column
+/// The eight attributable signal and evidence built-ins, with the time column
 /// each partitions on; the server-written storage inventory has no producer
 /// here.
-const EXPLORED: [Explored; 9] = [
+const EXPLORED: [Explored; 8] = [
     Explored {
         table: SPANS,
         time: "start_time_unix_nano",
@@ -6973,18 +6888,13 @@ const EXPLORED: [Explored; 9] = [
         grows: false,
     },
     Explored {
-        table: "bifrost.verification.results",
-        time: "ended_at",
+        table: "bifrost.verification.executions",
+        time: "admission_at",
         grows: false,
     },
     Explored {
-        table: EXECUTION_INPUTS,
-        time: "recorded_at",
-        grows: false,
-    },
-    Explored {
-        table: "bifrost.verification.execution_outputs",
-        time: "ended_at",
+        table: EXECUTION_HISTORY,
+        time: "admission_at",
         grows: false,
     },
     Explored {
@@ -7095,7 +7005,7 @@ impl StoredBlooms {
     /// owners such as the usage projector publish their own tables, with
     /// their own Bloom declarations, while a round is measured.
     ///
-    /// Returns the eight writer tables' total, then the audit log's.
+    /// Returns the seven writer tables' total, then the audit log's.
     ///
     /// # Errors
     /// Returns a filesystem or Vortex footer error.
@@ -7205,7 +7115,7 @@ struct Release {
 /// the defaults, the leading half of each table's defaults, and none — writes
 /// one equal round, answers every filter while the round is live and once it
 /// is published, and prints the round's writer resources and stored Bloom
-/// bytes. The verification results table answers each of its ten default
+/// bytes. The executions table answers each of its ten default
 /// Bloom columns exactly.
 ///
 /// # Errors
@@ -7459,41 +7369,26 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
                 start: now - chrono::Duration::hours(1),
                 end: now,
             };
-            let builder = ResultPayloadBuilder::new(
-                ResultRun {
-                    execution_id: ExecutionId::new_v7(),
-                    run_id: None,
-                    verifier_version: "1.0.0",
-                    card_uid: subject,
-                    subject: None,
-                    owner_card_uid: Some(&release.uid),
-                    group_id: None,
-                    deployment_environment: Some(release.environment),
-                    binding_id: Some(BindingId::new_v7()),
-                    trigger: None,
-                    window: Some(&window),
-                },
-                &verifier,
-                now,
-                now,
-            );
-            let attribution = Attribution::direct(release.account);
-            let outbox = server.state().bifrost.scribe_outbox();
-            outbox.stage(
+            let run = ResultRun {
+                run_id: None,
+                verifier_uid: &verifier,
+                verifier_version: "1.0.0",
+                card_uid: subject,
+                subject: None,
+                owner_card_uid: Some(&release.uid),
+                group_id: None,
+                deployment_environment: Some(release.environment),
+                binding_id: Some(BindingId::new_v7()),
+                trigger: None,
+                window: Some(&window),
+            };
+            stage_recorded(
+                server.state().bifrost.scribe_outbox(),
                 tenant,
-                ScribeWrite::ExecutionInputs {
-                    row: builder.inputs(InputRecord::Direct(&BTreeMap::new()))?,
-                    attribution,
-                    queued: None,
-                },
-            );
-            outbox.stage(
-                tenant,
-                ScribeWrite::Result {
-                    payload: builder.build(&drift_outcome(Some(two_feature_report()?))?)?,
-                    attribution,
-                    acked: std::sync::Mutex::new(None),
-                },
+                run,
+                now,
+                Attribution::direct(release.account),
+                &drift_outcome(Some(two_feature_report()?))?,
             );
         }
         if flush {
@@ -7732,7 +7627,7 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
     let full = declared("with default blooms").await?;
 
     let results: Vec<_> = rows(format!(
-        "SELECT {ATTRIBUTED} FROM bifrost.verification.results"
+        "SELECT {ATTRIBUTED} FROM bifrost.verification.executions"
     ))
     .await?
     .iter()
@@ -7744,7 +7639,7 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
     let result_row = texts(
         "SELECT CAST(result_id AS VARCHAR), CAST(execution_id AS VARCHAR), \
          CAST(verifier_card_uid AS VARCHAR), CAST(binding_id AS VARCHAR) \
-         FROM bifrost.verification.results LIMIT 1"
+         FROM bifrost.verification.executions LIMIT 1"
             .to_owned(),
     )
     .await?;
@@ -7767,12 +7662,12 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
             || format!("{column} = 'absent-{column}'"),
             |value| format!("{column} = '{value}'"),
         );
-        let label = format!("results bloom column {column}");
+        let label = format!("executions bloom column {column}");
         let (rows, _) = ScanEvidence::of(
             &cluster,
             &label,
             texts(format!(
-                "SELECT verdict FROM bifrost.verification.results WHERE {predicate}"
+                "SELECT verdict FROM bifrost.verification.executions WHERE {predicate}"
             )),
         )
         .await?;
@@ -7792,6 +7687,9 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
             let before = bifrost.describe_table(namespace, name).await?;
             let current = &before.physical_layout.bloom_columns;
             let blooms = current[..kept(current.len())].to_vec();
+            if blooms == *current {
+                continue;
+            }
             println!("{} blooms {current:?} -> {blooms:?}", explored.table);
             bifrost
                 .alter_table(
@@ -7811,7 +7709,7 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
         }
         Ok(())
     };
-    relayout(|n| n / 2).await?;
+    relayout(|n| n.div_ceil(2)).await?;
     for explored in &EXPLORED {
         let (namespace, name) = explored
             .table
@@ -7864,20 +7762,19 @@ async fn settle_all(
 }
 
 /// A completed execution's status returns its own canonical result through
-/// one exact result read, whatever other results its tenant retains
+/// one exact read, whatever other results its tenant retains
 /// (REQ-026, REQ-040; AC-008, AC-014).
 ///
 /// Results of the same tenant are published today, yesterday, and three
 /// days ago. Two queued trace executions of one Verifier and subject judge
 /// different traces, one passing and one failing. While they are pending,
-/// each status carries no result and costs no Oracle read. The runtime then
-/// reads each execution's input record and collects its trace once. After
-/// publication each status, read through the Rust SDK, returns its own
-/// verdict and execution with two Oracle statements: one exact read of the
-/// accepted state revision that selects the result, then one joining the
-/// summary, output, and input records that scans one file per table, so the
-/// older day-partitioned results are pruned; another execution's result
-/// never substitutes.
+/// each status carries no result and costs one Oracle statement that scans no
+/// file. The runtime then reads each execution's history and collects its
+/// trace once, and publishing them reads each history at most once more.
+/// After publication each status, read through the Rust SDK, returns its own
+/// verdict and execution with one Oracle statement over the published
+/// versions and the stored history, which prunes the older day-partitioned
+/// results; another execution's result never substitutes.
 /// Another tenant's caller and an unknown execution are refused as not found.
 ///
 /// # Errors
@@ -7940,8 +7837,14 @@ async fn completed_result_lookup_preserves_evidence() -> Result<(), ServerJourne
                 .await?)
         })
         .await?;
-        if pending.result.is_some() || !ScanEvidence::is(work.queries, 0) {
-            return Err(format!("a pending status read a result: {pending:?} {work:?}").into());
+        if pending.result.is_some()
+            || !ScanEvidence::is(work.queries, 1)
+            || !ScanEvidence::is(work.files, 0)
+        {
+            return Err(format!(
+                "a pending status is one statement that finds nothing: {pending:?} {work:?}"
+            )
+            .into());
         }
     }
 
@@ -7957,9 +7860,11 @@ async fn completed_result_lookup_preserves_evidence() -> Result<(), ServerJourne
     {
         return Err(format!("both executions complete on attempt one: {rows:?}").into());
     }
-    if !ScanEvidence::is(collection.queries, 4) {
+    // Publishing the two reads their histories in one or two statements more,
+    // which may fall after the measured window.
+    if !(4.0..=6.0).contains(&collection.queries) {
         return Err(format!(
-            "each execution reads its input record and collects its trace once: {collection:?}"
+            "each execution reads its history and collects its trace once: {collection:?}"
         )
         .into());
     }
@@ -7981,9 +7886,9 @@ async fn completed_result_lookup_preserves_evidence() -> Result<(), ServerJourne
         if result.execution_id != *execution || read["verdict"] != verdict {
             return Err(format!("{execution} read another result: {read}").into());
         }
-        if !ScanEvidence::is(work.queries, 2) || work.files > 4.0 {
+        if !ScanEvidence::is(work.queries, 1) || work.files > 4.0 {
             return Err(format!(
-                "one state read and one exact result read scan one file per table: {work:?}"
+                "one statement reads the state and its result from few files: {work:?}"
             )
             .into());
         }
@@ -8118,7 +8023,9 @@ async fn window_lookup_preserves_population() -> Result<(), ServerJourneyError> 
     {
         return Err(format!("every window completes with a result: {rows:?}").into());
     }
-    if !ScanEvidence::is(work.queries, 9) {
+    // Publishing the finished windows reads their histories in at most one
+    // more statement each.
+    if !(9.0..=12.0).contains(&work.queries) {
         return Err(format!("each window costs three statements: {work:?}").into());
     }
     let unwritten = server
@@ -8137,8 +8044,8 @@ async fn window_lookup_preserves_population() -> Result<(), ServerJourneyError> 
             server,
             scheduled_context(tenant)?,
             format!(
-                "SELECT o.output FROM bifrost.verification.results r \
-                 JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id \
+                "SELECT o.output FROM bifrost.verification.executions r \
+                 JOIN bifrost.verification.execution_history o ON o.result_id = r.result_id \
                  WHERE r.binding_id = '{binding}'"
             ),
         )
@@ -8165,7 +8072,7 @@ async fn window_lookup_preserves_population() -> Result<(), ServerJourneyError> 
 }
 
 /// Interleaved support conversations each form their own group snapshot of
-/// exactly their turns, in recorded order, with a fixed Oracle statement
+/// exactly their turns, in recorded order, with a bounded Oracle statement
 /// count per turn and per group (REQ-026, REQ-040; AC-008, AC-014).
 ///
 /// The `support` Service declares a per-turn `turn-check` and a `group_end`
@@ -8176,9 +8083,9 @@ async fn window_lookup_preserves_population() -> Result<(), ServerJourneyError> 
 /// expired group off once: `long` lists its three turns in order under both
 /// slots and fails on the blank turn, `short` lists only its turn and
 /// passes. The turns read no warehouse evidence, so the whole runtime pass
-/// costs one input-record read per turn, then per group a snapshot read, an
-/// ordering read of its turn inputs, its own input-record read, and the
-/// execution's reads of its turn inputs and selected outputs.
+/// costs at most one history read and one publication read per turn, then per
+/// group a snapshot read, repeated once when a turn is not published yet, its
+/// own history read, one read of its sources, and its publication read.
 ///
 /// # Errors
 /// Returns cluster, declaration, credential, route, runtime, or SDK
@@ -8191,7 +8098,7 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
     let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::one_mixed()).await?;
     let server = cluster.server(0).ok_or("missing mixed node")?;
     let tenant = cluster.data_tenant_id();
-    for table in ["execution_inputs", "results"] {
+    for table in ["execution_history", "executions"] {
         server
             .ensure_builtin_table_for_test(tenant, "verification", table)
             .await?;
@@ -8263,8 +8170,8 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
     if rows.iter().any(|row| row.status != "completed") {
         return Err(format!("every execution completes: {rows:?}").into());
     }
-    if !ScanEvidence::is(work.queries, 4 + 2 * 5) {
-        return Err(format!("each turn reads once and each group five times: {work:?}").into());
+    if work.queries > f64::from(4 * 2 + 2 * 5) {
+        return Err(format!("a turn reads at most twice and a group five times: {work:?}").into());
     }
     let mut groups = BTreeMap::new();
     for execution in seed.executions().await? {
@@ -8332,7 +8239,7 @@ async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_me
     let started = Box::pin(WyrdTestServer::start_bound()).await?;
     let server = &started;
     let tenant = server.data_tenant_id();
-    for table in ["execution_inputs", "results"] {
+    for table in ["execution_history", "executions"] {
         server
             .ensure_builtin_table_for_test(tenant, "verification", table)
             .await?;
@@ -8489,8 +8396,8 @@ async fn queued_origins_share_ack_gated_admission() -> Result<(), ServerJourneyE
     let server = cluster.server(0).ok_or("missing mixed node")?;
     let tenant = cluster.data_tenant_id();
     for (namespace, table) in [
-        ("verification", "execution_inputs"),
-        ("verification", "results"),
+        ("verification", "execution_history"),
+        ("verification", "executions"),
         ("drift", "observations"),
     ] {
         server
@@ -8598,7 +8505,7 @@ async fn queued_origins_share_ack_gated_admission() -> Result<(), ServerJourneyE
     window.shutdown().await?;
     server.flush_bifrost().await?;
 
-    let held = server.stall_next_bifrost_write_into(EXECUTION_INPUTS)?;
+    let held = server.stall_next_bifrost_write_into(EXECUTION_HISTORY)?;
     let turn_run = support.run_for_card("agent")?;
     let observe = turn_run.observe().group_id(GroupId::new("held")?);
     let submitted = observe.submit("turn-check", json!({"answer": "yes"}));
@@ -8637,7 +8544,7 @@ async fn queued_origins_share_ack_gated_admission() -> Result<(), ServerJourneyE
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let held = server.stall_next_bifrost_write_into(EXECUTION_INPUTS)?;
+    let held = server.stall_next_bifrost_write_into(EXECUTION_HISTORY)?;
     held.wait_entered().await;
     let queued = seed.executions().await?;
     if queued != [turn] {
@@ -9004,6 +8911,7 @@ async fn scaled_outboxes_preserve_sdk_evidence() -> Result<(), ServerJourneyErro
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+        producer.await_executions_published().await?;
         stop.cancel();
         tokio::time::timeout(WAIT, task).await??;
 
@@ -9028,7 +8936,7 @@ async fn scaled_outboxes_preserve_sdk_evidence() -> Result<(), ServerJourneyErro
             producer,
             tenant,
             format!(
-                "SELECT DISTINCT execution_id FROM bifrost.verification.results \
+                "SELECT DISTINCT execution_id FROM bifrost.verification.executions \
                  WHERE CAST(execution_id AS VARCHAR) IN ({ids}) AND verdict = 'passed' \
                  AND {SUB_PRINCIPAL_ID} = '{caller_id}' AND {SUBJECT_CARD_UID} = '{subject}'"
             ),
@@ -9038,8 +8946,8 @@ async fn scaled_outboxes_preserve_sdk_evidence() -> Result<(), ServerJourneyErro
             producer,
             tenant,
             format!(
-                "SELECT result_id FROM bifrost.verification.results \
-                 WHERE CAST(execution_id AS VARCHAR) IN ({ids})"
+                "SELECT result_id FROM bifrost.verification.executions \
+                 WHERE CAST(execution_id AS VARCHAR) IN ({ids}) AND result_id IS NOT NULL"
             ),
         )
         .await?;

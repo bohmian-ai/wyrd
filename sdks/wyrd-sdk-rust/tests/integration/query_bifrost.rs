@@ -175,7 +175,7 @@ async fn unwritten_builtin_table_reads_as_empty() {
         .await
         .expect("Bifrost connects")
         .sql_as(
-            "SELECT COUNT(*) AS n FROM bifrost.verification.execution_outputs",
+            "SELECT COUNT(*) AS n FROM bifrost.verification.execution_history",
             &[],
         )
         .await
@@ -346,7 +346,7 @@ async fn unknown_column_carries_the_planners_suggestion() {
         format!("SELECT r.valeu FROM {QUERY_ROWS} r"),
         format!(
             "SELECT r.valeu, r.valeu AS again FROM {QUERY_ROWS} r JOIN {QUERY_ROWS} s ON r.id = s.id \
-             JOIN bifrost.verification.results v ON v.result_id = s.value"
+             JOIN bifrost.verification.executions v ON v.result_id = s.value"
         ),
         format!("SELECT id FROM {QUERY_ROWS} WHERE id IN (SELECT r.valeu FROM {QUERY_ROWS} r)"),
     ] {
@@ -447,7 +447,7 @@ async fn unauthorized_table_refusal_reveals_no_columns() {
             .sql(
                 &format!(
                     "SELECT q.id, v.verdcit FROM {QUERY_ROWS} q \
-                     JOIN bifrost.verification.results v ON v.result_id = q.value"
+                     JOIN bifrost.verification.executions v ON v.result_id = q.value"
                 ),
                 &[],
             )
@@ -797,7 +797,7 @@ async fn predicates_are_typed_bounded_and_tenant_scoped() {
     );
     let refused = WyrdError::from(
         reader
-            .validate_predicate("bifrost.verification", "results", "verdcit = 'passed'")
+            .validate_predicate("bifrost.verification", "executions", "verdcit = 'passed'")
             .await
             .expect_err("the ungranted table is refused"),
     );

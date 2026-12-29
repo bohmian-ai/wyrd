@@ -43,12 +43,12 @@ use wyrd_sql::queries::github_installations::{
     associate_github_installation, github_installation, lock_github_installation,
     release_github_installation, remove_github_repositories, set_github_installation_suspended,
 };
-use wyrd_sql::queries::verifier_executions::{CancelledExecution, VerifierExecutionQueue};
+use wyrd_sql::queries::verifier_executions::VerifierExecutionQueue;
 
 use wyrd_server_auth::audit;
 use wyrd_server_auth::{Caller, ServerAuth};
 use wyrd_server_foundation::{ServerPostgres, ServerTarget, registry_db_error};
-use wyrd_server_outbox::{ScribeOutbox, stage_cancelled};
+use wyrd_server_outbox::ScribeOutbox;
 
 use crate::app::{GithubApp, refused, unavailable};
 
@@ -174,7 +174,7 @@ pub struct GithubConnections<'a> {
     postgres: &'a ServerPostgres,
     /// Authentication and authorization owner.
     auth: &'a ServerAuth,
-    /// Process Scribe outbox for staging audit and cancellation events.
+    /// Process Scribe outbox for staging audit events.
     outbox: &'a ScribeOutbox,
     /// Configured GitHub App, when enabled.
     github: Option<&'a GithubApp>,
@@ -409,7 +409,7 @@ impl<'a> GithubConnections<'a> {
         let app = self.app()?;
         self.authorize(caller, DISCONNECT)?;
         let mut conn = self.conn(caller.data_tenant_id).await?;
-        let (released, cancelled) = Self::fence_and_release(&mut conn, None).await?;
+        let released = Self::fence_and_release(&mut conn, None).await?;
         let Some(released) = released else {
             conn.commit().await.map_err(registry_db_error)?;
             return Err(WyrdError::GithubNotConnected {
@@ -417,9 +417,7 @@ impl<'a> GithubConnections<'a> {
                 details: serde_json::json!({}),
             });
         };
-        let occurred_at = chrono::Utc::now();
         conn.commit().await.map_err(registry_db_error)?;
-        self.record_cancelled(caller.data_tenant_id, cancelled, occurred_at);
         tracing::info!(revision = released.revision, "GitHub connection released");
         Ok(Self::view(app, Some(&released)))
     }
@@ -434,34 +432,31 @@ impl<'a> GithubConnections<'a> {
     /// `repository_access_lost`, keeping their history. Once it commits,
     /// [`Self::installation_token`] refuses every repository of the
     /// installation and discards any token GitHub was still minting under
-    /// the released revision. Returns the released association and the
-    /// executions cancelled, which the caller records once it commits.
+    /// the released revision. Returns the released association.
     ///
     /// # Errors
     /// Returns a registry error.
     async fn fence_and_release(
         conn: &mut TenantConn<'_>,
         only: Option<(&str, i64)>,
-    ) -> Result<(Option<GithubInstallationRow>, Vec<CancelledExecution>), WyrdError> {
+    ) -> Result<Option<GithubInstallationRow>, WyrdError> {
         let held = lock_github_installation(conn)
             .await
             .map_err(registry_db_error)?;
         let released = release_github_installation(conn, only)
             .await
             .map_err(registry_db_error)?;
-        let mut cancelled = Vec::new();
         if released.is_some()
             && let Some(host) = held.as_ref().and_then(|row| row.host.as_deref())
         {
-            cancelled = Self::access_lost(conn, host, None).await?;
+            Self::access_lost(conn, host, None).await?;
         }
-        Ok((released, cancelled))
+        Ok(released)
     }
 
     /// Cancel the unfinished pull-request executions of `host`'s
     /// `repositories`, or of every repository when `None`, with
-    /// `repository_access_lost`, in the caller's transaction. Returns the
-    /// executions cancelled, which the caller records once it commits.
+    /// `repository_access_lost`, in the caller's transaction.
     ///
     /// # Errors
     /// Returns a registry error.
@@ -469,7 +464,7 @@ impl<'a> GithubConnections<'a> {
         conn: &mut TenantConn<'_>,
         host: &str,
         repositories: Option<&[String]>,
-    ) -> Result<Vec<CancelledExecution>, WyrdError> {
+    ) -> Result<(), WyrdError> {
         let cancelled = VerifierExecutionQueue::default()
             .cancel_pull_request_repositories(conn, host, repositories)
             .await
@@ -480,18 +475,7 @@ impl<'a> GithubConnections<'a> {
                 "pull-request work cancelled on repository access loss"
             );
         }
-        Ok(cancelled)
-    }
-
-    /// Record `cancelled`, committed at `occurred_at` in `tenant`, as each
-    /// execution's `cancelled` status on the process Scribe outbox.
-    fn record_cancelled(
-        &self,
-        tenant: DataTenantId,
-        cancelled: Vec<CancelledExecution>,
-        occurred_at: chrono::DateTime<chrono::Utc>,
-    ) {
-        stage_cancelled(self.outbox, tenant, cancelled, occurred_at);
+        Ok(())
     }
 
     /// GitHub's setup redirect reached the caller's signed-in browser: bind
@@ -762,13 +746,9 @@ impl<'a> GithubConnections<'a> {
             return Ok(WebhookDisposition::Handled);
         }
         let mut conn = self.conn(tenant).await?;
-        let mut cancelled = Vec::new();
         let changed = match (event, payload.action.as_deref()) {
             ("installation", Some("deleted")) => {
-                let (released, fenced) =
-                    Self::fence_and_release(&mut conn, Some((&host, installation_id))).await?;
-                cancelled = fenced;
-                released
+                Self::fence_and_release(&mut conn, Some((&host, installation_id))).await?
             }
             ("installation_repositories", Some("removed")) => {
                 let removed: Vec<String> = payload
@@ -781,15 +761,13 @@ impl<'a> GithubConnections<'a> {
                         .await
                         .map_err(registry_db_error)?;
                 if changed.is_some() {
-                    cancelled = Self::access_lost(&mut conn, &host, Some(&removed)).await?;
+                    Self::access_lost(&mut conn, &host, Some(&removed)).await?;
                 }
                 changed
             }
             _ => None,
         };
-        let occurred_at = chrono::Utc::now();
         conn.commit().await.map_err(registry_db_error)?;
-        self.record_cancelled(tenant, cancelled, occurred_at);
         if let Some(row) = changed {
             tracing::info!(
                 event,
@@ -838,13 +816,10 @@ impl<'a> GithubConnections<'a> {
             .await
             .map_err(registry_db_error)?
             .ok_or_else(connection_changed)?;
-        let mut cancelled = Vec::new();
         if current.suspended {
-            cancelled = Self::access_lost(&mut conn, &app.settings().host(), None).await?;
+            Self::access_lost(&mut conn, &app.settings().host(), None).await?;
         }
-        let occurred_at = chrono::Utc::now();
         conn.commit().await.map_err(registry_db_error)?;
-        self.record_cancelled(tenant, cancelled, occurred_at);
         tracing::info!(
             suspended = current.suspended,
             revision = row.revision,

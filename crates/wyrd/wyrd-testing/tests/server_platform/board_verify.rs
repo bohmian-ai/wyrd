@@ -1,7 +1,6 @@
 //! The published executions the Board's Verify journeys read.
 //!
-//! One Wyrd server whose queue selects progress, so Verify and SQL both read
-//! published lifecycles. Every execution is queued over HTTP and claimed and
+//! One Wyrd server where Verify and SQL both read published lifecycles. Every execution is queued over HTTP and claimed and
 //! published by the production runtime. [`SERVICE`] has executions that still
 //! run, held before their engine records any progress, and others that ended. A
 //! sibling Service has one of each, in between. The reader is granted the
@@ -59,30 +58,18 @@ impl BoardVerify {
     /// reader, who signs in with `password`, the summary of the first.
     ///
     /// # Panics
-    /// Panics when the server does not select progress, or startup, seeding,
-    /// publication or a grant fails.
+    /// Panics when startup, seeding, publication or a grant fails.
     pub(crate) async fn start(password: &str) -> Self {
         let http = super::identity_ui_e2e::free_addr();
         let grpc = super::identity_ui_e2e::free_addr();
         let origin = format!("http://{http}");
         let server = WyrdTestServer::builder()
-            .with_selected_progress_for_test()
             .with_bind_addrs_for_test(http, grpc)
             .with_public_url_for_test(&origin)
             .start_bound()
             .await
             .expect("the Verify server starts");
-        assert!(
-            server.state().postgres.wyrd().selects_progress(),
-            "the isolated queue is installed"
-        );
         let tenant = server.data_tenant_id();
-        for table in ["execution_history", "executions"] {
-            server
-                .ensure_builtin_table_for_test(tenant, "verification", table)
-                .await
-                .expect("the isolated table exists");
-        }
         let admin = server
             .bootstrap_service_in_tenant(tenant, "board-verify-admin", &["admin"])
             .await

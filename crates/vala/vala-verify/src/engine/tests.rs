@@ -273,19 +273,6 @@ struct Stored {
     outcome: Value,
 }
 
-/// One staged input of a queued execution, holding its record slot until it
-/// is acknowledged or lost.
-struct StagedInput {
-    /// The tenant the input was staged for.
-    tenant: DataTenantId,
-    /// The input record.
-    input: &'static str,
-    /// Admits the execution this input belongs to.
-    acknowledged: Box<dyn FnOnce(DataTenantId) + Send>,
-    /// The input's record slot.
-    _slot: OwnedSemaphorePermit,
-}
-
 /// Storage that holds every write until a test releases it.
 pub(crate) struct MemoryWrites<T> {
     /// One permit per write to answer.
@@ -299,9 +286,6 @@ pub(crate) struct MemoryWrites<T> {
     /// Every accepted write, in order.
     accepted: Mutex<Vec<T>>,
 }
-
-/// Stored state revisions, by number.
-pub(crate) type MemoryCheckpoints = MemoryWrites<(i64, Value)>;
 
 impl<T> Default for MemoryWrites<T> {
     /// Empty storage that answers nothing yet.
@@ -519,39 +503,10 @@ pub(crate) struct MemoryRecording {
     slots: Arc<Semaphore>,
     /// Every stored execution, oldest first.
     stored: Arc<Mutex<Vec<Stored>>>,
-    /// Queued inputs staged and not yet durable, oldest first.
-    staged: Arc<Mutex<Vec<StagedInput>>>,
-    /// Stored revisions of claimed executions' state.
-    pub(crate) checkpoints: Arc<MemoryCheckpoints>,
-    /// Stored results of claimed executions.
+    /// The selection every claim settled with, in order.
     pub(crate) results: Arc<MemoryWrites<TerminalSelection>>,
     /// Stored incremental histories.
     pub(crate) history: Arc<MemoryHistory>,
-}
-
-impl MemoryRecording {
-    /// Take the staged `input` out of the recording, for the test to
-    /// acknowledge or lose.
-    ///
-    /// # Panics
-    /// Panics when no such input is staged.
-    fn take(&self, input: &str) -> StagedInput {
-        let mut staged = self.staged.lock().expect("staged inputs");
-        let position = staged
-            .iter()
-            .position(|staged| staged.input == input)
-            .expect("the input is staged");
-        staged.remove(position)
-    }
-
-    /// Make the staged `input` durable and acknowledge it.
-    ///
-    /// # Panics
-    /// Panics when no such input is staged.
-    fn acknowledge(&self, input: &str) {
-        let staged = self.take(input);
-        (staged.acknowledged)(staged.tenant);
-    }
 }
 
 impl Default for MemoryRecording {
@@ -560,8 +515,6 @@ impl Default for MemoryRecording {
         Self {
             slots: Arc::new(Semaphore::new(SLOTS as usize)),
             stored: Arc::default(),
-            staged: Arc::default(),
-            checkpoints: Arc::default(),
             results: Arc::default(),
             history: Arc::default(),
         }
@@ -571,10 +524,8 @@ impl Default for MemoryRecording {
 impl VerificationRecording for MemoryRecording {
     type Call<'a> = Caller;
     type Reservation = OwnedSemaphorePermit;
-    type Input = &'static str;
     type InputReservation = OwnedSemaphorePermit;
     type CheckpointReservation = OwnedSemaphorePermit;
-    type Result = TerminalSelection;
 
     /// Take both slots, or neither.
     ///
@@ -609,28 +560,6 @@ impl VerificationRecording for MemoryRecording {
         one_slot(&self.slots, "recording")
     }
 
-    /// Hold `input` until the test acknowledges or loses it.
-    ///
-    /// # Panics
-    /// Panics when the staged inputs are poisoned.
-    fn stage_input(
-        &self,
-        slot: OwnedSemaphorePermit,
-        tenant: DataTenantId,
-        input: &'static str,
-        acknowledged: impl FnOnce(DataTenantId) + Send + 'static,
-    ) {
-        self.staged
-            .lock()
-            .expect("staged inputs")
-            .push(StagedInput {
-                tenant,
-                input,
-                acknowledged: Box::new(acknowledged),
-                _slot: slot,
-            });
-    }
-
     /// Take one slot, waiting until one is free.
     ///
     /// # Panics
@@ -641,34 +570,12 @@ impl VerificationRecording for MemoryRecording {
             .await
             .expect("the slots stay open")
     }
-
-    /// Store the encoded revision once the test releases it, holding `record`
-    /// with its charge until then.
-    ///
-    /// # Panics
-    /// Panics when the state does not encode or the storage is poisoned.
-    async fn record_checkpoint(
-        &self,
-        _slot: OwnedSemaphorePermit,
-        record: CheckpointRecord,
-    ) -> bool {
-        let value = vala_verify_history::encode(&record.state).expect("the state encodes");
-        self.checkpoints.write((record.revision, value)).await
-    }
-
-    /// Store `result` on one slot once the test releases it.
-    ///
-    /// # Panics
-    /// Panics when the storage is poisoned.
-    async fn record_result(&self, _tenant: DataTenantId, result: TerminalSelection) -> bool {
-        let _slot = self.reserve_checkpoint().await;
-        self.results.write(result).await
-    }
 }
 
 impl HistoryRecording for MemoryRecording {
     type Frames = MemoryFrames;
     type Owner = ();
+    type Lease = MemoryLease;
 
     /// The storage's ledger.
     fn ledger(&self) -> &ByteLedger {

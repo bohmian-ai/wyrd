@@ -42,7 +42,7 @@ use super::{
     Dispatcher, ExecutionScope, PublicationHost, PublicationSource, PublishCall, Publisher,
 };
 use crate::engine::tests::MemoryRecording;
-use crate::state::tests::{fresh, writer};
+use crate::progress::tests::Admitted;
 use crate::state::{PublicationAcceptance, PublicationBudget, PublicationCall, RunState};
 
 /// What one scope was asked to do.
@@ -810,7 +810,7 @@ async fn cancellation_refuses_the_running_and_every_later_call() {
 async fn concurrent_scopes_keep_their_own_workspace_and_receipts() {
     let written = Arc::new(Barrier::new(2));
     let scope = || {
-        let (run, _storage) = writer(fresh(), CancellationToken::new());
+        let (run, _lease) = Admitted::new().claim();
         Arc::new(MemoryScope {
             execution: Some(MemoryExecution {
                 run: Arc::new(run),
@@ -858,7 +858,7 @@ async fn publications_need_one_source_and_a_recorded_step() {
         let refused = PublicationSource::select(path, value).expect_err("not one source");
         assert_eq!(refused.problem().details["rule"], "publication_source");
     }
-    let (run, _storage) = writer(fresh(), CancellationToken::new());
+    let (run, _lease) = Admitted::new().claim();
     let run = Arc::new(run);
     let attempt = producer();
     for (run, producer) in [(None, Some(&attempt)), (Some(&run), None)] {

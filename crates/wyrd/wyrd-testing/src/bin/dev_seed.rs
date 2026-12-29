@@ -9,13 +9,12 @@
 //! registered Verifier, Subject, and Service Cards (including each Verifier's
 //! full [`VerifierSpec`]) plus the registered `storefront` RUM application,
 //! fetches real trace IDs from the running server when available, builds
-//! canonical rows via [`ResultPayloadBuilder`] and canonical `bifrost.rum.events`
+//! canonical rows via [`RecordedExecution`] and canonical `bifrost.rum.events`
 //! rows with per-row historical `wyrd_ingested_at` timestamps, stamps Bifrost
 //! managed columns and Iceberg field IDs, writes immutable Vortex data files
 //! into the local Iceberg warehouse, commits atomic Iceberg `fast_append`
-//! snapshots to `bifrost.verification.execution_inputs`,
-//! `bifrost.verification.execution_outputs`, `bifrost.verification.results`,
-//! and `bifrost.rum.events`, and emits `NOTIFY bifrost_cut` so the running
+//! snapshots to `bifrost.verification.execution_history`,
+//! `bifrost.verification.executions` and `bifrost.rum.events`, and emits `NOTIFY bifrost_cut` so the running
 //! server's Oracle immediately serves the new historical data.
 
 use std::collections::BTreeMap;
@@ -59,7 +58,8 @@ use uuid::Uuid;
 use vala_sql::ValaPostgres;
 use vala_sql::queries::oracle_reader_authority::{BifrostTableMaintenanceAuthority, CutTableRef};
 use wyrd_queue::variant::EncodedVariant;
-use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use wyrd_server_outbox::scribe_outbox::ScribeTable;
+use wyrd_server_verification::results::ResultRun;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope, PrincipalId, Sha256Hex};
 use wyrd_spec::card::agent::ExecutionRoute;
@@ -67,7 +67,7 @@ use wyrd_spec::card::verifier::{
     Action, Check, CodeRuntime, InputSlot, Requirement, Step, VerifierSpec,
 };
 use wyrd_spec::envelope::CardKind;
-use wyrd_spec::ids::{CardName, CardUid, ExecutionId, SlotName};
+use wyrd_spec::ids::{CardName, CardUid, ExecutionId, SlotName, VerificationResultId};
 use wyrd_spec::reference::InlineableRef;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::rum::{
@@ -92,6 +92,7 @@ use wyrd_sql::queries::auth::owner_invitations::list_tenants;
 use wyrd_sql::queries::rum::{RumApplicationRow, rum_application};
 use wyrd_sql::queries::tenant_policies::{IngressBudgetWrite, sync_tenant_ingress_budget_usage};
 use wyrd_storage::BackendConfig;
+use wyrd_testing::verification::RecordedExecution;
 
 /// Unified boxed error type for this CLI binary.
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -209,15 +210,13 @@ struct ScenarioTemplate {
     base_fail_rate: f64,
 }
 
-/// Container for all staged rows generated across the three verification tables.
+/// Container for all staged rows generated across the two verification tables.
 #[derive(Default)]
 struct SeedBatchSet {
-    /// Rows destined for `bifrost.verification.execution_inputs`.
-    inputs: Vec<StagedRow>,
-    /// Rows destined for `bifrost.verification.execution_outputs`.
-    outputs: Vec<StagedRow>,
-    /// Rows destined for `bifrost.verification.results`.
-    results: Vec<StagedRow>,
+    /// Rows destined for `bifrost.verification.execution_history`.
+    history: Vec<StagedRow>,
+    /// Rows destined for `bifrost.verification.executions`.
+    executions: Vec<StagedRow>,
     /// Count of passed executions generated.
     passed: usize,
     /// Count of failed executions generated.
@@ -225,7 +224,7 @@ struct SeedBatchSet {
     /// Count of inconclusive executions generated.
     inconclusive: usize,
     /// Most recent failed `policy-review` `(execution_id, result_id)` pair for quick inspection.
-    featured_policy_review: Option<(ExecutionId, String)>,
+    featured_policy_review: Option<(ExecutionId, VerificationResultId)>,
 }
 
 /// Default Browser RUM application name seeded by `scripts/dev/seed-history.py`.
@@ -1001,7 +1000,7 @@ async fn resolve_warehouse_root(
     let metadata_location: Option<String> = sqlx::query_scalar(
         "SELECT metadata_location \
            FROM iceberg_catalog.iceberg_tables \
-          WHERE table_namespace = $1 AND table_name = 'results' \
+          WHERE table_namespace = $1 AND table_name = 'executions' \
           LIMIT 1",
     )
     .bind(&table_namespace)
@@ -1215,8 +1214,9 @@ fn build_scenarios(cards: &[CardRecord]) -> Result<(Vec<SeedScenario>, FrameDime
 /// `policy-review` and `code-review` executions at the top of the list.
 ///
 /// # Errors
-/// Returns an error when building any canonical [`ResultPayloadBuilder`] row fails.
+/// Returns an error when an execution's inputs or outcome do not build.
 fn build_historical_executions(
+    tenant: DataTenantId,
     scenarios: &[SeedScenario],
     trace_ids: &[TraceId],
     hours: f64,
@@ -1305,7 +1305,6 @@ fn build_historical_executions(
             };
 
             let trace_id = pick_trace_id(trace_ids, bucket, slot)?;
-            let execution_id = ExecutionId::new_v7();
             let run_id = RunId::new();
             let inputs = build_inputs(scenario, &trace_id, bucket, slot, verdict)?;
             let outcome = build_outcome(
@@ -1318,10 +1317,11 @@ fn build_historical_executions(
                 slot,
             )?;
 
-            let input_builder = ResultPayloadBuilder::new(
+            let execution = RecordedExecution::new(
+                tenant,
                 ResultRun {
-                    execution_id,
                     run_id: Some(&run_id),
+                    verifier_uid: &scenario.verifier.uid,
                     verifier_version: &scenario.verifier.version,
                     card_uid: &scenario.subject.uid,
                     subject: Some(&scenario.subject_scope),
@@ -1332,42 +1332,18 @@ fn build_historical_executions(
                     trigger: None,
                     window: None,
                 },
-                &scenario.verifier.uid,
                 recorded_at,
-                ended_at,
-            );
-            let input_row = input_builder.inputs(InputRecord::Direct(&inputs))?;
-            set.inputs.push(input_row.row);
-
-            let result_builder = ResultPayloadBuilder::new(
-                ResultRun {
-                    execution_id,
-                    run_id: Some(&run_id),
-                    verifier_version: &scenario.verifier.version,
-                    card_uid: &scenario.subject.uid,
-                    subject: Some(&scenario.subject_scope),
-                    owner_card_uid: scenario.owner_service.as_ref().map(|card| &card.uid),
-                    group_id: None,
-                    deployment_environment: Some(scenario.environment),
-                    binding_id: None,
-                    trigger: None,
-                    window: None,
-                },
-                &scenario.verifier.uid,
-                started_at,
-                ended_at,
-            );
-            let payload = result_builder.build(&outcome)?;
+            )
+            .with_inputs(inputs);
+            let result_id = VerificationResultId::new_v7();
             if scenario.verifier.name == "policy-review" && verdict == VerificationVerdict::Failed {
-                set.featured_policy_review = Some((execution_id, payload.result_id().to_string()));
+                set.featured_policy_review = Some((execution.execution(), result_id));
             }
-            for row in payload.rows() {
-                match row.table {
-                    "bifrost.verification.execution_outputs" => set.outputs.push(row.row.clone()),
-                    "bifrost.verification.results" => set.results.push(row.row.clone()),
-                    other => {
-                        return Err(format!("unexpected verification result table {other}").into());
-                    }
+            for (table, row) in execution.completed(result_id, (started_at, ended_at), &outcome) {
+                match table {
+                    ScribeTable::ExecutionHistory => set.history.push(row),
+                    ScribeTable::Executions => set.executions.push(row),
+                    other => return Err(format!("unexpected execution table {other:?}").into()),
                 }
             }
         }
@@ -3029,34 +3005,31 @@ async fn run(args: SeedArgs) -> Result<(), Failure> {
     let trace_ids: Vec<TraceId> = live_traces.iter().map(|t| t.trace_id).collect();
 
     let now = Utc::now();
-    let set =
-        build_historical_executions(&ctx.scenarios, &trace_ids, args.hours, args.buckets, now)?;
+    let set = build_historical_executions(
+        ctx.tenant,
+        &ctx.scenarios,
+        &trace_ids,
+        args.hours,
+        args.buckets,
+        now,
+    )?;
     let receipt_micros = now.timestamp_micros();
 
     let appender = BifrostAppender::open(&dsns, vala_pg, &ctx).await?;
-    let inputs_written = appender
+    let history_written = appender
         .append_table(
             BifrostNamespace::Verification,
-            "execution_inputs",
-            &set.inputs,
+            "execution_history",
+            &set.history,
             IngestedAt::Uniform(receipt_micros),
             false,
         )
         .await?;
-    let outputs_written = appender
+    let executions_written = appender
         .append_table(
             BifrostNamespace::Verification,
-            "execution_outputs",
-            &set.outputs,
-            IngestedAt::Uniform(receipt_micros),
-            false,
-        )
-        .await?;
-    let results_written = appender
-        .append_table(
-            BifrostNamespace::Verification,
-            "results",
-            &set.results,
+            "executions",
+            &set.executions,
             IngestedAt::Uniform(receipt_micros),
             false,
         )
@@ -3090,19 +3063,17 @@ async fn run(args: SeedArgs) -> Result<(), Failure> {
     println!(
         "Seeded {} buckets over {}h for tenant '{}' ({} scenarios, warehouse {}): \
          {} executions ({} passed, {} failed, {} inconclusive; \
-         execution_inputs={}, execution_outputs={}, results={}).",
+         execution_history={}).",
         args.buckets,
         args.hours,
         args.tenant,
         ctx.scenarios.len(),
         ctx.warehouse_root.display(),
-        results_written,
+        executions_written,
         set.passed,
         set.failed,
         set.inconclusive,
-        inputs_written,
-        outputs_written,
-        results_written,
+        history_written,
     );
     if let Some((app_name, rum_events, rum_sessions, rum_errors)) = rum_summary {
         println!(

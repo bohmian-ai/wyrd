@@ -89,7 +89,7 @@ export type DeliveriesFixture = {
 };
 
 /**
- * A server whose queue selects progress, for the Verify journeys. One Service
+ * A server of its own for the Verify journeys. One Service
  * runs and has run executions a reader of it alone may query, beside those of a
  * sibling that reader may not. Every list is newest first.
  */
@@ -135,14 +135,10 @@ export type BoardFixture = {
   readonly ingress?: Readonly<Record<string, number>>;
   /** Seeded only when a review journey is selected. */
   readonly reviews?: ReviewsFixture;
-  /** The same reviews on a server whose queue selects progress; seeded only when a journey reading them is selected. */
-  readonly selectedReviews?: ReviewsFixture;
   /** Seeded only when a delivery journey is selected. */
   readonly deliveries?: DeliveriesFixture;
   /** Seeded only when a journey reading it is selected. */
   readonly verify?: VerifyFixture;
-  /** Whether `server` publishes each execution's lifecycle. */
-  readonly publishesLifecycles?: boolean;
 };
 
 export function loadFixture(): BoardFixture {
@@ -169,14 +165,11 @@ function pointedAt(
   return { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] };
 }
 
-/** The reviewed pull request under `from`, and this fixture pointed at the server that holds it. */
-export function reviewsFixture(from: 'reviews' | 'selectedReviews' = 'reviews'): {
-  readonly fixture: BoardFixture;
-  readonly reviews: ReviewsFixture;
-} {
+/** The reviewed pull request, and this fixture pointed at the server that holds it. */
+export function reviewsFixture(): { readonly fixture: BoardFixture; readonly reviews: ReviewsFixture } {
   const board = loadFixture();
-  const reviews = board[from];
-  if (!reviews) throw new Error(`WYRD_UI_BOARD.${from} was not seeded by the launcher`);
+  const { reviews } = board;
+  if (!reviews) throw new Error('WYRD_UI_BOARD.reviews was not seeded by the launcher');
   return { reviews, fixture: pointedAt(board, reviews) };
 }
 
@@ -193,7 +186,7 @@ export function verifyFixture(): { readonly fixture: BoardFixture; readonly veri
   const board = loadFixture();
   const { verify } = board;
   if (!verify) throw new Error('WYRD_UI_BOARD.verify was not seeded by the launcher');
-  return { verify, fixture: { ...pointedAt(board, verify), publishesLifecycles: true } };
+  return { verify, fixture: pointedAt(board, verify) };
 }
 
 /** A name no other journey on the shared server uses. */
@@ -399,14 +392,11 @@ export class TenantApi {
     return outcome?.state === 'populated' ? (outcome.result?.rows ?? []) : [];
   }
 
-  /** The newest 50 executions of `subject`, as Bifrost recorded them. */
+  /** The newest 50 executions of `subject`, as Bifrost published them. */
   async newestExecutions(subjectUid: string): Promise<string[]> {
-    const [table, admitted] = this.fixture.publishesLifecycles
-      ? ['executions', 'admission_at']
-      : ['execution_inputs', 'recorded_at'];
     const rows = await this.rows(
-      `SELECT execution_id FROM bifrost.verification.${table} WHERE subject_card_uid = '${subjectUid}' ` +
-        `ORDER BY ${admitted} DESC, execution_id DESC LIMIT 50`,
+      `SELECT execution_id FROM bifrost.verification.executions WHERE subject_card_uid = '${subjectUid}' ` +
+        'ORDER BY admission_at DESC, execution_id DESC LIMIT 50',
     );
     return rows.map(([id]) => String(id));
   }

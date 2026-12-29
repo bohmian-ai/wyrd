@@ -1,4 +1,4 @@
-//! The delivery outcomes of a queue that selects progress, kept in
+//! GitHub delivery outcomes, kept in
 //! `bifrost.verification.execution_history` beside the revisions they
 //! present and never part of a selected history.
 
@@ -86,22 +86,21 @@ impl OutcomeKey {
         }
     }
 
-    /// The outcome the queue row `queued` of `execution` of `tenant` needs;
-    /// `None` on a queue that selects no progress.
+    /// The outcome the queue row `queued` of `execution` of `tenant` needs.
     pub(crate) fn queued(
         tenant: DataTenantId,
         execution: ExecutionId,
         queued: &ExecutionStatus,
-    ) -> Option<Self> {
+    ) -> Self {
         let key = HistoryKey {
             tenant,
             execution,
-            admission_at: queued.admission_at?,
+            admission_at: queued.admission_at,
         };
         let selected = queued
             .progress
             .map(|progress| history::pointer(progress.selected));
-        Some(Self::new(key, selected, queued.state.status))
+        Self::new(key, selected, queued.state.status)
     }
 
     /// The one frame holding `bytes` under this identity.

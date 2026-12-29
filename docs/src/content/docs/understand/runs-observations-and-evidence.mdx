@@ -54,7 +54,7 @@ Observations go to Bifrost, the Wyrd data plane:
 | --- | --- |
 | `bifrost.write(row)` | The active `bifrost.datasets.<name>` table |
 | `bifrost.write_to(table, row)` | The named `bifrost.datasets.<name>` table |
-| `observe.verify` and `observe.submit` | `bifrost.verification.execution_inputs` and `bifrost.verification.results` |
+| `observe.verify` and `observe.submit` | `bifrost.verification.executions` and `bifrost.verification.execution_history` |
 | Drift samples, with `observe.submit` | `bifrost.drift.observations` |
 | OpenTelemetry spans, metrics, and logs | `bifrost.traces.spans`, `bifrost.metrics.points`, and `bifrost.logs.records` |
 
@@ -75,7 +75,7 @@ Observations and verdicts share `run_id`, so one SQL query joins what a run saw 
 ```sql
 SELECT t.question, t.answer, r.verdict, r.verifier_version
 FROM bifrost.datasets.tickets AS t
-JOIN bifrost.verification.results AS r ON r.run_id = t.run_id
+JOIN bifrost.verification.executions AS r ON r.run_id = t.run_id AND r.result_id IS NOT NULL
 ```
 
 ## Next

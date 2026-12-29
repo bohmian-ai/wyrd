@@ -63,8 +63,11 @@ beside each entry during delivery and link shared runs once.
      `invalid_variant_fails_the_build` and
      `values_at_the_size_limit_are_never_rebuilt_larger` pass. A binding also names
      its encoding (`Native` or `JsonText`), which is how scalar gateway input stays
-     unparsed. Backing is inspected by decoding every retained frame with plain Zstd
-     and counting the text. The only exports are the ten `History*` types. The only
+     unparsed. Every input buffer carries an owner that is gone before replay. Copies
+     are counted across all frames decoded with plain Zstd, and an independent sum of
+     the retained allocations matches the charge. Thirteen raw values, including
+     out-of-domain numbers and overlapping fields, are accepted or refused exactly as
+     the ingest validator does. The only exports are the ten `History*` types. The only
      manifest change is workspace `zstd`. No production caller exists.
 2. **Tool evidence and identity · REQ-002–004.** Reuse the request loop
    with parallel calls, a changed envelope, retry and nested large result.
@@ -76,11 +79,13 @@ beside each entry during delivery and link shared runs once.
    correct round trip alone could hide forbidden sharing.
 
    - **Evidence.** `tool_result_is_shared_across_envelopes_and_kept_out_of_other_frames`,
-     `identical_bytes_stay_apart_across_boundaries` and
-     `sharing_compares_resolved_values_not_hashes` pass, the last two also with every
-     hash forced equal. One builder serves one tenant, table, output and access
-     boundary, so segments of different scopes have no common storage. No test
-     compares two scopes.
+     `identical_bytes_stay_apart_across_boundaries`,
+     `classes_and_encodings_stay_apart` and
+     `sharing_compares_resolved_values_not_hashes` pass, the last three also with every
+     hash forced equal. Small texts of two classes never share a frame, and the same
+     bytes in a native and a JSON array are stored for each. One builder serves one
+     tenant, table, output and access boundary, so segments of different scopes have
+     no common storage. No test compares two scopes.
 3. **Selected reads · REQ-004, REQ-005.** Use the six-row branch and
    controls in the spec. Verify four distinct parts, six endpoints, 13
    uses and five rows with B. Preserve repeated positions and changed
@@ -92,7 +97,10 @@ beside each entry during delivery and link shared runs once.
 
    - **Evidence.** `replay_decodes_only_the_selected_branches`,
      `damaged_branches_fail_without_partial_rows` and `repeats_and_separators_survive`
-     pass. Expected frames come from the fixture text, not the decoder trace.
+     pass. Expected frames come from the fixture text, not the decoder trace. Reading A
+     decodes the frame it shares with B but follows only A's element and part. A span
+     starting past its own frame, or running on from a frame closed early, is refused
+     even when the next frame could supply the bytes.
 4. **Bounded operation · REQ-006.** Use the existing [reservation test
    pattern](../../../../crates/vala/bifrost-storage/src/resources/memory_tests.rs#L296)
    to observe charges across exact fit, rollover, oversize, competing
@@ -108,9 +116,14 @@ beside each entry during delivery and link shared runs once.
      `the_first_declared_binding_wins_a_tight_grant`, `charges_follow_the_last_owner`,
      `cancellation_interrupts_long_work` and `codec_contexts_stay_within_their_charges`
      pass. The grant sweep reaches all-ordinary, rollover, refused-close and
-     single-region outcomes. The two mid-operation cancellation checks call the JSON
-     scanner and region replay directly with a cancelled token, because the public
-     operations refuse it on entry.
+     single-region outcomes. Replay keeps its whole grant until scratch is gone and the
+     arrays exist, checked by a pool that looks for live scratch whenever bytes come
+     back. The same pool cancels at that last step, and both operations then return
+     `Cancelled`. Four mid-operation checks call the JSON scanner, region replay, row
+     admission and residual writer directly with a cancelled token, because the public
+     operations refuse it on entry. One step stays uninterruptible: Arrow checks the
+     offsets of each output array in a single pass over the selected rows. Its
+     unchecked constructor is `unsafe`, which the workspace denies.
 5. **Flat costs and fallback · REQ-007, REQ-008.** Freeze the 16-row
    growing input once. Compare the real flat path with the specified
    equal-granularity ordinary frames. Independently sum compressed lengths
@@ -124,10 +137,13 @@ beside each entry during delivery and link shared runs once.
 
    - **Evidence.** `sixteen_growing_calls_cost_less_shared` and
      `sharing_without_a_saving_is_declined` pass. On the 16-row fixture flat references
-     retain 51,174 bytes against 295,756 for the 64 KiB ordinary control, with
-     1,552,828 bytes of peak scratch. Reading each row alone decodes 1,014,891 bytes
+     retain 51,278 bytes against 295,756 for the 64 KiB ordinary control, with
+     1,552,844 bytes of peak scratch. Reading each row alone decodes 1,014,891 bytes
      and visits 272 references. One batch of all rows decodes 67,296 bytes and visits
-     272. The test sums retained bytes and the control itself.
+     272. The test sums retained bytes and the control itself, and the control's
+     frames decode to the original rows. Retained bytes include the
+     scope, which the savings decision now counts once per segment. Varying the access
+     boundary by one byte shows a tie staying ordinary and one saved byte sharing.
 
 ## Verification scope for both tasks
 
@@ -147,14 +163,18 @@ packet.
 
 ### Handoff run
 
-Tested revision `89d578513429` on macOS arm64. All commands passed.
+Tested revision `67bdbbc0b97b` on macOS arm64. All commands passed.
 
-- `mise run dev:test -- bifrost-storage 'test(/^vortex::variant::/)'`: 34 passed,
-  18 of them new
+- `mise run dev:test -- bifrost-storage 'test(/^vortex::variant::/)'`: 35 passed,
+  19 of them new
 - `mise exec -- cargo clippy --locked -p bifrost-storage --lib --tests -- -D warnings`
 - `mise run fmt:check`, `mise run check:deps`, `mise run check:tenant-isolation`,
-  `mise run lint:bifrost:file-lines` and `git diff --cached --check`
+  `mise run lint:bifrost:file-lines` and `git diff --check`
 
-Eight temporary faults were tried against the tests. Two survived at first, a
-missing binding comparison and a skipped undo on rollover. The assertions were
-tightened and both are now caught. The Bifrost gate and CI have not run.
+Temporary faults were tried against the tests in two rounds. Eight on the first
+candidate exposed two weak assertions, a missing binding comparison and a skipped
+undo on rollover, which were tightened. The second round removed the numeric and
+overlap checks, span checks, class frame breaks, encoding separation, scope cost,
+strict saving, late cancellation checks, two loop checks and the late release.
+Each fault failed the test meant to catch it. Metering of the class lookup and of
+vector growth has no test of its own. The Bifrost gate and CI have not run.

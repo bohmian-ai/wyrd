@@ -23,7 +23,10 @@ use wyrd_spec::vala::api::VARIANT_MAX_ENCODED_BYTES;
 use wyrd_types::variant::variant_storage_fields;
 
 use super::budget::{Budget, Meter, Stop};
-use super::frames::{COMPRESSOR_BYTES, DECOMPRESSOR_BYTES, FrameDecoder, FrameEncoder, Live};
+use super::frames::{
+    COMPRESSOR_BYTES, DECOMPRESSOR_BYTES, DecodedFrames, FRAME_BYTES, FrameDecoder, FrameEncoder,
+    Live,
+};
 use super::json::JsonArray;
 use super::native::{Canonical, Cell, Cuts, Growing, Hole, Source};
 use super::ordinary::Column;
@@ -1308,9 +1311,9 @@ fn charges_follow_the_last_owner() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Cancellation is seen inside one long string, between the frames of one replay, while
-/// skipping declarations that match nothing and after the last step of either operation, not
-/// only at the start of one.
+/// Cancellation is seen inside one long string, escaped or not, between the two passes over
+/// one frame, between the frames of one replay, while skipping declarations that match nothing
+/// and after the last step of either operation, not only at the start of one.
 ///
 /// # Panics
 ///
@@ -1319,12 +1322,32 @@ fn charges_follow_the_last_owner() {
 fn cancellation_interrupts_long_work() {
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    let text = format!("[\"{}\"]", varied(40, 200_000));
-    let mut scan = JsonArray::new(text.as_bytes());
-    assert!(matches!(
-        scan.next(&mut Meter::new(&cancelled)),
-        Err(HistoryError::Cancelled)
-    ));
+    // The escapes are the fewest that take more bytes than one interval.
+    for content in [varied(40, 200_000), "\\u0061".repeat(10_923)] {
+        let text = format!("[\"{content}\"]");
+        let mut scan = JsonArray::new(text.as_bytes());
+        assert!(matches!(
+            scan.next(&mut Meter::new(&cancelled)),
+            Err(HistoryError::Cancelled)
+        ));
+    }
+
+    // One full frame is cleared and then decompressed, which is two intervals of work.
+    let live = CancellationToken::new();
+    let mut meter = Meter::new(&live);
+    let mut budget = Budget::new(AMPLE);
+    let mut encoder = FrameEncoder::new().expect("Zstd starts");
+    let mut writer = encoder.frames(&mut budget);
+    writer
+        .put(&vec![7; FRAME_BYTES], &mut meter)
+        .expect("the budget is ample");
+    let full = writer.finish(&mut meter).expect("the frame is closed");
+    let mut decoder = FrameDecoder::new().expect("Zstd starts");
+    let mut decoded = DecodedFrames::new(&full, &mut budget, &mut meter).expect("it fits");
+    let wanted = decoded.want_range(0..1, &mut meter);
+    wanted.expect("the frame exists");
+    let stopped = decoded.load(&mut decoder, &mut budget, &mut Meter::new(&cancelled));
+    assert!(matches!(stopped, Err(Stop::Fail(HistoryError::Cancelled))));
 
     let branches = Branches::new();
     let mut replayer = Replayer {

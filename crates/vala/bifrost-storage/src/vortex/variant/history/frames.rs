@@ -309,6 +309,8 @@ impl FrameDecoder {
         meter.bytes(raw_len)?;
         let start = out.len();
         out.resize(start + raw_len, 0);
+        // Decompressing passes over the same bytes again.
+        meter.bytes(raw_len)?;
         #[cfg(test)]
         self.calls.push(frame.bytes.as_ptr());
         let written = self

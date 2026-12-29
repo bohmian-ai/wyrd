@@ -378,6 +378,7 @@ impl<'a> Source<'a> {
             starts[at / WORD_BITS] |= bit;
         }
         for index in 0..container.count {
+            meter.entries(1)?;
             let child = self.child(parent, container, index)?;
             let after = child.at + 1;
             let words = after / WORD_BITS..child.end.div_ceil(WORD_BITS);

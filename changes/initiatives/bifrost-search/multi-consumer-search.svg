@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1000" viewBox="0 0 1080 1000" role="img" aria-labelledby="title desc">
+<title id="title">Bifrost as a shared search layer</title>
+<desc id="desc">Applications, analysts, agents and Wyrd features share a server-owned search layer through SQL or typed discovery. They choose the scope and use the results. Oracle authorizes and plans, the native engine matches and ranks, and storage supplies eligible fields from live or durable records. The return path goes back to the requesting caller.</desc>
+<defs>
+<style>
+text{font-family:Arial,sans-serif;fill:#131014;font-size:18px}
+.title{font-size:32px;font-weight:700;letter-spacing:-.8px}
+.h{font-size:21px;font-weight:700}
+.k{font:700 15px Menlo,monospace;fill:#642d66;letter-spacing:.5px}
+.small{font-size:16px}
+.white{fill:#fffcf8}
+.box{fill:white;stroke:#131014;stroke-width:1.7}
+.wire,.join{stroke:#131014;stroke-width:2;fill:none}
+.wire{marker-end:url(#arrow)}
+.return{stroke:#642d66;stroke-width:2.5;fill:none;marker-end:url(#back)}
+</style>
+<marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5 0 7Z" fill="#131014"/></marker>
+<marker id="back" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5 0 7Z" fill="#642d66"/></marker>
+</defs>
+<rect width="1080" height="1000" fill="#fffcf8"/>
+<text x="26" y="43" class="title">Bifrost as a shared search layer</text>
+<text x="1050" y="40" class="k" text-anchor="end">WYRD  /  PROPOSED</text>
+<text x="26" y="85" class="k">CALLERS  /  CHOOSE THE QUESTION AND USE THE ANSWER</text>
+<g class="box">
+<rect x="26" y="103" width="230" height="106"/><rect x="271" y="103" width="230" height="106"/>
+<rect x="516" y="103" width="230" height="106"/><rect x="761" y="103" width="230" height="106"/>
+</g>
+<g text-anchor="middle">
+<text x="141" y="134" class="h">Applications</text><text x="141" y="163">SDKs or HTTP</text><text x="141" y="189" class="small">Find matching records</text>
+<text x="386" y="134" class="h">Analysts</text><text x="386" y="163">Workbench or CLI</text><text x="386" y="189" class="small">Count and group failures</text>
+<text x="631" y="134" class="h">Agents</text><text x="631" y="163">MCP read operations</text><text x="631" y="189" class="small">Locate evidence</text>
+<text x="876" y="134" class="h">Wyrd features</text><text x="876" y="163">Scoped server reads</text><text x="876" y="189" class="small">Apply domain-specific rules</text>
+</g>
+<path d="M141 209V232H876V209M386 209V232M631 209V232" class="join"/>
+<path d="M263 232V255" class="wire"/><path d="M754 232V255" class="wire"/>
+<rect x="26" y="258" width="474" height="85" class="box"/><rect x="517" y="258" width="474" height="85" class="box"/>
+<text x="45" y="291" class="h">Parameterized SQL</text>
+<text x="45" y="320">Predicates, joins, groups and explicit ordering</text>
+<text x="536" y="291" class="h">Typed discovery · Bifrost.search</text>
+<text x="536" y="320">Text, selected sources, fields, filters and limit</text>
+<path d="M263 343V375" class="wire"/><path d="M754 343V375" class="wire"/>
+<rect x="26" y="378" width="965" height="352" fill="#f1e6ef" stroke="#131014" stroke-width="2"/>
+<rect x="26" y="378" width="965" height="57" fill="#311832"/>
+<text x="46" y="414" class="h white">Bifrost · one server-owned search engine</text>
+<text x="970" y="413" class="small white" text-anchor="end">One plan per request · one deadline</text>
+<text x="47" y="473" class="h">Oracle</text>
+<text x="257" y="469">Authorize every source and field. Bind the query to one consistent view.</text>
+<text x="257" y="494">Apply row visibility and deletes before computing statistics or results.</text>
+<path d="M46 516H971M46 610H971" stroke="#b899b6"/>
+<text x="47" y="552" class="h">Native matching</text>
+<text x="257" y="550">Use one Unicode analyzer, positional matcher and exact scan path.</text>
+<text x="257" y="577">Return eligible row or part matches. Compute global BM25 only if needed.</text>
+<text x="47" y="648" class="h">Result selection</text>
+<text x="257" y="647">SQL preserves its projections and aggregates. Discovery combines hits</text>
+<text x="257" y="674">by record and shares the limit across sources. Gather original evidence.</text>
+<text x="47" y="708" class="k">OUTPUT</text>
+<text x="257" y="708" class="b">Rows, aggregates or grouped hits with authorized locations and excerpts</text>
+<path d="M991 701H1034V232" class="return" style="marker-end:none"/>
+<path d="M1034 232H876" class="return"/>
+<rect x="1014" y="308" width="40" height="292" fill="#fffcf8"/>
+<text class="k" transform="translate(1040 454) rotate(-90)" text-anchor="middle">RETURN TO REQUESTING CALLER</text>
+<path d="M260 775V733" class="wire"/><path d="M751 775V733" class="wire"/>
+<rect x="26" y="778" width="474" height="85" class="box"/><rect x="517" y="778" width="474" height="85" class="box"/>
+<text x="45" y="810" class="h">Live and uncovered records</text>
+<text x="45" y="839">Evaluate original values exactly.</text>
+<text x="536" y="810" class="h">Indexed Vortex records</text>
+<text x="536" y="839">Read postings, keys and history references.</text>
+<path d="M263 901V866" class="wire"/><path d="M754 901V866" class="wire"/>
+<rect x="26" y="904" width="965" height="74" fill="#e5f3ae" stroke="#131014" stroke-width="1.7"/>
+<text x="45" y="932" class="k">SEARCHABLE DATA  /  EACH REQUEST SELECTS ITS SCOPE</text>
+<text x="45" y="960">Log bodies   ·   Custom text fields   ·   Captured Agent parts   ·   Artifact passages (future)</text>
+</svg>

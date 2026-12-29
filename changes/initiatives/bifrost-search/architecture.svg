@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1680 1860" width="1680" height="1860" role="img" aria-labelledby="title desc">
+  <title id="title">Bifrost multi-consumer search engine and Agent telemetry storage</title>
+  <desc id="desc">The left path shows Scribe, bulk and Forge writing ordered rows into Vortex, including protected gateway request histories. Declared Variant arrays can share elements independently of search. Four calls illustrate the prefix candidate. On the right Oracle binds an authorized view of live, hot and published rows. Lexical search and exact trace reads can run independently. The bottom shows log SQL, custom fields, Agent evidence and a future Artifact consumer.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#131014"/></marker>
+    <style>
+      text {font-family:Archivo,Arial,sans-serif;fill:#131014}
+      .title {font-size:43px;font-weight:700;letter-spacing:-1px}
+      .h {font-size:26px;font-weight:700}
+      .sub {font-size:22px;font-weight:700}
+      .p {font-size:20px}
+      .small {font-size:18px}
+      .tag,.num {font:700 16px 'JetBrains Mono',Menlo,monospace;letter-spacing:.7px;fill:#642d66}
+      .num {font-size:20px;letter-spacing:0}
+      .ink {fill:#fffcf8}
+      .muted {fill:#6b6169}
+      .wire {fill:none;stroke:#131014;stroke-width:2.4;marker-end:url(#arrow)}
+      .rule {fill:none;stroke:#131014;stroke-width:1.7}
+      .thin {fill:none;stroke:#c8bfc4;stroke-width:1.3}
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1680" height="1860" fill="#fffcf8" stroke="none" stroke-width="2"/>
+  <text x="38" y="41" class="tag" text-anchor="start">WYRD   /   BIFROST</text>
+  <text x="1642" y="41" class="tag" text-anchor="end">PROPOSED DESIGN   ·   DATA AND REQUEST FLOW</text>
+  <text x="38" y="97" class="title" text-anchor="start">One search engine, from captured data to original evidence</text>
+  <path d="M38 124H1642" class="rule"/>
+  <!-- Write-side sources and read-side callers. Horizontal arrows carry live or stored data. -->
+  <text x="38" y="161" class="tag" text-anchor="start">01   WRITE  /  BUILD AFTER FINAL ROW ORDER</text>
+  <text x="914" y="161" class="tag" text-anchor="start">02   READ  /  BIND ONE AUTHORIZED VIEW</text>
+  <rect x="38" y="181" width="730" height="147" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="60" y="218" class="h" text-anchor="start">OTLP and gateway outbox → Scribe</text>
+  <text x="60" y="252" class="p" text-anchor="start">Scribe appends logs, spans and captured gateway calls to the WAL.</text>
+  <text x="60" y="280" class="p" text-anchor="start">Sharing runs after acknowledgment, outside gateway calls.</text>
+  <text x="60" y="309" class="small muted" text-anchor="start">Bulk ingestion supplies sorted parts. Forge supplies surviving rows.</text>
+  <rect x="914" y="181" width="728" height="147" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="936" y="218" class="h" text-anchor="start">Rust · Python · TypeScript · HTTP · CLI · MCP</text>
+  <text x="936" y="252" class="p" text-anchor="start">Bifrost SQL and typed search enter through the Wyrd server.</text>
+  <text x="936" y="280" class="p" text-anchor="start">UI trace views and hosted verification use the same read owners.</text>
+  <text x="936" y="309" class="small muted" text-anchor="start">The server dispatches one request. Clients never merge search results.</text>
+  <path d="M403 328V365" class="wire"/>
+  <path d="M1278 328V365" class="wire"/>
+  <rect x="38" y="368" width="730" height="146" fill="#f7f1ed" stroke="#131014" stroke-width="2"/>
+  <text x="60" y="405" class="h" text-anchor="start">Bifrost storage · shared Vortex writer</text>
+  <text x="60" y="439" class="p" text-anchor="start">Resolve each field by retained schema ID, type, path and policy.</text>
+  <text x="60" y="467" class="p" text-anchor="start">Keep hourly service/time order for spans. Reserve required bytes.</text>
+  <text x="60" y="496" class="small" text-anchor="start">One Unicode analyzer for query terms, indexed text and exact scans.</text>
+  <rect x="914" y="368" width="728" height="146" fill="#311832" stroke="#131014" stroke-width="2"/>
+  <text x="936" y="405" class="h ink" text-anchor="start">Oracle · plan, authorize and admit</text>
+  <text x="936" y="439" class="p ink" text-anchor="start">Validate tenant, sources and fields. Pin live batches, hot objects</text>
+  <text x="936" y="467" class="p ink" text-anchor="start">and Iceberg snapshots with deletes. Enforce managed row visibility.</text>
+  <text x="936" y="496" class="small ink" text-anchor="start">One deadline. Charge local work and exchanges to Oracle’s grants.</text>
+  <path d="M768 245H840V443H911" class="wire" stroke-dasharray="7 5"/>
+  <rect x="778" y="331" width="124" height="48" fill="#fffcf8" stroke="none" stroke-width="2"/>
+  <text x="840" y="349" class="tag" text-anchor="middle">live rows</text>
+  <text x="840" y="373" class="small" text-anchor="middle">exact scan</text>
+  <path d="M403 514V550" class="wire"/>
+  <path d="M38 440H16V1044H36" class="wire"/>
+  <path d="M1278 514V550" class="wire"/>
+  <!-- Lossless physical representation. The same AB node ends one history and starts two branches. -->
+  <rect x="38" y="553" width="730" height="414" fill="#f1e6ef" stroke="#131014" stroke-width="2"/>
+  <text x="60" y="585" class="tag" text-anchor="start">DECLARED VARIANT ARRAYS   /   ONE FIELD · TENANT · FILE REGION</text>
+  <text x="60" y="624" class="h" text-anchor="start">Share repeated elements when it saves space</text>
+  <text x="60" y="658" class="p" text-anchor="start">Keep security classes separate. Preserve exact values and order.</text>
+  <text x="60" y="686" class="p" text-anchor="start">Compare flat references with the prefix example below.</text>
+  <rect x="60" y="707" width="686" height="166" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="80" y="735" class="tag" text-anchor="start">RECORDED INPUTS</text>
+  <text x="80" y="765" class="num" text-anchor="start">1    A</text>
+  <text x="80" y="792" class="num" text-anchor="start">2    A B</text>
+  <text x="80" y="819" class="num" text-anchor="start">3    A B C</text>
+  <text x="80" y="846" class="num" text-anchor="start">4    A B D</text>
+  <path d="M262 719V861" class="thin"/>
+  <text x="283" y="735" class="tag" text-anchor="start">PREFIX NODES AND CALL ENDPOINTS</text>
+  <path d="M300 798H341" class="wire"/>
+  <path d="M389 798H451" class="wire"/>
+  <path d="M499 798H544V772H583" class="wire"/>
+  <path d="M544 798V832H583" class="wire"/>
+  <rect x="343" y="778" width="46" height="40" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="366" y="805" class="num" text-anchor="middle">A</text>
+  <rect x="453" y="778" width="46" height="40" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="476" y="805" class="num" text-anchor="middle">B</text>
+  <rect x="585" y="752" width="46" height="40" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="608" y="779" class="num" text-anchor="middle">C</text>
+  <rect x="585" y="812" width="46" height="40" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="608" y="839" class="num" text-anchor="middle">D</text>
+  <text x="366" y="847" class="small" text-anchor="middle">call 1</text>
+  <text x="476" y="847" class="small" text-anchor="middle">call 2</text>
+  <text x="644" y="779" class="small" text-anchor="start">call 3</text>
+  <text x="644" y="839" class="small" text-anchor="start">call 4</text>
+  <text x="60" y="907" class="small" text-anchor="start">9 occurrences → 4 distinct one-part messages. All 4 calls stay intact.</text>
+  <text x="60" y="940" class="sub" text-anchor="start">Index distinct eligible text once per analyzer in this region.</text>
+  <rect x="914" y="553" width="728" height="414" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="936" y="585" class="tag" text-anchor="start">NATIVE EXECUTION   /   DATAFUSION AND FUSED SCANS</text>
+  <text x="936" y="624" class="h" text-anchor="start">Choose the least work that preserves the answer</text>
+  <text x="936" y="658" class="p" text-anchor="start">Plan disjoint ranges. Check peer authority before reads. Intersect</text>
+  <text x="936" y="686" class="p" text-anchor="start">row selections with visibility before counting, scoring or gathering.</text>
+  <rect x="936" y="707" width="328" height="232" fill="#f7f1ed" stroke="#131014" stroke-width="2"/>
+  <rect x="1286" y="707" width="334" height="232" fill="#f1e6ef" stroke="#131014" stroke-width="2"/>
+  <text x="954" y="737" class="tag" text-anchor="start">LEXICAL SELECTION</text>
+  <text x="954" y="773" class="small" text-anchor="start">Seek terms and intersect IDs.</text>
+  <text x="954" y="801" class="small" text-anchor="start">Read positions for phrases.</text>
+  <text x="954" y="829" class="small" text-anchor="start">Expand patterns exactly.</text>
+  <text x="954" y="857" class="small" text-anchor="start">Scan live or uncovered text.</text>
+  <text x="954" y="885" class="small" text-anchor="start">Map part hits to visible spans</text>
+  <text x="954" y="913" class="small" text-anchor="start">by role, kind and occurrence.</text>
+  <text x="1304" y="737" class="tag" text-anchor="start">TRACE AND COLUMN READS</text>
+  <text x="1304" y="773" class="small" text-anchor="start">Probe full keys or scan exactly.</text>
+  <text x="1304" y="801" class="small" text-anchor="start">Read dimensions for aggregates.</text>
+  <text x="1304" y="829" class="small" text-anchor="start">Skip prompts for waterfalls.</text>
+  <text x="1304" y="857" class="small" text-anchor="start">For detail, batch selected node</text>
+  <text x="1304" y="885" class="small" text-anchor="start">and part reads, then rebuild</text>
+  <text x="1304" y="913" class="small" text-anchor="start">only the requested histories.</text>
+  <path d="M403 967V1002" class="wire"/>
+  <path d="M1100 967V1002" class="wire"/>
+  <path d="M1453 967V1002" class="wire"/>
+  <!-- Both scan paths read selected children of the same immutable object. -->
+  <rect x="38" y="1005" width="730" height="361" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="60" y="1046" class="h" text-anchor="start">Vortex · one immutable object per output</text>
+  <text x="60" y="1079" class="small" text-anchor="start">Histories, exact keys and text indexes are optional, selected per field.</text>
+  <rect x="60" y="1101" width="686" height="46" fill="#f7f1ed" stroke="none" stroke-width="2"/>
+  <text x="73" y="1131" class="sub" text-anchor="start">Columns</text>
+  <text x="220" y="1130" class="small" text-anchor="start">Typed dimensions, ordinary values and Variant residuals</text>
+  <rect x="60" y="1147" width="686" height="46" fill="#f1e6ef" stroke="none" stroke-width="2"/>
+  <text x="73" y="1177" class="sub" text-anchor="start">Histories</text>
+  <text x="220" y="1176" class="small" text-anchor="start">Elements, ordered references and row endpoints</text>
+  <rect x="60" y="1193" width="686" height="46" fill="#f7f1ed" stroke="none" stroke-width="2"/>
+  <text x="73" y="1223" class="sub" text-anchor="start">Exact keys</text>
+  <text x="220" y="1222" class="small" text-anchor="start">Trace, incoming link and conversation → owning rows</text>
+  <rect x="60" y="1239" width="686" height="46" fill="#f1e6ef" stroke="none" stroke-width="2"/>
+  <text x="73" y="1269" class="sub" text-anchor="start">Text index</text>
+  <text x="220" y="1268" class="small" text-anchor="start">Dictionary, compressed IDs, frequencies, lengths, positions</text>
+  <text x="60" y="1319" class="small" text-anchor="start">Under memory pressure, retain canonical histories or omit an entire</text>
+  <text x="60" y="1346" class="small" text-anchor="start">field index. Corruption and required write failures stop the operation.</text>
+  <rect x="914" y="1005" width="728" height="361" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="936" y="1046" class="h" text-anchor="start">Oracle · execute only the requested operations</text>
+  <text x="936" y="1091" class="sub" text-anchor="start">Counts, groups and joins</text>
+  <text x="936" y="1121" class="small" text-anchor="start">Combine partial aggregates, merge ordered runs and join trace IDs.</text>
+  <text x="936" y="1174" class="sub" text-anchor="start">Relevance on demand</text>
+  <text x="936" y="1204" class="small" text-anchor="start">Compute global BM25 over visible rows or distinct decoded texts per</text>
+  <text x="936" y="1230" class="small" text-anchor="start">field. Verify byte equality across workers. Prune only with safe bounds.</text>
+  <text x="936" y="1282" class="sub" text-anchor="start">Evidence and terminal delivery</text>
+  <text x="936" y="1312" class="small" text-anchor="start">Reduce occurrences to spans before limits. Interleave fields and</text>
+  <text x="936" y="1338" class="small" text-anchor="start">sources for discovery. Gather winners on the same view. Fail on loss.</text>
+  <rect x="38" y="1404" width="730" height="90" fill="#311832" stroke="#131014" stroke-width="2"/>
+  <text x="60" y="1441" class="h ink" text-anchor="start">Committed hot objects and Iceberg publication</text>
+  <text x="60" y="1474" class="p ink" text-anchor="start">Forge rebuilds references on rewrite. Old files stay readable.</text>
+  <path d="M403 1366V1401" class="wire"/>
+  <path d="M768 1449H840V705H911" class="wire"/>
+  <rect x="776" y="1036" width="129" height="108" fill="#fffcf8" stroke="none" stroke-width="2"/>
+  <text x="840" y="1059" class="tag" text-anchor="middle">selected</text>
+  <text x="840" y="1084" class="tag" text-anchor="middle">ranges</text>
+  <text x="840" y="1113" class="small" text-anchor="middle">hot +</text>
+  <text x="840" y="1136" class="small" text-anchor="middle">published</text>
+  <path d="M1278 1366V1401" class="wire"/>
+  <rect x="914" y="1404" width="728" height="90" fill="#f7f1ed" stroke="#131014" stroke-width="2"/>
+  <text x="936" y="1441" class="h" text-anchor="start">Return the unit each consumer requested</text>
+  <text x="936" y="1474" class="p" text-anchor="start">Recheck access before output. A hit never grants evidence access.</text>
+  <path d="M1278 1494V1530H233V1564" class="wire"/>
+  <path d="M646 1530V1564" class="wire"/>
+  <path d="M1053 1530V1564" class="wire"/>
+  <path d="M1278 1530H1450V1564" class="wire"/>
+  <rect x="38" y="1567" width="386" height="195" fill="#e5f3ae" stroke="#131014" stroke-width="2"/>
+  <text x="56" y="1600" class="tag" text-anchor="start">LOGS  /  SQL</text>
+  <text x="56" y="1640" class="h" text-anchor="start">Rows and analytics</text>
+  <text x="56" y="1676" class="p" text-anchor="start">SearchBench target</text>
+  <text x="56" y="1706" class="p" text-anchor="start">#1 cold-run and #1 hot-run</text>
+  <text x="56" y="1736" class="p" text-anchor="start">92 queries · one billion rows</text>
+  <rect x="444" y="1567" width="386" height="195" fill="#fff" stroke="#131014" stroke-width="2"/>
+  <text x="462" y="1600" class="tag" text-anchor="start">CUSTOM TABLES</text>
+  <text x="462" y="1640" class="h" text-anchor="start">Selected fields</text>
+  <text x="462" y="1676" class="p" text-anchor="start">Any eligible UTF-8 column.</text>
+  <text x="462" y="1706" class="p" text-anchor="start">Opt into keys or sharing at</text>
+  <text x="462" y="1736" class="p" text-anchor="start">declared Variant paths.</text>
+  <rect x="850" y="1567" width="386" height="195" fill="#f1e6ef" stroke="#131014" stroke-width="2"/>
+  <text x="868" y="1600" class="tag" text-anchor="start">AGENT TELEMETRY</text>
+  <text x="868" y="1640" class="h" text-anchor="start">Calls and traces</text>
+  <text x="868" y="1676" class="p" text-anchor="start">Waterfall · detail · timeline</text>
+  <text x="868" y="1706" class="p" text-anchor="start">Target-only verification</text>
+  <text x="868" y="1736" class="p" text-anchor="start">Role-aware span discovery</text>
+  <rect x="1256" y="1567" width="386" height="195" fill="#f7f1ed" stroke="#131014" stroke-width="2"/>
+  <text x="1274" y="1600" class="tag" text-anchor="start">ARTIFACTS  /  FUTURE</text>
+  <text x="1274" y="1640" class="h" text-anchor="start">Authorized passages</text>
+  <text x="1274" y="1676" class="p" text-anchor="start">Reuse the lexical engine.</text>
+  <text x="1274" y="1706" class="p" text-anchor="start">The Artifact owner controls</text>
+  <text x="1274" y="1736" class="p" text-anchor="start">extraction and citations.</text>
+  <path d="M38 1793H1642" class="rule"/>
+  <text x="38" y="1833" class="sub" text-anchor="start">Release order</text>
+  <text x="206" y="1833" class="p" text-anchor="start">After OLAP acceptance, gateway and trace histories ship together before ranking and discovery.</text>
+</svg>

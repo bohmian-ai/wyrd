@@ -961,9 +961,7 @@ async fn a_page_costs_two_statements_at_any_size() {
         while worker.fault.sent_so_far().len() < count {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{count} versions are never offered, backlog: {backlog}, offered: {}, read: {:?}",
-                worker.fault.sent_so_far().len(),
-                capture.take()
+                "{count} versions are never offered"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

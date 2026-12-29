@@ -1076,17 +1076,7 @@ async fn only_an_acknowledged_input_or_summary_schedules_its_group() {
     assert_eq!(site.ends(source).await.len(), 1, "its summary is stored");
     assert_eq!(site.generation("acked").await, input, "and unacknowledged");
     site.move_due("acked", site.now().await).await;
-    // The publisher schedules groups too, so either may hand this one off.
-    site.pass().await;
-    until("the group is never consumed", async || {
-        site.generation("acked").await.is_none()
-    })
-    .await;
-    let held = site.grouped("acked").await;
-    let [held] = held.as_slice() else {
-        panic!("one group execution: {held:?}");
-    };
-    let held = ExecutionId::new(held.execution_id).expect("an execution ID");
+    let held = site.consume("acked").await;
     let result = site.result(source).await;
     lists(
         &site.selection("acked", held).await,

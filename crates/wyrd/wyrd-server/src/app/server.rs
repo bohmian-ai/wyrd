@@ -330,6 +330,8 @@ impl WyrdServer {
     /// address.
     ///
     /// # Errors
+    /// Returns [`BootExit::Config`] when a configured [`PublicDispatch`] hook
+    /// is installed on an API-serving target without `WYRD_SERVER_TLS_DIR`.
     /// Returns [`BootExit::Other`] when another Rustls provider already owns the
     /// process, listener binding fails, or configured gRPC identity or public
     /// TLS material cannot be loaded. Cancellation may leave already-bound
@@ -1233,6 +1235,10 @@ mod pg_tests {
 
     /// A configured [`PublicDispatch`] refuses plaintext loopback binding on an
     /// API-serving target with [`BootExit::Config`] before opening a socket.
+    ///
+    /// # Panics
+    /// Panics when plaintext binding succeeds or fails with an exit kind other
+    /// than [`BootExit::Config`].
     #[tokio::test]
     async fn public_dispatch_refuses_loopback_plaintext_bind() {
         let mut config = WyrdServerConfig::default();
@@ -1255,6 +1261,10 @@ mod pg_tests {
 
     /// The maintenance target opens no public listener, so a configured
     /// [`PublicDispatch`] does not require public TLS there.
+    ///
+    /// # Panics
+    /// Panics when maintenance binding fails or unexpectedly opens a public
+    /// HTTP or gRPC listener.
     #[tokio::test]
     async fn public_dispatch_allows_maintenance_target_without_tls() {
         let mut config = WyrdServerConfig::default();

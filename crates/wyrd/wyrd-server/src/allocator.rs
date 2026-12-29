@@ -308,26 +308,40 @@ mod tests {
 
     use super::{AllocOps, ServerAllocator, run_alloc, run_dealloc, run_realloc};
 
+    /// Total bytes charged by [`TEST_OPS`] during allocator rollback unit tests.
     static CHARGED: AtomicUsize = AtomicUsize::new(0);
+    /// Total bytes refunded by [`TEST_OPS`] during allocator rollback unit tests.
     static REFUNDED: AtomicUsize = AtomicUsize::new(0);
+    /// Total bytes refused by [`TEST_OPS`] during allocator rollback unit tests.
     static REFUSED: AtomicUsize = AtomicUsize::new(0);
+    /// Total bytes recorded by `exact_alloc` in bench-feature allocator tests.
     #[cfg(feature = "bench")]
     static EXACT_ALLOC: AtomicUsize = AtomicUsize::new(0);
+    /// Total bytes recorded by `exact_alloc_zeroed` in bench-feature allocator tests.
     #[cfg(feature = "bench")]
     static EXACT_ZEROED: AtomicUsize = AtomicUsize::new(0);
+    /// Failed `alloc` / `alloc_zeroed` count recorded in bench-feature allocator tests.
     #[cfg(feature = "bench")]
     static EXACT_ALLOC_FAILED: AtomicUsize = AtomicUsize::new(0);
+    /// New byte totals recorded by `exact_realloc` in bench-feature allocator tests.
     #[cfg(feature = "bench")]
     static EXACT_REALLOC_NEW: AtomicUsize = AtomicUsize::new(0);
+    /// Failed `realloc` count recorded in bench-feature allocator tests.
     #[cfg(feature = "bench")]
     static EXACT_REALLOC_FAILED: AtomicUsize = AtomicUsize::new(0);
+    /// Total bytes recorded by `exact_dealloc` in bench-feature allocator tests.
     #[cfg(feature = "bench")]
     static EXACT_DEALLOC: AtomicUsize = AtomicUsize::new(0);
+    /// Total bytes recorded by `heap_alloc` in bench-feature allocator tests.
     #[cfg(feature = "bench")]
     static HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
+    /// Free call count recorded by `heap_free` in bench-feature allocator tests.
     #[cfg(feature = "bench")]
     static HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
 
+    /// Deterministic in-memory [`AllocOps`] fixture that records charge,
+    /// refund, refusal, and optional bench-tracking invocations into module
+    /// atomics so allocator accounting tests stay independent of process state.
     const TEST_OPS: AllocOps = AllocOps {
         charge: |size| {
             CHARGED.fetch_add(size, Ordering::Relaxed);
@@ -372,6 +386,8 @@ mod tests {
         },
     };
 
+    /// Reset all [`TEST_OPS`] counters to zero before an allocator accounting
+    /// scenario so assertions observe only that scenario's operations.
     fn reset_test_counters() {
         CHARGED.store(0, Ordering::Relaxed);
         REFUNDED.store(0, Ordering::Relaxed);

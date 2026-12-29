@@ -318,10 +318,15 @@ startup_start_postgres() {
   docker volume create "$volume" >/dev/null
   docker run -d --name "$pg" --network "$net" -e POSTGRES_DB=wyrd -e POSTGRES_USER=wyrd_owner \
     -e "POSTGRES_PASSWORD=$owner_pw" --tmpfs /var/lib/postgresql/data postgres:16 >/dev/null
+  local pg_ready=0
   for _ in $(seq 1 60); do
-    docker exec "$pg" pg_isready -h 127.0.0.1 -U wyrd_owner -d wyrd >/dev/null 2>&1 && break
+    if docker exec "$pg" pg_isready -h 127.0.0.1 -U wyrd_owner -d wyrd >/dev/null 2>&1; then
+      pg_ready=1
+      break
+    fi
     sleep 1
   done
+  [[ $pg_ready -eq 1 ]] || fail "external Postgres $pg never became ready"
 }
 
 # Run the complete default startup-journey fixture setup. Callers that only

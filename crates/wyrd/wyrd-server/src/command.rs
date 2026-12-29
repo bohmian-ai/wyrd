@@ -43,6 +43,7 @@ const PLATFORM_CREDENTIAL_ENV: &str = "WYRD_PLATFORM_CREDENTIAL";
 #[derive(Debug, Parser)]
 #[command(name = "wyrd-server", version, about = "Wyrd control-plane server")]
 struct Cli {
+    /// Optional operator subcommand; when absent, the process runs the server.
     #[command(subcommand)]
     command: Option<Command>,
     /// Transport to serve (overrides config `serve.mode` when set).
@@ -544,6 +545,10 @@ mod tests {
 
     /// `stable_code` recovers `SqlError` codes both directly and through
     /// `ServerBootError::Sql`, while returning `None` for uncoded errors.
+    ///
+    /// # Panics
+    /// Panics when `stable_code` fails to extract an expected SQL error code
+    /// or misclassifies an uncoded error.
     #[test]
     fn stable_code_recovers_sql_and_boot_error_codes() {
         let direct = SqlError::SchemaNotReady {
@@ -562,6 +567,9 @@ mod tests {
 
     /// Exit mapping preserves `0` on success, `78` on config refusals, and
     /// `70` on fatal boot errors.
+    ///
+    /// # Panics
+    /// Panics when `map_exit` maps any outcome to a different process exit code.
     #[test]
     fn exit_mapping_preserves_status_codes() {
         assert_eq!(map_exit(Ok(())), ExitCode::SUCCESS);

@@ -309,6 +309,10 @@ mod tests {
     /// mode on API-serving targets (including `worker`), skips setup on
     /// maintenance, propagates setup refusal as `BootExit::Config`, and
     /// refuses missing native TLS even on loopback.
+    ///
+    /// # Panics
+    /// Panics when setup call count, resolved mode, refusal classification, or
+    /// TLS enforcement diverges from the contract.
     #[test]
     fn resolve_public_dispatch_enforces_target_mode_refusal_and_tls() {
         use std::ops::ControlFlow;

@@ -59,7 +59,7 @@ bundle() {
 
   pnpm --dir "$ui" install --frozen-lockfile
   pnpm --dir "$ui" run build
-  WYRD_REQUIRE_SPA=1 cargo build --locked -p "$package" --profile "$profile" --features cloud
+  WYRD_REQUIRE_SPA=1 cargo build --locked -p "$package" --bin "$bin_name" --profile "$profile" --features cloud
 
   rm -rf "$out"
   mkdir -p "$out"

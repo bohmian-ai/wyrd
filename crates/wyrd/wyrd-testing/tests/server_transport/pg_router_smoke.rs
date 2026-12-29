@@ -3421,6 +3421,11 @@ async fn console_private_responses() {
 /// requests to Wyrd's real Postgres-backed stack, and scopes
 /// `PUBLIC_DISPATCH_SPAN` strictly to dispatch so delegated app SQL and tenant
 /// bindings stay outside the dispatch measurement window.
+///
+/// # Panics
+/// Panics when TLS or server bootstrap fails, intercepted or delegated
+/// responses fail assertions, or delegated app SQL leaks into
+/// `PUBLIC_DISPATCH_SPAN`.
 #[tokio::test]
 async fn public_dispatch_test_support_and_statement_capture_on_tls_listener() {
     use std::ops::ControlFlow;

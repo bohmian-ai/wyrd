@@ -403,6 +403,9 @@ mod tests {
     }
 
     /// A native TLS listener on loopback serving `services` with default dispatch.
+    ///
+    /// # Panics
+    /// Panics when the identity, listener, or client cannot be built.
     async fn tls_listener(
         services: PublicServices,
     ) -> (
@@ -667,22 +670,28 @@ mod tests {
     }
 
     /// `ControlFlow::Continue(())` delegates unchanged to HTTP and gRPC,
-    /// preserving request body, socket context (`ConnectInfo` / `TcpConnectInfo`),
-    /// status code, and streamed responses.
+    /// preserving request body, exact non-reversed socket context
+    /// (`ConnectInfo` / `TcpConnectInfo`), status code, and incremental
+    /// streaming without full-response buffering.
     ///
     /// # Panics
-    /// Panics when body, socket context, status, or streaming degrades.
+    /// Panics when body, socket context, status, or incremental streaming degrades.
     #[tokio::test]
     async fn public_dispatch_continue_preserves_body_socket_context_status_and_streams() {
         use std::net::SocketAddr;
         use std::ops::ControlFlow;
+        use std::sync::{Arc, Mutex};
 
         use axum::body::Body;
         use axum::extract::{ConnectInfo, Extension};
         use axum::http::{Response, StatusCode};
         use bytes::Bytes;
-        use futures_util::stream;
+        use tokio::net::TcpStream;
+        use tokio::sync::Notify;
         use wyrd_tonic::tonic::transport::server::TcpConnectInfo;
+
+        let release_second_chunk = Arc::new(Notify::new());
+        let stream_gate = Arc::clone(&release_second_chunk);
 
         let http_router = Router::new()
             .route(
@@ -691,7 +700,7 @@ mod tests {
                     |ConnectInfo(peer): ConnectInfo<SocketAddr>, body: Bytes| async move {
                         Response::builder()
                             .status(StatusCode::CREATED)
-                            .header("x-peer-ip", peer.ip().to_string())
+                            .header("x-peer-addr", peer.to_string())
                             .body(Body::from(body))
                             .expect("echo response")
                     },
@@ -699,15 +708,33 @@ mod tests {
             )
             .route(
                 "/stream",
-                get(|| async {
-                    let chunks = stream::iter([
-                        Ok::<_, std::io::Error>(Bytes::from_static(b"chunk-1:")),
-                        Ok::<_, std::io::Error>(Bytes::from_static(b"chunk-2")),
-                    ]);
-                    Response::builder()
-                        .status(StatusCode::ACCEPTED)
-                        .body(Body::from_stream(chunks))
-                        .expect("stream response")
+                get(move || {
+                    let gate = Arc::clone(&stream_gate);
+                    async move {
+                        let body = Body::from_stream(futures_util::stream::unfold(
+                            (0_u8, gate),
+                            |(step, gate)| async move {
+                                match step {
+                                    0 => Some((
+                                        Ok::<_, std::io::Error>(Bytes::from_static(b"chunk-1:")),
+                                        (1, gate),
+                                    )),
+                                    1 => {
+                                        gate.notified().await;
+                                        Some((
+                                            Ok::<_, std::io::Error>(Bytes::from_static(b"chunk-2")),
+                                            (2, gate),
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            },
+                        ));
+                        Response::builder()
+                            .status(StatusCode::ACCEPTED)
+                            .body(body)
+                            .expect("stream response")
+                    }
                 }),
             );
 
@@ -715,12 +742,18 @@ mod tests {
             "/test.Echo/Call",
             post(
                 |Extension(info): Extension<TcpConnectInfo>, body: Bytes| async move {
-                    let has_peer = info.remote_addr.is_some() && info.local_addr.is_some();
+                    let local = info
+                        .local_addr
+                        .map_or_else(|| "missing".to_owned(), |addr| addr.to_string());
+                    let remote = info
+                        .remote_addr
+                        .map_or_else(|| "missing".to_owned(), |addr| addr.to_string());
                     Response::builder()
                         .status(StatusCode::OK)
                         .header("content-type", "application/grpc")
                         .header("grpc-status", "0")
-                        .header("x-tcp-info", if has_peer { "present" } else { "missing" })
+                        .header("x-local-addr", local)
+                        .header("x-remote-addr", remote)
                         .body(Body::from(body))
                         .expect("grpc echo response")
                 },
@@ -729,46 +762,122 @@ mod tests {
 
         let dispatch: PublicDispatch = |_, _, _| ControlFlow::Continue(());
 
-        let (serve, shutdown, client, base) = tls_listener_with_dispatch(
+        wyrd_tls::install_crypto_provider().expect("crypto provider installs");
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("identity generates");
+        let dir = tempfile::tempdir().expect("scratch dir");
+        std::fs::write(dir.path().join("tls.crt"), identity.cert.pem()).expect("tls.crt");
+        std::fs::write(
+            dir.path().join("tls.key"),
+            identity.signing_key.serialize_pem(),
+        )
+        .expect("tls.key");
+        let tls = load_public_tls(dir.path()).expect("identity loads");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let server_addr = listener.local_addr().expect("local addr");
+
+        // Transparent TCP relay records the exact (peer, local) socket pair
+        // accepted by the TLS listener for every connection.
+        let relay = TcpListener::bind("127.0.0.1:0").await.expect("relay bind");
+        let relay_addr = relay.local_addr().expect("relay addr");
+        let last_endpoints: Arc<Mutex<Option<(SocketAddr, SocketAddr)>>> =
+            Arc::new(Mutex::new(None));
+        let recorded = Arc::clone(&last_endpoints);
+        let relay_shutdown = CancellationToken::new();
+        let relay_cancel = relay_shutdown.clone();
+        let relay_task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = relay_cancel.cancelled() => break,
+                    res = relay.accept() => res,
+                };
+                let Ok((mut inbound, _)) = accepted else {
+                    break;
+                };
+                let Ok(mut upstream) = TcpStream::connect(server_addr).await else {
+                    break;
+                };
+                let peer = upstream.local_addr().expect("upstream local addr");
+                let local = upstream.peer_addr().expect("upstream peer addr");
+                *recorded.lock().expect("endpoint lock") = Some((peer, local));
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .tls_certs_only([
+                reqwest::Certificate::from_pem(identity.cert.pem().as_bytes()).expect("trust root"),
+            ])
+            .pool_max_idle_per_host(0)
+            .resolve("localhost", relay_addr)
+            .build()
+            .expect("client");
+        let base = format!("https://localhost:{}", relay_addr.port());
+
+        let shutdown = CancellationToken::new();
+        let serving = tokio::spawn(serve_tls_with_dispatch(
             PublicServices {
                 http: http_router,
                 grpc: Some(Routes::from(grpc_router)),
                 tenant_spans: None,
             },
             Some(dispatch),
-        )
-        .await;
-        let serving = tokio::spawn(serve);
+            listener,
+            tls,
+            shutdown.clone(),
+        ));
 
-        // HTTP POST body, status, and ConnectInfo peer address preserved.
+        // HTTP POST body, status, and exact ConnectInfo peer address preserved.
         let echo = client
             .post(format!("{base}/echo"))
             .body("payload-bytes-123")
             .send()
             .await
             .expect("echo request");
+        let (expected_peer, expected_local) = last_endpoints
+            .lock()
+            .expect("endpoint lock")
+            .expect("relay recorded HTTP socket pair");
+        assert_ne!(expected_peer, expected_local);
+        assert_eq!(expected_local, server_addr);
         assert_eq!(echo.status(), StatusCode::CREATED);
         assert_eq!(
             echo.headers()
-                .get("x-peer-ip")
-                .map(axum::http::HeaderValue::as_bytes),
-            Some(b"127.0.0.1".as_slice())
+                .get("x-peer-addr")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_peer.to_string().as_str())
         );
         assert_eq!(echo.text().await.expect("echo body"), "payload-bytes-123");
 
-        // HTTP streamed body and status preserved.
-        let streamed = client
+        // HTTP streamed response delivers chunk 1 before chunk 2 is unlocked,
+        // proving incremental streaming rather than full-response buffering.
+        let mut streamed = client
             .get(format!("{base}/stream"))
             .send()
             .await
             .expect("stream request");
         assert_eq!(streamed.status(), StatusCode::ACCEPTED);
-        assert_eq!(
-            streamed.text().await.expect("stream body"),
-            "chunk-1:chunk-2"
-        );
+        let first = tokio::time::timeout(Duration::from_secs(5), streamed.chunk())
+            .await
+            .expect("chunk 1 must arrive without waiting for chunk 2")
+            .expect("chunk 1 read")
+            .expect("chunk 1 bytes");
+        assert_eq!(first, Bytes::from_static(b"chunk-1:"));
+        release_second_chunk.notify_one();
+        let mut rest = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), streamed.chunk())
+            .await
+            .expect("remaining chunks arrive once unlocked")
+            .expect("remaining chunk read")
+        {
+            rest.extend_from_slice(&chunk);
+        }
+        assert_eq!(rest, b"chunk-2");
 
-        // Native gRPC over HTTP/2 preserves TcpConnectInfo and body.
+        // Native gRPC over HTTP/2 preserves exact non-reversed TcpConnectInfo
+        // local and remote endpoints and request body.
         let grpc_payload = vec![0_u8, 0, 0, 0, 3, b'a', b'b', b'c'];
         let grpc = client
             .post(format!("{base}/test.Echo/Call"))
@@ -778,15 +887,29 @@ mod tests {
             .send()
             .await
             .expect("grpc request");
+        let (grpc_peer, grpc_local) = last_endpoints
+            .lock()
+            .expect("endpoint lock")
+            .expect("relay recorded gRPC socket pair");
+        assert_ne!(grpc_peer, grpc_local);
+        assert_eq!(grpc_local, server_addr);
         assert_eq!(grpc.version(), reqwest::Version::HTTP_2);
         assert_eq!(
             grpc.headers()
-                .get("x-tcp-info")
-                .map(axum::http::HeaderValue::as_bytes),
-            Some(b"present".as_slice())
+                .get("x-local-addr")
+                .and_then(|v| v.to_str().ok()),
+            Some(grpc_local.to_string().as_str())
+        );
+        assert_eq!(
+            grpc.headers()
+                .get("x-remote-addr")
+                .and_then(|v| v.to_str().ok()),
+            Some(grpc_peer.to_string().as_str())
         );
         assert_eq!(grpc.bytes().await.expect("grpc body"), grpc_payload);
 
+        relay_shutdown.cancel();
+        let _ = relay_task.await;
         shutdown.cancel();
         serving.await.expect("listener task").expect("listener");
     }

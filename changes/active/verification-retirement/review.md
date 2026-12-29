@@ -50,3 +50,12 @@ covers publication only.
   3. **Applicable isolation and dependency gates missing from record** (TASK-001 shared proof, `TESTING.md`): closed in Round 2 (`fb019ca4b`).
 - **Round 2 (`67e17bdf2..fb019ca4b`):** **PASS** (Astra 6.3 medium, read-only). All three Round 1 blockers closed; `git diff --check` passed. Advisory follow-ups retained for TASK-002..TASK-007 (remove remaining producer orchestration in `complete_many` and fixture-selected SQL at cutover).
 - **Integrated:** PR #340 squash-merged to `main` at `d511c2c45` (verified identical to reviewed `5ebf8f047`).
+
+## TASK-002 — Submit one scheduled job and replay its original window
+
+- **Round 1 (`d511c2c45..173742f4b`):** `FIX_REQUIRED` (Astra 6.3 medium, read-only).
+  1. **Published replay loses accountable subject** (REQ-001, REQ-005, security posture): `resolve_replayed` / `PriorOccurrences::published` builds a SYSTEM query context without attaching the served subject (and multi-owner batches cannot reuse only the first admission's subject). Preserve narrow SYSTEM actor with accountable served subject/delegation attribution while keeping the read ceiling.
+  2. **Published replay recovery observable only via logging/test-support** (REQ-005, design notes): `resolve_replayed` logs and discards the recovered ID (`()`), exposing it only in a test-support vector. Deliver the recovered original execution ID at the producer boundary while preserving asynchronous admission.
+  3. **Incomplete changed-read cost proof** (REQ-012): add prospective binding-identity `StatementCapture` at both 1 and 50 items, large-seeded Bifrost plan/pruning evidence for `prior.rs:131–166`, and fresh-admission Bifrost capture not restricted solely to prior-lookup spans.
+  4. **Missing execution evidence** (TASK-002, shared proof): record tested revision, focused SQL integration, journey, Clippy, formatting, `check:tenant-isolation`, `check:deps`, and `git diff --check` results (including after the `scheduled.rs` split and wait accounting for the background admission lane).
+  - Advisory (non-blocking): note positional mapping of duplicate requested occurrences in `prior.rs:143–160`, record background-lane Bifrost wait in evidence, and keep positive identity/count check in `pg_verification_groups/selected.rs:439–455`.

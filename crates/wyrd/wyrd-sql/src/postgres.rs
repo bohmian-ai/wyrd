@@ -10,6 +10,7 @@ use wyrd_spec::{DataTenantId, TenantSlug};
 use crate::dsn::ResolvedDsns;
 use crate::operator_pool::OperatorPool;
 use crate::pool::{PoolConfig, build_pool};
+use crate::queries::verification_statements::VerificationStatements;
 use crate::schema_check::verify_tenant_pool;
 use crate::{NotificationListener, SqlError, TenantConn};
 
@@ -73,6 +74,9 @@ pub struct WyrdPostgres {
     /// Whether both pools were built from one shared login
     /// ([`ResolvedDsns::shares_login`]), which selects the tenant-login checks.
     shared_login: bool,
+    /// Verification statements matching this database's schema, which every
+    /// tenant transaction carries.
+    verification: &'static VerificationStatements,
 }
 
 impl WyrdPostgres {
@@ -101,6 +105,7 @@ impl WyrdPostgres {
             app,
             platform_admin: Some(platform_admin),
             shared_login: dsns.shares_login(),
+            verification: &VerificationStatements::INSTALLED,
         })
     }
 
@@ -145,7 +150,21 @@ impl WyrdPostgres {
             app,
             platform_admin,
             shared_login: false,
+            verification: &VerificationStatements::INSTALLED,
         }
+    }
+
+    /// This handle over a database that also has the prospective
+    /// `verification_retirement` migration, whose verification statements
+    /// differ from the installed schema's.
+    ///
+    /// Only an isolated fixture store has that schema, so no production build
+    /// can select it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn on_verification_retirement(mut self) -> Self {
+        self.verification = &VerificationStatements::RETIREMENT;
+        self
     }
 
     /// Borrow the RLS-scoped tenant pool.
@@ -199,7 +218,7 @@ impl WyrdPostgres {
         let mut lifecycle = PoolAcquireLifecycle::begin(&self.app);
         let result = TenantConn::acquire(&self.app, data_tenant_id).await;
         lifecycle.finish(&result);
-        result
+        result.map(|conn| conn.with_verification(self.verification))
     }
 
     /// Resolve a URL tenant slug to its tenant id.

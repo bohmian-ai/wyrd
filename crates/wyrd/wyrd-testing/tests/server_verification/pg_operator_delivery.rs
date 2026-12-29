@@ -25,7 +25,6 @@ use vala_verify::EngineOutcome;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 use wyrd_kms::{KmsConfig, WyrdKms};
-use wyrd_runtime::builtin_roles::BUILTIN_ROLES;
 use wyrd_runtime::permission::Permission;
 use wyrd_server::state::AppState;
 use wyrd_server_auth::operators::OperatorSecrets;
@@ -50,6 +49,7 @@ use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::{VerificationFixture, failing_script};
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer, WyrdTestServerBuilder};
 
+mod removed_job;
 mod selected;
 
 /// Upper bound on every wait for the runtime to make progress.
@@ -2604,43 +2604,13 @@ async fn revoked_owner_stops_the_retry_before_the_provider() {
 
     let sent = delivery.ledger().await;
     assert_eq!(sent.len(), 2, "each provider was tried once: {sent:?}");
+    delivery.silent_role().await;
     let account = delivery
         .seed
         .runtime_account("owner")
         .await
         .expect("runtime account reads");
-    let kept: Vec<_> = BUILTIN_ROLES
-        .iter()
-        .find(|role| role.name == "workload")
-        .expect("the workload Role is built in")
-        .operations
-        .iter()
-        .filter(|held| (&held.resource, &held.action) != (&Resource::Destinations, &Action::Invoke))
-        .collect();
-    delivery
-        .server
-        .seed_role("workload_silent", &kept)
-        .await
-        .expect("the narrowed Role seeds");
-    let mut conn = delivery
-        .server
-        .tenant_conn_for(delivery.server.data_tenant_id())
-        .await
-        .expect("tenant connection opens");
-    let narrowed = sqlx::query(
-        "UPDATE wyrd.auth_role_bindings \
-            SET role_id = (SELECT id FROM wyrd.auth_roles WHERE name = 'workload_silent') \
-          WHERE service_account_id = $1",
-    )
-    .bind(account.as_uuid())
-    .execute(&mut **conn.transaction())
-    .await
-    .expect("the invoke grant is revoked");
-    assert_eq!(narrowed.rows_affected(), 1, "one Role carried it");
-    advance_authorization_revision(&mut conn)
-        .await
-        .expect("the revocation is announced");
-    conn.commit().await.expect("revocation commits");
+    delivery.assign(account, removed_job::SILENT_ROLE).await;
     delivery.make_retries_due(run).await;
     let rows = delivery
         .wait_dispatches(run, 2, |row| row.status == "failed")

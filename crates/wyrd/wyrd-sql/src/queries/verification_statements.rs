@@ -1,0 +1,43 @@
+//! The verification statements whose text depends on the database schema.
+//!
+//! The prospective `verification_retirement` migration changes what these
+//! statements read, write and call, and is applied only to isolated fixture
+//! stores until it is registered. Each owner runs one implementation over
+//! whichever statements its connection carries.
+
+use crate::queries::operator_dispatches;
+use crate::queries::verifier_executions::completion;
+
+/// One schema's statements.
+///
+/// The two instances of a statement take the same parameters and return the
+/// same columns.
+pub(crate) struct VerificationStatements {
+    /// Fenced completion of a batch of leased executions.
+    pub(crate) complete: &'static str,
+    /// Insert of one reaction dispatch of a settled execution.
+    pub(crate) insert_dispatch: &'static str,
+    /// Failure of every dispatch that can no longer be attempted.
+    pub(crate) exhaust_dispatches: &'static str,
+    /// Leased claim of the next due dispatch.
+    pub(crate) claim_dispatch: &'static str,
+}
+
+impl VerificationStatements {
+    /// Statements of the registered migrations.
+    pub(crate) const INSTALLED: Self = Self {
+        complete: completion::COMPLETE_INSTALLED_SQL,
+        insert_dispatch: completion::INSERT_DISPATCH_INSTALLED_SQL,
+        exhaust_dispatches: operator_dispatches::EXHAUST_INSTALLED_SQL,
+        claim_dispatch: operator_dispatches::CLAIM_INSTALLED_SQL,
+    };
+
+    /// Statements of the prospective `verification_retirement` migration.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) const RETIREMENT: Self = Self {
+        complete: completion::COMPLETE_SQL,
+        insert_dispatch: completion::INSERT_DISPATCH_SQL,
+        exhaust_dispatches: operator_dispatches::EXHAUST_SQL,
+        claim_dispatch: operator_dispatches::CLAIM_SQL,
+    };
+}

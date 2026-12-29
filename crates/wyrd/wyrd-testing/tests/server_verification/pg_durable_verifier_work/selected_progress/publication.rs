@@ -257,9 +257,8 @@ impl Site {
     }
 
     /// The version of every completion [`Self::log_versions`] saw committed
-    /// for `execution`, repeats included. Once completed, a row is written
-    /// only by a repeated completion or by the clear of its publication,
-    /// which is not one.
+    /// for `execution`. Once completed, a row is written only by the clear of
+    /// its publication, which is not one.
     ///
     /// # Panics
     /// Panics when the log cannot be read.

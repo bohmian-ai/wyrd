@@ -28,7 +28,7 @@ use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
-use wyrd_spec::card::operator::{DriftCounts, MAX_SUMMARY_CHARS};
+use wyrd_spec::card::operator::DriftCounts;
 use wyrd_spec::card::verifier::SourceText;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{
@@ -49,6 +49,7 @@ use crate::queries::verification::{BindingSchedule, InactivityTimeout, binding_a
 use crate::{OperatorPool, TenantConn};
 
 mod approvals;
+pub(crate) mod completion;
 mod progress;
 mod publication;
 mod pull_requests;
@@ -367,35 +368,6 @@ const EXISTING_SNAPSHOT_SQL: &str = r"
        AND group_snapshot_sha256 = $3
 ";
 
-/// One applied [`COMPLETE_SQL`] settlement: the binding, its frozen
-/// Operators, whether the execution is a group execution, and whether the
-/// settlement replayed an earlier identical one.
-type SettledRow = (Option<Uuid>, Json<Vec<FrozenTarget>>, bool, bool);
-
-/// Lock the binding of group execution `$1` so its group completions settle
-/// one at a time; selects nothing for any other execution.
-const LOCK_GROUP_BINDING_SQL: &str = r"
-    SELECT b.binding_id
-      FROM wyrd.verification_bindings b
-      JOIN wyrd.verification_queue e ON e.binding_id = b.binding_id
-     WHERE e.execution_id = $1 AND e.origin = 'group'
-       FOR UPDATE OF b
-";
-
-/// The latest other settled group verdict of execution `$1`'s binding and
-/// group, in settlement order, which its verdict is compared with.
-const PREVIOUS_GROUP_SQL: &str = r"
-    SELECT p.result_id, p.group_verdict
-      FROM wyrd.verification_queue e
-      JOIN wyrd.verification_queue p
-        ON p.binding_id = e.binding_id AND p.group_id = e.group_id
-     WHERE e.execution_id = $1
-       AND p.execution_id <> e.execution_id
-       AND p.origin = 'group' AND p.group_verdict IS NOT NULL
-     ORDER BY p.settled_at DESC, p.execution_id DESC
-     LIMIT 1
-";
-
 /// Move a claimed binding's cursor; NULL disarms an unparseable schedule.
 const ADVANCE_CURSOR_SQL: &str = r"
     UPDATE wyrd.verification_bindings
@@ -508,106 +480,10 @@ const CLAIM_SQL: &str = r"
 /// it has passed. Every unexpired lease still held is returned, renewed or
 /// not; a token absent from the result has expired, been reclaimed, or been
 /// settled. The function locks rows in `execution_id` order, the order
-/// [`COMPLETE_MANY_SQL`] also locks in, so a renewal and a batched completion
-/// sharing executions never deadlock.
+/// `wyrd.complete_verifier_executions` also locks in, so a renewal and a
+/// batched completion sharing executions never deadlock.
 const RENEW_LEASES_SQL: &str = r"
     SELECT * FROM wyrd.renew_verifier_leases($1, $2, $3)
-";
-
-/// Complete a leased execution, or re-apply the same completion idempotently.
-///
-/// A group execution also keeps its verdict (`$4`) so later group results of
-/// its binding and group can be compared with it. `$5` records whether a
-/// `pull_request` execution extracted its admitted source. `replayed` is whether the
-/// execution had already completed before this statement, read from the
-/// statement's snapshot of the row.
-const COMPLETE_SQL: &str = r"
-    UPDATE wyrd.verification_queue e
-       SET status = 'completed', result_id = $3, error = NULL,
-           group_verdict = CASE WHEN e.origin = 'group' THEN $4 END,
-           pr_source_extracted = $5,
-           lease_expires_at = NULL, next_attempt_at = NULL,
-           settled_at = COALESCE(e.settled_at, statement_timestamp()),
-           updated_at = statement_timestamp()
-      FROM (SELECT status = 'completed' AS replayed
-              FROM wyrd.verification_queue WHERE execution_id = $1) prior
-     WHERE e.execution_id = $1
-       AND e.lease_token = $2
-       AND (e.status = 'running' OR (e.status = 'completed' AND e.result_id = $3))
-    RETURNING e.binding_id, e.operators, e.origin = 'group' AS grouped, prior.replayed
-";
-
-/// Complete many leased non-group executions in one round trip through
-/// `wyrd.complete_verifier_executions`, or re-apply the same completions
-/// idempotently, exactly as [`COMPLETE_SQL`] does one: `$1` executions, `$2`
-/// their lease tokens, `$3` their results, and `$4` whether each extracted
-/// its pull request source, aligned by position. Returns
-/// each applied execution with its binding and frozen Operators; a group
-/// execution, a lost lease, or a different result returns nothing.
-///
-/// The function updates one row at a time by primary key in `execution_id`
-/// order, the order [`RENEW_LEASES_SQL`] also locks in, so its plan never
-/// depends on row estimates and concurrent batches and renewals sharing
-/// executions never deadlock.
-const COMPLETE_MANY_SQL: &str = r"
-    SELECT execution_id, binding_id, operators
-      FROM wyrd.complete_verifier_executions($1, $2, $3, $4)
-";
-
-/// Insert one reaction dispatch; the (tenant, execution, reaction) key absorbs retries.
-///
-/// A destination reaction freezes the destination's current non-secret channel
-/// with the binding's message override applied, the destination's identity and
-/// revision, and which side supplied the message, all read in this statement,
-/// so no later edit changes this dispatch or its retries.
-///
-/// The failure context is frozen here from the settled execution and its
-/// exact Verifier and subject Cards plus the runner's bounded summary (`$5`),
-/// for a Verifier with one drift check that check's counts (`$6`), the
-/// settled verdict (`$7`) and, for a group verdict change, the preceding
-/// group result and verdict (`$8`, `$9`), so every delivery attempt renders
-/// the same payload.
-const INSERT_DISPATCH_SQL: &str = r"
-    INSERT INTO wyrd.operator_dispatches (
-        dispatch_id, data_tenant_id, execution_id, operator_uid, operator_digest,
-        channel, destination_id, destination_name, destination_revision, message_source,
-        failure_context, next_attempt_at, created_at, updated_at
-    )
-    SELECT $1, e.data_tenant_id, e.execution_id, $3, $4,
-           d.channel || CASE WHEN r.message IS NULL THEN '{}'::jsonb
-                             WHEN d.provider = 'slack' THEN jsonb_build_object('text', r.message)
-                             ELSE jsonb_build_object('summary', r.message) END,
-           d.destination_id, d.name, d.revision,
-           CASE WHEN d.destination_id IS NULL THEN NULL
-                WHEN r.message IS NULL THEN 'destination' ELSE 'binding' END,
-           jsonb_build_object(
-               'dispatch_id', $1::uuid,
-               'execution_id', e.execution_id,
-               'result_id', e.result_id,
-               'binding_id', e.binding_id,
-               'verifier_card_uid', e.verifier_card_uid,
-               'verifier_ref', v.kind || '/' || v.name || '@' || v.version,
-               'subject_uid', e.card_uid,
-               'subject_ref', s.kind || '/' || s.name || '@' || s.version,
-               'verdict', $7::text,
-               'completed_at', e.settled_at,
-               'summary', $5::text
-           ) || CASE WHEN $6::jsonb IS NULL THEN '{}'::jsonb
-                     ELSE jsonb_build_object('drift', $6::jsonb) END
-             || CASE WHEN $9::text IS NULL THEN '{}'::jsonb
-                     ELSE jsonb_build_object('group', jsonb_build_object(
-                              'group_id', e.group_id,
-                              'previous_result_id', $8::uuid,
-                              'previous_verdict', $9::text)) END,
-           statement_timestamp(), statement_timestamp(), statement_timestamp()
-      FROM wyrd.verification_queue e
-      JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
-      JOIN wyrd.cards s ON s.card_uid = e.card_uid
-      LEFT JOIN wyrd.card_destination_references r
-        ON r.owner_card_uid = e.owner_card_uid AND r.reaction_digest = $4
-      LEFT JOIN wyrd.destinations d ON d.destination_id = r.destination_id
-     WHERE e.execution_id = $2
-    ON CONFLICT DO NOTHING
 ";
 
 /// Lock a leased execution's attempt budget before deciding retry or exhaustion.
@@ -893,48 +769,6 @@ async fn timed<T>(
     )
     .record(started.elapsed().as_secs_f64());
     result
-}
-
-/// Insert one `pending` dispatch per frozen reaction of the just-settled
-/// `execution`, each freezing its failure context from the settled row,
-/// `summary` clipped to [`MAX_SUMMARY_CHARS`], `drift`, `verdict`, and, for a
-/// group verdict change, the `previous` group result and verdict.
-///
-/// The (tenant, execution, reaction) key makes a retried or replayed
-/// settlement insert nothing new.
-///
-/// # Errors
-/// Returns the database error when an insert fails.
-async fn insert_dispatches(
-    conn: &mut TenantConn<'_>,
-    execution: ExecutionId,
-    operators: &[FrozenTarget],
-    summary: &str,
-    drift: Option<DriftCounts>,
-    verdict: &str,
-    previous: Option<(Uuid, String)>,
-) -> Result<(), SqlxError> {
-    let (previous_result, previous_verdict) = previous.unzip();
-    let summary: String = summary.chars().take(MAX_SUMMARY_CHARS).collect();
-    for operator in operators {
-        let (uid, digest) = match operator {
-            FrozenTarget::Uid(uid) => (Some(uid.as_uuid()), None),
-            FrozenTarget::Digest(digest) => (None, Some(digest.as_str())),
-        };
-        sqlx::query(INSERT_DISPATCH_SQL)
-            .bind(OperatorDispatchId::new_v7().as_uuid())
-            .bind(execution.as_uuid())
-            .bind(uid)
-            .bind(digest)
-            .bind(&summary)
-            .bind(drift.map(Json))
-            .bind(verdict)
-            .bind(previous_result)
-            .bind(previous_verdict.as_deref())
-            .execute(&mut **conn.transaction())
-            .await?;
-    }
-    Ok(())
 }
 
 /// Why an execution was created.
@@ -1866,8 +1700,11 @@ pub struct ClaimedExecution {
 /// Outcome of a token-fenced settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settlement {
-    /// The transition was applied (or idempotently re-applied).
+    /// The transition was applied by this call.
     Applied,
+    /// The same completion had already been applied; nothing changed. Only
+    /// completion reports it.
+    Replayed,
     /// The lease token no longer holds the work; nothing changed.
     StaleLease,
 }
@@ -3209,169 +3046,6 @@ impl VerifierExecutionQueue {
             Ok(held.into_iter().map(LeaseToken).collect())
         })
         .await
-    }
-
-    /// Settle a claimed execution `completed`, pointing at its staged result,
-    /// and record [`Completion::pr_source_extracted`] in the same statement.
-    ///
-    /// Only the current lease holder can complete; re-completing with the
-    /// same token and result is an idempotent [`Settlement::Applied`]. For a
-    /// binding-created execution with a `failed` verdict, the same transaction
-    /// inserts one `pending` dispatch per distinct frozen Operator, due at
-    /// PostgreSQL's statement time; the (tenant, execution, Operator) key
-    /// makes a settlement retry or replay insert nothing new. Each dispatch
-    /// freezes the bounded failure context built from the settled execution,
-    /// its exact Cards, `summary`, which is clipped to [`MAX_SUMMARY_CHARS`],
-    /// and `drift`, the counts of the Verifier's one drift check when it has
-    /// exactly one. Passed and inconclusive verdicts and submissions create no
-    /// dispatch. The verdict itself is not stored: Bifrost owns it.
-    ///
-    /// A group execution first locks its binding row for the rest of the
-    /// caller's transaction, so group completions of one binding settle one
-    /// at a time, then stores its verdict and compares it with the latest
-    /// other settled group verdict of the same binding and group in
-    /// `(settled_at, execution_id)` order: the first result is the baseline
-    /// and dispatches nothing, an unchanged verdict dispatches nothing, and a
-    /// changed one — including to or from `inconclusive` — dispatches once per
-    /// frozen `on_verdict_change` Operator with the group, previous result,
-    /// and previous verdict in its context. A replay of an already applied
-    /// group completion compares nothing and dispatches nothing new.
-    ///
-    /// # Errors
-    /// Returns the database error when a statement fails, or a decode error
-    /// when the frozen Operators are malformed.
-    #[tracing::instrument(skip(self, conn), fields(operation = "verification.executions.complete", execution_id = %completion.lease.execution_id))]
-    pub async fn complete(
-        &self,
-        conn: &mut TenantConn<'_>,
-        completion: &Completion,
-    ) -> Result<Settlement, SqlxError> {
-        let Completion {
-            lease,
-            result_id,
-            verdict,
-            ref summary,
-            drift,
-            pr_source_extracted,
-        } = *completion;
-        timed("complete", async {
-            let verdict_text: &'static str = verdict.into();
-            sqlx::query(LOCK_GROUP_BINDING_SQL)
-                .bind(lease.execution_id.as_uuid())
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
-            let settled: Option<SettledRow> = sqlx::query_as(COMPLETE_SQL)
-                .bind(lease.execution_id.as_uuid())
-                .bind(lease.token.0)
-                .bind(result_id.as_uuid())
-                .bind(verdict_text)
-                .bind(pr_source_extracted)
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
-            let Some((binding_id, Json(operators), grouped, replayed)) = settled else {
-                return Ok(Settlement::StaleLease);
-            };
-            let previous = if grouped {
-                if replayed {
-                    return Ok(Settlement::Applied);
-                }
-                let previous: Option<(Uuid, String)> = sqlx::query_as(PREVIOUS_GROUP_SQL)
-                    .bind(lease.execution_id.as_uuid())
-                    .fetch_optional(&mut **conn.transaction())
-                    .await?;
-                match previous {
-                    Some(previous) if previous.1 != verdict_text => Some(previous),
-                    _ => return Ok(Settlement::Applied),
-                }
-            } else if verdict == VerificationVerdict::Failed && binding_id.is_some() {
-                None
-            } else {
-                return Ok(Settlement::Applied);
-            };
-            insert_dispatches(
-                conn,
-                lease.execution_id,
-                &operators,
-                summary,
-                drift,
-                verdict_text,
-                previous,
-            )
-            .await?;
-            Ok(Settlement::Applied)
-        })
-        .await
-    }
-
-    /// Settle many claimed executions of the caller's tenant `completed` in
-    /// one statement, with the same effects as calling
-    /// [`complete`](Self::complete) for each in turn.
-    ///
-    /// Non-group completions apply through [`COMPLETE_MANY_SQL`], and a
-    /// `failed` binding-created one inserts its dispatches exactly as
-    /// `complete` does. A completion the statement did not apply — a group
-    /// execution, which needs its binding lock and verdict comparison, or a
-    /// lost lease or different result — is settled by `complete` itself in
-    /// the same transaction, which reports [`Settlement::StaleLease`] for a
-    /// lost lease. The returned settlements align with `completions`.
-    ///
-    /// # Errors
-    /// Returns the database error when a statement fails, or a decode error
-    /// when the frozen Operators are malformed; the caller's transaction is
-    /// then unusable and nothing in it should commit.
-    #[tracing::instrument(skip_all, fields(operation = "verification.executions.complete_many", completions = completions.len()))]
-    pub async fn complete_many(
-        &self,
-        conn: &mut TenantConn<'_>,
-        completions: &[Completion],
-    ) -> Result<Vec<Settlement>, SqlxError> {
-        let applied: Vec<(Uuid, Option<Uuid>, Json<Vec<FrozenTarget>>)> =
-            timed("complete_many", async {
-                let executions: Vec<Uuid> = completions
-                    .iter()
-                    .map(|c| c.lease.execution_id.as_uuid())
-                    .collect();
-                let tokens: Vec<Uuid> = completions.iter().map(|c| c.lease.token.0).collect();
-                let results: Vec<Uuid> =
-                    completions.iter().map(|c| c.result_id.as_uuid()).collect();
-                let extracted: Vec<bool> =
-                    completions.iter().map(|c| c.pr_source_extracted).collect();
-                sqlx::query_as(COMPLETE_MANY_SQL)
-                    .bind(executions)
-                    .bind(tokens)
-                    .bind(results)
-                    .bind(extracted)
-                    .fetch_all(&mut **conn.transaction())
-                    .await
-            })
-            .await?;
-        let mut applied: HashMap<Uuid, (Option<Uuid>, Vec<FrozenTarget>)> = applied
-            .into_iter()
-            .map(|(execution, binding, Json(operators))| (execution, (binding, operators)))
-            .collect();
-        let mut settlements = Vec::with_capacity(completions.len());
-        for c in completions {
-            let settlement = match applied.remove(&c.lease.execution_id.as_uuid()) {
-                Some((binding, operators)) => {
-                    if c.verdict == VerificationVerdict::Failed && binding.is_some() {
-                        insert_dispatches(
-                            conn,
-                            c.lease.execution_id,
-                            &operators,
-                            &c.summary,
-                            c.drift,
-                            c.verdict.into(),
-                            None,
-                        )
-                        .await?;
-                    }
-                    Settlement::Applied
-                }
-                None => self.complete(conn, c).await?,
-            };
-            settlements.push(settlement);
-        }
-        Ok(settlements)
     }
 
     /// Report a retryable engine failure for a claimed execution.

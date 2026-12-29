@@ -62,10 +62,10 @@ use wyrd_sql::queries::verification::{
 use wyrd_sql::queries::verifier_executions::{
     GroupActivity, ScheduleOutcome, ScheduleTick, VerifierExecutionQueue,
 };
-use wyrd_testing::WyrdTestServer;
 use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::{ExecutionRow, VerificationFixture};
+use wyrd_testing::{StatementCapture, WyrdTestServer};
 
 use sent_batches::{SentVersion, sent_values, sent_versions};
 
@@ -2447,34 +2447,31 @@ async fn held_persistence_bounds_queued_custody_by_claim_permits() {
 /// A failed group commit retries its runs as a group rather than settling
 /// each run in its own transaction.
 ///
-/// A test-only trigger fails the first batched completion statement once
-/// and records, for every completion that commits, whether the batched
-/// statement or the single-run statement applied it. Three queued runs
-/// compute while their claims are held, so they complete together; every
-/// run then commits through the batched statement on its first attempt.
+/// A test-only trigger fails the first completion statement once and records
+/// every completion that commits. Three queued runs compute while their
+/// claims are held, so they complete together; every run then commits once,
+/// on its first attempt, and no claim settles alone.
 ///
 /// Each run records `completed` once: the failed batch rolled back and
 /// staged nothing.
 ///
 /// # Panics
 /// Panics when the fault cannot be installed, no batch failed, any run
-/// commits through the single-run statement or retries its attempt, or a
-/// run's status history differs.
+/// settles alone or retries its attempt, or a run's status history differs.
 #[tokio::test]
 async fn failed_group_commits_retry_as_groups() {
+    let capture = StatementCapture::installed(&["verification.settle"]);
     let harness = Harness::start().await;
     for statement in [
         "CREATE SEQUENCE public.batch_failures",
-        "CREATE TABLE public.completion_paths (execution_id uuid NOT NULL, batched boolean NOT NULL)",
+        "CREATE TABLE public.completed_runs (execution_id uuid NOT NULL)",
         "CREATE FUNCTION public.fail_first_batch() RETURNS trigger LANGUAGE plpgsql \
-         SECURITY DEFINER AS $$ DECLARE batched boolean := \
-         current_query() LIKE '%complete_verifier_executions%'; BEGIN \
-         IF batched AND nextval('public.batch_failures') = 1 THEN \
+         SECURITY DEFINER AS $$ BEGIN IF nextval('public.batch_failures') = 1 THEN \
          RAISE EXCEPTION 'test-only batched completion failure'; END IF; \
-         INSERT INTO public.completion_paths VALUES (NEW.execution_id, batched); \
+         INSERT INTO public.completed_runs VALUES (NEW.execution_id); \
          RETURN NEW; END $$",
         "CREATE TRIGGER fail_first_batch BEFORE UPDATE ON wyrd.verification_queue \
-         FOR EACH ROW WHEN (NEW.status = 'completed') \
+         FOR EACH ROW WHEN (NEW.status = 'completed' AND OLD.status <> 'completed') \
          EXECUTE FUNCTION public.fail_first_batch()",
     ] {
         sqlx::query(statement)
@@ -2500,53 +2497,38 @@ async fn failed_group_commits_retry_as_groups() {
         harness.wait_published(*run, "completed").await;
     }
     runtime.stop().await;
-    let failures: i64 = sqlx::query_scalar("SELECT last_value FROM public.batch_failures")
+    let updates: i64 = sqlx::query_scalar("SELECT last_value FROM public.batch_failures")
         .fetch_one(&harness.assertion)
         .await
         .expect("the failure count reads");
-    assert!(failures >= 1, "the first batch failed");
-    let mut paths: Vec<(Uuid, bool)> =
-        sqlx::query_as("SELECT execution_id, batched FROM public.completion_paths")
+    assert!(updates > 3, "the first batch failed: {updates}");
+    let mut completed: Vec<Uuid> =
+        sqlx::query_scalar("SELECT execution_id FROM public.completed_runs")
             .fetch_all(&harness.assertion)
             .await
-            .expect("the completion paths read");
-    paths.sort();
-    let mut expected: Vec<(Uuid, bool)> = runs.iter().map(|run| (run.as_uuid(), true)).collect();
+            .expect("the completed runs read");
+    completed.sort();
+    let mut expected: Vec<Uuid> = runs.iter().map(ExecutionId::as_uuid).collect();
     expected.sort();
-    assert_eq!(
-        paths, expected,
-        "every run commits once through the batched statement"
-    );
+    assert_eq!(completed, expected, "every run commits once");
+    let alone = capture.take_touching(&["complete_verifier_executions"]);
+    assert!(alone.is_empty(), "no claim settles alone: {alone:?}");
 }
 
 /// A completion whose group-commit flush task is gone settles alone and
 /// still records its `completed` status.
 ///
 /// The test crashes the flush task holding the run's completion, so the run
-/// gets no reply and completes through the runner's single settlement. A
-/// test-only trigger records which statement completed it.
+/// gets no reply and completes through the runner's single settlement, the
+/// only one its claim executes itself.
 ///
 /// # Panics
-/// Panics when the path recorder cannot be installed, the run does not
-/// complete through the single-run statement, or it records another history.
+/// Panics when the claim does not settle the run alone, or the run records
+/// another history.
 #[tokio::test]
 async fn a_completion_without_its_flush_task_settles_alone_and_records_completed() {
+    let capture = StatementCapture::installed(&["verification.settle"]);
     let harness = Harness::start().await;
-    for statement in [
-        "CREATE TABLE public.completion_paths (execution_id uuid NOT NULL, batched boolean NOT NULL)",
-        "CREATE FUNCTION public.record_completion_path() RETURNS trigger LANGUAGE plpgsql \
-         SECURITY DEFINER AS $$ BEGIN INSERT INTO public.completion_paths VALUES \
-         (NEW.execution_id, current_query() LIKE '%complete_verifier_executions%'); \
-         RETURN NEW; END $$",
-        "CREATE TRIGGER record_completion_path BEFORE UPDATE ON wyrd.verification_queue \
-         FOR EACH ROW WHEN (NEW.status = 'completed' AND OLD.status <> 'completed') \
-         EXECUTE FUNCTION public.record_completion_path()",
-    ] {
-        sqlx::query(statement)
-            .execute(&harness.assertion)
-            .await
-            .expect("the path recorder installs");
-    }
     let script = EngineScript::default();
     let run = harness.submit().await;
     script.push(EngineOutcome::Completed(unscored_report()));
@@ -2557,16 +2539,8 @@ async fn a_completion_without_its_flush_task_settles_alone_and_records_completed
     assert_eq!(row.attempts, 1, "the fallback settles the same attempt");
     harness.wait_published(run, "completed").await;
     runtime.stop().await;
-    let paths: Vec<(Uuid, bool)> =
-        sqlx::query_as("SELECT execution_id, batched FROM public.completion_paths")
-            .fetch_all(&harness.assertion)
-            .await
-            .expect("the completion paths read");
-    assert_eq!(
-        paths,
-        [(run.as_uuid(), false)],
-        "the run completed through the single-run statement"
-    );
+    let alone = capture.take_touching(&["complete_verifier_executions"]);
+    assert_eq!(alone.len(), 1, "the claim settles the run alone: {alone:?}");
 }
 
 /// Select `harness`'s submitted execution's result while its settlement

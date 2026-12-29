@@ -15,6 +15,7 @@ use wyrd_server_verification::RuntimeLimits;
 use wyrd_spec::ids::{CardUid, ExecutionId};
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_sql::queries::verifier_executions::{ScheduleOutcome, ScheduleTick};
+use wyrd_testing::StatementCapture;
 
 use super::admission::Scheduled;
 use super::publication::EXECUTIONS;
@@ -307,14 +308,15 @@ async fn a_late_success_loses_to_whatever_ended_its_execution() {
 }
 
 /// A batched completion that committed and lost its reply is settled again
-/// alone, and is still one completion: one version, one result and each
-/// reaction dispatched once.
+/// alone, and is still one completion: the repeat writes nothing, so there is
+/// one version, one result and each reaction dispatched once.
 ///
 /// # Panics
 /// Panics when no reply is lost, the completion is not repeated, or the
-/// repeat is a second version, result or dispatch.
+/// repeat writes a version, result or dispatch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_completion_whose_reply_is_lost_settles_once() {
+    let capture = StatementCapture::installed(&["verification.settle"]);
     let site = Site::start(agent_turn).await;
     site.log_versions().await;
     let verifier = site.scored().await;
@@ -330,24 +332,23 @@ async fn a_completion_whose_reply_is_lost_settles_once() {
     gate.rollback().await.expect("the batch commits");
     let done = site.until(execution, |row| row.status == "completed").await;
     let deadline = tokio::time::Instant::now() + WAIT;
-    let completions = loop {
-        let completions = site.completions(execution).await;
-        if completions.len() > 1 {
-            break completions;
-        }
+    while capture
+        .take_touching(&["complete_verifier_executions"])
+        .is_empty()
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the lost reply is never settled again: {completions:?}"
+            "the lost reply is never settled again"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    }
     assert!(!worker.crash.awaits_completion_reply(), "a reply was lost");
     let last = site.cleared(execution).await;
     worker.stop().await;
     assert_eq!(
         site.completions(execution).await,
-        [last, last],
-        "the batch and one repeat, one disposition: {completions:?}"
+        [last],
+        "the repeat writes nothing"
     );
     assert_eq!(site.dispatches(execution).await.len(), REACTIONS.len());
     let Some(Terminal {

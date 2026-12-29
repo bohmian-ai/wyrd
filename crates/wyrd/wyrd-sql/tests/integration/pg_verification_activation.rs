@@ -223,7 +223,11 @@ async fn a_repeated_completion_keeps_its_dispatches_and_version() {
             pr_source_extracted: false,
         };
         let mut seen: Vec<(Vec<uuid::Uuid>, i64)> = Vec::new();
-        for batched in [batched, false, true] {
+        for (batched, settlement) in [
+            (batched, Settlement::Applied),
+            (false, Settlement::Replayed),
+            (true, Settlement::Replayed),
+        ] {
             let settled = if batched {
                 let batch = std::slice::from_ref(&completion);
                 let settled = queue.complete_many(&mut conn, batch).await;
@@ -232,7 +236,7 @@ async fn a_repeated_completion_keeps_its_dispatches_and_version() {
                 let settled = queue.complete(&mut conn, &completion).await;
                 settled.expect("the completion answers")
             };
-            assert_eq!(settled, Settlement::Applied);
+            assert_eq!(settled, settlement);
             let row = sqlx::query_as(
                 "SELECT ARRAY(SELECT dispatch_id FROM wyrd.operator_dispatches d
                                WHERE d.execution_id = q.execution_id ORDER BY dispatch_id),

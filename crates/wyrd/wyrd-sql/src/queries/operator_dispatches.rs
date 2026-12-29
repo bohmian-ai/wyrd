@@ -39,7 +39,12 @@ use crate::{OperatorPool, TenantConn};
 /// A due or lease-expired row fails when its attempt budget (`$1`) is spent or
 /// its deadline (`$2` ms after creation) has passed; a live lease is left to
 /// its holder. Returns what each failed row froze, so its outcome is recorded.
-const EXHAUST_SQL: &str = r"
+/// `$matching` opens the row filter and `$attribution` is the relation naming
+/// who the execution served.
+macro_rules! exhaust_sql {
+    ($matching:literal, $attribution:literal) => {
+        concat!(
+            r"
     UPDATE wyrd.operator_dispatches d
        SET status = 'failed',
            last_error = CASE
@@ -53,21 +58,46 @@ const EXHAUST_SQL: &str = r"
            END,
            lease_expires_at = NULL, next_attempt_at = NULL,
            updated_at = statement_timestamp()
-      FROM wyrd.verification_queue e
-     WHERE e.execution_id = d.execution_id
-       AND ((d.status IN ('pending', 'retrying') AND d.next_attempt_at <= statement_timestamp())
+",
+            $matching,
+            r"((d.status IN ('pending', 'retrying') AND d.next_attempt_at <= statement_timestamp())
             OR (d.status = 'running' AND d.lease_expires_at <= statement_timestamp()))
        AND (d.attempts >= $1
             OR d.created_at + ($2::bigint * INTERVAL '1 millisecond') <= statement_timestamp())
-    RETURNING e.sub_principal_id, e.act_principal_id, d.channel, d.destination_id,
+    RETURNING ",
+            $attribution,
+            r".sub_principal_id, ",
+            $attribution,
+            r".act_principal_id, d.channel, d.destination_id,
               d.destination_name, d.destination_revision, d.message_source,
               d.failure_context, d.attempts, d.last_error ->> 'code' AS reason
-";
+"
+        )
+    };
+}
+
+/// Exhaustion on the installed schema, whose dispatches read their
+/// execution's queue row for attribution.
+pub(crate) const EXHAUST_INSTALLED_SQL: &str = exhaust_sql!(
+    r"      FROM wyrd.verification_queue e
+     WHERE e.execution_id = d.execution_id
+       AND ",
+    "e"
+);
+
+/// Exhaustion on a self-contained dispatch.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const EXHAUST_SQL: &str = exhaust_sql!("     WHERE ", "d");
 
 /// Claim the oldest due or lease-expired dispatch under a fresh lease.
 ///
 /// Returns the remaining deadline in milliseconds as PostgreSQL computes it.
-const CLAIM_SQL: &str = r"
+/// `$matching` joins the claimed candidate and `$context` lists the frozen
+/// owner, origin, principals and accepted authority.
+macro_rules! claim_sql {
+    ($matching:literal, $context:literal) => {
+        concat!(
+            r"
     WITH candidate AS (
         SELECT dispatch_id
           FROM wyrd.operator_dispatches
@@ -83,17 +113,39 @@ const CLAIM_SQL: &str = r"
        SET status = 'running', attempts = d.attempts + 1, lease_token = $1,
            lease_expires_at = statement_timestamp() + ($2::bigint * INTERVAL '1 millisecond'),
            next_attempt_at = NULL, updated_at = statement_timestamp()
-      FROM candidate, wyrd.verification_queue e
-     WHERE d.dispatch_id = candidate.dispatch_id
-       AND e.execution_id = d.execution_id
-    RETURNING d.dispatch_id, d.execution_id, e.owner_card_uid, e.origin,
-              e.sub_principal_id, e.act_principal_id, e.authority, d.operator_digest,
+",
+            $matching,
+            r"    RETURNING d.dispatch_id, d.execution_id, ",
+            $context,
+            r", d.operator_digest,
               d.channel, d.destination_id, d.destination_name, d.destination_revision,
               d.message_source, d.failure_context, d.attempts,
               GREATEST(0, floor(extract(epoch FROM
                   d.created_at + ($4::bigint * INTERVAL '1 millisecond') - statement_timestamp()
               ) * 1000))::bigint AS remaining_ms
-";
+"
+        )
+    };
+}
+
+/// Claim on the installed schema, whose dispatches read their execution's
+/// queue row for its owner, origin, principals and authority.
+pub(crate) const CLAIM_INSTALLED_SQL: &str = claim_sql!(
+    r"      FROM candidate, wyrd.verification_queue e
+     WHERE d.dispatch_id = candidate.dispatch_id
+       AND e.execution_id = d.execution_id
+",
+    "e.owner_card_uid, e.origin, e.sub_principal_id, e.act_principal_id, e.authority"
+);
+
+/// Claim of a self-contained dispatch.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const CLAIM_SQL: &str = claim_sql!(
+    r"      FROM candidate
+     WHERE d.dispatch_id = candidate.dispatch_id
+",
+    "d.owner_card_uid, d.origin, d.sub_principal_id, d.act_principal_id, d.authority"
+);
 
 /// Settle a leased dispatch `delivered`.
 const DELIVER_SQL: &str = r"
@@ -285,7 +337,7 @@ impl OperatorDispatchQueue {
         &self,
         conn: &mut TenantConn<'_>,
     ) -> Result<Vec<ExhaustedDispatch>, SqlxError> {
-        let rows: Vec<ExhaustedRow> = sqlx::query_as(EXHAUST_SQL)
+        let rows: Vec<ExhaustedRow> = sqlx::query_as(conn.verification().exhaust_dispatches)
             .bind(self.max_attempts)
             .bind(millis(self.deadline))
             .fetch_all(&mut **conn.transaction())
@@ -322,7 +374,7 @@ impl OperatorDispatchQueue {
         conn: &mut TenantConn<'_>,
     ) -> Result<Option<ClaimedDispatch>, SqlxError> {
         let token = Uuid::now_v7();
-        let row: Option<ClaimRow> = sqlx::query_as(CLAIM_SQL)
+        let row: Option<ClaimRow> = sqlx::query_as(conn.verification().claim_dispatch)
             .bind(token)
             .bind(millis(self.lease))
             .bind(self.max_attempts)
@@ -486,7 +538,7 @@ impl TargetColumns {
     }
 }
 
-/// The row [`EXHAUST_SQL`] returns.
+/// The row [`exhaust_sql`] returns.
 #[derive(sqlx::FromRow)]
 struct ExhaustedRow {
     /// Principal the execution served.
@@ -504,7 +556,7 @@ struct ExhaustedRow {
     reason: String,
 }
 
-/// The row [`CLAIM_SQL`] returns.
+/// The row [`claim_sql`] returns.
 #[derive(sqlx::FromRow)]
 struct ClaimRow {
     /// Dispatch identity.

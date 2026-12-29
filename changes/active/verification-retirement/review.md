@@ -41,3 +41,11 @@ findings. The rebase preserved the approved patch. The design, specification,
 eight tasks, roadmap and architecture agree on retry expiry and deletion
 safeguards. Relative links and `git diff --check` passed. This verdict
 covers publication only.
+
+## TASK-001 — Deliver a scheduled failure after removing its job
+
+- **Round 1 (`67e17bdf2..2750d66ae`):** `FIX_REQUIRED` (Astra 6.3 medium, read-only).
+  1. **Installed-schema completion can report multiple winners** (REQ-002, Acceptance 1): closed in Round 2 (`8688d69da`).
+  2. **Changed completion reads lack required cost evidence** (REQ-012, Acceptance 1, `AGENTS.md`): closed in Round 2 (`8688d69da`).
+  3. **Applicable isolation and dependency gates missing from record** (TASK-001 shared proof, `TESTING.md`): closed in Round 2 (`fb019ca4b`).
+- **Round 2 (`67e17bdf2..fb019ca4b`):** **PASS** (Astra 6.3 medium, read-only). All three Round 1 blockers closed; `git diff --check` passed. Advisory follow-ups retained for TASK-002..TASK-007 (remove remaining producer orchestration in `complete_many` and fixture-selected SQL at cutover).

@@ -499,11 +499,12 @@ impl Carried {
 
 /// The outcome label both claim capabilities log and count for a settlement.
 ///
-/// Returns `label` when a fenced run or dispatch settlement applied, otherwise
+/// Returns `label` when a fenced run or dispatch settlement applied, now or in
+/// an identical earlier call, otherwise
 /// `stale_lease`, because a lost lease means another claimant owns the row.
 pub(super) const fn settled(settlement: Settlement, label: &'static str) -> &'static str {
     match settlement {
-        Settlement::Applied => label,
+        Settlement::Applied | Settlement::Replayed => label,
         Settlement::StaleLease => "stale_lease",
     }
 }

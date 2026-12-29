@@ -160,7 +160,7 @@ impl Delivery {
     ///
     /// # Panics
     /// Panics when that never happens within [`WAIT`].
-    async fn acknowledged(&self, run: ExecutionId, status: &str) -> Value {
+    pub(super) async fn acknowledged(&self, run: ExecutionId, status: &str) -> Value {
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
             let row: Value = sqlx::query_scalar(

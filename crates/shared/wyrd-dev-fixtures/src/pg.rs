@@ -30,6 +30,10 @@ static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 const PLATFORM_LOGIN: &str = "wyrd_platform";
 /// Per-database setup a DBA performs for a two-login deployment.
 const DATABASE_SETUP: &str = include_str!("../../../../scripts/postgres/test-database-setup.sql");
+/// The prospective `verification_retirement` migration, which no migration
+/// sequence registers.
+const VERIFICATION_RETIREMENT: &str =
+    include_str!("../../../wyrd/wyrd-sql/prospective/verification_retirement.sql");
 /// Pre-migrated template database cloned by [`TestDatabase::create`].
 ///
 /// Created lazily once per Postgres server under [`TEST_TEMPLATE_LOCK_KEY`] so
@@ -207,7 +211,23 @@ impl PgFixture {
         let data_tenant_id = DataTenantId::new_v7();
         let tenant_slug = "test-tenant-1".to_owned();
 
-        Self::start_seeded(data_tenant_id, tenant_slug).await
+        Self::start_seeded(TestDatabase::create().await?, data_tenant_id, tenant_slug).await
+    }
+
+    /// [`Self::start`] on a database that also has the prospective
+    /// `verification_retirement` migration, which no other fixture sees.
+    ///
+    /// Every runtime handle of this fixture, its copies and the processes it
+    /// connects runs that schema's statements. [`Self::attach`] does not: it
+    /// is told only a database name.
+    ///
+    /// # Errors
+    /// Returns [`FixtureError`] when database creation, either migration, or
+    /// seed insert fails.
+    pub async fn start_with_verification_retirement() -> Result<Self, FixtureError> {
+        let mut test_db = TestDatabase::create().await?;
+        test_db.retire_verification().await?;
+        Self::start_seeded(test_db, DataTenantId::new_v7(), "test-tenant-1".to_owned()).await
     }
 
     /// Start a fixture with a caller-supplied tenant slug.
@@ -218,7 +238,12 @@ impl PgFixture {
     /// # Errors
     /// Returns [`FixtureError`] when fixture startup or tenant seeding fails.
     pub async fn start_with_slug(slug: impl Into<String>) -> Result<Self, FixtureError> {
-        Self::start_seeded(DataTenantId::new_v7(), slug.into()).await
+        Self::start_seeded(
+            TestDatabase::create().await?,
+            DataTenantId::new_v7(),
+            slug.into(),
+        )
+        .await
     }
 
     /// Binds to a fixture database another process created and seeded.
@@ -332,7 +357,7 @@ impl PgFixture {
     /// or either fresh runtime pool graph cannot connect.
     pub async fn fresh_runtime_handles(&self) -> Result<(WyrdPostgres, ValaPostgres), SqlError> {
         let dsns = self.runtime_dsns()?;
-        let wyrd = WyrdPostgres::connect_from_dsns(&dsns).await?;
+        let wyrd = self.test_db.connect_wyrd(&dsns).await?;
         let vala = ValaPostgres::connect_from_dsns(&dsns).await?;
         Ok((wyrd, vala))
     }
@@ -437,16 +462,16 @@ impl PgFixture {
         Ok(self.assertion_pool.clone())
     }
 
-    /// Start an isolated fixture and seed the requested tenant identity.
+    /// Serve `test_db` and seed the requested tenant identity in it.
     ///
     /// # Errors
-    /// Returns [`FixtureError`] when database creation, migration, role-handle
-    /// construction, or tenant seeding fails.
+    /// Returns [`FixtureError`] when role-handle construction or tenant
+    /// seeding fails.
     async fn start_seeded(
+        test_db: TestDatabase,
         data_tenant_id: DataTenantId,
         tenant_slug: String,
     ) -> Result<Self, FixtureError> {
-        let test_db = TestDatabase::create().await?;
         let handles = test_db.connect_handles().await?;
         let catalog_dsn = test_db.resolved_dsns()?.catalog();
         let assertion_pool = test_db.superuser_pool().await?;
@@ -528,6 +553,9 @@ struct TestDatabase {
     /// the same database. Only the creator may drop it; an attached handle that
     /// dropped the database would pull it out from under its siblings.
     owned: bool,
+    /// Whether this database has the prospective `verification_retirement`
+    /// migration.
+    verification_retired: bool,
 }
 
 struct TestDbHandles {
@@ -567,6 +595,36 @@ impl TestDatabase {
             name,
             admin_dsn,
             owned: true,
+            verification_retired: false,
+        })
+    }
+
+    /// Applies the prospective `verification_retirement` migration as the
+    /// platform login, which owns every object it changes, in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`SqlError`] when the platform pool cannot connect or the
+    /// migration fails.
+    async fn retire_verification(&mut self) -> Result<(), SqlError> {
+        let owner = self.owner_pool().await?;
+        let applied = sqlx::raw_sql(VERIFICATION_RETIREMENT).execute(&owner).await;
+        owner.close().await;
+        applied.map_err(SqlError::from)?;
+        self.verification_retired = true;
+        Ok(())
+    }
+
+    /// Connect the Wyrd serving handle whose statements match this database's
+    /// schema.
+    ///
+    /// # Errors
+    /// Returns [`SqlError`] when a pool cannot connect.
+    async fn connect_wyrd(&self, dsns: &ResolvedDsns) -> Result<WyrdPostgres, SqlError> {
+        let wyrd = WyrdPostgres::connect_from_dsns(dsns).await?;
+        Ok(if self.verification_retired {
+            wyrd.on_verification_retirement()
+        } else {
+            wyrd
         })
     }
 
@@ -605,6 +663,7 @@ impl TestDatabase {
             name,
             admin_dsn: self.admin_dsn.clone(),
             owned: true,
+            verification_retired: self.verification_retired,
         })
     }
 
@@ -689,6 +748,7 @@ impl TestDatabase {
             name: TEST_TEMPLATE_DATABASE.to_owned(),
             admin_dsn: admin_dsn.clone(),
             owned: false,
+            verification_retired: false,
         };
 
         let setup_and_migrate = async {
@@ -762,6 +822,7 @@ impl TestDatabase {
             name,
             admin_dsn,
             owned: true,
+            verification_retired: false,
         };
         let superuser = test_db.superuser_pool().await?;
         let setup = sqlx::raw_sql(DATABASE_SETUP)
@@ -784,6 +845,7 @@ impl TestDatabase {
             name,
             admin_dsn,
             owned: false,
+            verification_retired: false,
         })
     }
 
@@ -795,7 +857,7 @@ impl TestDatabase {
     /// schema readiness check fails.
     async fn connect_handles(&self) -> Result<TestDbHandles, SqlError> {
         let dsns = self.resolved_dsns()?;
-        let wyrd = WyrdPostgres::connect_from_dsns(&dsns).await?;
+        let wyrd = self.connect_wyrd(&dsns).await?;
         let vala = ValaPostgres::connect_from_dsns(&dsns).await?;
         wyrd.validate_schema().await?;
         let operator_pool = wyrd

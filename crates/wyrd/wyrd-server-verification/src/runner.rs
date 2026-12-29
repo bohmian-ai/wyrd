@@ -1107,7 +1107,7 @@ fn system_principal(system: Option<PrincipalId>) -> Option<PrincipalId> {
 /// `settled` when `settlement` applied, else a stale lease.
 const fn applied(settlement: Settlement, settled: Settled) -> Settled {
     match settlement {
-        Settlement::Applied => settled,
+        Settlement::Applied | Settlement::Replayed => settled,
         Settlement::StaleLease => Settled::Stale,
     }
 }

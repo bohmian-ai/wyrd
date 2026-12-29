@@ -46,6 +46,19 @@ const SETTLING_SQL: &str = r"
               FOR UPDATE) held ON true
 ";
 
+/// Lock the executions `$1` still leased under tokens `$2` in `execution_id`
+/// order, the order `wyrd.renew_verifier_leases` also locks in.
+///
+/// A batch with a group execution settles in several statements, so it takes
+/// every row lock here first; otherwise it could hold a later execution while
+/// waiting for an earlier one that a renewal holds, and deadlock with it.
+const LOCK_LEASED_SQL: &str = r"
+    SELECT 1 FROM wyrd.verification_queue
+     WHERE execution_id = ANY($1) AND lease_token = ANY($2)
+     ORDER BY execution_id
+       FOR NO KEY UPDATE
+";
+
 /// Record group execution `$1`'s verdict `$2`, which later group results of
 /// its binding and group are compared with.
 const RECORD_GROUP_VERDICT_SQL: &str = r"
@@ -250,8 +263,9 @@ impl VerifierExecutionQueue {
     ///
     /// Group executions first lock their binding rows for the rest of the
     /// caller's transaction, then settle after the others, one at a time in
-    /// the order given. Each stores its verdict and compares it with the
-    /// latest other settled group verdict of the same binding and group in
+    /// the order given, once the batch holds every row it can settle. Each
+    /// stores its verdict and compares it with the latest other settled group
+    /// verdict of the same binding and group in
     /// `(settled_at, execution_id)` order: the first result is the baseline
     /// and dispatches nothing, an unchanged verdict dispatches nothing, and a
     /// changed one — including to or from `inconclusive` — dispatches once per
@@ -274,7 +288,7 @@ impl VerifierExecutionQueue {
                 .map(|c| c.lease.execution_id.as_uuid())
                 .collect();
             let settling: Vec<SettlingRow> = sqlx::query_as(SETTLING_SQL)
-                .bind(executions)
+                .bind(&executions)
                 .fetch_all(&mut **conn.transaction())
                 .await?;
             let settling: HashMap<Uuid, SettlingRow> = settling
@@ -285,6 +299,15 @@ impl VerifierExecutionQueue {
                 |index: usize| settling.get(&completions[index].lease.execution_id.as_uuid());
             let (grouped, others): (Vec<usize>, Vec<usize>) = (0..completions.len())
                 .partition(|&index| frozen(index).is_some_and(|row| row.grouped));
+
+            if !grouped.is_empty() && completions.len() > 1 {
+                let tokens: Vec<Uuid> = completions.iter().map(|c| c.lease.token.0).collect();
+                sqlx::query(LOCK_LEASED_SQL)
+                    .bind(&executions)
+                    .bind(tokens)
+                    .execute(&mut **conn.transaction())
+                    .await?;
+            }
 
             let mut settlements = vec![Settlement::StaleLease; completions.len()];
             settle_completions(conn, completions, &others, &mut settlements).await?;

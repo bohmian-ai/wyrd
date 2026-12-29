@@ -423,8 +423,9 @@ async fn batched_and_single_completion_record_extracted_source_alike_after_retir
 /// minutes past due, and consumed by its claim; the same snapshot content
 /// enqueues once whatever its status, while distinct snapshots overlap;
 /// group verdicts are compared in settlement order — baseline, unchanged,
-/// changed — and a replay never recompares. A group refused before
-/// admission is one terminal errored execution with no authority, inputs,
+/// changed — and a replay never recompares. A batch of groups never deadlocks
+/// with a renewal of the same executions, whatever order it is given in. A
+/// group refused before admission is one terminal errored execution with no authority, inputs,
 /// snapshot, or result, which is never claimed; the database rejects any
 /// runnable status, input, window, record, or snapshot field on it.
 ///
@@ -696,20 +697,18 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
     assert_eq!(claimed_earlier.origin, ExecutionOrigin::Group);
     assert_eq!(claimed_earlier.group_id.as_ref(), Some(&group));
     assert_eq!(claimed_earlier.input, ExecutionInput::Grouped);
+    let completion = |claimed: &ClaimedExecution, result_id, verdict| Completion {
+        lease: claimed.lease,
+        result_id,
+        verdict,
+        summary: "verification".into(),
+        drift: None,
+        pr_source_extracted: false,
+    };
     let complete =
         async |conn: &mut TenantConn<'_>, claimed: &ClaimedExecution, result, verdict| {
             queue
-                .complete(
-                    conn,
-                    &Completion {
-                        lease: claimed.lease,
-                        result_id: result,
-                        verdict,
-                        summary: "verification".into(),
-                        drift: None,
-                        pr_source_extracted: false,
-                    },
-                )
+                .complete(conn, &completion(claimed, result, verdict))
                 .await
                 .expect("group settles")
         };
@@ -718,20 +717,31 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         VerificationResultId::new_v7(),
         VerificationResultId::new_v7(),
     );
-    complete(
-        &mut conn,
-        &claimed_later,
-        baseline,
-        VerificationVerdict::Failed,
-    )
-    .await;
-    complete(
-        &mut conn,
-        &claimed_earlier,
-        preceding,
-        VerificationVerdict::Failed,
-    )
-    .await;
+    conn.commit().await.expect("the claims commit");
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let mut renewal = fixture.tenant_conn().await.expect("renewal connection");
+    let renew = async |renewal: &mut TenantConn<'_>, claimed: &ClaimedExecution| {
+        queue
+            .renew(renewal, &[claimed.lease.token], Duration::minutes(5))
+            .await
+            .expect("a renewal never deadlocks with a batch")
+    };
+    // A renewal locks the earlier execution, then the later one, while the
+    // batch, given in the other order, waits for it.
+    renew(&mut renewal, &claimed_earlier).await;
+    let batch = [
+        completion(&claimed_later, baseline, VerificationVerdict::Failed),
+        completion(&claimed_earlier, preceding, VerificationVerdict::Failed),
+    ];
+    let (settled, ()) = tokio::join!(queue.complete_many(&mut conn, &batch), async {
+        await_blocked_backend(&mut renewal).await;
+        renew(&mut renewal, &claimed_later).await;
+        renewal.commit().await.expect("the renewal commits");
+    });
+    assert_eq!(
+        settled.expect("the batch settles after the renewal"),
+        [Settlement::Applied, Settlement::Applied]
+    );
     let third = pinned(
         binding,
         "order-1",

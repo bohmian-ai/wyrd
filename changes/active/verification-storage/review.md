@@ -195,7 +195,18 @@ acceptance remain open.
 ## TASK-012
 
 - **Candidate:** `982dd66b6` (repair of `a4bd27f2c`, plus maintainer `TESTING.md` doc commit `d5205d5a8`; base `5959d0f235`, `main` `5959d0f235`)
+- **Landed:** PR #332 (`29fd06b93c` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 2)
 - **Closed findings:** F1 (captured Verify's `executed_params` and asserted submitted parameters and server-reported `executed.params` match on both Query runs), F2 (asserted absence of `input_digest`, `accepted_revision`, and `accepted_digest` across Verify's search response, both Query responses, and the downloaded CSV).
 - **Summary:** Proved warm Verify facet/request budgets with Status and Verdict explicitly open together (overlapping search, summary, and one shared values request for both fields; closed facets search+summary only; zero warm session reads and single cold session read; 1-request paging/sorting/regrouping/uncached opening and 0-request closing/cached reopening) and the scoped Verify → Query → edited rerun → CSV download journey over HTTP-admitted, runtime-claimed/published executions (including held running executions before progress and a hidden sibling) on an isolated selected `BoardVerify` deployment reusing TASK-011's `ExecutionGrants` while leaving the shared ordinary Board server intact. Also includes maintainer's `TESTING.md` single-command handoff Clippy update.
+
+## TASK-014
+
+- **Candidate:** `ad11e871c` (base `29fd06b93c`, `main` `29fd06b93c`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `FIX_REQUIRED` (Round 1)
+- **Open findings:**
+  - **F1 (REQ-012, `TASK-001#shared-proof`, `TESTING.md`):** Two approval journeys (`an_agent_approves_a_pending_signoff` in MCP and `test_a_person_approves_the_pending_signoff` in Python) failed locally and were repaired without rerunning. Rerun only those two exact selectors after their fixes (no full journey sweep).
+  - **F2 (`AGENTS.md` rustdoc):** `crates/vala/vala-verify/src/state.rs:973,1263` (`LIMITED` items) and `crates/wyrd/wyrd-server-outbox/src/scribe_outbox.rs:3066` (`intake_batch_key_is_deterministic_and_distinct`, including `# Panics`) lack required rustdoc.
+- **Cleared:** Exact `R100` promotion of `20261220100000_verification_progress.sql` and fresh-install SQL proof; removal of serving-only paths/switches and relation switch across owners; grant guidance, saved SQL, and examples; all eight activation product fixes (including closing TASK-010's `waiting` vs `pending` discrepancy); cut-read port from `wyrd-vortex` `239d01fe0e` verified consistent; `wyrd-client` `resume_run_seeds_parameter_and_upload_caches_from_readback` failure confirmed unrelated (base mock omission); `git diff --check` clean.

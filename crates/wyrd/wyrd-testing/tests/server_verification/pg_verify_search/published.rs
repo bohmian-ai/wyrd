@@ -1040,7 +1040,7 @@ async fn a_replayed_occurrence_opens_only_files_that_may_hold_it() {
 
     let tenant = board.server.data_tenant_id();
     let scheduler = scheduler(&board.server);
-    scheduler.hand_back_unresolved(tenant, replayed.clone());
+    scheduler.hand_back_unresolved(tenant, &replayed);
     let reported = scheduler.replay_pass(&CancellationToken::new()).await;
     let outcomes: Vec<_> = reported.iter().map(|tick| tick.outcome).collect();
     let named = ScheduleOutcome::Replayed {

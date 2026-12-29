@@ -426,7 +426,7 @@ impl OutboxSink for SubmissionSink {
                     replies.push(item.queued().reply.as_ref());
                 }
                 Admission::Scheduled(admission) => {
-                    scheduled.push((admission, item.queued().claim.as_deref()));
+                    scheduled.push((admission, item.queued().claim.as_ref()));
                 }
                 Admission::Grouped(admission) => grouped.push(admission),
                 Admission::PullRequest(admission) => {

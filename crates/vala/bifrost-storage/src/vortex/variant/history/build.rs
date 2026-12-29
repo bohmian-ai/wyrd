@@ -22,23 +22,14 @@ impl HistoryBuilder {
     /// When a row alone exceeds the working budget, earlier bindings are admitted before later
     /// ones.
     ///
-    /// # Errors
-    ///
-    /// Returns [`HistoryError::InvalidInput`] when a path is declared twice.
-    pub fn new(scope: HistoryScope, bindings: Vec<HistoryBinding>) -> Result<Self, HistoryError> {
-        for (index, binding) in bindings.iter().enumerate() {
-            let same = |before: &HistoryBinding| {
-                before.field_id == binding.field_id && before.path == binding.path
-            };
-            if bindings[..index].iter().any(same) {
-                return Err(HistoryError::InvalidInput("path declared twice"));
-            }
-        }
-        Ok(Self {
+    /// The declarations are checked by [`Self::build`], under its cancellation signal.
+    #[must_use]
+    pub fn new(scope: HistoryScope, bindings: Vec<HistoryBinding>) -> Self {
+        Self {
             scope: Arc::new(scope),
             bindings,
             hash_mask: u64::MAX,
-        })
+        }
     }
 
     /// Store the rows of `columns`, which are in their final order.
@@ -51,10 +42,11 @@ impl HistoryBuilder {
     /// # Errors
     ///
     /// Returns [`HistoryError::InvalidInput`] for columns that are not equally long canonical
-    /// Variant storage or a binding without its column, [`HistoryError::InvalidVariant`] for a
-    /// malformed value, [`HistoryError::InvalidParts`] for parts that do not match a shared
-    /// array, [`HistoryError::Capacity`] when the unshared rows alone exceed the grant,
-    /// [`HistoryError::Cancelled`] on cancellation and [`HistoryError::Codec`] when Zstd fails.
+    /// Variant storage, a binding without its column or a path declared twice,
+    /// [`HistoryError::InvalidVariant`] for a malformed value, [`HistoryError::InvalidParts`]
+    /// for parts that do not match a shared array, [`HistoryError::Capacity`] when the unshared
+    /// rows alone exceed the grant, [`HistoryError::Cancelled`] on cancellation and
+    /// [`HistoryError::Codec`] when Zstd fails.
     pub fn build(
         &self,
         columns: &[HistoryColumn<'_>],
@@ -207,7 +199,7 @@ impl HistoryBuilder {
     /// # Errors
     ///
     /// Returns [`Stop::Full`] when the positions do not fit and [`Stop::Fail`] for a binding
-    /// without exactly one column or on cancellation.
+    /// without exactly one column, a path declared twice or on cancellation.
     fn binding_columns(
         &self,
         views: &[Column<'_>],
@@ -215,7 +207,17 @@ impl HistoryBuilder {
         meter: &mut Meter<'_>,
     ) -> Result<Vec<usize>, Stop> {
         let mut positions = budget.exact(self.bindings.len())?;
-        for binding in &self.bindings {
+        for (index, binding) in self.bindings.iter().enumerate() {
+            // ponytail: tables declare a few arrays, so every pair is compared; index the paths
+            // if that changes.
+            for before in &self.bindings[..index] {
+                meter.entries(1)?;
+                if before.field_id == binding.field_id
+                    && same_path(&before.path, &binding.path, meter)?
+                {
+                    return Err(HistoryError::InvalidInput("path declared twice").into());
+                }
+            }
             let mut named = None;
             for (at, view) in views.iter().enumerate() {
                 meter.entries(1)?;
@@ -227,6 +229,28 @@ impl HistoryBuilder {
         }
         Ok(positions)
     }
+}
+
+/// Whether two declared paths have the same keys.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
+fn same_path(
+    left: &[String],
+    right: &[String],
+    meter: &mut Meter<'_>,
+) -> Result<bool, HistoryError> {
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    for (left, right) in left.iter().zip(right) {
+        meter.entries(1)?;
+        if !meter.same(left.as_bytes(), right.as_bytes())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// View every input column as canonical Variant storage.

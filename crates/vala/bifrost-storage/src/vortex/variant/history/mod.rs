@@ -316,10 +316,10 @@ impl HistorySegment {
         let decoder_calls = decoder.calls.clone();
         drop((decoder, scratch));
 
-        let mut columns: Vec<ArrayRef> = budget
-            .exact(out.len())
+        let mut arrays: Vec<ArrayRef> = budget
+            .exact(out.len() * replay::chunks(rows.len()))
             .map_err(|stop| stop.mandatory(granted))?;
-        let mut retained = columns.capacity() * size_of::<ArrayRef>();
+        let mut retained = arrays.capacity() * size_of::<ArrayRef>();
         for column in &out {
             meter.entries(1)?;
             retained += column.heap_bytes();
@@ -329,12 +329,13 @@ impl HistorySegment {
         let charge = Arc::new(grant.split(retained));
         for column in out {
             meter.entries(1)?;
-            columns.push(column.finish(&charge));
+            column.finish(&charge, &mut arrays, &mut meter)?;
         }
         drop(grant);
         meter.check()?;
         Ok(HistoryRows {
-            columns,
+            arrays,
+            chunks: replay::chunks(rows.len()),
             decoded_bytes,
             references,
             #[cfg(test)]
@@ -389,8 +390,10 @@ impl HistorySegment {
 /// Reopened rows and what reading them cost.
 #[derive(Debug)]
 pub struct HistoryRows {
-    /// One array per input column, in input order.
-    columns: Vec<ArrayRef>,
+    /// The arrays of the first input column in row order, then those of the next.
+    arrays: Vec<ArrayRef>,
+    /// Arrays per column, at least one.
+    chunks: usize,
     /// Uncompressed bytes decoded.
     decoded_bytes: usize,
     /// Shared references followed.
@@ -401,10 +404,13 @@ pub struct HistoryRows {
 }
 
 impl HistoryRows {
-    /// The rows as canonical Variant storage, one array per input column in input order.
-    #[must_use]
-    pub fn columns(&self) -> &[ArrayRef] {
-        &self.columns
+    /// The rows as canonical Variant storage, one list of arrays per input column in input
+    /// order.
+    ///
+    /// The arrays of a list hold consecutive rows. Every list is split at the same rows and
+    /// holds at least one array, so equally placed arrays of all lists form a batch.
+    pub fn columns(&self) -> impl ExactSizeIterator<Item = &[ArrayRef]> {
+        self.arrays.chunks_exact(self.chunks)
     }
 
     /// Uncompressed bytes decoded to produce the rows.

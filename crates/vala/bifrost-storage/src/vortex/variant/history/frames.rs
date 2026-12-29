@@ -181,9 +181,12 @@ impl FrameWriter<'_> {
             .map_err(|_| HistoryError::Codec)?;
         self.scratch.raw.clear();
         self.budget.reserve(&mut self.frames, 1, meter)?;
-        self.budget.charge(self.scratch.packed.len())?;
+        // Poorly compressible content can grow past one interval, so the copy is split.
+        let mut bytes = self.budget.exact(self.scratch.packed.len())?;
+        self.budget
+            .append(&mut bytes, &self.scratch.packed, meter)?;
         self.frames.push(Frame {
-            bytes: Box::from(self.scratch.packed.as_slice()),
+            bytes: bytes.into_boxed_slice(),
             raw_len: u32::try_from(raw_len).map_err(|_| HistoryError::Codec)?,
         });
         Ok(())
@@ -425,8 +428,8 @@ impl<'a> DecodedFrames<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`Stop::Full`] when the content does not fit and [`Stop::Fail`] on corruption or
-    /// cancellation.
+    /// Returns [`Stop::Full`] when the content does not fit and [`Stop::Fail`] on cancellation
+    /// or corruption, which includes a wanted frame recorded as longer than [`FRAME_BYTES`].
     pub(super) fn load(
         &mut self,
         decoder: &mut FrameDecoder,
@@ -437,6 +440,9 @@ impl<'a> DecodedFrames<'a> {
         for (slot, frame) in self.slots.iter().zip(self.frames) {
             meter.entries(1)?;
             if let Slot::Wanted = slot {
+                if frame.raw_len as usize > FRAME_BYTES {
+                    return Err(HistoryError::Corrupt.into());
+                }
                 total += frame.raw_len as usize;
             }
         }

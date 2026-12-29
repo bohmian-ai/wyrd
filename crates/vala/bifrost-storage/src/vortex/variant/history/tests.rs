@@ -154,13 +154,9 @@ fn scope(access: String) -> Arc<HistoryScope> {
 }
 
 /// A builder for `bindings` in one fixed scope.
-///
-/// # Panics
-///
-/// Panics when a path is declared twice.
 fn builder(bindings: &[HistoryBinding]) -> HistoryBuilder {
     let scope = scope("deployment-1".to_owned());
-    HistoryBuilder::new((*scope).clone(), bindings.to_vec()).expect("bindings are distinct")
+    HistoryBuilder::new((*scope).clone(), bindings.to_vec())
 }
 
 /// One Variant column holding `rows`.
@@ -275,6 +271,18 @@ fn replay(segment: &HistorySegment, rows: &[usize]) -> Result<HistoryRows, Histo
     segment.replay(rows, grant(&new_pool(), AMPLE), &CancellationToken::new())
 }
 
+/// The first column of `rows` as one array.
+///
+/// # Panics
+///
+/// Panics when the rows were split over several arrays.
+fn only(rows: &HistoryRows) -> &ArrayRef {
+    let Some([array]) = rows.columns().next() else {
+        panic!("expected one array");
+    };
+    array
+}
+
 /// The value of one row, or `None` for a null row.
 ///
 /// # Panics
@@ -300,14 +308,10 @@ fn assert_replays(segment: &HistorySegment, expected: &ArrayRef) {
     let all: Vec<usize> = (0..expected.len()).collect();
     let rows = replay(segment, &all).expect("every row replays");
     for row in all {
-        assert_eq!(
-            cell(&rows.columns()[0], row),
-            cell(expected, row),
-            "row {row}"
-        );
+        assert_eq!(cell(only(&rows), row), cell(expected, row), "row {row}");
         let alone = replay(segment, &[row]).expect("the row replays");
         assert_eq!(
-            cell(&alone.columns()[0], 0),
+            cell(only(&alone), 0),
             cell(expected, row),
             "row {row} alone"
         );
@@ -392,7 +396,8 @@ fn retained(segment: &HistorySegment) -> usize {
     } = shared(segment);
     let scope = &segment.scope;
     // The scope is shared with its builder behind two reference counts.
-    let scope = 16 + size_of::<HistoryScope>() + scope.access.len() + scope.table.name.len();
+    let scope =
+        16 + size_of::<HistoryScope>() + scope.access.capacity() + scope.table.name.capacity();
     // Frame headers are 24 bytes, positions 12 and references 4.
     scope
         + size_of::<Region>()
@@ -552,13 +557,14 @@ fn two_bindings_share_one_residual() {
     );
     assert_replays(&segment, &values);
     let reopened = replay(&segment, &[0]).expect("the row replays");
-    let value = cell(&reopened.columns()[0], 0).expect("the row is present");
+    let value = cell(only(&reopened), 0).expect("the row is present");
     let restored = value.get_object_field("k.v").expect("the text is present");
     assert_eq!(restored.as_string(), Some(text.as_str()));
 }
 
 /// A malformed value, a number Wyrd does not store or fields claiming the same bytes fail the
 /// build even when no binding looks at them, exactly where the ingest validator refuses them.
+/// So does a path declared twice.
 ///
 /// # Panics
 ///
@@ -568,6 +574,9 @@ fn invalid_variant_fails_the_build() {
     let valid = EncodedVariant::from_json(&json!({"a": ["b"]})).expect("fixture is a Variant");
     let mut value = valid.value().to_vec();
     value.truncate(value.len() - 1);
+    let twice = builder(&[native(&["a"]), json_text(&["a"])]);
+    let declared = build_with(&twice, &column(&[json!({"a": []})]), &[], AMPLE);
+    assert!(matches!(declared, Err(HistoryError::InvalidInput(_))));
     // A numeric primitive is its type id, a scale for decimals, then little-endian bytes.
     let number = |id: u8, scale: Option<u8>, bytes: &[u8]| {
         let mut value = vec![id << 2];
@@ -640,10 +649,7 @@ fn values_at_the_size_limit_are_never_rebuilt_larger() {
         let segment = build(&[native(&["m"])], &values, &[]);
         assert_eq!(segment.shared_rows(), shared_rows);
         assert_eq!(
-            cell(
-                &replay(&segment, &[0]).expect("the row replays").columns()[0],
-                0
-            ),
+            cell(only(&replay(&segment, &[0]).expect("the row replays")), 0),
             cell(&values, 0)
         );
     }
@@ -1015,7 +1021,7 @@ fn replay_decodes_only_the_selected_branches() {
     let with_b = (0..6)
         .filter(|row| {
             let rows = replay(&branches.segment, &[*row]).expect("the row replays");
-            let values = rows.columns()[0].as_struct().column(1).clone();
+            let values = only(&rows).as_struct().column(1).clone();
             count(values.as_binary::<i32>().value(0), b) == 1
         })
         .count();
@@ -1079,6 +1085,7 @@ fn damaged_branches_fail_without_partial_rows() {
     damage(|region| region.pieces[5] = 40);
     damage(|region| region.blobs[2].len += 1);
     damage(|region| region.blobs[2].frame = 40);
+    damage(|region| region.frames[region.blobs[2].frame as usize].raw_len = 65_537);
     damage(|region| {
         let frame = &mut region.frames[region.blobs[2].frame as usize];
         frame.bytes = frame.bytes[..frame.bytes.len() / 2].into();
@@ -1091,6 +1098,18 @@ fn damaged_branches_fail_without_partial_rows() {
             Err(HistoryError::InvalidSelection)
         ));
     }
+
+    // An unshared region reads its frames through the same check.
+    let mut ordinary = build(&[], &branches.values, &[]);
+    replay(&ordinary, &[0]).expect("the undamaged row replays");
+    let Stored::Ordinary(region) = &mut ordinary.regions[0].stored else {
+        panic!("nothing is declared");
+    };
+    region.frames[0].raw_len = 65_537;
+    assert!(matches!(
+        replay(&ordinary, &[0]),
+        Err(HistoryError::Corrupt)
+    ));
 
     // Two JSON elements in neighboring frames; any bytes would do for the first one.
     let [a, b] = [22, 23].map(|seed| format!("\"{}\"", varied(seed, 40_000)));
@@ -1270,8 +1289,8 @@ fn charges_follow_the_last_owner() {
     assert!(watched.cancel.is_cancelled(), "the pool saw the release");
     assert!(!watched.early.load(Ordering::Relaxed));
     drop(segment);
-    assert!(pool.reserved() >= rows.columns()[0].get_array_memory_size());
-    let kept = rows.columns()[0].as_struct().column(1).slice(1, 1);
+    assert!(pool.reserved() >= only(&rows).get_array_memory_size());
+    let kept = only(&rows).as_struct().column(1).slice(1, 1);
     let charged = pool.reserved();
     drop(rows);
     assert_eq!(pool.reserved(), charged);
@@ -1376,6 +1395,86 @@ fn cancellation_interrupts_long_work() {
         .replay(&[0], grant(&replay_pool, AMPLE), &late);
     assert!(matches!(read, Err(HistoryError::Cancelled)));
     assert_eq!((pool.reserved(), replay_pool.reserved()), (0, 0));
+}
+
+/// Work on many small entries stops within one interval too: the arrays of a long selection, and
+/// the supplied parts of one short element.
+///
+/// # Panics
+///
+/// Panics when either runs on after cancellation, keeps a charge, or a long selection is not
+/// reopened exactly in arrays short enough to check between two cancellation checks.
+#[test]
+fn cancellation_interrupts_many_small_entries() {
+    let rows: Vec<Value> = (0..9_000).map(|row| json!(row)).collect();
+    let mut values = VariantColumnBuilder::with_capacity(rows.len());
+    for (row, value) in rows.iter().enumerate() {
+        // Nulls only in the last array, so every array needs its own validity.
+        if row > 8_500 && row % 3 == 0 {
+            values.append_null();
+        } else {
+            values.append(&EncodedVariant::from_json(value).expect("fixture is a Variant"));
+        }
+    }
+    let values = values.finish();
+    let all: Vec<usize> = (0..rows.len()).collect();
+    let reopened = replay(&build(&[], &values, &[]), &all).expect("the rows replay");
+    let arrays = reopened.columns().next().expect("one column");
+    let mut next = 0;
+    for array in arrays {
+        let offsets = array.as_struct().column(1).as_binary::<i32>().offsets();
+        assert!(offsets.len() <= 8_192);
+        for row in 0..array.len() {
+            assert_eq!(cell(array, row), cell(&values, next));
+            next += 1;
+        }
+    }
+    assert_eq!(next, rows.len());
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let pool = new_pool();
+    let charge = Arc::new(grant(&pool, AMPLE));
+    let mut budget = Budget::new(AMPLE);
+    let mut out = ColumnOut::new(rows.len(), &mut budget).expect("the budget is ample");
+    for _ in &rows {
+        out.end_row(false).expect("the offsets fit");
+    }
+    let mut finished = Vec::new();
+    let stopped = out.finish(&charge, &mut finished, &mut Meter::new(&cancelled));
+    assert!(matches!(stopped, Err(HistoryError::Cancelled)));
+    assert!(finished.len() < arrays.len());
+    drop((finished, charge));
+    assert_eq!(pool.reserved(), 0);
+
+    // One JSON string whose every byte is a part, so its envelope is only zero lengths. The
+    // budget holds that envelope but not its interned copy, the next step after it.
+    let text = "x".repeat(9_000);
+    let values = column(&[json!(format!("[\"{text}\"]"))]);
+    let start = text_range(&values, 0, &text, 0).start;
+    let parts: Vec<HistoryPart> = (start..start + text.len())
+        .map(|at| HistoryPart {
+            row: 0,
+            binding: 0,
+            range: at..at + 1,
+            class: HistoryClass::RESTRICTED,
+        })
+        .collect();
+    let view = Column::new(FIELD, &values).expect("the column is Variant storage");
+    let source = Source::new(view.cell(0).expect("the row is present")).expect("it is valid");
+    let input = RowInput {
+        columns: &[view],
+        bindings: &[json_text(&[])],
+        binding_columns: &[0],
+    };
+    let live = CancellationToken::new();
+    for (token, expected) in [(&live, true), (&cancelled, false)] {
+        let mut region = OpenRegion::new(u64::MAX);
+        let mut budget = Budget::new(25_400);
+        let mut meter = Meter::new(token);
+        let admitted = region.admit(&input, &[Some(source)], &parts, &mut budget, &mut meter);
+        assert_eq!(admitted.is_ok(), expected);
+    }
 }
 
 /// The canonical buffers of one column without null rows, in the order the control packs them.
@@ -1519,13 +1618,13 @@ fn ordinary_bytes(segment: &HistorySegment) -> usize {
 /// Panics when a tie or a loss is shared, or a saving of one byte is not.
 #[test]
 fn sharing_without_a_saving_is_declined() {
-    // Each byte of the access boundary costs one retained byte, which places the decision
+    // Each byte allocated for the access boundary, used or not, costs one retained byte, which places the decision
     // exactly at a tie and one byte below it.
     let values = sixteen_calls();
     let ordinary = ordinary_cost(&values);
     let with_access = |len: usize| {
         let mut builder = builder(&[native(&["messages"])]);
-        builder.scope = scope("x".repeat(len));
+        builder.scope = scope(String::with_capacity(len));
         build_with(&builder, &values, &[], AMPLE).expect("the build is ample")
     };
     let tie = ordinary - retained(&with_access(0));

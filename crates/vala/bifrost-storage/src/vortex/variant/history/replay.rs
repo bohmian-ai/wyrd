@@ -23,7 +23,9 @@ use crate::resources::memory::TrackedReservation;
 
 /// Header bytes of a long string.
 const LONG_HEADER: usize = 5;
-/// Charge for the Arrow objects around one output column, besides its buffers.
+/// Most rows of one output array. Its offsets stay within one cancellation interval.
+const CHUNK_ROWS: usize = 4_096;
+/// Charge for the Arrow objects around one output array, besides its buffers.
 ///
 /// They are three arrays, their field list and an owner with its reference counts for each of
 /// five buffers, which take about 1.7 KB.
@@ -45,6 +47,11 @@ pub(super) struct ColumnOut {
     nulls: usize,
 }
 
+/// Arrays holding an output column of `rows` rows, at least one.
+pub(super) fn chunks(rows: usize) -> usize {
+    rows.div_ceil(CHUNK_ROWS).max(1)
+}
+
 impl ColumnOut {
     /// An empty column with offsets, validity and its later Arrow objects charged for `rows`.
     ///
@@ -52,7 +59,7 @@ impl ColumnOut {
     ///
     /// Returns [`Stop::Full`] when they do not fit.
     pub(super) fn new(rows: usize, budget: &mut Budget) -> Result<Self, Stop> {
-        budget.charge(ARRAY_BYTES)?;
+        budget.charge(chunks(rows) * ARRAY_BYTES)?;
         let mut column = Self {
             metadata: Vec::new(),
             metadata_ends: budget.exact(rows + 1)?,
@@ -89,7 +96,7 @@ impl ColumnOut {
 
     /// Bytes this column keeps allocated once finished.
     pub(super) fn heap_bytes(&self) -> usize {
-        ARRAY_BYTES
+        chunks(self.value_ends.len() - 1) * ARRAY_BYTES
             + self.metadata.capacity()
             + self.value.capacity()
             + self.validity.capacity()
@@ -97,29 +104,52 @@ impl ColumnOut {
     }
 
     /// Hand the column out as canonical Variant storage that holds `charge` while any of its
-    /// buffers is alive.
+    /// buffers is alive, appending one array to `out` for every [`CHUNK_ROWS`] rows.
     ///
-    /// Arrow checks the offsets once more in a single pass, which the caller cannot interrupt.
-    pub(super) fn finish(self, charge: &Arc<TrackedReservation>) -> ArrayRef {
+    /// Arrow checks all offsets of an array in one pass, so the length of each array bounds the
+    /// work between two cancellation checks. The arrays of a column share its buffers, and a
+    /// column without rows still gives one empty array. `out` has room for all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
+    pub(super) fn finish(
+        self,
+        charge: &Arc<TrackedReservation>,
+        out: &mut Vec<ArrayRef>,
+        meter: &mut Meter<'_>,
+    ) -> Result<(), HistoryError> {
         let rows = self.value_ends.len() - 1;
-        let child = |ends: Vec<i32>, bytes: Vec<u8>| -> ArrayRef {
-            let ends = ScalarBuffer::new(charged(ends, charge), 0, rows + 1);
-            Arc::new(BinaryArray::new(
-                OffsetBuffer::new(ends),
-                charged(bytes, charge),
-                None,
-            ))
-        };
-        let nulls = (self.nulls > 0)
-            .then(|| NullBuffer::new(BooleanBuffer::new(charged(self.validity, charge), 0, rows)));
-        Arc::new(StructArray::new(
-            variant_storage_fields(),
-            vec![
-                child(self.metadata_ends, self.metadata),
-                child(self.value_ends, self.value),
-            ],
-            nulls,
-        ))
+        let children = [
+            (self.metadata_ends, self.metadata),
+            (self.value_ends, self.value),
+        ]
+        .map(|(ends, bytes)| (charged(ends, charge), charged(bytes, charge)));
+        let validity = (self.nulls > 0).then(|| charged(self.validity, charge));
+        for chunk in 0..chunks(rows) {
+            let first = chunk * CHUNK_ROWS;
+            let len = (rows - first).min(CHUNK_ROWS);
+            let mut arrays: Vec<ArrayRef> = Vec::with_capacity(children.len());
+            for (ends, bytes) in &children {
+                meter.entries(len + 1)?;
+                let ends = ScalarBuffer::new(ends.clone(), first, len + 1);
+                arrays.push(Arc::new(BinaryArray::new(
+                    OffsetBuffer::new(ends),
+                    bytes.clone(),
+                    None,
+                )));
+            }
+            let nulls = validity
+                .as_ref()
+                .map(|bits| NullBuffer::new(BooleanBuffer::new(bits.clone(), first, len)))
+                .filter(|nulls| nulls.null_count() > 0);
+            out.push(Arc::new(StructArray::new(
+                variant_storage_fields(),
+                arrays,
+                nulls,
+            )));
+        }
+        Ok(())
     }
 }
 

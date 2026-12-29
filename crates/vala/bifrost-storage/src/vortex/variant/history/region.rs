@@ -372,6 +372,7 @@ impl OpenRegion {
                 envelope.clear();
                 let mut at = element.start;
                 for part in own {
+                    meter.entries(1)?;
                     let mut sink = Growing {
                         out: envelope,
                         budget,

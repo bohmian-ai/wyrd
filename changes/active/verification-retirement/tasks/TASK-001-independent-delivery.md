@@ -1,7 +1,7 @@
 ---
 id: TASK-001
 kind: implementation
-status: ready
+status: review
 spec: SPEC-verification-retirement
 spec_revision: 1
 requirements: [REQ-002, REQ-008, REQ-009, REQ-012, REQ-013]
@@ -113,6 +113,37 @@ and nonblocking audit. Never send while settling the job.
    where a replay currently looks like an applied completion. Lose the
    completion reply and retry. Distinguish new winners, replays and stale
    leases. A stale item must not suppress a healthy neighbor.
+
+   **Evidence** at `0fa00c5ad1a14689ab1e44e50cf2f73a6b9a6f21`. This run
+   also covers entry 2: 15 selected, 15 passed.
+
+   ```bash
+   scripts/postgres/with-test-postgres.sh -- mise exec -- \
+     cargo nextest run --locked -p wyrd-sql --test integration --no-tests=fail \
+     -E 'test(/^pg_verifier_executions::completion::/) or test(=pg_verification_activation::a_repeated_completion_keeps_its_dispatches_and_version) or test(=pg_verification_progress::only_committed_lifecycle_changes_are_published)'
+   ```
+
+   In `pg_verifier_executions::completion`, each case below passed on the
+   installed schema and, as `*_after_retirement`, on the prospective one:
+   - `a_batch_completes_many_executions_like_complete`: a repeat after a lost
+     reply answers `Replayed`, a new winner `Applied` and a lost lease or
+     another result `StaleLease`. Single and batch answers match. Stale items
+     hold back no neighbor, even one for the same execution.
+   - `batched_and_single_completion_record_extracted_source_alike`: single and
+     batch completions record the pull request source alike.
+   - `group_snapshots_are_idempotent_and_react_in_settlement_order`: a replay
+     never recompares a verdict. A group batch does not deadlock with a lease
+     renewal that locks the same executions in the opposite order.
+
+   `a_repeated_completion_keeps_its_dispatches_and_version` and
+   `only_committed_lifecycle_changes_are_published` passed on the installed
+   schema: a replay changes no dispatch or lifecycle version.
+   `a_dispatch_outlives_its_removed_execution` checks that the old function
+   signature is gone and its replacement has the same grants.
+
+   Limit: on the installed schema, a repeat racing the first completion before
+   it commits can answer `Applied`. The dispatch key still prevents a second
+   dispatch. The prospective function has no such gap.
 2. **REQ-002, REQ-008, REQ-009.** **Same SQL fixture.** Extend
    [dispatch uniqueness](../../../../crates/wyrd/wyrd-sql/tests/integration/pg_verifier_executions.rs#L2095).
    Roll back a failed verdict, then commit and replay. Expect zero then
@@ -120,6 +151,20 @@ and nonblocking audit. Never send while settling the job.
    Claim and exhaust without it, verifying attribution, isolation and
    sibling independence. Reuse [deadline and fencing cases](../../../../crates/wyrd/wyrd-sql/tests/integration/pg_verifier_executions.rs#L2831).
    A missing join result must not silently strand work.
+
+   **Evidence**: the entry 1 run, in `pg_verifier_executions::completion`.
+   - `failed_binding_runs_dispatch_each_distinct_operator_once`, both schemas:
+     zero dispatches after rollback, one per distinct frozen target after
+     commit, and the same dispatch IDs after replay.
+   - `a_dispatch_outlives_its_removed_execution`, prospective schema: with the
+     queue row deleted, a claim keeps the owner, origin, principals and
+     accepted authority. One dispatch delivers while its sibling exhausts with
+     the same attribution. Another tenant can neither claim nor exhaust them.
+   - `dispatch_delivery_obeys_budget_deadline_and_fencing` and
+     `expired_dispatch_deadline_fails_without_a_claim`, both schemas: attempt
+     budget, lease fencing and deadline hold.
+
+   Limit: the test deletes the queue row directly. No deletion worker exists yet.
 3. **REQ-008, REQ-012, REQ-013.** **Delivery journey.** Use the scheduled
    failure above. Hold a pending dispatch, remove the completed job as
    a fixture and restart before the five-minute deadline. With the job
@@ -130,3 +175,49 @@ and nonblocking audit. Never send while settling the job.
    grant cannot widen the original ceiling. Reuse [transient retry](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_operator_delivery.rs#L2416)
    for stable dispatch identity. Do not repeat the provider matrix.
    This proves independence, not production cleanup.
+
+   **Evidence** at `0fa00c5ad1a14689ab1e44e50cf2f73a6b9a6f21`: 4 selected,
+   4 passed.
+
+   ```bash
+   mise run dev:journey -- server_verification 'test(=pg_operator_delivery::removed_job::a_scheduled_failure_is_delivered_after_its_job_is_removed) or test(=pg_operator_delivery::removed_job::a_removed_job_still_bounds_its_dispatch_authority) or test(=pg_operator_delivery::revoked_owner_stops_the_retry_before_the_provider) or test(=pg_operator_delivery::retry_delivers_the_frozen_destination_after_an_edit)'
+   ```
+
+   - `a_scheduled_failure_is_delivered_after_its_job_is_removed`: after removal
+     and restart, each of two held dispatches keeps its ID and sends one
+     request. The delivery history serves the `delivered` attempt.
+   - `a_removed_job_still_bounds_its_dispatch_authority`: after removal and
+     restart, an owner revoked before the attempt and an owner granted access
+     only after the failure are both refused with `authority_refused` on
+     attempt 1. The provider receives nothing. That code rules out expiry.
+   - `revoked_owner_stops_the_retry_before_the_provider` and
+     `retry_delivers_the_frozen_destination_after_an_edit`: with the job
+     present on the installed schema, revocation stops a retry and a transient
+     failure retries under the same dispatch ID.
+
+   The removed-job cases check that the connected server resolves only the
+   prospective completion function. Transient retry was not repeated with the
+   job removed.
+
+   **Other checks** at the same revision, all passing:
+
+   ```bash
+   mise exec -- cargo nextest run --locked -p wyrd-testing --lib --no-tests=fail -E 'test(/cell_tests::/)'  # 1 passed
+   mise exec -- cargo clippy --locked -p wyrd-sql --lib --test integration -p wyrd-dev-fixtures -p wyrd-server-verification -p wyrd-testing --test server_verification -- -D warnings
+   mise run fmt:check
+   mise exec -- git diff --check 67e17bdf2..HEAD
+   ```
+
+   `cell_tests.rs` is an unchanged test moved out of `server.rs`, which is over
+   the line ceiling and cannot grow to hold the fixture option.
+
+   **Not run at this revision:** three `server_verification` journeys whose
+   assertions changed because replays no longer write and both paths call one
+   function. They compile under Clippy and need the selected CI run:
+   `a_completion_whose_reply_is_lost_settles_once`,
+   `failed_group_commits_retry_as_groups` and
+   `a_completion_without_its_flush_task_settles_alone_and_records_completed`.
+
+   **Left out of scope:** unrelated timing fixes were reverted. In
+   `pg_verification_runtime.rs`, `published()` still panics if polled before
+   the first publication, as it does on the base revision.

@@ -1384,7 +1384,8 @@ async fn keyed_batches_cost_the_same_statements_at_any_size() {
 }
 
 /// The current versions of one execution and of fifty are read in one
-/// statement, which returns exactly the listed executions the queue holds.
+/// statement, which returns exactly those. One the queue does not hold is left
+/// out.
 ///
 /// # Panics
 /// Panics when the read costs more, or returns another execution or misses
@@ -1398,7 +1399,7 @@ async fn current_lifecycles_cost_one_statement_at_any_size() {
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
     let (owner, _) = declare_service(&mut conn, &alice, "svc").await;
     let custom = register_verifier(&mut conn, &alice, "custom", custom_drift()).await;
-    let batch: Vec<_> = (0..51)
+    let batch: Vec<_> = (0..50)
         .map(|_| submission(authority(&alice), request(&custom, &owner), None))
         .collect();
     let accepted = queue
@@ -1406,12 +1407,10 @@ async fn current_lifecycles_cost_one_statement_at_any_size() {
         .await;
     accepted.expect("the batch accepts");
     let queued: Vec<_> = batch.iter().map(|queued| queued.execution_id).collect();
-    let absent = submission(authority(&alice), request(&custom, &owner), None).execution_id;
     for count in [1, 50] {
-        let asked: Vec<_> = queued[..count].iter().copied().chain([absent]).collect();
         capture.take();
         let current = queue
-            .current_lifecycles(&mut conn, &asked)
+            .current_lifecycles(&mut conn, &queued[..count])
             .instrument(tracing::info_span!("measured"))
             .await
             .expect("the versions read");
@@ -1422,6 +1421,13 @@ async fn current_lifecycles_cost_one_statement_at_any_size() {
         held.sort_unstable_by_key(ExecutionId::as_uuid);
         assert_eq!(read, held, "{count} executions");
     }
+    let absent = submission(authority(&alice), request(&custom, &owner), None).execution_id;
+    let current = queue
+        .current_lifecycles(&mut conn, &[absent, queued[0]])
+        .await
+        .expect("the versions read");
+    let read: Vec<_> = current.rows.iter().map(|row| row.execution_id).collect();
+    assert_eq!(read, [queued[0]], "one the queue does not hold is left out");
 }
 
 /// Revoke `principal` the way its revocation does: suspend the account, then

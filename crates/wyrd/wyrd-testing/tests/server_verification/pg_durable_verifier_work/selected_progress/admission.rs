@@ -398,6 +398,107 @@ async fn a_retry_the_next_day_keeps_the_accepted_execution() {
     site.server.shutdown().await.expect("the server stops");
 }
 
+/// One commit decides three requests under a key: it admits the first, replays
+/// it for the second and refuses the third, whose content differs. Its reply is
+/// lost, and before the writer looks again the execution ends and its key's
+/// protection passes. Each caller still gets the first decision and nothing new
+/// is queued. When the job was removed meanwhile, none can be confirmed, so all
+/// three are answered 503 and still nothing is queued.
+///
+/// # Panics
+/// Panics when the three are not decided together, an answer changes, or
+/// another execution is queued.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key() {
+    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
+    let site = Box::pin(Site::start_from(builder, agent_turn)).await;
+    let submissions = site.server.state().verification.submissions();
+    let request = |verifier: &CardUid, answer: u8| {
+        json!({
+            "verifier_card_uid": verifier,
+            "card_uid": site.service,
+            "inputs": {"answer": {"kind": "json", "value": answer}},
+        })
+    };
+    let missing = CardUid::from_uuid(Uuid::now_v7()).expect("a Card UID");
+    for (key, removed) in [("lost-expired-0001", false), ("lost-removed-0001", true)] {
+        // A request that takes no key holds the key's lane while the three
+        // queue behind it, in order, so one write decides them together.
+        let waiting = async |count: usize| {
+            while submissions.pending() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let send = async |behind: usize, body: serde_json::Value| {
+            waiting(behind).await;
+            enqueue(&site.server, &site.editor, &body, Some(key)).await
+        };
+        let first = submissions.sink().hold_next_answers();
+        let answered = tokio::time::timeout(WAIT * 2, async {
+            tokio::join!(
+                send(0, request(&missing, 1)),
+                send(1, request(&site.assertion, 1)),
+                send(2, request(&site.assertion, 1)),
+                send(3, request(&site.assertion, 2)),
+                async {
+                    first.arrived().await;
+                    waiting(4).await;
+                    submissions.sink().lose_next_submission_reply();
+                    let lost = submissions.sink().hold_next_answers();
+                    first.release();
+                    lost.arrived().await;
+                    assert_eq!(submissions.pending(), 3, "one write holds all three");
+                    let execution: Uuid = sqlx::query_scalar(
+                        "SELECT execution_id FROM wyrd.verification_queue \
+                         ORDER BY created_at DESC LIMIT 1",
+                    )
+                    .fetch_one(&site.pool)
+                    .await
+                    .expect("the first was admitted");
+                    let execution = ExecutionId::new(execution).expect("an execution ID");
+                    let worker = site.worker();
+                    site.until(execution, |row| row.status == "completed").await;
+                    site.cleared(execution).await;
+                    worker.stop().await;
+                    if removed {
+                        sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
+                            .bind(execution.as_uuid())
+                            .execute(&site.pool)
+                            .await
+                            .expect("the job is removed");
+                    } else {
+                        site.change(
+                            execution,
+                            "settled_at = statement_timestamp() - INTERVAL '5 minutes'",
+                        )
+                        .await;
+                    }
+                    lost.release();
+                    execution
+                }
+            )
+        });
+        let (absent, admitted, replayed, conflicted, execution) =
+            answered.await.expect("every request is answered");
+        assert_eq!(absent.0, StatusCode::NOT_FOUND, "{}", absent.1);
+        if removed {
+            for (status, answer) in [admitted, replayed, conflicted] {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            }
+        } else {
+            for (status, answer) in [admitted, replayed] {
+                assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+                assert_eq!(execution_id(&answer), execution);
+            }
+            let (status, answer) = conflicted;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(execution_id(&answer["details"]), execution);
+        }
+        assert_eq!(site.queued().await, 1, "{key} queues nothing more");
+    }
+    site.server.shutdown().await.expect("the server stops");
+}
+
 /// Matching and conflicting requests under one key race through two servers
 /// over one database. Every accepted one names one execution and every
 /// conflict names it too, through an approval wait of more than five minutes,

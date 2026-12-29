@@ -29,9 +29,8 @@ use crate::domain_state::VerificationState;
 use crate::history::FrameOwner;
 #[cfg(any(test, feature = "test-support"))]
 use wyrd_server_auth::operators::OperatorSecrets;
-use wyrd_server_bifrost::Bifrost;
 use wyrd_server_foundation::EngineWorker;
-use wyrd_server_foundation::postgres::ServerPostgres;
+use wyrd_server_outbox::ScribeOutbox;
 
 use crate::cache::VerifierCardCache;
 use crate::control::service::{HostedEngine, ScribeRecording};
@@ -88,8 +87,7 @@ pub struct Verification {
 
 impl Verification {
     /// Capabilities over `postgres`, recording direct executions and
-    /// admission-time cancellations on `bifrost`'s Scribe outbox and reading
-    /// already decided occurrences from it, encoding records on
+    /// admission-time cancellations on `scribe`, encoding records on
     /// `workloads`' CPU lanes, hosting `blocks`, closing queued executions
     /// `execution_timeout` after admission, and notifying through `delivery`.
     ///
@@ -98,15 +96,15 @@ impl Verification {
     /// writer task is spawned immediately.
     #[must_use]
     pub fn new(
-        postgres: Arc<ServerPostgres>,
-        bifrost: &Arc<Bifrost>,
+        postgres: wyrd_sql::WyrdPostgres,
+        scribe: Arc<ScribeOutbox>,
         workloads: WorkloadManager,
         blocks: Option<HostedBlocks>,
         execution_timeout: Duration,
         delivery: OperatorDelivery,
     ) -> Self {
-        let recording = ScribeRecording::new(Arc::clone(bifrost.scribe_outbox()), workloads);
-        let submissions = SubmissionSink::outbox(postgres, Arc::clone(bifrost));
+        let recording = ScribeRecording::new(scribe, workloads);
+        let submissions = SubmissionSink::outbox(postgres);
         let queue = SubmissionQueue::new(Arc::clone(&submissions));
         Self {
             health: Arc::default(),

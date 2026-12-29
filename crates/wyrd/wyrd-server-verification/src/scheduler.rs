@@ -34,6 +34,11 @@
 //! retryable failure rolls back and ends that tenant's group pass, leaving
 //! the item pending.
 //!
+//! A candidate whose occurrence was already decided comes back from the queue
+//! writer through its claim. A third loop reports it, reading what was
+//! published only when the queue no longer holds the original execution, so
+//! that read delays neither the writer nor either other loop.
+//!
 //! A bounded in-flight set keeps this process from preparing a source again
 //! while its staged candidate is outstanding: each claim is held by the
 //! candidate's Scribe write and queued admission and released when the
@@ -70,6 +75,7 @@ use super::control::service::admission_instant;
 use super::drift::DriftEngine;
 use super::groups::{GroupInput, GroupPollError, GroupPoller};
 use super::history::FrameOwner;
+use super::prior::PriorOccurrences;
 use super::runtime::SubmissionCapacity;
 use super::submissions::Queued;
 use wyrd_server_auth::tenant_policy::TenantPolicies;
@@ -112,14 +118,14 @@ enum Source {
 /// admitted or lost. Each entry is held by a candidate holding a reserved
 /// queue slot, so the set is bounded by the queue outbox's capacity.
 ///
-/// The queue writer answers a replayed candidate through the claim it holds;
-/// the next pass takes and reports those answers, so nobody waits for them.
+/// The queue writer hands a replayed candidate back through the claim it
+/// holds; the next replay pass takes and reports them, so nobody waits.
 #[derive(Debug, Default)]
 struct InFlightSet {
     /// The claimed sources.
     sources: Mutex<HashSet<Source>>,
-    /// Replay outcomes no pass has reported yet, at most one per candidate.
-    replayed: Mutex<Vec<ScheduleTick>>,
+    /// Replayed candidates no pass has reported yet.
+    replayed: Mutex<Vec<Replay>>,
 }
 
 impl InFlightSet {
@@ -148,9 +154,72 @@ impl InFlightSet {
             .collect()
     }
 
-    /// Take the replay outcomes answered since the last call.
-    fn take_replayed(&self) -> Vec<ScheduleTick> {
-        std::mem::take(&mut *self.replayed.lock().unwrap_or_else(PoisonError::into_inner))
+    /// Hand `replay` to the next replay pass.
+    fn hand_back(&self, replay: Replay) {
+        self.replayed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(replay);
+    }
+
+    /// Take the oldest candidate handed back and every other one that shares its
+    /// report; empty when none waits.
+    fn take_replayed(&self) -> Vec<Replay> {
+        let mut waiting = self.replayed.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        let oldest = waiting.remove(0);
+        let (mut taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *waiting)
+            .into_iter()
+            .partition(|other| oldest.shares_report(other));
+        *waiting = rest;
+        taken.push(oldest);
+        taken
+    }
+}
+
+/// One candidate whose occurrence was decided earlier, awaiting its report.
+#[derive(Debug)]
+struct Replay {
+    /// The binding's tenant.
+    tenant: DataTenantId,
+    /// The candidate offered again.
+    admission: ScheduledAdmission,
+    /// The occurrence's original execution, once known.
+    original: Option<ExecutionId>,
+}
+
+impl Replay {
+    /// Whether one pass reports `other` too: both originals are known, or both
+    /// are looked up for the same accountable owner, delegation included, so
+    /// one statement may ask for them.
+    fn shares_report(&self, other: &Self) -> bool {
+        let (mine, theirs) = (
+            self.admission.job.authority(),
+            other.admission.job.authority(),
+        );
+        self.original.is_some() == other.original.is_some()
+            && self.tenant == other.tenant
+            && mine.attribution() == theirs.attribution()
+            && mine.authority().delegation_chain == theirs.authority().delegation_chain
+    }
+
+    /// The tick reporting it; one still without its original is logged.
+    fn report(&self) -> ScheduleTick {
+        let candidate = self.admission.job.execution_id;
+        if self.original.is_none() {
+            tracing::warn!(
+                tenant = %self.tenant,
+                binding_id = %self.admission.binding_id,
+                execution_id = %candidate,
+                "scheduled occurrence was already decided and its execution is not visible"
+            );
+        }
+        self.admission.tick(ScheduleOutcome::Replayed {
+            candidate,
+            original: self.original,
+        })
     }
 }
 
@@ -167,14 +236,20 @@ pub struct InFlight {
 }
 
 impl InFlight {
-    /// Tell the producer its candidate replayed an occurrence decided
-    /// earlier, for its next pass to report; never waits.
-    pub(crate) fn replayed(&self, tick: ScheduleTick) {
-        self.set
-            .replayed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(tick);
+    /// Hand `admission` of `tenant` back to its producer: its occurrence was
+    /// decided earlier, by `live` if the queue still holds that execution.
+    /// Never waits.
+    pub(crate) fn replayed(
+        &self,
+        tenant: DataTenantId,
+        admission: &ScheduledAdmission,
+        live: Option<ExecutionId>,
+    ) {
+        self.set.hand_back(Replay {
+            tenant,
+            admission: admission.clone(),
+            original: live,
+        });
     }
 }
 
@@ -327,6 +402,8 @@ pub struct VerificationScheduler {
     authority: BackgroundAuthority,
     /// Freezes each scheduled run's observation population.
     drift: DriftEngine,
+    /// What was published of occurrences whose execution left the queue.
+    prior: PriorOccurrences,
     /// The process tenant policy cache each tenant's new scheduled work is
     /// admitted against.
     policies: Arc<TenantPolicies>,
@@ -367,6 +444,7 @@ impl VerificationScheduler {
             operator,
             queue,
             authority,
+            prior: PriorOccurrences::new(drift.state().clone()),
             drift,
             policies,
             poll_interval,
@@ -408,11 +486,44 @@ impl VerificationScheduler {
         self
     }
 
-    /// Run the cron loop and, where groups are hosted, the separate group
-    /// loop until `stop` is cancelled.
+    /// Hand `admission` of `tenant` back as the queue writer does when it
+    /// finds the occurrence decided and its execution gone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hand_back_unresolved(&self, tenant: DataTenantId, admission: ScheduledAdmission) {
+        self.in_flight.hand_back(Replay {
+            tenant,
+            admission,
+            original: None,
+        });
+    }
+
+    /// The plan of the statement a replay pass asks for `admissions` with, all
+    /// of one owner of `tenant`, run to its end.
+    ///
+    /// # Errors
+    /// Returns why the read failed.
+    ///
+    /// # Panics
+    /// Panics when `admissions` is empty or the tenant has no lifecycle table.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn plan_replays(
+        &self,
+        tenant: DataTenantId,
+        admissions: &[ScheduledAdmission],
+    ) -> Result<String, String> {
+        let occurrences: Vec<_> = admissions
+            .iter()
+            .map(|one| (one.binding_id, one.window))
+            .collect();
+        let authority = admissions[0].job.authority();
+        self.prior.plan(tenant, authority, &occurrences).await
+    }
+
+    /// Run the cron loop, the replay loop and, where groups are hosted, the
+    /// group loop until `stop` is cancelled.
     ///
     /// Each loop finishes its pass before sleeping the poll interval, so slow
-    /// group snapshot reads never delay cron occurrences. A failed pass is
+    /// group snapshot or published reads never delay cron occurrences. A failed pass is
     /// logged and retried on the next interval; the loops only return on
     /// `stop`.
     ///
@@ -428,7 +539,11 @@ impl VerificationScheduler {
     /// Cancellation before an occurrence's commit is selected rolls it back;
     /// a selected commit is awaited to its result before the loop returns.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) {
-        tokio::join!(self.cron_loop(&stop), self.group_loop(&stop));
+        tokio::join!(
+            self.cron_loop(&stop),
+            self.group_loop(&stop),
+            self.replay_loop(&stop)
+        );
     }
 
     /// Run cron passes every poll interval until `stop` is cancelled.
@@ -481,12 +596,77 @@ impl VerificationScheduler {
         }
     }
 
+    /// Run replay passes until `stop` is cancelled, waiting the poll interval
+    /// whenever one finds nothing to report.
+    ///
+    /// # Cancellation
+    /// As [`Self::replay_pass`].
+    async fn replay_loop(&self, stop: &CancellationToken) {
+        while !stop.is_cancelled() {
+            if !self.replay_pass(stop).await.is_empty() {
+                continue;
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = tokio::time::sleep(self.poll_interval) => {}
+            }
+        }
+    }
+
+    /// Report the oldest candidate the queue writer handed back to this
+    /// scheduler, naming the execution its occurrence first had, together with
+    /// the others of the same owner.
+    ///
+    /// The queue already named the live ones. The rest are looked up in what
+    /// was published, in one statement under the one authority they were
+    /// prepared with, so a pass never reads for two owners; another owner's
+    /// wait for the next pass. Nothing is changed: one that nothing published
+    /// names, because it lags, failed to read, or disagrees, is reported
+    /// unresolved, since absence never proves it was not admitted. A pass with
+    /// nothing to look up reads nothing.
+    ///
+    /// # Cancellation
+    /// Once `stop` is cancelled the lookup is abandoned and its candidates go
+    /// unreported.
+    #[tracing::instrument(name = "verification.schedule.pass", skip_all, fields(pass = "replay"))]
+    pub async fn replay_pass(&self, stop: &CancellationToken) -> Vec<ScheduleTick> {
+        let mut replays = self.in_flight.take_replayed();
+        if let Some(Replay {
+            tenant,
+            admission,
+            original: None,
+        }) = replays.first()
+        {
+            let tenant = *tenant;
+            let occurrences: Vec<_> = replays
+                .iter()
+                .map(|one| (one.admission.binding_id, one.admission.window))
+                .collect();
+            let published = tokio::select! {
+                biased;
+                () = stop.cancelled() => return Vec::new(),
+                published = self.prior.published(tenant, admission.job.authority(), &occurrences) => published,
+            };
+            match published {
+                Ok(published) => {
+                    for (position, execution) in published {
+                        replays[position].original = Some(execution);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%tenant, %error, "published schedule occurrences could not be read");
+                }
+            }
+        }
+        let ticks: Vec<_> = replays.iter().map(Replay::report).collect();
+        ticks.iter().for_each(count_tick);
+        ticks
+    }
+
     /// Schedule every due occurrence PostgreSQL considers due until `stop` is
     /// cancelled.
     ///
-    /// Returns the ticks committed, then the outcome of every candidate of
-    /// this scheduler the queue writer found to replay an occurrence since
-    /// the last pass. Each tenant gets at most
+    /// Returns the ticks committed. Each tenant gets at most
     /// [`TICKS_PER_TENANT`] occurrences per pass, so one tenant's backlog
     /// cannot starve another's schedule; a tenant whose transaction fails is
     /// logged and skipped without stopping the pass. No tenant or occurrence
@@ -518,10 +698,6 @@ impl VerificationScheduler {
             if let Err(error) = self.schedule_tenant(tenant, stop, &mut ticks).await {
                 tracing::warn!(%tenant, %error, "tenant verification schedule failed");
             }
-        }
-        for tick in self.in_flight.take_replayed() {
-            count_tick(&tick);
-            ticks.push(tick);
         }
         record_pass("cron", started, Ok(ticks))
     }

@@ -765,6 +765,11 @@ impl DriftEngine {
         Ok(records)
     }
 
+    /// The server state this engine reads through.
+    pub(crate) const fn state(&self) -> &VerificationState {
+        &self.state
+    }
+
     /// The process's verification capabilities, which the scheduler submits
     /// the executions it prepares through.
     pub(crate) fn verification(&self) -> &Verification {

@@ -743,8 +743,8 @@ impl AppState {
             #[cfg(any(test, feature = "test-support"))]
             let endpoints = test_hooks.provider_endpoints.clone().unwrap_or(endpoints);
             let verification = Arc::new(Verification::new(
-                Arc::clone(&dependencies.postgres),
-                &bifrost,
+                dependencies.postgres.wyrd().clone(),
+                Arc::clone(bifrost.scribe_outbox()),
                 process.workloads().clone(),
                 blocks,
                 config.verification.runtime.execution_timeout,

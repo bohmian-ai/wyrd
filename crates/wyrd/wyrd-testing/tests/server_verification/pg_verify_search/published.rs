@@ -15,13 +15,13 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::query_profile::QueryExecutionProfile;
 use wyrd_spec::verification::{DriftWindow, VerificationExecutionStatus};
-use wyrd_sql::queries::verifier_executions::VerifierExecutionQueue;
+use wyrd_sql::queries::verifier_executions::{ScheduleOutcome, VerifierExecutionQueue};
 use wyrd_testing::lock_waits::forget_read_cuts;
 use wyrd_testing::principal::within_propagation;
 use wyrd_testing::verification::{LOSING_SCORE, PublishedLifecycle};
 
 use super::*;
-use crate::pg_durable_verifier_work::selected_progress::reads::opened;
+use crate::pg_durable_verifier_work::selected_progress::{admission::scheduler, reads::opened};
 use crate::pg_verification_routes::{as_user, bind_at, bind_records, user};
 
 /// The verdict and score of an execution that ended, after how long.
@@ -1039,13 +1039,16 @@ async fn a_replayed_occurrence_opens_only_files_that_may_hold_it() {
     assert_eq!(admitted.1, 8_000, "every version is stored");
 
     let tenant = board.server.data_tenant_id();
-    let submissions = state.verification.submissions();
-    let sink = submissions.sink();
-    let named = sink.published_occurrences(tenant, &[&replayed]).await;
-    assert_eq!(
-        named,
-        BTreeMap::from([(0, original.expect("one is the original"))])
-    );
+    let scheduler = scheduler(&board.server);
+    scheduler.hand_back_unresolved(tenant, replayed.clone());
+    let reported = scheduler.replay_pass(&CancellationToken::new()).await;
+    let outcomes: Vec<_> = reported.iter().map(|tick| tick.outcome).collect();
+    let named = ScheduleOutcome::Replayed {
+        candidate: replayed.job.execution_id,
+        original,
+    };
+    assert!(original.is_some(), "one is the original");
+    assert_eq!(outcomes, [named]);
     // Asking for a binding of every file, earlier days included, opens those of
     // the window's own days alone; asking for one binding opens its file.
     let everywhere: Vec<_> = bases
@@ -1056,13 +1059,12 @@ async fn a_replayed_occurrence_opens_only_files_that_may_hold_it() {
             asked
         })
         .collect();
-    let everywhere: Vec<_> = everywhere.iter().collect();
-    for (asked, files) in [(&[&replayed][..], 1), (&everywhere[..], admitted.0)] {
+    for (asked, files) in [(&[replayed][..], 1), (&everywhere[..], admitted.0)] {
         board
             .server
             .reveal_restricted_operators(true)
             .expect("an Oracle");
-        let plan = sink.plan_occurrences(tenant, asked).await;
+        let plan = scheduler.plan_replays(tenant, asked).await;
         let plan = plan.expect("the read plans");
         assert_eq!(plan.matches("files_opened=").count(), 1, "one scan: {plan}");
         assert_eq!(opened(&plan), files, "{} asked: {plan}", asked.len());

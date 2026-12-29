@@ -1,7 +1,6 @@
 //! What one accepted execution keeps when it is asked for again, and how a
 //! due schedule becomes exactly one.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +23,7 @@ use wyrd_server_verification::authority::BackgroundAuthority;
 use wyrd_server_verification::drift::DriftEngine;
 use wyrd_server_verification::fault::PublicationFault;
 use wyrd_server_verification::scheduler::VerificationScheduler;
+use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId};
 use wyrd_spec::vala::managed_columns::SUBJECT_CARD_UID;
 use wyrd_spec::verification::{DriftWindow, VerificationVerdict};
@@ -163,7 +163,7 @@ impl Site {
 }
 
 /// The scheduler of `server`, which may be a replica, run one pass at a time.
-fn scheduler(server: &WyrdTestServer) -> VerificationScheduler {
+pub(crate) fn scheduler(server: &WyrdTestServer) -> VerificationScheduler {
     let state = server.state();
     VerificationScheduler::new(
         state.postgres.wyrd().clone(),
@@ -444,17 +444,37 @@ fn prepared(ticks: &[ScheduleTick]) -> ExecutionId {
     *execution
 }
 
-/// The one occurrence later passes of `scheduler` report as replayed: its
+/// The original execution of each occurrence `tenant` hands back to
+/// `scheduler` in one batch, in no order, as its next replay pass reports it.
+///
+/// # Panics
+/// Panics when the pass reports anything but replays.
+async fn originals(
+    scheduler: &VerificationScheduler,
+    tenant: DataTenantId,
+    occurrences: &[ScheduledAdmission],
+) -> Vec<Option<ExecutionId>> {
+    for occurrence in occurrences {
+        scheduler.hand_back_unresolved(tenant, occurrence.clone());
+    }
+    let ticks = scheduler.replay_pass(&CancellationToken::new()).await;
+    let original = |tick: ScheduleTick| match tick.outcome {
+        ScheduleOutcome::Replayed { original, .. } => original,
+        other => panic!("only replays are reported: {other:?}"),
+    };
+    ticks.into_iter().map(original).collect()
+}
+
+/// The one occurrence later replay passes of `scheduler` report as replayed: its
 /// candidate and the original execution it was answered with.
 ///
 /// # Panics
-/// Panics when a pass fails or reports anything else, or none reports one
+/// Panics when a pass reports anything else, or none reports one
 /// within [`WAIT`].
 async fn replayed(scheduler: &VerificationScheduler) -> (ExecutionId, Option<ExecutionId>) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        let ticks = scheduler.pass(&CancellationToken::new()).await;
-        match ticks.expect("the pass runs")[..] {
+        match scheduler.replay_pass(&CancellationToken::new()).await[..] {
             [] => {}
             [
                 ScheduleTick {
@@ -501,10 +521,10 @@ async fn read_actors(server: &WyrdTestServer, subject: PrincipalId) -> Vec<Optio
 /// published is delayed, the retry learns nothing and changes nothing; once
 /// it is readable, the other replica's candidate recovers the first
 /// execution's identity and still changes nothing. Each scheduler learns its
-/// candidate's outcome from a later pass. Admission reads nothing from
+/// candidate's outcome from a later replay pass. The writer reads nothing from
 /// Bifrost, whereas each replay costs one queue read and one Bifrost read,
-/// which fifty occurrences of one owner share. Occurrences of two owners are
-/// read at once, each for the owner accountable for it with SYSTEM as actor.
+/// which fifty occurrences of one owner share. Another owner's occurrence is
+/// its own read, for the owner accountable for it with SYSTEM as actor.
 ///
 /// # Panics
 /// Panics when a window is admitted twice, a replay queues work, moves the
@@ -637,27 +657,24 @@ async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution
     assert_eq!(cost(), (3, 1));
     assert_eq!(site.holds(binding).await, held);
 
-    // Fifty occurrences cost what one does: 49 windows nothing was published
-    // for, then the one that was.
+    // One owner's fifty occurrences cost what one does: 49 windows nothing was
+    // published for, and the one that was.
     let mine = scheduled.occurrence(&site, selected.window).await;
-    let mut asked: Vec<_> = (1..50)
-        .map(|day| {
-            let mut absent = mine.clone();
-            absent.window.end += chrono::Duration::days(day);
-            absent
-        })
-        .collect();
-    asked.push(mine.clone());
-    let asked: Vec<_> = asked.iter().collect();
-    let tenant_submissions = site.server.state().verification.submissions();
-    let sink = tenant_submissions.sink();
-    for (asked, position) in [(&asked[49..], 0), (&asked[..], 49)] {
-        let named = sink.published_occurrences(tenant, asked).await;
-        assert_eq!(named, BTreeMap::from([(position, execution)]));
+    let mut asked = vec![mine.clone(); 50];
+    for (day, absent) in (1..).zip(&mut asked[1..]) {
+        absent.window.end += chrono::Duration::days(day);
+    }
+    let producer = scheduler(&site.server);
+    for count in [1, 50] {
+        let named = originals(&producer, tenant, &asked[..count]).await;
+        assert_eq!(named.len(), count);
+        let named: Vec<_> = named.into_iter().flatten().collect();
+        assert_eq!(named, [execution]);
         assert_eq!(capture.take_submissions(), 1);
     }
 
-    // Another owner's occurrence in the same batch is read for that owner.
+    // Occurrences of two owners handed back together are looked up one owner
+    // at a time, so no pass costs more than one read.
     let other = site.schedule("replayed-other", &verifier, Vec::new()).await;
     let theirs = other.occurrence(&site, selected.window).await;
     let system = mine.job.authority().attribution().act_principal_id;
@@ -666,9 +683,13 @@ async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution
     for owner in owners {
         before.push(read_actors(&site.server, owner).await.len());
     }
-    let named = sink.published_occurrences(tenant, &[&theirs, &mine]).await;
-    assert_eq!(named, BTreeMap::from([(1, execution)]));
-    assert_eq!(capture.take_submissions(), 2, "one read for each owner");
+    producer.hand_back_unresolved(tenant, theirs);
+    let named = originals(&producer, tenant, &[mine]).await;
+    assert_eq!(named, [None], "the other owner's was handed back first");
+    assert_eq!(capture.take_submissions(), 1);
+    let named = originals(&producer, tenant, &[]).await;
+    assert_eq!(named, [Some(execution)]);
+    assert_eq!(capture.take_submissions(), 1);
     for (owner, before) in owners.into_iter().zip(before) {
         let actors = read_actors(&site.server, owner).await;
         assert_eq!(actors[before..], [Some(system.to_string())], "{owner}");

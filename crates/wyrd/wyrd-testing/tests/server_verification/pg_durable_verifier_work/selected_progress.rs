@@ -39,7 +39,7 @@ use crate::pg_verification_runtime::{Harness, WAIT};
 
 use super::{Leased, PrincipalId, system_principal_id};
 
-mod admission;
+pub(crate) mod admission;
 mod faults;
 mod limits;
 mod memory;

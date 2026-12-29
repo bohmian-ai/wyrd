@@ -121,11 +121,10 @@ struct EnqueueArgs {
     /// The exact Verifier, subject, optional Run, and input declarations.
     #[serde(flatten)]
     request: VerificationRequest,
-    /// Optional opaque retry key, scoped to the caller. Until five minutes
-    /// after the execution ends, the same key and request return its
-    /// `execution_id`, and a different request is a conflict naming it. After
-    /// that the key starts a new execution. Without a key every call starts
-    /// one, so a call that may have been accepted is retried under its key.
+    /// Optional opaque retry key, scoped to the caller. The same key and
+    /// request return the original `execution_id`, and a different request is
+    /// a conflict naming it. Without a key every call starts a new execution,
+    /// so a call that may have been accepted is retried under its key.
     #[serde(default)]
     idempotency_key: Option<String>,
 }
@@ -277,9 +276,10 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
             "Enqueue a verification",
             "Stage one background execution of an exact Verifier over the same input \
              declarations as verification.execute and return its execution_id without waiting. \
-             Poll verification.get_execution. When admission cannot be confirmed \
-             (WYRD_SERVER_503_SERVICE_UNAVAILABLE) the execution may exist: retry with the same \
-             idempotency_key. Requires verifier:run on the Verifier.",
+             Poll verification.get_execution. A Verifier or subject Card the tenant does not \
+             hold is refused (WYRD_VERIFICATION_404_TARGET_NOT_FOUND). When admission cannot be \
+             confirmed (WYRD_SERVER_503_SERVICE_UNAVAILABLE) the execution may exist: retry with \
+             the same idempotency_key. Requires verifier:run on the Verifier.",
             false,
         ),
         tool::<GetExecutionArgs, CancelExecutionResponse>(

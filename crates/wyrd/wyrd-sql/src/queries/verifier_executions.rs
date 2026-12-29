@@ -184,6 +184,15 @@ pub(crate) const HOLD_KEYS_SQL: &str = r"
                   execution_id = EXCLUDED.execution_id
 ";
 
+/// Which of the listed Cards `$1` the tenant holds, whatever their status. The
+/// `LIMIT` keeps each a probe by UID when statistics misjudge the tenant.
+const HELD_CARDS_SQL: &str = r"
+    SELECT r.card_uid
+      FROM unnest($1::uuid[]) AS r(card_uid)
+     CROSS JOIN LATERAL (
+           SELECT 1 FROM wyrd.cards c WHERE c.card_uid = r.card_uid LIMIT 1) held
+";
+
 /// How long after a scheduled window ends its occurrence becomes claimable.
 ///
 /// An occurrence whose window ends at `T` is claimed only once PostgreSQL's
@@ -1273,10 +1282,12 @@ pub enum SubmissionOutcome {
         original: ExecutionId,
     },
     /// The target refused the submission, which settled `errored` with
-    /// [`EnqueueRefusal::error`] under its key. A Verifier or subject Card the
-    /// tenant does not hold at all leaves no row, so its status stays not
-    /// found.
+    /// [`EnqueueRefusal::error`] under its key.
     Refused(EnqueueRefusal),
+    /// The tenant holds no Card, active or not, for the submission's Verifier
+    /// or subject. No execution could name it, so the submission created
+    /// nothing and took no key.
+    TargetNotFound,
 }
 
 /// Why a claimed due occurrence created no execution.
@@ -1844,7 +1855,10 @@ impl VerifierExecutionQueue {
     /// Neither writes anything. Otherwise a refused target settles the
     /// submission `errored` with [`EnqueueRefusal::error`] and keeps its key,
     /// so a retry replays the refusal and a different request under the key
-    /// conflicts with it. An accepted submission is queued as a `pending` job
+    /// conflicts with it. One whose Verifier or subject Card the tenant does
+    /// not hold is [`SubmissionOutcome::TargetNotFound`] instead, which writes
+    /// nothing; those Cards are looked up in one further statement, only for a
+    /// batch with refused targets. An accepted submission is queued as a `pending` job
     /// due at PostgreSQL's statement time. Refused rows never execute
     /// or dispatch. A row whose subject or accepting actor is no
     /// longer active is cancelled before the commit, as its revocation does
@@ -1878,6 +1892,19 @@ impl VerifierExecutionQueue {
                 .filter_map(holder_key)
                 .collect();
             let mut holders = Self::key_holders(conn, &keys).await?;
+            let refused: Vec<Uuid> = refusals.keys().flat_map(|pair| [pair.0, pair.1]).collect();
+            let held: HashSet<Uuid> = if refused.is_empty() {
+                HashSet::new()
+            } else {
+                let held = sqlx::query_scalar(HELD_CARDS_SQL).bind(&refused);
+                let held = held.fetch_all(&mut **conn.transaction()).await?;
+                held.into_iter().collect()
+            };
+            let missing: HashSet<(Uuid, Uuid)> = refusals
+                .keys()
+                .filter(|pair| !held.contains(&pair.0) || !held.contains(&pair.1))
+                .copied()
+                .collect();
             let mut rows = Vec::with_capacity(submissions.len());
             let mut outcomes = Vec::with_capacity(submissions.len());
             for submission in submissions {
@@ -1885,7 +1912,7 @@ impl VerifierExecutionQueue {
                     outcomes.push(SubmissionOutcome::Replayed(submission.execution_id));
                     continue;
                 }
-                outcomes.push(self.decide(submission, refusals, &mut holders, &mut rows));
+                outcomes.push(self.decide(submission, refusals, &missing, &mut holders, &mut rows));
             }
             let cancelled = self.enqueue_submissions(conn, &rows).await?;
             Ok(Admitted {
@@ -1901,24 +1928,36 @@ impl VerifierExecutionQueue {
     ///
     /// `holders` maps each (subject, actor, key) of the batch, already locked
     /// by [`Self::key_holders`], to the execution that holds it, including
-    /// ones decided earlier in this batch and not yet written. Deciding reads
-    /// nothing from the database.
+    /// ones decided earlier in this batch and not yet written. `missing` holds
+    /// the targets with a Card the tenant does not have. Deciding reads nothing
+    /// from the database.
     fn decide<'s>(
         &self,
         submission: &'s Submission,
         refusals: &HashMap<(Uuid, Uuid), EnqueueRefusal>,
+        missing: &HashSet<(Uuid, Uuid)>,
         holders: &mut HashMap<(Uuid, Uuid, &'s str), KeyHolder>,
         rows: &mut Vec<(Job, Option<&'s RequestKey>)>,
     ) -> SubmissionOutcome {
-        if let (Some(key), Some(holder_key)) = (&submission.key, holder_key(submission)) {
-            if let Some(holder) = holders.get(&holder_key) {
-                if holder.request_sha256.as_deref() == Some(key.request_sha256.as_slice()) {
-                    return SubmissionOutcome::Replayed(holder.execution_id);
-                }
-                return SubmissionOutcome::Conflict {
-                    original: holder.execution_id,
-                };
+        let target = (
+            submission.request.verifier_card_uid.as_uuid(),
+            submission.request.card_uid.as_uuid(),
+        );
+        let keyed = submission.key.as_ref().zip(holder_key(submission));
+        if let Some((key, holder_key)) = &keyed
+            && let Some(holder) = holders.get(holder_key)
+        {
+            if holder.request_sha256.as_deref() == Some(key.request_sha256.as_slice()) {
+                return SubmissionOutcome::Replayed(holder.execution_id);
             }
+            return SubmissionOutcome::Conflict {
+                original: holder.execution_id,
+            };
+        }
+        if missing.contains(&target) {
+            return SubmissionOutcome::TargetNotFound;
+        }
+        if let Some((key, holder_key)) = keyed {
             holders.insert(
                 holder_key,
                 KeyHolder {
@@ -1927,10 +1966,6 @@ impl VerifierExecutionQueue {
                 },
             );
         }
-        let target = (
-            submission.request.verifier_card_uid.as_uuid(),
-            submission.request.card_uid.as_uuid(),
-        );
         let refusal = refusals
             .get(&target)
             .copied()
@@ -3757,10 +3792,11 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
+    use super::publication::CURRENT_SQL;
     use super::scheduled::LIVE_OCCURRENCES_SQL;
     use super::{
-        BINDING_TARGETS_INSTALLED_SQL, BINDING_TARGETS_SQL, KEY_HOLDERS_INSTALLED_SQL,
-        KEY_HOLDERS_SQL, RUNNABLE_TENANTS_SQL,
+        BINDING_TARGETS_INSTALLED_SQL, BINDING_TARGETS_SQL, HELD_CARDS_SQL,
+        KEY_HOLDERS_INSTALLED_SQL, KEY_HOLDERS_SQL, RUNNABLE_TENANTS_SQL,
     };
 
     /// Executions seeded before a plan is read; enough that reading the whole
@@ -3935,6 +3971,66 @@ mod pg_tests {
             ),
             "{plan}"
         );
+    }
+
+    /// A lost commit's executions are read by identity and a refused batch's
+    /// Cards by UID, each as an index condition and without a sort, however many
+    /// the tenant holds and however stale the statistics are.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan sorts or reads its table other than by those identities.
+    #[tokio::test]
+    async fn writer_lookups_probe_by_identity_however_large_the_tenant() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.cards")
+            .execute(&superuser)
+            .await
+            .expect("empty table analyzes");
+        let principal = Uuid::now_v7();
+        for insert in [
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, status, error,
+                 max_attempts, created_at, updated_at, settled_at, admission_at)
+             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                    'manual', $2, $2, '{}', 'errored', '{}', 3, now(), now(), now(), now()
+               FROM generate_series(1, $3)",
+            "INSERT INTO wyrd.cards (
+                 card_uid, data_tenant_id, kind, name, version, spec, spec_hash, status,
+                 sub_principal_id, act_principal_id)
+             SELECT gen_random_uuid(), $1, 'Data', 'card-' || g, '1.0.0', '{}', 'h', 'active',
+                    $2, $2
+               FROM generate_series(1, $3) AS g",
+        ] {
+            seed_stale(&fixture, principal, insert).await;
+        }
+
+        let ids: Vec<Uuid> = (0..1_000).map(|_| Uuid::now_v7()).collect();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        for (sql, table, probe) in [
+            (CURRENT_SQL, "verification_queue", "(execution_id = ANY"),
+            (HELD_CARDS_SQL, "cards", "(card_uid = r.card_uid)"),
+        ] {
+            let explain = AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}"));
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(explain)
+                .bind(&ids)
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("lookup explains");
+            let mut nodes = vec![&plan[0]["Plan"]];
+            let mut probes = Vec::new();
+            while let Some(node) = nodes.pop() {
+                assert_ne!(node["Node Type"], "Sort", "{plan}");
+                if node["Relation Name"] == table {
+                    let probed = node["Index Cond"].as_str();
+                    probes.push(probed.is_some_and(|cond| cond.contains(probe)));
+                }
+                nodes.extend(node["Plans"].as_array().into_iter().flatten());
+            }
+            assert_eq!(probes, [true], "{plan}");
+        }
     }
 
     /// PostgreSQL's statement time decides a key's last instant: it is held

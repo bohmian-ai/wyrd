@@ -1207,7 +1207,7 @@ async fn a_keyed_input_schedules_its_group_once_its_execution_is_published() {
             let turn = json!({"answer": answer});
             async move { site.ask_as("enqueue", group, &turn, Some(group)).await }
         });
-        let ((read, publishing), answered) = tokio::join!(
+        let ((read, other, publishing), answered) = tokio::join!(
             async {
                 staging.wait_entered().await;
                 if refused {
@@ -1231,16 +1231,13 @@ async fn a_keyed_input_schedules_its_group_once_its_execution_is_published() {
                 }
                 // Another source's activity makes the group due meanwhile.
                 site.due_at(group, site.now().await).await;
+                let other = site.generation(group).await;
                 let scheduler = site.support.scheduler(&Arc::new(Semaphore::new(4)));
                 let handed = scheduler.group_pass(&CancellationToken::new()).await;
                 let [GroupHandoff::Enqueued(read)] = handed.expect("the pass runs")[..] else {
                     panic!("the due group is read");
                 };
-                until("the group is never consumed", async || {
-                    site.generation(group).await.is_none()
-                })
-                .await;
-                (read, publishing)
+                (read, other, publishing)
             },
             futures_util::future::join_all(attempts),
         );
@@ -1257,14 +1254,21 @@ async fn a_keyed_input_schedules_its_group_once_its_execution_is_published() {
         let [winner] = winners[..] else {
             panic!("every attempt names the one admitted: {winners:?}");
         };
-        lists(&site.selection(group, read).await, &[]);
-        assert_eq!(site.generation(group).await, None, "still unacknowledged");
+        // The read's own admission may consume the other activity by now.
+        let pending = site.generation(group).await;
+        assert!(pending.is_none() || pending == other, "unacknowledged");
 
         publishing.release();
         until("the published input schedules nothing", async || {
-            site.generation(group).await.is_some()
+            let pending = site.generation(group).await;
+            pending.is_some() && pending != other
         })
         .await;
+        until("the read is never admitted", async || {
+            !site.grouped(group).await.is_empty()
+        })
+        .await;
+        lists(&site.selection(group, read).await, &[]);
         let scheduled = site.generation(group).await;
         site.publish().await;
         assert_eq!(
@@ -1278,6 +1282,106 @@ async fn a_keyed_input_schedules_its_group_once_its_execution_is_published() {
         assert_eq!(capture.take_submissions(), 1, "one read selects the group");
         lists(&site.selection(group, selected).await, &[(winner, None)]);
     }
+    owned
+        .support
+        .server
+        .shutdown()
+        .await
+        .expect("the server stops");
+}
+
+/// The commit of a grouped, keyed submission succeeds and its reply is lost.
+/// Before its writer looks again, a worker runs the execution to an approval
+/// and publishes that. The caller is answered accepted, and the input still
+/// schedules its group, once.
+///
+/// # Panics
+/// Panics when the execution has not moved on first, or its input schedules
+/// the group early, twice or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_reply_schedules_an_input_whose_execution_moved_on() {
+    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
+    let server = Box::pin(builder.start_bound()).await;
+    let owned = Selecting::on(server.expect("bound server starts")).await;
+    let site = &owned;
+    let mut input = loaded("verify_in_real_time/refund.yaml");
+    for card in &mut input.submissions {
+        let mut value = serde_json::to_value(&*card).expect("a Card serializes");
+        match card.metadata.name.as_str() {
+            "refund" => {
+                let bound = value["spec"]["components"][0]["verified_by"].as_array_mut();
+                for binding in bound.expect("the Agent's bindings") {
+                    let binding = binding.as_object_mut().expect("a binding");
+                    binding.remove("on_verdict_change");
+                }
+            }
+            "refund-turn" => {
+                value["spec"]["steps"] = json!([{
+                    "id": "decision",
+                    "action": {"kind": "approval", "message": "Refund this order?"},
+                }]);
+            }
+            _ => {}
+        }
+        *card = serde_json::from_value(value).expect("a Card decodes");
+    }
+    let facts = site.facts(&input, "refund-turn").await;
+    let body = json!({
+        "verifier_card_uid": facts.turn,
+        "card_uid": facts.agent,
+        "group_id": "order-1",
+        "inputs": {"fact": {"kind": "json", "value": {"order": "A-1"}}},
+    });
+
+    site.queue().lose_next_submission_reply();
+    let lost = site.queue().hold_next_answers();
+    let ((status, accepted), (moved, worker)) = tokio::join!(
+        site.post(
+            &facts.token,
+            "verification/enqueue",
+            &body,
+            Some("order-1-turn-1")
+        ),
+        async {
+            tokio::time::timeout(VISIBLE, lost.arrived())
+                .await
+                .expect("the submission commits");
+            let worker = site.worker(Harness::limits().poll_interval);
+            let moved = Cell::new(None);
+            until("the execution never waits for its approval", async || {
+                let waiting = sqlx::query_scalar::<_, Uuid>(
+                    "SELECT execution_id FROM wyrd.verification_queue
+                      WHERE origin = 'manual' AND accepted_revision > 0
+                        AND status <> 'running' AND result_id IS NULL
+                        AND NOT publication_pending",
+                )
+                .fetch_optional(&site.pool)
+                .await
+                .expect("the queue reads");
+                moved.set(waiting);
+                waiting.is_some()
+            })
+            .await;
+            assert_eq!(
+                site.generation("order-1").await,
+                None,
+                "the publisher schedules nothing"
+            );
+            lost.release();
+            (moved.get(), worker)
+        }
+    );
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["execution_id"], json!(moved));
+    until("the confirmed input schedules nothing", async || {
+        site.generation("order-1").await.is_some()
+    })
+    .await;
+    let scheduled = site.generation("order-1").await;
+    site.settle().await;
+    site.cleared().await;
+    worker.stop().await;
+    assert_eq!(site.generation("order-1").await, scheduled, "only once");
     owned
         .support
         .server

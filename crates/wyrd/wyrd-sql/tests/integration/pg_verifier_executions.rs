@@ -899,9 +899,7 @@ async fn unrunnable_targets_are_refused() {
     let unknown = submission(authority(&actor), request(&uid(), &owner), None);
     assert_eq!(
         accept(&queue, &mut conn, &unknown).await,
-        SubmissionOutcome::Refused(EnqueueRefusal::NotReady(
-            VerifierReadiness::VerifierUnavailable
-        ))
+        SubmissionOutcome::TargetNotFound
     );
     assert!(
         queue
@@ -917,7 +915,8 @@ async fn unrunnable_targets_are_refused() {
 /// arrives under an ID of its own, and answers a different request under the
 /// same key with the original, writing nothing for either. Keys are scoped to
 /// the subject and actor together. A retried batch changes nothing, and a
-/// refused keyed request replays its refusal.
+/// refused keyed request replays its refusal. One that names a Card the tenant
+/// does not hold queues nothing and leaves its key free.
 ///
 /// # Panics
 /// Panics when any keyed outcome, row count, or state differs.
@@ -1021,6 +1020,31 @@ async fn keys_replay_conflict_and_scope(fixture: PgFixture) {
         4,
         "a replay or conflict has no execution"
     );
+
+    let keyed = |verifier, subject, key| {
+        submission(authority(&alice), request(verifier, subject), Some(key))
+    };
+    let batch = [
+        keyed(&uid(), &owner, "missing"),
+        keyed(&custom, &uid(), "missing"),
+        keyed(&uid(), &owner, "retry-1"),
+        keyed(&custom, &owner, "missing"),
+    ];
+    let refused = refusals(&mut conn, &batch).await;
+    let decided = queue.accept_submissions(&mut conn, &batch, &refused).await;
+    assert_eq!(
+        decided.expect("the batch accepts").outcome,
+        [
+            SubmissionOutcome::TargetNotFound,
+            SubmissionOutcome::TargetNotFound,
+            SubmissionOutcome::Conflict {
+                original: execution
+            },
+            SubmissionOutcome::Accepted,
+        ],
+        "a missing Card takes no key, and a held key still answers"
+    );
+    assert_eq!(execution_count(&mut conn).await, 5, "only one is queued");
 }
 
 /// [`keys_replay_conflict_and_scope`] on the installed schema.
@@ -1085,9 +1109,7 @@ async fn keyed_submissions_are_tenant_scoped() {
     };
     assert_eq!(
         accept(&queue, &mut foreign, &replayed_elsewhere).await,
-        SubmissionOutcome::Refused(EnqueueRefusal::NotReady(
-            VerifierReadiness::VerifierUnavailable
-        )),
+        SubmissionOutcome::TargetNotFound,
         "another tenant's execution ID is invisible, and so are its Cards"
     );
     assert_eq!(execution_count(&mut foreign).await, 0);
@@ -1288,10 +1310,12 @@ async fn a_key_is_held_until_five_minutes_after_settlement() {
 }
 
 /// One keyed submission and fifty cost the same statements, whether they are
-/// all new or all replays, and the keys are looked up in one.
+/// all new, all replays or all name a Card the tenant does not hold, and the
+/// keys and the missing Cards are each looked up in one. Every replay names
+/// the execution its own key holds.
 ///
 /// # Panics
-/// Panics when a statement count depends on the batch.
+/// Panics when a statement count depends on the batch, or an outcome differs.
 #[tokio::test]
 async fn keyed_batches_cost_the_same_statements_at_any_size() {
     let capture = StatementCapture::installed(&["measured"]);
@@ -1304,27 +1328,49 @@ async fn keyed_batches_cost_the_same_statements_at_any_size() {
     let (owner, _) = declare_service(&mut conn, &alice, "svc").await;
     let custom = register_verifier(&mut conn, &alice, "custom", custom_drift()).await;
     let mut costs = Vec::new();
-    for (count, replayed) in [(1, false), (50, false), (1, true), (50, true)] {
+    let mut holders = HashMap::new();
+    for (count, replayed, missing) in [
+        (1, false, false),
+        (50, false, false),
+        (1, true, false),
+        (50, true, false),
+        (1, false, true),
+        (50, false, true),
+    ] {
         let batch: Vec<_> = (0..count)
             .map(|n| {
-                let key = format!("{count}-{n}");
-                submission(authority(&alice), request(&custom, &owner), Some(&key))
+                let (verifier, key) = if missing {
+                    (uid(), format!("missing-{count}-{n}"))
+                } else {
+                    (custom.clone(), format!("{count}-{n}"))
+                };
+                submission(authority(&alice), request(&verifier, &owner), Some(&key))
             })
             .collect();
+        let refused = refusals(&mut conn, &batch).await;
         capture.take();
         let outcomes = queue
-            .accept_submissions(&mut conn, &batch, &HashMap::new())
+            .accept_submissions(&mut conn, &batch, &refused)
             .instrument(tracing::info_span!("measured"))
             .await
             .expect("the batch accepts")
             .outcome;
         let statements = capture.take();
-        assert!(
-            outcomes
-                .iter()
-                .all(|outcome| replayed == matches!(outcome, SubmissionOutcome::Replayed(_))),
-            "{outcomes:?}"
-        );
+        let expected: Vec<_> = batch
+            .iter()
+            .enumerate()
+            .map(|(n, submission)| {
+                if missing {
+                    SubmissionOutcome::TargetNotFound
+                } else if replayed {
+                    SubmissionOutcome::Replayed(holders[&(count, n)])
+                } else {
+                    holders.insert((count, n), submission.execution_id);
+                    SubmissionOutcome::Accepted
+                }
+            })
+            .collect();
+        assert_eq!(outcomes, expected, "{count} keys");
         let lookups = statements
             .iter()
             .filter(|(_, sql)| sql.contains("FROM wyrd.verification_submission_keys"))
@@ -1334,6 +1380,48 @@ async fn keyed_batches_cost_the_same_statements_at_any_size() {
     }
     assert_eq!(costs[0], costs[1], "new submissions");
     assert_eq!(costs[2], costs[3], "replays");
+    assert_eq!(costs[4], costs[5], "missing Cards");
+}
+
+/// The current versions of one execution and of fifty are read in one
+/// statement, which returns exactly the listed executions the queue holds.
+///
+/// # Panics
+/// Panics when the read costs more, or returns another execution or misses
+/// one.
+#[tokio::test]
+async fn current_lifecycles_cost_one_statement_at_any_size() {
+    let capture = StatementCapture::installed(&["measured"]);
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let alice = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (owner, _) = declare_service(&mut conn, &alice, "svc").await;
+    let custom = register_verifier(&mut conn, &alice, "custom", custom_drift()).await;
+    let batch: Vec<_> = (0..51)
+        .map(|_| submission(authority(&alice), request(&custom, &owner), None))
+        .collect();
+    let accepted = queue
+        .accept_submissions(&mut conn, &batch, &HashMap::new())
+        .await;
+    accepted.expect("the batch accepts");
+    let queued: Vec<_> = batch.iter().map(|queued| queued.execution_id).collect();
+    let absent = submission(authority(&alice), request(&custom, &owner), None).execution_id;
+    for count in [1, 50] {
+        let asked: Vec<_> = queued[..count].iter().copied().chain([absent]).collect();
+        capture.take();
+        let current = queue
+            .current_lifecycles(&mut conn, &asked)
+            .instrument(tracing::info_span!("measured"))
+            .await
+            .expect("the versions read");
+        assert_eq!(capture.take().len(), 1, "{count} executions");
+        let mut read: Vec<_> = current.rows.iter().map(|row| row.execution_id).collect();
+        read.sort_unstable_by_key(ExecutionId::as_uuid);
+        let mut held = queued[..count].to_vec();
+        held.sort_unstable_by_key(ExecutionId::as_uuid);
+        assert_eq!(read, held, "{count} executions");
+    }
 }
 
 /// Revoke `principal` the way its revocation does: suspend the account, then

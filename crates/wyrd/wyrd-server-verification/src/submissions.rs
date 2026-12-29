@@ -53,6 +53,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use std::sync::Mutex;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{Notify, oneshot};
@@ -66,7 +67,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Completion, EnqueueOutcome, GroupActivity, PendingPage, SubmissionOutcome,
+    Admission, Completion, EnqueueOutcome, GroupActivity, PendingLifecycle, SubmissionOutcome,
     VerifierExecutionQueue,
 };
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
@@ -90,9 +91,21 @@ use super::scheduler::InFlight;
 pub struct Acknowledged {
     /// The admission.
     queued: Queued,
-    /// Whether a commit that wrote this submission's row was sent and not
-    /// proven rolled back, after which it is never written again.
-    unresolved: AtomicBool,
+    /// Whether this submission may already have been admitted.
+    attempt: Mutex<Attempt>,
+}
+
+/// What is known of the commit that admits one submission.
+#[derive(Debug, Default)]
+enum Attempt {
+    /// None was sent, or PostgreSQL proved it rolled back.
+    #[default]
+    Unwritten,
+    /// One was sent and not proven rolled back, after which the submission is
+    /// never written again. It holds the version that commit admitted when the
+    /// submission carries a [`Confirmation`]: the execution may move on before
+    /// the commit is known, and only its admission confirms the input.
+    Sent(Option<Box<PendingLifecycle>>),
 }
 
 impl Acknowledged {
@@ -100,6 +113,49 @@ impl Acknowledged {
     #[must_use]
     pub const fn queued(&self) -> &Queued {
         &self.queued
+    }
+
+    /// Record what is known of this submission's commit.
+    fn record(&self, attempt: Attempt) {
+        *self
+            .attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = attempt;
+    }
+
+    /// Whether a commit was sent whose outcome is unknown.
+    fn unresolved(&self) -> bool {
+        let attempt = self
+            .attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(*attempt, Attempt::Sent(_))
+    }
+
+    /// Publish the version this submission was admitted as, once its commit is
+    /// known, so Scribe's acknowledgement of it schedules the activity of the
+    /// [`Confirmation`] it carries, if any.
+    ///
+    /// The lifecycle publisher may offer the same version, under the same
+    /// batch identity, or already a later one; Scribe keeps one of each, and
+    /// only this one makes the activity.
+    fn confirm(&self, tenant: DataTenantId) {
+        let attempt = self
+            .attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (Attempt::Sent(Some(admitted)), Some(confirmation)) =
+            (&*attempt, &self.queued.confirmation)
+        else {
+            return;
+        };
+        let activity = InputActivity::new(&confirmation.activity, 1);
+        // An admission has no result, so it names no SYSTEM principal.
+        if let Some((write, _acknowledged)) =
+            lifecycle_write(tenant, None, admitted, None, Some(activity))
+        {
+            confirmation.slot.stage(tenant, write);
+        }
     }
 }
 
@@ -137,8 +193,8 @@ impl VerificationQueue for SubmissionQueue {
 
     /// Stage `queued` on its reserved slot for the tenant's next batch.
     fn admit(reserved: Reservation<SubmissionSink>, tenant: DataTenantId, queued: Queued) {
-        let unresolved = AtomicBool::new(false);
-        reserved.stage(tenant, Acknowledged { queued, unresolved });
+        let attempt = Mutex::default();
+        reserved.stage(tenant, Acknowledged { queued, attempt });
     }
 
     /// Settle the claimed execution in one tenant transaction fenced by its
@@ -357,7 +413,8 @@ impl SubmissionSink {
     }
 
     /// Report the next batch that queued a caller's submission as failed once its
-    /// transaction committed, as a connection lost during the commit does.
+    /// transaction committed, as a connection lost during the commit does. A
+    /// [`Hold`] armed by [`Self::hold_next_answers`] is waited at first.
     #[cfg(any(test, feature = "test-support"))]
     pub fn lose_next_submission_reply(&self) {
         self.lose_submission_reply.store(true, Ordering::SeqCst);
@@ -418,7 +475,7 @@ impl SubmissionSink {
     }
 
     /// The current lifecycle version of each of `items`' executions the queue
-    /// holds, in one statement; nothing is read for none.
+    /// holds, by execution, in one statement; nothing is read for none.
     ///
     /// # Errors
     /// Returns the database error when the read fails.
@@ -426,52 +483,33 @@ impl SubmissionSink {
         &self,
         conn: &mut TenantConn<'_>,
         items: &[(ExecutionId, &Acknowledged)],
-    ) -> Result<PendingPage, SqlError> {
+    ) -> Result<HashMap<ExecutionId, PendingLifecycle>, SqlError> {
         if items.is_empty() {
-            return Ok(PendingPage::default());
+            return Ok(HashMap::new());
         }
         let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
         let current = self.queue.current_lifecycles(conn, &ids).await;
-        current.map_err(SqlError::Query)
+        let rows = current.map_err(SqlError::Query)?.rows;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.execution_id, row))
+            .collect())
     }
 
-    /// Publish the `current` version of each of `items` that carries a
-    /// [`Confirmation`], so Scribe's acknowledgement of it schedules the
-    /// input's activity.
-    ///
-    /// The lifecycle publisher offers the same version under the same batch
-    /// identity and clears its pending mark; Scribe keeps one. A version that
-    /// already selects progress is left to that publisher.
-    fn confirm(
-        tenant: DataTenantId,
-        current: &PendingPage,
-        items: &[(ExecutionId, &Acknowledged)],
-    ) {
-        for (id, item) in items {
-            let row = current.rows.iter().find(|row| row.execution_id == *id);
-            let (Some(row), Some(confirmation)) = (row, &item.queued().confirmation) else {
-                continue;
-            };
-            let activity = InputActivity::new(&confirmation.activity, 1);
-            if let Some((write, _acknowledged)) =
-                lifecycle_write(tenant, current.system, row, None, Some(activity))
-            {
-                confirmation.slot.stage(tenant, write);
-            }
-        }
-    }
-
-    /// Answer each of `items`, whose commit reply was lost, that the queue
-    /// holds, and abandon the rest: a missing one may have been admitted,
-    /// finished and removed, so it is neither written again nor called
-    /// refused.
+    /// Confirm and answer each of `items`, whose commit reply was lost, that
+    /// the queue holds, and abandon the rest: a missing one may have been
+    /// admitted, finished and removed, so it is neither written again nor
+    /// called refused.
     fn answer_unresolved(
         tenant: DataTenantId,
-        current: &PendingPage,
+        current: &HashMap<ExecutionId, PendingLifecycle>,
         items: &[(ExecutionId, &Acknowledged)],
     ) {
         for (id, item) in items {
-            let held = current.rows.iter().any(|row| row.execution_id == *id);
+            let held = current.contains_key(id);
+            if held {
+                item.confirm(tenant);
+            }
             match (&item.queued().reply, held) {
                 (Some(reply), true) => reply.send(SubmissionOutcome::Accepted),
                 (Some(reply), false) => reply.abandon(),
@@ -522,10 +560,10 @@ impl OutboxSink for SubmissionSink {
     /// scheduled candidate is handed back through its producer's claim, with
     /// its live execution if the queue has one, without waiting. A refused or
     /// conflicting item is logged; a refused submission settled `errored` in
-    /// the same transaction, so its status says why, and a conflicting one
-    /// wrote nothing. A submission left unresolved by an earlier attempt is
-    /// answered from its execution, or abandoned and counted lost when the
-    /// queue does not hold it.
+    /// the same transaction, so its status says why, and a conflicting one, or
+    /// one naming a Card the tenant does not hold, wrote nothing. A submission
+    /// left unresolved by an earlier attempt is answered from its execution, or
+    /// abandoned and counted lost when the queue does not hold it.
     /// When any execution was newly admitted, [`SubmissionSink::accepted`] is
     /// notified after the commit, a latency hint only: every runner finds
     /// committed work by polling the queue.
@@ -556,7 +594,7 @@ impl OutboxSink for SubmissionSink {
         let mut pull_request_replies = Vec::new();
         for item in items {
             match &item.queued().admission {
-                Admission::Submitted(submission) if item.unresolved.load(Ordering::Acquire) => {
+                Admission::Submitted(submission) if item.unresolved() => {
                     unresolved.push((submission.execution_id, item));
                 }
                 Admission::Submitted(submission) => {
@@ -639,21 +677,19 @@ impl OutboxSink for SubmissionSink {
             .iter()
             .filter(|(_, item)| item.queued().confirmation.is_some());
         let published: Vec<_> = confirmed.chain(&unresolved).copied().collect();
-        let current = self.current(&mut conn, &published).await?;
-        // Set before the commit is sent, so neither its lost reply nor an
+        let mut current = self.current(&mut conn, &published).await?;
+        // Recorded before the commit is sent, so neither its lost reply nor an
         // unwinding write leaves a submission to be written twice.
-        let resolve = |unresolved| {
-            for (_, item) in &written {
-                item.unresolved.store(unresolved, Ordering::Release);
-            }
-        };
-        resolve(true);
+        for (id, item) in &written {
+            item.record(Attempt::Sent(current.remove(id).map(Box::new)));
+        }
         let committed = conn.commit().await;
         #[cfg(any(test, feature = "test-support"))]
         let committed = if committed.is_ok()
             && !written.is_empty()
             && self.lose_submission_reply.swap(false, Ordering::SeqCst)
         {
+            self.wait_answers().await;
             let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
             Err(SqlError::TxFailed(lost.into()))
         } else {
@@ -661,13 +697,17 @@ impl OutboxSink for SubmissionSink {
         };
         if let Err(error) = committed {
             if error.proves_rollback() {
-                resolve(false);
+                for (_, item) in &written {
+                    item.record(Attempt::Unwritten);
+                }
             }
             return Err(error);
         }
         #[cfg(any(test, feature = "test-support"))]
         self.wait_answers().await;
-        Self::confirm(tenant, &current, &published);
+        for (_, item) in &written {
+            item.confirm(tenant);
+        }
         Self::answer_unresolved(tenant, &current, &unresolved);
         #[cfg(any(test, feature = "test-support"))]
         if !admitted.is_empty() && self.lose_reply.swap(false, Ordering::SeqCst) {
@@ -698,6 +738,11 @@ impl OutboxSink for SubmissionSink {
                     execution_id = %submission.execution_id,
                     code = %refusal.error().code,
                     "submission refused"
+                ),
+                SubmissionOutcome::TargetNotFound => tracing::info!(
+                    %tenant,
+                    execution_id = %submission.execution_id,
+                    "submission names a Card the tenant does not hold"
                 ),
             }
             if let Some(reply) = &item.queued().reply {

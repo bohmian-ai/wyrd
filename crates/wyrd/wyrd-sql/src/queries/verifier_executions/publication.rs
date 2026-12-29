@@ -77,7 +77,7 @@ const PENDING_SQL: &str = lifecycles_sql!(
 
 /// The current lifecycle version of each listed execution `$1` still queued,
 /// published or not.
-const CURRENT_SQL: &str = lifecycles_sql!(
+pub(super) const CURRENT_SQL: &str = lifecycles_sql!(
     "     WHERE q.execution_id = ANY($1::uuid[])
 "
 );

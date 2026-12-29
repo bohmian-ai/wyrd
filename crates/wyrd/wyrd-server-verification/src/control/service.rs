@@ -201,6 +201,15 @@ fn queue_only_refusal(verifier: &CardUid) -> WyrdError {
     }
 }
 
+/// The refusal of a request whose target the caller's tenant does not hold.
+fn target_not_found(verifier: &CardUid, subject: &CardUid) -> WyrdError {
+    WyrdError::VerificationTargetNotFound {
+        message: "no active Verifier and subject Card with these UIDs in the caller's tenant"
+            .to_owned(),
+        details: serde_json::json!({ "verifier_card_uid": verifier, "card_uid": subject }),
+    }
+}
+
 /// Owner of the Verification control plane for one request.
 ///
 /// Borrows the process [`VerificationState`] for its tenant connections, permission
@@ -795,7 +804,9 @@ impl<'a> VerificationControl<'a> {
     /// `deployment_environment`, [`WyrdError::ServiceUnavailable`] when this
     /// process hosts no Verifier queue or the submission's admission could
     /// not be confirmed, [`WyrdError::RegistryIdempotencyConflict`] when
-    /// the key already names a different request, and
+    /// the key already names a different request,
+    /// [`WyrdError::VerificationTargetNotFound`] when the tenant holds no Card
+    /// for the Verifier or subject, which takes no key, and
     /// [`WyrdError::VerificationStagingFull`] when the submission or Scribe
     /// outbox cannot reserve its slot, before any input is staged.
     pub async fn enqueue(
@@ -860,6 +871,10 @@ impl<'a> VerificationControl<'a> {
             WyrdError::internal(format!("the request cannot be canonicalized: {error}"))
         })?;
         let execution_id = submission.execution_id;
+        let pair = (
+            submission.request.verifier_card_uid.clone(),
+            submission.request.card_uid.clone(),
+        );
         let (reply, admitted) = AdmissionReply::channel();
         match target {
             Ok(target) => self.submit_selected(caller, &target, submission, reply)?,
@@ -879,6 +894,7 @@ impl<'a> VerificationControl<'a> {
                     details: serde_json::json!({ "execution_id": original }),
                 })
             }
+            Ok(SubmissionOutcome::TargetNotFound) => Err(target_not_found(&pair.0, &pair.1)),
             Err(_lost) => Err(WyrdError::ServiceUnavailable {
                 message: "this submission's admission is unconfirmed: it may or may not have \
                           been accepted; retry with the same Idempotency-Key, because a \
@@ -1041,15 +1057,7 @@ impl<'a> VerificationControl<'a> {
                     Err(EnqueueRefusal::NotReady(VerifierReadiness::BaselineNotReady)) => {
                         Err(queue_only_refusal(verifier))
                     }
-                    Err(_) => Err(WyrdError::VerificationTargetNotFound {
-                        message:
-                            "no active Verifier and subject Card with these UIDs in the caller's tenant"
-                                .to_owned(),
-                        details: serde_json::json!({
-                            "verifier_card_uid": request.verifier_card_uid,
-                            "card_uid": request.card_uid,
-                        }),
-                    }),
+                    Err(_) => Err(target_not_found(verifier, &request.card_uid)),
                 },
             )
             .await

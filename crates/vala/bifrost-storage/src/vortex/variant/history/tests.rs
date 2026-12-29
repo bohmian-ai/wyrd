@@ -393,23 +393,24 @@ fn retained(segment: &HistorySegment) -> usize {
         blobs,
         pieces,
         element_ends,
-        uses,
-        use_ends,
+        nodes,
+        terminals,
         cells,
     } = shared(segment);
     let scope = &segment.scope;
     // The scope is shared with its builder behind two reference counts.
     let scope =
         16 + size_of::<HistoryScope>() + scope.access.capacity() + scope.table.name.capacity();
-    // Frame headers are 24 bytes, positions 12 and references 4.
+    // Frame headers are 24 bytes, positions and prefix nodes 12, row ends 8 and references 4.
     scope
         + size_of::<Region>()
         + frames
             .iter()
             .map(|frame| 24 + frame.bytes.len())
             .sum::<usize>()
-        + 12 * (blobs.len() + cells.len())
-        + 4 * (pieces.len() + element_ends.len() + uses.len() + use_ends.len())
+        + 12 * (blobs.len() + cells.len() + nodes.len())
+        + 8 * terminals.len()
+        + 4 * (pieces.len() + element_ends.len())
 }
 
 /// The only region of `segment`, which must be shared.
@@ -427,6 +428,16 @@ fn shared(segment: &HistorySegment) -> &SharedRegion {
         ] => region,
         regions => panic!("expected one shared region, found {regions:?}"),
     }
+}
+
+/// Elements in the shared array of each row and binding, found by following parents.
+fn lengths(region: &SharedRegion) -> Vec<usize> {
+    let node = |id: u32| region.nodes.get(id as usize);
+    region
+        .terminals
+        .iter()
+        .map(|end| std::iter::successors(node(end.node), |last| node(last.parent)).count())
+        .collect()
 }
 
 /// Four rows whose array under `wrap` grows by one large element each.
@@ -526,7 +537,7 @@ fn two_bindings_share_one_residual() {
         row(json!([]), json!("[]")),
         row(Value::Null, Value::Null),
         json!({"note": "unrelated"}),
-        row(json!([{"out": step}]), json!("[{\"unfinished\": tru")),
+        row(json!([{"out": step}]), json!("[1,{\"unfinished\": tru")),
         row(json!({"not": "an array"}), json!(7)),
         row(json!("[1,2]"), json!(text)),
         Value::Null,
@@ -544,19 +555,19 @@ fn two_bindings_share_one_residual() {
     assert!(alive.upgrade().is_none());
     assert_eq!(segment.retained_bytes(), retained(&segment));
 
+    // The valid start of the unfinished text is not kept: whatever is stored, some row reaches.
     let region = shared(&segment);
+    assert!((0_u32..).zip(&region.nodes).all(|(id, _)| {
+        region.terminals.iter().any(|end| end.node == id)
+            || region.nodes.iter().any(|node| node.parent == id)
+    }));
     assert_eq!(stored(&segment, &step), 1);
     assert_eq!(stored(&segment, &message), 1);
     assert_eq!(stored(&segment, "unrelated"), 8);
     // Only the first two rows and the text of row seven and the steps of row five are shared.
-    let lengths: Vec<u32> = region
-        .use_ends
-        .iter()
-        .scan(0, |start, end| Some(end - std::mem::replace(start, *end)))
-        .collect();
     assert_eq!(
-        lengths,
-        [2, 9, 3, 9, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 9, 0, 0, 0, 0]
+        lengths(shared(&segment)),
+        [2, 4, 3, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 4, 0, 0, 0, 0]
     );
     assert_replays(&segment, &values);
     let reopened = replay(&segment, &[0]).expect("the row replays");
@@ -773,6 +784,7 @@ fn identical_bytes_stay_apart_across_boundaries() {
         builder.hash_mask = hash_mask;
         let paths = build_with(&builder, &values, &[], AMPLE).expect("the build is ample");
         assert_eq!((paths.shared_rows(), stored(&paths, &text)), (2, 2));
+        assert_eq!(shared(&paths).nodes.len(), 2);
         assert_replays(&paths, &values);
     }
 
@@ -826,6 +838,7 @@ fn identical_bytes_stay_apart_across_boundaries() {
     let classes = build(&[json_text(&["x"])], &values, &parts);
     assert_eq!(classes.shared_rows(), 8);
     assert_eq!(shared(&classes).element_ends.len(), 4);
+    assert_eq!(shared(&classes).nodes.len(), 4);
     assert_eq!(stored(&classes, &text[..3_000]), 4);
     assert_replays(&classes, &values);
 }
@@ -1020,7 +1033,14 @@ fn replay_decodes_only_the_selected_branches() {
     let [a, b, c, d] = branches.letters.each_ref().map(String::as_str);
     let region = shared(&branches.segment);
     assert_eq!(region.element_ends.len(), 4);
-    assert_eq!(region.use_ends.as_ref(), [1, 3, 6, 9, 11, 13]);
+    // A, AB, ABC, ABD, B and BD. Both rows AB end at the inner node that ABC and ABD go on from.
+    assert_eq!(region.nodes.len(), 6);
+    assert_eq!(lengths(region), [1, 2, 3, 3, 2, 2]);
+    let ends: Vec<u32> = region.terminals.iter().map(|end| end.node).collect();
+    assert_eq!(ends[1], ends[5]);
+    for longer in [2, 3] {
+        assert_eq!(region.nodes[ends[longer] as usize].parent, ends[1]);
+    }
     let with_b = (0..6)
         .filter(|row| {
             let rows = replay(&branches.segment, &[*row]).expect("the row replays");
@@ -1048,8 +1068,9 @@ fn replay_decodes_only_the_selected_branches() {
     assert_eq!(read(&[2]), branches.holding(&[a, b, c, "row-2"]));
     assert_eq!(read(&[3]), branches.holding(&[a, b, d, "row-3"]));
 
-    // A and B share a frame, so reading A alone decodes B too, but only A's element and part are
-    // followed. The rows AB together follow two of each.
+    // A and B share a frame, so reading A alone decodes B too, but only A's node, element and
+    // part are followed, once to find the frames and once to rebuild the row. The rows AB
+    // together follow four of each twice.
     let (with_a, with_b) = (branches.holding(&[a]), branches.holding(&[b]));
     assert_eq!((with_a.len(), &with_a), (1, &with_b));
     let references = |rows: &[usize]| {
@@ -1057,7 +1078,7 @@ fn replay_decodes_only_the_selected_branches() {
         rows.references_visited()
     };
     assert!(read(&[0]).contains(&with_b[0]));
-    assert_eq!((references(&[0]), references(&[1, 5])), (2, 8));
+    assert_eq!((references(&[0]), references(&[1, 5])), (6, 24));
 }
 
 /// A selection or stored reference that is out of range fails the whole read, and damage to one
@@ -1076,15 +1097,23 @@ fn damaged_branches_fail_without_partial_rows() {
         };
         apply(region);
         for rows in [&[2][..], &[1, 2]] {
-            assert!(matches!(
-                replay(&branches.segment, rows),
-                Err(HistoryError::Corrupt)
-            ));
+            // Little more than the rows need, so an endless walk runs out of room at once.
+            let grant = grant(&new_pool(), 512 * 1024);
+            let read = branches
+                .segment
+                .replay(rows, grant, &CancellationToken::new());
+            assert!(matches!(read, Err(HistoryError::Corrupt)));
         }
         replay(&branches.segment, &[1, 5]).expect("the undamaged rows replay");
     };
-    // Row ABC ends at use six, whose element, part and frame belong to it alone.
-    damage(|region| region.uses[5] = 40);
+    // Row ABC ends at the third node, whose element, part and frame belong to it alone.
+    damage(|region| region.terminals[2].node = 40);
+    damage(|region| region.terminals[2].node = u32::MAX);
+    damage(|region| region.nodes[2].element = 40);
+    damage(|region| region.nodes[2].parent = 40);
+    damage(|region| region.nodes[2].parent = 2);
+    // ABC and ABD follow each other.
+    damage(|region| (region.nodes[2].parent, region.nodes[3].parent) = (3, 2));
     damage(|region| region.pieces[5] = 40);
     damage(|region| region.blobs[2].len += 1);
     damage(|region| region.blobs[2].frame = 40);
@@ -1135,12 +1164,13 @@ fn damaged_branches_fail_without_partial_rows() {
     }
 }
 
-/// A repeat within one row keeps both positions, and a different separator keeps its own bytes
-/// without storing the elements again.
+/// A repeat within one row keeps both positions, and a different separator or ending keeps its
+/// own bytes without storing the elements again, also when every hash collides.
 ///
 /// # Panics
 ///
-/// Panics when a repeat or separator is lost or an element is stored twice.
+/// Panics when a repeat, separator or ending is lost, an element is stored twice or a prefix is
+/// shared by arrays that do not start alike.
 #[test]
 fn repeats_and_separators_survive() {
     let [a, b] = [20, 21].map(|seed| format!("{{\"content\":\"{}\"}}", varied(seed, 30_000)));
@@ -1148,12 +1178,22 @@ fn repeats_and_separators_survive() {
         format!("[{a},{b}]"),
         format!("[{a} ,\n {b}]"),
         format!("[{a},{a},{b}]"),
+        format!("[{a},{b}\n]"),
     ];
     let values = column(&texts.map(Value::from));
-    let segment = build(&[json_text(&[])], &values, &[]);
-    assert_eq!(segment.shared_rows(), 3);
-    assert_eq!((stored(&segment, &a), stored(&segment, &b)), (1, 1));
-    assert_replays(&segment, &values);
+    for hash_mask in [u64::MAX, 0] {
+        let mut builder = builder(&[json_text(&[])]);
+        builder.hash_mask = hash_mask;
+        let segment = build_with(&builder, &values, &[], AMPLE).expect("the build is ample");
+        assert_eq!(segment.shared_rows(), 4);
+        assert_eq!((stored(&segment, &a), stored(&segment, &b)), (1, 1));
+        // A, then B after each of two separators, AA and AAB. Only the ending of the last row
+        // differs from the first, so both end at one node.
+        let region = shared(&segment);
+        assert_eq!(region.nodes.len(), 5);
+        assert_eq!(region.terminals[0].node, region.terminals[3].node);
+        assert_replays(&segment, &values);
+    }
 }
 
 /// The smallest grant that holds `values`, below which the build must refuse.
@@ -1194,12 +1234,14 @@ fn every_grant_conserves_rows() {
             for region in &segment.regions {
                 assert_eq!(region.first, next);
                 next += region.rows;
-                // Row n holds the first n elements, so more elements or uses would be left from
+                // Row n holds the first n elements, so more elements or nodes would be left from
                 // a refused row.
                 if let Stored::Shared(shared) = &region.stored {
-                    assert_eq!(shared.element_ends.len(), next);
-                    let uses: usize = (region.first + 1..=next).sum();
-                    assert_eq!(shared.uses.len(), uses);
+                    assert_eq!(
+                        (shared.element_ends.len(), shared.nodes.len()),
+                        (next, next)
+                    );
+                    assert!(lengths(shared).into_iter().eq(region.first + 1..=next));
                 }
             }
             assert_eq!(next, values.len());
@@ -1243,10 +1285,8 @@ fn the_first_declared_binding_wins_a_tight_grant() {
         let segment = build_with(&builder(bindings), &values, &[], granted).ok()?;
         assert_replays(&segment, &values);
         (segment.shared_rows() == 1).then(|| {
-            let ends = &shared(&segment).use_ends;
-            (0..bindings.len())
-                .map(|at| ends[at] > at.checked_sub(1).map_or(0, |before| ends[before]))
-                .collect::<Vec<_>>()
+            let lengths = lengths(shared(&segment));
+            lengths.iter().map(|len| *len > 0).collect::<Vec<_>>()
         })
     };
     let (x, y) = (native(&["x"]), native(&["y"]));
@@ -1539,6 +1579,36 @@ fn cancellation_interrupts_many_small_entries() {
     }
 }
 
+/// A long array is walked in a loop over charged scratch that stops when cancelled.
+///
+/// # Panics
+///
+/// Panics when the array changes, or the walk ignores its budget or cancellation. A recursive
+/// walk overflows the stack of the test.
+#[test]
+fn long_arrays_are_walked_in_a_loop() {
+    let mut list = vec![json!(1); 20_000];
+    list.push(json!(varied(70, 400_000)));
+    let values = column(&vec![Value::from(list); 2]);
+    let segment = build(&[native(&[])], &values, &[]);
+    let region = shared(&segment);
+    assert_eq!((region.nodes.len(), segment.shared_rows()), (20_001, 2));
+    assert_replays(&segment, &values);
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let live = CancellationToken::new();
+    let last = region.terminals[0].node;
+    // Room for the whole walk, so growing the scratch cannot be what sees the cancellation.
+    let mut chain = Vec::with_capacity(20_001);
+    let mut ample = Budget::new(AMPLE);
+    let stopped = region.chain(last, &mut chain, &mut ample, &mut Meter::new(&cancelled));
+    assert!(matches!(stopped, Err(Stop::Fail(HistoryError::Cancelled))));
+    let mut none = Budget::new(0);
+    let refused = region.chain(last, &mut Vec::new(), &mut none, &mut Meter::new(&live));
+    assert!(matches!(refused, Err(Stop::Full)));
+}
+
 /// The canonical buffers of one column without null rows, in the order the control packs them.
 fn canonical_stream(values: &ArrayRef) -> Vec<u8> {
     let mut stream = vec![0_u8; values.len().div_ceil(8)];
@@ -1571,12 +1641,13 @@ fn ordinary_cost(values: &ArrayRef) -> usize {
         .sum()
 }
 
-/// Sixteen calls that each append one distinct message of about 4 KiB.
+/// Sixteen calls that each append one distinct message of about 4 KiB to the array that `wrap`
+/// puts under `messages`.
 ///
 /// # Panics
 ///
 /// Panics when a call is not a valid Variant.
-fn sixteen_calls() -> ArrayRef {
+fn sixteen_calls(wrap: fn(Vec<Value>) -> Value) -> ArrayRef {
     let messages: Vec<Value> = (0..16)
         .map(|call| json!({"role": "user", "content": varied(100 + call, 4_096)}))
         .collect();
@@ -1586,72 +1657,102 @@ fn sixteen_calls() -> ArrayRef {
                 "model": "gpt-5",
                 "temperature": 0.2,
                 "metadata": {"call": end, "agent": "ledger"},
-                "messages": messages[..end],
+                "messages": wrap(messages[..end].to_vec()),
             })
         })
         .collect();
     column(&rows)
 }
 
-/// Sixteen growing calls cost less shared than compressed as they are, with every retained byte
-/// accounted for and the compressed control holding the same rows.
+/// Sixteen growing calls cost less shared than compressed as they are, as a native array and as
+/// JSON text, with every retained byte accounted for and both compressed controls holding the
+/// same rows.
 ///
 /// # Panics
 ///
-/// Panics when either form loses a row, a message is stored twice or sharing costs more.
+/// Panics when any form loses a row, a message is stored twice or sharing costs more.
 #[test]
 fn sixteen_growing_calls_cost_less_shared() {
-    let values = sixteen_calls();
-    let segment = build(&[native(&["messages"])], &values, &[]);
-    let region = shared(&segment);
-    assert_eq!(region.uses.len(), 136);
-    assert_eq!(region.use_ends.len(), 16);
-    for call in 0..16 {
-        assert_eq!(stored(&segment, &varied(100 + call, 4_096)), 1);
-    }
-
-    // One element of one part and one message per call, and one residual per row.
-    assert_eq!((region.blobs.len(), region.pieces.len()), (16, 2 * 16));
-    assert_eq!((region.element_ends.len(), region.cells.len()), (16, 16));
-    assert_eq!(segment.retained_bytes(), retained(&segment));
-    let ordinary = ordinary_cost(&values);
-    assert!(segment.retained_bytes() < ordinary);
-    assert_replays(&segment, &values);
-
-    // The control is the same canonical bytes in 64 KiB frames, and those give the rows back.
-    let control = build(&[], &values, &[]);
-    let contents: Vec<Vec<u8>> = frames(&control)
-        .into_iter()
-        .map(|(_, content)| content)
-        .collect();
-    assert!(
-        contents[..contents.len() - 1]
+    let native_calls = sixteen_calls(Value::from);
+    let json_calls = sixteen_calls(|list| Value::from(list).to_string().into());
+    // JSON text has three distinct gaps: before, between and after the elements. Its 120 gaps
+    // between elements are stored on 15 nodes.
+    for (binding, values, gaps, joined) in [
+        (native(&["messages"]), native_calls, 0, 0),
+        (json_text(&["messages"]), json_calls, 3, 15),
+    ] {
+        // `build` drops its builder, so afterwards only the segment can hold what it needs.
+        let (input, alive) = tracked(&values);
+        let segment = build(std::slice::from_ref(&binding), &input, &[]);
+        drop(input);
+        assert!(alive.upgrade().is_none(), "{:?}", binding.encoding);
+        let region = shared(&segment);
+        // The 136 uses of 16 rows take one node per call.
+        assert!(lengths(region).into_iter().eq(1..=16));
+        assert_eq!((region.nodes.len(), region.terminals.len()), (16, 16));
+        let between = region
+            .nodes
             .iter()
-            .all(|content| content.len() == 64 * 1024)
-    );
-    assert_eq!(contents.concat(), canonical_stream(&values));
-    assert_eq!(ordinary_bytes(&control), ordinary);
-    assert_replays(&control, &values);
+            .filter(|node| node.parent != u32::MAX && node.gap != u32::MAX);
+        assert_eq!(between.count(), joined);
+        for call in 0..16 {
+            assert_eq!(stored(&segment, &varied(100 + call, 4_096)), 1);
+        }
+        // One element of one part and one message per call, and one residual per row.
+        assert_eq!(
+            (region.blobs.len(), region.pieces.len()),
+            (16 + gaps, 2 * 16)
+        );
+        assert_eq!((region.element_ends.len(), region.cells.len()), (16, 16));
+        assert_eq!(segment.retained_bytes(), retained(&segment));
+        let ordinary = ordinary_cost(&values);
+        assert!(segment.retained_bytes() < ordinary);
+        assert_replays(&segment, &values);
 
-    let each: Vec<HistoryRows> = (0..16)
-        .map(|row| replay(&segment, &[row]).expect("the row replays"))
-        .collect();
-    let all: Vec<usize> = (0..16).collect();
-    let all = replay(&segment, &all).expect("the rows replay");
-    println!(
-        "flat {} ordinary {ordinary} peak scratch {}; each row: {} bytes, {} references; \
-         one batch: {} bytes, {} references",
-        segment.retained_bytes(),
-        segment.peak_scratch_bytes(),
-        each.iter().map(HistoryRows::decoded_bytes).sum::<usize>(),
-        each.iter()
-            .map(HistoryRows::references_visited)
-            .sum::<usize>(),
-        all.decoded_bytes(),
-        all.references_visited(),
-    );
-    // An element and its one part per use.
-    assert_eq!(all.references_visited(), 2 * 136);
+        // The control is the same canonical bytes in 64 KiB frames, and those give the rows back.
+        let stream = canonical_stream(&values);
+        let control = build(&[], &values, &[]);
+        let contents: Vec<Vec<u8>> = frames(&control)
+            .into_iter()
+            .map(|(_, content)| content)
+            .collect();
+        assert!(
+            contents[..contents.len() - 1]
+                .iter()
+                .all(|content| content.len() == 64 * 1024)
+        );
+        // The whole-segment frame holds what the control really packed, which is every row.
+        let whole = zstd::bulk::compress(&contents.concat(), 3).expect("Zstd compresses");
+        let restored = zstd::bulk::decompress(&whole, stream.len()).expect("a Zstd frame");
+        assert_eq!(restored, stream);
+        assert_eq!(ordinary_bytes(&control), ordinary);
+        assert_replays(&control, &values);
+
+        let each: Vec<HistoryRows> = (0..16)
+            .map(|row| replay(&segment, &[row]).expect("the row replays"))
+            .collect();
+        let each_visited: usize = each.iter().map(HistoryRows::references_visited).sum();
+        let all: Vec<usize> = (0..16).collect();
+        let all = replay(&segment, &all).expect("the rows replay");
+        println!(
+            "{:?}: ordinary {ordinary}, whole segment {}, shared {}, peak scratch {}; \
+             each row: {} bytes, {} references; one batch: {} bytes, {} references",
+            binding.encoding,
+            whole.len(),
+            segment.retained_bytes(),
+            segment.peak_scratch_bytes(),
+            each.iter().map(HistoryRows::decoded_bytes).sum::<usize>(),
+            each_visited,
+            all.decoded_bytes(),
+            all.references_visited(),
+        );
+        // Every use follows a node, its element and the one part of that. JSON text adds the gap
+        // before each use and the ending of each row. Finding the frames and rebuilding the rows
+        // follow all of them once each, however the rows are selected.
+        let text = if joined > 0 { 136 + 16 } else { 0 };
+        let visited = 2 * (3 * 136 + text);
+        assert_eq!((each_visited, all.references_visited()), (visited, visited));
+    }
 }
 
 /// Compressed bytes of a segment that must be one unshared region.
@@ -1682,7 +1783,7 @@ fn ordinary_bytes(segment: &HistorySegment) -> usize {
 fn sharing_without_a_saving_is_declined() {
     // Each byte allocated for the access boundary, used or not, costs one retained byte, which places the decision
     // exactly at a tie and one byte below it.
-    let values = sixteen_calls();
+    let values = sixteen_calls(Value::from);
     let ordinary = ordinary_cost(&values);
     let with_access = |len: usize| {
         let mut builder = builder(&[native(&["messages"])]);

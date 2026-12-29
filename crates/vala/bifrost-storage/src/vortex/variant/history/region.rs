@@ -2,8 +2,11 @@
 //!
 //! A part's bytes are stored once per binding and security class; a binding fixes the field, the
 //! path and the encoding. An element is an ordered list of parts plus the envelope around them,
-//! so equal elements share only when their part boundaries and classes agree. Each row keeps its
-//! own ordered references.
+//! so equal elements share only when their part boundaries and classes agree.
+//!
+//! Arrays that start alike share the nodes of their common prefix. Each row keeps a terminal
+//! that names the node of its own last element, so a row ending inside another one's prefix
+//! stops there.
 
 use std::ops::Range;
 
@@ -17,8 +20,36 @@ use super::native::{
 use super::ordinary::Column;
 use super::{HistoryBinding, HistoryClass, HistoryEncoding, HistoryError, HistoryPart};
 
-/// Marks a row reference to the text between JSON elements instead of to an element.
-pub(super) const GAP: u32 = 1 << 31;
+/// One element of an array after everything before it.
+///
+/// Its parent always has a smaller id, so a chain of parents ends. Elements and gaps belong to
+/// one binding, which keeps the nodes of different bindings apart as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PrefixNode {
+    /// Node of the element before this one, or [`NONE`] for the first.
+    pub(super) parent: u32,
+    /// Interned JSON text before this element, or [`NONE`] in a native array.
+    pub(super) gap: u32,
+    /// The element.
+    pub(super) element: u32,
+}
+
+/// Where the shared array of one row and binding ends.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Terminal {
+    /// Node of the last element, or [`NONE`] when the row shares no array here.
+    pub(super) node: u32,
+    /// Interned JSON text after the last element, or [`NONE`] in a native array.
+    pub(super) tail: u32,
+}
+
+impl Terminal {
+    /// The terminal of a value that is not shared.
+    const UNSHARED: Self = Self {
+        node: NONE,
+        tail: NONE,
+    };
+}
 
 /// Unique bytes of one security class, uncompressed until the region closes.
 #[derive(Debug)]
@@ -49,8 +80,8 @@ struct Mark {
     blobs: usize,
     /// Interned elements.
     elements: usize,
-    /// Row references.
-    uses: usize,
+    /// Prefix nodes.
+    nodes: usize,
     /// Exact reuses.
     reused: usize,
 }
@@ -113,11 +144,12 @@ pub(super) struct OpenRegion {
     element_owners: Vec<u32>,
     /// Finds elements by pieces.
     element_index: HashIndex,
-    /// For each shared value, its element ids; an embedded JSON array also has a [`GAP`]
-    /// reference before each element and after the last.
-    uses: Vec<u32>,
-    /// One past the last use, by row then binding.
-    use_ends: Vec<u32>,
+    /// Prefix nodes by id.
+    nodes: Vec<PrefixNode>,
+    /// Finds nodes by content.
+    node_index: HashIndex,
+    /// End of each shared array, by row then binding.
+    terminals: Vec<Terminal>,
     /// Position of each shared array in its cell or [`NONE`], by row then binding.
     arrays: Vec<u32>,
     /// Reused buffers.
@@ -143,7 +175,7 @@ impl OpenRegion {
         Mark {
             blobs: self.blobs.len(),
             elements: self.element_ends.len(),
-            uses: self.uses.len(),
+            nodes: self.nodes.len(),
             reused: self.reused,
         }
     }
@@ -165,7 +197,8 @@ impl OpenRegion {
         self.element_owners.truncate(mark.elements);
         self.element_index.truncate(mark.elements, meter)?;
         self.pieces.truncate(self.pieces_end());
-        self.uses.truncate(mark.uses);
+        self.nodes.truncate(mark.nodes);
+        self.node_index.truncate(mark.nodes, meter)?;
         self.reused = mark.reused;
         Ok(())
     }
@@ -194,7 +227,7 @@ impl OpenRegion {
         meter: &mut Meter<'_>,
     ) -> Result<(), Stop> {
         let bindings = input.bindings.len();
-        budget.reserve(&mut self.use_ends, bindings, meter)?;
+        budget.reserve(&mut self.terminals, bindings, meter)?;
         budget.reserve(&mut self.arrays, bindings, meter)?;
         let row = self.mark();
         for (binding, declared) in input.bindings.iter().enumerate() {
@@ -203,6 +236,7 @@ impl OpenRegion {
             let (own, rest) = parts.split_at(split);
             parts = rest;
             let mut array = NONE;
+            let mut terminal = Terminal::UNSHARED;
             if let Some(source) = sources[input.binding_columns[binding]]
                 && let Some(node) = source.find(&declared.path, meter)?
             {
@@ -215,27 +249,31 @@ impl OpenRegion {
                     encoding: declared.encoding,
                 };
                 match self.share(&candidate, budget, meter) {
-                    Ok(true) => array = to_u32(node.at)?,
-                    Ok(false) => self.undo(mark, meter)?,
+                    Ok(Some(end)) => {
+                        array = to_u32(node.at)?;
+                        terminal = end;
+                    }
+                    Ok(None) => self.undo(mark, meter)?,
                     Err(Stop::Full) if self.rows == 0 => self.undo(mark, meter)?,
                     Err(Stop::Full) => {
                         self.undo(row, meter)?;
-                        self.use_ends.truncate(self.rows * bindings);
+                        self.terminals.truncate(self.rows * bindings);
                         self.arrays.truncate(self.rows * bindings);
                         return Err(Stop::Full);
                     }
                     Err(stop) => return Err(stop),
                 }
             }
-            // Both lists have room for the whole row, and `use_of` keeps the count in range.
-            self.use_ends.push(to_u32(self.uses.len())?);
+            // Both lists have room for the whole row.
+            self.terminals.push(terminal);
             self.arrays.push(array);
         }
         self.rows += 1;
         Ok(())
     }
 
-    /// Intern one declared value, returning whether it is an eligible non-empty array.
+    /// Intern one declared value and return where it ends, or `None` when it is not an eligible
+    /// non-empty array.
     ///
     /// # Errors
     ///
@@ -246,14 +284,14 @@ impl OpenRegion {
         candidate: &Candidate<'_>,
         budget: &mut Budget,
         meter: &mut Meter<'_>,
-    ) -> Result<bool, Stop> {
+    ) -> Result<Option<Terminal>, Stop> {
         // The buffers leave `self` so interning can borrow both.
         let mut scratch = std::mem::take(&mut self.scratch);
         let node = &candidate.node;
         let shared = match (candidate.encoding, node.kind) {
             (HistoryEncoding::Native, Kind::List(container)) if container.count > 0 => self
                 .share_native(candidate, &container, &mut scratch, budget, meter)
-                .map(|()| true),
+                .map(Some),
             // Replay writes the shortest header, so a short text under a long header is left
             // alone rather than changed.
             (HistoryEncoding::JsonText, Kind::Text(text))
@@ -261,13 +299,13 @@ impl OpenRegion {
             {
                 self.share_json(candidate, text..node.end, &mut scratch, budget, meter)
             }
-            _ => Ok(false),
+            _ => Ok(None),
         };
         self.scratch = scratch;
         shared
     }
 
-    /// Intern the elements of a native array.
+    /// Intern the elements of a native array and return where it ends.
     ///
     /// # Errors
     ///
@@ -279,7 +317,7 @@ impl OpenRegion {
         scratch: &mut Scratch,
         budget: &mut Budget,
         meter: &mut Meter<'_>,
-    ) -> Result<(), Stop> {
+    ) -> Result<Terminal, Stop> {
         let owner = to_u32(candidate.binding)?;
         let mut parts = candidate.parts;
         let Scratch {
@@ -288,6 +326,7 @@ impl OpenRegion {
             seen,
         } = scratch;
         let mut canonical = Canonical::new(candidate.source, seen, budget, meter)?;
+        let mut last = NONE;
         for index in 0..container.count {
             meter.entries(1)?;
             let element = candidate.source.child(&candidate.node, container, index)?;
@@ -320,18 +359,25 @@ impl OpenRegion {
                 canonical.write(&node, Cuts::Parts(&[]), &mut sink, meter)?;
                 self.part_piece(owner, part.class, part_bytes, budget, meter)?;
             }
-            let element = self.element(owner, start, budget, meter)?;
-            self.use_of(element, budget, meter)?;
+            let node = PrefixNode {
+                parent: last,
+                gap: NONE,
+                element: self.element(owner, start, budget, meter)?,
+            };
+            last = self.node(node, budget, meter)?;
         }
         if parts.is_empty() {
-            Ok(())
+            Ok(Terminal {
+                node: last,
+                tail: NONE,
+            })
         } else {
             Err(HistoryError::InvalidParts.into())
         }
     }
 
     /// Intern the elements of an embedded JSON array whose text is at `text` in the cell,
-    /// returning whether the text is one.
+    /// returning where it ends or `None` when the text is not one.
     ///
     /// # Errors
     ///
@@ -343,22 +389,23 @@ impl OpenRegion {
         scratch: &mut Scratch,
         budget: &mut Budget,
         meter: &mut Meter<'_>,
-    ) -> Result<bool, Stop> {
+    ) -> Result<Option<Terminal>, Stop> {
         let value = candidate.source.cell.value;
         let owner = to_u32(candidate.binding)?;
         let mut parts = candidate.parts;
         let mut scan = JsonArray::new(&value[text.clone()]);
-        let mut gap = text.start;
+        let mut last = NONE;
+        let mut end = text.start;
         loop {
             let element = match scan.next(meter)? {
-                Step::Ineligible => return Ok(false),
+                Step::Ineligible => return Ok(None),
                 // An empty array has nothing to share.
-                Step::End if gap == text.start => return Ok(false),
+                Step::End if last == NONE => return Ok(None),
                 Step::End => break,
                 Step::Element(range) => text.start + range.start..text.start + range.end,
             };
-            self.gap(owner, &value[gap..element.start], budget, meter)?;
-            gap = element.end;
+            let gap = self.gap(owner, &value[end..element.start], budget, meter)?;
+            end = element.end;
             let whole = [HistoryPart::whole(element.clone())];
             let own = take_parts(&mut parts, &element)?;
             let own = if own.is_empty() { &whole } else { own };
@@ -388,17 +435,23 @@ impl OpenRegion {
             for part in own {
                 self.part_piece(owner, part.class, &value[part.range.clone()], budget, meter)?;
             }
-            let element = self.element(owner, start, budget, meter)?;
-            self.use_of(element, budget, meter)?;
+            let node = PrefixNode {
+                parent: last,
+                gap,
+                element: self.element(owner, start, budget, meter)?,
+            };
+            last = self.node(node, budget, meter)?;
         }
         if !parts.is_empty() {
             return Err(HistoryError::InvalidParts.into());
         }
-        self.gap(owner, &value[gap..text.end], budget, meter)?;
-        Ok(true)
+        Ok(Some(Terminal {
+            node: last,
+            tail: self.gap(owner, &value[end..text.end], budget, meter)?,
+        }))
     }
 
-    /// Reference the JSON text between two elements.
+    /// The id of JSON text around elements, which stays restricted.
     ///
     /// # Errors
     ///
@@ -409,26 +462,38 @@ impl OpenRegion {
         bytes: &[u8],
         budget: &mut Budget,
         meter: &mut Meter<'_>,
-    ) -> Result<(), Stop> {
+    ) -> Result<u32, Stop> {
         let (blob, _) = self.blob(owner, HistoryClass::RESTRICTED, bytes, budget, meter)?;
-        self.use_of(blob | GAP, budget, meter)
+        Ok(blob)
     }
 
-    /// Append one row reference.
+    /// The id of `node`, which is shared only when its parent, gap and element all agree.
     ///
     /// # Errors
     ///
     /// Returns [`Stop::Full`] when it does not fit and [`Stop::Fail`] on cancellation.
-    fn use_of(
+    fn node(
         &mut self,
-        reference: u32,
+        node: PrefixNode,
         budget: &mut Budget,
         meter: &mut Meter<'_>,
-    ) -> Result<(), Stop> {
-        to_u32(self.uses.len() + 1)?;
-        budget.reserve(&mut self.uses, 1, meter)?;
-        self.uses.push(reference);
-        Ok(())
+    ) -> Result<u32, Stop> {
+        let mut key = u64::from(node.parent);
+        for reference in [node.gap, node.element] {
+            key = hash(key, &reference.to_le_bytes(), meter)?;
+        }
+        key &= self.hash_mask;
+        let mut at = NONE;
+        while let Some(id) = self.node_index.candidate(key, at, meter)? {
+            if self.nodes[id as usize] == node {
+                return Ok(id);
+            }
+            at = id;
+        }
+        budget.reserve(&mut self.nodes, 1, meter)?;
+        let id = self.node_index.insert(key, budget, meter)?;
+        self.nodes.push(node);
+        Ok(id)
     }
 
     /// Append one piece of the element being built.
@@ -512,12 +577,7 @@ impl OpenRegion {
         let start = stream.len();
         budget.append(stream, bytes, meter)?;
         let id = match self.blob_index.insert(hash, budget, meter) {
-            Ok(id) if id < GAP => id,
-            Ok(_) => {
-                self.blob_index.pop();
-                stream.truncate(start);
-                return Err(Stop::Full);
-            }
+            Ok(id) => id,
             Err(stop) => {
                 stream.truncate(start);
                 return Err(stop);
@@ -568,9 +628,6 @@ impl OpenRegion {
         let id = self.element_index.insert(key, budget, meter)?;
         self.element_ends.push(end);
         self.element_owners.push(owner);
-        if id >= GAP {
-            return Err(Stop::Full);
-        }
         Ok(id)
     }
 
@@ -598,8 +655,8 @@ impl OpenRegion {
         };
         let pieces = budget.boxed(&self.pieces, meter)?;
         let element_ends = budget.boxed(&self.element_ends, meter)?;
-        let uses = budget.boxed(&self.uses, meter)?;
-        let use_ends = budget.boxed(&self.use_ends, meter)?;
+        let nodes = budget.boxed(&self.nodes, meter)?;
+        let terminals = budget.boxed(&self.terminals, meter)?;
         let mut blobs = budget.exact(self.blobs.len())?;
         budget.fill(&mut blobs, self.blobs.len(), UNPLACED, meter)?;
         let mut cells = budget.exact(self.rows * input.columns.len())?;
@@ -660,8 +717,8 @@ impl OpenRegion {
             blobs: blobs.into_boxed_slice(),
             pieces,
             element_ends,
-            uses,
-            use_ends,
+            nodes,
+            terminals,
             cells: cells.into_boxed_slice(),
         })
     }
@@ -709,10 +766,10 @@ pub(super) struct SharedRegion {
     pub(super) pieces: Box<[u32]>,
     /// One past each element's last piece.
     pub(super) element_ends: Box<[u32]>,
-    /// Ordered row references; see [`OpenRegion::uses`].
-    pub(super) uses: Box<[u32]>,
-    /// One past the last use, by row then binding.
-    pub(super) use_ends: Box<[u32]>,
+    /// Prefix nodes, each after its parent.
+    pub(super) nodes: Box<[PrefixNode]>,
+    /// End of each shared array, by row then binding.
+    pub(super) terminals: Box<[Terminal]>,
     /// Residual of each cell by row then column, unplaced for a null row.
     pub(super) cells: Box<[Span]>,
 }
@@ -729,8 +786,8 @@ impl SharedRegion {
             + size_of_val(&*self.blobs)
             + size_of_val(&*self.pieces)
             + size_of_val(&*self.element_ends)
-            + size_of_val(&*self.uses)
-            + size_of_val(&*self.use_ends)
+            + size_of_val(&*self.nodes)
+            + size_of_val(&*self.terminals)
             + size_of_val(&*self.cells))
     }
 }

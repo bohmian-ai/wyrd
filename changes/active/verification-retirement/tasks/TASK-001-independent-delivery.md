@@ -1,7 +1,7 @@
 ---
 id: TASK-001
 kind: implementation
-status: proposed
+status: ready
 spec: SPEC-verification-retirement
 spec_revision: 1
 requirements: [REQ-002, REQ-008, REQ-009, REQ-012, REQ-013]

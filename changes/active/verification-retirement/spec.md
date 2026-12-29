@@ -1,6 +1,6 @@
 ---
 id: SPEC-verification-retirement
-revision: 1
+revision: 2
 status: approved
 ---
 
@@ -235,10 +235,18 @@ File, provider and later lease operations separately.
 | Published terminal detail, group source selection or discovery page | 0 | 1 | 1 |
 | Live detail or pending publication page | 1 | 1 | 2 |
 | Binding latest identity, scoped key lookup, group selection lookup or PR membership page, each | 1 | 0 | 1 |
-| Prior schedule occurrence lookup including published fallback | 1 | 1 | 2 |
+| Prior schedule occurrence lookup including published fallback (per accepted authority scope) | 1 | 1 | 2 |
 | Retired cancellation lookup including live miss | 1 | 1 | 2 |
 | Retirement tenant discovery page | 1 | 0 | 1 |
 | Retirement job page including proof and conditional deletion | 2 | 1 | 3 |
+
+For prior schedule occurrence lookup, the 1-Bifrost-statement bound applies per
+accepted authority scope (1 and 50 compatible occurrences for one accountable
+subject and delegation chain cost 1 Bifrost statement; distinct accountable
+authorities use separate SYSTEM-actor reads serving their own subjects).
+For retirement job pages, autonomous tenant maintenance verifies the page in
+one narrowly scoped tenant SYSTEM read across owners without fabricating
+historical owners as subjects.
 
 Apply the same bounds at 1 and 50 items with `StatementCapture`, known
 positive controls and exact returned identities. Check large seeded

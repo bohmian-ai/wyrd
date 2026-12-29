@@ -396,12 +396,22 @@ Keep cancellation available. Never skip a selected fact to make a read fit.
 
 Recovery requires no storage rewrite. Duplicate and abandoned records
 may remain indefinitely. [Bifrost retention](../bifrost-design.md#durability-and-visibility)
-still protects evidence, receipts and WAL handoff. Sweep settled queue
-rows in bounded tenant pages only after terminal publication.
-Recheck lease, dispatch, schedule, group selection and previous verdict,
-latest binding, approval, PR and retry dependencies transactionally. Pin
-indefinite keyed admissions while they are the sole proof. Measure pins and
-oldest age. Keep cumulative group sources even when activation was refused.
+still protects evidence, receipts and WAL handoff.
+
+Each producer submits the same typed job. Commit the producer's decisions
+with the corresponding queue change. Bindings and schedules, group selections
+and previous verdicts, PR reviews, approvals and pending deliveries must
+remain usable after deletion. Preserve confirmed supplied inputs for groups,
+including explicit refusals. The [manual retry window](../wyrd-design.md#verifier)
+expires independently of physical cleanup.
+
+Sweep settled jobs in bounded tenant pages. Require five minutes since
+settlement, no live lease and acknowledgement of the current terminal
+publication. Verify the matching published execution and required history
+in Bifrost outside database locks. Missing or inconsistent proof keeps the
+job. In one tenant transaction recheck identity, version, terminal state,
+age, lease and publication before deletion. Cleanup has no producer-specific
+checks. Report retained counts and oldest age by reason.
 
 For executions created under the [current layout](deployment-and-release.md#verification-queue-installation),
 verify recovery from the selected chain after a process restart. Exercise

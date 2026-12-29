@@ -1058,12 +1058,12 @@ async fn changes(
 }
 
 /// A group's next verdict is compared with the one that settled last, in batch
-/// order, even when both settled at one instant or that execution's job was
-/// removed since. The first and an unchanged verdict dispatch nothing; each
-/// change, to and from `inconclusive`, dispatches once per Operator with the
-/// result and verdict it replaced. Only a new winner moves the baseline or
-/// dispatches: a rolled back completion, a replay and a stale attempt, alone
-/// or beside a winner, change neither.
+/// order, even when their stored settlement times are equal or that execution's
+/// job was removed since. The first and an unchanged verdict dispatch nothing;
+/// each change, to and from `inconclusive`, dispatches once per Operator with
+/// the result and verdict it replaced, and keeps its dispatch ID. Only a new
+/// winner moves the baseline or dispatches: a rolled back completion, a replay
+/// and a stale attempt, alone or beside a winner, change neither.
 ///
 /// # Panics
 /// Panics when a verdict is compared with another baseline, a group holds
@@ -1145,7 +1145,7 @@ async fn a_group_verdict_is_compared_after_its_baselines_job_is_removed() {
     )
     .execute(&mut **conn.transaction())
     .await
-    .expect("both settle at one instant");
+    .expect("both settlement times are made equal");
     assert_eq!(baselines(&mut conn).await, baseline(0, "passed"));
     let unchanged = queue.complete(&mut conn, &completion(1, Passed)).await;
     assert_eq!(unchanged.expect("settles"), Settlement::Applied);
@@ -1174,17 +1174,24 @@ async fn a_group_verdict_is_compared_after_its_baselines_job_is_removed() {
     assert_eq!(baselines(&mut conn).await, baseline(1, "passed"));
     assert_eq!(changes(&mut conn, &claims).await, first);
 
-    for settlement in [Settlement::Applied, Settlement::Replayed] {
-        let settled = queue
-            .complete(&mut conn, &completion(3, Inconclusive))
-            .await;
-        assert_eq!(settled.expect("settles"), settlement);
-        assert_eq!(baselines(&mut conn).await, baseline(3, "inconclusive"));
-        assert_eq!(
-            compared(&changes(&mut conn, &claims).await),
-            expected(&[(0, 2, "failed"), (3, 1, "passed")])
-        );
-    }
+    let won = queue
+        .complete(&mut conn, &completion(3, Inconclusive))
+        .await;
+    assert_eq!(won.expect("settles"), Settlement::Applied);
+    assert_eq!(baselines(&mut conn).await, baseline(3, "inconclusive"));
+    let second = changes(&mut conn, &claims).await;
+    assert_eq!(
+        compared(&second),
+        expected(&[(0, 2, "failed"), (3, 1, "passed")])
+    );
+    assert!(second.starts_with(&first), "{second:?} keeps {first:?}");
+    let replayed = queue
+        .complete(&mut conn, &completion(3, Inconclusive))
+        .await;
+    assert_eq!(replayed.expect("settles"), Settlement::Replayed);
+    assert_eq!(baselines(&mut conn).await, baseline(3, "inconclusive"));
+    assert_eq!(changes(&mut conn, &claims).await, second);
+
     let batch = [completion(5, Failed), completion(3, Inconclusive), stale];
     let settled = queue.complete_many(&mut conn, &batch).await;
     assert_eq!(
@@ -1196,10 +1203,12 @@ async fn a_group_verdict_is_compared_after_its_baselines_job_is_removed() {
         ]
     );
     assert_eq!(baselines(&mut conn).await, baseline(5, "failed"));
+    let third = changes(&mut conn, &claims).await;
     assert_eq!(
-        compared(&changes(&mut conn, &claims).await),
+        compared(&third),
         expected(&[(0, 2, "failed"), (3, 1, "passed"), (5, 3, "inconclusive")])
     );
+    assert!(third.starts_with(&second), "{third:?} keeps {second:?}");
 }
 
 /// Dispatches are claimed under PostgreSQL-owned leases, retried within the

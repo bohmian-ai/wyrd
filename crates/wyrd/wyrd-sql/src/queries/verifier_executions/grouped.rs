@@ -55,8 +55,7 @@ pub(crate) const HOLDERS_INSTALLED_SQL: &str = r"
            AS c(binding_id, group_id, selection, ordinal)
      CROSS JOIN LATERAL (
            SELECT e.execution_id FROM wyrd.verification_queue e
-            WHERE e.data_tenant_id = wyrd.current_tenant()
-              AND e.origin = 'group'
+            WHERE e.origin = 'group'
               AND e.binding_id = c.binding_id
               AND e.group_id = c.group_id
               AND e.group_snapshot_sha256 = c.selection
@@ -72,8 +71,7 @@ pub(crate) const HOLDERS_SQL: &str = r"
            AS c(binding_id, group_id, selection, ordinal)
      CROSS JOIN LATERAL (
            SELECT s.execution_id FROM wyrd.verification_group_selections s
-            WHERE s.data_tenant_id = wyrd.current_tenant()
-              AND s.binding_id = c.binding_id
+            WHERE s.binding_id = c.binding_id
               AND s.group_id = c.group_id
               AND s.selection_sha256 = c.selection
             LIMIT 1) held

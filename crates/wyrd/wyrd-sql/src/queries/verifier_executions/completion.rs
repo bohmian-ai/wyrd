@@ -309,10 +309,12 @@ impl VerifierExecutionQueue {
     /// Group executions first lock their binding rows for the rest of the
     /// caller's transaction, then settle after the others, one at a time in
     /// the order given, once the batch holds every row it can settle. Each
-    /// stores its verdict and compares it with the latest other settled group
-    /// verdict of the same binding and group in
-    /// `(settled_at, execution_id)` order: the first result is the baseline
-    /// and dispatches nothing, an unchanged verdict dispatches nothing, and a
+    /// compares its verdict with the preceding one of its binding and group,
+    /// then stores its own. On the installed schema the preceding one is the
+    /// latest other settled job by `(settled_at, execution_id)`. On the
+    /// retirement schema it is the baseline the group's selections keep, which
+    /// follows settlement order and outlives the job. The first result
+    /// dispatches nothing, an unchanged verdict dispatches nothing, and a
     /// changed one — including to or from `inconclusive` — dispatches once per
     /// frozen `on_verdict_change` Operator with the group, previous result,
     /// and previous verdict in its context.

@@ -370,7 +370,8 @@ async fn decided_occurrences_are_answered_in_one_read_after_retirement() {
 /// the executions they were admitted as; preparing or admitting one again
 /// queues nothing, keeps newer activity pending and leaves the binding's
 /// latest execution alone. Changed content is admitted, once of two equal
-/// candidates in a batch. Admitting costs the same statements at either size.
+/// candidates in a batch. Admitting and repeating each make one lookup and cost
+/// the same statements at either size.
 ///
 /// # Panics
 /// Panics when a selection is admitted twice, answered with another
@@ -400,6 +401,15 @@ async fn a_selection_is_recognized_after_its_job_is_removed() {
         admission
     };
 
+    let measured = || {
+        let statements = capture.take();
+        let lookups = statements
+            .iter()
+            .filter(|(span, _)| span == "verification.group.holders");
+        assert_eq!(lookups.count(), 1, "one lookup: {statements:?}");
+        statements.len()
+    };
+
     let mut admissions = Vec::new();
     let mut snapshots = Vec::new();
     for _ in 0..51 {
@@ -416,7 +426,7 @@ async fn a_selection_is_recognized_after_its_job_is_removed() {
             .instrument(tracing::info_span!("measured"))
             .await
             .expect("selections admit");
-        costs.push(capture.take().len());
+        costs.push(measured());
         let expected: Vec<_> = batch
             .iter()
             .map(|a| EnqueueOutcome::Enqueued(a.job.execution_id))
@@ -452,7 +462,7 @@ async fn a_selection_is_recognized_after_its_job_is_removed() {
             .instrument(tracing::info_span!("measured"))
             .await
             .expect("repeats answer");
-        costs.push(capture.take().len());
+        costs.push(measured());
         let expected: Vec<_> = batch
             .iter()
             .map(|a| EnqueueOutcome::AlreadyEnqueued(a.job.execution_id))

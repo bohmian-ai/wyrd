@@ -89,3 +89,15 @@ interruption paths remain:
 
 Returned to the writer for focused repair of B1a and B1b and independent
 re-review.
+
+## TASK-001 · Round 4
+
+**FIX_REQUIRED.** Independent review of `62619e59e..5ec4b45f0` (tested code
+`38b2da837`) closed B1b and the `native.rs` sibling fix. Only B1a remains:
+
+- **B1a (`json.rs:88–94, 253–263`, `budget.rs:306–312`):** Escape lookahead
+  plus un-peeked 4-byte `\uXXXX` advancement can allow 65,540 bytes between
+  consecutive cancellation checks (4 bytes over REQ-006's 65,536-byte bound;
+  reproducer: 131,063 ASCII `a` + `\u0061` + 20 `a`).
+
+Returned to the writer for focused repair of B1a and independent re-review.

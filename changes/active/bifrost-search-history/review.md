@@ -50,3 +50,26 @@ and production storage acceptance remain open.
    `# Panics`) on new test helpers and tests.
 
 Returned to the writer for focused repair and independent re-review.
+
+## TASK-001 · Round 2
+
+**FIX_REQUIRED.** Independent review of `ba062e237..36ba815ac` (tested code
+`67bdbbc0b`) closed Round-1 findings 1, 2, 5, 6 and 7. Two blocking items
+remain:
+
+1. **B1 — REQ-006 interruption bounds (`replay.rs`, `mod.rs`, `region.rs`, `frames.rs`, `build.rs`):**
+   - Arrow offset validation on >8,192 selected rows runs unchunked between
+     cancellation checks (`replay.rs:103–121`, `mod.rs:330–335`).
+   - Dense JSON supplied-part envelope loop (`region.rs:374–382`) can traverse
+     >8,192 parts before reaching the byte threshold.
+   - `frames.rs:177–187` performs an unmetered `Box::from` copy of compressed
+     output (which can exceed 64 KiB on poorly compressible frames).
+   - `HistoryBuilder::new` (`build.rs:28–36`) runs quadratic unmetered
+     duplicate-binding checks before the token-bearing `build` call.
+2. **B2 — REQ-005 / REQ-006 oversized selected frame length (`frames.rs:305–308, 436–448`, `budget.rs:306–308`):**
+   - A damaged `raw_len` > 65,536 reaches `Meter::bytes`'s `debug_assert!`
+     (panicking in debug builds) or sizes an oversized buffer instead of
+     returning `HistoryError::Corrupt`.
+
+Returned to the writer for focused repair of B1 and B2 and independent
+re-review.

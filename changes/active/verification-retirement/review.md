@@ -84,3 +84,11 @@ covers publication only.
   2. **R2-2 — Lifecycle statement capture measures 2 and 51 IDs instead of 1 and 50** (REQ-012): `pg_verifier_executions.rs:1409–1415` appends an absent ID to each measured input. Measure exact sizes 1 and 50 and check absent IDs separately.
 - **Round 3 (`16a7bffcc..6a79f7777`, delta `3a15e50b9..6a79f7777`):** **PASS** (Astra 6.3 medium, read-only, under approved `SPEC-verification-retirement` revision 2). Both R2-1 and R2-2 closed; 1 SQL test, 8 journeys (+ 6 repeat runs), 1 unit test, Clippy, formatting, and `git diff --check` verified.
 - **Integrated:** PR #343 squash-merged to `main` at `f2be37bcb` (verified identical to reviewed `9ae627d7e`).
+
+## TASK-004 — Recognize an earlier selection and deliver the next verdict change
+
+- **Round 1 (`f2be37bcb..f852146d5`):** `FIX_REQUIRED` (Astra 6.3 medium, read-only, under approved `SPEC-verification-retirement` revision 2).
+  1. **R1-1 — Group lookups violate `wyrd-sql/AGENTS.md` tenant-query rule:** `grouped.rs:52–63,69–79` add redundant manual `data_tenant_id = wyrd.current_tenant()` predicates on `TenantConn` queries. Remove them and re-verify both indexed `EXPLAIN` plans.
+  2. **R1-2 — Group replay proof does not establish stable dispatch IDs** (REQ-006): `pg_verifier_executions/completion.rs:1113–1126,1177–1202` discard dispatch IDs before comparing replay observations. Retain and assert exact dispatch ID preservation across individual and mixed-batch replay.
+  3. **R1-3 — 50-selection proof does not pin the 1-statement holder-lookup ceiling** (REQ-012): `pg_verifier_executions/admission.rs:411–425,437–462` compare total counts across 1 and 50 without asserting holder lookup count == 1 at each size. Isolate and count holder lookups == 1 at both 1 and 50.
+  - Advisory (non-blocking): clarify timestamp-tie evidence description (`completion.rs:1137–1154`) and prospective vs installed baseline doc comment (`src/queries/verifier_executions/completion.rs:309–318`).

@@ -1571,12 +1571,13 @@ fn ordinary_cost(values: &ArrayRef) -> usize {
         .sum()
 }
 
-/// Sixteen calls that each append one distinct message of about 4 KiB.
+/// Sixteen calls that each append one distinct message of about 4 KiB to the array that `wrap`
+/// puts under `messages`.
 ///
 /// # Panics
 ///
 /// Panics when a call is not a valid Variant.
-fn sixteen_calls() -> ArrayRef {
+fn sixteen_calls(wrap: fn(Vec<Value>) -> Value) -> ArrayRef {
     let messages: Vec<Value> = (0..16)
         .map(|call| json!({"role": "user", "content": varied(100 + call, 4_096)}))
         .collect();
@@ -1586,72 +1587,87 @@ fn sixteen_calls() -> ArrayRef {
                 "model": "gpt-5",
                 "temperature": 0.2,
                 "metadata": {"call": end, "agent": "ledger"},
-                "messages": messages[..end],
+                "messages": wrap(messages[..end].to_vec()),
             })
         })
         .collect();
     column(&rows)
 }
 
-/// Sixteen growing calls cost less shared than compressed as they are, with every retained byte
-/// accounted for and the compressed control holding the same rows.
+/// Sixteen growing calls cost less shared than compressed as they are, as a native array and as
+/// JSON text, with every retained byte accounted for and both compressed controls holding the
+/// same rows.
 ///
 /// # Panics
 ///
-/// Panics when either form loses a row, a message is stored twice or sharing costs more.
+/// Panics when any form loses a row, a message is stored twice or sharing costs more.
 #[test]
 fn sixteen_growing_calls_cost_less_shared() {
-    let values = sixteen_calls();
-    let segment = build(&[native(&["messages"])], &values, &[]);
-    let region = shared(&segment);
-    assert_eq!(region.uses.len(), 136);
-    assert_eq!(region.use_ends.len(), 16);
-    for call in 0..16 {
-        assert_eq!(stored(&segment, &varied(100 + call, 4_096)), 1);
+    let native_calls = sixteen_calls(Value::from);
+    let json_calls = sixteen_calls(|list| Value::from(list).to_string().into());
+    // An array has 136 element uses. JSON text also has a gap before each and one after the last.
+    for (binding, values, gaps, uses) in [
+        (native(&["messages"]), native_calls, 0, 136),
+        (json_text(&["messages"]), json_calls, 3, 136 + 136 + 16),
+    ] {
+        let segment = build(std::slice::from_ref(&binding), &values, &[]);
+        let region = shared(&segment);
+        assert_eq!((region.uses.len(), region.use_ends.len()), (uses, 16));
+        for call in 0..16 {
+            assert_eq!(stored(&segment, &varied(100 + call, 4_096)), 1);
+        }
+        // One element of one part and one message per call, and one residual per row.
+        assert_eq!(
+            (region.blobs.len(), region.pieces.len()),
+            (16 + gaps, 2 * 16)
+        );
+        assert_eq!((region.element_ends.len(), region.cells.len()), (16, 16));
+        assert_eq!(segment.retained_bytes(), retained(&segment));
+        let ordinary = ordinary_cost(&values);
+        assert!(segment.retained_bytes() < ordinary);
+        assert_replays(&segment, &values);
+
+        // The control is the same canonical bytes in 64 KiB frames, and those give the rows back.
+        let stream = canonical_stream(&values);
+        let control = build(&[], &values, &[]);
+        let contents: Vec<Vec<u8>> = frames(&control)
+            .into_iter()
+            .map(|(_, content)| content)
+            .collect();
+        assert!(
+            contents[..contents.len() - 1]
+                .iter()
+                .all(|content| content.len() == 64 * 1024)
+        );
+        // The whole-segment frame holds what the control really packed, which is every row.
+        let whole = zstd::bulk::compress(&contents.concat(), 3).expect("Zstd compresses");
+        let restored = zstd::bulk::decompress(&whole, stream.len()).expect("a Zstd frame");
+        assert_eq!(restored, stream);
+        assert_eq!(ordinary_bytes(&control), ordinary);
+        assert_replays(&control, &values);
+
+        let each: Vec<HistoryRows> = (0..16)
+            .map(|row| replay(&segment, &[row]).expect("the row replays"))
+            .collect();
+        let all: Vec<usize> = (0..16).collect();
+        let all = replay(&segment, &all).expect("the rows replay");
+        println!(
+            "{:?}: ordinary {ordinary}, whole segment {}, shared {}, peak scratch {}; \
+             each row: {} bytes, {} references; one batch: {} bytes, {} references",
+            binding.encoding,
+            whole.len(),
+            segment.retained_bytes(),
+            segment.peak_scratch_bytes(),
+            each.iter().map(HistoryRows::decoded_bytes).sum::<usize>(),
+            each.iter()
+                .map(HistoryRows::references_visited)
+                .sum::<usize>(),
+            all.decoded_bytes(),
+            all.references_visited(),
+        );
+        // Every use and the one part of every element.
+        assert_eq!(all.references_visited(), uses + 136);
     }
-
-    // One element of one part and one message per call, and one residual per row.
-    assert_eq!((region.blobs.len(), region.pieces.len()), (16, 2 * 16));
-    assert_eq!((region.element_ends.len(), region.cells.len()), (16, 16));
-    assert_eq!(segment.retained_bytes(), retained(&segment));
-    let ordinary = ordinary_cost(&values);
-    assert!(segment.retained_bytes() < ordinary);
-    assert_replays(&segment, &values);
-
-    // The control is the same canonical bytes in 64 KiB frames, and those give the rows back.
-    let control = build(&[], &values, &[]);
-    let contents: Vec<Vec<u8>> = frames(&control)
-        .into_iter()
-        .map(|(_, content)| content)
-        .collect();
-    assert!(
-        contents[..contents.len() - 1]
-            .iter()
-            .all(|content| content.len() == 64 * 1024)
-    );
-    assert_eq!(contents.concat(), canonical_stream(&values));
-    assert_eq!(ordinary_bytes(&control), ordinary);
-    assert_replays(&control, &values);
-
-    let each: Vec<HistoryRows> = (0..16)
-        .map(|row| replay(&segment, &[row]).expect("the row replays"))
-        .collect();
-    let all: Vec<usize> = (0..16).collect();
-    let all = replay(&segment, &all).expect("the rows replay");
-    println!(
-        "flat {} ordinary {ordinary} peak scratch {}; each row: {} bytes, {} references; \
-         one batch: {} bytes, {} references",
-        segment.retained_bytes(),
-        segment.peak_scratch_bytes(),
-        each.iter().map(HistoryRows::decoded_bytes).sum::<usize>(),
-        each.iter()
-            .map(HistoryRows::references_visited)
-            .sum::<usize>(),
-        all.decoded_bytes(),
-        all.references_visited(),
-    );
-    // An element and its one part per use.
-    assert_eq!(all.references_visited(), 2 * 136);
 }
 
 /// Compressed bytes of a segment that must be one unshared region.
@@ -1682,7 +1698,7 @@ fn ordinary_bytes(segment: &HistorySegment) -> usize {
 fn sharing_without_a_saving_is_declined() {
     // Each byte allocated for the access boundary, used or not, costs one retained byte, which places the decision
     // exactly at a tie and one byte below it.
-    let values = sixteen_calls();
+    let values = sixteen_calls(Value::from);
     let ordinary = ordinary_cost(&values);
     let with_access = |len: usize| {
         let mut builder = builder(&[native(&["messages"])]);

@@ -258,3 +258,42 @@ mise run dev:journey -- server_transport 'test(/openapi/) or test(/mcp/)'
 
 Results: 20 of 20, 13 of 13 and 30 of 30. Clippy with `-D warnings` on the four changed
 crates, `fmt:check`, `check:tenant-isolation` and `codegen:check` passed.
+
+## Round 2 repair
+
+Evidence at `1b52aaafb`, which holds the repair.
+
+1. **Every decision survives a lost reply.** Before a commit is sent, the writer
+   records what it decided for each submission: admission, refusal, replay,
+   conflict or missing Card. Unless PostgreSQL proves a rollback, it never decides
+   that submission again.
+   - A decision that names an execution from the same commit stands once the queue
+     is found to hold that execution. If it is gone, the caller gets 503.
+   - A decision that names an execution committed earlier, or a missing Card,
+     stands either way and is answered as it was made.
+   - A recovered refusal is now answered as a refusal, still a 202 with its ID.
+
+   `a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key` sends the
+   winner, a replay and a mismatch over HTTP, and checks that one write holds all
+   three. While the lost reply is held, a real worker completes the execution.
+   - With its settlement moved five minutes back by PostgreSQL time: 202, 202 and
+     409, all naming the first execution.
+   - With its job removed: 503 for all three.
+   - Neither round queues another execution.
+
+   With only written rows recorded, as before, the test fails because the replay
+   names a second execution. Recovery still costs one lifecycle read per batch.
+2. **Exact sizes.** `current_lifecycles_cost_one_statement_at_any_size` passes 1
+   and 50 IDs and compares the exact executions returned. An absent ID is checked
+   separately, outside the measurement.
+
+```bash
+scripts/postgres/with-test-postgres.sh -- mise exec -- \
+  cargo nextest run --locked -p wyrd-sql --test integration --no-tests=fail -E 'test(current_lifecycles_cost)'
+mise run dev:journey -- server_verification 'test(a_lost_reply) or test(a_keyed_input_schedules) or test(only_a_refused_commit) or test(an_enqueue_interrupted) or test(enqueue_refusals_fail) or test(a_key_names_one)'
+mise exec -- cargo nextest run --locked -p wyrd-server-verification --lib -E 'test(submissions::)'
+```
+
+Results: 1 of 1, 8 of 8 and 1 of 1; the new journey also passed six repeated runs.
+Clippy with `-D warnings` on the three changed crates, `fmt:check` and
+`git diff --check` passed.

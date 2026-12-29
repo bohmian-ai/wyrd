@@ -147,7 +147,7 @@ packet.
 
 ### Handoff run
 
-Tested revision `d6ceee23ddb7` on macOS arm64. All commands passed.
+Tested revision `89d578513429` on macOS arm64. All commands passed.
 
 - `mise run dev:test -- bifrost-storage 'test(/^vortex::variant::/)'`: 34 passed,
   18 of them new

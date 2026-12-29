@@ -45,7 +45,8 @@ use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
-use wrong_target::{assert_wrong_target_http, assert_wrong_target_mcp, mcp_call, mcp_tool};
+pub(crate) use wrong_target::mcp_call;
+use wrong_target::{assert_wrong_target_http, assert_wrong_target_mcp, mcp_tool};
 
 mod binding_status;
 mod wrong_target;
@@ -564,6 +565,31 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
         conflicting["code"], "WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT",
         "{conflicting}"
     );
+    assert_eq!(
+        conflicting["details"]["execution_id"],
+        keyed.to_string(),
+        "{conflicting}"
+    );
+    for (request, original) in [(&body, "structuredContent"), (&other, "details")] {
+        let mut request = request.clone();
+        request["idempotency_key"] = json!("vr-retry-0001");
+        let answer = mcp_call(&server, &jwt, "verification.enqueue", &request).await;
+        let named = match original {
+            "details" => &answer["error"]["data"],
+            _ => &answer["result"],
+        };
+        assert_eq!(
+            named[original]["execution_id"],
+            keyed.to_string(),
+            "{answer}"
+        );
+        if original == "details" {
+            assert_eq!(
+                named["code"], "WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT",
+                "{answer}"
+            );
+        }
+    }
     let (_, first) = enqueue(&server, &jwt, &body, None).await;
     let (_, second) = enqueue(&server, &jwt, &body, None).await;
     assert_ne!(
@@ -584,7 +610,11 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
     for accepted in [&first, &second] {
         visible_execution(&server, &jwt, execution_id(accepted)).await;
     }
-    assert_eq!(fixture.queued().await, 4, "the replay added no execution");
+    assert_eq!(
+        fixture.queued().await,
+        3,
+        "neither a replay nor a conflict added one"
+    );
 
     let (status, binding) = get(
         &server,
@@ -616,7 +646,7 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
     let decisions = decisions(&server, "verification.enqueue", requester).await;
     assert_eq!(
         decisions,
-        vec![run_decision("allowed"); 5],
+        vec![run_decision("allowed"); 7],
         "one per request"
     );
     server.shutdown().await.expect("test server shuts down");
@@ -762,7 +792,9 @@ async fn staging_refusal_recovers_the_same_enqueue_identity() {
 /// without `verifier:run`, and a caller holding only an unrelated `destinations:invoke` are refused
 /// with stable codes before anything is staged, each authorization refusal
 /// auditing exactly one `verifier:run` denial; unknown and malformed
-/// execution reads are refused with their stable codes.
+/// execution reads are refused with their stable codes. A Verifier or subject
+/// Card the tenant does not hold is refused as not found over HTTP and MCP,
+/// however often it is retried, and leaves its key free.
 ///
 /// # Panics
 /// Panics when the server fails to start, a fixture write fails, a route fails
@@ -814,6 +846,23 @@ async fn enqueue_refusals_fail_before_staging() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
     assert_eq!(problem["code"], "WYRD_SPEC_400_VALIDATION");
 
+    for card in ["verifier_card_uid", "card_uid"] {
+        let mut missing = body.clone();
+        missing[card] = json!(Uuid::now_v7());
+        for _ in 0..2 {
+            let (status, problem) = enqueue(&server, &jwt, &missing, Some("vr-missing-1")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+            assert_eq!(problem["code"], "WYRD_VERIFICATION_404_TARGET_NOT_FOUND");
+            assert_eq!(problem["details"][card], missing[card], "{problem}");
+        }
+        missing["idempotency_key"] = json!("vr-missing-1");
+        let answer = mcp_call(&server, &jwt, "verification.enqueue", &missing).await;
+        assert_eq!(
+            answer["error"]["data"]["code"], "WYRD_VERIFICATION_404_TARGET_NOT_FOUND",
+            "{answer}"
+        );
+    }
+
     let (reader, reader_jwt) = user(&server, "vr-reader", &["viewer"]).await;
     let (status, problem) = enqueue(&server, &reader_jwt, &body, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
@@ -857,8 +906,10 @@ async fn enqueue_refusals_fail_before_staging() {
     assert_eq!(
         fixture.queued_before_sentinel(&server, &jwt).await,
         0,
-        "no refusal staged a submission"
+        "no refusal queued an execution"
     );
+    let (status, accepted) = enqueue(&server, &jwt, &body, Some("vr-missing-1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     server.shutdown().await.expect("test server shuts down");
 }
 

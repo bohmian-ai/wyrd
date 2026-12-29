@@ -21,8 +21,8 @@ use bifrost_oracle::tables::verification::DATA;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use vala_verify_history::{
-    Disposition, HistoryError, HistoryKey, HistoryReader, Lifecycle, Parent, Pointer, Terminal,
-    latest,
+    Disposition, HistoryError, HistoryKey, HistoryReader, Lifecycle, Parent, Pointer, Source,
+    Terminal, latest,
 };
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::DataTenantId;
@@ -356,7 +356,8 @@ impl<'s> Evidence<'s> {
     /// The group's visible rows and each ordered execution's declared key,
     /// once the read ended.
     ///
-    /// An input no lifecycle names is listed without a result. A winner
+    /// An input no lifecycle names is listed without a result, unless it was
+    /// submitted under a key. A winner
     /// ingested before the cutoff counts at its first ingest. One
     /// whose selected history is not all visible, and an execution whose
     /// records contradict each other, are left unfinished.
@@ -405,7 +406,9 @@ impl<'s> Evidence<'s> {
     /// unnamed input of this group is recorded in `visible`.
     ///
     /// An unnamed input that cannot be used names no group, so it is logged
-    /// and left out; its lifecycle will say whose it is.
+    /// and left out; its lifecycle will say whose it is. A keyed
+    /// submission's is left out too: only a lifecycle tells the attempt that
+    /// was admitted from the key's repeated, conflicting and lost ones.
     /// A source that is itself a group execution was admitted with a
     /// selection and no input, so it has none and keeps the default order.
     ///
@@ -438,6 +441,11 @@ impl<'s> Evidence<'s> {
                 }
             };
             if let Some(input) = unnamed {
+                if let Some(Source::Submission(submitted)) = &history.admission.source
+                    && submitted.idempotency_key.is_some()
+                {
+                    continue;
+                }
                 let Some(tuple) = self.tuple(&history.admission.identity) else {
                     continue;
                 };
@@ -488,7 +496,9 @@ mod tests {
     use chrono::TimeDelta;
     use serde_json::json;
     use uuid::Uuid;
-    use vala_verify_history::{Admission, Candidate, Chain, Fact, Facts, SourceRef};
+    use vala_verify_history::{Admission, Candidate, Chain, Fact, Facts, SourceRef, Submitted};
+    use wyrd_runtime::principal::{Principal, PrincipalId, PrincipalKind};
+    use wyrd_runtime::{AcceptedAuthority, PermissionSet};
     use wyrd_spec::ids::{BindingId, CardUid, GroupId, SlotName, VerificationResultId};
     use wyrd_spec::reference::CardRef;
     use wyrd_spec::verification::GroupEndSettings;
@@ -613,6 +623,14 @@ mod tests {
         /// # Panics
         /// As [`Self::execution`].
         fn supplied(&self, admitted: i64, turn: i64, group: &str) -> Candidate {
+            self.submitted(admitted, turn, group, None)
+        }
+
+        /// As [`Self::supplied`], submitted by a caller under `key` when set.
+        ///
+        /// # Panics
+        /// As [`Self::execution`].
+        fn submitted(&self, admitted: i64, turn: i64, group: &str, key: Option<&str>) -> Candidate {
             let card = |name: &str, uid: &CardUid| -> CardRef {
                 serde_json::from_value(
                     json!({"kind": "Verifier", "name": name, "version": "1.0.0", "uid": uid}),
@@ -620,6 +638,12 @@ mod tests {
                 .expect("a Card reference")
             };
             let source = &self.due.settings.sources[&slot("turns")];
+            let caller = Principal::new(
+                PrincipalId::new(Uuid::now_v7()),
+                PrincipalKind::Service,
+                self.tenant,
+                PermissionSet::default(),
+            );
             let admission = Admission {
                 identity: ExecutionIdentity {
                     verifier: card("chat", &source.verifier_card_uid),
@@ -633,7 +657,11 @@ mod tests {
                 )
                 .expect("inputs"),
                 routes: BTreeMap::new(),
-                source: None,
+                source: Some(Source::Submission(Box::new(Submitted {
+                    idempotency_key: key.map(str::to_owned),
+                    request_sha256: None,
+                    authority: AcceptedAuthority::new(&caller, &[]).expect("an authority"),
+                }))),
             };
             let key = HistoryKey {
                 tenant: self.tenant,
@@ -889,6 +917,50 @@ mod tests {
             assert_eq!(
                 rows.list(),
                 expected.map(|place| (id(&inputs[place]), None)),
+                "{order:?}"
+            );
+        }
+    }
+
+    /// Of a key's staged attempts only the published ones count, each once at
+    /// its own first ingest: the admitted one, a supplied one refused in its
+    /// place, and the one a reused key admits later, which leaves the earlier
+    /// standing. Repeated, conflicting and lost attempts are staged and never
+    /// published, and a refusal that supplied nothing has no input to count.
+    ///
+    /// # Panics
+    /// Panics when any other attempt is listed or a published one is not.
+    #[test]
+    fn a_keyed_input_counts_only_once_its_execution_is_published() {
+        for order in [None, Some("inputs.turns.turn")] {
+            let mut rows = Rows::new(order);
+            let group = rows.due.group_id.to_string();
+            let keyed = |admitted, turn| rows.submitted(admitted, turn, &group, Some("retry-1"));
+            let [admitted, repeated, conflicting, refused, reused, unsupplied] =
+                [(10, 1), (11, 1), (12, 7), (20, 2), (30, 3), (40, 4)]
+                    .map(|(at, turn)| keyed(at, turn));
+            let staged = [&admitted, &repeated, &conflicting, &refused, &reused];
+            for payload in [false, true] {
+                for input in staged {
+                    rows.header(input, 35, payload);
+                }
+            }
+            assert_eq!(rows.list(), [], "nothing is published yet, {order:?}");
+
+            rows.returned.clear();
+            rows.admitted(&admitted, 40);
+            rows.admitted(&admitted, 45);
+            rows.refused(&refused, 40);
+            rows.admitted(&reused, 50);
+            rows.refused(&unsupplied, 40);
+            for payload in [false, true] {
+                for input in staged {
+                    rows.header(input, 35, payload);
+                }
+            }
+            assert_eq!(
+                rows.list(),
+                [&admitted, &refused, &reused].map(|input| (id(input), None)),
                 "{order:?}"
             );
         }

@@ -998,6 +998,7 @@ impl VerificationScheduler {
             admission: admission.clone(),
             claim: Some(claim),
             reply: None,
+            confirmation: None,
         };
         let verification = self.drift.verification();
         let Err(error) =

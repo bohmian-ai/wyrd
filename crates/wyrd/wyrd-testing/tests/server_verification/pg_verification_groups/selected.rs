@@ -124,9 +124,15 @@ impl Selecting {
     /// # Panics
     /// Panics when the server does not start or a fixture fails.
     async fn start() -> Self {
-        let server = Box::pin(WyrdTestServer::builder().start_bound())
-            .await
-            .expect("bound server starts");
+        let server = Box::pin(WyrdTestServer::builder().start_bound()).await;
+        Self::on(server.expect("bound server starts")).await
+    }
+
+    /// Install the support Service on `server`.
+    ///
+    /// # Panics
+    /// Panics when a fixture fails.
+    async fn on(server: WyrdTestServer) -> Self {
         let pool = server
             .pg_fixture()
             .superuser_pool()
@@ -162,6 +168,17 @@ impl Selecting {
     /// Ask the server to verify `turn` of `group` through `path`, `enqueue` or
     /// `execute`, as the Service.
     async fn ask(&self, path: &str, group: &str, turn: &Value) -> (StatusCode, Value) {
+        self.ask_as(path, group, turn, None).await
+    }
+
+    /// As [`Self::ask`], under the `Idempotency-Key` `key` when set.
+    async fn ask_as(
+        &self,
+        path: &str,
+        group: &str,
+        turn: &Value,
+        key: Option<&str>,
+    ) -> (StatusCode, Value) {
         let body = json!({
             "verifier_card_uid": self.support.turn_check,
             "card_uid": self.support.agent,
@@ -169,20 +186,57 @@ impl Selecting {
             "inputs": {"turn": {"kind": "json", "value": turn}},
         });
         let path = format!("verification/{path}");
-        self.post(&self.support.service, &path, &body).await
+        self.post(&self.support.service, &path, &body, key).await
     }
 
-    /// Post `body` to `path` of the tenant as `jwt`, under a key of its own. An
-    /// execution's ID is derived from it, so IDs do not follow time.
-    async fn post(&self, jwt: &str, path: &str, body: &Value) -> (StatusCode, Value) {
-        let request = Request::builder()
+    /// Post `body` to `path` of the tenant as `jwt`, under `key` when set.
+    async fn post(
+        &self,
+        jwt: &str,
+        path: &str,
+        body: &Value,
+        key: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
             .method(Method::POST)
             .uri(format!("/v1/tenants/test-tenant-1/{path}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("Idempotency-Key", Uuid::now_v7().to_string())
-            .body(Body::from(body.to_string()))
-            .expect("builds");
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let request = request.body(Body::from(body.to_string())).expect("builds");
         self.support.send(jwt, request).await
+    }
+
+    /// How many whole inputs Scribe has stored.
+    ///
+    /// # Panics
+    /// Panics when the history cannot be read.
+    async fn inputs(&self) -> usize {
+        let server = &self.support.server;
+        let inputs = format!("SELECT digest FROM {HISTORY} WHERE sequence = 0 AND ordinal = 0");
+        let stored = server.retained_system_records(server.data_tenant_id(), inputs);
+        stored.await.expect("the history reads").len()
+    }
+
+    /// Set the turn Verifier's Card `status` and wait until this server's
+    /// targets follow it.
+    ///
+    /// # Panics
+    /// Panics when the update fails or never reaches the server.
+    async fn target_status(&self, status: &str) {
+        let targets = self.queue().verifier_cards();
+        let before = targets.invalidations();
+        sqlx::query("UPDATE wyrd.cards SET status = $2 WHERE card_uid = $1")
+            .bind(self.support.turn_check.as_uuid())
+            .bind(status)
+            .execute(&self.pool)
+            .await
+            .expect("the Card's status changes");
+        until("the change never reaches the server", async || {
+            targets.invalidations() != before
+        })
+        .await;
     }
 
     /// Declare `input`, whose turns `turn` verifies, with its groups held.
@@ -218,7 +272,9 @@ impl Selecting {
             "group_id": group,
             "inputs": {"fact": {"kind": "json", "value": fact}},
         });
-        let (status, accepted) = self.post(&facts.token, "verification/enqueue", &body).await;
+        let (status, accepted) = self
+            .post(&facts.token, "verification/enqueue", &body, None)
+            .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
         serde_json::from_value(accepted["execution_id"].clone()).expect("an execution ID")
     }
@@ -1120,6 +1176,220 @@ async fn only_an_acknowledged_input_or_summary_schedules_its_group() {
         .expect("the server stops");
 }
 
+/// Of a key's concurrent attempts, each with an input Scribe already stored
+/// and acknowledged, only the one whose published execution Scribe
+/// acknowledged makes source activity: nothing is scheduled while the queue
+/// holds none of them, nor while the winner is committed and its publication
+/// unacknowledged, and a read then selects no input. Once acknowledged the
+/// group is scheduled once, which the lifecycle publisher's repeat does not
+/// move, and selects that one input in one Bifrost read. A supplied input
+/// whose target became unready is refused in the queue and counts the same.
+///
+/// # Panics
+/// Panics when anything is scheduled or selected early, twice, or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_input_schedules_its_group_once_its_execution_is_published() {
+    let capture = StatementCapture::installed(&[SELECT]);
+    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
+    let server = Box::pin(builder.start_bound()).await;
+    let owned = Selecting::on(server.expect("bound server starts")).await;
+    let site = &owned;
+    let server = &site.support.server;
+    for (group, answers, refused) in [
+        ("one-of-many", &["yes", "yes", "no"][..], false),
+        ("refused-target", &["yes"], true),
+    ] {
+        let stored = site.inputs().await;
+        let blocker = block_admission(&site.pool).await;
+        let staging = server.stall_bifrost_writes_into(HISTORY);
+        let staging = staging.expect("Scribe stalls");
+        let attempts = answers.iter().map(|answer| {
+            let turn = json!({"answer": answer});
+            async move { site.ask_as("enqueue", group, &turn, Some(group)).await }
+        });
+        let ((read, other, publishing), answered) = tokio::join!(
+            async {
+                staging.wait_entered().await;
+                if refused {
+                    site.target_status("deleted").await;
+                }
+                staging.release();
+                until("an attempt's input is never stored", async || {
+                    site.inputs().await == stored + answers.len()
+                })
+                .await;
+                blocked_writer(&site.pool).await;
+                assert_eq!(site.generation(group).await, None, "none is admitted");
+
+                let publishing = server.stall_next_bifrost_write_into(EXECUTIONS);
+                let publishing = publishing.expect("Scribe stalls");
+                blocker.rollback().await.expect("admission proceeds");
+                publishing.wait_entered().await;
+                assert_eq!(site.generation(group).await, None, "unacknowledged");
+                if refused {
+                    site.target_status("active").await;
+                }
+                // Another source's activity makes the group due meanwhile.
+                site.due_at(group, site.now().await).await;
+                let other = site.generation(group).await;
+                let scheduler = site.support.scheduler(&Arc::new(Semaphore::new(4)));
+                let handed = scheduler.group_pass(&CancellationToken::new()).await;
+                let [GroupHandoff::Enqueued(read)] = handed.expect("the pass runs")[..] else {
+                    panic!("the due group is read");
+                };
+                (read, other, publishing)
+            },
+            futures_util::future::join_all(attempts),
+        );
+        let mut winners = Vec::new();
+        for (status, answer) in answered {
+            let named = match status {
+                StatusCode::ACCEPTED => &answer["execution_id"],
+                StatusCode::CONFLICT => &answer["details"]["execution_id"],
+                _ => panic!("{status}: {answer}"),
+            };
+            winners.push(serde_json::from_value(named.clone()).expect("an execution ID"));
+        }
+        winners.dedup();
+        let [winner] = winners[..] else {
+            panic!("every attempt names the one admitted: {winners:?}");
+        };
+        // The read's own admission may consume the other activity by now.
+        let pending = site.generation(group).await;
+        assert!(pending.is_none() || pending == other, "unacknowledged");
+
+        publishing.release();
+        until("the published input schedules nothing", async || {
+            let pending = site.generation(group).await;
+            pending.is_some() && pending != other
+        })
+        .await;
+        until("the read is never admitted", async || {
+            !site.grouped(group).await.is_empty()
+        })
+        .await;
+        lists(&site.selection(group, read).await, &[]);
+        let scheduled = site.generation(group).await;
+        site.publish().await;
+        assert_eq!(
+            site.generation(group).await,
+            scheduled,
+            "the publisher's repeat does not"
+        );
+        site.move_due(group, site.now().await).await;
+        let _ = capture.take_submissions();
+        let selected = site.consume(group).await;
+        assert_eq!(capture.take_submissions(), 1, "one read selects the group");
+        lists(&site.selection(group, selected).await, &[(winner, None)]);
+    }
+    owned
+        .support
+        .server
+        .shutdown()
+        .await
+        .expect("the server stops");
+}
+
+/// The commit of a grouped, keyed submission succeeds and its reply is lost.
+/// Before its writer looks again, a worker runs the execution to an approval
+/// and publishes that. The caller is answered accepted, and the input still
+/// schedules its group, once.
+///
+/// # Panics
+/// Panics when the execution has not moved on first, or its input schedules
+/// the group early, twice or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_reply_schedules_an_input_whose_execution_moved_on() {
+    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
+    let server = Box::pin(builder.start_bound()).await;
+    let owned = Selecting::on(server.expect("bound server starts")).await;
+    let site = &owned;
+    let mut input = loaded("verify_in_real_time/refund.yaml");
+    for card in &mut input.submissions {
+        let mut value = serde_json::to_value(&*card).expect("a Card serializes");
+        match card.metadata.name.as_str() {
+            "refund" => {
+                let bound = value["spec"]["components"][0]["verified_by"].as_array_mut();
+                for binding in bound.expect("the Agent's bindings") {
+                    let binding = binding.as_object_mut().expect("a binding");
+                    binding.remove("on_verdict_change");
+                }
+            }
+            "refund-turn" => {
+                value["spec"]["steps"] = json!([{
+                    "id": "decision",
+                    "action": {"kind": "approval", "message": "Refund this order?"},
+                }]);
+            }
+            _ => {}
+        }
+        *card = serde_json::from_value(value).expect("a Card decodes");
+    }
+    let facts = site.facts(&input, "refund-turn").await;
+    let body = json!({
+        "verifier_card_uid": facts.turn,
+        "card_uid": facts.agent,
+        "group_id": "order-1",
+        "inputs": {"fact": {"kind": "json", "value": {"order": "A-1"}}},
+    });
+
+    site.queue().lose_next_submission_reply();
+    let lost = site.queue().hold_next_answers();
+    let ((status, accepted), (moved, worker)) = tokio::join!(
+        site.post(
+            &facts.token,
+            "verification/enqueue",
+            &body,
+            Some("order-1-turn-1")
+        ),
+        async {
+            tokio::time::timeout(VISIBLE, lost.arrived())
+                .await
+                .expect("the submission commits");
+            let worker = site.worker(Harness::limits().poll_interval);
+            let moved = Cell::new(None);
+            until("the execution never waits for its approval", async || {
+                let waiting = sqlx::query_scalar::<_, Uuid>(
+                    "SELECT execution_id FROM wyrd.verification_queue
+                      WHERE origin = 'manual' AND accepted_revision > 0
+                        AND status <> 'running' AND result_id IS NULL
+                        AND NOT publication_pending",
+                )
+                .fetch_optional(&site.pool)
+                .await
+                .expect("the queue reads");
+                moved.set(waiting);
+                waiting.is_some()
+            })
+            .await;
+            assert_eq!(
+                site.generation("order-1").await,
+                None,
+                "the publisher schedules nothing"
+            );
+            lost.release();
+            (moved.get(), worker)
+        }
+    );
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["execution_id"], json!(moved));
+    until("the confirmed input schedules nothing", async || {
+        site.generation("order-1").await.is_some()
+    })
+    .await;
+    let scheduled = site.generation("order-1").await;
+    site.settle().await;
+    site.cleared().await;
+    worker.stop().await;
+    assert_eq!(site.generation("order-1").await, scheduled, "only once");
+    owned
+        .support
+        .server
+        .shutdown()
+        .await
+        .expect("the server stops");
+}
+
 /// An input stored as several frames schedules its group only once Scribe
 /// acknowledged all of them. With its first frame rejected and its last one
 /// stored it is refused, and creates no pending row nor moves one another
@@ -1504,7 +1774,9 @@ impl Selecting {
             "auth": {"scheme": "bearer", "token": "refund-hook-token"},
         });
         let admin = &self.support.admin;
-        let (status, view) = self.post(admin, "operator-connections", &connection).await;
+        let (status, view) = self
+            .post(admin, "operator-connections", &connection, None)
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{view}");
         let refund = loaded("verify_in_real_time/refund.yaml");
         let refund = self.facts(&refund, "refund-turn").await;
@@ -1667,7 +1939,7 @@ impl Selecting {
         let (_, approver) = user(server, "refund-approver", &["approver", "viewer"]).await;
         let path = format!("verification/executions/{execution}/approvals/{approval}");
         let decision = json!({"decision": "approved"});
-        let (status, receipt) = self.post(&approver, &path, &decision).await;
+        let (status, receipt) = self.post(&approver, &path, &decision, None).await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
         until("the group never completes", async || {
             self.completed(execution).await

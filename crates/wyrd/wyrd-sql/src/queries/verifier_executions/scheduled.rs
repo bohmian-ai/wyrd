@@ -109,13 +109,12 @@ impl VerifierExecutionQueue {
         Ok(resolve_binding(conn, binding_id)
             .await?
             .map(|target| ScheduledAdmission {
-                job: Job {
-                    execution_id: ExecutionId::new_v7(),
+                job: Job::new(
+                    ExecutionId::new_v7(),
                     target,
-                    authority: authority.clone(),
-                    max_attempts: self.retry.max_attempts,
-                    input: None,
-                },
+                    authority.clone(),
+                    self.retry.max_attempts,
+                ),
                 binding_id,
                 window,
                 due_at,
@@ -144,9 +143,6 @@ impl VerifierExecutionQueue {
     /// # Errors
     /// Returns the database error when a statement fails, or a decode error
     /// when a stored identity is malformed.
-    ///
-    /// # Panics
-    /// As [`Self::enqueue`].
     #[tracing::instrument(skip_all, fields(operation = "verification.executions.accept_scheduled", occurrences = admissions.len()))]
     pub async fn accept_scheduled(
         &self,
@@ -160,7 +156,7 @@ impl VerifierExecutionQueue {
             for (position, admission) in admissions.iter().enumerate() {
                 if Self::advance_expected(conn, admission).await? {
                     let (job, window) = (&admission.job, Some(&admission.window));
-                    Self::enqueue(conn, job, ExecutionOrigin::Schedule, window).await?;
+                    Self::enqueue(conn, ExecutionOrigin::Schedule, &[(job, window)]).await?;
                     enqueued.push(job.authority.attribution());
                     outcomes.push(EnqueueOutcome::Enqueued(job.execution_id));
                 } else {

@@ -208,6 +208,21 @@ pub enum SqlError {
 }
 
 impl SqlError {
+    /// Whether this failure of a commit proves the transaction rolled back.
+    ///
+    /// Only PostgreSQL's own refusal does. A connection that broke, or a
+    /// server that was shutting down, may have committed before its reply was
+    /// lost.
+    #[must_use]
+    pub fn proves_rollback(&self) -> bool {
+        let Self::TxFailed(sqlx::Error::Database(error)) = self else {
+            return false;
+        };
+        error
+            .code()
+            .is_some_and(|code| !code.starts_with("08") && !code.starts_with("57"))
+    }
+
     /// Wrap an [`wyrd_spec::ids::IdError`] as an [`SqlError::InvariantViolation`].
     pub fn from_id_error(e: wyrd_spec::ids::IdError) -> Self {
         Self::InvariantViolation {

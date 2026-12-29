@@ -37,6 +37,46 @@ ALTER TABLE wyrd.verification_bindings
     );
 
 -- ---------------------------------------------------------------------------
+-- Manual submission keys
+-- ---------------------------------------------------------------------------
+-- The execution an `Idempotency-Key` names, for its subject and actor. A key
+-- is held while its job is unsettled and for five minutes of PostgreSQL time
+-- after it settles; whoever reads the key checks that, so a job removed late
+-- holds it no longer. No job is removed sooner, so the cascade never frees a
+-- held key. After it the key's next request takes the row over for a new
+-- execution, and removing the earlier job then leaves the row alone.
+CREATE TABLE wyrd.verification_submission_keys (
+    data_tenant_id   UUID  NOT NULL REFERENCES platform.tenants(data_tenant_id),
+    sub_principal_id UUID  NOT NULL,
+    act_principal_id UUID  NOT NULL,
+    idempotency_key  TEXT  NOT NULL,
+    request_sha256   BYTEA NOT NULL CHECK (octet_length(request_sha256) = 32),
+    execution_id     UUID  NOT NULL,
+    PRIMARY KEY (data_tenant_id, sub_principal_id, act_principal_id, idempotency_key),
+    FOREIGN KEY (data_tenant_id, execution_id)
+        REFERENCES wyrd.verification_queue(data_tenant_id, execution_id)
+        ON DELETE CASCADE
+);
+
+CREATE INDEX verification_submission_keys_execution
+    ON wyrd.verification_submission_keys (data_tenant_id, execution_id);
+
+ALTER TABLE wyrd.verification_submission_keys ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wyrd.verification_submission_keys FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON wyrd.verification_submission_keys
+    USING (data_tenant_id = wyrd.current_tenant())
+    WITH CHECK (data_tenant_id = wyrd.current_tenant());
+CREATE POLICY operator_access ON wyrd.verification_submission_keys TO CURRENT_USER
+    USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
+
+DROP INDEX wyrd.verifier_runs_manual_idempotency;
+
+ALTER TABLE wyrd.verification_queue
+    DROP CONSTRAINT verifier_runs_manual_idempotency_shape,
+    DROP COLUMN idempotency_key,
+    DROP COLUMN request_sha256;
+
+-- ---------------------------------------------------------------------------
 -- Fenced completion
 -- ---------------------------------------------------------------------------
 -- Completes each execution its token still leases and tells the caller, by the

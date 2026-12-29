@@ -142,7 +142,7 @@ impl Tenant {
         Self {
             id,
             postgres: postgres.clone(),
-            template: submission(id, authority(&actor), request(&verifier, &subject), None),
+            template: submission(authority(&actor), request(&verifier, &subject), None),
         }
     }
 

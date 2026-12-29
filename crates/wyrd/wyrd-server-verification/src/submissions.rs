@@ -36,8 +36,21 @@
 //! [`AdmissionReply`] answered with its outcome only after that commit, so
 //! acknowledgement follows recoverable admission; a submission lost before
 //! it commits drops its reply unanswered.
+//!
+//! A batch whose commit PostgreSQL refused is written again. One whose commit
+//! reply was lost may have been admitted, so its submissions are never
+//! written or decided again: each keeps the [`Decision`] that commit carried.
+//! The retry only looks for the executions those decisions need, answers the
+//! ones it finds as first decided, replays and conflicts included, and drops
+//! the reply of the rest, whose execution may still have run and been removed.
+//! The batch's other work replays under its producers' own fences.
+//!
+//! The supplied input of a grouped, keyed submission is source activity only
+//! once its execution is published, because a key's other attempts stage
+//! inputs that never count. The writer publishes that version itself after
+//! the commit, on the [`Confirmation`] slot the submission reserved.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -50,20 +63,23 @@ use tokio_util::sync::CancellationToken;
 
 use uuid::Uuid;
 use vala_verify::{ClaimSettlement, Settled, VerificationQueue};
-use wyrd_runtime::outbox::{Outbox, OutboxLimits, OutboxSink, Reservation};
+use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
+use wyrd_server_outbox::{InputActivity, ScribeSink};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::ExecutionId;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Completion, EnqueueOutcome, SubmissionOutcome, VerifierExecutionQueue,
+    Admission, Completion, EnqueueOutcome, GroupActivity, PendingLifecycle, SubmissionOutcome,
+    VerifierExecutionQueue,
 };
-use wyrd_sql::{SqlError, WyrdPostgres};
+use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
 use super::cache::{Db, VerifierCardCache};
 use super::control::service::staging_full;
 #[cfg(any(test, feature = "test-support"))]
 use super::fault::Hold;
 use super::group_commit::CommitError;
-use super::runner::{HostedLease, LateRelease, VerifierRunner};
+use super::runner::{HostedLease, LateRelease, VerifierRunner, lifecycle_write};
 use super::scheduler::InFlight;
 
 /// One queued execution whose input Scribe acknowledged, or one refused
@@ -73,14 +89,74 @@ use super::scheduler::InFlight;
 /// engine calls once Scribe acknowledges the input or for a refused
 /// submission that records none, so the queue writer admits nothing runnable
 /// whose inputs are not durable.
-#[derive(Debug, Clone)]
-pub struct Acknowledged(Queued);
+#[derive(Debug)]
+pub struct Acknowledged {
+    /// The admission.
+    queued: Queued,
+    /// What a commit whose outcome may be unknown decided for this submission;
+    /// `None` until one is sent, or once PostgreSQL proved it rolled back.
+    decision: Mutex<Option<Arc<Decision>>>,
+}
+
+/// What one sent commit decided for a submission, which is never decided
+/// again unless that commit is proven rolled back.
+#[derive(Debug)]
+struct Decision {
+    /// The caller's answer once the decision is known to stand.
+    outcome: SubmissionOutcome,
+    /// The execution the same commit wrote that `outcome` names: finding it
+    /// proves the commit. `None` when the decision wrote nothing and names
+    /// only what was already committed, so it stands either way.
+    needs: Option<ExecutionId>,
+    /// The version that commit admitted this submission as, when it carries a
+    /// [`Confirmation`]: the execution may move on before the commit is known,
+    /// and only its admission confirms the input.
+    admitted: Option<PendingLifecycle>,
+}
 
 impl Acknowledged {
     /// The acknowledged admission and its producer claim.
     #[must_use]
     pub const fn queued(&self) -> &Queued {
-        &self.0
+        &self.queued
+    }
+
+    /// Record what is known of this submission's commit.
+    fn record(&self, decision: Option<Decision>) {
+        *self
+            .decision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = decision.map(Arc::new);
+    }
+
+    /// What an earlier commit, not proven rolled back, decided.
+    fn decision(&self) -> Option<Arc<Decision>> {
+        self.decision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish the version this submission was admitted as, once its commit is
+    /// known, so Scribe's acknowledgement of it schedules the activity of the
+    /// [`Confirmation`] it carries, if any.
+    ///
+    /// The lifecycle publisher may offer the same version, under the same
+    /// batch identity, or already a later one; Scribe keeps one of each, and
+    /// only this one makes the activity.
+    fn confirm(&self, tenant: DataTenantId) {
+        let decision = self.decision();
+        let admitted = decision.as_ref().and_then(|sent| sent.admitted.as_ref());
+        let (Some(admitted), Some(confirmation)) = (admitted, &self.queued.confirmation) else {
+            return;
+        };
+        let activity = InputActivity::new(&confirmation.activity, 1);
+        // An admission has no result, so it names no SYSTEM principal.
+        if let Some((write, _acknowledged)) =
+            lifecycle_write(tenant, None, admitted, None, Some(activity))
+        {
+            confirmation.slot.stage(tenant, write);
+        }
     }
 }
 
@@ -118,7 +194,8 @@ impl VerificationQueue for SubmissionQueue {
 
     /// Stage `queued` on its reserved slot for the tenant's next batch.
     fn admit(reserved: Reservation<SubmissionSink>, tenant: DataTenantId, queued: Queued) {
-        reserved.stage(tenant, Acknowledged(queued));
+        let decision = Mutex::default();
+        reserved.stage(tenant, Acknowledged { queued, decision });
     }
 
     /// Settle the claimed execution in one tenant transaction fenced by its
@@ -196,6 +273,21 @@ pub struct Queued {
     /// its reserved execution, learns its committed outcome; `None` for a
     /// scheduled or group candidate, which no caller awaits.
     pub reply: Option<AdmissionReply>,
+    /// The source activity a keyed submission's input makes once its
+    /// execution is published; `None` for every other execution, whose input
+    /// needs no confirming or makes none.
+    pub confirmation: Option<Confirmation>,
+}
+
+/// The group source activity of one keyed submission's supplied input, with
+/// the Scribe slot its confirming lifecycle version is published on, reserved
+/// before the input was staged.
+#[derive(Debug, Clone)]
+pub struct Confirmation {
+    /// The activity.
+    pub(crate) activity: GroupActivity,
+    /// The slot.
+    pub(crate) slot: Arc<Reservation<ScribeSink>>,
 }
 
 /// The one-shot answer to a caller awaiting its submission's durable
@@ -204,7 +296,7 @@ pub struct Queued {
 /// Clones share one sender, so the Scribe write holding the staged input and
 /// the acknowledged queue item answer the same caller. The caller sees the
 /// committed [`SubmissionOutcome`], or a closed channel once every holder of
-/// an unwritten submission is dropped, which is exactly when it was lost.
+/// an unwritten submission is dropped, or its admission stays unknown.
 #[derive(Debug, Clone)]
 pub struct AdmissionReply(Arc<Mutex<Option<oneshot::Sender<SubmissionOutcome>>>>);
 
@@ -228,6 +320,15 @@ impl AdmissionReply {
             let _gone = sender.send(outcome);
         }
     }
+
+    /// Close the caller's channel unanswered, because whether its submission
+    /// was admitted cannot be told.
+    fn abandon(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
 }
 
 /// Queue destination of the outbox: one tenant's submissions, one
@@ -249,6 +350,9 @@ pub struct SubmissionSink {
     /// Test-only loss of the reply of the next committed candidate batch.
     #[cfg(any(test, feature = "test-support"))]
     lose_reply: AtomicBool,
+    /// Test-only loss of the reply of the next committed submission batch.
+    #[cfg(any(test, feature = "test-support"))]
+    lose_submission_reply: AtomicBool,
 }
 
 impl SubmissionSink {
@@ -269,6 +373,8 @@ impl SubmissionSink {
                 answers: Mutex::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 lose_reply: AtomicBool::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                lose_submission_reply: AtomicBool::default(),
             },
             SUBMISSION_WRITER_CONNECTIONS,
             OutboxLimits {
@@ -305,6 +411,21 @@ impl SubmissionSink {
     #[must_use]
     pub fn loses_candidate_reply(&self) -> bool {
         self.lose_reply.load(Ordering::SeqCst)
+    }
+
+    /// Report the next batch that queued a caller's submission as failed once its
+    /// transaction committed, as a connection lost during the commit does. A
+    /// [`Hold`] armed by [`Self::hold_next_answers`] is waited at first.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lose_next_submission_reply(&self) {
+        self.lose_submission_reply.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::lose_next_submission_reply`] is still armed.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn loses_submission_reply(&self) -> bool {
+        self.lose_submission_reply.load(Ordering::SeqCst)
     }
 
     /// Wait at a [`Hold`] armed by [`Self::hold_next_answers`], disarming it.
@@ -354,6 +475,54 @@ impl SubmissionSink {
         hasher.finish()
     }
 
+    /// The current lifecycle version of each of `ids` the queue holds, by
+    /// execution, in one statement; nothing is read for none.
+    ///
+    /// # Errors
+    /// Returns the database error when the read fails.
+    async fn current(
+        &self,
+        conn: &mut TenantConn<'_>,
+        ids: &[ExecutionId],
+    ) -> Result<HashMap<ExecutionId, PendingLifecycle>, SqlError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let current = self.queue.current_lifecycles(conn, ids).await;
+        let rows = current.map_err(SqlError::Query)?.rows;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.execution_id, row))
+            .collect())
+    }
+
+    /// Confirm and answer each of `items`, whose commit reply was lost, as it
+    /// was first decided, when that decision needs no execution or one the
+    /// queue holds, and abandon the rest: a missing execution may have been
+    /// admitted, finished and removed, so nothing is written again nor called
+    /// refused.
+    fn answer_unresolved(
+        tenant: DataTenantId,
+        current: &HashMap<ExecutionId, PendingLifecycle>,
+        items: &[(&Acknowledged, Arc<Decision>)],
+    ) {
+        for (item, decision) in items {
+            let reply = item.queued().reply.as_ref();
+            if let Some(id) = decision.needs.filter(|id| !current.contains_key(id)) {
+                if let Some(reply) = reply {
+                    reply.abandon();
+                }
+                count_lost::<Self>(1, LossReason::Rejected);
+                tracing::warn!(%tenant, execution_id = %id, "a submission's commit reply was lost and the execution it was decided by is not queued; its admission is unknown");
+                continue;
+            }
+            item.confirm(tenant);
+            if let Some(reply) = reply {
+                reply.send(decision.outcome);
+            }
+        }
+    }
+
     /// The target resolution this writer refuses submissions through, which
     /// the process shares as `VerificationState::verifier_cards`.
     #[must_use]
@@ -367,7 +536,7 @@ impl OutboxSink for SubmissionSink {
     /// record and written into its tenant's execution queue.
     type Item = Acknowledged;
     /// The Postgres failure of one tenant batch; the outbox retries the
-    /// batch, and replay makes the retry idempotent.
+    /// batch, which writes no submission whose commit may have succeeded.
     type Error = SqlError;
     /// The outbox name in logs, metrics, and `Debug` output.
     const NAME: &'static str = "verifier_submissions";
@@ -391,15 +560,21 @@ impl OutboxSink for SubmissionSink {
     /// answered accepted after the commit, a replay included. A replayed
     /// scheduled candidate is handed back through its producer's claim, with
     /// its live execution if the queue has one, without waiting. A refused or
-    /// conflicting item is logged; a refused or conflicting submission
-    /// settled `errored` in the same transaction, so its status says why.
+    /// conflicting item is logged; a refused submission settled `errored` in
+    /// the same transaction, so its status says why, and a conflicting one, or
+    /// one naming a Card the tenant does not hold, wrote nothing. A submission
+    /// left unresolved by an earlier attempt is answered as that attempt decided
+    /// it, or abandoned and counted lost when the queue does not hold the
+    /// execution that would prove it.
     /// When any execution was newly admitted, [`SubmissionSink::accepted`] is
     /// notified after the commit, a latency hint only: every runner finds
     /// committed work by polling the queue.
     ///
     /// # Errors
     /// Returns the connection, write, or commit failure; the outbox retries
-    /// the batch, which replays every item that did commit.
+    /// the batch, which replays every item that did commit. A submission is
+    /// decided again only after a failure that proves the commit rolled back or
+    /// was never sent.
     ///
     /// # Cancellation
     /// The outbox's shutdown deadline may drop this future mid-write.
@@ -414,7 +589,8 @@ impl OutboxSink for SubmissionSink {
         items: &[Acknowledged],
     ) -> Result<(), SqlError> {
         let mut submissions = Vec::new();
-        let mut replies = Vec::new();
+        let mut submitted = Vec::new();
+        let mut unresolved = Vec::new();
         let mut scheduled = Vec::new();
         let mut grouped = Vec::new();
         let mut pull_requests = Vec::new();
@@ -422,8 +598,12 @@ impl OutboxSink for SubmissionSink {
         for item in items {
             match &item.queued().admission {
                 Admission::Submitted(submission) => {
+                    if let Some(decision) = item.decision() {
+                        unresolved.push((item, decision));
+                        continue;
+                    }
                     submissions.push(submission.clone());
-                    replies.push(item.queued().reply.as_ref());
+                    submitted.push(item);
                 }
                 Admission::Scheduled(admission) => {
                     scheduled.push((admission, item.queued().claim.as_ref()));
@@ -484,9 +664,71 @@ impl OutboxSink for SubmissionSink {
             .activate_pull_requests(&mut conn, &pull_requests)
             .await
             .map_err(SqlError::Query)?;
-        conn.commit().await?;
+        // The executions this transaction wrote a row for.
+        let written: HashSet<_> = submissions
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, outcome)| {
+                matches!(
+                    outcome,
+                    SubmissionOutcome::Accepted | SubmissionOutcome::Refused(_)
+                )
+            })
+            .map(|(submission, _)| submission.execution_id)
+            .collect();
+        let read: Vec<_> = submissions
+            .iter()
+            .zip(&submitted)
+            .filter(|(submission, item)| {
+                item.queued().confirmation.is_some() && written.contains(&submission.execution_id)
+            })
+            .map(|(submission, _)| submission.execution_id)
+            .chain(unresolved.iter().filter_map(|(_, decision)| decision.needs))
+            .collect();
+        let mut current = self.current(&mut conn, &read).await?;
+        // Recorded before the commit is sent, so neither its lost reply nor an
+        // unwinding write leaves a submission to be decided twice.
+        for ((submission, item), outcome) in submissions.iter().zip(&submitted).zip(&outcomes) {
+            let named = match outcome {
+                SubmissionOutcome::Accepted | SubmissionOutcome::Refused(_) => {
+                    Some(submission.execution_id)
+                }
+                SubmissionOutcome::Replayed(original)
+                | SubmissionOutcome::Conflict { original } => Some(*original),
+                SubmissionOutcome::TargetNotFound => None,
+            };
+            item.record(Some(Decision {
+                outcome: *outcome,
+                needs: named.filter(|id| written.contains(id)),
+                admitted: current.remove(&submission.execution_id),
+            }));
+        }
+        let committed = conn.commit().await;
+        #[cfg(any(test, feature = "test-support"))]
+        let committed = if committed.is_ok()
+            && !written.is_empty()
+            && self.lose_submission_reply.swap(false, Ordering::SeqCst)
+        {
+            self.wait_answers().await;
+            let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+            Err(SqlError::TxFailed(lost.into()))
+        } else {
+            committed
+        };
+        if let Err(error) = committed {
+            if error.proves_rollback() {
+                for item in &submitted {
+                    item.record(None);
+                }
+            }
+            return Err(error);
+        }
         #[cfg(any(test, feature = "test-support"))]
         self.wait_answers().await;
+        for item in &submitted {
+            item.confirm(tenant);
+        }
+        Self::answer_unresolved(tenant, &current, &unresolved);
         #[cfg(any(test, feature = "test-support"))]
         if !admitted.is_empty() && self.lose_reply.swap(false, Ordering::SeqCst) {
             let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
@@ -502,7 +744,7 @@ impl OutboxSink for SubmissionSink {
         {
             self.accepted.notify_one();
         }
-        for ((submission, reply), outcome) in submissions.iter().zip(replies).zip(outcomes) {
+        for ((submission, item), outcome) in submissions.iter().zip(submitted).zip(outcomes) {
             match &outcome {
                 SubmissionOutcome::Accepted | SubmissionOutcome::Replayed(_) => {}
                 SubmissionOutcome::Conflict { original } => tracing::info!(
@@ -517,8 +759,13 @@ impl OutboxSink for SubmissionSink {
                     code = %refusal.error().code,
                     "submission refused"
                 ),
+                SubmissionOutcome::TargetNotFound => tracing::info!(
+                    %tenant,
+                    execution_id = %submission.execution_id,
+                    "submission names a Card the tenant does not hold"
+                ),
             }
-            if let Some(reply) = reply {
+            if let Some(reply) = &item.queued().reply {
                 reply.send(outcome);
             }
         }
@@ -573,11 +820,10 @@ pub fn test_submissions(
     use wyrd_spec::verification::execution::VerificationRequest;
     use wyrd_sql::queries::verifier_executions::Submission;
 
-    let tenant = DataTenantId::new_v7();
     let caller = Principal::new(
         PrincipalId::new(Uuid::now_v7()),
         PrincipalKind::Service,
-        tenant,
+        DataTenantId::new_v7(),
         PermissionSet::default(),
     );
     (0..count)
@@ -593,7 +839,6 @@ pub fn test_submissions(
             };
             let key = keys.map(|keys| format!("key-{}", position % keys));
             Submission::new(
-                tenant,
                 AcceptedAuthority::new(&caller, &[]).expect("authority accepts"),
                 request,
                 None,
@@ -607,8 +852,6 @@ pub fn test_submissions(
 #[cfg(test)]
 pub(crate) mod tests {
     //! How submissions are spread over the writer's lanes.
-
-    use std::collections::HashSet;
 
     use super::{test_submissions as submissions, *};
 

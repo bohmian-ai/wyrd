@@ -351,7 +351,6 @@ async fn execution(
     let subject = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("uid");
     let ledger = state.resources.memory();
     let mut submission = Submission::new(
-        test_tenant(),
         AcceptedAuthority::new(&caller.principal, &caller.delegation_chain).expect("an authority"),
         serde_json::from_value(json!({ "verifier_card_uid": verifier, "card_uid": subject }))
             .expect("a request"),

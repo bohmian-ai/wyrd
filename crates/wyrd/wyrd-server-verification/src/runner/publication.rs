@@ -25,7 +25,7 @@ use vala_verify::{HistoryFrames as _, StateError};
 use vala_verify_history::{
     Committed, End, EndReader, Ends, HistoryError, HistoryKey, Lifecycle, Pointer,
 };
-use wyrd_server_outbox::{ScribeTable, ScribeWrite};
+use wyrd_server_outbox::{InputActivity, ScribeTable, ScribeWrite};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PrincipalId};
 use wyrd_spec::ids::ExecutionId;
@@ -272,7 +272,7 @@ impl Publisher<'_> {
         let runner = self.runner;
         let writes: Vec<_> = rows
             .iter()
-            .filter_map(|row| Some((row, write(tenant, system, row, ends)?)))
+            .filter_map(|row| Some((row, lifecycle_write(tenant, system, row, Some(ends), None)?)))
             .collect();
         let deadline = Instant::now() + CAPACITY_WAIT;
         for (row, (write, acknowledged)) in writes {
@@ -299,15 +299,21 @@ impl Publisher<'_> {
 }
 
 /// The write of pending `row` for `tenant` with its acknowledgement, once
-/// its selected history proves it; `None`, logged, when it does not.
+/// its selected history proves it; `None`, logged, when it does not. A
+/// version that selects progress is proven by `ends`. It makes `activity`,
+/// the input it confirms, once Scribe acknowledges it.
+///
+/// Every caller that offers a version offers the same row under the same
+/// batch identity, so Scribe keeps one.
 ///
 /// A result names `system`, which produced it for the submitter; every other
 /// version names the pair the execution was submitted under.
-fn write(
+pub(crate) fn lifecycle_write(
     tenant: DataTenantId,
     system: Option<PrincipalId>,
     row: &PendingLifecycle,
-    ends: &Ends,
+    ends: Option<&Ends>,
+    activity: Option<InputActivity>,
 ) -> Option<(ScribeWrite, oneshot::Receiver<()>)> {
     let refused = |error: &dyn std::fmt::Display| {
         tracing::warn!(tenant_id = %tenant, execution_id = %row.execution_id, version = row.version, %error, "a lifecycle version cannot be published; it stays pending");
@@ -318,8 +324,7 @@ fn write(
         None => None,
         Some(input) if input.revision == 0 => Some(End::admitted(input.digest)),
         Some(selected) => Some(
-            ends.get(row.execution_id)
-                .cloned()
+            ends.and_then(|ends| ends.get(row.execution_id).cloned())
                 .unwrap_or_else(|| Err(missing(selected.revision)))
                 .inspect_err(|error| refused(error))
                 .ok()?,
@@ -369,7 +374,7 @@ fn write(
         batch: batch(tenant, row.execution_id, row.version),
         row: stored,
         attribution,
-        activity: None,
+        activity,
         acked: Mutex::new(Some(sender)),
     };
     Some((write, acknowledged))

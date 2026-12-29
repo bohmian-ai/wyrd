@@ -284,14 +284,15 @@ async fn publish_evidence(
 /// # Errors
 /// Returns a stable Wyrd error when the body or Idempotency-Key is malformed,
 /// the key names a different request, the caller lacks `verifier:run` on the
-/// Verifier, the inputs exceed a bound, this process hosts no Verifier queue,
-/// or the submission was lost before admission.
+/// Verifier, the tenant does not hold the Verifier or subject Card, the inputs
+/// exceed a bound, this process hosts no Verifier queue, or the submission's admission could not be confirmed.
 #[utoipa::path(
     post,
     path = "/verification/enqueue",
     request_body = VerificationRequest,
-    params(("Idempotency-Key" = Option<String>, Header, description = "Optional retry key; a \
-        retry with the same key and body returns the same execution_id")),
+    params(("Idempotency-Key" = Option<String>, Header, description = "Optional opaque retry key, \
+        scoped to the caller. The same key and body return the original execution_id, and a \
+        different body is refused with 409. Without a key every request starts a new execution")),
     responses(
         (status = 429, description = "An exhausted tenant bifrost_ingress budget rejects new work; \
           details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
@@ -304,14 +305,18 @@ async fn publish_evidence(
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal lacks verifier:run on the Verifier \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
-        (status = 409, description = "The Idempotency-Key already names a different request \
-          (WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT)", body = WyrdProblem),
+        (status = 404, description = "The caller's tenant holds no Card with the Verifier or \
+          subject UID; nothing was admitted and the Idempotency-Key stays free \
+          (WYRD_VERIFICATION_404_TARGET_NOT_FOUND)", body = WyrdProblem),
+        (status = 409, description = "The Idempotency-Key already names a different request, whose \
+          execution is details.execution_id (WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT)", body = WyrdProblem),
         (status = 413, description = "The body or inputs exceed a bound \
           (WYRD_VERIFICATION_413_INPUT_TOO_LARGE)", body = WyrdProblem),
         (status = 421, description = "This server's deployment target does not run queued Verifier \
           work (WYRD_VERIFICATION_421_WRONG_TARGET)", body = WyrdProblem),
-        (status = 503, description = "This process hosts no Verifier queue, or the submission \
-          was not admitted and may be retried under its key \
+        (status = 503, description = "This process hosts no Verifier queue, or the submission's \
+          admission could not be confirmed: it may have been accepted, so retry with the same \
+          Idempotency-Key, because a retry without one can start a second execution \
           (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Verification"

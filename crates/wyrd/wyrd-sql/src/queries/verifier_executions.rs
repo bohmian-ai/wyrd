@@ -57,6 +57,7 @@ mod pull_requests;
 mod scheduled;
 
 pub use jobs::Job;
+use jobs::Refusal;
 pub use progress::{
     AcknowledgedInput, ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer,
     SubmittedInput,
@@ -83,50 +84,6 @@ const RESOLVE_BINDING_SQL: &str = r"
      WHERE b.binding_id = $1
 ";
 
-/// Insert a batch of submitted executions, column by column: each row is
-/// either `pending` and due at PostgreSQL's statement time or, when its
-/// `error` carries one, already settled `errored`.
-///
-/// The exact Verifier version and subject come from their Card rows, and a
-/// Card the tenant does not hold joins no row, so the statement skips that
-/// submission rather than failing the batch on a foreign key. An existing
-/// execution ID inserts nothing, which absorbs a retried batch.
-///
-/// Each admitted row also selects its acknowledged input, `$17`, as revision
-/// zero and keeps its admission instant, `$18`. A row settled `errored` here
-/// was never activated, so it selects nothing.
-const INSERT_SUBMISSIONS_SQL: &str = r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, run_id,
-        sub_principal_id, act_principal_id, authority, cause_trace_id, cause_span_id,
-        idempotency_key, request_sha256, status, error, max_attempts,
-        next_attempt_at, settled_at, created_at, updated_at, cause_sampled, group_id,
-        deployment_environment, accepted_revision, accepted_digest, admission_at
-    )
-    SELECT r.execution_id, wyrd.current_tenant(), v.card_uid, v.version, s.card_uid,
-           'manual', r.run_id,
-           r.sub_principal_id, r.act_principal_id, r.authority, r.cause_trace_id,
-           r.cause_span_id, r.idempotency_key, r.request_sha256,
-           CASE WHEN r.error IS NULL THEN 'pending' ELSE 'errored' END, r.error, $15,
-           CASE WHEN r.error IS NULL THEN statement_timestamp() END,
-           CASE WHEN r.error IS NOT NULL THEN statement_timestamp() END,
-           statement_timestamp(), statement_timestamp(), r.cause_sampled, r.group_id,
-           r.deployment_environment,
-           CASE WHEN r.error IS NULL THEN 0 END,
-           CASE WHEN r.error IS NULL THEN r.input_digest END, r.admission_at
-      FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::uuid[],
-                  $6::uuid[], $7::jsonb[], $8::bytea[], $9::bytea[], $10::text[],
-                  $11::bytea[], $12::jsonb[], $13::bool[], $14::text[], $16::text[],
-                  $17::bytea[], $18::timestamptz[])
-           AS r(execution_id, verifier_card_uid, card_uid, run_id, sub_principal_id, act_principal_id, authority,
-                cause_trace_id, cause_span_id, idempotency_key, request_sha256,
-                error, cause_sampled, group_id, deployment_environment, input_digest, admission_at)
-      JOIN wyrd.cards v ON v.card_uid = r.verifier_card_uid
-      JOIN wyrd.cards s ON s.card_uid = r.card_uid
-    ON CONFLICT DO NOTHING
-";
-
 /// The batch's execution IDs that already exist in the caller's tenant.
 const EXISTING_EXECUTIONS_SQL: &str = r"
     SELECT execution_id FROM wyrd.verification_queue WHERE execution_id = ANY($1)
@@ -149,15 +106,16 @@ const LOCK_REQUEST_KEYS_SQL: &str = r"
 /// Advisory lock class of [`LOCK_REQUEST_KEYS_SQL`].
 const REQUEST_KEY_LOCK_CLASS: i32 = 0x0C_A2_D0_31;
 
-/// Find the executions a batch's (subject, actor, key) triples already hold,
-/// each returned with the 1-based position of its triple in the arrays.
+/// Find the executions a batch's (subject, actor, key) triples hold, each
+/// returned with the 1-based position of its triple in the arrays, where the
+/// execution's own row keeps its key.
 ///
 /// Each triple probes `verifier_runs_manual_idempotency` once through the
 /// lateral subquery, which names the index's leading tenant column, so the
 /// cost follows the batch's keys and never the tenant's execution count. A
 /// plain join left the plan to row estimates; with stale statistics it read
 /// and sorted every execution of the tenant on each batch.
-const KEYED_EXECUTIONS_SQL: &str = r"
+pub(crate) const KEY_HOLDERS_INSTALLED_SQL: &str = r"
     SELECT k.position, e.execution_id, e.request_sha256
       FROM unnest($1::uuid[], $2::uuid[], $3::text[]) WITH ORDINALITY AS k(subject, actor, key, position)
      CROSS JOIN LATERAL (
@@ -169,6 +127,70 @@ const KEYED_EXECUTIONS_SQL: &str = r"
               AND idempotency_key = k.key
             LIMIT 1
            ) AS e
+";
+
+/// [`KEY_HOLDERS_INSTALLED_SQL`] where keys are temporary: a key is held
+/// while its job is unsettled and until PostgreSQL's statement time reaches
+/// five minutes past its settlement. No job is removed before then, and one
+/// still there afterwards holds its key no longer.
+///
+/// Each triple probes the mapping's primary key once and then its one job.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const KEY_HOLDERS_SQL: &str = r"
+    SELECT k.position, e.execution_id, e.request_sha256
+      FROM unnest($1::uuid[], $2::uuid[], $3::text[]) WITH ORDINALITY AS k(subject, actor, key, position)
+     CROSS JOIN LATERAL (
+           SELECT m.execution_id, m.request_sha256
+             FROM wyrd.verification_submission_keys m
+            CROSS JOIN LATERAL (
+                  SELECT settled_at FROM wyrd.verification_queue
+                   WHERE execution_id = m.execution_id
+                   LIMIT 1) q
+            WHERE m.data_tenant_id = wyrd.current_tenant()
+              AND m.sub_principal_id = k.subject
+              AND m.act_principal_id = k.actor
+              AND m.idempotency_key = k.key
+              AND (q.settled_at IS NULL
+                   OR statement_timestamp() < q.settled_at + INTERVAL '5 minutes')
+            LIMIT 1
+           ) AS e
+";
+
+/// Give each just queued execution `$1` its key `$2` and request digest `$3`,
+/// which its own row keeps. One the queue skipped holds nothing.
+pub(crate) const HOLD_KEYS_INSTALLED_SQL: &str = r"
+    UPDATE wyrd.verification_queue q
+       SET idempotency_key = k.key, request_sha256 = k.digest
+      FROM unnest($1::uuid[], $2::text[], $3::bytea[]) AS k(execution_id, key, digest)
+     WHERE q.execution_id = k.execution_id
+";
+
+/// [`HOLD_KEYS_INSTALLED_SQL`] where keys are temporary: each is mapped to
+/// its execution, taking over the expired mapping of an earlier one, so
+/// removing that earlier job no longer reaches it.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const HOLD_KEYS_SQL: &str = r"
+    INSERT INTO wyrd.verification_submission_keys (
+        data_tenant_id, sub_principal_id, act_principal_id, idempotency_key,
+        request_sha256, execution_id
+    )
+    SELECT q.data_tenant_id, q.sub_principal_id, q.act_principal_id, k.key,
+           k.digest, q.execution_id
+      FROM unnest($1::uuid[], $2::text[], $3::bytea[]) AS k(execution_id, key, digest)
+      JOIN wyrd.verification_queue q ON q.execution_id = k.execution_id
+     ORDER BY q.sub_principal_id, q.act_principal_id, k.key
+    ON CONFLICT (data_tenant_id, sub_principal_id, act_principal_id, idempotency_key)
+    DO UPDATE SET request_sha256 = EXCLUDED.request_sha256,
+                  execution_id = EXCLUDED.execution_id
+";
+
+/// Which of the listed Cards `$1` the tenant holds, whatever their status. The
+/// `LIMIT` keeps each a probe by UID when statistics misjudge the tenant.
+const HELD_CARDS_SQL: &str = r"
+    SELECT r.card_uid
+      FROM unnest($1::uuid[]) AS r(card_uid)
+     CROSS JOIN LATERAL (
+           SELECT 1 FROM wyrd.cards c WHERE c.card_uid = r.card_uid LIMIT 1) held
 ";
 
 /// How long after a scheduled window ends its occurrence becomes claimable.
@@ -848,6 +870,15 @@ impl ExecutionAuthority {
         }
     }
 
+    /// A caller's execution, running as that caller under the `authority` its
+    /// request was accepted with.
+    fn accepted(authority: AcceptedAuthority) -> Self {
+        Self {
+            attribution: authority.attribution(),
+            authority,
+        }
+    }
+
     /// The execution's subject and accepting actor.
     #[must_use]
     pub const fn attribution(&self) -> Attribution {
@@ -1149,38 +1180,6 @@ impl RequestKey {
             request_sha256: Sha256::digest(canonical).into(),
         })
     }
-
-    /// The execution ID every identical keyed request of `attribution` in
-    /// `tenant` receives.
-    ///
-    /// Derived, without reading Postgres, from a domain-separated SHA-256
-    /// over the tenant, subject, actor, length-prefixed key, and request
-    /// digest, shaped as a `UUIDv7`. A transport retry therefore learns the
-    /// same ID before the queue writer accepts the submission, while a
-    /// request with different content under the same key gets a different
-    /// ID, so its conflict row never overwrites the original execution.
-    ///
-    /// # Panics
-    /// Never in practice: the builder always sets the version the
-    /// [`ExecutionId`] constructor requires.
-    #[must_use]
-    pub fn execution_id(&self, tenant: DataTenantId, attribution: Attribution) -> ExecutionId {
-        let mut hasher = Sha256::new();
-        hasher.update(b"wyrd.verification.execution.v1");
-        hasher.update(tenant.as_uuid().as_bytes());
-        hasher.update(attribution.sub_principal_id.as_uuid().as_bytes());
-        hasher.update(attribution.act_principal_id.as_uuid().as_bytes());
-        hasher.update((self.key.len() as u64).to_be_bytes());
-        hasher.update(self.key.as_bytes());
-        hasher.update(self.request_sha256);
-        let digest = hasher.finalize();
-        let mut bytes = [0_u8; 16];
-        bytes.copy_from_slice(&digest[..16]);
-        let id = uuid::Builder::from_random_bytes(bytes)
-            .with_version(uuid::Version::SortRand)
-            .into_uuid();
-        ExecutionId::new(id).expect("invariant: the builder sets UUID version 7")
-    }
 }
 
 /// The request span a manual execution was submitted under, which its
@@ -1206,7 +1205,8 @@ pub struct Cause {
 /// execution runs as the caller and never as the binding owner or SYSTEM.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Submission {
-    /// The execution ID returned to the caller at submission.
+    /// The execution ID this attempt is admitted under, unless its key
+    /// already names another execution.
     pub execution_id: ExecutionId,
     /// The submitting request's verified effective authority.
     pub authority: AcceptedAuthority,
@@ -1224,33 +1224,46 @@ pub struct Submission {
 }
 
 impl Submission {
-    /// Build a submission and assign its execution ID.
-    ///
-    /// With `key`, the ID is [`RequestKey::execution_id`], so identical
-    /// retries share it; without one, every submission gets a fresh `UUIDv7`.
+    /// Build a submission under a fresh execution ID. A key never decides the
+    /// ID: the queue writer answers a repeat with the execution it names.
     ///
     /// # Errors
     /// Returns the serialization error when a keyed `request` cannot be
     /// canonicalized.
     pub fn new(
-        tenant: DataTenantId,
         authority: AcceptedAuthority,
         request: VerificationRequest,
         cause: Option<Cause>,
         key: Option<String>,
     ) -> Result<Self, serde_json::Error> {
-        let key = key.map(|key| RequestKey::new(key, &request)).transpose()?;
-        let execution_id = key.as_ref().map_or_else(ExecutionId::new_v7, |key| {
-            key.execution_id(tenant, authority.attribution())
-        });
         Ok(Self {
-            execution_id,
+            execution_id: ExecutionId::new_v7(),
+            key: key.map(|key| RequestKey::new(key, &request)).transpose()?,
             authority,
             request,
             cause,
-            key,
             input: None,
         })
+    }
+
+    /// The job this submission is queued as within `max_attempts`, settled
+    /// with `refusal` when its target refused it.
+    fn job(&self, max_attempts: i32, refusal: Option<EnqueueRefusal>) -> Job {
+        let request = &self.request;
+        let target = ResolvedTarget::direct(&request.verifier_card_uid, &request.card_uid);
+        let authority = ExecutionAuthority::accepted(self.authority.clone());
+        let mut job = Job::new(self.execution_id, target, authority, max_attempts);
+        job.run_id.clone_from(&request.run_id);
+        job.group_id.clone_from(&request.group_id);
+        job.deployment_environment
+            .clone_from(&request.deployment_environment);
+        job.cause = self.cause;
+        job.refusal = refusal.zip(self.input).map(|(refusal, input)| Refusal {
+            error: refusal.error(),
+            admission_at: input.admission_at(),
+        });
+        job.input = self.input.and_then(SubmittedInput::acknowledged);
+        job
     }
 }
 
@@ -1260,20 +1273,21 @@ pub enum SubmissionOutcome {
     /// A new pending execution was created under the submission's ID.
     Accepted,
     /// The submission's ID already exists, or this subject and actor already
-    /// had this key accepted for the same request; this is that execution.
+    /// hold this key for the same request; this is that execution.
     Replayed(ExecutionId),
     /// This subject and actor already used this key for a different request.
-    /// The submission settled `errored` with the idempotency-conflict code
-    /// under its own ID; the original execution is unchanged.
+    /// The submission created nothing; the original execution is unchanged.
     Conflict {
         /// The execution the key belongs to.
         original: ExecutionId,
     },
     /// The target refused the submission, which settled `errored` with
-    /// [`EnqueueRefusal::error`] under its key. A Verifier or subject Card the
-    /// tenant does not hold at all leaves no row, so its status stays not
-    /// found.
+    /// [`EnqueueRefusal::error`] under its key.
     Refused(EnqueueRefusal),
+    /// The tenant holds no Card, active or not, for the submission's Verifier
+    /// or subject. No execution could name it, so the submission created
+    /// nothing and took no key.
+    TargetNotFound,
 }
 
 /// Why a claimed due occurrence created no execution.
@@ -1836,17 +1850,17 @@ impl VerifierExecutionQueue {
     /// transaction-scoped advisory lock on (subject, actor, key) the first
     /// time the batch meets that key, so concurrent writers serialize in
     /// acceptance order, and finds the execution that subject and actor
-    /// already had accepted under the key, earlier in the batch or before
-    /// it: the same digest replays it, and a different digest settles this
-    /// submission `errored` with the idempotency-conflict code under its own
-    /// ID and no key, since the key stays the original's. Otherwise a
-    /// refused target settles the submission `errored` with
-    /// [`EnqueueRefusal::error`] and keeps its key, so a retry replays the
-    /// refusal and a different request under the key conflicts with it. An
-    /// accepted submission stores its key, digest, optional Run, inputs,
-    /// route overrides, cause, and accepted authority on a `pending` row due
-    /// at PostgreSQL's statement time. Conflicting and refused rows never
-    /// execute or dispatch. A row whose subject or accepting actor is no
+    /// already hold under the key, earlier in the batch or before it: the
+    /// same digest replays it, and a different digest conflicts with it.
+    /// Neither writes anything. Otherwise a refused target settles the
+    /// submission `errored` with [`EnqueueRefusal::error`] and keeps its key,
+    /// so a retry replays the refusal and a different request under the key
+    /// conflicts with it. One whose Verifier or subject Card the tenant does
+    /// not hold is [`SubmissionOutcome::TargetNotFound`] instead, which writes
+    /// nothing; those Cards are looked up in one further statement, only for a
+    /// batch with refused targets. An accepted submission is queued as a `pending` job
+    /// due at PostgreSQL's statement time. Refused rows never execute
+    /// or dispatch. A row whose subject or accepting actor is no
     /// longer active is cancelled before the commit, as its revocation does
     /// (see [`Self::fence_principals`]). The caller commits.
     ///
@@ -1878,6 +1892,19 @@ impl VerifierExecutionQueue {
                 .filter_map(holder_key)
                 .collect();
             let mut holders = Self::key_holders(conn, &keys).await?;
+            let refused: Vec<Uuid> = refusals.keys().flat_map(|pair| [pair.0, pair.1]).collect();
+            let held: HashSet<Uuid> = if refused.is_empty() {
+                HashSet::new()
+            } else {
+                let held = sqlx::query_scalar(HELD_CARDS_SQL).bind(&refused);
+                let held = held.fetch_all(&mut **conn.transaction()).await?;
+                held.into_iter().collect()
+            };
+            let missing: HashSet<(Uuid, Uuid)> = refusals
+                .keys()
+                .filter(|pair| !held.contains(&pair.0) || !held.contains(&pair.1))
+                .copied()
+                .collect();
             let mut rows = Vec::with_capacity(submissions.len());
             let mut outcomes = Vec::with_capacity(submissions.len());
             for submission in submissions {
@@ -1885,9 +1912,9 @@ impl VerifierExecutionQueue {
                     outcomes.push(SubmissionOutcome::Replayed(submission.execution_id));
                     continue;
                 }
-                outcomes.push(Self::decide(submission, refusals, &mut holders, &mut rows));
+                outcomes.push(self.decide(submission, refusals, &missing, &mut holders, &mut rows));
             }
-            let cancelled = self.insert_submissions(conn, &rows).await?;
+            let cancelled = self.enqueue_submissions(conn, &rows).await?;
             Ok(Admitted {
                 outcome: outcomes,
                 cancelled,
@@ -1896,42 +1923,41 @@ impl VerifierExecutionQueue {
         .await
     }
 
-    /// Decide one new submission and queue its row, if it writes one; see
+    /// Decide one new submission and prepare its job, if it has one; see
     /// [`Self::accept_submissions`].
     ///
     /// `holders` maps each (subject, actor, key) of the batch, already locked
     /// by [`Self::key_holders`], to the execution that holds it, including
-    /// ones decided earlier in this batch and not yet written. Deciding reads
-    /// nothing from the database.
+    /// ones decided earlier in this batch and not yet written. `missing` holds
+    /// the targets with a Card the tenant does not have. Deciding reads nothing
+    /// from the database.
     fn decide<'s>(
+        &self,
         submission: &'s Submission,
         refusals: &HashMap<(Uuid, Uuid), EnqueueRefusal>,
+        missing: &HashSet<(Uuid, Uuid)>,
         holders: &mut HashMap<(Uuid, Uuid, &'s str), KeyHolder>,
-        rows: &mut Vec<NewSubmission<'s>>,
+        rows: &mut Vec<(Job, Option<&'s RequestKey>)>,
     ) -> SubmissionOutcome {
-        if let (Some(key), Some(holder_key)) = (&submission.key, holder_key(submission)) {
-            if let Some(holder) = holders.get(&holder_key) {
-                if holder.request_sha256.as_deref() == Some(key.request_sha256.as_slice()) {
-                    return SubmissionOutcome::Replayed(holder.execution_id);
-                }
-                let original = holder.execution_id;
-                let conflict = WyrdError::RegistryIdempotencyConflict {
-                    message: String::new(),
-                    details: Value::Null,
-                };
-                rows.push(NewSubmission {
-                    submission,
-                    key: None,
-                    error: Some(VerificationError {
-                        code: conflict.code().to_owned(),
-                        message: format!(
-                            "Idempotency-Key {:?} was already used for a different request (execution {original})",
-                            key.key
-                        ),
-                    }),
-                });
-                return SubmissionOutcome::Conflict { original };
+        let target = (
+            submission.request.verifier_card_uid.as_uuid(),
+            submission.request.card_uid.as_uuid(),
+        );
+        let keyed = submission.key.as_ref().zip(holder_key(submission));
+        if let Some((key, holder_key)) = &keyed
+            && let Some(holder) = holders.get(holder_key)
+        {
+            if holder.request_sha256.as_deref() == Some(key.request_sha256.as_slice()) {
+                return SubmissionOutcome::Replayed(holder.execution_id);
             }
+            return SubmissionOutcome::Conflict {
+                original: holder.execution_id,
+            };
+        }
+        if missing.contains(&target) {
+            return SubmissionOutcome::TargetNotFound;
+        }
+        if let Some((key, holder_key)) = keyed {
             holders.insert(
                 holder_key,
                 KeyHolder {
@@ -1940,19 +1966,14 @@ impl VerifierExecutionQueue {
                 },
             );
         }
-        let target = (
-            submission.request.verifier_card_uid.as_uuid(),
-            submission.request.card_uid.as_uuid(),
-        );
         let refusal = refusals
             .get(&target)
             .copied()
             .or_else(|| submission.input.as_ref().and_then(SubmittedInput::refusal));
-        rows.push(NewSubmission {
-            submission,
-            key: submission.key.as_ref(),
-            error: refusal.map(EnqueueRefusal::error),
-        });
+        rows.push((
+            submission.job(self.retry.max_attempts, refusal),
+            submission.key.as_ref(),
+        ));
         refusal.map_or(SubmissionOutcome::Accepted, SubmissionOutcome::Refused)
     }
 
@@ -1984,12 +2005,13 @@ impl VerifierExecutionQueue {
             .bind(&names)
             .execute(&mut **conn.transaction())
             .await?;
-        let existing: Vec<(i64, Uuid, Option<Vec<u8>>)> = sqlx::query_as(KEYED_EXECUTIONS_SQL)
-            .bind(&subjects)
-            .bind(&actors)
-            .bind(&names)
-            .fetch_all(&mut **conn.transaction())
-            .await?;
+        let existing: Vec<(i64, Uuid, Option<Vec<u8>>)> =
+            sqlx::query_as(conn.verification().key_holders)
+                .bind(&subjects)
+                .bind(&actors)
+                .bind(&names)
+                .fetch_all(&mut **conn.transaction())
+                .await?;
         existing
             .into_iter()
             .map(|(position, execution_id, request_sha256)| {
@@ -2008,121 +2030,44 @@ impl VerifierExecutionQueue {
             .collect()
     }
 
-    /// Insert a batch's new rows in one statement; each is `pending` when
-    /// its `error` is `None`, otherwise settled `errored` with it. Returns
-    /// what [`Self::fence_principals`] then cancelled.
+    /// Queue a batch's new jobs in one statement and give the keyed ones
+    /// their keys in another. Returns what [`Self::fence_principals`] then
+    /// cancelled.
     ///
     /// # Errors
-    /// Returns the database error when the insert fails, or an encode error
-    /// when an authority, inputs, or route overrides cannot be serialized.
-    async fn insert_submissions(
+    /// Returns the database error when a statement fails.
+    async fn enqueue_submissions(
         &self,
         conn: &mut TenantConn<'_>,
-        rows: &[NewSubmission<'_>],
+        rows: &[(Job, Option<&RequestKey>)],
     ) -> Result<Vec<CancelledExecution>, SqlxError> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let attributions: Vec<Attribution> = rows
+        let jobs: Vec<_> = rows.iter().map(|(job, _)| (job, None)).collect();
+        Self::enqueue(conn, ExecutionOrigin::Manual, &jobs).await?;
+        let keyed: Vec<_> = rows
             .iter()
-            .map(|row| row.submission.authority.attribution())
+            .filter_map(|(job, key)| Some((job.execution_id, (*key)?)))
             .collect();
-        let causes = || rows.iter().map(|row| row.submission.cause.as_ref());
-        let requests = || rows.iter().map(|row| &row.submission.request);
-        let inputs = || rows.iter().map(|row| row.submission.input.as_ref());
-        sqlx::query(INSERT_SUBMISSIONS_SQL)
-            .bind(
-                rows.iter()
-                    .map(|row| row.submission.execution_id.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                requests()
-                    .map(|request| request.verifier_card_uid.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                requests()
-                    .map(|request| request.card_uid.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                requests()
-                    .map(|request| request.run_id.as_ref().map(RunId::as_str))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                attributions
-                    .iter()
-                    .map(|attribution| attribution.sub_principal_id.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                attributions
-                    .iter()
-                    .map(|attribution| attribution.act_principal_id.as_uuid())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                rows.iter()
-                    .map(|row| Json(&row.submission.authority))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                causes()
-                    .map(|cause| cause.map(|cause| cause.trace_id.as_bytes().as_slice()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                causes()
-                    .map(|cause| cause.map(|cause| cause.span_id.as_bytes().as_slice()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                rows.iter()
-                    .map(|row| row.key.map(|key| key.key.as_str()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                rows.iter()
-                    .map(|row| row.key.map(|key| key.request_sha256.as_slice()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                rows.iter()
-                    .map(|row| row.error.as_ref().map(Json))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                causes()
-                    .map(|cause| cause.map(|cause| cause.sampled))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                requests()
-                    .map(|request| request.group_id.as_ref().map(GroupId::as_str))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(self.retry.max_attempts)
-            .bind(
-                requests()
-                    .map(|request| request.deployment_environment.as_deref())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                inputs()
-                    .map(|input| Some(input?.digest()?.as_slice()))
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                inputs()
-                    .map(|input| input.map(SubmittedInput::admission_at))
-                    .collect::<Vec<_>>(),
-            )
-            .execute(&mut **conn.transaction())
-            .await?;
-        self.fence_principals(conn, attributions.iter().copied())
-            .await
+        if !keyed.is_empty() {
+            let each = || keyed.iter();
+            sqlx::query(conn.verification().hold_keys)
+                .bind(each().map(|(id, _)| id.as_uuid()).collect::<Vec<_>>())
+                .bind(each().map(|(_, key)| key.key.as_str()).collect::<Vec<_>>())
+                .bind(
+                    each()
+                        .map(|(_, key)| key.request_sha256.as_slice())
+                        .collect::<Vec<_>>(),
+                )
+                .execute(&mut **conn.transaction())
+                .await?;
+        }
+        self.fence_principals(
+            conn,
+            rows.iter().map(|(job, _)| job.authority.attribution()),
+        )
+        .await
     }
 
     /// Order admissions just written for `attributions` against principal
@@ -3285,17 +3230,6 @@ fn holder_key(submission: &Submission) -> Option<(Uuid, Uuid, &str)> {
     ))
 }
 
-/// One row a submission batch writes; see
-/// [`VerifierExecutionQueue::accept_submissions`].
-struct NewSubmission<'s> {
-    /// The submission the row records.
-    submission: &'s Submission,
-    /// The key the row stores; a conflicting row stores none.
-    key: Option<&'s RequestKey>,
-    /// The error the row settles with; `None` leaves it `pending`.
-    error: Option<VerificationError>,
-}
-
 /// The execution holding one (subject, actor, key) within a submission batch.
 #[derive(Clone)]
 struct KeyHolder {
@@ -3331,6 +3265,23 @@ struct ResolvedTarget {
 }
 
 impl ResolvedTarget {
+    /// The unbound target a caller named, whose Verifier version the insert
+    /// takes from its Card.
+    fn direct(verifier: &CardUid, subject: &CardUid) -> Self {
+        Self {
+            verifier_card_uid: verifier.as_uuid(),
+            verifier_version: None,
+            readiness: <&str>::from(VerifierReadiness::Ready).to_owned(),
+            card_uid: subject.as_uuid(),
+            subject_available: true,
+            owner_card_uid: None,
+            binding_id: None,
+            trigger_uid: None,
+            trigger_digest: None,
+            operators: Json(Value::Array(Vec::new())),
+        }
+    }
+
     /// Decide whether this target refuses work, in precedence order:
     /// readiness, then subject availability.
     ///
@@ -3755,10 +3706,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    //! Pure retry-policy arithmetic, keyed execution identity, and refusal
-    //! catalog codes.
-
-    use wyrd_spec::verification::execution::VerificationRequest;
+    //! Pure retry-policy arithmetic and refusal catalog codes.
 
     use super::*;
 
@@ -3805,59 +3753,6 @@ mod tests {
         assert_eq!(policy.delay_after(0), Duration::seconds(30));
     }
 
-    /// Build an input-free request for `verifier` against a fresh subject Card
-    /// UID per call, so two requests differ in subject unless a test overrides
-    /// it.
-    ///
-    /// # Panics
-    /// Panics only if a freshly generated `UUIDv7` is rejected as a Card UID,
-    /// which would break the `CardUid` invariant.
-    fn request(verifier: CardUid) -> VerificationRequest {
-        VerificationRequest {
-            verifier_card_uid: verifier,
-            card_uid: CardUid::from_uuid(Uuid::now_v7()).expect("v7 Card UID"),
-            run_id: None,
-            group_id: None,
-            inputs: BTreeMap::new(),
-            execution_route_overrides: BTreeMap::new(),
-            deployment_environment: None,
-        }
-    }
-
-    /// A keyed execution ID is a stable `UUIDv7` of tenant, subject, actor,
-    /// key, and content, and changes when any of them changes.
-    ///
-    /// # Panics
-    /// Panics when identical inputs disagree or a changed input collides.
-    #[test]
-    fn keyed_execution_id_is_stable_and_content_scoped() {
-        let tenant = DataTenantId::new_v7();
-        let subject = PrincipalId::new(Uuid::now_v7());
-        let actor = PrincipalId::new(Uuid::now_v7());
-        let attribution = Attribution::new(subject, actor);
-        let original = request(CardUid::from_uuid(Uuid::now_v7()).expect("v7 Card UID"));
-        let key = RequestKey::new("k-1".to_owned(), &original).expect("canonical request");
-        let id = key.execution_id(tenant, attribution);
-        assert_eq!(id.as_uuid().get_version_num(), 7);
-        assert_eq!(
-            id,
-            RequestKey::new("k-1".to_owned(), &original)
-                .expect("canonical request")
-                .execution_id(tenant, attribution)
-        );
-        let other = request(CardUid::from_uuid(Uuid::now_v7()).expect("v7 Card UID"));
-        let conflicting = RequestKey::new("k-1".to_owned(), &other).expect("canonical request");
-        assert_ne!(conflicting.request_sha256, key.request_sha256);
-        assert_ne!(conflicting.execution_id(tenant, attribution), id);
-        let other_key = RequestKey::new("k-2".to_owned(), &original).expect("canonical request");
-        assert_ne!(other_key.execution_id(tenant, attribution), id);
-        assert_ne!(key.execution_id(DataTenantId::new_v7(), attribution), id);
-        assert_ne!(
-            key.execution_id(tenant, Attribution::new(subject, subject)),
-            id
-        );
-    }
-
     /// Each refusal settles with the public catalog code a caller is refused with.
     ///
     /// # Panics
@@ -3897,10 +3792,11 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
+    use super::publication::CURRENT_SQL;
     use super::scheduled::LIVE_OCCURRENCES_SQL;
     use super::{
-        BINDING_TARGETS_INSTALLED_SQL, BINDING_TARGETS_SQL, KEYED_EXECUTIONS_SQL,
-        RUNNABLE_TENANTS_SQL,
+        BINDING_TARGETS_INSTALLED_SQL, BINDING_TARGETS_SQL, HELD_CARDS_SQL,
+        KEY_HOLDERS_INSTALLED_SQL, KEY_HOLDERS_SQL, RUNNABLE_TENANTS_SQL,
     };
 
     /// Executions seeded before a plan is read; enough that reading the whole
@@ -3981,7 +3877,7 @@ mod pg_tests {
         let principals = vec![principal; keys.len()];
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
         let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
-            "EXPLAIN (FORMAT JSON) {KEYED_EXECUTIONS_SQL}"
+            "EXPLAIN (FORMAT JSON) {KEY_HOLDERS_INSTALLED_SQL}"
         )))
         .bind(&principals)
         .bind(&principals)
@@ -3995,6 +3891,204 @@ mod pg_tests {
                 node == "Index Scan" && index == "verifier_runs_manual_idempotency",
                 "{node} via {index} in {plan}"
             );
+        }
+    }
+
+    /// The temporary key lookup probes the mapping's primary key and then the
+    /// queue's, and reads and sorts neither table, however many keys the
+    /// tenant holds and however stale their statistics are.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan reads either table other than through an index.
+    #[tokio::test]
+    async fn temporary_key_lookup_probes_by_index_however_large_the_tenant() {
+        let fixture = PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.verification_submission_keys")
+            .execute(&superuser)
+            .await
+            .expect("empty mapping analyzes");
+        let principal = Uuid::now_v7();
+        seed_stale(
+            &fixture,
+            principal,
+            "WITH jobs AS (
+                 INSERT INTO wyrd.verification_queue (
+                     execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                     origin, sub_principal_id, act_principal_id, authority, status, error,
+                     max_attempts, created_at, updated_at, settled_at, admission_at)
+                 SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                        'manual', $2, $2, '{}', 'errored', '{}', 3, now(), now(), now(), now()
+                   FROM generate_series(1, $3)
+                 RETURNING execution_id)
+             INSERT INTO wyrd.verification_submission_keys (
+                 data_tenant_id, sub_principal_id, act_principal_id, idempotency_key,
+                 request_sha256, execution_id)
+             SELECT $1, $2, $2, 'key-' || row_number() OVER (), sha256('request'), execution_id
+               FROM jobs",
+        )
+        .await;
+
+        let keys: Vec<String> = (1..=1_000).map(|key| format!("key-{}", key * 50)).collect();
+        let principals = vec![principal; keys.len()];
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {KEY_HOLDERS_SQL}"
+        )))
+        .bind(&principals)
+        .bind(&principals)
+        .bind(&keys)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("lookup explains");
+
+        let mut nodes = vec![&plan[0]["Plan"]];
+        let mut probed = Vec::new();
+        while let Some(node) = nodes.pop() {
+            assert_ne!(node["Node Type"], "Sort", "{plan}");
+            if let Some(table) = node["Relation Name"].as_str() {
+                assert!(
+                    matches!(
+                        node["Node Type"].as_str(),
+                        Some("Index Scan" | "Index Only Scan")
+                    ),
+                    "{plan}"
+                );
+                probed.push((table, node["Index Name"].as_str()));
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        probed.sort_unstable();
+        assert_eq!(probed.len(), 2, "{plan}");
+        assert_eq!(
+            probed[1],
+            (
+                "verification_submission_keys",
+                Some("verification_submission_keys_pkey")
+            ),
+            "{plan}"
+        );
+    }
+
+    /// A lost commit's executions are read by identity and a refused batch's
+    /// Cards by UID, each as an index condition and without a sort, however many
+    /// the tenant holds and however stale the statistics are.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan sorts or reads its table other than by those identities.
+    #[tokio::test]
+    async fn writer_lookups_probe_by_identity_however_large_the_tenant() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.cards")
+            .execute(&superuser)
+            .await
+            .expect("empty table analyzes");
+        let principal = Uuid::now_v7();
+        for insert in [
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, status, error,
+                 max_attempts, created_at, updated_at, settled_at, admission_at)
+             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                    'manual', $2, $2, '{}', 'errored', '{}', 3, now(), now(), now(), now()
+               FROM generate_series(1, $3)",
+            "INSERT INTO wyrd.cards (
+                 card_uid, data_tenant_id, kind, name, version, spec, spec_hash, status,
+                 sub_principal_id, act_principal_id)
+             SELECT gen_random_uuid(), $1, 'Data', 'card-' || g, '1.0.0', '{}', 'h', 'active',
+                    $2, $2
+               FROM generate_series(1, $3) AS g",
+        ] {
+            seed_stale(&fixture, principal, insert).await;
+        }
+
+        let ids: Vec<Uuid> = (0..1_000).map(|_| Uuid::now_v7()).collect();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        for (sql, table, probe) in [
+            (CURRENT_SQL, "verification_queue", "(execution_id = ANY"),
+            (HELD_CARDS_SQL, "cards", "(card_uid = r.card_uid)"),
+        ] {
+            let explain = AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}"));
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(explain)
+                .bind(&ids)
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("lookup explains");
+            let mut nodes = vec![&plan[0]["Plan"]];
+            let mut probes = Vec::new();
+            while let Some(node) = nodes.pop() {
+                assert_ne!(node["Node Type"], "Sort", "{plan}");
+                if node["Relation Name"] == table {
+                    let probed = node["Index Cond"].as_str();
+                    probes.push(probed.is_some_and(|cond| cond.contains(probe)));
+                }
+                nodes.extend(node["Plans"].as_array().into_iter().flatten());
+            }
+            assert_eq!(probes, [true], "{plan}");
+        }
+    }
+
+    /// PostgreSQL's statement time decides a key's last instant: it is held
+    /// one microsecond before five minutes past its settlement, and free from
+    /// exactly then.
+    ///
+    /// The settlement and the lookup are sent as one message, so both see the
+    /// same statement time.
+    ///
+    /// # Panics
+    /// Panics when a statement fails or the key is held at another instant.
+    #[tokio::test]
+    async fn a_key_is_free_from_exactly_five_minutes_after_settlement() {
+        let fixture = PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts");
+        let principal = Uuid::now_v7();
+        let execution = Uuid::now_v7();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut conn = superuser.begin().await.expect("transaction opens");
+        let tenant = fixture.data_tenant_id();
+        let seed = format!(
+            "SET LOCAL session_replication_role = replica;
+             SET LOCAL app.current_tenant = '{tenant}';
+             INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, status, error,
+                 max_attempts, created_at, updated_at, settled_at, admission_at)
+             VALUES ('{execution}', '{tenant}', gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                 'manual', '{principal}', '{principal}', '{{}}', 'errored', '{{}}', 3,
+                 now(), now(), now(), now());
+             INSERT INTO wyrd.verification_submission_keys (
+                 data_tenant_id, sub_principal_id, act_principal_id, idempotency_key,
+                 request_sha256, execution_id)
+             VALUES ('{tenant}', '{principal}', '{principal}', 'k', sha256('request'),
+                 '{execution}')"
+        );
+        sqlx::raw_sql(AssertSqlSafe(seed))
+            .execute(&mut *conn)
+            .await
+            .expect("a settled key seeds");
+        let lookup = KEY_HOLDERS_SQL
+            .replace("$1", &format!("ARRAY['{principal}']"))
+            .replace("$2", &format!("ARRAY['{principal}']"))
+            .replace("$3", "ARRAY['k']");
+        for (early, held) in [(1, 1), (0, 0), (-1, 0)] {
+            let probe = format!(
+                "UPDATE wyrd.verification_queue
+                    SET settled_at = statement_timestamp() - INTERVAL '5 minutes'
+                                   + {early} * INTERVAL '1 microsecond'
+                  WHERE execution_id = '{execution}';
+                 {lookup}"
+            );
+            let found = sqlx::raw_sql(AssertSqlSafe(probe))
+                .fetch_all(&mut *conn)
+                .await
+                .expect("the lookup runs");
+            assert_eq!(found.len(), held, "{early} microseconds early");
         }
     }
 

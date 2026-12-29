@@ -53,7 +53,7 @@ use crate::groups::values::SourceReader;
 use crate::history::{FrameOwner, HISTORY_TABLE};
 use crate::hosted::blocks::HostedBlocks;
 use crate::published::EXECUTIONS_TABLE;
-use crate::submissions::{AdmissionReply, Queued};
+use crate::submissions::{AdmissionReply, Confirmation, Queued};
 use crate::telemetry::{ExecutionMode, ExecutionTelemetry};
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::SystemReadAuthority;
@@ -198,6 +198,15 @@ fn queue_only_refusal(verifier: &CardUid) -> WyrdError {
         message: "this Verifier runs only as queued work; submit it instead of verifying now"
             .to_owned(),
         details: serde_json::json!({ "verifier_card_uid": verifier }),
+    }
+}
+
+/// The refusal of a request whose target the caller's tenant does not hold.
+fn target_not_found(verifier: &CardUid, subject: &CardUid) -> WyrdError {
+    WyrdError::VerificationTargetNotFound {
+        message: "no active Verifier and subject Card with these UIDs in the caller's tenant"
+            .to_owned(),
+        details: serde_json::json!({ "verifier_card_uid": verifier, "card_uid": subject }),
     }
 }
 
@@ -776,8 +785,7 @@ impl<'a> VerificationControl<'a> {
     /// Stage one background execution and return its identity.
     ///
     /// Evaluates `verifier:run` on the requested Verifier UID, assigns the
-    /// execution ID (derived from `key` and the canonical request when keyed,
-    /// so identical retries share it), and stages the pinned inputs marked
+    /// execution ID, and stages the pinned inputs marked
     /// `queue_execution` on the Scribe outbox with the [`Submission`]. Once
     /// Scribe acknowledges the inputs, the submission is queued through the
     /// batched writer, which decides replay, conflict, and refusal. This
@@ -794,9 +802,11 @@ impl<'a> VerificationControl<'a> {
     /// `verifier:run` on the Verifier, [`WyrdError::VerificationInputTooLarge`]
     /// for inputs past a Variant limit, `WYRD_SPEC_400_VALIDATION` for an empty
     /// `deployment_environment`, [`WyrdError::ServiceUnavailable`] when this
-    /// process hosts no Verifier queue or the submission was lost before its
-    /// admission committed, [`WyrdError::RegistryIdempotencyConflict`] when
-    /// the key already names a different request, and
+    /// process hosts no Verifier queue or the submission's admission could
+    /// not be confirmed, [`WyrdError::RegistryIdempotencyConflict`] when
+    /// the key already names a different request,
+    /// [`WyrdError::VerificationTargetNotFound`] when the tenant holds no Card
+    /// for the Verifier or subject, which takes no key, and
     /// [`WyrdError::VerificationStagingFull`] when the submission or Scribe
     /// outbox cannot reserve its slot, before any input is staged.
     pub async fn enqueue(
@@ -852,7 +862,6 @@ impl<'a> VerificationControl<'a> {
             })
         });
         let submission = Submission::new(
-            caller.data_tenant_id,
             AcceptedAuthority::new(&caller.principal, &caller.delegation_chain)?,
             request,
             cause,
@@ -862,6 +871,10 @@ impl<'a> VerificationControl<'a> {
             WyrdError::internal(format!("the request cannot be canonicalized: {error}"))
         })?;
         let execution_id = submission.execution_id;
+        let pair = (
+            submission.request.verifier_card_uid.clone(),
+            submission.request.card_uid.clone(),
+        );
         let (reply, admitted) = AdmissionReply::channel();
         match target {
             Ok(target) => self.submit_selected(caller, &target, submission, reply)?,
@@ -881,8 +894,11 @@ impl<'a> VerificationControl<'a> {
                     details: serde_json::json!({ "execution_id": original }),
                 })
             }
+            Ok(SubmissionOutcome::TargetNotFound) => Err(target_not_found(&pair.0, &pair.1)),
             Err(_lost) => Err(WyrdError::ServiceUnavailable {
-                message: "the submission was not admitted; retry with the same Idempotency-Key"
+                message: "this submission's admission is unconfirmed: it may or may not have \
+                          been accepted; retry with the same Idempotency-Key, because a \
+                          retry without one can start a second execution"
                     .to_owned(),
                 details: serde_json::json!({ "retry_after_seconds": STAGING_RETRY_AFTER_SECONDS }),
             }),
@@ -939,11 +955,25 @@ impl<'a> VerificationControl<'a> {
             execution: submission.execution_id,
             admission_at: admission_instant(),
         };
-        let owner = FrameOwner::of_input(
+        let mut owner = FrameOwner::of_input(
             submission.request.card_uid.clone(),
             caller.attribution(),
             &input,
         );
+        // Staging a keyed input proves nothing: only its published execution
+        // tells it from the key's other attempts.
+        let confirmation = match &submission.key {
+            Some(_) => owner.activity.take(),
+            None => None,
+        }
+        .map(|activity| {
+            let slot = self.state.bifrost.scribe_outbox().reserve(1);
+            Ok::<_, WyrdError>(Confirmation {
+                activity,
+                slot: Arc::new(slot.map_err(staging_full)?),
+            })
+        })
+        .transpose()?;
         self.state.verification.submit_history(
             || self.state.verification.reserve_submission(),
             key,
@@ -954,6 +984,7 @@ impl<'a> VerificationControl<'a> {
                 admission: Admission::Submitted(submission),
                 claim: None,
                 reply: Some(reply),
+                confirmation,
             },
         )
     }
@@ -986,6 +1017,7 @@ impl<'a> VerificationControl<'a> {
                 admission: Admission::Submitted(submission),
                 claim: None,
                 reply: Some(reply),
+                confirmation: None,
             },
         );
         Ok(())
@@ -1025,15 +1057,7 @@ impl<'a> VerificationControl<'a> {
                     Err(EnqueueRefusal::NotReady(VerifierReadiness::BaselineNotReady)) => {
                         Err(queue_only_refusal(verifier))
                     }
-                    Err(_) => Err(WyrdError::VerificationTargetNotFound {
-                        message:
-                            "no active Verifier and subject Card with these UIDs in the caller's tenant"
-                                .to_owned(),
-                        details: serde_json::json!({
-                            "verifier_card_uid": request.verifier_card_uid,
-                            "card_uid": request.card_uid,
-                        }),
-                    }),
+                    Err(_) => Err(target_not_found(verifier, &request.card_uid)),
                 },
             )
             .await

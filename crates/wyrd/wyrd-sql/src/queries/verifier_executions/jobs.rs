@@ -1,37 +1,68 @@
 //! The job every producer enqueues, and the one statement that does.
 //!
 //! A producer decides in the caller's transaction whether its work is
-//! admitted, then hands the job to [`VerifierExecutionQueue::enqueue`]. On
+//! admitted, then hands its jobs to [`VerifierExecutionQueue::enqueue`]. On
 //! the prospective schema a binding also remembers the job it admitted last,
 //! in the same statement, so reading it needs no job row.
 // raw-query grep allowlist: verifier execution tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
+use chrono::{DateTime, Utc};
 use sqlx::Error as SqlxError;
-use sqlx::types::Json;
-use wyrd_spec::ids::{CardUid, ExecutionId};
-use wyrd_spec::verification::DriftWindow;
+use sqlx::types::{Json, Uuid};
+use wyrd_spec::ids::{CardUid, ExecutionId, GroupId};
+use wyrd_spec::vala::ids::RunId;
+use wyrd_spec::verification::{DriftWindow, VerificationError};
 
 use super::{
-    AcknowledgedInput, ExecutionAuthority, ExecutionOrigin, ResolvedTarget, VerifierExecutionQueue,
+    AcknowledgedInput, Cause, ExecutionAuthority, ExecutionOrigin, ResolvedTarget,
+    VerifierExecutionQueue,
 };
 use crate::TenantConn;
 
-/// Insert one acknowledged job, claimable on the clock the claim predicate
-/// reads, selecting its input as revision zero.
+/// Insert jobs, column by column. One without an error is claimable on the
+/// clock the claim predicate reads and selects its input as revision zero;
+/// one with an error is settled `errored` and selects nothing.
+///
+/// A job that froze no Verifier version takes its Card's, and is skipped when
+/// the tenant does not hold its Verifier or subject Card.
 macro_rules! insert_job_sql {
     () => {
         r"
     INSERT INTO wyrd.verification_queue (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
-        window_start, window_end, sub_principal_id, act_principal_id, authority,
-        max_attempts, next_attempt_at, created_at, updated_at,
+        window_start, window_end, run_id, group_id, deployment_environment,
+        cause_trace_id, cause_span_id, cause_sampled,
+        sub_principal_id, act_principal_id, authority, max_attempts,
+        status, error, next_attempt_at, settled_at, created_at, updated_at,
         accepted_revision, accepted_digest, admission_at
     )
-    VALUES ($1, wyrd.current_tenant(), $2, $3, $4, $5, $6, $7, $8, $9, $10,
-            $11, $12, $13, $14, $15, $16,
-            statement_timestamp(), statement_timestamp(), statement_timestamp(),
-            0, $17, $18)
+    SELECT r.execution_id, wyrd.current_tenant(), r.verifier_card_uid,
+           COALESCE(r.verifier_version, v.version), r.card_uid,
+           $1, r.owner_card_uid, r.binding_id, r.trigger_uid, r.trigger_digest, r.operators,
+           r.window_start, r.window_end, r.run_id, r.group_id, r.deployment_environment,
+           r.cause_trace_id, r.cause_span_id, r.cause_sampled,
+           r.sub_principal_id, r.act_principal_id, r.authority, r.max_attempts,
+           CASE WHEN r.error IS NULL THEN 'pending' ELSE 'errored' END, r.error,
+           CASE WHEN r.error IS NULL THEN statement_timestamp() END,
+           CASE WHEN r.error IS NOT NULL THEN statement_timestamp() END,
+           statement_timestamp(), statement_timestamp(),
+           CASE WHEN r.error IS NULL THEN 0 END,
+           CASE WHEN r.error IS NULL THEN r.input_digest END, r.admission_at
+      FROM unnest($2::uuid[], $3::uuid[], $4::text[], $5::uuid[], $6::uuid[], $7::uuid[],
+                  $8::uuid[], $9::text[], $10::jsonb[], $11::timestamptz[], $12::timestamptz[],
+                  $13::text[], $14::text[], $15::text[], $16::bytea[], $17::bytea[],
+                  $18::bool[], $19::uuid[], $20::uuid[], $21::jsonb[], $22::int[],
+                  $23::jsonb[], $24::bytea[], $25::timestamptz[])
+           AS r(execution_id, verifier_card_uid, verifier_version, card_uid, owner_card_uid,
+                binding_id, trigger_uid, trigger_digest, operators, window_start, window_end,
+                run_id, group_id, deployment_environment, cause_trace_id, cause_span_id,
+                cause_sampled, sub_principal_id, act_principal_id, authority, max_attempts,
+                error, input_digest, admission_at)
+      LEFT JOIN wyrd.cards v ON v.card_uid = r.verifier_card_uid
+      LEFT JOIN wyrd.cards s ON s.card_uid = r.card_uid
+     WHERE r.verifier_version IS NOT NULL
+        OR (v.card_uid IS NOT NULL AND s.card_uid IS NOT NULL)
 "
     };
 }
@@ -40,9 +71,9 @@ macro_rules! insert_job_sql {
 /// through its queue rows.
 pub(crate) const INSERT_JOB_INSTALLED_SQL: &str = insert_job_sql!();
 
-/// The insert on the prospective schema, which also names the job as its
-/// binding's last unless the binding names one admitted later, by database
-/// time and then identity.
+/// The insert on the prospective schema, which also names each binding's
+/// latest job as its last unless the binding names one admitted later, by
+/// database time and then identity.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) const INSERT_JOB_SQL: &str = concat!(
     "WITH job AS (",
@@ -53,12 +84,22 @@ pub(crate) const INSERT_JOB_SQL: &str = concat!(
        SET last_execution_id = job.execution_id,
            last_execution_at = job.created_at,
            last_execution_card_uid = job.card_uid
-      FROM job
+      FROM (SELECT DISTINCT ON (binding_id) * FROM job
+             ORDER BY binding_id, created_at DESC, execution_id DESC) job
      WHERE b.binding_id = job.binding_id
        AND (b.last_execution_id IS NULL
             OR (job.created_at, job.execution_id) > (b.last_execution_at, b.last_execution_id))
 "
 );
+
+/// Why a job is already settled when it is queued.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Refusal {
+    /// The error it settles `errored` with.
+    pub(super) error: VerificationError,
+    /// When it was admitted, fixed before any input was staged.
+    pub(super) admission_at: DateTime<Utc>,
+}
 
 /// One prepared execution, whoever produces it: what it runs, for whom and
 /// within which limits, all frozen at preparation. Its tenant is that of the
@@ -73,12 +114,44 @@ pub struct Job {
     pub(super) authority: ExecutionAuthority,
     /// The attempt budget.
     pub(super) max_attempts: i32,
-    /// Its acknowledged input, which admission requires; `None` until Scribe
-    /// acknowledges it.
+    /// The application Run.
+    pub(super) run_id: Option<RunId>,
+    /// The caller group it belongs to.
+    pub(super) group_id: Option<GroupId>,
+    /// The accepted deployment environment tag.
+    pub(super) deployment_environment: Option<String>,
+    /// The request span its attempts link to.
+    pub(super) cause: Option<Cause>,
+    /// Why it never runs; `None` for a runnable job.
+    pub(super) refusal: Option<Refusal>,
+    /// Its acknowledged input, which a runnable job requires; `None` until
+    /// Scribe acknowledges it.
     pub input: Option<AcknowledgedInput>,
 }
 
 impl Job {
+    /// A job of `target` under `authority`, within `max_attempts`, that
+    /// belongs to no Run, group or environment and has no input yet.
+    pub(super) const fn new(
+        execution_id: ExecutionId,
+        target: ResolvedTarget,
+        authority: ExecutionAuthority,
+        max_attempts: i32,
+    ) -> Self {
+        Self {
+            execution_id,
+            target,
+            authority,
+            max_attempts,
+            run_id: None,
+            group_id: None,
+            deployment_environment: None,
+            cause: None,
+            refusal: None,
+            input: None,
+        }
+    }
+
     /// The accepted authority and actor the job runs under.
     #[must_use]
     pub const fn authority(&self) -> &ExecutionAuthority {
@@ -95,51 +168,71 @@ impl Job {
 }
 
 impl VerifierExecutionQueue {
-    /// Queue `job` as `origin` admitted it, over the observation `window` a
-    /// schedule fixes, on the caller's transaction.
+    /// Queue `jobs` as `origin` admitted them, each over the observation
+    /// window a schedule fixes, in one statement on the caller's transaction.
     ///
-    /// The caller has already decided the job is admitted, and fences its
-    /// principals before it commits. A job without its acknowledged input, or
-    /// one already queued, violates a constraint rather than being skipped.
+    /// The caller has already decided each job is admitted, and fences their
+    /// principals before it commits. A runnable job without its acknowledged
+    /// input, or one already queued, violates a constraint rather than being
+    /// skipped. Only a job that froze no Verifier version is skipped, when
+    /// the tenant does not hold its Cards.
     ///
     /// # Errors
     /// Returns the database error when the insert fails.
-    ///
-    /// # Panics
-    /// Never in practice: a ready Verifier's Card row exists, so its version
-    /// is present.
     pub(super) async fn enqueue(
         conn: &mut TenantConn<'_>,
-        job: &Job,
         origin: ExecutionOrigin,
-        window: Option<&DriftWindow>,
+        jobs: &[(&Job, Option<&DriftWindow>)],
     ) -> Result<(), SqlxError> {
-        let target = &job.target;
-        let attribution = job.authority.attribution();
+        /// The value of one column for each of `jobs`.
+        fn column<'j, T>(
+            jobs: &[(&'j Job, Option<&DriftWindow>)],
+            of: impl Fn(&'j Job) -> T,
+        ) -> Vec<T> {
+            jobs.iter().map(|(job, _)| of(job)).collect()
+        }
+        let windows = || jobs.iter().map(|(_, window)| *window);
         sqlx::query(conn.verification().insert_job)
-            .bind(job.execution_id.as_uuid())
-            .bind(target.verifier_card_uid)
-            .bind(
-                target
-                    .verifier_version
-                    .as_deref()
-                    .expect("invariant: a ready Verifier has a Card version"),
-            )
-            .bind(target.card_uid)
             .bind(origin.as_str())
-            .bind(target.owner_card_uid)
-            .bind(target.binding_id)
-            .bind(target.trigger_uid)
-            .bind(target.trigger_digest.as_deref())
-            .bind(&target.operators)
-            .bind(window.map(|window| window.start))
-            .bind(window.map(|window| window.end))
-            .bind(attribution.sub_principal_id.as_uuid())
-            .bind(attribution.act_principal_id.as_uuid())
-            .bind(Json(job.authority.authority()))
-            .bind(job.max_attempts)
-            .bind(job.input.map(|input| input.digest.to_vec()))
-            .bind(job.input.map(|input| input.admission_at))
+            .bind(column(jobs, |job| job.execution_id.as_uuid()))
+            .bind(column(jobs, |job| job.target.verifier_card_uid))
+            .bind(column(jobs, |job| job.target.verifier_version.as_deref()))
+            .bind(column(jobs, |job| job.target.card_uid))
+            .bind(column(jobs, |job| job.target.owner_card_uid))
+            .bind(column(jobs, |job| job.target.binding_id))
+            .bind(column(jobs, |job| job.target.trigger_uid))
+            .bind(column(jobs, |job| job.target.trigger_digest.as_deref()))
+            .bind(column(jobs, |job| Json(&job.target.operators.0)))
+            .bind(windows().map(|w| Some(w?.start)).collect::<Vec<_>>())
+            .bind(windows().map(|w| Some(w?.end)).collect::<Vec<_>>())
+            .bind(column(jobs, |job| job.run_id.as_ref().map(RunId::as_str)))
+            .bind(column(jobs, |job| {
+                job.group_id.as_ref().map(GroupId::as_str)
+            }))
+            .bind(column(jobs, |job| job.deployment_environment.as_deref()))
+            .bind(column(jobs, |job| {
+                Some(job.cause.as_ref()?.trace_id.as_bytes().as_slice())
+            }))
+            .bind(column(jobs, |job| {
+                Some(job.cause.as_ref()?.span_id.as_bytes().as_slice())
+            }))
+            .bind(column(jobs, |job| Some(job.cause.as_ref()?.sampled)))
+            .bind(column(jobs, |job| -> Uuid {
+                job.authority.attribution().sub_principal_id.as_uuid()
+            }))
+            .bind(column(jobs, |job| -> Uuid {
+                job.authority.attribution().act_principal_id.as_uuid()
+            }))
+            .bind(column(jobs, |job| Json(job.authority.authority())))
+            .bind(column(jobs, |job| job.max_attempts))
+            .bind(column(jobs, |job| Some(Json(&job.refusal.as_ref()?.error))))
+            .bind(column(jobs, |job| {
+                Some(job.input.as_ref()?.digest.as_slice())
+            }))
+            .bind(column(jobs, |job| {
+                let refused = job.refusal.as_ref().map(|refusal| refusal.admission_at);
+                refused.or_else(|| Some(job.input?.admission_at))
+            }))
             .execute(&mut **conn.transaction())
             .await?;
         Ok(())

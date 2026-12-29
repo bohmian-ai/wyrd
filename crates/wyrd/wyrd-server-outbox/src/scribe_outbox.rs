@@ -242,7 +242,8 @@ const fn frame_budget(request_bytes: usize) -> usize {
 const ATTRIBUTED_ROW_BYTES: usize = 3 * (36 + size_of::<i32>());
 
 /// The group source activity one supplied input makes, carried by each of its
-/// frames and made only once Scribe acknowledged them all.
+/// frames and made only once Scribe acknowledged them all. A keyed input's is
+/// carried by the one lifecycle version that confirms it instead.
 ///
 /// Frames are acknowledged in whichever slices they are written, so each notes
 /// itself. A frame Scribe rejects never does, and its input then never makes
@@ -389,7 +390,8 @@ pub enum ScribeWrite {
         /// The accepting caller, which Scribe stamps on the row.
         attribution: Attribution,
         /// The group source activity a frame of a supplied grouped input
-        /// makes with the input's other frames, which no row can name itself.
+        /// makes with the input's other frames, or the lifecycle version that
+        /// confirms a keyed one makes alone, which no row can name itself.
         /// `None` for every other row.
         activity: Option<InputActivity>,
         /// Fired once Scribe acknowledges the acceptance's own frame and any

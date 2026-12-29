@@ -869,6 +869,7 @@ impl<'a> GithubPullRequests<'a> {
                 }),
                 claim: None,
                 reply: Some(reply),
+                confirmation: None,
             };
             match verification.submit_history(
                 || Ok(capacity),

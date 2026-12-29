@@ -137,10 +137,10 @@ pub enum SubmittedInput {
 }
 
 impl SubmittedInput {
-    /// The acknowledged input's identity, when there is one.
-    pub(super) const fn digest(&self) -> Option<&[u8; 32]> {
+    /// The acknowledged input, when there is one.
+    pub(super) const fn acknowledged(self) -> Option<AcknowledgedInput> {
         match self {
-            Self::Acknowledged(input) => Some(&input.digest),
+            Self::Acknowledged(input) => Some(input),
             Self::Refused { .. } => None,
         }
     }

@@ -59,10 +59,15 @@ in these entries. Credit unchanged baseline evidence by reference.
    candidate. Verify 16 non-root prefix nodes and at most 15 stored
    gaps for 120 uses. These counts alone cannot prove savings.
 
-   - **Evidence.** `sixteen_growing_calls_cost_less_shared` ran on the flat code at
-     `ee3d76a69` and on the prefix code at `d6a5d98e4`, with the same rows, frames and
-     Zstd settings. TASK-001's native fixture has no JSON gaps, so the same calls also run
-     as JSON text.
+   - **Evidence.** `sixteen_growing_calls_cost_less_shared` ran on the prefix code at
+     `4d49ccff5` and on the flat code of `ee3d76a69`, with the same rows, frames and Zstd
+     settings. The builder gets its own tracked copy of the rows. The test drops that copy
+     and the builder and checks that no input buffer is alive before it counts or replays
+     anything, then compares with separately held originals. For the flat run that input
+     release and the visit counts of entry 3 were applied to `ee3d76a69` in the working
+     tree and not committed. The bytes below did not change from the
+     first measurement. TASK-001's native fixture has no JSON gaps, so the same calls also
+     run as JSON text.
 
      | Retained or compressed bytes | Native | JSON text |
      |---|---:|---:|
@@ -86,22 +91,25 @@ in these entries. Credit unchanged baseline evidence by reference.
    acceptance open. Do not loosen the control or add a timing threshold.
 
    - **Evidence.** Uncompressed bytes decoded and references visited, from the same runs.
+     Each replay follows its references twice, to find the frames and to rebuild the rows,
+     and both passes count.
 
      | Cold replay | Flat | Prefixes |
      |---|---:|---:|
-     | Native, 16 single reads | 1,014,891 bytes, 272 references | 1,014,891 bytes, 408 references |
-     | Native, one batch | 67,296 bytes, 272 references | 67,296 bytes, 408 references |
-     | JSON, 16 single reads | 1,015,180 bytes, 424 references | 1,015,180 bytes, 560 references |
-     | JSON, one batch | 67,315 bytes, 424 references | 67,315 bytes, 560 references |
+     | Native, 16 single reads | 1,014,891 bytes, 544 references | 1,014,891 bytes, 816 references |
+     | Native, one batch | 67,296 bytes, 544 references | 67,296 bytes, 816 references |
+     | JSON, 16 single reads | 1,015,180 bytes, 848 references | 1,015,180 bytes, 1,120 references |
+     | JSON, one batch | 67,315 bytes, 848 references | 67,315 bytes, 1,120 references |
 
    - **Decision: prefixes.** They beat the 64 KiB ordinary control and retain fewer bytes
      than flat references, by 288 native and 896 as JSON text, which is the byte condition
      of REQ-007. They have no replay win. Decoded bytes are equal and each use follows one
-     more reference, its node. The margin over flat is 0.6% native and 1.7% as JSON text
-     on this fixture and grows with the square of the number of calls. Rows that share no
-     prefix pay more per use, and REQ-008 still sends them to ordinary storage when that is
-     smaller. The whole-segment frame is slightly smaller than either candidate, but any
-     read must decode all of it.
+     more reference per pass, its node. The margin over flat is 0.6% native and 1.7% as
+     JSON text on this fixture. It grows with the square of the number of calls only while
+     each call appends one element to an unchanged prefix, as here, and is no guarantee for
+     other workloads. Rows that share no prefix pay more per use, and REQ-008 still sends
+     them to ordinary storage when that is smaller. The whole-segment
+     frame is slightly smaller than either candidate, but any read must decode all of it.
 4. **Confirm the chosen path · REQ-001–008.** Verify the normal crate
    operations actually select sharing on the growing fixture. Check the
    selected result beats ordinary frames under TASK-001's independent
@@ -117,8 +125,8 @@ in these entries. Credit unchanged baseline evidence by reference.
      tie staying ordinary, one saved byte sharing, and unique or weakly repeated rows
      staying ordinary. `every_grant_conserves_rows` finds exactly the nodes of the admitted
      rows after rollover and repeats each choice. Prefix nodes replaced the flat references,
-     so the crate has one shared form, no switch and no second writer. The flat code can
-     be measured again at `ee3d76a69`. Exports, manifests, the lockfile and production
+     so the crate has one shared form, no switch and no second writer. The flat code
+     stays available at `ee3d76a69`. Exports, manifests, the lockfile and production
      callers did not change.
 
 [Gateway acceptance](../../../initiatives/bifrost-search/qualification.md#gateway-storage)
@@ -128,7 +136,7 @@ SQL, actual file savings, Forge behavior or latency.
 
 ### Handoff run
 
-Tested revision `d6a5d98e4` on macOS arm64. All commands passed.
+Tested revision `4d49ccff5` on macOS arm64. All commands passed.
 
 - `mise run dev:test -- bifrost-storage 'test(/^vortex::variant::/)'`: 38 passed, one of
   them new. `NEXTEST_SUCCESS_OUTPUT=immediate` prints the measurements.

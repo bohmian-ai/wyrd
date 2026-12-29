@@ -771,14 +771,14 @@ async fn only_committed_lifecycle_changes_are_published() {
             .complete_many(&mut conn, std::slice::from_ref(&done))
             .await
             .expect("completion replays"),
-        [Settlement::Applied]
+        [Settlement::Replayed]
     );
     assert_eq!(
         queue
             .complete(&mut conn, &done)
             .await
             .expect("completion replays alone"),
-        Settlement::Applied
+        Settlement::Replayed
     );
     assert_eq!(
         current(&mut conn).await,

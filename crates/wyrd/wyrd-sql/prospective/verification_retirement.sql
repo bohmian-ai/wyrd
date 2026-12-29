@@ -1,0 +1,78 @@
+-- The prospective `verification_retirement` migration.
+--
+-- Not registered: it is outside `migrations/` and applied only to isolated
+-- fixture stores with no verification history, until every change it needs is
+-- here. A populated dispatch table refuses it.
+
+-- ---------------------------------------------------------------------------
+-- Self-contained Operator dispatches
+-- ---------------------------------------------------------------------------
+-- A dispatch keeps everything an attempt needs from the execution that failed:
+-- the owner and accepted authority it is authorized with, and the origin and
+-- principals its result is attributed to. The execution's queue row can then
+-- be removed while its dispatches are still due.
+ALTER TABLE wyrd.operator_dispatches
+    DROP CONSTRAINT operator_dispatches_data_tenant_id_run_id_fkey,
+    ADD COLUMN owner_card_uid   UUID  NOT NULL,
+    ADD COLUMN origin           TEXT  NOT NULL,
+    ADD COLUMN sub_principal_id UUID  NOT NULL,
+    ADD COLUMN act_principal_id UUID  NOT NULL,
+    ADD COLUMN authority        JSONB NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- Fenced completion
+-- ---------------------------------------------------------------------------
+-- Completes each execution its token still leases and tells the caller, by the
+-- 1-based position of the item, whether this call won (`replayed` false) or
+-- the same completion had already been applied (`replayed` true, nothing
+-- written). A lost lease or another result returns no row and holds back no
+-- other item. What a win causes belongs to the producer, in the same
+-- transaction. Rows lock one at a time by primary key in `execution_id`
+-- order, as `wyrd.renew_verifier_leases` locks them.
+DROP FUNCTION wyrd.complete_verifier_executions(uuid[], uuid[], uuid[], boolean[]);
+
+CREATE FUNCTION wyrd.complete_verifier_executions(
+    p_executions uuid[],
+    p_tokens uuid[],
+    p_results uuid[]
+) RETURNS TABLE (
+    ordinal bigint,
+    replayed boolean
+)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+#variable_conflict use_column
+DECLARE
+    item record;
+BEGIN
+    FOR item IN
+        SELECT u.execution_id, u.lease_token, u.result_id, u.ordinal
+          FROM unnest(p_executions, p_tokens, p_results) WITH ORDINALITY
+               AS u(execution_id, lease_token, result_id, ordinal)
+         ORDER BY u.execution_id, u.ordinal
+    LOOP
+        UPDATE wyrd.verification_queue e
+           SET status = 'completed', result_id = item.result_id, error = NULL,
+               lease_expires_at = NULL, next_attempt_at = NULL,
+               settled_at = pg_catalog.statement_timestamp(),
+               updated_at = pg_catalog.statement_timestamp()
+         WHERE e.execution_id = item.execution_id
+           AND e.lease_token = item.lease_token
+           AND e.status = 'running';
+        IF FOUND THEN
+            RETURN QUERY SELECT item.ordinal, false;
+        ELSE
+            RETURN QUERY
+            SELECT item.ordinal, true
+              FROM wyrd.verification_queue e
+             WHERE e.execution_id = item.execution_id
+               AND e.lease_token = item.lease_token
+               AND e.status = 'completed'
+               AND e.result_id = item.result_id;
+        END IF;
+    END LOOP;
+END;
+$$;

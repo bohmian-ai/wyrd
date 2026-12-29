@@ -596,6 +596,9 @@ pub struct WyrdTestServerBuilder {
     gateway_endpoints: Option<BuiltinEndpoints>,
     /// Mock Slack and PagerDuty endpoints; `None` keeps the public ones.
     provider_endpoints: Option<ProviderEndpoints>,
+    /// Whether the server's own database gets the prospective
+    /// `verification_retirement` migration.
+    verification_retirement: bool,
     /// Address and token variable the declared test Vault backend uses.
     ///
     /// `None` keeps the unreachable default address and the default token
@@ -765,6 +768,7 @@ impl Default for WyrdTestServerBuilder {
             limits: None,
             gateway_endpoints: None,
             provider_endpoints: None,
+            verification_retirement: false,
             gateway_vault_backend: None,
             gateway_price_catalog: None,
             stalled_drain_for_test: None,
@@ -5515,6 +5519,16 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Serve from a new database that also has the prospective
+    /// `verification_retirement` migration.
+    ///
+    /// A server restarted over that database keeps it.
+    #[must_use]
+    pub fn with_verification_retirement_for_test(mut self) -> Self {
+        self.verification_retirement = true;
+        self
+    }
+
     /// Dispatch gateway calls over HTTP with every built-in adapter rooted at
     /// one local mock upstream `root`.
     ///
@@ -6229,7 +6243,11 @@ impl WyrdTestServerBuilder {
                 .ok()
                 .map(|(guard, _capture)| guard);
         }
-        let fixture = PgFixture::start().await;
+        let fixture = if self.verification_retirement {
+            PgFixture::start_with_verification_retirement().await
+        } else {
+            PgFixture::start().await
+        };
         let fixture =
             Arc::new(fixture.map_err(|error| WyrdTestServerError::Start(error.to_string()))?);
         let tenant_id = fixture.data_tenant_id();
@@ -7647,32 +7665,7 @@ mod teardown_tests {
 /// Proves the retained-record cell decoder reads every text layout a query
 /// plans.
 #[cfg(test)]
-mod cell_tests {
-    use arrow::array::{StringArray, StringViewArray};
-
-    use super::audit_cell_text;
-
-    /// A `Utf8` column and the `Utf8View` column a SQL `CAST(... AS VARCHAR)`
-    /// plans as both decode to their text, and a null cell to `None`.
-    ///
-    /// # Panics
-    /// Panics when either layout is rejected or decodes to other text.
-    #[test]
-    fn text_cells_decode_from_both_string_layouts() {
-        let plain = StringArray::from(vec![Some("plain"), None]);
-        let view = StringViewArray::from(vec![Some("view"), None]);
-        for (column, text) in [
-            (&plain as &dyn arrow::array::Array, "plain"),
-            (&view, "view"),
-        ] {
-            assert_eq!(
-                audit_cell_text(column, 0).expect("text decodes"),
-                Some(text.to_owned())
-            );
-            assert_eq!(audit_cell_text(column, 1).expect("null decodes"), None);
-        }
-    }
-}
+mod cell_tests;
 
 /// Proves the SDK test contract is exactly the three sanctioned controls.
 #[cfg(test)]

@@ -46,6 +46,44 @@ Fresh admission needs no Bifrost lookup.
    [binding status](../../../../crates/wyrd/wyrd-sql/tests/integration/pg_verifier_executions.rs#L2487)
    for tied database times and out-of-order completion. Measure one
    PostgreSQL read. A final cursor alone would hide duplicate jobs.
+
+   **Evidence** at `28dfdb022`: 237 selected, 237 passed. The engine case ran
+   alone: 1 passed.
+
+   ```bash
+   scripts/postgres/with-test-postgres.sh -- mise exec -- \
+     cargo nextest run --locked --no-fail-fast -p wyrd-sql --lib --test integration --no-tests=fail \
+     -E 'test(pg_verif) or test(pg_tests::) or test(pg_card_declaration)'
+   mise exec -- cargo nextest run --locked -p vala-verify a_refused_submission_holds_nothing
+   ```
+
+   Inspection: the scheduler reserves queue and Scribe capacity with
+   `reserve_submission` before it claims a due binding, then stages the input
+   with its candidate through `submit_history`. The tenant writer queues it with
+   `accept_scheduled`, whose insert is the one `enqueue` statement in `jobs.rs`.
+   The reservation order is unchanged, so `a_refused_submission_holds_nothing`
+   is credited for both full sides.
+
+   Each case below passed on the installed schema and, as `*_after_retirement`,
+   on the prospective one, which has no unique occurrence index:
+   - `concurrent_schedulers_create_one_run_per_occurrence`: two claimants of one
+     window and an independently due binding commit one job and one cursor
+     advance per binding.
+   - `acknowledged_admission_preserves_scheduling_state`: rollback leaves no job,
+     the due cursor and no latest ID. A racing candidate answers the accepted
+     ID. With the job removed, a retry is unresolved and changes nothing.
+   - `a_binding_names_what_it_admitted_last_whatever_ends_last`: the latest ID is
+     right for tied database times, a lagging clock and out-of-order completion.
+
+   Cost of PostgreSQL reads:
+   - `decided_occurrences_are_answered_in_one_read_after_retirement`: one
+     statement answers 1 or 50 decided occurrences. One statement names the
+     latest ID after 1 or 50 executions, without reading the queue.
+   - `decided_occurrences_seek_their_binding_from_the_window_end` and
+     `binding_status_seeks_its_binding_and_newest_execution` are credited for the
+     plans: index seeks without a sort over 100,000 seeded executions.
+
+   Limit: group and pull-request producers convert in 004 and 005.
 2. **REQ-002, REQ-004, REQ-005, REQ-012, REQ-013.** **Scheduler journey.**
    After 001, extend the [frozen-window case](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_durable_verifier_work/selected_progress/admission.rs#L286).
    Use competing scheduler replicas for one due window. Preserve the
@@ -56,8 +94,95 @@ Fresh admission needs no Bifrost lookup.
    cursor movement or latest-ID change. Measure only the prior-window
    fallback at one PostgreSQL and one Bifrost statement. Reuse existing
    skipped-occurrence and 001 delivery proof.
+
+   **Evidence** at `28dfdb022`. This run also covers entry 3: 21 selected,
+   21 passed.
+
+   ```bash
+   mise run dev:journey -- server_verification 'test(a_replayed_occurrence_opens) or test(selected_progress::admission) or test(binding_status) or test(pg_verification_groups::selected) or test(schedul)'
+   ```
+
+   Nextest marked `a_retry_the_next_day_keeps_the_accepted_execution` as passed
+   but leaky, meaning a child process outlived it. Two focused reruns passed
+   without the mark. The cause was not investigated.
+
+   `a_window_replayed_after_its_job_is_removed_recovers_its_first_execution`:
+   - Two replicas prepare one window. Nothing is queued until Scribe
+     acknowledges. The commit holds revision zero and the exact population.
+   - The reply is lost, a later window is admitted and the first job is removed.
+     While publication is withheld, the retry reports no original. Once it is
+     published, the other replica's candidate reports the first execution ID.
+     Neither inserts a job, moves the cursor or changes the latest ID.
+   - Each scheduler receives this as `ScheduleOutcome::Replayed` from its own
+     later pass, through the in-flight claim its candidate holds.
+   - Fresh admission issues no Bifrost statement. The capture covers every span
+     of the writer and scheduler, and counts each pass's population selection as
+     its positive control.
+   - A replay issues one Bifrost statement and three statements that touch the
+     queue. One is the prior-window lookup. The others are the candidate check
+     and reservation fence, which every write already issued. Fifty occurrences
+     of one owner also cost one Bifrost statement.
+   - Two owners in one batch cost two concurrent statements. Each read decision
+     is audited with that owner as subject and SYSTEM as actor.
+
+   `a_replayed_occurrence_opens_only_files_that_may_hold_it` publishes 8,000
+   executions in at least eight files over five days. The lookup scans the table
+   once, without a sort, and opens one file. Asking for a binding of every file
+   opens only those of the admission day.
+
+   The skipped-occurrence cases and 001's delivery proof passed in the same run.
+
+   **Read ceiling.** REQ-012 is met per occurrence: one PostgreSQL and one
+   Bifrost statement in two waves. A batch issues one Bifrost statement per
+   distinct accepted authority, all in the second wave. Oracle records one served
+   subject per statement, so sharing one between owners would misattribute it.
+
+   **Wait accounting.** Scheduled and group candidates share one background
+   writer lane per tenant.
+
+   | Path | Added wait |
+   |---|---|
+   | Scheduler pass | None. It reads recorded replay outcomes from memory. |
+   | Fresh admission | None on Bifrost. |
+   | Replay with a live job | One PostgreSQL read in the admission transaction. |
+   | Replay without a live job | The same read, then one Bifrost wave after commit with a 5-second query deadline. It delays only that tenant's background lane. |
+   | Direct verification and other hot paths | None. |
+
+   Limits:
+   - A replay whose proof is not yet published is reported unresolved. It is
+     never admitted again.
+   - Replay outcomes wait in memory for the next pass. A process that stops first
+     loses the report, not the execution.
+   - If one batch asks for the same binding and window twice, `prior.rs` names
+     only the first position. A scheduler holds one candidate per occurrence.
 3. **REQ-005, REQ-012.** **Binding API journey.** Extend [scope checks](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_routes.rs#L1926)
    with the latest job absent. An authorized reader gets that ID.
    A reader lacking the execution grant sees no ID. A caller lacking
    owner access is denied. This catches a leaked or lost ID without
    rerunning scheduler races through HTTP.
+
+   **Evidence**: the entry 2 run.
+   - `binding_status_follows_the_same_scopes_after_its_last_job_is_removed`,
+     prospective schema: with the job removed, the authorized reader gets the ID,
+     a reader without the execution grant sees none and a caller without owner
+     access is denied. `binding_status_follows_owner_and_execution_scopes` holds
+     the same on the installed schema.
+   - `naming_a_removed_last_execution_costs_one_read`: with 1 and 50 such
+     bindings, the request issues three statements: the activity read, the status
+     read and the commit. Only the status read names the latest ID. None reads
+     the queue.
+
+   Limit: tests delete the queue row directly. No deletion worker exists yet.
+
+## Repository checks
+
+At `28dfdb022` these passed: `mise run check:tenant-isolation`,
+`mise run check:deps`, `mise run fmt:check`, `git diff --check d511c2c45 HEAD` and
+focused Clippy:
+
+```bash
+mise exec -- cargo clippy --locked -p wyrd-sql --lib --test integration -p wyrd-dev-fixtures \
+  -p wyrd-server-verification -p wyrd-server -p wyrd-testing --test server_verification -- -D warnings
+```
+
+No broad `server_verification` sweep or benchmark ran.

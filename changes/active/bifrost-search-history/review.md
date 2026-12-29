@@ -101,3 +101,14 @@ re-review.
   reproducer: 131,063 ASCII `a` + `\u0061` + 20 `a`).
 
 Returned to the writer for focused repair of B1a and independent re-review.
+
+## TASK-001 · Round 5
+
+**PASS.** Independent review of `c93611c65..f836c9f5f` (repair range
+`f15b53ccc..f836c9f5f`, tested code `c8edfe22a`) closed B1a with no new
+blocking findings. All REQ-001–REQ-008 obligations scoped to TASK-001 have
+credible evidence (37 passing Variant tests including 21 new scoped inline
+tests, Clippy, format, dependency, tenant-isolation, file-lines and diff
+hygiene checks; 16-row fixture retains 51,278 bytes flat shared vs 295,756
+bytes for the 64 KiB ordinary control). Ready for PR publication and
+maintainer merge.

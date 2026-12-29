@@ -35,6 +35,7 @@ pub mod operators;
 pub mod permits;
 #[cfg(test)]
 mod pg_gateway_tests;
+mod prior;
 mod published;
 pub mod results;
 pub mod runner;

@@ -434,7 +434,7 @@ impl HistoryQueue for SubmissionQueue {
             Admission::Submitted(submission) => {
                 submission.input = Some(SubmittedInput::Acknowledged(input));
             }
-            Admission::Scheduled(admission) => admission.input = Some(input),
+            Admission::Scheduled(admission) => admission.job.input = Some(input),
             Admission::PullRequest(admission) => admission.input = Some(input),
             Admission::Grouped(admission) => admission.input = Some(input),
         }

@@ -395,18 +395,15 @@ impl Harness {
         }
     }
 
-    /// The status of the newest version published so far of `execution`.
-    ///
-    /// # Panics
-    /// Panics when it published none.
-    async fn published(&self, execution: ExecutionId) -> String {
+    /// The status of the newest version published so far of `execution`, if
+    /// any is.
+    async fn published(&self, execution: ExecutionId) -> Option<String> {
         self.versions()
             .await
             .into_iter()
             .filter(|version| version.execution_id == execution.as_uuid())
             .max_by_key(|version| version.lifecycle_version)
-            .expect("a version is published")
-            .status
+            .map(|version| version.status)
     }
 
     /// Wait until the newest version published of `execution` is `status`.
@@ -420,12 +417,12 @@ impl Harness {
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
             let published = self.published(execution).await;
-            if published == status {
+            if published.as_deref() == Some(status) {
                 return;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{execution} is published {published}, not {status}"
+                "{execution} is published {published:?}, not {status}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3782,6 +3779,7 @@ async fn claim_committed_after_cancellation_is_released_unexecuted() {
     script.push(EngineOutcome::Completed(unscored_report()));
     let runtime = harness.spawn(&Harness::limits(), &script);
     harness.wait_advisory_waiter(CLAIM_COMMIT_LOCK).await;
+    harness.wait_published(run, "pending").await;
     runtime.stop.cancel();
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(CLAIM_COMMIT_LOCK)
@@ -3805,8 +3803,8 @@ async fn claim_committed_after_cancellation_is_released_unexecuted() {
     assert_eq!(script.entered(), 0, "the released claim never executed");
     assert!(harness.results(0).await.is_empty(), "nothing published");
     assert_eq!(
-        harness.published(run).await,
-        "pending",
+        harness.published(run).await.as_deref(),
+        Some("pending"),
         "the released claim is never published as running"
     );
 
@@ -6874,6 +6872,7 @@ async fn trace_unavailability_preserves_execution_mode() {
             judged.push((case, result));
         }
     }
+    harness.results(judged.len()).await;
     runtime.stop().await;
     let mut verdicts = Vec::new();
     for (case, result) in judged {

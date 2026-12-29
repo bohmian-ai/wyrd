@@ -19,7 +19,10 @@
 //! with their frozen identities through
 //! [`VerifierExecutionQueue::accept_scheduled`] and
 //! [`VerifierExecutionQueue::accept_grouped`], which move the expected
-//! cursor or consume the selected pending activity in the same transaction;
+//! cursor or consume the selected pending activity in the same transaction.
+//! A scheduled occurrence that was already decided and whose execution has
+//! left the queue is handed back to its producer, which looks it up in what was
+//! published, and is never admitted again;
 //! pull-request executions, reserved before their inputs were staged, are
 //! made due with their acknowledged input selected through
 //! [`VerifierExecutionQueue::activate_pull_requests`].
@@ -185,7 +188,8 @@ pub type SubmissionOutbox = Outbox<SubmissionSink>;
 pub struct Queued {
     /// The execution to admit.
     pub admission: Admission,
-    /// The producer's claim on the candidate's due occurrence or group;
+    /// The producer's claim on the candidate's due occurrence or group, which
+    /// also hands a replayed occurrence back to it;
     /// `None` for a submission.
     pub claim: Option<Arc<InFlight>>,
     /// Where a caller's submission, or the pull-request delivery awaiting
@@ -380,11 +384,13 @@ impl OutboxSink for SubmissionSink {
     /// it.
     ///
     /// Submissions are accepted after their targets resolve; scheduled and
-    /// group candidates are admitted in binding order, the one lock order
-    /// every writer uses, with their frozen identities, moving the expected
-    /// cursor or consuming the selected pending activity; reserved
+    /// then group candidates are admitted, each in binding order, with their
+    /// frozen identities, moving the expected cursor or consuming the
+    /// selected pending activity; reserved
     /// pull-request executions are activated, and each awaiting delivery is
-    /// answered accepted after the commit, a replay included. A refused or
+    /// answered accepted after the commit, a replay included. A replayed
+    /// scheduled candidate is handed back through its producer's claim, with
+    /// its live execution if the queue has one, without waiting. A refused or
     /// conflicting item is logged; a refused or conflicting submission
     /// settled `errored` in the same transaction, so its status says why.
     /// When any execution was newly admitted, [`SubmissionSink::accepted`] is
@@ -409,7 +415,8 @@ impl OutboxSink for SubmissionSink {
     ) -> Result<(), SqlError> {
         let mut submissions = Vec::new();
         let mut replies = Vec::new();
-        let mut candidates = Vec::new();
+        let mut scheduled = Vec::new();
+        let mut grouped = Vec::new();
         let mut pull_requests = Vec::new();
         let mut pull_request_replies = Vec::new();
         for item in items {
@@ -418,12 +425,10 @@ impl OutboxSink for SubmissionSink {
                     submissions.push(submission.clone());
                     replies.push(item.queued().reply.as_ref());
                 }
-                candidate @ Admission::Scheduled(admission) => {
-                    candidates.push((admission.binding_id, candidate));
+                Admission::Scheduled(admission) => {
+                    scheduled.push((admission, item.queued().claim.as_ref()));
                 }
-                candidate @ Admission::Grouped(admission) => {
-                    candidates.push((admission.binding_id, candidate));
-                }
+                Admission::Grouped(admission) => grouped.push(admission),
                 Admission::PullRequest(admission) => {
                     pull_requests
                         .extend(admission.input.map(|input| (admission.execution_id, input)));
@@ -431,7 +436,8 @@ impl OutboxSink for SubmissionSink {
                 }
             }
         }
-        candidates.sort_by_key(|(binding_id, _)| *binding_id);
+        scheduled.sort_by_key(|(admission, _)| admission.binding_id);
+        grouped.sort_by_key(|admission| admission.binding_id);
         let mut conn = self.postgres.tenant_conn(tenant).await?;
         let mut refusals = HashMap::new();
         for submission in &submissions {
@@ -462,18 +468,16 @@ impl OutboxSink for SubmissionSink {
             .await
             .map_err(SqlError::Query)?
             .outcome;
-        let mut admitted = Vec::with_capacity(candidates.len());
-        for (_, candidate) in &candidates {
-            let outcome = match candidate {
-                Admission::Scheduled(admission) => {
-                    self.queue.accept_scheduled(&mut conn, admission).await
-                }
-                Admission::Grouped(admission) => {
-                    self.queue.accept_grouped(&mut conn, admission).await
-                }
-                Admission::Submitted(_) | Admission::PullRequest(_) => continue,
-            };
-            admitted.push(outcome.map_err(SqlError::Query)?.outcome);
+        let occurrences: Vec<_> = scheduled.iter().map(|(admission, _)| *admission).collect();
+        let mut admitted = self
+            .queue
+            .accept_scheduled(&mut conn, &occurrences)
+            .await
+            .map_err(SqlError::Query)?
+            .outcome;
+        for admission in &grouped {
+            let accepted = self.queue.accept_grouped(&mut conn, admission).await;
+            admitted.push(accepted.map_err(SqlError::Query)?.outcome);
         }
         let activated = self
             .queue
@@ -484,7 +488,7 @@ impl OutboxSink for SubmissionSink {
         #[cfg(any(test, feature = "test-support"))]
         self.wait_answers().await;
         #[cfg(any(test, feature = "test-support"))]
-        if !candidates.is_empty() && self.lose_reply.swap(false, Ordering::SeqCst) {
+        if !admitted.is_empty() && self.lose_reply.swap(false, Ordering::SeqCst) {
             let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
             return Err(SqlError::Query(lost.into()));
         }
@@ -521,14 +525,28 @@ impl OutboxSink for SubmissionSink {
         for reply in pull_request_replies.into_iter().flatten() {
             reply.send(SubmissionOutcome::Accepted);
         }
-        for ((_, candidate), outcome) in candidates.iter().zip(admitted) {
+        let candidates = scheduled
+            .iter()
+            .map(|(admission, _)| admission.job.execution_id)
+            .chain(grouped.iter().map(|admission| admission.execution_id));
+        for (execution_id, outcome) in candidates.zip(&admitted) {
             if let EnqueueOutcome::Refused(refusal) = outcome {
                 tracing::info!(
                     %tenant,
-                    execution_id = %candidate.execution_id(),
+                    %execution_id,
                     code = %refusal.error().code,
                     "scheduled or group candidate refused at admission"
                 );
+            }
+        }
+        for ((admission, claim), outcome) in scheduled.iter().zip(&admitted) {
+            let live = match outcome {
+                EnqueueOutcome::AlreadyEnqueued(live) => Some(*live),
+                EnqueueOutcome::Unresolved => None,
+                EnqueueOutcome::Enqueued(_) | EnqueueOutcome::Refused(_) => continue,
+            };
+            if let Some(claim) = claim {
+                claim.replayed(tenant, admission, live);
             }
         }
         Ok(())

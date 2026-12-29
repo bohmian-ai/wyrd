@@ -34,20 +34,28 @@
 //! retryable failure rolls back and ends that tenant's group pass, leaving
 //! the item pending.
 //!
-//! A bounded in-flight set keeps this process from preparing a source again
+//! A candidate whose occurrence was already decided comes back from the queue
+//! writer through its claim. A third loop reports it, reading what was
+//! published only when the queue no longer holds the original execution, so
+//! that read delays neither the writer nor either other loop. A scheduled
+//! candidate takes one of [`SCHEDULED_CANDIDATES`] places before anything is
+//! read or staged for it and keeps it until then, so replays awaiting their
+//! report are bounded by leaving later occurrences due, never by dropping one.
+//!
+//! An in-flight set keeps this process from preparing a source again
 //! while its staged candidate is outstanding: each claim is held by the
 //! candidate's Scribe write and queued admission and released when the
-//! admission is written or its input record is lost. Another process may
-//! still prepare the same source; the queue's occurrence and snapshot
-//! dedupe and the expected cursor admit at most one run, and the loser's
-//! input record stays an unreferenced row. A crash before admission loses
-//! nothing durable: the source stays due and is prepared again.
+//! admission is written, its replay is reported, or its input record is lost.
+//! Another process may still prepare the same source; moving the expected
+//! cursor, and the queue's snapshot dedupe, admit at most one run, and the
+//! loser's input record stays an unreferenced row. A crash before admission
+//! loses nothing durable: the source stays due and is prepared again.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use vala_verify_history::{GroupSelector, HistoryKey, ScheduleSelector};
 use wyrd_runtime::principal::PrincipalId;
@@ -55,12 +63,13 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, GroupId};
 use wyrd_spec::tenant_policy::BudgetedResource;
-use wyrd_spec::verification::VerificationError;
 use wyrd_spec::verification::state::ExecutionIdentity;
+use wyrd_spec::verification::{DriftWindow, VerificationError};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, DueBinding, DueGroup, DueSettlement, GroupedAdmission, Prepared, QueueCounts,
-    ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission, VerifierExecutionQueue,
+    Admission, DueBinding, DueGroup, DueSettlement, ExecutionAuthority, GroupedAdmission, Prepared,
+    QueueCounts, ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission,
+    VerifierExecutionQueue,
 };
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
@@ -70,6 +79,7 @@ use super::control::service::admission_instant;
 use super::drift::DriftEngine;
 use super::groups::{GroupInput, GroupPollError, GroupPoller};
 use super::history::FrameOwner;
+use super::prior::PriorOccurrences;
 use super::runtime::SubmissionCapacity;
 use super::submissions::Queued;
 use wyrd_server_auth::tenant_policy::TenantPolicies;
@@ -85,6 +95,14 @@ const TENANTS_PER_PASS: i64 = 64;
 /// Occurrences or pending groups one tenant may hand off per pass before the
 /// next tenant runs.
 const TICKS_PER_TENANT: usize = 32;
+
+/// Most scheduled candidates outstanding at once, from before one is prepared
+/// until it is admitted, lost, or its replay is reported.
+const SCHEDULED_CANDIDATES: usize = 1_024;
+
+/// Most replayed candidates one pass reports, which keeps the statement naming
+/// their occurrences well within Oracle's SQL size limit.
+const REPLAYS_PER_PASS: usize = 64;
 
 /// One handoff of an expired pending group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,22 +127,37 @@ enum Source {
 }
 
 /// The sources this process has staged candidates for that are not yet
-/// admitted or lost. Each entry is held by a candidate holding a reserved
-/// queue slot, so the set is bounded by the queue outbox's capacity.
+/// admitted, reported or lost. Each entry's candidate reserved its place first:
+/// a queue slot and, for a schedule, one of [`SCHEDULED_CANDIDATES`].
+///
+/// The queue writer hands a replayed candidate back through the claim it
+/// holds; the next replay pass takes and reports them, so nobody waits.
 #[derive(Debug, Default)]
-struct InFlightSet(Mutex<HashSet<Source>>);
+struct InFlightSet {
+    /// The claimed sources.
+    sources: Mutex<HashSet<Source>>,
+    /// Replayed candidates no pass has reported yet, each still holding its
+    /// claim.
+    replayed: Mutex<Vec<Replay>>,
+}
 
 impl InFlightSet {
-    /// Claim `source`, or `None` when a candidate of it is outstanding.
-    fn claim(self: &Arc<Self>, source: Source) -> Option<Arc<InFlight>> {
-        self.0
+    /// Claim `source`, holding `place` with it, or `None` when a candidate of
+    /// it is outstanding.
+    fn claim(
+        self: &Arc<Self>,
+        source: Source,
+        place: Option<OwnedSemaphorePermit>,
+    ) -> Option<Arc<InFlight>> {
+        self.sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(source.clone())
             .then(|| {
                 Arc::new(InFlight {
                     source,
-                    set: Arc::clone(self),
+                    set: Arc::downgrade(self),
+                    _place: place,
                 })
             })
     }
@@ -132,25 +165,143 @@ impl InFlightSet {
     /// The claimed sources of `tenant` matching `pick`, which the next claim
     /// passes over.
     fn claimed<T>(&self, pick: impl Fn(&Source) -> Option<T>) -> Vec<T> {
-        self.0
+        self.sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(pick)
             .collect()
     }
+
+    /// Take the oldest candidate handed back and the others that share its
+    /// report, at most [`REPLAYS_PER_PASS`]; empty when none waits.
+    fn take_replayed(&self) -> Vec<Replay> {
+        let mut waiting = self.replayed.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        let oldest = waiting.remove(0);
+        let mut room = REPLAYS_PER_PASS - 1;
+        let (mut taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *waiting)
+            .into_iter()
+            .partition(|other| {
+                let shares = room > 0 && oldest.shares_report(other);
+                room -= usize::from(shares);
+                shares
+            });
+        *waiting = rest;
+        taken.push(oldest);
+        taken
+    }
+}
+
+/// One candidate whose occurrence was decided earlier, awaiting its report,
+/// with only what recovering its original execution takes.
+///
+/// Dropping it is its report: it is counted then, as resolved or not, whether
+/// a pass finished with it or its scheduler stopped first. Its claim is
+/// released after that.
+#[derive(Debug)]
+struct Replay {
+    /// The binding's tenant.
+    tenant: DataTenantId,
+    /// The occurrence's binding, due time and candidate execution.
+    occurrence: ScheduleTick,
+    /// The candidate execution.
+    candidate: ExecutionId,
+    /// The occurrence's window.
+    window: DriftWindow,
+    /// The authority it was prepared under, which its original is read for.
+    authority: ExecutionAuthority,
+    /// The occurrence's original execution, once known.
+    original: Option<ExecutionId>,
+    /// The claim kept until it is reported.
+    _claim: Arc<InFlight>,
+}
+
+impl Replay {
+    /// Whether one pass reports `other` too: both originals are known, or both
+    /// are looked up for the same accountable owner, delegation included, so
+    /// one statement may ask for them.
+    fn shares_report(&self, other: &Self) -> bool {
+        let (mine, theirs) = (&self.authority, &other.authority);
+        self.original.is_some() == other.original.is_some()
+            && self.tenant == other.tenant
+            && mine.attribution() == theirs.attribution()
+            && mine.authority().delegation_chain == theirs.authority().delegation_chain
+    }
+
+    /// The tick reporting it as it stands.
+    fn tick(&self) -> ScheduleTick {
+        ScheduleTick {
+            outcome: ScheduleOutcome::Replayed {
+                candidate: self.candidate,
+                original: self.original,
+            },
+            ..self.occurrence
+        }
+    }
+}
+
+impl Drop for Replay {
+    /// Counts its tick, logging one still without its original.
+    fn drop(&mut self) {
+        if self.original.is_none() {
+            tracing::warn!(
+                tenant = %self.tenant,
+                binding_id = %self.occurrence.binding_id,
+                execution_id = %self.candidate,
+                "scheduled occurrence was already decided and its execution is not visible"
+            );
+        }
+        count_tick(&self.tick());
+    }
 }
 
 /// One process-local claim on a due source, shared by its candidate's
 /// Scribe write and queued admission and released when the last drops: once
 /// the admission is written, its input record is lost, or the candidate is
-/// abandoned before staging.
+/// abandoned before staging. A replayed candidate keeps it until reported.
 #[derive(Debug)]
 pub struct InFlight {
     /// The claimed source.
     source: Source,
-    /// The set the claim is released from.
-    set: Arc<InFlightSet>,
+    /// The set the claim is released from. Weak because that set holds the
+    /// claims of its unreported replays.
+    set: Weak<InFlightSet>,
+    /// A scheduled candidate's place among [`SCHEDULED_CANDIDATES`]; `None`
+    /// for a group.
+    _place: Option<OwnedSemaphorePermit>,
+}
+
+impl InFlight {
+    /// Hand `admission` of `tenant` back to its producer with this claim: its
+    /// occurrence was decided earlier, by `live` if the queue still holds that
+    /// execution. Never waits. Once its scheduler is gone it is reported as it
+    /// stands.
+    pub(crate) fn replayed(
+        self: &Arc<Self>,
+        tenant: DataTenantId,
+        admission: &ScheduledAdmission,
+        live: Option<ExecutionId>,
+    ) {
+        let candidate = admission.job.execution_id;
+        let replay = Replay {
+            tenant,
+            occurrence: admission.tick(ScheduleOutcome::Enqueued(candidate)),
+            candidate,
+            window: admission.window,
+            authority: admission.job.authority().clone(),
+            original: live,
+            _claim: Arc::clone(self),
+        };
+        if let Some(set) = self.set.upgrade() {
+            set.replayed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(replay);
+        }
+    }
 }
 
 impl Drop for InFlight {
@@ -158,11 +309,12 @@ impl Drop for InFlight {
     /// the shared in-flight set so a later poll may claim it again. A poisoned
     /// set is recovered, since removing one entry cannot leave it torn.
     fn drop(&mut self) {
-        self.set
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.source);
+        if let Some(set) = self.set.upgrade() {
+            set.sources
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.source);
+        }
     }
 }
 
@@ -241,7 +393,7 @@ impl SelectedHistory {
             tenant,
             &due.card_uid,
             target,
-            (None, admission.owner_card_uid()),
+            (None, admission.job.owner_card_uid()),
             vala_verify_history::Source::Schedule(selector),
             Admission::Scheduled(admission),
             claim,
@@ -302,6 +454,8 @@ pub struct VerificationScheduler {
     authority: BackgroundAuthority,
     /// Freezes each scheduled run's observation population.
     drift: DriftEngine,
+    /// What was published of occurrences whose execution left the queue.
+    prior: PriorOccurrences,
     /// The process tenant policy cache each tenant's new scheduled work is
     /// admitted against.
     policies: Arc<TenantPolicies>,
@@ -311,6 +465,9 @@ pub struct VerificationScheduler {
     groups: Option<Groups>,
     /// Sources whose staged candidates are outstanding.
     in_flight: Arc<InFlightSet>,
+    /// The places of outstanding scheduled candidates, taken before one is
+    /// prepared.
+    candidates: Arc<Semaphore>,
     /// Test-only crash switch.
     #[cfg(any(test, feature = "test-support"))]
     crash: Option<CapabilityCrash>,
@@ -342,11 +499,13 @@ impl VerificationScheduler {
             operator,
             queue,
             authority,
+            prior: PriorOccurrences::new(drift.state().clone()),
             drift,
             policies,
             poll_interval,
             groups: None,
             in_flight: Arc::default(),
+            candidates: Arc::new(Semaphore::new(SCHEDULED_CANDIDATES)),
             #[cfg(any(test, feature = "test-support"))]
             crash: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -383,11 +542,59 @@ impl VerificationScheduler {
         self
     }
 
-    /// Run the cron loop and, where groups are hosted, the separate group
-    /// loop until `stop` is cancelled.
+    /// Hold at most `places` outstanding scheduled candidates, so a test can
+    /// fill them.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_candidate_places(mut self, places: usize) -> Self {
+        self.candidates = Arc::new(Semaphore::new(places));
+        self
+    }
+
+    /// Claim `admission` of `tenant` and hand it back as the queue writer does
+    /// when it finds the occurrence decided and its execution gone.
+    ///
+    /// # Panics
+    /// Panics when no place is free or its binding is already claimed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hand_back_unresolved(&self, tenant: DataTenantId, admission: &ScheduledAdmission) {
+        let place = Arc::clone(&self.candidates).try_acquire_owned();
+        self.in_flight
+            .claim(
+                Source::Binding(tenant, admission.binding_id),
+                Some(place.expect("a place is free")),
+            )
+            .expect("the binding is unclaimed")
+            .replayed(tenant, admission, None);
+    }
+
+    /// The plan of the statement a replay pass asks for `admissions` with, all
+    /// of one owner of `tenant`, run to its end.
+    ///
+    /// # Errors
+    /// Returns why the read failed.
+    ///
+    /// # Panics
+    /// Panics when `admissions` is empty or the tenant has no lifecycle table.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn plan_replays(
+        &self,
+        tenant: DataTenantId,
+        admissions: &[ScheduledAdmission],
+    ) -> Result<String, String> {
+        let occurrences: Vec<_> = admissions
+            .iter()
+            .map(|one| (one.binding_id, one.window))
+            .collect();
+        let authority = admissions[0].job.authority();
+        self.prior.plan(tenant, authority, &occurrences).await
+    }
+
+    /// Run the cron loop, the replay loop and, where groups are hosted, the
+    /// group loop until `stop` is cancelled.
     ///
     /// Each loop finishes its pass before sleeping the poll interval, so slow
-    /// group snapshot reads never delay cron occurrences. A failed pass is
+    /// group snapshot or published reads never delay cron occurrences. A failed pass is
     /// logged and retried on the next interval; the loops only return on
     /// `stop`.
     ///
@@ -403,7 +610,11 @@ impl VerificationScheduler {
     /// Cancellation before an occurrence's commit is selected rolls it back;
     /// a selected commit is awaited to its result before the loop returns.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) {
-        tokio::join!(self.cron_loop(&stop), self.group_loop(&stop));
+        tokio::join!(
+            self.cron_loop(&stop),
+            self.group_loop(&stop),
+            self.replay_loop(&stop)
+        );
     }
 
     /// Run cron passes every poll interval until `stop` is cancelled.
@@ -454,6 +665,75 @@ impl VerificationScheduler {
                 () = tokio::time::sleep(self.poll_interval) => {}
             }
         }
+    }
+
+    /// Run replay passes until `stop` is cancelled, waiting the poll interval
+    /// whenever one finds nothing to report. Those still waiting then are
+    /// reported as they stand, without a lookup.
+    ///
+    /// # Cancellation
+    /// As [`Self::replay_pass`].
+    async fn replay_loop(&self, stop: &CancellationToken) {
+        loop {
+            if !self.replay_pass(stop).await.is_empty() {
+                continue;
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(self.poll_interval) => {}
+            }
+        }
+    }
+
+    /// Report the oldest candidate the queue writer handed back to this
+    /// scheduler, naming the execution its occurrence first had, together with
+    /// others of the same owner.
+    ///
+    /// The queue already named the live ones. The rest are looked up in what
+    /// was published, in one statement under the one authority they were
+    /// prepared with, so a pass never reads for two owners; another owner's
+    /// wait for the next pass. Nothing is changed: one that nothing published
+    /// names, because it lags, failed to read, or disagrees, is reported
+    /// unresolved, since absence never proves it was not admitted. A pass with
+    /// nothing to look up reads nothing.
+    ///
+    /// Each candidate's claim and place are released once it is reported.
+    ///
+    /// # Cancellation
+    /// Once `stop` is cancelled the lookup is abandoned and its candidates are
+    /// reported as they stand.
+    #[tracing::instrument(name = "verification.schedule.pass", skip_all, fields(pass = "replay"))]
+    pub async fn replay_pass(&self, stop: &CancellationToken) -> Vec<ScheduleTick> {
+        let mut replays = self.in_flight.take_replayed();
+        if let Some(Replay {
+            tenant,
+            authority,
+            original: None,
+            ..
+        }) = replays.first()
+        {
+            let tenant = *tenant;
+            let occurrences: Vec<_> = replays
+                .iter()
+                .map(|one| (one.occurrence.binding_id, one.window))
+                .collect();
+            let published = tokio::select! {
+                biased;
+                () = stop.cancelled() => Ok(BTreeMap::new()),
+                published = self.prior.published(tenant, authority, &occurrences) => published,
+            };
+            match published {
+                Ok(published) => {
+                    for (position, execution) in published {
+                        replays[position].original = Some(execution);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%tenant, %error, "published schedule occurrences could not be read");
+                }
+            }
+        }
+        replays.iter().map(Replay::tick).collect()
     }
 
     /// Schedule every due occurrence PostgreSQL considers due until `stop` is
@@ -544,8 +824,11 @@ impl VerificationScheduler {
     /// Decide up to [`TICKS_PER_TENANT`] due occurrences of `tenant`, one
     /// transaction each, appending every tick to `ticks`.
     ///
-    /// Each occurrence first reserves one Scribe outbox slot and one queue
-    /// slot; none ends the tenant's pass before any claim. Bindings with an
+    /// Each occurrence first takes one of [`SCHEDULED_CANDIDATES`] places and
+    /// reserves one Scribe outbox slot and one queue slot; none ends the
+    /// tenant's pass before any claim, leaving its occurrences due. A staged
+    /// candidate keeps its place until it is admitted, lost, or its replay is
+    /// reported. Bindings with an
     /// outstanding candidate are passed over. A settled tick commits. A run
     /// is claimed in flight, rolled back, its population selected, and its
     /// input record staged with its admission, reported as
@@ -577,6 +860,10 @@ impl VerificationScheduler {
         };
         let verification = self.drift.verification();
         for _ in 0..TICKS_PER_TENANT {
+            let Ok(place) = Arc::clone(&self.candidates).try_acquire_owned() else {
+                tracing::warn!(%tenant, "every scheduled candidate place is taken; occurrences stay due");
+                return Ok(());
+            };
             let Ok(capacity) = verification.reserve_submission() else {
                 tracing::warn!(%tenant, "the Scribe or queue outbox share is full; occurrences stay due");
                 return Ok(());
@@ -632,12 +919,12 @@ impl VerificationScheduler {
                 };
                 let Some(claim) = self
                     .in_flight
-                    .claim(Source::Binding(tenant, admission.binding_id))
+                    .claim(Source::Binding(tenant, admission.binding_id), Some(place))
                 else {
                     return Ok(None);
                 };
                 drop(conn);
-                let tick = admission.tick(ScheduleOutcome::Enqueued(admission.execution_id));
+                let tick = admission.tick(ScheduleOutcome::Enqueued(admission.job.execution_id));
                 match self.selector(tenant, &prepared, &admission).await {
                     Ok(selector) => Ok(Some(Step::Candidate(
                         tick,
@@ -670,11 +957,7 @@ impl VerificationScheduler {
                     }
                 }
             };
-            metrics::counter!(
-                wyrd_server_foundation::metrics::VERIFICATION_SCHEDULE_TICKS_TOTAL,
-                "outcome" => tick_label(tick.outcome)
-            )
-            .increment(1);
+            count_tick(&tick);
             ticks.push(tick);
             if stop.is_cancelled() {
                 return Ok(());
@@ -757,7 +1040,7 @@ impl VerificationScheduler {
         let window = admission.window;
         let record_ids = self
             .drift
-            .select(tenant, admission.authority(), &due.card_uid, &window)
+            .select(tenant, admission.job.authority(), &due.card_uid, &window)
             .await?;
         Ok(ScheduleSelector { window, record_ids })
     }
@@ -833,11 +1116,8 @@ impl VerificationScheduler {
                         Ok(Some(Step::Settled(conn, handoff)))
                     }
                     Some(Err((admission, input))) => {
-                        let Some(claim) = self.in_flight.claim(Source::Group(
-                            tenant,
-                            due.binding_id,
-                            due.group_id.clone(),
-                        )) else {
+                        let source = Source::Group(tenant, due.binding_id, due.group_id.clone());
+                        let Some(claim) = self.in_flight.claim(source, None) else {
                             conn.rollback().await?;
                             return Ok(None);
                         };
@@ -1109,11 +1389,23 @@ const fn group_label(handoff: GroupHandoff) -> &'static str {
     }
 }
 
+/// Count one reported tick by its outcome.
+fn count_tick(tick: &ScheduleTick) {
+    metrics::counter!(
+        wyrd_server_foundation::metrics::VERIFICATION_SCHEDULE_TICKS_TOTAL,
+        "outcome" => tick_label(tick.outcome)
+    )
+    .increment(1);
+}
+
 /// Stable telemetry label of one schedule outcome.
 const fn tick_label(outcome: ScheduleOutcome) -> &'static str {
     match outcome {
         ScheduleOutcome::Enqueued(_) => "enqueued",
-        ScheduleOutcome::AlreadyEnqueued(_) => "already_enqueued",
+        ScheduleOutcome::Replayed {
+            original: Some(_), ..
+        } => "replayed",
+        ScheduleOutcome::Replayed { original: None, .. } => "unresolved",
         ScheduleOutcome::Skipped(ScheduleSkip::Missed) => "missed",
         ScheduleOutcome::Skipped(ScheduleSkip::Inactive) => "inactive",
         ScheduleOutcome::Skipped(ScheduleSkip::AuthorityUnavailable) => "authority_unavailable",

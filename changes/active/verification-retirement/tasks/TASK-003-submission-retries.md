@@ -3,7 +3,7 @@ id: TASK-003
 kind: implementation
 status: proposed
 spec: SPEC-verification-retirement
-spec_revision: 1
+spec_revision: 2
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-006, REQ-009, REQ-012]
 depends_on: [TASK-002]
 ---

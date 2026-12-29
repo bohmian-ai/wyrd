@@ -50,10 +50,13 @@ use crate::{OperatorPool, TenantConn};
 
 mod approvals;
 pub(crate) mod completion;
+pub(crate) mod jobs;
 mod progress;
 mod publication;
 mod pull_requests;
+mod scheduled;
 
+pub use jobs::Job;
 pub use progress::{
     AcknowledgedInput, ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer,
     SubmittedInput,
@@ -64,6 +67,7 @@ pub use pull_requests::{
     PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
     PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
+pub use scheduled::ScheduledAdmission;
 
 /// Resolve a binding target's frozen identities and readiness.
 const RESOLVE_BINDING_SQL: &str = r"
@@ -77,44 +81,6 @@ const RESOLVE_BINDING_SQL: &str = r"
       FROM wyrd.verification_bindings b
       LEFT JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
      WHERE b.binding_id = $1
-";
-
-/// Insert one acknowledged scheduled execution under its prepared ID, due at
-/// PostgreSQL's statement time; a duplicate occurrence conflicts on its
-/// partial unique index and a binding deleted since preparation joins no row,
-/// so either inserts nothing.
-///
-/// `$12`..`$14` are the binding owner as subject, the SYSTEM actor, and the
-/// owner's accepted authority, frozen from the [`ExecutionAuthority`]. The
-/// execution becomes claimable on the same clock the claim predicate reads,
-/// so no scheduling process can write work into the queue's future or past.
-///
-/// The row selects its acknowledged input, `$16`, as revision zero and keeps
-/// its admission instant, `$17`.
-const INSERT_SCHEDULED_SQL: &str = r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
-        window_start, window_end, sub_principal_id, act_principal_id, authority,
-        max_attempts, next_attempt_at, created_at, updated_at,
-        accepted_revision, accepted_digest, admission_at
-    )
-    SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'schedule', $5, $6, $7, $8, $9,
-           $10, $11, $12, $13, $14, $15,
-           statement_timestamp(), statement_timestamp(), statement_timestamp(),
-           0, $16, $17
-     WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
-    ON CONFLICT DO NOTHING
-    RETURNING execution_id
-";
-
-/// Find the execution that already holds a binding's scheduled occurrence.
-const EXISTING_OCCURRENCE_SQL: &str = r"
-    SELECT execution_id
-      FROM wyrd.verification_queue
-     WHERE binding_id = $1
-       AND origin = 'schedule'
-       AND window_end = $2
 ";
 
 /// Insert a batch of submitted executions, column by column: each row is
@@ -375,15 +341,6 @@ const ADVANCE_CURSOR_SQL: &str = r"
      WHERE binding_id = $1
 ";
 
-/// Move a binding's cursor to `$2` only while it still holds `$3`, the cursor
-/// an admitted occurrence was prepared from, so a replayed admission or an
-/// edited schedule is never moved again.
-const ADVANCE_EXPECTED_CURSOR_SQL: &str = r"
-    UPDATE wyrd.verification_bindings
-       SET next_run_at = $2
-     WHERE binding_id = $1 AND next_run_at = $3
-";
-
 /// Claim up to `$2` of the oldest due, retry-due, or lease-expired executions,
 /// each under its own fresh lease, in one statement.
 ///
@@ -603,11 +560,15 @@ const DISPATCHES_SQL: &str = r"
 /// Read a binding's frozen targets, readiness, and latest admitted execution,
 /// with the permission scope of its owner Card and of that execution's Card.
 ///
-/// Latest means last admitted by the database clock, which several servers
-/// share; execution identities carry each server's own clock and only break a
-/// tie. `verifier_executions_by_binding` yields it without a sort. A retry
-/// keeps its row, so it never becomes a newer admission.
-const BINDING_TARGETS_SQL: &str = r"
+/// `$latest` joins that execution as `last`, its `execution_id` and
+/// `card_uid`. Latest means last admitted by the database clock, which
+/// several servers share; execution identities carry each server's own clock
+/// and only break a tie. A retry keeps its row, so it never becomes a newer
+/// admission.
+macro_rules! binding_targets_sql {
+    ($latest:literal) => {
+        concat!(
+            r"
     SELECT b.card_uid, b.verifier_card_uid,
            wyrd.verifier_readiness(b.verifier_card_uid) AS readiness,
            last.execution_id AS last_execution_id,
@@ -619,16 +580,37 @@ const BINDING_TARGETS_SQL: &str = r"
            END AS last_execution_scope,
            b.group_end, b.schedule_cron, b.schedule_tz
       FROM wyrd.verification_bindings b
-      JOIN wyrd.cards o ON o.card_uid = b.owner_card_uid
+      JOIN wyrd.cards o ON o.card_uid = b.owner_card_uid",
+            $latest,
+            r"
+      LEFT JOIN wyrd.cards s ON s.card_uid = last.card_uid
+     WHERE b.binding_id = $1
+"
+        )
+    };
+}
+
+/// The binding read on the registered schema, whose latest execution is the
+/// binding's newest queue row; `verifier_executions_by_binding` yields it
+/// without a sort.
+pub(crate) const BINDING_TARGETS_INSTALLED_SQL: &str = binding_targets_sql!(
+    r"
       LEFT JOIN LATERAL (
            SELECT e.execution_id, e.card_uid FROM wyrd.verification_queue e
             WHERE e.binding_id = b.binding_id
-            ORDER BY e.created_at DESC, e.execution_id DESC LIMIT 1) last ON TRUE
-      LEFT JOIN wyrd.cards s ON s.card_uid = last.card_uid
-     WHERE b.binding_id = $1
-";
+            ORDER BY e.created_at DESC, e.execution_id DESC LIMIT 1) last ON TRUE"
+);
 
-/// One decoded [`BINDING_TARGETS_SQL`] row.
+/// The binding read on the prospective schema, where the binding names its
+/// latest execution itself and no queue row is read.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const BINDING_TARGETS_SQL: &str = binding_targets_sql!(
+    r"
+      CROSS JOIN LATERAL (
+           SELECT b.last_execution_id, b.last_execution_card_uid) last(execution_id, card_uid)"
+);
+
+/// One decoded [`BINDING_TARGETS_INSTALLED_SQL`] row.
 #[derive(sqlx::FromRow)]
 struct BindingTargetsRow {
     /// Exact Card verified.
@@ -1011,13 +993,17 @@ impl Admitted<EnqueueOutcome> {
     }
 }
 
-/// Result of scheduling one occurrence through [`VerifierExecutionQueue::enqueue_scheduled`].
+/// Result of admitting one scheduled occurrence or group snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnqueueOutcome {
     /// A new pending execution was created.
     Enqueued(ExecutionId),
-    /// The scheduled occurrence already has this execution.
+    /// The occurrence or snapshot already has this execution.
     AlreadyEnqueued(ExecutionId),
+    /// The occurrence was already decided and no live execution holds it:
+    /// nothing was created, and only what was published can name the
+    /// execution it had, if any.
+    Unresolved,
     /// Nothing was created.
     Refused(EnqueueRefusal),
 }
@@ -1032,58 +1018,6 @@ pub enum Prepared<T> {
     Existing(ExecutionId),
     /// The target refused the work.
     Refused(EnqueueRefusal),
-}
-
-/// One prepared scheduled occurrence: its execution ID and everything frozen
-/// at preparation, admitted by [`VerifierExecutionQueue::accept_scheduled`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScheduledAdmission {
-    /// The execution ID the input record and the queue row share.
-    pub execution_id: ExecutionId,
-    /// The scheduled binding.
-    pub binding_id: BindingId,
-    /// The occurrence's fixed window.
-    pub window: DriftWindow,
-    /// The binding's frozen identities, Trigger, and Operators.
-    target: ResolvedTarget,
-    /// The owner's accepted authority with the SYSTEM actor.
-    authority: ExecutionAuthority,
-    /// The expected and next cursor admission moves; `None` moves none.
-    cursor: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    /// The attempt budget frozen at preparation.
-    max_attempts: i32,
-    /// Its acknowledged input, which admission requires; `None` until Scribe
-    /// acknowledges it.
-    pub input: Option<AcknowledgedInput>,
-}
-
-impl ScheduledAdmission {
-    /// The owner's accepted authority with the SYSTEM actor the run serves.
-    #[must_use]
-    pub const fn authority(&self) -> &ExecutionAuthority {
-        &self.authority
-    }
-
-    /// The binding owner's root Card the execution serves.
-    #[must_use]
-    pub fn owner_card_uid(&self) -> Option<CardUid> {
-        self.target
-            .owner_card_uid
-            .and_then(|uid| CardUid::from_uuid(uid).ok())
-    }
-
-    /// The tick reporting `outcome` for this occurrence.
-    #[must_use]
-    pub fn tick(&self, outcome: ScheduleOutcome) -> ScheduleTick {
-        ScheduleTick {
-            binding_id: self.binding_id,
-            due_at: self
-                .cursor
-                .map_or(self.window.end, |(expected, _)| expected),
-            outcome,
-            next_run_at: self.cursor.map(|(_, next_run_at)| next_run_at),
-        }
-    }
 }
 
 /// One prepared group snapshot: its execution ID and everything frozen at
@@ -1162,7 +1096,7 @@ impl Admission {
     pub const fn execution_id(&self) -> ExecutionId {
         match self {
             Self::Submitted(submission) => submission.execution_id,
-            Self::Scheduled(admission) => admission.execution_id,
+            Self::Scheduled(admission) => admission.job.execution_id,
             Self::Grouped(admission) => admission.execution_id,
             Self::PullRequest(admission) => admission.execution_id,
         }
@@ -1174,7 +1108,7 @@ impl Admission {
     pub fn attribution(&self) -> Attribution {
         match self {
             Self::Submitted(submission) => submission.authority.attribution(),
-            Self::Scheduled(admission) => admission.authority.attribution(),
+            Self::Scheduled(admission) => admission.job.authority.attribution(),
             Self::Grouped(admission) => admission.authority.attribution(),
             Self::PullRequest(admission) => admission.attribution,
         }
@@ -1445,8 +1379,15 @@ impl DueBinding {
 pub enum ScheduleOutcome {
     /// An execution was created for the occurrence's window.
     Enqueued(ExecutionId),
-    /// The occurrence already had this execution.
-    AlreadyEnqueued(ExecutionId),
+    /// The occurrence was already decided, so a candidate reported
+    /// [`Self::Enqueued`] earlier was not admitted by this attempt.
+    Replayed {
+        /// The candidate offered again.
+        candidate: ExecutionId,
+        /// The occurrence's original execution, or `None` while neither the
+        /// queue nor what was published names it.
+        original: Option<ExecutionId>,
+    },
     /// No execution was created.
     Skipped(ScheduleSkip),
 }
@@ -1460,7 +1401,8 @@ pub struct ScheduleTick {
     pub due_at: DateTime<Utc>,
     /// What the claim did.
     pub outcome: ScheduleOutcome,
-    /// The cursor after this tick; `None` only for a disarmed invalid schedule.
+    /// The due time after this occurrence, which a replay leaves unmoved;
+    /// `None` only for a disarmed invalid schedule.
     pub next_run_at: Option<DateTime<Utc>>,
 }
 
@@ -2223,179 +2165,6 @@ impl VerifierExecutionQueue {
         Ok(cancelled)
     }
 
-    /// Prepare one occurrence of a scheduled binding for acknowledged
-    /// admission, writing nothing.
-    ///
-    /// Resolves the binding in the caller's tenant and freezes its owner,
-    /// subject, Verifier, Trigger, and Operators with `authority` under a new
-    /// execution ID. It refuses a missing binding, an unavailable or unready
-    /// Verifier, or an unavailable subject, and answers an occurrence that
-    /// already has an execution with that execution. `cursor` is the
-    /// expected and next cursor admission moves, or `None` to leave it.
-    ///
-    /// # Errors
-    /// Returns the database error when a read fails, or a decode error when
-    /// stored identities are malformed.
-    pub async fn prepare_scheduled(
-        &self,
-        conn: &mut TenantConn<'_>,
-        binding_id: BindingId,
-        window: DriftWindow,
-        authority: &ExecutionAuthority,
-        cursor: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    ) -> Result<Prepared<ScheduledAdmission>, SqlxError> {
-        let target = match resolve_binding(conn, binding_id).await? {
-            Ok(target) => target,
-            Err(refusal) => return Ok(Prepared::Refused(refusal)),
-        };
-        if let Some(existing) = Self::existing_occurrence(conn, binding_id, &window).await? {
-            return Ok(Prepared::Existing(existing));
-        }
-        Ok(Prepared::Candidate(ScheduledAdmission {
-            execution_id: ExecutionId::new_v7(),
-            binding_id,
-            window,
-            target,
-            authority: authority.clone(),
-            cursor,
-            max_attempts: self.retry.max_attempts,
-            input: None,
-        }))
-    }
-
-    /// Admit one acknowledged scheduled occurrence on the caller's
-    /// transaction and move its expected cursor.
-    ///
-    /// Inserts a `pending` execution under the prepared ID and frozen
-    /// identities, due at PostgreSQL's statement time, then fenced against
-    /// revocation by [`Self::fence_principals`]. An occurrence that
-    /// already has an execution, including an earlier admission of this
-    /// candidate, returns it as [`EnqueueOutcome::AlreadyEnqueued`]; a binding
-    /// deleted since preparation is [`EnqueueRefusal::BindingNotFound`]. The
-    /// cursor moves only while it still holds the expected value, so a
-    /// replay or an edited schedule is never moved again. The caller commits.
-    ///
-    /// # Errors
-    /// Returns the database error when a statement fails, or a decode error
-    /// when a stored identity is malformed.
-    ///
-    /// # Panics
-    /// Never in practice: a ready Verifier's Card row exists, so its version
-    /// is present.
-    #[tracing::instrument(skip_all, fields(operation = "verification.executions.accept_scheduled", binding_id = %admission.binding_id))]
-    pub async fn accept_scheduled(
-        &self,
-        conn: &mut TenantConn<'_>,
-        admission: &ScheduledAdmission,
-    ) -> Result<Admitted<EnqueueOutcome>, SqlxError> {
-        timed("accept_scheduled", async {
-            let target = &admission.target;
-            let attribution = admission.authority.attribution();
-            let inserted = sqlx::query_scalar::<_, Uuid>(INSERT_SCHEDULED_SQL)
-                .bind(admission.execution_id.as_uuid())
-                .bind(target.verifier_card_uid)
-                .bind(
-                    target
-                        .verifier_version
-                        .as_deref()
-                        .expect("invariant: a ready Verifier has a Card version"),
-                )
-                .bind(target.card_uid)
-                .bind(target.owner_card_uid)
-                .bind(target.binding_id)
-                .bind(target.trigger_uid)
-                .bind(target.trigger_digest.as_deref())
-                .bind(&target.operators)
-                .bind(admission.window.start)
-                .bind(admission.window.end)
-                .bind(attribution.sub_principal_id.as_uuid())
-                .bind(attribution.act_principal_id.as_uuid())
-                .bind(Json(admission.authority.authority()))
-                .bind(admission.max_attempts)
-                .bind(admission.input.map(|input| input.digest.to_vec()))
-                .bind(admission.input.map(|input| input.admission_at))
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
-            let mut cancelled = Vec::new();
-            let outcome = match inserted {
-                Some(execution_id) => {
-                    cancelled = self.fence_principals(conn, [attribution]).await?;
-                    EnqueueOutcome::Enqueued(stored(ExecutionId::new(execution_id))?)
-                }
-                None => {
-                    match Self::existing_occurrence(conn, admission.binding_id, &admission.window)
-                        .await?
-                    {
-                        Some(existing) => EnqueueOutcome::AlreadyEnqueued(existing),
-                        None => {
-                            return Ok(Admitted::refused(EnqueueRefusal::BindingNotFound));
-                        }
-                    }
-                }
-            };
-            Self::advance_expected(conn, admission).await?;
-            Ok(Admitted { outcome, cancelled })
-        })
-        .await
-    }
-
-    /// Settle the occurrence `admission` prepared as skipped for `skip`,
-    /// moving its cursor only while that still holds the value it was
-    /// prepared from. The caller commits.
-    ///
-    /// # Errors
-    /// Returns the database error when the update fails.
-    pub async fn skip_scheduled(
-        &self,
-        conn: &mut TenantConn<'_>,
-        admission: &ScheduledAdmission,
-        skip: ScheduleSkip,
-    ) -> Result<ScheduleTick, SqlxError> {
-        Self::advance_expected(conn, admission).await?;
-        Ok(admission.tick(ScheduleOutcome::Skipped(skip)))
-    }
-
-    /// Move the cursor `admission` was prepared from to its next value, when
-    /// the binding still holds it.
-    ///
-    /// # Errors
-    /// Returns the database error when the update fails.
-    async fn advance_expected(
-        conn: &mut TenantConn<'_>,
-        admission: &ScheduledAdmission,
-    ) -> Result<(), SqlxError> {
-        if let Some((expected, next_run_at)) = admission.cursor {
-            sqlx::query(ADVANCE_EXPECTED_CURSOR_SQL)
-                .bind(admission.binding_id.as_uuid())
-                .bind(next_run_at)
-                .bind(expected)
-                .execute(&mut **conn.transaction())
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// The execution that already holds `binding_id`'s occurrence ending at
-    /// `window.end`, if any.
-    ///
-    /// # Errors
-    /// Returns the database error when the read fails, or a decode error when
-    /// the stored ID is malformed.
-    async fn existing_occurrence(
-        conn: &mut TenantConn<'_>,
-        binding_id: BindingId,
-        window: &DriftWindow,
-    ) -> Result<Option<ExecutionId>, SqlxError> {
-        let existing: Option<Uuid> = sqlx::query_scalar(EXISTING_OCCURRENCE_SQL)
-            .bind(binding_id.as_uuid())
-            .bind(window.end)
-            .fetch_optional(&mut **conn.transaction())
-            .await?;
-        existing
-            .map(|existing| stored(ExecutionId::new(existing)))
-            .transpose()
-    }
-
     /// Lock and decide the earliest due scheduled binding of the caller's
     /// tenant.
     ///
@@ -2498,7 +2267,7 @@ impl VerifierExecutionQueue {
     /// [`ScheduleSkip::AuthorityUnavailable`] or
     /// [`ScheduleSkip::BudgetRejected`], an occurrence that would run is
     /// skipped with it rather than run under any other identity, and
-    /// inactive, unready, missed, and already-executed
+    /// inactive, unready, and missed
     /// occurrences are skipped without backfill. Each such tick moves the
     /// cursor to the first boundary strictly after the schedule clock in the
     /// same transaction, and an unparseable schedule is disarmed. The caller
@@ -2535,15 +2304,15 @@ impl VerifierExecutionQueue {
                                 due.binding_id,
                                 window,
                                 &authority,
-                                Some((due.due_at, next_run_at)),
+                                due.due_at,
+                                next_run_at,
                             )
                             .await?
                         {
-                            Prepared::Candidate(admission) => {
+                            Ok(admission) => {
                                 return Ok(DueSettlement::Candidate(Box::new(admission)));
                             }
-                            Prepared::Existing(id) => ScheduleOutcome::AlreadyEnqueued(id),
-                            Prepared::Refused(refusal) => {
+                            Err(refusal) => {
                                 ScheduleOutcome::Skipped(ScheduleSkip::Refused(refusal))
                             }
                         },
@@ -3350,7 +3119,7 @@ impl VerifierExecutionQueue {
             let Some(activity) = binding_activity(conn, binding_id, self.inactivity).await? else {
                 return Ok(None);
             };
-            let targets: BindingTargetsRow = sqlx::query_as(BINDING_TARGETS_SQL)
+            let targets: BindingTargetsRow = sqlx::query_as(conn.verification().binding_targets)
                 .bind(binding_id.as_uuid())
                 .fetch_one(&mut **conn.transaction())
                 .await?;
@@ -4128,7 +3897,11 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{BINDING_TARGETS_SQL, KEYED_EXECUTIONS_SQL, RUNNABLE_TENANTS_SQL};
+    use super::scheduled::LIVE_OCCURRENCES_SQL;
+    use super::{
+        BINDING_TARGETS_INSTALLED_SQL, BINDING_TARGETS_SQL, KEYED_EXECUTIONS_SQL,
+        RUNNABLE_TENANTS_SQL,
+    };
 
     /// Executions seeded before a plan is read; enough that reading the whole
     /// tenant is the plan a row-estimate join picks.
@@ -4271,18 +4044,14 @@ mod pg_tests {
         }
     }
 
-    /// The binding read seeks its binding and its newest execution by index,
-    /// without a sort or a scan of the binding's history, however many
-    /// bindings and executions the tenant holds.
+    /// Seed 5,000 scheduled bindings sharing [`SEEDED`] executions, half of
+    /// them one binding's, and return that busiest binding.
     ///
     /// # Panics
-    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
-    /// the plan sorts or reads either table other than through its index.
-    #[tokio::test]
-    async fn binding_status_seeks_its_binding_and_newest_execution() {
-        let fixture = PgFixture::start().await.expect("fixture starts");
+    /// As [`seed_stale`], or when the busiest binding cannot be read.
+    async fn seed_bindings(fixture: &PgFixture) -> Uuid {
         seed_stale(
-            &fixture,
+            fixture,
             Uuid::now_v7(),
             "WITH bindings AS (
                  INSERT INTO wyrd.verification_bindings (
@@ -4308,31 +4077,100 @@ mod pg_tests {
         )
         .await;
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-        let binding: Uuid = sqlx::query_scalar(
+        sqlx::query_scalar(
             "SELECT binding_id FROM wyrd.verification_queue
               GROUP BY binding_id ORDER BY count(*) DESC LIMIT 1",
         )
         .fetch_one(&mut **conn.transaction())
         .await
-        .expect("busiest binding reads");
+        .expect("busiest binding reads")
+    }
+
+    /// The binding read seeks its binding and its newest execution by index,
+    /// without a sort or a scan of the binding's history, however many
+    /// bindings and executions the tenant holds. Once the binding names its
+    /// latest execution itself, no execution is read at all.
+    ///
+    /// # Panics
+    /// Panics when a fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan sorts or reads either table other than through its index.
+    #[tokio::test]
+    async fn binding_status_seeks_its_binding_and_newest_execution() {
+        for retirement in [false, true] {
+            let (fixture, statement) = if retirement {
+                let fixture = PgFixture::start_with_verification_retirement().await;
+                (fixture, BINDING_TARGETS_SQL)
+            } else {
+                (PgFixture::start().await, BINDING_TARGETS_INSTALLED_SQL)
+            };
+            let fixture = fixture.expect("fixture starts");
+            let binding = seed_bindings(&fixture).await;
+            let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+            let (Json(plan),): (Json<Value>,) =
+                sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {statement}")))
+                    .bind(binding)
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("binding read explains");
+
+            assert!(!plan.to_string().contains("Sort"), "no sort: {plan}");
+            assert!(
+                plan.to_string().contains("verification_bindings_pkey"),
+                "the binding is read by key: {plan}"
+            );
+            if retirement {
+                assert!(
+                    !plan.to_string().contains("verification_queue"),
+                    "no execution is read: {plan}"
+                );
+                continue;
+            }
+            for (node, index) in execution_reads(&plan) {
+                assert!(
+                    index == "verifier_executions_by_binding",
+                    "{node} via {index} in {plan}"
+                );
+            }
+        }
+    }
+
+    /// Finding the live executions of already decided occurrences seeks each
+    /// one's binding from the instant its window ended, however long the
+    /// binding's history, without the unique occurrence index.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan sorts or reads a table other than through its index.
+    #[tokio::test]
+    async fn decided_occurrences_seek_their_binding_from_the_window_end() {
+        let fixture = PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts");
+        let binding = seed_bindings(&fixture).await;
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let now = chrono::Utc::now();
         let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
-            "EXPLAIN (FORMAT JSON) {BINDING_TARGETS_SQL}"
+            "EXPLAIN (FORMAT JSON) {LIVE_OCCURRENCES_SQL}"
         )))
-        .bind(binding)
+        .bind(vec![binding; 50])
+        .bind(vec![now - chrono::Duration::days(1); 50])
+        .bind(vec![now; 50])
         .fetch_one(&mut **conn.transaction())
         .await
-        .expect("binding read explains");
+        .expect("lookup explains");
 
-        assert!(!plan.to_string().contains("Sort"), "no sort: {plan}");
+        let text = plan.to_string();
+        assert!(!text.contains("Sort"), "no sort: {plan}");
+        assert!(!text.contains("Seq Scan"), "no scan: {plan}");
+        assert!(
+            text.contains("created_at >= o.window_end"),
+            "the seek starts at the window end: {plan}"
+        );
         for (node, index) in execution_reads(&plan) {
             assert!(
                 index == "verifier_executions_by_binding",
                 "{node} via {index} in {plan}"
             );
         }
-        assert!(
-            plan.to_string().contains("verification_bindings_pkey"),
-            "the binding is read by key: {plan}"
-        );
     }
 }

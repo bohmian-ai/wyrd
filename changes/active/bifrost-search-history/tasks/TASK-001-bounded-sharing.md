@@ -129,8 +129,11 @@ beside each entry during delivery and link shared runs once.
      of at most 4,096 rows over shared buffers and checks for cancellation before each.
      A 9,000-row selection replays exactly that way, and a cancelled one stops early and
      releases its charge. A 9,000-part JSON string stops inside its envelope loop.
-     The JSON scanner reports each byte before reading it, so a string of 10,923 Unicode
-     escapes, just over 64 KiB, stops inside its first interval. Decoding a frame reports
+     `cancellation_interrupts_a_json_scan` covers the JSON scanner, which reports exactly
+     the bytes it is about to consume. A string of 10,923 Unicode escapes, just over
+     64 KiB, stops inside its first interval. With an escape next to the second check the
+     two checks are at most 65,536 bytes apart, located by a test-only check counter. A
+     scan resumed after a full interval of other work checks first. Decoding a frame reports
      clearing and decompressing its buffer separately, for shared and ordinary replay.
 5. **Flat costs and fallback · REQ-007, REQ-008.** Freeze the 16-row
    growing input once. Compare the real flat path with the specified
@@ -171,15 +174,15 @@ packet.
 
 ### Handoff run
 
-Tested revision `38b2da83728f` on macOS arm64. All commands passed.
+Tested revision `c8edfe22ae11` on macOS arm64. All commands passed.
 
-- `mise run dev:test -- bifrost-storage 'test(/^vortex::variant::/)'`: 36 passed,
-  20 of them new
+- `mise run dev:test -- bifrost-storage 'test(/^vortex::variant::/)'`: 37 passed,
+  21 of them new
 - `mise exec -- cargo clippy --locked -p bifrost-storage --lib --tests -- -D warnings`
 - `mise run fmt:check`, `mise run check:deps`, `mise run check:tenant-isolation`,
   `mise run lint:bifrost:file-lines` and `git diff --check`
 
-Temporary faults were tried against the tests in four rounds. Eight on the first
+Temporary faults were tried against the tests in five rounds. Eight on the first
 candidate exposed two weak assertions, a missing binding comparison and a skipped
 undo on rollover, which were tightened. The second round removed the numeric and
 overlap checks, span checks, class frame breaks, encoding separation, scope cost,
@@ -187,6 +190,7 @@ strict saving, late cancellation checks, two loop checks and the late release.
 The third removed the array split, its cancellation check, the envelope check, the
 frame length check, the duplicate path check and the spare scope capacity.
 The fourth restored the earlier JSON scanner and removed the second decode report.
+The fifth restored both earlier JSON scanners.
 Each fault failed the test meant to catch it. Metering of the class lookup, vector
 growth, the compressed frame copy, the duplicate path check and the field overlap
 check has no test of its own. The Bifrost gate and CI have not run.

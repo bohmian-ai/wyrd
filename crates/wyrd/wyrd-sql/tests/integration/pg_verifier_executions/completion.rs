@@ -705,12 +705,8 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         .expect("group prepares")
     {
         Prepared::Candidate(mut admission) => {
-            admission.input = Some(acknowledged());
-            queue
-                .accept_grouped(conn, &admission)
-                .await
-                .expect("group admits")
-                .outcome
+            admission.job.input = Some(acknowledged());
+            admit_group(&queue, conn, &admission).await
         }
         Prepared::Existing(existing) => EnqueueOutcome::AlreadyEnqueued(existing),
         Prepared::Refused(refusal) => EnqueueOutcome::Refused(refusal),
@@ -891,10 +887,10 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         .await
         .expect("row consumed");
     let shape: (String, bool, bool, bool, bool, bool, i32) = sqlx::query_as(
-        "SELECT status, authority IS NULL, group_snapshot_sha256 IS NULL,
+        "SELECT status, authority IS NULL, to_jsonb(q) ->> 'group_snapshot_sha256' IS NULL,
                 result_id IS NULL, settled_at IS NOT NULL,
                 lease_token IS NULL AND next_attempt_at IS NULL, attempts
-           FROM wyrd.verification_queue WHERE execution_id = $1",
+           FROM wyrd.verification_queue q WHERE execution_id = $1",
     )
     .bind(refused.as_uuid())
     .fetch_one(&mut **conn.transaction())
@@ -921,6 +917,7 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         Attribution::new(principal, system),
         "the owner's stored principal, recorded by SYSTEM"
     );
+    assert_eq!(latest(&queue, &mut conn, binding).await, Some(refused));
     assert!(
         queue
             .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 1)
@@ -938,7 +935,18 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         "the refusal consumed its group"
     );
     // An otherwise valid refusal admits no runnable status or any input,
-    // window, record, or snapshot field, malformed or not.
+    // window, record, or snapshot field, malformed or not. Only the installed
+    // schema keeps a snapshot on the row.
+    let keeps_snapshot: bool = sqlx::query_scalar(
+        "SELECT to_jsonb(q) ? 'group_snapshot_sha256' FROM wyrd.verification_queue q
+          WHERE execution_id = $1",
+    )
+    .bind(refused.as_uuid())
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("the row's columns read");
+    let snapshot = "UPDATE wyrd.verification_queue
+            SET group_snapshot_sha256 = '\\x00' WHERE execution_id = $1";
     for change in [
         "UPDATE wyrd.verification_queue
             SET status = 'pending', error = NULL, settled_at = NULL,
@@ -952,9 +960,10 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         "UPDATE wyrd.verification_queue
             SET input_record_id = 'record', input_event_time = statement_timestamp()
           WHERE execution_id = $1",
-        "UPDATE wyrd.verification_queue
-            SET group_snapshot_sha256 = '\\x00' WHERE execution_id = $1",
-    ] {
+    ]
+    .into_iter()
+    .chain(keeps_snapshot.then_some(snapshot))
+    {
         let mut attempt = sqlx::Connection::begin(&mut **conn.transaction())
             .await
             .expect("nested transaction begins");
@@ -998,6 +1007,208 @@ async fn group_snapshots_are_idempotent_and_react_in_settlement_order_after_reti
             .expect("retirement fixture starts"),
     )
     .await;
+}
+
+/// The one baseline each of a tenant's groups holds: the execution, verdict
+/// and result its next verdict is compared with.
+///
+/// # Panics
+/// Panics when the read fails.
+async fn baselines(conn: &mut TenantConn<'_>) -> Vec<(Uuid, String, Uuid)> {
+    sqlx::query_as(
+        "SELECT execution_id, baseline_verdict, baseline_result_id
+           FROM wyrd.verification_group_selections WHERE baseline_verdict IS NOT NULL",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .expect("baselines read")
+}
+
+/// Every group change dispatched, by its execution's position in
+/// `executions` and its Operator: the preceding result and verdict it froze,
+/// and its dispatch ID.
+///
+/// # Panics
+/// Panics when the read fails or another execution dispatched.
+async fn changes(
+    conn: &mut TenantConn<'_>,
+    executions: &[ClaimedExecution],
+) -> Vec<(usize, String, Uuid, String, Uuid)> {
+    let rows: Vec<(Uuid, String, Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT execution_id, operator_digest,
+                (failure_context -> 'group' ->> 'previous_result_id')::uuid,
+                failure_context -> 'group' ->> 'previous_verdict', dispatch_id
+           FROM wyrd.operator_dispatches",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .expect("dispatches read");
+    let mut changes: Vec<_> = rows
+        .into_iter()
+        .map(|(execution, operator, result, verdict, dispatch)| {
+            let position = executions
+                .iter()
+                .position(|claimed| claimed.lease.execution_id.as_uuid() == execution)
+                .expect("a known execution dispatched");
+            (position, operator, result, verdict, dispatch)
+        })
+        .collect();
+    changes.sort();
+    changes
+}
+
+/// A group's next verdict is compared with the one that settled last, in batch
+/// order, even when their stored settlement times are equal or that execution's
+/// job was removed since. The first and an unchanged verdict dispatch nothing;
+/// each change, to and from `inconclusive`, dispatches once per Operator with
+/// the result and verdict it replaced, and keeps its dispatch ID. Only a new
+/// winner moves the baseline or dispatches: a rolled back completion, a replay
+/// and a stale attempt, alone or beside a winner, change neither.
+///
+/// # Panics
+/// Panics when a verdict is compared with another baseline, a group holds
+/// other than one, or anything but a new winner has an effect.
+#[tokio::test]
+async fn a_group_verdict_is_compared_after_its_baselines_job_is_removed() {
+    use VerificationVerdict::{Failed, Inconclusive, Passed};
+
+    let fixture = PgFixture::start_with_verification_retirement()
+        .await
+        .expect("fixture starts");
+    let actor = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let operators = ["sha256:operator", "sha256:pager"];
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (owner, principal) = declare_service(&mut conn, &actor, "svc").await;
+    let (binding, _) = group_end(&mut conn, &actor, &owner, &operators).await;
+    let authority = background(&mut conn, principal).await;
+    let mut claims = Vec::new();
+    for _ in 0..6 {
+        let snapshot = pinned(binding, "order-1", &[(ExecutionId::new_v7(), None)]);
+        let prepared = queue.prepare_group(&mut conn, binding, &snapshot, &authority, None);
+        let Prepared::Candidate(mut admission) = prepared.await.expect("group prepares") else {
+            panic!("a new selection is a candidate");
+        };
+        admission.job.input = Some(acknowledged());
+        admit_group(&queue, &mut conn, &admission).await;
+        claims.push(claim(&queue, &mut conn).await);
+    }
+    conn.commit().await.expect("the claims commit");
+    let results: Vec<_> = claims
+        .iter()
+        .map(|_| VerificationResultId::new_v7())
+        .collect();
+    let completion = |at: usize, verdict| Completion {
+        lease: claims[at].lease,
+        result_id: results[at],
+        verdict,
+        summary: "verification".into(),
+        drift: None,
+        pr_source_extracted: false,
+    };
+    let baseline = |at: usize, verdict: &str| {
+        let execution = claims[at].lease.execution_id.as_uuid();
+        vec![(execution, verdict.to_owned(), results[at].as_uuid())]
+    };
+    let compared = |found: &[(usize, String, Uuid, String, Uuid)]| {
+        let mut dispatches: Vec<_> = found.iter().map(|change| change.4).collect();
+        dispatches.sort_unstable();
+        dispatches.dedup();
+        assert_eq!(
+            dispatches.len(),
+            found.len(),
+            "each dispatch has its own ID"
+        );
+        let compared = found.iter().map(|change| {
+            let (at, operator, result, verdict, _) = change.clone();
+            (at, operator, result, verdict)
+        });
+        compared.collect::<Vec<_>>()
+    };
+    let expected = |sent: &[(usize, usize, &str)]| {
+        let each = sent.iter().flat_map(|&(at, previous, verdict)| {
+            let result = results[previous].as_uuid();
+            operators.map(|operator| (at, operator.to_owned(), result, verdict.to_owned()))
+        });
+        each.collect::<Vec<_>>()
+    };
+
+    // Settled out of admission order: the third is the first verdict, and the
+    // first, given after it, changes it.
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let batch = [completion(2, Failed), completion(0, Passed)];
+    let settled = queue.complete_many(&mut conn, &batch).await;
+    assert_eq!(settled.expect("settles"), [Settlement::Applied; 2]);
+    sqlx::query(
+        "UPDATE wyrd.verification_queue SET settled_at = statement_timestamp()
+          WHERE status = 'completed'",
+    )
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("both settlement times are made equal");
+    assert_eq!(baselines(&mut conn).await, baseline(0, "passed"));
+    let unchanged = queue.complete(&mut conn, &completion(1, Passed)).await;
+    assert_eq!(unchanged.expect("settles"), Settlement::Applied);
+    assert_eq!(baselines(&mut conn).await, baseline(1, "passed"));
+    let first = changes(&mut conn, &claims).await;
+    assert_eq!(compared(&first), expected(&[(0, 2, "failed")]));
+
+    let removed = sqlx::query("DELETE FROM wyrd.verification_queue WHERE status = 'completed'")
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the settled jobs are removed");
+    assert_eq!(removed.rows_affected(), 3);
+    conn.commit().await.expect("the removal commits");
+
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let lost = queue
+        .complete(&mut conn, &completion(3, Inconclusive))
+        .await;
+    assert_eq!(lost.expect("settles"), Settlement::Applied);
+    conn.rollback().await.expect("the completion rolls back");
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let mut stale = completion(4, Failed);
+    stale.lease.token = claims[5].lease.token;
+    let refused = queue.complete(&mut conn, &stale).await;
+    assert_eq!(refused.expect("answers"), Settlement::StaleLease);
+    assert_eq!(baselines(&mut conn).await, baseline(1, "passed"));
+    assert_eq!(changes(&mut conn, &claims).await, first);
+
+    let won = queue
+        .complete(&mut conn, &completion(3, Inconclusive))
+        .await;
+    assert_eq!(won.expect("settles"), Settlement::Applied);
+    assert_eq!(baselines(&mut conn).await, baseline(3, "inconclusive"));
+    let second = changes(&mut conn, &claims).await;
+    assert_eq!(
+        compared(&second),
+        expected(&[(0, 2, "failed"), (3, 1, "passed")])
+    );
+    assert!(second.starts_with(&first), "{second:?} keeps {first:?}");
+    let replayed = queue
+        .complete(&mut conn, &completion(3, Inconclusive))
+        .await;
+    assert_eq!(replayed.expect("settles"), Settlement::Replayed);
+    assert_eq!(baselines(&mut conn).await, baseline(3, "inconclusive"));
+    assert_eq!(changes(&mut conn, &claims).await, second);
+
+    let batch = [completion(5, Failed), completion(3, Inconclusive), stale];
+    let settled = queue.complete_many(&mut conn, &batch).await;
+    assert_eq!(
+        settled.expect("settles"),
+        [
+            Settlement::Applied,
+            Settlement::Replayed,
+            Settlement::StaleLease
+        ]
+    );
+    assert_eq!(baselines(&mut conn).await, baseline(5, "failed"));
+    let third = changes(&mut conn, &claims).await;
+    assert_eq!(
+        compared(&third),
+        expected(&[(0, 2, "failed"), (3, 1, "passed"), (5, 3, "inconclusive")])
+    );
+    assert!(third.starts_with(&second), "{third:?} keeps {second:?}");
 }
 
 /// Dispatches are claimed under PostgreSQL-owned leases, retried within the

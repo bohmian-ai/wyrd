@@ -25,9 +25,12 @@ use crate::TenantConn;
 ///
 /// A job that froze no Verifier version takes its Card's, and is skipped when
 /// the tenant does not hold its Verifier or subject Card.
+///
+/// `$column` and `$value` add the group selection a job's own row keeps.
 macro_rules! insert_job_sql {
-    () => {
-        r"
+    ($column:literal, $value:literal) => {
+        concat!(
+            r"
     INSERT INTO wyrd.verification_queue (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
@@ -35,7 +38,9 @@ macro_rules! insert_job_sql {
         cause_trace_id, cause_span_id, cause_sampled,
         sub_principal_id, act_principal_id, authority, max_attempts,
         status, error, next_attempt_at, settled_at, created_at, updated_at,
-        accepted_revision, accepted_digest, admission_at
+        accepted_revision, accepted_digest, admission_at",
+            $column,
+            r"
     )
     SELECT r.execution_id, wyrd.current_tenant(), r.verifier_card_uid,
            COALESCE(r.verifier_version, v.version), r.card_uid,
@@ -48,38 +53,34 @@ macro_rules! insert_job_sql {
            CASE WHEN r.error IS NOT NULL THEN statement_timestamp() END,
            statement_timestamp(), statement_timestamp(),
            CASE WHEN r.error IS NULL THEN 0 END,
-           CASE WHEN r.error IS NULL THEN r.input_digest END, r.admission_at
+           CASE WHEN r.error IS NULL THEN r.input_digest END, r.admission_at",
+            $value,
+            r"
       FROM unnest($2::uuid[], $3::uuid[], $4::text[], $5::uuid[], $6::uuid[], $7::uuid[],
                   $8::uuid[], $9::text[], $10::jsonb[], $11::timestamptz[], $12::timestamptz[],
                   $13::text[], $14::text[], $15::text[], $16::bytea[], $17::bytea[],
                   $18::bool[], $19::uuid[], $20::uuid[], $21::jsonb[], $22::int[],
-                  $23::jsonb[], $24::bytea[], $25::timestamptz[])
+                  $23::jsonb[], $24::bytea[], $25::timestamptz[], $26::bytea[])
            AS r(execution_id, verifier_card_uid, verifier_version, card_uid, owner_card_uid,
                 binding_id, trigger_uid, trigger_digest, operators, window_start, window_end,
                 run_id, group_id, deployment_environment, cause_trace_id, cause_span_id,
                 cause_sampled, sub_principal_id, act_principal_id, authority, max_attempts,
-                error, input_digest, admission_at)
+                error, input_digest, admission_at, group_selection)
       LEFT JOIN wyrd.cards v ON v.card_uid = r.verifier_card_uid
       LEFT JOIN wyrd.cards s ON s.card_uid = r.card_uid
      WHERE r.verifier_version IS NOT NULL
         OR (v.card_uid IS NOT NULL AND s.card_uid IS NOT NULL)
 "
+        )
     };
 }
 
-/// The insert on the registered schema, where a binding's last job is found
-/// through its queue rows.
-pub(crate) const INSERT_JOB_INSTALLED_SQL: &str = insert_job_sql!();
-
-/// The insert on the prospective schema, which also names each binding's
-/// latest job as its last unless the binding names one admitted later, by
-/// database time and then identity.
+/// Name each binding's latest `job` row as its last execution, unless the
+/// binding names one admitted later, by database time and then identity.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) const INSERT_JOB_SQL: &str = concat!(
-    "WITH job AS (",
-    insert_job_sql!(),
-    r"    RETURNING execution_id, binding_id, card_uid, created_at
-    )
+macro_rules! name_latest_sql {
+    () => {
+        r"
     UPDATE wyrd.verification_bindings b
        SET last_execution_id = job.execution_id,
            last_execution_at = job.created_at,
@@ -90,6 +91,25 @@ pub(crate) const INSERT_JOB_SQL: &str = concat!(
        AND (b.last_execution_id IS NULL
             OR (job.created_at, job.execution_id) > (b.last_execution_at, b.last_execution_id))
 "
+    };
+}
+#[cfg(any(test, feature = "test-support"))]
+pub(super) use name_latest_sql;
+
+/// The insert on the registered schema, where a binding's last job is found
+/// through its queue rows and a group job's row keeps its selection.
+pub(crate) const INSERT_JOB_INSTALLED_SQL: &str =
+    insert_job_sql!(", group_snapshot_sha256", ", r.group_selection");
+
+/// The insert on the prospective schema, which also names each binding's
+/// latest job. The group producer keeps the selection itself.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const INSERT_JOB_SQL: &str = concat!(
+    "WITH job AS (",
+    insert_job_sql!("", ""),
+    "    RETURNING execution_id, binding_id, card_uid, created_at
+    )",
+    name_latest_sql!()
 );
 
 /// Why a job is already settled when it is queued.
@@ -118,6 +138,8 @@ pub struct Job {
     pub(super) run_id: Option<RunId>,
     /// The caller group it belongs to.
     pub(super) group_id: Option<GroupId>,
+    /// SHA-256 of the group selection it judges.
+    pub(super) group_selection: Option<[u8; 32]>,
     /// The accepted deployment environment tag.
     pub(super) deployment_environment: Option<String>,
     /// The request span its attempts link to.
@@ -145,6 +167,7 @@ impl Job {
             max_attempts,
             run_id: None,
             group_id: None,
+            group_selection: None,
             deployment_environment: None,
             cause: None,
             refusal: None,
@@ -232,6 +255,9 @@ impl VerifierExecutionQueue {
             .bind(column(jobs, |job| {
                 let refused = job.refusal.as_ref().map(|refusal| refusal.admission_at);
                 refused.or_else(|| Some(job.input?.admission_at))
+            }))
+            .bind(column(jobs, |job| {
+                job.group_selection.as_ref().map(<[u8; 32]>::as_slice)
             }))
             .execute(&mut **conn.transaction())
             .await?;

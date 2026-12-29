@@ -413,7 +413,7 @@ impl SelectedHistory {
             tenant,
             &due.card_uid,
             target,
-            (Some(due.group_id.clone()), admission.owner_card_uid()),
+            (Some(due.group_id.clone()), admission.job.owner_card_uid()),
             vala_verify_history::Source::Group(selector),
             Admission::Grouped(admission),
             claim,
@@ -1123,7 +1123,7 @@ impl VerificationScheduler {
                             return Ok(None);
                         };
                         conn.rollback().await?;
-                        let handoff = GroupHandoff::Enqueued(admission.execution_id);
+                        let handoff = GroupHandoff::Enqueued(admission.job.execution_id);
                         Ok(Some(Step::Candidate(
                             handoff,
                             Box::new(SelectedHistory::grouped(

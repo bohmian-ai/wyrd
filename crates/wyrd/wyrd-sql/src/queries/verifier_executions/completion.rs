@@ -60,9 +60,20 @@ const LOCK_LEASED_SQL: &str = r"
 ";
 
 /// Record group execution `$1`'s verdict `$2`, which later group results of
-/// its binding and group are compared with.
-const RECORD_GROUP_VERDICT_SQL: &str = r"
+/// its binding and group are compared with, on its own queue row.
+pub(crate) const RECORD_GROUP_VERDICT_INSTALLED_SQL: &str = r"
     UPDATE wyrd.verification_queue SET group_verdict = $2 WHERE execution_id = $1
+";
+
+/// Make verdict `$2` and the result of the just settled group execution `$1`
+/// its group's baseline, on the selection it judged. [`PREVIOUS_GROUP_SQL`]
+/// has released the earlier one.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const RECORD_GROUP_VERDICT_SQL: &str = r"
+    UPDATE wyrd.verification_group_selections s
+       SET baseline_verdict = $2, baseline_result_id = e.result_id
+      FROM wyrd.verification_queue e
+     WHERE e.execution_id = $1 AND s.execution_id = e.execution_id
 ";
 
 /// Record that completed `pull_request` executions `$1` extracted their
@@ -73,7 +84,7 @@ const RECORD_SOURCE_EXTRACTED_SQL: &str = r"
 
 /// The latest other settled group verdict of execution `$1`'s binding and
 /// group, in settlement order, which its verdict is compared with.
-const PREVIOUS_GROUP_SQL: &str = r"
+pub(crate) const PREVIOUS_GROUP_INSTALLED_SQL: &str = r"
     SELECT p.result_id, p.group_verdict
       FROM wyrd.verification_queue e
       JOIN wyrd.verification_queue p
@@ -83,6 +94,26 @@ const PREVIOUS_GROUP_SQL: &str = r"
        AND p.origin = 'group' AND p.group_verdict IS NOT NULL
      ORDER BY p.settled_at DESC, p.execution_id DESC
      LIMIT 1
+";
+
+/// Release and return the baseline of the binding and group whose selection
+/// execution `$1` judges, whether or not its job still exists.
+///
+/// The execution's own verdict replaces it in a second statement, because the
+/// index allowing one baseline per binding and group checks every row as it
+/// is written.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const PREVIOUS_GROUP_SQL: &str = r"
+    UPDATE wyrd.verification_group_selections s
+       SET baseline_verdict = NULL, baseline_result_id = NULL
+      FROM (SELECT p.execution_id, p.baseline_result_id, p.baseline_verdict
+              FROM wyrd.verification_group_selections e
+              JOIN wyrd.verification_group_selections p
+                ON p.binding_id = e.binding_id AND p.group_id = e.group_id
+             WHERE e.execution_id = $1 AND p.baseline_verdict IS NOT NULL) previous
+     WHERE s.execution_id = previous.execution_id
+    RETURNING previous.baseline_result_id AS result_id,
+              previous.baseline_verdict AS group_verdict
 ";
 
 /// Complete the leased executions `$1` holding tokens `$2` with results `$3`,
@@ -278,10 +309,12 @@ impl VerifierExecutionQueue {
     /// Group executions first lock their binding rows for the rest of the
     /// caller's transaction, then settle after the others, one at a time in
     /// the order given, once the batch holds every row it can settle. Each
-    /// stores its verdict and compares it with the latest other settled group
-    /// verdict of the same binding and group in
-    /// `(settled_at, execution_id)` order: the first result is the baseline
-    /// and dispatches nothing, an unchanged verdict dispatches nothing, and a
+    /// compares its verdict with the preceding one of its binding and group,
+    /// then stores its own. On the installed schema the preceding one is the
+    /// latest other settled job by `(settled_at, execution_id)`. On the
+    /// retirement schema it is the baseline the group's selections keep, which
+    /// follows settlement order and outlives the job. The first result
+    /// dispatches nothing, an unchanged verdict dispatches nothing, and a
     /// changed one — including to or from `inconclusive` — dispatches once per
     /// frozen `on_verdict_change` Operator with the group, previous result,
     /// and previous verdict in its context.
@@ -404,9 +437,9 @@ async fn settle_completions(
     Ok(())
 }
 
-/// Record the verdict of the group execution `completion` just settled and,
-/// when it differs from the preceding one of its binding and group, dispatch
-/// `operators`. The caller's transaction holds the binding's row lock.
+/// Replace the preceding verdict of the group the execution `completion` just
+/// settled with its own and, when they differ, dispatch `operators`. The
+/// caller's transaction holds the binding's row lock.
 ///
 /// # Errors
 /// Returns the database error when a statement fails.
@@ -417,14 +450,14 @@ async fn react_to_group(
 ) -> Result<(), SqlxError> {
     let execution = completion.lease.execution_id.as_uuid();
     let verdict: &'static str = completion.verdict.into();
-    sqlx::query(RECORD_GROUP_VERDICT_SQL)
+    let previous: Option<(Uuid, String)> = sqlx::query_as(conn.verification().previous_group)
+        .bind(execution)
+        .fetch_optional(&mut **conn.transaction())
+        .await?;
+    sqlx::query(conn.verification().record_group_verdict)
         .bind(execution)
         .bind(verdict)
         .execute(&mut **conn.transaction())
-        .await?;
-    let previous: Option<(Uuid, String)> = sqlx::query_as(PREVIOUS_GROUP_SQL)
-        .bind(execution)
-        .fetch_optional(&mut **conn.transaction())
         .await?;
     match previous {
         Some(previous) if previous.1 != verdict => {

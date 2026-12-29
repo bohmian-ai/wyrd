@@ -51,11 +51,11 @@ use wyrd_sql::queries::verification_target::VerificationTargets;
 use wyrd_sql::queries::verifier_executions::{
     AcknowledgedInput, Admitted, CancelledExecution, Cause, ClaimedExecution, Completion,
     DueSettlement, EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionInput,
-    ExecutionLease, ExecutionOrigin, ExecutionStatus, GroupActivity, GroupSelection, PinnedGroup,
-    Prepared, PullRequestBaseline, PullRequestCause, PullRequestEnd, PullRequestHistory,
-    PullRequestKey, PullRequestPins, PullRequestTarget, QueueCounts, RetryOutcome, ScheduleOutcome,
-    ScheduleSkip, ScheduleTick, ScheduledAdmission, Settlement, Submission, SubmissionOutcome,
-    SubmittedInput, TerminalStatus, VerifierExecutionQueue,
+    ExecutionLease, ExecutionOrigin, ExecutionStatus, GroupActivity, GroupSelection,
+    GroupedAdmission, PinnedGroup, Prepared, PullRequestBaseline, PullRequestCause, PullRequestEnd,
+    PullRequestHistory, PullRequestKey, PullRequestPins, PullRequestTarget, QueueCounts,
+    RetryOutcome, ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission, Settlement,
+    Submission, SubmissionOutcome, SubmittedInput, TerminalStatus, VerifierExecutionQueue,
 };
 use wyrd_sql::row_types::cards::CardStatus;
 
@@ -581,6 +581,22 @@ pub(super) async fn admit(
     admission: &ScheduledAdmission,
 ) -> EnqueueOutcome {
     let admitted = queue.accept_scheduled(conn, &[admission]).await;
+    let [outcome] = admitted.expect("admission answers").outcome[..] else {
+        panic!("one candidate has one outcome");
+    };
+    outcome
+}
+
+/// Admit one prepared group selection and return its outcome.
+///
+/// # Panics
+/// Panics when a statement fails or the answer is not one outcome.
+async fn admit_group(
+    queue: &VerifierExecutionQueue,
+    conn: &mut TenantConn<'_>,
+    admission: &GroupedAdmission,
+) -> EnqueueOutcome {
+    let admitted = queue.accept_grouped(conn, &[admission]).await;
     let [outcome] = admitted.expect("admission answers").outcome[..] else {
         panic!("one candidate has one outcome");
     };
@@ -1602,7 +1618,7 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
         .expect("owner activates");
     let due = database_now(&mut conn).await - SCHEDULE_CLAIM_DELAY;
     set_cursor(&mut conn, binding, Some(due)).await;
-    let (group_binding, activity) = group_end(&mut conn, &actor, &owner).await;
+    let (group_binding, activity) = group_end(&mut conn, &actor, &owner, &[]).await;
     let authority = background(&mut conn, principal).await;
     queue
         .record_group_activity(&mut conn, &[activity])
@@ -1637,7 +1653,7 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
     else {
         panic!("expected a group candidate");
     };
-    group.input = Some(acknowledged());
+    group.job.input = Some(acknowledged());
 
     assert_eq!(revoke(&queue, &mut conn, principal).await, []);
     let scheduled = queue
@@ -1660,12 +1676,12 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
         "the admission returns what its fence cancelled"
     );
     let grouped = queue
-        .accept_grouped(&mut conn, &group)
+        .accept_grouped(&mut conn, &[&group])
         .await
         .expect("group admits");
     assert_eq!(
         grouped.outcome,
-        EnqueueOutcome::Enqueued(group.execution_id)
+        [EnqueueOutcome::Enqueued(group.job.execution_id)]
     );
     assert_eq!(
         grouped
@@ -1673,10 +1689,10 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
             .iter()
             .map(|cancelled| (cancelled.execution_id, cancelled.attribution))
             .collect::<Vec<_>>(),
-        [(group.execution_id, authority.attribution())]
+        [(group.job.execution_id, authority.attribution())]
     );
     assert_revoked(&queue, &mut conn, occurrence.job.execution_id).await;
-    assert_revoked(&queue, &mut conn, group.execution_id).await;
+    assert_revoked(&queue, &mut conn, group.job.execution_id).await;
 }
 
 /// Wait until some backend of this fixture's database is blocked behind
@@ -3361,7 +3377,8 @@ async fn pending_groups(conn: &mut TenantConn<'_>, binding: BindingId) -> i64 {
 }
 
 /// Register a source and a group Verifier and project `owner`'s one
-/// `group_end` binding over that source, replacing its other bindings;
+/// `group_end` binding over that source and with `reactions`, replacing its
+/// other bindings;
 /// returns the binding and the source activity that schedules its group
 /// `order-1`.
 ///
@@ -3371,6 +3388,7 @@ async fn group_end(
     conn: &mut TenantConn<'_>,
     actor: &Principal,
     owner: &CardUid,
+    reactions: &[&str],
 ) -> (BindingId, GroupActivity) {
     let source = register_verifier(conn, actor, "turn", custom_drift()).await;
     let judge = register_verifier(conn, actor, "conversation", custom_drift()).await;
@@ -3383,7 +3401,7 @@ async fn group_end(
             card_uid: owner.clone(),
             verifier_card_uid: judge,
             trigger_digest: "sha256:trigger".to_owned(),
-            reactions: Vec::new(),
+            reactions: reactions.iter().map(|&digest| digest.to_owned()).collect(),
             activation: BindingActivation::GroupEnd(GroupEndSettings {
                 after: TriggerDuration::parse("1h").expect("valid duration"),
                 sources: BTreeMap::from([(
@@ -3441,7 +3459,7 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
     let verifier = register_verifier(&mut setup, &actor, "drift", custom_drift()).await;
     let binding = bind(&mut setup, &owner, &verifier, Vec::new()).await;
     let (grouper, member) = declare_service(&mut setup, &actor, "grouper").await;
-    let (group_binding, activity) = group_end(&mut setup, &actor, &grouper).await;
+    let (group_binding, activity) = group_end(&mut setup, &actor, &grouper, &[]).await;
     record_machine_authentication(&mut setup, principal, &owner)
         .await
         .expect("owner activates");
@@ -3506,7 +3524,7 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
     else {
         panic!("the group calls for a run");
     };
-    grouped.input = Some(acknowledged());
+    grouped.job.input = Some(acknowledged());
     conn.rollback().await.expect("poller rolls back");
 
     let mut foreign = fixture
@@ -3518,11 +3536,7 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
         EnqueueOutcome::Refused(EnqueueRefusal::BindingNotFound)
     );
     assert_eq!(
-        queue
-            .accept_grouped(&mut foreign, &grouped)
-            .await
-            .expect("admission answers")
-            .outcome,
+        admit_group(&queue, &mut foreign, &grouped).await,
         EnqueueOutcome::Refused(EnqueueRefusal::BindingNotFound)
     );
     assert_eq!(execution_count(&mut foreign).await, 0);
@@ -3545,12 +3559,8 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
         EnqueueOutcome::Enqueued(scheduled.job.execution_id)
     );
     assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &grouped)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(grouped.execution_id)
+        admit_group(&queue, &mut conn, &grouped).await,
+        EnqueueOutcome::Enqueued(grouped.job.execution_id)
     );
     assert_eq!(pending_groups(&mut conn, group_binding).await, 0);
     conn.commit().await.expect("writer commits");

@@ -106,18 +106,6 @@ struct Selecting {
     pool: PgPool,
 }
 
-/// Wait until `done` answers true.
-///
-/// # Panics
-/// Panics with `what` when it does not within [`VISIBLE`].
-async fn until(what: &str, done: impl AsyncFn() -> bool) {
-    let deadline = tokio::time::Instant::now() + VISIBLE;
-    while !done().await {
-        assert!(tokio::time::Instant::now() < deadline, "{what}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 impl Selecting {
     /// Start the server with the support Service.
     ///
@@ -141,6 +129,42 @@ impl Selecting {
             support: Support::install(server).await,
             pool,
         }
+    }
+
+    /// The same Service on a restarted server: a new process over the same
+    /// database and Bifrost storage.
+    ///
+    /// # Panics
+    /// Panics when the server does not restart.
+    async fn restarted(self) -> Self {
+        let Self { support, pool } = self;
+        let restarted = support.server.restart_bound(WyrdTestServer::builder());
+        let server = Box::pin(restarted).await.expect("the server restarts");
+        Self {
+            support: Support { server, ..support },
+            pool,
+        }
+    }
+
+    /// Wait until a statement containing `sql` waits for a lock in this site's
+    /// database, whose server parallel tests share.
+    ///
+    /// # Panics
+    /// Panics when none ever does.
+    async fn waiting(&self, sql: &str) {
+        until("the statement never waits", async || {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                 WHERE datname = current_database()
+                                   AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+                                   AND strpos(query, $1) > 0)",
+            )
+            .bind(sql)
+            .fetch_one(&self.pool)
+            .await
+            .expect("activity reads")
+        })
+        .await;
     }
 
     /// Start a worker sweeping publications every `poll`, which gives an
@@ -768,13 +792,20 @@ fn evidenced(details: &Value, turns: &[Value], answered: &[Value]) {
 /// their reply, so each admission is offered again after it was committed:
 /// neither adds an execution, and the first leaves the newer generation.
 ///
+/// Both published jobs are then removed and the server restarts. Selecting the
+/// same stored turns again names the second execution, still the binding's
+/// latest, and queues nothing. Activity that arrives while that is decided
+/// stays pending.
+///
 /// # Panics
 /// Panics when anything is admitted or consumed early, the generation admits
-/// two executions, a committed admission is never offered again, or the later
-/// activity is lost.
+/// two executions, a committed admission is never offered again, a removed
+/// job's selection is admitted again, or the later activity is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_selection_admits_its_generation_once() {
-    let site = Selecting::start().await;
+    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
+    let server = Box::pin(builder.start_bound()).await;
+    let site = Selecting::on(server.expect("bound server starts")).await;
     let first = site.turn("once", json!({"answer": "yes", "turn": 1})).await;
     site.publish().await;
     site.support.make_due().await;
@@ -858,6 +889,52 @@ async fn an_interrupted_selection_admits_its_generation_once() {
     );
     assert_eq!(site.pass().await, [], "a consumed group is not selected");
     assert_eq!(site.grouped("once").await.len(), 2);
+
+    site.publish().await;
+    let removed = sqlx::query("DELETE FROM wyrd.verification_queue WHERE origin = 'group'")
+        .execute(&site.pool)
+        .await
+        .expect("the published jobs are removed");
+    assert_eq!(removed.rows_affected(), 2);
+    let site = site.restarted().await;
+    site.due_at("once", site.now().await).await;
+    let selected = site.generation("once").await;
+    let mut deciding = site.pool.begin().await.expect("a transaction begins");
+    sqlx::query("LOCK TABLE wyrd.verification_group_selections")
+        .execute(&mut *deciding)
+        .await
+        .expect("the lookup is held");
+    let mut arriving = site.support.conn().await;
+    let queue = VerifierExecutionQueue::default();
+    let activity = [site.support.activity("once")];
+    let (handed, arrived, ()) = tokio::join!(
+        site.pass(),
+        async {
+            site.waiting("verification_group_selections").await;
+            let recorded = queue.record_group_activity(&mut arriving, &activity).await;
+            recorded.expect("activity records");
+            arriving.commit().await
+        },
+        async {
+            site.waiting("INSERT INTO wyrd.verification_group_pending")
+                .await;
+            deciding.rollback().await.expect("the lookup proceeds");
+        }
+    );
+    arrived.expect("the activity commits");
+    assert_eq!(handed, [GroupHandoff::AlreadyEnqueued(last)]);
+    let newer = site.generation("once").await;
+    assert!(newer.is_some() && newer != selected, "newer work is kept");
+    assert_eq!(site.grouped("once").await, [], "no job is queued again");
+    let latest: Uuid = sqlx::query_scalar(
+        "SELECT b.last_execution_id FROM wyrd.verification_bindings b
+           JOIN wyrd.verification_group_pending p USING (binding_id)
+          WHERE p.group_id = 'once'",
+    )
+    .fetch_one(&site.pool)
+    .await
+    .expect("the binding reads");
+    assert_eq!(latest, last.as_uuid());
     site.support
         .server
         .shutdown()

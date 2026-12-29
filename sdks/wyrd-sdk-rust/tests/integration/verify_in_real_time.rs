@@ -291,7 +291,7 @@ impl Assistant {
                         r.act_principal_id AS result_actor, r.run_id AS result_run, \
                         c.sub_principal_id AS call_subject, \
                         c.act_principal_id AS call_actor, c.run_id AS call_run \
-                   FROM bifrost.verification.results r \
+                   FROM bifrost.verification.executions r \
                    JOIN bifrost.gateway.calls c ON c.subject_card_uid = r.subject_card_uid \
                   WHERE r.execution_id = $1",
                 &[QueryParam::String(execution_id.to_owned())],
@@ -1251,7 +1251,7 @@ async fn retired_verification_contracts_are_refused() {
     }
     bifrost
         .sql(
-            "SELECT COUNT(*) AS n FROM bifrost.verification.results",
+            "SELECT COUNT(*) AS n FROM bifrost.verification.executions",
             &[],
         )
         .await
@@ -1769,7 +1769,7 @@ async fn grouped_support_resumes() {
     assistant.deployment.shutdown().await;
 }
 
-/// One retained `bifrost.verification.results` row of a group binding.
+/// One published judgment of a group binding.
 #[derive(Debug, Deserialize)]
 struct GroupResultRow {
     /// The execution the result settled.
@@ -1854,17 +1854,40 @@ async fn grouped_refund_changes_verdict() {
         ],
         "only the verdict changes dispatch"
     );
-    let history: Vec<GroupResultRow> =
-        Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let history = loop {
+        deployment
+            .server()
+            .flush_bifrost()
             .await
-            .expect("Bifrost connects")
+            .expect("rows publish");
+        let history: Vec<GroupResultRow> = bifrost
             .sql_as(
-                "SELECT execution_id, result_id, verdict FROM bifrost.verification.results \
-                 WHERE binding_id = $1 ORDER BY ended_at",
+                "SELECT execution_id, result_id, verdict FROM bifrost.verification.executions \
+                 WHERE binding_id = $1 AND result_id IS NOT NULL ORDER BY ended_at",
                 &[QueryParam::String(refund.binding.to_string())],
             )
             .await
             .expect("the executions read back");
+        let published = [&promised, &overdue, &unchanged, &recovered]
+            .into_iter()
+            .all(|execution| {
+                history
+                    .iter()
+                    .any(|row| execution.result_id.as_ref() == Some(&row.result_id))
+            });
+        if published {
+            break history;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the four results are published: {history:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
     assert_eq!(
         history
             .iter()
@@ -2779,7 +2802,7 @@ struct Grouping {
 /// # Panics
 /// Panics when a flush or the read fails.
 async fn group_executions(deployment: &Deployment, binding: &BindingId) -> Vec<ExecutionId> {
-    /// One `bifrost.verification.results` row's execution identity.
+    /// One `bifrost.verification.executions` row's identity.
     #[derive(Deserialize)]
     struct Row {
         /// The group execution the result settled.
@@ -2794,8 +2817,8 @@ async fn group_executions(deployment: &Deployment, binding: &BindingId) -> Vec<E
         .await
         .expect("Bifrost connects")
         .sql_as(
-            "SELECT execution_id FROM bifrost.verification.results \
-             WHERE binding_id = $1 ORDER BY ended_at",
+            "SELECT execution_id FROM bifrost.verification.executions \
+             WHERE binding_id = $1 AND result_id IS NOT NULL ORDER BY ended_at",
             &[QueryParam::String(binding.to_string())],
         )
         .await
@@ -2992,7 +3015,7 @@ async fn grouped_conversations_coexist_with_drift() {
         .await
         .expect("Bifrost connects")
         .sql_as(
-            "SELECT group_id FROM bifrost.verification.results WHERE execution_id = $1",
+            "SELECT group_id FROM bifrost.verification.executions WHERE execution_id = $1",
             &[QueryParam::String(ungrouped.execution_id.to_string())],
         )
         .await
@@ -3199,7 +3222,7 @@ const JUDGE_DELAY: Duration = Duration::from_secs(15);
 /// Stable code of a call refused for this server's staging capacity.
 const STAGING_FULL: &str = "WYRD_VERIFICATION_429_STAGING_FULL";
 
-/// The count of one tenant's `bifrost.verification.execution_inputs` rows.
+/// The count of one tenant's published executions.
 #[derive(Debug, Deserialize)]
 struct InputRows {
     /// Rows the tenant has recorded.
@@ -3407,11 +3430,11 @@ async fn verification_staging_refuses_and_recovers() {
         .await
         .expect("Bifrost connects")
         .sql_as::<InputRows>(
-            "SELECT count(*) AS rows FROM bifrost.verification.execution_inputs",
+            "SELECT count(*) AS rows FROM bifrost.verification.executions",
             &[],
         )
         .await
-        .expect("the inputs rows count");
+        .expect("the executions count");
     assert_eq!(
         recorded.iter().map(|count| count.rows).collect::<Vec<_>>(),
         [i64::try_from(burst_len).expect("a small burst") + 3 + offered],

@@ -252,8 +252,7 @@ impl VerificationControl<'_> {
             return Err(not_found(execution_id, target));
         };
         let (_, outcome) = retained
-            .outcome::<OutcomeDetails>()
-            .await?
+            .outcome::<OutcomeDetails>()?
             .ok_or_else(|| execution_not_found(execution_id))?;
         let found = match self.select_review(caller, &identity, &outcome).await {
             Some(ReportSelection::One { source, report }) => {

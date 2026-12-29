@@ -417,7 +417,7 @@ fn execution_read_admits_only_managed_verification_tables() {
             ),
         ))],
     );
-    let results = resolved(BifrostNamespace::Verification, "results");
+    let results = resolved(BifrostNamespace::Verification, "approvals");
     let logs = resolved(BifrostNamespace::Logs, "records");
     authorize_resolved_tables(&family, &results, None)
         .expect("execution read admits the verification table");
@@ -799,7 +799,7 @@ async fn assert_family_scoped_reads(session: &SessionContext) {
     }
 }
 
-/// A session whose `bifrost.verification.results` and `.evidence` hold
+/// A session whose `bifrost.verification.approvals` and `.evidence` hold
 /// one row under each of two Repository families, `payments` and
 /// `other`, plus one row with no trusted parent. Each row's `detail` is a
 /// Variant document naming its own head commit.
@@ -833,7 +833,7 @@ async fn masked_verification_columns_keep_their_metadata() {
     let plan = Oracle::plan_logical(
         &session,
         &family,
-        &statement("SELECT result_id FROM bifrost.verification.results"),
+        &statement("SELECT result_id FROM bifrost.verification.approvals"),
         &[],
         None,
     )
@@ -902,7 +902,7 @@ pub(super) fn verification_session() -> SessionContext {
     )
     .expect("fixture batch builds");
     let provider = MemorySchemaProvider::new();
-    for name in ["results", "evidence"] {
+    for name in ["approvals", "evidence"] {
         let table = datafusion::datasource::MemTable::try_new(
             Arc::clone(&schema),
             vec![vec![batch.clone()]],
@@ -973,24 +973,24 @@ async fn assert_family_card_scope_queries(
 ) {
     for (sql, expected) in [
         (
-            "SELECT result_id FROM bifrost.verification.results",
+            "SELECT result_id FROM bifrost.verification.approvals",
             vec!["p1"],
         ),
         (
-            "SELECT result_id FROM bifrost.verification.results WHERE subject_name = 'other'",
+            "SELECT result_id FROM bifrost.verification.approvals WHERE subject_name = 'other'",
             vec![],
         ),
         (
-            "SELECT count(*) FROM bifrost.verification.results",
+            "SELECT count(*) FROM bifrost.verification.approvals",
             vec!["1"],
         ),
         (
-            "SELECT r.result_id FROM bifrost.verification.results r \
+            "SELECT r.result_id FROM bifrost.verification.approvals r \
              JOIN bifrost.verification.evidence e ON r.result_id = e.result_id",
             vec!["p1"],
         ),
         (
-            "SELECT result_id FROM bifrost.verification.results WHERE result_id IN \
+            "SELECT result_id FROM bifrost.verification.approvals WHERE result_id IN \
              (SELECT result_id FROM bifrost.verification.evidence)",
             vec!["p1"],
         ),
@@ -1000,7 +1000,7 @@ async fn assert_family_card_scope_queries(
             vec!["p1"],
         ),
         (
-            "SELECT result_id FROM bifrost.verification.results WHERE \
+            "SELECT result_id FROM bifrost.verification.approvals WHERE \
              CAST(CASE WHEN subject_name = 'other' THEN 'hidden' ELSE '1' END AS BIGINT) = 1",
             vec!["p1"],
         ),
@@ -1014,10 +1014,10 @@ async fn assert_family_card_scope_queries(
     // A Variant read by key plans and executes over the masked column,
     // directly, under a table alias and inside a joined subquery.
     for sql in [
-        "SELECT detail -> 'head' ->> 'sha' FROM bifrost.verification.results",
-        "SELECT r.detail -> 'head' ->> 'sha' FROM bifrost.verification.results r",
-        "SELECT variant_get_text(detail -> 'head', 'sha') FROM bifrost.verification.results",
-        "SELECT s.sha FROM bifrost.verification.results r LEFT JOIN \
+        "SELECT detail -> 'head' ->> 'sha' FROM bifrost.verification.approvals",
+        "SELECT r.detail -> 'head' ->> 'sha' FROM bifrost.verification.approvals r",
+        "SELECT variant_get_text(detail -> 'head', 'sha') FROM bifrost.verification.approvals",
+        "SELECT s.sha FROM bifrost.verification.approvals r LEFT JOIN \
          (SELECT e.result_id, e.detail -> 'head' ->> 'sha' AS sha \
          FROM bifrost.verification.evidence e) s ON s.result_id = r.result_id",
     ] {
@@ -1075,7 +1075,7 @@ async fn verification_rows_are_filtered_by_the_readers_card_scope() {
         query_sorted_first_column(
             &session,
             &exact,
-            "SELECT result_id FROM bifrost.verification.results"
+            "SELECT result_id FROM bifrost.verification.approvals"
         )
         .await,
         vec!["p1"]
@@ -1084,7 +1084,7 @@ async fn verification_rows_are_filtered_by_the_readers_card_scope() {
         query_sorted_first_column(
             &session,
             &table_only,
-            "SELECT count(*) FROM bifrost.verification.results"
+            "SELECT count(*) FROM bifrost.verification.approvals"
         )
         .await,
         vec!["0"]
@@ -1093,7 +1093,7 @@ async fn verification_rows_are_filtered_by_the_readers_card_scope() {
         query_sorted_first_column(
             &session,
             &tenant_wide,
-            "SELECT result_id FROM bifrost.verification.results"
+            "SELECT result_id FROM bifrost.verification.approvals"
         )
         .await,
         vec!["o1", "p1"]
@@ -1701,9 +1701,9 @@ fn nested_verify_discovery_query_validates_on_constrained_stacks() {
         assert_eq!(
             tables.expect("the discovery query validates"),
             [
-                "bifrost.verification.execution_events",
-                "bifrost.verification.execution_inputs",
-                "bifrost.verification.results",
+                "bifrost.verification.approvals",
+                "bifrost.verification.execution_history",
+                "bifrost.verification.executions",
             ]
         );
     }

@@ -17,7 +17,8 @@ use wyrd_spec::verification::state::{ExecutionState, TerminalFailure};
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
 use super::{HistoryAccount, Need, Reserved, owed};
-use crate::state::tests::{row, succeeded};
+use crate::progress::tests::Admitted;
+use crate::state::tests::succeeded;
 
 /// The first attempt of `step`.
 ///
@@ -66,7 +67,7 @@ fn failed(length: usize) -> Fact<'static> {
 /// An account of an execution that recorded `recorded` and settled nothing.
 fn account(recorded: Extent) -> HistoryAccount {
     let ledger = ByteLedger::new(u64::MAX);
-    HistoryAccount::new(&ledger, recorded, &ExecutionState::fresh())
+    HistoryAccount::new(&ledger, recorded, &ExecutionState::default())
 }
 
 /// The most the first attempt of `step` records within `bound`.
@@ -368,14 +369,14 @@ fn a_restart_rebuilds_the_same_account() {
         admission_at: DateTime::UNIX_EPOCH,
     };
     let input = Admission {
-        identity: row().identity,
+        identity: Admitted::new().identity,
         inputs: BTreeMap::new(),
         routes: BTreeMap::new(),
         source: None,
     };
     let mut revisions = vec![Candidate::input(key, &input, &ledger).expect("fits")];
     let mut chain = revisions[0].chain();
-    let mut live = HistoryAccount::new(&ledger, chain.extent(), &ExecutionState::fresh());
+    let mut live = HistoryAccount::new(&ledger, chain.extent(), &ExecutionState::default());
     let (a, b) = (attempt("a"), attempt("b"));
     let (large, small) = ("x".repeat(600_000), succeeded("b", 1));
     let result = succeeded("a", 1);
@@ -415,7 +416,7 @@ fn a_restart_rebuilds_the_same_account() {
 #[test]
 fn pressure_is_not_exhaustion() {
     let ledger = ByteLedger::new(1 << 20);
-    let mut account = HistoryAccount::new(&ledger, Extent::default(), &ExecutionState::fresh());
+    let mut account = HistoryAccount::new(&ledger, Extent::default(), &ExecutionState::default());
     let need = effect("a", Some(EffectBound::returning(300_000)));
     let elsewhere = ledger.try_charge(1 << 19).expect("free");
     assert_eq!(account.reserve(&need, None), Reserved::Pressure);

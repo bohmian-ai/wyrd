@@ -3211,7 +3211,7 @@ async fn console_account_read_budget_and_zero_bifrost() {
                 .uri(format!("/v1/tenants/{tenant}/query"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" })
+                    json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.executions" })
                         .to_string(),
                 ))
                 .expect("oracle probe builds"),
@@ -4072,7 +4072,7 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
     let foreign_cancel_dispatches = foreign_stmts
         .iter()
         .filter(|(_, sql)| {
-            sql.contains("UPDATE wyrd.verifier_executions") && sql.contains("cancelled")
+            sql.contains("UPDATE wyrd.verification_queue") && sql.contains("cancelled")
         })
         .count();
     assert_eq!(
@@ -4123,7 +4123,7 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
     let same_origin_cancel_dispatches = same_origin_stmts
         .iter()
         .filter(|(_, sql)| {
-            sql.contains("UPDATE wyrd.verifier_executions") && sql.contains("cancelled")
+            sql.contains("UPDATE wyrd.verification_queue") && sql.contains("cancelled")
         })
         .count();
     assert_eq!(
@@ -4275,6 +4275,20 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    // The runtime starts only here, so nothing ran the execution before it was
+    // cancelled, and publishes it.
+    let runtime =
+        wyrd_server_verification::VerificationRuntime::builder(server.state().verification_state())
+            .build()
+            .expect("the runtime composes");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let publishing = tokio::spawn(runtime.run(stop.clone()));
+    server
+        .await_executions_published()
+        .await
+        .expect("the cancelled execution is published");
+    stop.cancel();
+    publishing.await.expect("the runtime stops");
     server.flush_bifrost().await.expect("flush bifrost");
 
     let bifrost_a = wyrd_client::bifrost::Bifrost::query_only(&client_a);
@@ -4315,7 +4329,7 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
 
     let exec_rows: Vec<Value> = bifrost_a
         .sql_as(
-            "SELECT execution_id FROM bifrost.verification.execution_inputs WHERE execution_id = $1",
+            "SELECT execution_id FROM bifrost.verification.executions WHERE execution_id = $1",
             &[wyrd_spec::vala::api::QueryParam::String(exec_id.clone())],
         )
         .await

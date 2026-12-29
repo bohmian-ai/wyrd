@@ -4857,7 +4857,7 @@ test(
       const recorded = new Map(
         (
           await api.rows(
-            `SELECT execution_id, recorded_at FROM bifrost.verification.execution_inputs WHERE execution_id IN ('${completed.join("', '")}')`,
+            `SELECT execution_id, admission_at FROM bifrost.verification.executions WHERE execution_id IN ('${completed.join("', '")}')`,
           )
         ).map(([id, at]) => [String(id), new Date(String(at)).toISOString().slice(0, 19).replace('T', ' ')]),
       );
@@ -4879,7 +4879,7 @@ test(
 test(
   'Reviews open from Verify and an execution at the admitting set',
   async () => {
-    const { fixture, reviews } = reviewsFixture('selectedReviews');
+    const { fixture, reviews } = reviewsFixture();
     const api = await TenantApi.open(fixture);
     const tenant = api.tenant.key;
     const [older, newer] = await Promise.all([recordedMembers(api, reviews.older), recordedMembers(api, reviews.newer)]);
@@ -4951,7 +4951,7 @@ test(
 test(
   "Reviews deny a Repository outside the reader's scope",
   async () => {
-    const { fixture, reviews } = reviewsFixture('selectedReviews');
+    const { fixture, reviews } = reviewsFixture();
     const api = await TenantApi.open(fixture);
     const tenant = api.tenant.key;
     const older = await recordedMembers(api, reviews.older);
@@ -5052,8 +5052,8 @@ test(
       const newestEight = () =>
         api.rows(
           "SELECT i.execution_id, r.generation, r.repository_policy_ref['version'] AS version " +
-            'FROM bifrost.verification.execution_inputs i JOIN bifrost.github.pull_request_reviews r ON r.execution_id = i.execution_id ' +
-            'ORDER BY i.recorded_at DESC, i.execution_id DESC LIMIT 8',
+            'FROM bifrost.verification.executions i JOIN bifrost.github.pull_request_reviews r ON r.execution_id = i.execution_id ' +
+            'ORDER BY i.admission_at DESC, i.execution_id DESC LIMIT 8',
         );
       const versions = async () => (await newestEight()).map(([, , version]) => String(version)).toSorted();
       await expect.poll(versions, { timeout: 30_000 }).toEqual([...Array(5).fill('1.1.0'), ...Array(3).fill('1.2.0')]);

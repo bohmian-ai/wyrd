@@ -360,15 +360,10 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let queue = if self.server.state().postgres.wyrd().selects_progress() {
-            "wyrd.verification_queue"
-        } else {
-            "wyrd.verifier_executions"
-        };
-        let execution: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT execution_id FROM {queue}
-              WHERE origin = 'pull_request' AND pull_request->'head'->>'sha' = $1"
-        )))
+        let execution: Uuid = sqlx::query_scalar(
+            "SELECT execution_id FROM wyrd.verification_queue
+              WHERE origin = 'pull_request' AND pull_request->'head'->>'sha' = $1",
+        )
         .bind(head)
         .fetch_one(&mut **conn.transaction())
         .await
@@ -499,14 +494,26 @@ impl Deployment {
         result["structuredContent"].clone()
     }
 
-    /// `GET uri` as the editor.
+    /// `GET uri` as the editor, once what it reads is visible.
     ///
     /// # Panics
-    /// Panics when the read is not `200 OK` JSON.
+    /// Panics when the read is not `200 OK` JSON, or stays unavailable for
+    /// twenty seconds.
     pub(super) async fn get(&self, uri: &str) -> Value {
-        let (status, body) = self.answer(uri).await;
-        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-        body
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (status, body) = self.answer(uri).await;
+            if status == StatusCode::OK {
+                return body;
+            }
+            // A row that advances while its history is read is retryable.
+            assert_eq!(
+                body["code"], "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE",
+                "{uri}: {body}"
+            );
+            assert!(tokio::time::Instant::now() < deadline, "{uri}: {body}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     /// Whatever `GET uri` answers the editor.
@@ -1235,17 +1242,17 @@ async fn unreadable_execution_history_is_retried_and_never_a_first_review() {
          BEGIN
              SELECT string_agg(quote_ident(column_name), ', ') INTO visible
                FROM information_schema.columns
-              WHERE table_schema = 'wyrd' AND table_name = 'verifier_executions'
+              WHERE table_schema = 'wyrd' AND table_name = 'verification_queue'
                 AND column_name <> 'pr_source_extracted';
              FOR grantee IN
                  SELECT DISTINCT g.grantee FROM information_schema.role_table_grants g
-                  WHERE g.table_schema = 'wyrd' AND g.table_name = 'verifier_executions'
+                  WHERE g.table_schema = 'wyrd' AND g.table_name = 'verification_queue'
                     AND g.privilege_type = 'SELECT'
                     AND g.grantee <> (SELECT tableowner FROM pg_tables
-                                       WHERE schemaname = 'wyrd' AND tablename = 'verifier_executions')
+                                       WHERE schemaname = 'wyrd' AND tablename = 'verification_queue')
              LOOP
-                 EXECUTE format('REVOKE SELECT ON wyrd.verifier_executions FROM %I', grantee);
-                 EXECUTE format('GRANT SELECT (%s) ON wyrd.verifier_executions TO %I', visible, grantee);
+                 EXECUTE format('REVOKE SELECT ON wyrd.verification_queue FROM %I', grantee);
+                 EXECUTE format('GRANT SELECT (%s) ON wyrd.verification_queue TO %I', visible, grantee);
              END LOOP;
          END $$",
     )
@@ -1286,7 +1293,7 @@ async fn unreadable_execution_history_is_retried_and_never_a_first_review() {
         "no source is acquired"
     );
     let extracted: bool = sqlx::query_scalar(
-        "SELECT pr_source_extracted FROM wyrd.verifier_executions WHERE execution_id = $1",
+        "SELECT pr_source_extracted FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution)
     .fetch_one(&admin)
@@ -1613,7 +1620,7 @@ async fn recovery_reuses_the_accepted_extraction_after_library_contexts_expire()
         .await
         .expect("tenant connection opens");
     let expired = sqlx::query(
-        "UPDATE wyrd.verifier_executions SET lease_expires_at = statement_timestamp()
+        "UPDATE wyrd.verification_queue SET lease_expires_at = statement_timestamp()
           WHERE execution_id = $1 AND status = 'running'",
     )
     .bind(execution)
@@ -1698,7 +1705,7 @@ async fn recovery_reuses_the_accepted_extraction_after_library_contexts_expire()
         .await
         .expect("tenant connection opens");
     let extracted: bool = sqlx::query_scalar(
-        "SELECT pr_source_extracted FROM wyrd.verifier_executions WHERE execution_id = $1",
+        "SELECT pr_source_extracted FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution)
     .fetch_one(&mut **conn.transaction())

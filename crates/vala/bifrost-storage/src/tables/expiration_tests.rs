@@ -47,12 +47,12 @@ const BUILTIN_LAYOUT_LEDGER: &[(&str, &str, &str, PartitionTransformWire, &[&str
     ),
     (
         "verification",
-        "results",
-        "ended_at",
+        "executions",
+        "admission_at",
         PartitionTransformWire::Day,
         &[
+            "execution_id",
             "result_id",
-            "execution_id",
             "verifier_card_uid",
             "binding_id",
             "group_id",
@@ -60,29 +60,10 @@ const BUILTIN_LAYOUT_LEDGER: &[(&str, &str, &str, PartitionTransformWire, &[&str
     ),
     (
         "verification",
-        "execution_inputs",
-        "recorded_at",
+        "execution_history",
+        "admission_at",
         PartitionTransformWire::Day,
-        &[
-            "execution_id",
-            "verifier_card_uid",
-            "binding_id",
-            "group_id",
-        ],
-    ),
-    (
-        "verification",
-        "execution_outputs",
-        "ended_at",
-        PartitionTransformWire::Day,
-        &["result_id", "execution_id"],
-    ),
-    (
-        "verification",
-        "execution_events",
-        "occurred_at",
-        PartitionTransformWire::Day,
-        &["event_id", "execution_id", "verifier_card_uid"],
+        &["execution_id"],
     ),
     (
         "verification",

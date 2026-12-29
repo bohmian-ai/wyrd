@@ -2,9 +2,9 @@
 //!
 //! Every queued execution, a caller's submission, a scheduled or group
 //! candidate or a reserved pull-request execution, is submitted through
-//! [`vala_verify::VerificationEngine::submit`], which stages its
-//! [`QueuedInput`] on the Scribe outbox with its [`Queued`] admission; once
-//! Scribe acknowledges that row, and only then, `SubmissionQueue` stages it
+//! [`vala_verify::VerificationEngine::submit_history`], which stages its
+//! input's history on the Scribe outbox with its [`Queued`] admission; once
+//! Scribe acknowledges every frame, and only then, `SubmissionQueue` stages it
 //! here as [`Acknowledged`] work without waiting. No execution is runnable
 //! before that acknowledgement. The generic [`Outbox`]
 //! owns the bounded queue, per-lane batching, retry with backoff, and
@@ -21,9 +21,8 @@
 //! [`VerifierExecutionQueue::accept_grouped`], which move the expected
 //! cursor or consume the selected pending activity in the same transaction;
 //! pull-request executions, reserved before their inputs were staged, are
-//! made due through [`VerifierExecutionQueue::activate_pull_requests`], or,
-//! when their acknowledged input is what the row must select, through
-//! [`VerifierExecutionQueue::select_pull_request_inputs`].
+//! made due with their acknowledged input selected through
+//! [`VerifierExecutionQueue::activate_pull_requests`].
 //! Replay, idempotency conflicts, and refusals are decided there, so a
 //! repeated batch accepts nothing twice. The writer grants no authority: each
 //! execution runs under the authority accepted or frozen with it. Losses
@@ -49,12 +48,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_verify::{ClaimSettlement, Settled, VerificationQueue};
 use wyrd_runtime::outbox::{Outbox, OutboxLimits, OutboxSink, Reservation};
-use wyrd_server_outbox::{QueuedHandoff, ResultRow, ScribeWrite};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Admitted, Completion, EnqueueOutcome, SubmissionOutcome, VerifierExecutionQueue,
+    Admission, Completion, EnqueueOutcome, SubmissionOutcome, VerifierExecutionQueue,
 };
 use wyrd_sql::{SqlError, WyrdPostgres};
 
@@ -65,13 +62,12 @@ use super::fault::Hold;
 use super::group_commit::CommitError;
 use super::runner::{HostedLease, LateRelease, VerifierRunner};
 use super::scheduler::InFlight;
-use wyrd_server_outbox::{ScribeOutbox, stage_cancelled};
 
-/// One queued execution whose input record Scribe acknowledged, or one refused
+/// One queued execution whose input Scribe acknowledged, or one refused
 /// before it had any.
 ///
 /// Constructed only by `SubmissionQueue::admit`, which the verification
-/// engine calls once Scribe acknowledges the input row or for a refused
+/// engine calls once Scribe acknowledges the input or for a refused
 /// submission that records none, so the queue writer admits nothing runnable
 /// whose inputs are not durable.
 #[derive(Debug, Clone)]
@@ -82,44 +78,6 @@ impl Acknowledged {
     #[must_use]
     pub const fn queued(&self) -> &Queued {
         &self.0
-    }
-}
-
-/// One queued execution's input record, attributed to the subject and actor
-/// its admission runs under.
-pub struct QueuedInput {
-    /// The `bifrost.verification.execution_inputs` row.
-    row: ResultRow,
-    /// Who Scribe stamps on the row.
-    attribution: Attribution,
-    /// The admission's lane, which its input shares so one key's retries are
-    /// also acknowledged in arrival order.
-    lane: u64,
-}
-
-impl QueuedInput {
-    /// The input `row` of the execution `queued` admits.
-    #[must_use]
-    pub fn new(row: ResultRow, queued: &Queued) -> Self {
-        Self {
-            row,
-            attribution: queued.admission.attribution(),
-            lane: SubmissionSink::admission_lane(&queued.admission),
-        }
-    }
-
-    /// The Scribe write of this input, which calls `acknowledged` once when
-    /// Scribe has acknowledged the row and drops it when the row is lost.
-    #[must_use]
-    pub fn into_write(
-        self,
-        acknowledged: impl FnOnce(DataTenantId) + Send + 'static,
-    ) -> ScribeWrite {
-        ScribeWrite::ExecutionInputs {
-            row: self.row,
-            attribution: self.attribution,
-            queued: Some(QueuedHandoff::new(self.lane, acknowledged)),
-        }
     }
 }
 
@@ -184,8 +142,8 @@ impl VerificationQueue for SubmissionQueue {
         runner.run_claims(stop).await;
     }
 
-    /// Renew `runner`'s leases on the PostgreSQL clock, and publish what a
-    /// progress-selecting queue committed.
+    /// Renew `runner`'s leases on the PostgreSQL clock, and publish the
+    /// lifecycle versions the queue committed.
     ///
     /// # Panics
     /// As [`VerifierRunner::run_renewals`].
@@ -281,9 +239,6 @@ pub struct SubmissionSink {
     /// Notified once per commit that queued at least one new execution; it
     /// stores a single notification while no claim loop waits.
     accepted: Arc<Notify>,
-    /// The process Scribe outbox each committed batch's admission-time
-    /// cancellations are recorded on.
-    scribe: Arc<ScribeOutbox>,
     /// Test-only hold of the next committed batch before anyone is answered.
     #[cfg(any(test, feature = "test-support"))]
     answers: Mutex<Option<Hold>>,
@@ -293,21 +248,19 @@ pub struct SubmissionSink {
 }
 
 impl SubmissionSink {
-    /// Start the process submission outbox over `postgres`, recording
-    /// admission-time cancellations on `scribe`.
+    /// Start the process submission outbox over `postgres`.
     ///
     /// # Panics
     /// Panics when called outside a Tokio runtime, because the writer task is
     /// spawned immediately.
     #[must_use]
-    pub fn outbox(postgres: WyrdPostgres, scribe: Arc<ScribeOutbox>) -> Arc<SubmissionOutbox> {
+    pub fn outbox(postgres: WyrdPostgres) -> Arc<SubmissionOutbox> {
         Outbox::new(
             Self {
                 postgres,
                 queue: VerifierExecutionQueue::default(),
                 verifier_cards: Arc::default(),
                 accepted: Arc::new(Notify::new()),
-                scribe,
                 #[cfg(any(test, feature = "test-support"))]
                 answers: Mutex::default(),
                 #[cfg(any(test, feature = "test-support"))]
@@ -458,7 +411,6 @@ impl OutboxSink for SubmissionSink {
         let mut replies = Vec::new();
         let mut candidates = Vec::new();
         let mut pull_requests = Vec::new();
-        let mut selected = Vec::new();
         let mut pull_request_replies = Vec::new();
         for item in items {
             match &item.queued().admission {
@@ -473,10 +425,8 @@ impl OutboxSink for SubmissionSink {
                     candidates.push((admission.binding_id, candidate));
                 }
                 Admission::PullRequest(admission) => {
-                    match admission.input {
-                        Some(input) => selected.push((admission.execution_id, input)),
-                        None => pull_requests.push(admission.execution_id),
-                    }
+                    pull_requests
+                        .extend(admission.input.map(|input| (admission.execution_id, input)));
                     pull_request_replies.push(item.queued().reply.as_ref());
                 }
             }
@@ -506,14 +456,12 @@ impl OutboxSink for SubmissionSink {
                 refusals.insert(pair, refusal);
             }
         }
-        let Admitted {
-            outcome: outcomes,
-            mut cancelled,
-        } = self
+        let outcomes = self
             .queue
             .accept_submissions(&mut conn, &submissions, &refusals)
             .await
-            .map_err(SqlError::Query)?;
+            .map_err(SqlError::Query)?
+            .outcome;
         let mut admitted = Vec::with_capacity(candidates.len());
         for (_, candidate) in &candidates {
             let outcome = match candidate {
@@ -525,21 +473,13 @@ impl OutboxSink for SubmissionSink {
                 }
                 Admission::Submitted(_) | Admission::PullRequest(_) => continue,
             };
-            let outcome = outcome.map_err(SqlError::Query)?;
-            cancelled.extend(outcome.cancelled);
-            admitted.push(outcome.outcome);
+            admitted.push(outcome.map_err(SqlError::Query)?.outcome);
         }
-        let activated = if selected.is_empty() {
-            self.queue
-                .activate_pull_requests(&mut conn, &pull_requests)
-                .await
-        } else {
-            self.queue
-                .select_pull_request_inputs(&mut conn, &selected)
-                .await
-        }
-        .map_err(SqlError::Query)?;
-        let occurred_at = chrono::Utc::now();
+        let activated = self
+            .queue
+            .activate_pull_requests(&mut conn, &pull_requests)
+            .await
+            .map_err(SqlError::Query)?;
         conn.commit().await?;
         #[cfg(any(test, feature = "test-support"))]
         self.wait_answers().await;
@@ -547,9 +487,6 @@ impl OutboxSink for SubmissionSink {
         if !candidates.is_empty() && self.lose_reply.swap(false, Ordering::SeqCst) {
             let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
             return Err(SqlError::Query(lost.into()));
-        }
-        if !self.postgres.selects_progress() {
-            stage_cancelled(&self.scribe, tenant, cancelled, occurred_at);
         }
         if outcomes
             .iter()

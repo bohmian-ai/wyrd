@@ -1,11 +1,12 @@
-//! The prospective `verification_progress` migration, on a database of its
-//! own: what it keeps, what it refuses, every queue transition across two
+//! The `verification_progress` migration, on a database of its own: what it
+//! keeps, what it refuses, every queue transition across two
 //! tenants on the relation it installs, and the fenced advance and
 //! reconciliation of selected progress.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
+use sqlx::PgPool;
 use tracing::Instrument as _;
 use wyrd_dev_fixtures::pg::PgFixture;
 use wyrd_dev_fixtures::statements::StatementCapture;
@@ -17,8 +18,11 @@ use wyrd_sql::queries::verifier_executions::{
     PendingLifecycle, ProgressAdvance, ProgressPointer, PublishedLifecycle, RetryOutcome,
     Settlement, Submission, SubmittedInput, VerifierExecutionQueue,
 };
-use wyrd_sql::{TenantConn, WyrdPostgres};
+use wyrd_sql::{OperatorPool, TenantConn, WyrdPostgres};
 
+use super::pg_migration::pg_tests::{
+    PRE_VERIFICATION_PROGRESS_VERSION, database_at, migrate_under_lease,
+};
 use super::pg_verifier_executions::{
     actor, authority, claim, custom_drift, declare_service, engine_error, register_verifier,
     request, status, submission,
@@ -29,9 +33,8 @@ use super::pg_verifier_executions::{
 /// relation the same under either name.
 ///
 /// # Panics
-/// Panics when the superuser pool does not open or the catalog cannot be read.
-async fn inventory(fixture: &PgFixture, relation: &str) -> Vec<String> {
-    let pool = fixture.superuser_pool().expect("superuser pool");
+/// Panics when the catalog cannot be read.
+async fn inventory(pool: &PgPool, relation: &str) -> Vec<String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "WITH rel AS (
              SELECT oid, relrowsecurity, relforcerowsecurity, relowner, relacl
@@ -54,7 +57,7 @@ async fn inventory(fixture: &PgFixture, relation: &str) -> Vec<String> {
            FROM rel, aclexplode(rel.relacl) a",
     )
     .bind(relation)
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await
     .expect("the relation's catalog reads");
     rows.into_iter()
@@ -74,17 +77,16 @@ async fn inventory(fixture: &PgFixture, relation: &str) -> Vec<String> {
 /// Panics when the migration fails, repeats or loses any of those.
 #[tokio::test]
 async fn verification_progress_renames_the_queue_in_place_once() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
-    let pool = fixture.superuser_pool().expect("assertion pool");
-    let before = inventory(&fixture, "verifier_executions").await;
+    let database = database_at(PRE_VERIFICATION_PROGRESS_VERSION).await;
+    let pool = database.migrator_pool();
+    let before = inventory(pool, "verifier_executions").await;
     assert!(
         before.iter().any(|row| row.starts_with("trigger "))
             && before.iter().any(|row| row.starts_with("grant UPDATE")),
         "the inventory sees the queue: {before:#?}"
     );
 
-    fixture
-        .apply_verification_progress()
+    migrate_under_lease(pool)
         .await
         .expect("the migration applies");
     let recorded = || async {
@@ -92,29 +94,26 @@ async fn verification_progress_renames_the_queue_in_place_once() {
             "SELECT version, checksum, success, installed_on FROM wyrd._sqlx_migrations
               WHERE description = 'verification progress'",
         )
-        .fetch_all(&pool)
+        .fetch_all(pool)
         .await
         .expect("the ledger reads")
     };
     let first = recorded().await;
-    fixture
-        .apply_verification_progress()
+    migrate_under_lease(pool)
         .await
         .expect("an unchanged rerun succeeds");
 
     assert_eq!(first.len(), 1, "one recorded application");
     assert_eq!(recorded().await, first, "a rerun records nothing");
-    let after = inventory(&fixture, "verification_queue").await;
+    let after = inventory(pool, "verification_queue").await;
     for kept in &before {
         assert!(after.contains(kept), "the rename lost {kept}");
     }
     assert!(
-        inventory(&fixture, "verifier_executions").await.is_empty(),
+        inventory(pool, "verifier_executions").await.is_empty(),
         "nothing answers to the old name"
     );
-    fixture
-        .wyrd_postgres()
-        .validate_schema()
+    wyrd_sql::verify_schema(&OperatorPool::from(pool.clone()))
         .await
         .expect("the renamed queue passes the serving checks");
 }
@@ -203,13 +202,10 @@ async fn claims(conn: &mut TenantConn<'_>, limit: u32) -> Vec<ClaimedExecution> 
 }
 
 /// `claimed`'s advance from its selected revision to `next` repeated.
-///
-/// # Panics
-/// Panics when the claim carries no selected revision.
 fn advance(claimed: &ClaimedExecution, next: u8) -> ProgressAdvance {
     ProgressAdvance {
         lease: claimed.lease,
-        previous: claimed.progress.expect("a selected revision").selected,
+        previous: claimed.progress.selected,
         next_digest: [next; 32],
     }
 }
@@ -241,9 +237,7 @@ async fn expire_leases(conn: &mut TenantConn<'_>) {
 /// tenant's transition changes the other's work.
 #[tokio::test]
 async fn every_queue_transition_serves_two_tenants_on_the_renamed_relation() {
-    let fixture = PgFixture::start_selecting_progress()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let queue = VerifierExecutionQueue::default();
     let other = fixture
         .seed_additional_tenant("other-tenant")
@@ -288,7 +282,7 @@ async fn every_queue_transition_serves_two_tenants_on_the_renamed_relation() {
             let Some(SubmittedInput::Acknowledged(AcknowledgedInput { digest, .. })) = input else {
                 panic!("the claimed execution was submitted with an input: {input:?}");
             };
-            let progress = claim.progress.expect("a claim carries its selection");
+            let progress = claim.progress;
             assert_eq!(
                 progress.selected,
                 ProgressPointer {
@@ -402,9 +396,7 @@ async fn every_queue_transition_serves_two_tenants_on_the_renamed_relation() {
 /// Panics when an invalid pair is stored or a refusal selects its input.
 #[tokio::test]
 async fn the_queue_refuses_an_invalid_selection() {
-    let fixture = PgFixture::start_selecting_progress()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = Tenant::register(fixture.wyrd_postgres(), fixture.data_tenant_id()).await;
     let mut conn = tenant.conn().await;
     let admitted = tenant.admit(&mut conn, 1).await.remove(0);
@@ -473,9 +465,7 @@ async fn the_queue_refuses_an_invalid_selection() {
 /// healthy one does not, or an observation differs.
 #[tokio::test]
 async fn stale_advances_lose_alone_and_a_takeover_inherits_the_selection() {
-    let fixture = PgFixture::start_selecting_progress()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let queue = VerifierExecutionQueue::default();
     let tenant = Tenant::register(fixture.wyrd_postgres(), fixture.data_tenant_id()).await;
     let mut conn = tenant.conn().await;
@@ -542,7 +532,7 @@ async fn stale_advances_lose_alone_and_a_takeover_inherits_the_selection() {
     let inherited = reclaimed
         .iter()
         .find(|claim| claim.lease.execution_id == taken.lease.execution_id)
-        .and_then(|claim| claim.progress)
+        .map(|claim| claim.progress)
         .expect("the reclaim carries its selection");
     assert_eq!(
         inherited.selected,
@@ -563,9 +553,7 @@ async fn stale_advances_lose_alone_and_a_takeover_inherits_the_selection() {
 async fn progress_reads_and_advances_cost_one_statement_at_any_size() {
     let capture = StatementCapture::installed(&["measured"]);
     for count in [1_u8, 50] {
-        let fixture = PgFixture::start_selecting_progress()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let queue = VerifierExecutionQueue::default();
         let tenant = Tenant::register(fixture.wyrd_postgres(), fixture.data_tenant_id()).await;
         let mut conn = tenant.conn().await;
@@ -654,9 +642,7 @@ async fn clear(conn: &mut TenantConn<'_>, execution_id: ExecutionId, version: i6
 /// Panics when a version, instant or mark changes otherwise.
 #[tokio::test]
 async fn only_committed_lifecycle_changes_are_published() {
-    let fixture = PgFixture::start_selecting_progress()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let queue = VerifierExecutionQueue::default();
     let tenant = Tenant::register(fixture.wyrd_postgres(), fixture.data_tenant_id()).await;
 
@@ -814,9 +800,7 @@ async fn only_committed_lifecycle_changes_are_published() {
 async fn pending_pages_and_clears_cost_one_statement_at_any_size() {
     let capture = StatementCapture::installed(&["measured"]);
     for count in [1_u8, 50] {
-        let fixture = PgFixture::start_selecting_progress()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let operator = fixture
             .wyrd_postgres()
             .operator_pool()

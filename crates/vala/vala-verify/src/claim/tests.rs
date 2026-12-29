@@ -1,12 +1,11 @@
-//! One claim over an in-memory host: a stored revision, a scripted engine
-//! outcome, accepted approvals, held records and a fenced queue, with no
-//! server.
+//! One claim over an in-memory host: a selected history, a scripted engine
+//! outcome, accepted approvals and a fenced queue, with no server.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{Notify, Semaphore};
 use vala_verify_eval::{Checkpoints as _, ExecError, ToolCallsOwner};
 use wyrd_spec::ids::{ApprovalId, VerificationResultId};
@@ -17,11 +16,8 @@ use wyrd_spec::verification::state::{ExecutionState, TerminalFailure};
 use wyrd_spec::verification::{TaskId, VerificationVerdict};
 
 use super::*;
-use crate::engine::tests::{MemoryLease, MemoryQueue, MemoryRecording};
-use crate::state::tests::row;
-
-/// The execution every claim here is of.
-static ROW: LazyLock<StateRow> = LazyLock::new(row);
+use crate::engine::tests::{MemoryFrames, MemoryLease, MemoryQueue, MemoryRecording, MemoryWrites};
+use crate::progress::tests::{Admitted, Live};
 
 /// The Verifier every claim here runs unless it sets its own.
 static SPEC: LazyLock<VerifierSpec> = LazyLock::new(|| spec(None));
@@ -41,11 +37,12 @@ enum Engine {
 
 /// One claim's host in memory.
 struct MemoryHost {
-    /// Where the claim's state and result are stored; every write is
-    /// answered unless a test [holds](hold) it.
-    recording: MemoryRecording,
-    /// What reading the newest revision answers.
-    newest: Result<Option<(i64, Value)>, StateError>,
+    /// The claimed execution, its history and its queue.
+    execution: Arc<Admitted>,
+    /// The claim's access to its row.
+    lease: MemoryLease,
+    /// Why the selected history cannot be read, if it cannot.
+    unreadable: Option<StateError>,
     /// How the engine behaves.
     engine: Engine,
     /// What the engine returns.
@@ -58,40 +55,90 @@ struct MemoryHost {
     runs: Mutex<Vec<ExecutionState>>,
     /// Whether the engine was told to defer unlanded traces, once it ran.
     defers_traces: Mutex<Option<bool>>,
-    /// Whether a selected outcome encodes.
-    encodes: bool,
-    /// Cancelled while a selected outcome is being encoded.
-    loses: Option<CancellationToken>,
 }
 
 impl MemoryHost {
-    /// A host whose engine returns `outcome`, holding no revision and no
-    /// decision.
+    /// The first claim of a new execution over storage that answers every
+    /// write, whose engine returns `outcome`.
     fn new(outcome: EngineOutcome) -> Self {
-        let recording = MemoryRecording::default();
-        for release in [&recording.checkpoints.release, &recording.results.release] {
-            release.add_permits(Semaphore::MAX_PERMITS);
-        }
+        Self::claiming(Arc::new(Admitted::new()), outcome)
+    }
+
+    /// As [`Self::new`], over storage that holds every write.
+    fn held(outcome: EngineOutcome) -> Self {
+        Self::claiming(Arc::new(Admitted::held()), outcome)
+    }
+
+    /// A claim of `execution`, whose engine returns `outcome`, before any
+    /// decision.
+    ///
+    /// # Panics
+    /// Panics when the execution is not runnable.
+    fn claiming(execution: Arc<Admitted>, outcome: EngineOutcome) -> Self {
         Self {
-            recording,
-            newest: Ok(None),
+            lease: execution.queue.claim(),
+            execution,
+            unreadable: None,
             engine: Engine::Returns,
             outcome: Mutex::new(Some(outcome)),
             decided: Ok(None),
             reads: AtomicUsize::new(0),
             runs: Mutex::default(),
             defers_traces: Mutex::default(),
-            encodes: true,
-            loses: None,
         }
     }
 
-    /// A host that must not run its engine, answering `newest`.
-    fn idle(newest: Result<Option<(i64, Value)>, StateError>) -> Self {
-        Self {
-            newest,
-            ..Self::new(EngineOutcome::Completed(passed().into()))
+    /// The claim that takes over an execution whose last claim made `change`
+    /// and died, and whose engine returns `outcome`.
+    ///
+    /// # Panics
+    /// Panics when the change is not selected.
+    async fn after(change: impl FnOnce(&Live), outcome: EngineOutcome) -> Self {
+        let execution = Admitted::new();
+        let (state, _lease) = execution.claim();
+        change(&state);
+        state.persisted().await.expect("the change is selected");
+        drop(state);
+        execution.queue.expire();
+        Self::claiming(Arc::new(execution), outcome)
+    }
+
+    /// This claim on its first attempt of three, with a minute left and a
+    /// target that can run.
+    fn claim(&self) -> Claim<'_, ()> {
+        let identity = &self.execution.identity;
+        let abandon = CancellationToken::new();
+        Claim {
+            facts: ClaimFacts {
+                execution_id: self.execution.key.execution,
+                attempt: 1,
+                max_attempts: 3,
+                exhausted: false,
+                claimed_at: Instant::now(),
+                age: Duration::ZERO,
+                remaining: Duration::from_mins(1),
+            },
+            system: Some(PrincipalId::new(uuid::Uuid::now_v7())),
+            target: ClaimTarget::Ready {
+                target: &(),
+                spec: &SPEC,
+                verifier: &identity.verifier,
+                subject: &identity.subject,
+            },
+            lost: abandon.child_token(),
+            stop: CancellationToken::new(),
+            abandon,
         }
+    }
+
+    /// The claimed execution's queue.
+    fn queue(&self) -> &MemoryQueue {
+        &self.execution.queue
+    }
+
+    /// The writes of the claimed execution's progress.
+    fn appends(&self) -> &MemoryWrites<Vec<vala_verify_history::Frame<'static>>> {
+        &self.execution.history().appends
     }
 
     /// The states the engine ran from.
@@ -102,16 +149,15 @@ impl MemoryHost {
         self.runs.lock().expect("runs").clone()
     }
 
-    /// Assert the engine never ran and no revision reached storage.
+    /// Assert the engine never ran and storage was offered only the
+    /// `writes` of the claims before it.
     ///
     /// # Panics
     /// Panics when either happened.
-    fn assert_untouched(&self, case: &str) {
+    fn assert_untouched(&self, writes: usize, case: &str) {
         assert!(self.runs().is_empty(), "{case}: the engine ran");
-        assert!(
-            self.recording.checkpoints.offered().is_empty(),
-            "{case}: a revision was written"
-        );
+        let offered = self.appends().offered().len();
+        assert_eq!(offered, writes, "{case}: a revision was written");
     }
 }
 
@@ -120,21 +166,24 @@ impl ClaimHost for MemoryHost {
     type Recording = MemoryRecording;
     type Queue = MemoryQueue;
 
-    /// The shared in-memory storage.
-    fn recording(&self) -> MemoryRecording {
-        self.recording.clone()
+    /// The execution's progress, advanced under this claim's lease.
+    fn progress(&self, _system: PrincipalId) -> SelectedProgress<MemoryRecording> {
+        self.execution.progress(&self.lease)
     }
 
-    /// The configured answer, counted.
+    /// Every stored frame, counting the read.
     ///
     /// # Errors
     /// Returns the configured [`StateError`].
-    fn stored_state(
+    fn stored_frames(
         &self,
         _system: PrincipalId,
-    ) -> impl Future<Output = Result<Option<(i64, Value)>, StateError>> {
+    ) -> impl Future<Output = Result<MemoryFrames, StateError>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        std::future::ready(self.newest.clone())
+        std::future::ready(match &self.unreadable {
+            Some(error) => Err(error.clone()),
+            None => Ok(self.execution.history().read()),
+        })
     }
 
     /// Behave as configured, then return the outcome.
@@ -162,10 +211,7 @@ impl ClaimHost for MemoryHost {
                 std::future::pending::<()>().await;
             }
             Engine::BreaksState => {
-                self.recording
-                    .checkpoints
-                    .refuse
-                    .store(true, Ordering::SeqCst);
+                self.appends().refuse.store(true, Ordering::SeqCst);
                 state
                     .begin(&Producer::plain(&task("extract"), 1))
                     .expect("the change is recorded in memory");
@@ -207,17 +253,9 @@ impl ClaimHost for MemoryHost {
         }))
     }
 
-    /// The selection itself, completing by its result identity, after losing
-    /// the configured lease.
-    fn result(
-        &self,
-        selected: &TerminalSelection,
-        _attribution: Attribution,
-    ) -> Option<(VerificationResultId, TerminalSelection)> {
-        if let Some(lost) = &self.loses {
-            lost.cancel();
-        }
-        self.encodes.then(|| (selected.result_id, selected.clone()))
+    /// Complete by the selection's result identity.
+    fn completion(&self, selected: &TerminalSelection) -> VerificationResultId {
+        selected.result_id
     }
 }
 
@@ -290,95 +328,18 @@ fn spec(timeout: Option<u32>) -> VerifierSpec {
     serde_json::from_value(spec).expect("Verifier spec")
 }
 
-/// The exact identity [`ROW`] records.
-///
-/// # Panics
-/// Panics when [`ROW`] cannot be built.
-fn identity() -> ExecutionIdentity {
-    ROW.identity.clone()
-}
-
-/// The exact Verifier and subject of [`identity`].
-///
-/// # Panics
-/// Panics when [`ROW`] cannot be built.
-fn cards() -> (CardRef, CardRef) {
-    let identity = identity();
-    (identity.verifier, identity.subject)
-}
-
-/// A first claim of a first attempt of three, with a minute left, whose
-/// target can run.
-///
-/// # Panics
-/// Panics when [`ROW`] or [`SPEC`] cannot be built.
-fn first_claim() -> Claim<'static, ()> {
-    let row = &*ROW;
-    let abandon = CancellationToken::new();
-    Claim {
-        facts: ClaimFacts {
-            tenant: DataTenantId::new_v7(),
-            execution_id: row.execution_id,
-            verifier_uid: &row.verifier_uid,
-            card_uid: &row.card_uid,
-            owner_card_uid: None,
-            run_id: None,
-            group_id: None,
-            deployment_environment: None,
-            subject: row.attribution.sub_principal_id,
-            attempt: 1,
-            max_attempts: 3,
-            exhausted: false,
-            claimed_before: false,
-            claimed_at: Instant::now(),
-            age: Duration::ZERO,
-            remaining: Duration::from_mins(1),
-        },
-        system: Some(row.attribution.act_principal_id),
-        target: ClaimTarget::Ready {
-            target: &(),
-            spec: &SPEC,
-            verifier: &row.identity.verifier,
-            subject: &row.identity.subject,
-        },
-        lost: abandon.child_token(),
-        stop: CancellationToken::new(),
-        abandon,
-    }
-}
-
-/// [`first_claim`] of an execution an earlier claim leased.
-///
-/// # Panics
-/// As [`first_claim`].
-fn reclaim() -> Claim<'static, ()> {
-    let mut claim = first_claim();
-    claim.facts.claimed_before = true;
-    claim
-}
-
 /// A target refused with the code `verifier_unavailable`.
-fn refused(cards: Option<(CardRef, CardRef)>) -> ClaimTarget<'static, ()> {
+fn refused() -> ClaimTarget<'static, ()> {
     ClaimTarget::Refused {
         error: failure("verifier_unavailable", "the Verifier Card cannot be loaded"),
-        cards,
     }
-}
-
-/// `state` as storage holds it at revision 1.
-///
-/// # Panics
-/// Panics when it does not encode.
-fn stored(state: &ExecutionState) -> (i64, Value) {
-    let value = vala_verify_history::encode(state).expect("the state encodes");
-    (1, value)
 }
 
 /// The state and ending of a claim that held its state.
 ///
 /// # Panics
 /// Panics when `end` held none.
-fn held(end: ClaimEnd<MemoryRecording>) -> (RunState<MemoryRecording>, Ending) {
+fn held(end: ClaimEnd<MemoryRecording>) -> (Live, Ending) {
     match end {
         ClaimEnd::Held(state, ending) => (state, ending),
         ClaimEnd::Unrecorded(error) => panic!("unrecorded: {error:?}"),
@@ -397,37 +358,26 @@ fn failed(ending: Ending) -> TerminalFailure {
     }
 }
 
-/// Proves only a reclaim reads state: a first claim starts fresh without the
-/// read, even one that would fail, a reclaim's engine starts from exactly
-/// the stored progress, and a reclaim nothing was stored for starts fresh.
+/// Proves every claim's engine starts from exactly the selected state, read
+/// once: a first claim from an execution nothing happened in, and a later one
+/// from what the claim before it recorded.
 ///
 /// # Panics
-/// Panics when a first claim reads, or an engine starts from other state.
+/// Panics when an engine starts from other state, or a claim reads again.
 #[tokio::test]
-async fn only_a_reclaim_reads_the_state_it_restores() {
-    let unread = MemoryHost {
-        newest: Err(StateError::Unavailable("down".to_owned())),
-        ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
-    };
-    let (_, ending) = held(first_claim().decide(&unread, &HostWork::default()).await);
-    assert!(matches!(ending, Ending::Decided(Decision::Selected(_))));
-    assert_eq!(unread.reads.load(Ordering::SeqCst), 0);
-    assert!(unread.runs()[0].invocations.is_empty());
-
-    let mut progress = ExecutionState::fresh();
-    progress.waiting = BTreeSet::from([slot("ci")]);
-    progress.identity = Some(identity());
-    for (newest, expected) in [
-        (Ok(Some(stored(&progress))), progress.waiting.clone()),
-        (Ok(None), BTreeSet::new()),
+async fn every_claim_starts_from_the_selected_state() {
+    let completed = || EngineOutcome::Completed(passed().into());
+    let waits = BTreeSet::from([slot("ci")]);
+    let wait = |state: &Live| state.wait(waits.clone(), Vec::new()).expect("it waits");
+    for (host, waiting) in [
+        (MemoryHost::new(completed()), BTreeSet::new()),
+        (MemoryHost::after(wait, completed()).await, waits.clone()),
     ] {
-        let host = MemoryHost {
-            newest,
-            ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
-        };
-        held(reclaim().decide(&host, &HostWork::default()).await);
+        let (_, ending) = held(host.claim().decide(&host, &HostWork::default()).await);
+        assert!(matches!(ending, Ending::Decided(Decision::Selected(_))));
         assert_eq!(host.reads.load(Ordering::SeqCst), 1);
-        assert_eq!(host.runs()[0].waiting, expected);
+        assert_eq!(host.runs()[0].waiting, waiting);
+        assert!(host.runs()[0].invocations.is_empty());
     }
 }
 
@@ -440,31 +390,35 @@ async fn only_a_reclaim_reads_the_state_it_restores() {
 /// Panics when a claim ends otherwise, runs, or writes.
 #[tokio::test]
 async fn an_unrecoverable_state_defers_with_its_reason() {
-    for (newest, code) in [
-        (Err(StateError::Busy), RUNTIME_BUSY),
+    for (error, code) in [
+        (StateError::Busy, RUNTIME_BUSY),
         (
-            Err(StateError::Unavailable("down".to_owned())),
+            StateError::Unavailable("down".to_owned()),
             STATE_UNAVAILABLE,
         ),
-        (Ok(Some((1, json!({ "format": 999 })))), STATE_INCOMPATIBLE),
+        (
+            StateError::Incompatible("format 999".to_owned()),
+            STATE_INCOMPATIBLE,
+        ),
     ] {
-        let mut refusal = reclaim();
-        refusal.target = refused(Some(cards()));
-        let mut exhausted = reclaim();
-        exhausted.facts.exhausted = true;
-        for (claim, case) in [
-            (reclaim(), "runnable"),
-            (refusal, "refused"),
-            (exhausted, "exhausted"),
-        ] {
-            let host = MemoryHost::idle(newest.clone());
+        for case in ["runnable", "refused", "exhausted"] {
+            let host = MemoryHost {
+                unreadable: Some(error.clone()),
+                ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
+            };
+            let mut claim = host.claim();
+            match case {
+                "refused" => claim.target = refused(),
+                "exhausted" => claim.facts.exhausted = true,
+                _ => {}
+            }
             let ClaimEnd::Unrecovered(Requeue::Defer(error)) =
                 claim.decide(&host, &HostWork::default()).await
             else {
                 panic!("{case} {code}: the claim did not defer");
             };
             assert_eq!(error.code, code, "{case}");
-            host.assert_untouched(case);
+            host.assert_untouched(0, case);
         }
     }
 }
@@ -476,12 +430,12 @@ async fn an_unrecoverable_state_defers_with_its_reason() {
 /// Panics when the claim decides or ends for another reason.
 #[tokio::test]
 async fn a_stale_change_retries_the_claim() {
-    let mut claim = first_claim();
-    claim.facts.attempt = claim.facts.max_attempts;
     let host = MemoryHost {
         engine: Engine::BreaksState,
         ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
     };
+    let mut claim = host.claim();
+    claim.facts.attempt = claim.facts.max_attempts;
     let (state, ending) = held(claim.decide(&host, &HostWork::default()).await);
     let Ending::Undecided(Requeue::Retry(error)) = ending else {
         panic!("the claim did not retry: {ending:?}");
@@ -500,13 +454,12 @@ async fn a_stale_change_retries_the_claim() {
 /// undecided claim ends for another reason.
 #[tokio::test]
 async fn a_recorded_decision_precedes_refusal_exhaustion_and_expiry() {
-    let recorded = TerminalFailure {
-        status: VerificationExecutionStatus::Cancelled,
-        error: failure("recorded", "recorded"),
-        ended_at: Utc::now(),
+    let cancel = |state: &Live| {
+        let status = VerificationExecutionStatus::Cancelled;
+        let recorded = state.fail(status, &failure("recorded", "recorded"));
+        recorded.expect("it is decided");
     };
-    let mut decided = ExecutionState::fresh();
-    decided.failure = Some(recorded.clone());
+    let idle = || EngineOutcome::Completed(passed().into());
     let errored = VerificationExecutionStatus::Errored;
     for (refuse, exhausted, expired, status, code) in [
         (true, false, false, errored, "verifier_unavailable"),
@@ -520,85 +473,60 @@ async fn a_recorded_decision_precedes_refusal_exhaustion_and_expiry() {
             EXECUTION_TIMED_OUT,
         ),
     ] {
-        let claim = || {
-            let mut claim = reclaim();
+        let decide = async |host: &MemoryHost| {
+            let mut claim = host.claim();
             claim.facts.exhausted = exhausted;
             if expired {
                 claim.facts.remaining = Duration::ZERO;
             }
             if refuse {
-                claim.target = refused(Some(cards()));
+                claim.target = refused();
             }
-            claim
+            held(claim.decide(host, &HostWork::default()).await)
         };
-        let host = MemoryHost::idle(Ok(Some(stored(&decided))));
-        let (_, ending) = held(claim().decide(&host, &HostWork::default()).await);
-        assert_eq!(failed(ending), recorded, "{code}");
-        host.assert_untouched(code);
+        let host = MemoryHost::after(cancel, idle()).await;
+        let recorded = host.execution.stored().state.failure;
+        let (_, ending) = decide(&host).await;
+        assert_eq!(Some(failed(ending)), recorded, "{code}");
+        host.assert_untouched(1, code);
 
-        let host = MemoryHost::idle(Ok(None));
-        let (state, ending) = held(claim().decide(&host, &HostWork::default()).await);
+        let host = MemoryHost::new(idle());
+        let (state, ending) = decide(&host).await;
         let failure = failed(ending);
         assert_eq!(
             (failure.status, failure.error.code.as_str()),
             (status, code)
         );
-        let state = state.snapshot();
-        assert_eq!(state.failure, Some(failure), "{code}");
-        assert_eq!(state.identity, Some(identity()), "{code}");
+        assert_eq!(state.snapshot().failure, Some(failure), "{code}");
         assert!(host.runs().is_empty(), "{code}: the engine ran");
     }
 }
 
 /// Proves nothing is recorded without someone to record it as: a missing
 /// SYSTEM principal errors without a read, keeping a refused target's own
-/// error, and a refused target without a readable identity errors unless its
-/// state already holds one.
+/// error.
 ///
 /// # Panics
-/// Panics when a claim substitutes an identity, writes state, or runs.
+/// Panics when a claim reads, writes state, runs, or loses its error.
 #[tokio::test]
-async fn a_missing_principal_or_identity_errors_unrecorded() {
-    let unprincipled = |target| Claim {
-        system: None,
-        target,
-        ..reclaim()
-    };
-    for (claim, code, reads) in [
-        (unprincipled(reclaim().target), SYSTEM_PRINCIPAL_MISSING, 0),
-        (
-            unprincipled(refused(Some(cards()))),
-            "verifier_unavailable",
-            0,
-        ),
-        (
-            Claim {
-                target: refused(None),
-                ..reclaim()
-            },
-            "verifier_unavailable",
-            1,
-        ),
+async fn a_missing_principal_errors_unrecorded() {
+    for (refuses, code) in [
+        (false, SYSTEM_PRINCIPAL_MISSING),
+        (true, "verifier_unavailable"),
     ] {
-        let host = MemoryHost::idle(Ok(None));
+        let host = MemoryHost::new(EngineOutcome::Completed(passed().into()));
+        let mut claim = host.claim();
+        claim.system = None;
+        if refuses {
+            claim.target = refused();
+        }
         let ClaimEnd::Unrecorded(error) = claim.decide(&host, &HostWork::default()).await else {
             panic!("{code}: the claim held a state");
         };
         assert_eq!(error.code, code);
-        assert_eq!(host.reads.load(Ordering::SeqCst), reads, "{code}");
-        host.assert_untouched(code);
+        assert_eq!(host.reads.load(Ordering::SeqCst), 0, "{code}");
+        host.assert_untouched(0, code);
     }
-
-    let mut identified = ExecutionState::fresh();
-    identified.identity = Some(identity());
-    let host = MemoryHost::idle(Ok(Some(stored(&identified))));
-    let claim = Claim {
-        target: refused(None),
-        ..reclaim()
-    };
-    let (state, ending) = held(claim.decide(&host, &HostWork::default()).await);
-    assert_eq!(failed(ending).error.code, "verifier_unavailable");
-    assert_eq!(state.snapshot().identity, identified.identity);
 }
 
 /// Proves the deadline is the original one: time spent before the claim is
@@ -621,20 +549,20 @@ async fn the_original_deadline_ends_a_stalled_engine() {
         (Some(9), seconds(5), seconds(5)),
     ] {
         let authored_spec = spec(authored);
-        let mut claim = reclaim();
+        let host = MemoryHost {
+            engine: Engine::Stalls(owed),
+            ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
+        };
+        let mut claim = host.claim();
         claim.facts.remaining = seconds(10);
         claim.facts.age = seconds(4);
         claim.target = ClaimTarget::Ready {
             target: &(),
             spec: &authored_spec,
-            verifier: &ROW.identity.verifier,
-            subject: &ROW.identity.subject,
+            verifier: &host.execution.identity.verifier,
+            subject: &host.execution.identity.subject,
         };
         tokio::time::advance(seconds(2)).await;
-        let host = MemoryHost {
-            engine: Engine::Stalls(owed),
-            ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
-        };
         let started = Instant::now();
         let (_, ending) = held(claim.decide(&host, &HostWork::default()).await);
         let elapsed = started.elapsed();
@@ -664,9 +592,9 @@ async fn a_retryable_failure_terminates_only_at_the_attempt_limit() {
     );
     for attempt in [2, 3] {
         let decide = async |cause| {
-            let mut claim = first_claim();
-            claim.facts.attempt = attempt;
             let host = MemoryHost::new(EngineOutcome::classify(execution, cause));
+            let mut claim = host.claim();
+            claim.facts.attempt = attempt;
             let (_, ending) = held(claim.decide(&host, &HostWork::default()).await);
             assert_eq!(
                 *host.defers_traces.lock().expect("policy"),
@@ -753,24 +681,14 @@ fn each_engine_failure_keeps_its_kind_and_reason() {
     );
 }
 
-/// Proves an unpublished input record waits for free only while it may
-/// still publish, and that a failed read of it always spends an attempt
-/// while unreadable evidence, decisions and selected sources and memory
-/// pressure never do.
+/// Proves an unreadable input spends an attempt, while unreadable evidence,
+/// decisions and selected sources and memory pressure never do.
 ///
 /// # Panics
 /// Panics when a read failure ends otherwise.
 #[test]
-fn an_unpublished_input_defers_only_within_its_bound() {
-    let within = PUBLICATION_BOUND.saturating_sub(Duration::from_millis(1));
+fn only_an_unreadable_input_spends_an_attempt() {
     for (read, retries) in [
-        (ReadFailure::InputUnpublished { age: within }, false),
-        (
-            ReadFailure::InputUnpublished {
-                age: PUBLICATION_BOUND,
-            },
-            true,
-        ),
         (ReadFailure::InputUnreadable, true),
         (ReadFailure::EvidenceUnreadable, false),
         (ReadFailure::ApprovalsUnreadable, false),
@@ -819,21 +737,18 @@ async fn a_park_continues_at_once_only_for_its_own_decision() {
             PARK_RECHECK,
         ),
     ] {
-        let mut settled = ExecutionState::fresh();
-        settled.approvals = vec![RecordedApproval {
-            approval_id: crate::approval_id(ExecutionId::new_v7(), &occurrence("earlier")),
-            occurrence: occurrence("earlier"),
-        }];
-        let mut claim = reclaim();
-        claim.facts.remaining = remaining;
-        let host = MemoryHost {
-            newest: Ok(Some(stored(&settled))),
-            decided: decided.clone(),
-            ..MemoryHost::new(EngineOutcome::Parked(
-                BTreeSet::from([slot("ci")]),
-                vec![occurrence("sign-off")],
-            ))
+        let earlier = |state: &Live| {
+            let reached = state.wait(BTreeSet::new(), vec![occurrence("earlier")]);
+            reached.expect("it waits");
         };
+        let parked =
+            EngineOutcome::Parked(BTreeSet::from([slot("ci")]), vec![occurrence("sign-off")]);
+        let host = MemoryHost {
+            decided: decided.clone(),
+            ..MemoryHost::after(earlier, parked).await
+        };
+        let mut claim = host.claim();
+        claim.facts.remaining = remaining;
         let (state, ending) = held(claim.decide(&host, &HostWork::default()).await);
         assert_eq!(
             ending,
@@ -848,7 +763,7 @@ async fn a_park_continues_at_once_only_for_its_own_decision() {
 }
 
 /// Proves a selected outcome keeps only the evidence the engine added: the
-/// input record already owns what the Verifier declares.
+/// admitted input already owns what the Verifier declares.
 ///
 /// # Panics
 /// Panics when declared evidence is kept or added evidence is lost.
@@ -863,17 +778,12 @@ async fn a_selection_keeps_only_the_evidence_the_engine_added() {
         (slot("fetched"), declaration()),
     ]);
     let host = MemoryHost::new(EngineOutcome::Completed(outcome.into()));
-    let (_, ending) = held(first_claim().decide(&host, &HostWork::default()).await);
+    let (_, ending) = held(host.claim().decide(&host, &HostWork::default()).await);
     let Ending::Decided(Decision::Selected(selected)) = ending else {
         panic!("no outcome was selected: {ending:?}");
     };
     let kept: Vec<_> = selected.outcome.evidence.keys().cloned().collect();
     assert_eq!(kept, [slot("fetched")]);
-}
-
-/// Hold every write `release` answers until a test adds permits.
-fn hold(release: &Semaphore) {
-    release.forget_permits(Semaphore::MAX_PERMITS);
 }
 
 /// Drive `run` until `arrived` is notified, then prove it stays pending.
@@ -895,12 +805,14 @@ async fn held_at<F: Future + Unpin>(run: &mut F, arrived: &Notify, case: &str) {
     );
 }
 
-/// Run `claim` to its settlement of `lease`.
+/// Run `claim` to the settlement of `host`'s lease.
 ///
 /// # Panics
 /// Panics when the queue never commits it.
-async fn settled(claim: Claim<'_, ()>, host: &MemoryHost, lease: &mut MemoryLease) -> Settled {
-    claim.run(host, lease).await.expect("the claim settles")
+async fn settled(claim: Claim<'_, ()>, host: &MemoryHost) -> Settled {
+    let mut lease = host.lease.clone();
+    let end = claim.run(host, &mut lease).await;
+    end.expect("the claim settles")
 }
 
 /// The code of the one error `queue` was last settled with.
@@ -919,8 +831,7 @@ fn settled_code(queue: &MemoryQueue) -> String {
 
 /// Proves nothing a claim ends in outruns its state: while storage holds the
 /// revision they depend on, a retry, a deferral, a park, a failure and a
-/// selected outcome each neither settle nor record a result, and each then
-/// commits as decided.
+/// selected outcome each settle nothing, and each then commits as decided.
 ///
 /// # Panics
 /// Panics when an ending settles early or as anything else.
@@ -946,31 +857,17 @@ async fn no_ending_outruns_the_required_revision() {
         let case = expected.label();
         let host = MemoryHost {
             engine: Engine::Progresses,
-            ..MemoryHost::new(outcome)
+            ..MemoryHost::held(outcome)
         };
-        let MemoryRecording {
-            checkpoints,
-            results,
-            ..
-        } = &host.recording;
-        hold(&checkpoints.release);
-        let queue = MemoryQueue::holding("held");
-        let mut lease = queue.claim();
-        let mut run = Box::pin(settled(first_claim(), &host, &mut lease));
-        held_at(&mut run, &checkpoints.arrived, case).await;
-        assert_eq!(queue.offers(), 0, "{case}: settled early");
-        assert!(results.offered().is_empty(), "{case}: delivered early");
-        checkpoints.release.add_permits(Semaphore::MAX_PERMITS);
+        let mut run = Box::pin(settled(host.claim(), &host));
+        held_at(&mut run, &host.appends().arrived, case).await;
+        assert_eq!(host.queue().offers(), 0, "{case}: settled early");
+        host.appends().release.add_permits(Semaphore::MAX_PERMITS);
         assert_eq!(run.await, expected);
-        let (_, state) = vala_verify_history::restore(checkpoints.accepted().pop())
-            .expect("the revision restores");
-        assert_eq!(state.invocations.len(), 1, "{case}: progress was lost");
-        assert_eq!(queue.settled().len(), 1, "{case}");
-        assert_eq!(
-            results.accepted().len(),
-            usize::from(expected == Settled::Completed),
-            "{case}"
-        );
+        let settled = host.queue().settled();
+        assert_eq!(settled.len(), 1, "{case}");
+        let frames = host.appends().accepted();
+        assert!(!frames.is_empty(), "{case}: progress was lost");
     }
 }
 
@@ -985,138 +882,94 @@ async fn an_unaccepted_revision_never_settles_as_decided() {
     for refused in [true, false] {
         let host = MemoryHost {
             engine: Engine::Progresses,
-            ..MemoryHost::new(EngineOutcome::Parked(
+            ..MemoryHost::held(EngineOutcome::Parked(
                 BTreeSet::from([slot("ci")]),
                 Vec::new(),
             ))
         };
-        let checkpoints = &host.recording.checkpoints;
-        hold(&checkpoints.release);
-        let queue = MemoryQueue::holding("held");
-        let mut lease = queue.claim();
-        let claim = first_claim();
+        let appends = host.appends();
+        let claim = host.claim();
         let lost = claim.lost.clone();
-        let mut run = Box::pin(settled(claim, &host, &mut lease));
-        held_at(&mut run, &checkpoints.arrived, "park").await;
+        let mut run = Box::pin(settled(claim, &host));
+        held_at(&mut run, &appends.arrived, "park").await;
         if refused {
-            checkpoints.refuse.store(true, Ordering::SeqCst);
-            checkpoints.release.add_permits(1);
+            appends.refuse.store(true, Ordering::SeqCst);
+            appends.release.add_permits(1);
             assert_eq!(run.await, Settled::Retrying);
-            assert_eq!(settled_code(&queue), EXECUTION_INTERRUPTED);
+            assert_eq!(settled_code(host.queue()), EXECUTION_INTERRUPTED);
         } else {
             lost.cancel();
             assert_eq!(run.await, Settled::Stale);
-            assert_eq!(queue.offers(), 0);
+            assert_eq!(host.queue().offers(), 0);
         }
     }
 }
 
-/// Proves an outcome completes only on its own receipt and is selected once:
-/// the claim waits while its result is held and retries when it is refused,
-/// and the next claim delivers the identity, times and detail the state
-/// recorded without running the engine, even when its target is refused or
-/// its attempts and deadline are spent.
+/// Proves an outcome is selected once: when the claim that selected it never
+/// settles, the next one completes with the recorded identity without running
+/// the engine or writing, even when its target is refused or its attempts and
+/// deadline are spent.
 ///
 /// # Panics
-/// Panics when a claim completes without a receipt, runs again, or delivers
-/// another selection.
+/// Panics when a later claim runs again, writes, or completes another
+/// selection.
 #[tokio::test]
-async fn a_selection_completes_only_once_its_result_is_durable() {
+async fn a_selection_completes_whatever_its_next_claim_finds() {
     for case in ["runnable", "refused", "exhausted"] {
-        let queue = MemoryQueue::holding("selected");
-        let host = MemoryHost::new(EngineOutcome::Completed(passed().into()));
-        let MemoryRecording {
-            checkpoints,
-            results,
-            ..
-        } = &host.recording;
-        hold(&results.release);
-        let mut lease = queue.claim();
-        let mut run = Box::pin(settled(first_claim(), &host, &mut lease));
-        held_at(&mut run, &results.arrived, case).await;
-        assert_eq!(queue.offers(), 0, "{case}: settled without a receipt");
-        results.refuse.store(true, Ordering::SeqCst);
-        results.release.add_permits(1);
-        assert_eq!(run.await, Settled::Retrying, "{case}");
-        assert_eq!(settled_code(&queue), RESULT_UNDELIVERED);
-        let selected = results.offered();
-
-        let mut claim = reclaim();
+        let select = |state: &Live| {
+            let selected = state.select(passed().into(), Utc::now());
+            selected.expect("it is decided");
+        };
+        let idle = EngineOutcome::Completed(passed().into());
+        let host = MemoryHost::after(select, idle).await;
+        let selected = host.execution.stored().state.terminal;
+        let selected = selected.expect("a recorded selection");
+        let mut claim = host.claim();
         match case {
-            "refused" => claim.target = refused(Some(cards())),
+            "refused" => claim.target = refused(),
             "exhausted" => {
                 claim.facts.exhausted = true;
                 claim.facts.remaining = Duration::ZERO;
             }
             _ => {}
         }
-        let host = MemoryHost::idle(Ok(checkpoints.accepted().pop()));
-        let end = settled(claim, &host, &mut queue.claim()).await;
-        assert_eq!(end, Settled::Completed, "{case}");
-        assert_eq!(host.recording.results.accepted(), selected, "{case}");
+        assert_eq!(settled(claim, &host).await, Settled::Completed, "{case}");
         assert_eq!(
-            queue.settled().pop(),
-            Some(ClaimSettlement::Complete(selected[0].result_id)),
+            host.queue().settled(),
+            [ClaimSettlement::Complete(selected.result_id)],
             "{case}"
         );
-        host.assert_untouched(case);
+        host.assert_untouched(1, case);
     }
 }
 
 /// Proves the lease fences settlement: a claim another one superseded while
-/// its result was in flight changes nothing, and the holder completes the
-/// execution once with the same result.
+/// it was offering its settlement changes nothing, and the holder completes
+/// the execution once with the same result.
 ///
 /// # Panics
 /// Panics when the superseded claim commits or the holder cannot.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_superseded_claim_settles_nothing() {
-    let queue = MemoryQueue::holding("reclaimed");
-    let host = MemoryHost::new(EngineOutcome::Completed(passed().into()));
-    let results = &host.recording.results;
-    hold(&results.release);
-    let mut first = queue.claim();
-    let mut run = Box::pin(settled(first_claim(), &host, &mut first));
-    held_at(&mut run, &results.arrived, "first").await;
-    queue.expire();
-    let mut second = queue.claim();
-    results.release.add_permits(1);
-    assert_eq!(run.await, Settled::Stale);
+    let completed = || EngineOutcome::Completed(passed().into());
+    let first = MemoryHost::new(completed());
+    let queue = first.queue();
+    queue.fail_next(1);
+    let (end, second) = tokio::join!(settled(first.claim(), &first), async {
+        while queue.offers() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        queue.expire();
+        MemoryHost::claiming(Arc::clone(&first.execution), completed())
+    });
+    assert_eq!(end, Settled::Stale);
     assert_eq!(queue.settled(), []);
 
-    let next = MemoryHost::idle(Ok(host.recording.checkpoints.accepted().pop()));
-    assert_eq!(
-        settled(reclaim(), &next, &mut second).await,
-        Settled::Completed
-    );
-    assert_eq!(
-        queue.settled(),
-        [ClaimSettlement::Complete(results.accepted()[0].result_id)]
-    );
-    assert_eq!(next.recording.results.accepted(), results.accepted());
-}
-
-/// Proves a lease lost while the result is built is seen before delivery:
-/// nothing is handed to the recording and the queue is offered nothing,
-/// whether or not the result encodes.
-///
-/// # Panics
-/// Panics when a result or a settlement is offered.
-#[tokio::test]
-async fn a_lease_lost_while_building_the_result_delivers_nothing() {
-    for encodes in [true, false] {
-        let queue = MemoryQueue::holding("building");
-        let claim = first_claim();
-        let host = MemoryHost {
-            encodes,
-            loses: Some(claim.lost.clone()),
-            ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
-        };
-        let end = settled(claim, &host, &mut queue.claim()).await;
-        assert_eq!(end, Settled::Stale, "encodes: {encodes}");
-        assert!(host.recording.results.offered().is_empty());
-        assert_eq!(queue.offers(), 0, "encodes: {encodes}");
-    }
+    assert_eq!(settled(second.claim(), &second).await, Settled::Completed);
+    let selected = first.execution.history().appends.accepted();
+    assert_eq!(selected.len(), 1, "the outcome was selected again");
+    assert!(second.runs().is_empty(), "the outcome was judged again");
+    assert_eq!(queue.settled().len(), 1);
 }
 
 /// Proves an interrupted claim outlives the host work its engine started: a
@@ -1131,21 +984,20 @@ async fn an_interrupted_claim_waits_for_its_started_host_work() {
     let seconds = Duration::from_secs;
     for (abandoned, expected, offers) in [(false, Settled::Stale, 0), (true, Settled::Released, 1)]
     {
-        let queue = MemoryQueue::holding("interrupted");
         let host = MemoryHost {
             engine: Engine::Stalls(seconds(5)),
             ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
         };
-        let claim = first_claim();
+        let queue = host.queue();
+        let claim = host.claim();
         let interrupt = if abandoned {
             &claim.abandon
         } else {
             &claim.lost
         }
         .clone();
-        let mut lease = queue.claim();
         let started = Instant::now();
-        let (end, ()) = tokio::join!(settled(claim, &host, &mut lease), async {
+        let (end, ()) = tokio::join!(settled(claim, &host), async {
             tokio::time::sleep(seconds(1)).await;
             interrupt.cancel();
             tokio::time::sleep(seconds(3)).await;
@@ -1158,49 +1010,42 @@ async fn an_interrupted_claim_waits_for_its_started_host_work() {
             "{expected:?}: ended after {elapsed:?}"
         );
         assert_eq!(queue.offers(), offers, "{expected:?}");
-        assert!(host.recording.results.offered().is_empty(), "{expected:?}");
     }
 }
 
 /// Proves a settlement that cannot commit is offered again with doubling
-/// waits, delivering its result once, until the queue commits it or the
-/// lease is lost.
+/// waits until the queue commits it or the lease is lost.
 ///
 /// # Panics
-/// Panics when the claim gives up early, delivers again, or outlives its
-/// lease.
+/// Panics when the claim gives up early or outlives its lease.
 #[tokio::test(start_paused = true)]
 async fn a_failed_settlement_is_offered_again_while_the_lease_holds() {
-    let queue = MemoryQueue::holding("unavailable");
-    queue.fail_next(3);
     let host = MemoryHost::new(EngineOutcome::Completed(passed().into()));
+    host.queue().fail_next(3);
     let started = Instant::now();
-    let end = settled(first_claim(), &host, &mut queue.claim()).await;
-    assert_eq!(end, Settled::Completed);
+    assert_eq!(settled(host.claim(), &host).await, Settled::Completed);
     let waited = started.elapsed();
     assert!(
         waited >= SETTLE_INITIAL * 7 && waited < SETTLE_INITIAL * 8,
         "waited {waited:?}"
     );
-    assert_eq!(queue.offers(), 4);
-    assert_eq!(host.recording.results.offered().len(), 1);
+    assert_eq!(host.queue().offers(), 4);
 
-    let queue = MemoryQueue::holding("unavailable");
-    queue.fail_next(usize::MAX);
     let host = MemoryHost::new(EngineOutcome::Completed(passed().into()));
-    let (claim, mut lease) = (first_claim(), queue.claim());
+    host.queue().fail_next(usize::MAX);
+    let (claim, mut lease) = (host.claim(), host.lease.clone());
     let lost = claim.lost.clone();
     let (end, ()) = tokio::join!(claim.run(&host, &mut lease), async {
         tokio::time::sleep(Duration::from_mins(1)).await;
         lost.cancel();
     });
     end.expect_err("a lost lease ends the offers");
-    let offers = queue.offers();
+    let offers = host.queue().offers();
     assert!(
         offers >= 12,
         "{offers} offers in a minute: the wait is bounded"
     );
-    assert_eq!(queue.settled(), []);
+    assert_eq!(host.queue().settled(), []);
 }
 
 /// Proves a stopping process charges no execution for its own shutdown: a
@@ -1219,89 +1064,52 @@ async fn a_stopping_process_releases_unfinished_claims() {
             Settled::Completed,
         ),
     ] {
-        let queue = MemoryQueue::holding("stopping");
-        let claim = first_claim();
+        let host = MemoryHost::new(outcome);
+        let claim = host.claim();
         claim.stop.cancel();
-        let end = settled(claim, &MemoryHost::new(outcome), &mut queue.claim()).await;
-        assert_eq!(end, expected);
+        assert_eq!(settled(claim, &host).await, expected);
     }
 
-    let queue = MemoryQueue::holding("abandoned");
     let host = MemoryHost {
         engine: Engine::Stalls(Duration::ZERO),
         ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
     };
-    let (claim, mut lease) = (first_claim(), queue.claim());
+    let claim = host.claim();
     let abandon = claim.abandon.clone();
-    let (end, ()) = tokio::join!(settled(claim, &host, &mut lease), async {
+    let (end, ()) = tokio::join!(settled(claim, &host), async {
         tokio::task::yield_now().await;
         abandon.cancel();
     });
     assert_eq!(end, Settled::Released);
-    assert_eq!(queue.runnable().len(), 1, "another process can claim it");
+    let runnable = host.queue().runnable();
+    assert_eq!(runnable.len(), 1, "another process can claim it");
 }
 
 /// Proves an exhausted claim, with no attempt to spend or give back, keeps
-/// its lease when its state cannot be read, its result is refused or its
-/// process abandons it, so another claim ends it truthfully.
+/// its lease when its state cannot be read or its process abandons it, so
+/// another claim ends it truthfully.
 ///
 /// # Panics
 /// Panics when the claim settles.
 #[tokio::test]
 async fn an_exhausted_claim_never_requeues() {
-    let exhausted = || {
-        let mut claim = reclaim();
-        claim.facts.exhausted = true;
-        claim
+    let idle = || EngineOutcome::Completed(passed().into());
+    let host = MemoryHost {
+        unreadable: Some(StateError::Busy),
+        ..MemoryHost::new(idle())
     };
-    let queue = MemoryQueue::holding("exhausted");
-    let mut lease = queue.claim();
-    let unreadable = MemoryHost::idle(Err(StateError::Busy));
-    let end = settled(exhausted(), &unreadable, &mut lease).await;
-    assert_eq!(end, Settled::Stale);
+    let mut claim = host.claim();
+    claim.facts.exhausted = true;
+    assert_eq!(settled(claim, &host).await, Settled::Stale);
+    assert_eq!(host.queue().offers(), 0);
 
-    let selected = MemoryHost::new(EngineOutcome::Completed(passed().into()));
-    held(first_claim().decide(&selected, &HostWork::default()).await)
-        .0
-        .persisted()
-        .await
-        .expect("the selection is accepted");
-    let undelivered = MemoryHost::idle(Ok(selected.recording.checkpoints.accepted().pop()));
-    let results = &undelivered.recording.results;
-    results.refuse.store(true, Ordering::SeqCst);
-    let end = settled(exhausted(), &undelivered, &mut lease).await;
-    assert_eq!(end, Settled::Stale);
-    assert_eq!(results.offered().len(), 1);
-
-    let host = MemoryHost::idle(Ok(None));
-    let checkpoints = &host.recording.checkpoints;
-    hold(&checkpoints.release);
-    let claim = exhausted();
+    let host = MemoryHost::held(idle());
+    let mut claim = host.claim();
+    claim.facts.exhausted = true;
     let abandon = claim.abandon.clone();
-    let mut run = Box::pin(settled(claim, &host, &mut lease));
-    held_at(&mut run, &checkpoints.arrived, "exhausted").await;
+    let mut run = Box::pin(settled(claim, &host));
+    held_at(&mut run, &host.appends().arrived, "exhausted").await;
     abandon.cancel();
     assert_eq!(run.await, Settled::Stale);
-    assert_eq!(queue.offers(), 0);
-}
-
-/// Proves a selected outcome that cannot be encoded ends the execution
-/// `errored` with nothing delivered.
-///
-/// # Panics
-/// Panics when the claim ends otherwise or delivers a result.
-#[tokio::test]
-async fn an_unencodable_result_errors_the_execution() {
-    let queue = MemoryQueue::holding("unencodable");
-    let host = MemoryHost {
-        encodes: false,
-        ..MemoryHost::new(EngineOutcome::Completed(passed().into()))
-    };
-    let end = settled(first_claim(), &host, &mut queue.claim()).await;
-    assert_eq!(
-        end,
-        Settled::Terminated(VerificationExecutionStatus::Errored)
-    );
-    assert_eq!(settled_code(&queue), RESULT_INVALID);
-    assert!(host.recording.results.offered().is_empty());
+    assert_eq!(host.queue().offers(), 0);
 }

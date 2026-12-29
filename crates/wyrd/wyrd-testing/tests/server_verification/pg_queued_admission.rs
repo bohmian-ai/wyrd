@@ -14,23 +14,8 @@ use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use crate::pg_verification_groups::{block_admission, blocked_writer};
 use crate::pg_verification_routes::{Fixture, VISIBLE, enqueue, execution_id, user};
 
-/// Every pending execution a runner may claim now, by admission time.
-///
-/// # Panics
-/// Panics when the queue cannot be read.
-async fn runnable(assertion: &sqlx::PgPool) -> Vec<Uuid> {
-    sqlx::query_scalar(
-        "SELECT execution_id FROM wyrd.verifier_executions
-          WHERE status = 'pending' AND next_attempt_at <= statement_timestamp()
-          ORDER BY created_at, execution_id",
-    )
-    .fetch_all(assertion)
-    .await
-    .expect("runnable executions read")
-}
-
 /// Send `body` to `server` as `jwt` over a connection of its own, keyed with
-/// `key` when given. Aborting the task disconnects the caller.
+/// `key`. Aborting the task disconnects the caller.
 ///
 /// # Panics
 /// Panics when the server is unbound; the task panics when nothing answers.
@@ -38,7 +23,7 @@ fn connected(
     server: &WyrdTestServer,
     jwt: &str,
     body: &Value,
-    key: Option<&str>,
+    key: &str,
 ) -> JoinHandle<(StatusCode, Value)> {
     let request = reqwest::Client::new()
         .post(format!(
@@ -46,11 +31,8 @@ fn connected(
             server.base_url().expect("bound URL")
         ))
         .header("x-wyrd-access-token", format!("Bearer {jwt}"))
+        .header("Idempotency-Key", key)
         .json(body);
-    let request = match key {
-        Some(key) => request.header("Idempotency-Key", key),
-        None => request,
-    };
     tokio::spawn(async move {
         let response = request.send().await.expect("the enqueue responds");
         let status = response.status();
@@ -59,101 +41,7 @@ fn connected(
     })
 }
 
-/// An enqueue is answered only once its execution is committed, and a caller
-/// that disconnects after its inputs were staged loses nothing. While Scribe
-/// holds the inputs nothing is answered or runnable; the caller leaves, the
-/// inputs are acknowledged, and the execution commits with nobody waiting.
-/// Read from the queue before any retry, its ID is the one the same key and
-/// content return, and the one changed content conflicts with. An unkeyed
-/// caller whose inputs are durable still waits for its commit, and gets a
-/// fresh execution.
-///
-/// # Panics
-/// Panics when a request is answered or work is runnable early, the abandoned
-/// execution is lost, or a retry, conflict or unkeyed call differs.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_enqueue_abandoned_after_staging_is_recovered_by_its_key() {
-    let server = WyrdTestServer::start_bound()
-        .await
-        .expect("test server starts");
-    let fixture = Fixture::seed(&server).await;
-    let (_, jwt) = user(&server, "vr-leaver", &["editor"]).await;
-    let assertion = server
-        .pg_fixture()
-        .superuser_pool()
-        .expect("superuser pool opens");
-    server.flush_bifrost().await.expect("setup settles");
-    let body = fixture.request(&fixture.assertion, json!(1));
-    let held = server
-        .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
-        .expect("Scribe stalls");
-    let abandoned = connected(&server, &jwt, &body, Some("vr-abandoned-0001"));
-    held.wait_entered().await;
-    assert!(
-        !abandoned.is_finished(),
-        "nothing is answered before the inputs are durable"
-    );
-    assert_eq!(fixture.queued().await, 0, "nothing is queued either");
-    abandoned.abort();
-    assert!(
-        abandoned.await.is_err_and(|error| error.is_cancelled()),
-        "the caller left unanswered"
-    );
-    held.release();
-    let deadline = tokio::time::Instant::now() + VISIBLE;
-    let committed = loop {
-        if let [committed] = runnable(&assertion).await[..] {
-            break committed;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the abandoned execution never became runnable"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-
-    let blocker = block_admission(&assertion).await;
-    let unkeyed = connected(&server, &jwt, &body, None);
-    blocked_writer(&assertion).await;
-    assert!(
-        !unkeyed.is_finished(),
-        "durable inputs alone are not an accepted execution"
-    );
-    assert_eq!(runnable(&assertion).await, [committed]);
-    blocker.rollback().await.expect("admission resumes");
-    let (status, fresh) = unkeyed.await.expect("the unkeyed caller joins");
-    assert_eq!(status, StatusCode::ACCEPTED, "{fresh}");
-    let queue = [committed, execution_id(&fresh).as_uuid()];
-    assert_eq!(
-        runnable(&assertion).await,
-        queue,
-        "the answer names a committed execution of its own"
-    );
-
-    let key = Some("vr-abandoned-0001");
-    let (status, replay) = enqueue(&server, &jwt, &body, key).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
-    assert_eq!(execution_id(&replay).as_uuid(), committed);
-    let changed = fixture.request(&fixture.assertion, json!(2));
-    let (status, conflict) = enqueue(&server, &jwt, &changed, key).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
-    assert_eq!(
-        conflict["details"]["execution_id"],
-        committed.to_string(),
-        "{conflict}"
-    );
-    let (status, replay) = enqueue(&server, &jwt, &body, key).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
-    assert_eq!(
-        execution_id(&replay).as_uuid(),
-        committed,
-        "the conflict replaced nothing"
-    );
-    assert_eq!(runnable(&assertion).await, queue);
-    server.shutdown().await.expect("test server shuts down");
-}
-
-/// One execution of the queue that selects progress, as committed.
+/// One queued execution, as committed.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 struct Activated {
     /// The execution.
@@ -168,8 +56,7 @@ struct Activated {
     accepted_digest: Option<Vec<u8>>,
 }
 
-/// Every execution of the queue that selects progress, oldest first, without
-/// the errored record a conflicting request leaves of itself.
+/// Every queued execution, oldest first, without the errored record a conflicting request leaves of itself.
 ///
 /// # Panics
 /// Panics when the queue cannot be read.
@@ -184,7 +71,7 @@ async fn activated(assertion: &sqlx::PgPool) -> Vec<Activated> {
     .expect("the queue reads")
 }
 
-/// Wait until the queue that selects progress holds `count` executions, and
+/// Wait until the queue holds `count` executions, and
 /// return them.
 ///
 /// # Panics
@@ -204,9 +91,8 @@ async fn activations(assertion: &sqlx::PgPool, count: usize) -> Vec<Activated> {
     }
 }
 
-/// On a queue that selects progress, an enqueue is answered only once its
-/// history is durable and the row selecting it is committed. It is
-/// interrupted before Scribe acknowledges the history, after that but before
+/// An enqueue is answered only once its history is durable and the row
+/// selecting it is committed. It is interrupted before Scribe acknowledges the history, after that but before
 /// the commit, which is also lost once, and after the commit but before the
 /// answer, when the row is already committed. Each time nothing earlier is
 /// answered or queued, one execution commits, and the same key returns that
@@ -218,17 +104,9 @@ async fn activations(assertion: &sqlx::PgPool, count: usize) -> Vec<Activated> {
 /// doubled, or a retry differs.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_enqueue_interrupted_anywhere_activates_one_selected_execution() {
-    let server = Box::pin(
-        WyrdTestServer::builder()
-            .with_selected_progress_for_test()
-            .start_bound(),
-    )
-    .await
-    .expect("test server starts");
-    assert!(
-        server.state().postgres.wyrd().selects_progress(),
-        "the isolated queue is installed"
-    );
+    let server = Box::pin(WyrdTestServer::builder().start_bound())
+        .await
+        .expect("test server starts");
     server
         .ensure_builtin_table_for_test(server.data_tenant_id(), "verification", "execution_history")
         .await
@@ -241,7 +119,7 @@ async fn an_enqueue_interrupted_anywhere_activates_one_selected_execution() {
         .expect("superuser pool opens");
     server.flush_bifrost().await.expect("setup settles");
     let body = fixture.request(&fixture.assertion, json!(1));
-    let send = |key| connected(&server, &jwt, &body, Some(key));
+    let send = |key| connected(&server, &jwt, &body, key);
 
     let held = server
         .stall_next_bifrost_write_into("bifrost.verification.execution_history")

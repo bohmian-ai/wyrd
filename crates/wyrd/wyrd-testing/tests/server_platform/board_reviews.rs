@@ -7,9 +7,8 @@
 //! without a runtime, so the second review cancels what the first left
 //! waiting and stays queued itself.
 //!
-//! The same deployment also starts on a queue that selects progress, whose
-//! executions Verify finds only once their lifecycles are published. There a
-//! second runtime publishes them, over a second review that is not yet due.
+//! Verify finds an execution only once its lifecycle is published, so a second
+//! runtime publishes both reviews, over a second one that is not yet due.
 
 use std::time::Duration;
 
@@ -27,7 +26,7 @@ use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::CardName;
 use wyrd_testing::github::{PullRequest, sha};
 use wyrd_testing::server_journeys::github_pr::{Deployment, REPOSITORY, review_verifier};
-use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
+use wyrd_testing::{Bootstrap, WyrdTestServer};
 
 /// The pull request reviewed twice at one head commit.
 const PULL_REQUEST: u64 = 7;
@@ -132,13 +131,11 @@ pub(crate) struct BoardReviews {
 
 impl BoardReviews {
     /// Start the server, review the pull request twice, and publish both.
-    /// `selects` starts it on a queue that selects progress.
     ///
     /// # Panics
     /// Panics when a declaration is refused, the first review does not settle
-    /// in two minutes, the restart fails, or either server does not serve the
-    /// queue and published sources that `selects` asks for.
-    pub(crate) async fn start(selects: bool) -> Self {
+    /// in two minutes, or the restart fails.
+    pub(crate) async fn start() -> Self {
         let model = MockServer::start().await;
         for name in REPORTING {
             Mock::given(method("POST"))
@@ -157,24 +154,14 @@ impl BoardReviews {
         let grpc = super::identity_ui_e2e::free_addr();
         let origin = format!("http://{http}");
         let root = model.uri().parse().expect("model URL parses");
-        let queue = |builder: WyrdTestServerBuilder| {
-            if selects {
-                builder.with_selected_progress_for_test()
-            } else {
-                builder
-            }
-        };
         let deployment = Box::pin(Deployment::launch(|builder| {
-            queue(builder)
+            builder
                 .with_bind_addrs_for_test(http, grpc)
                 .with_public_url_for_test(&origin)
                 .with_verification_runtime_for_test()
                 .with_gateway_provider_root_for_test(root)
         }))
         .await;
-        if selects {
-            deployment.require_selected().await;
-        }
         let deployment = Self::declare(deployment).await;
         deployment.mock.serve_default_branch(
             REPOSITORY,
@@ -207,7 +194,7 @@ impl BoardReviews {
         let Deployment { mock, server, .. } = deployment;
         let server = Box::pin(
             server.restart_bound(
-                queue(WyrdTestServer::builder())
+                WyrdTestServer::builder()
                     .with_bind_addrs_for_test(http, grpc)
                     .with_public_url_for_test(&origin)
                     .with_github_app_for_test(&mock),
@@ -238,10 +225,7 @@ impl BoardReviews {
             )
             .await
             .expect("administrator bootstraps");
-        if selects {
-            deployment.require_selected().await;
-            Self::publish(&deployment).await;
-        }
+        Self::publish(&deployment).await;
         let fixture = json!({
             "server": origin,
             "tenantKey": TENANT,
@@ -450,8 +434,7 @@ impl BoardReviews {
     }
 
     /// Wait until every reporting Verifier of `generation` has its verdict and
-    /// the gated one waits for its approval, which the review's own members show
-    /// unless the queue selects progress.
+    /// the gated one waits for its approval, as the review's own members show.
     ///
     /// # Panics
     /// Panics when that takes more than two minutes.
@@ -462,7 +445,6 @@ impl BoardReviews {
             "generation": generation,
         });
         let uri = format!("/v1/tenants/{TENANT}/verification/reviews/members");
-        let selects = deployment.server.state().postgres.wyrd().selects_progress();
         let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
         loop {
             let (_, page) = deployment.post(&deployment.jwt, &uri, &select).await;
@@ -479,11 +461,7 @@ impl BoardReviews {
                 })
             };
             if count("verdict", &["passed", "failed"]) == REPORTING.len()
-                && if selects {
-                    Self::parked(deployment).await
-                } else {
-                    count("status", &["waiting"]) == 1
-                }
+                && count("status", &["waiting"]) == 1
             {
                 return;
             }
@@ -493,20 +471,6 @@ impl BoardReviews {
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-    }
-
-    /// Whether the one execution still unfinished waits for its approval, as its
-    /// inspection tells. A queue that selects progress publishes it as pending.
-    ///
-    /// # Panics
-    /// Panics when the executions cannot be read.
-    async fn parked(deployment: &Deployment) -> bool {
-        let rows = deployment.rows(PULL_REQUEST).await;
-        let mut unfinished = rows.iter().filter(|row| row.status == "pending");
-        let (Some(gated), None) = (unfinished.next(), unfinished.next()) else {
-            return false;
-        };
-        deployment.status(gated.execution_id).await["status"] == "waiting"
     }
 
     /// Where the browser reaches this server.

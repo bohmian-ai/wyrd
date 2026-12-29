@@ -12,6 +12,22 @@ use wyrd_spec::auth::{
 };
 use wyrd_spec::error::WyrdError;
 
+/// The `bifrost.verification` table identity `table_uid`, as a grant names it.
+fn table_scope(table_uid: Uuid) -> PermissionScope {
+    PermissionScope::Bifrost(BifrostPermissionScope::Table(BifrostTableScope {
+        catalog: "bifrost".to_owned(),
+        schema: "verification".to_owned(),
+        table_uid,
+    }))
+}
+
+/// The permission to query the records `grant` names of `tenant`, for a role
+/// seeded without the access API.
+#[must_use]
+pub fn execution_read(tenant: DataTenantId, grant: ExecutionGrant) -> Permission {
+    Permission::bifrost_query_read().at(table_scope(grant.table_uid(tenant)))
+}
+
 /// Lets readers query chosen [`ExecutionGrant`]s of chosen parents, over the
 /// public access API alone.
 ///
@@ -94,15 +110,10 @@ impl ExecutionGrants {
         subject: &BindingSubject,
         table_uid: Uuid,
     ) -> Result<RoleBindingView, WyrdError> {
-        let scope = PermissionScope::Bifrost(BifrostPermissionScope::Table(BifrostTableScope {
-            catalog: "bifrost".to_owned(),
-            schema: "verification".to_owned(),
-            table_uid,
-        }));
         let request = CreateRoleBindingRequest {
             subject: subject.clone(),
             role: Self::ROLE.to_owned(),
-            scope,
+            scope: table_scope(table_uid),
         };
         self.principals.bind(&request).await
     }

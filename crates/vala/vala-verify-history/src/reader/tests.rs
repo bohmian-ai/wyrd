@@ -2,6 +2,7 @@
 //! little, or the wrong bytes.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use serde_json::json;
 use uuid::Uuid;
@@ -54,7 +55,7 @@ fn read(
 fn states() -> [ExecutionState; 3] {
     let input = ExecutionState {
         identity: Some(admission().identity),
-        ..ExecutionState::fresh()
+        ..ExecutionState::default()
     };
     let review = TaskId::new("review").expect("task id");
     let released = ExecutionState {
@@ -595,6 +596,8 @@ fn an_end_is_read_from_its_selected_revision_alone() {
         ended_at: selected.ended_at,
     };
     let selection = Fact::Selected(Cow::Owned(selected));
+    // As an execution that only awaits approvals records it.
+    let waiting = || Fact::Waiting(Cow::Owned(BTreeSet::new()));
     let execution = |last: u128| HistoryKey {
         execution: ExecutionId::new(Uuid::from_u128(
             0x0189_0000_0000_7000_8000_0000_0000_0100 + last,
@@ -611,20 +614,23 @@ fn an_end_is_read_from_its_selected_revision_alone() {
         let two = one.chain().next(captured(&ledger, facts)).expect("it fits");
         (zero, one, two)
     };
-    let end = |zero: &Candidate, selected| End {
+    let end = |zero: &Candidate, selected, parked| End {
         input: zero.pointer().digest,
         selected,
+        parked,
     };
 
     let mut wanted = Vec::new();
     let mut stored = Vec::new();
     let mut expected = Vec::new();
     let cases = [
-        ("won", vec![turn(), selection.clone()], Some(won)),
-        ("failed", vec![failed("stopped")], None),
-        ("open", vec![turn()], None),
+        ("won", vec![turn(), selection.clone()], Some(won), false),
+        ("failed", vec![failed("stopped")], None, false),
+        ("open", vec![turn()], None, false),
+        ("parked", vec![turn(), waiting()], None, true),
+        ("resumed", vec![waiting(), turn()], None, false),
     ];
-    for (at, (case, facts, selected)) in (0..).zip(&cases) {
+    for (at, (case, facts, selected, parked)) in (0..).zip(&cases) {
         let key = execution(at);
         let (zero, one, two) = history(key, facts);
         let sibling = one.chain().next(captured(&ledger, &[began(2)]));
@@ -636,7 +642,7 @@ fn an_end_is_read_from_its_selected_revision_alone() {
             frame
         }));
         wanted.push((key, two.pointer()));
-        expected.push((key.execution, *case, Some(end(&zero, *selected))));
+        expected.push((key.execution, *case, Some(end(&zero, *selected, *parked))));
     }
     for (at, case) in (10..).zip(["missing", "partial", "altered"]) {
         let key = execution(at);

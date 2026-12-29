@@ -17,7 +17,8 @@ use super::{ServerJourneyError, WAIT};
 const SESSION_SLOTS: [&str; 2] = ["answered", "turns"];
 
 /// Run the production runtime on `server` until every execution the tenant
-/// holds is settled and `ready` accepts them, and return what it yields.
+/// holds is settled, `ready` accepts them and each is published, and return
+/// what `ready` yields.
 ///
 /// `ready` sees only fully settled rows, oldest first, and returns `None` to
 /// keep the runtime going. Whether or not that succeeds, the runtime is then
@@ -51,6 +52,7 @@ pub(super) async fn settle_until<T>(
                 .all(|(_, row)| !["pending", "running", "retrying"].contains(&row.status.as_str()))
                 && let Some(settled) = ready(&rows).await?
             {
+                server.await_executions_published().await?;
                 return Ok(settled);
             }
             if tokio::time::Instant::now() >= deadline {

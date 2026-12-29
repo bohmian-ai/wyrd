@@ -43,7 +43,6 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use skald_spec::MediaFormat;
 use skald_tool::ToolError;
-use vala_verify::ClaimRecording;
 use vala_verify_eval::{BlockError, CallInput, CallValue, EvidenceReferences};
 use wyrd_extract::{EXTRACT_VERSION, ExtractError, Extraction, Units, lines, zip_guard};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, ProcessResources};
@@ -171,7 +170,7 @@ impl Workspaces {
     pub async fn open(
         &self,
         files: &BTreeMap<String, CallInput>,
-        evidence: &TenantEvidence<impl ClaimRecording>,
+        evidence: &TenantEvidence,
     ) -> Result<Workspace, BlockError> {
         let limits = self.limits;
         // Created inline, a few directory creations, so a refusal below
@@ -391,7 +390,7 @@ impl Workspaces {
         &self,
         workspace: &mut Workspace,
         count: &mut impl FnMut(u64) -> Result<(), BlockError>,
-        evidence: &TenantEvidence<impl ClaimRecording>,
+        evidence: &TenantEvidence,
         (path, stored, sources): (&str, &AcceptedPublication, &BTreeSet<SlotName>),
         (pending, directories): (&mut Vec<Pending>, &mut Vec<String>),
     ) -> Result<(), BlockError> {
@@ -2813,7 +2812,7 @@ impl PreparedDownload {
     /// Propagates the evidence transfer failure after scheduling cleanup.
     pub(super) async fn transfer(
         self,
-        evidence: &TenantEvidence<impl ClaimRecording>,
+        evidence: &TenantEvidence,
         stored: &super::evidence::StoredFile,
     ) -> Result<Arc<StagedWrite>, BlockError> {
         evidence

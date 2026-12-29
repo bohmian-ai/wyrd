@@ -14,11 +14,10 @@ use wyrd_client::cards::Cards;
 use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
-use wyrd_server_outbox::scribe_outbox::ScribeWrite;
-use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::results::ResultRun;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::card::verifier::Check;
-use wyrd_spec::ids::{ExecutionId, VerificationResultId};
+use wyrd_spec::ids::VerificationResultId;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::GetCardResponse;
 use wyrd_spec::verification::TaskId;
@@ -28,6 +27,7 @@ use wyrd_spec::verification::execution::{
 use wyrd_spec::verification::{DriftWindow, VerificationVerdict};
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::canonical_signals;
+use wyrd_testing::verification::{RecordedExecution, recorded};
 
 use crate::connectivity::{McpJourneyError, client, discover, problem, structured, transport};
 
@@ -124,14 +124,13 @@ impl EvidenceInvestigation {
         })
     }
 
-    /// Reuse the native result mapper and shared Scribe outbox; no parallel row schema.
+    /// Reuse the native execution records and shared Scribe outbox; no parallel row schema.
     ///
     /// Publishes one failed drift result from `drift_verifier` and one failed
     /// assertion result from `assertion_verifier` for `subject`, each under its own
     /// execution, and flushes them to Bifrost.
     ///
-    /// Returns the drift and assertion result IDs the payloads minted, in
-    /// that order.
+    /// Returns the drift and assertion result IDs, in that order.
     ///
     /// # Errors
     /// Returns fixture decoding, result mapping, or publication failures.
@@ -199,15 +198,15 @@ impl EvidenceInvestigation {
         };
         let subject_uid = subject.uid.as_ref().ok_or("registered subject has a UID")?;
         let mut result_ids = Vec::with_capacity(2);
-        for (execution_id, outcome, window, reference) in [
-            (ExecutionId::new_v7(), drift, Some(&window), drift_verifier),
-            (ExecutionId::new_v7(), assertion, None, assertion_verifier),
+        for (outcome, window, reference) in [
+            (drift, Some(&window), drift_verifier),
+            (assertion, None, assertion_verifier),
         ] {
             let version = reference.version.to_string();
             let uid = reference.uid.as_ref().ok_or("Verifier has a UID")?;
             let run = ResultRun {
-                execution_id,
                 run_id: None,
+                verifier_uid: uid,
                 verifier_version: &version,
                 card_uid: subject_uid,
                 subject: None,
@@ -218,16 +217,14 @@ impl EvidenceInvestigation {
                 trigger: None,
                 window,
             };
-            let payload = ResultPayloadBuilder::new(run, uid, now, now).build(&outcome)?;
-            result_ids.push(payload.result_id());
-            server.state().bifrost.scribe_outbox().stage(
-                server.data_tenant_id(),
-                ScribeWrite::Result {
-                    payload,
-                    attribution: Attribution::direct(PrincipalId::new(seed.system_principal())),
-                    acked: std::sync::Mutex::new(None),
-                },
-            );
+            let result_id = VerificationResultId::new_v7();
+            result_ids.push(result_id);
+            let tenant = server.data_tenant_id();
+            let rows =
+                RecordedExecution::new(tenant, run, now).completed(result_id, (now, now), &outcome);
+            let system = PrincipalId::new(seed.system_principal());
+            let write = recorded(rows, Attribution::direct(system));
+            server.state().bifrost.scribe_outbox().stage(tenant, write);
         }
         server.flush_bifrost().await?;
         Ok(result_ids
@@ -266,13 +263,15 @@ impl EvidenceInvestigation {
     }
 
     /// Discover and describe every evidence table before selecting its fields.
+    /// SQL accepts every column a description names.
     ///
     /// # Errors
     /// Returns MCP or schema response failures.
     ///
     /// # Panics
-    /// Panics when the catalog omits any evidence table or its description
-    /// omits the field the investigation selects from it.
+    /// Panics when the catalog omits any evidence table, its description
+    /// omits the field the investigation selects from it, or SQL refuses a
+    /// described column.
     pub(super) async fn describe_evidence(&self) -> Result<(), McpJourneyError> {
         let listed = structured(
             self.agent
@@ -286,8 +285,8 @@ impl EvidenceInvestigation {
             ("bifrost.traces", "spans", "trace_id"),
             ("bifrost.logs", "records", "span_id"),
             ("bifrost.datasets", "investigation_events", "value"),
-            ("bifrost.verification", "results", "verifier_card_uid"),
-            ("bifrost.verification", "execution_outputs", "output"),
+            ("bifrost.verification", "executions", "verifier_card_uid"),
+            ("bifrost.verification", "execution_history", "output"),
         ] {
             assert!(
                 tables
@@ -302,13 +301,18 @@ impl EvidenceInvestigation {
                     )?)
                     .await?,
             )?;
-            assert!(
-                description["user_fields"]
-                    .as_array()
-                    .ok_or("described fields")?
-                    .iter()
-                    .any(|entry| entry["name"] == field)
-            );
+            let fields = |kind: &str| {
+                let fields = description[kind].as_array().into_iter().flatten();
+                fields.filter_map(|entry| entry["name"].as_str())
+            };
+            assert!(fields("user_fields").any(|name| name == field));
+            let columns: Vec<_> = fields("user_fields")
+                .chain(fields("envelope_fields"))
+                .map(|name| format!("\"{name}\""))
+                .collect();
+            let columns = columns.join(", ");
+            self.query(&format!("SELECT {columns} FROM {namespace}.{name} LIMIT 0"))
+                .await?;
         }
         Ok(())
     }
@@ -355,7 +359,7 @@ impl EvidenceInvestigation {
             assert_eq!(response.card.metadata.uid, reference.uid);
         }
         let uid = self.subject.uid.as_ref().ok_or("subject UID")?;
-        let rows = self.query(&format!("SELECT result_id, verdict FROM bifrost.verification.results WHERE subject_card_uid = '{uid}' ORDER BY result_id LIMIT 20")).await?;
+        let rows = self.query(&format!("SELECT result_id, verdict FROM bifrost.verification.executions WHERE subject_card_uid = '{uid}' ORDER BY result_id LIMIT 20")).await?;
         let mut expected = [
             self.drift_result.to_string(),
             self.assertion_result.to_string(),
@@ -365,7 +369,7 @@ impl EvidenceInvestigation {
             rows,
             json!(expected.map(|result_id| json!([result_id, "failed"])))
         );
-        let rows = self.query(&format!("SELECT o.output FROM bifrost.verification.results r JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id WHERE r.result_id = '{}' LIMIT 20", self.drift_result)).await?;
+        let rows = self.query(&format!("SELECT o.output FROM bifrost.verification.executions r JOIN bifrost.verification.execution_history o ON o.result_id = r.result_id WHERE r.result_id = '{}' LIMIT 20", self.drift_result)).await?;
         let features = &rows[0][0]["requirements"][0]["detail"]["drift"]["features"];
         assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
         assert_eq!(
@@ -392,7 +396,7 @@ impl EvidenceInvestigation {
             .await?,
             json!([[1, "observed"], [2, "observed"]])
         );
-        assert_eq!(self.query("SELECT result_id FROM bifrost.verification.results WHERE result_id = 'absent' LIMIT 20").await?, json!([]));
+        assert_eq!(self.query("SELECT result_id FROM bifrost.verification.executions WHERE result_id = 'absent' LIMIT 20").await?, json!([]));
         Ok(())
     }
 

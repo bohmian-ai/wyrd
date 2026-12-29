@@ -13,7 +13,7 @@
 //! stored as a verification File by the storage owner's validated
 //! server-side put, its inventory fact recorded in the background, and only
 //! then named by a manifest accepted into the
-//! execution's [`RunState`] with each file's completed descriptor, charged
+//! execution's [`HostedRunState`] with each file's completed descriptor, charged
 //! to the execution's cumulative publication budget, so a publication is
 //! never visible with partial content, a writer that lost the state accepts
 //! nothing, and readers locate its bytes without rediscovery. Every refusal is a [`ToolError`]
@@ -37,9 +37,9 @@ use super::tools::invocation;
 use super::workspace::{Frozen, Workspace};
 use crate::control::service::VerificationControl;
 use crate::domain_state::VerificationState;
+use crate::state::HostedRunState;
 use vala_verify::{
-    ClaimRecording, PublicationAcceptance, PublicationBudget, PublicationCall, PublicationLimit,
-    PublishCall, RunState,
+    PublicationAcceptance, PublicationBudget, PublicationCall, PublicationLimit, PublishCall,
 };
 use vala_verify_agent::tool_error;
 use wyrd_server_auth::Caller;
@@ -48,25 +48,25 @@ use wyrd_server_auth::Caller;
 const FILES: &str = "verification.publication.files";
 
 /// The publication backend of one running execution.
-pub struct Publications<'a, W: ClaimRecording> {
+pub struct Publications<'a> {
     /// Server state: storage, Postgres, and the object inventory.
     state: &'a VerificationState,
     /// The execution's accepted authority Files are completed as.
     caller: &'a Caller,
     /// The execution state every publication is accepted into.
-    run: &'a RunState<W>,
+    run: &'a HostedRunState,
     /// The Deployment limits in force.
     limits: HostedLimits,
 }
 
-impl<'a, W: ClaimRecording> Publications<'a, W> {
+impl<'a> Publications<'a> {
     /// The backend of the execution whose state `run` writes, completing
     /// Files as `caller`.
     #[must_use]
     pub const fn new(
         state: &'a VerificationState,
         caller: &'a Caller,
-        run: &'a RunState<W>,
+        run: &'a HostedRunState,
         limits: HostedLimits,
     ) -> Self {
         Self {

@@ -31,7 +31,7 @@ export async function evidence(runId: string, client?: WyrdClient) {
          FROM ${TICKETS} c
          JOIN bifrost.traces.spans s ON s.run_id = c.run_id AND s.name LIKE 'invoke_agent %'
          JOIN bifrost.gateway.calls g ON g.run_id = c.run_id
-         JOIN bifrost.verification.results r ON r.run_id = c.run_id
+         JOIN bifrost.verification.executions r ON r.run_id = c.run_id AND r.result_id IS NOT NULL
         WHERE c.run_id = $1`,
       [runId],
       Evidence,

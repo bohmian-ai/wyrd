@@ -93,7 +93,7 @@ def result_with_its_judge_calls(
             "SELECT r.sub_principal_id AS result_subject, r.act_principal_id AS result_actor, "
             "r.run_id AS result_run, c.sub_principal_id AS call_subject, "
             "c.act_principal_id AS call_actor, c.run_id AS call_run "
-            "FROM bifrost.verification.results r "
+            "FROM bifrost.verification.executions r "
             "JOIN bifrost.gateway.calls c ON c.subject_card_uid = r.subject_card_uid "
             f"WHERE r.execution_id = $1 AND {on} = $2",
             [execution_id, value],
@@ -443,7 +443,7 @@ def test_retired_verification_contracts_are_refused(
 
     for name in ["result_items", "observations"]:
         assert refusals("bifrost.eval", name) == refusals("bifrost.absent", name), name
-    bifrost.sql("SELECT COUNT(*) AS n FROM bifrost.verification.results")
+    bifrost.sql("SELECT COUNT(*) AS n FROM bifrost.verification.executions")
 
 
 def test_exact_verifier_grant_verifies_only_that_verifier(
@@ -616,16 +616,24 @@ def test_grouped_refund_changes_verdict(
         (5, "failed", ["latest-not-overdue"], 0),
         (6, "passed", ["latest-not-overdue"], 1),
     ], "only verdict changes dispatch"
-    history = (
-        Bifrost(client=admin)
-        .sql(
-            "SELECT execution_id, result_id, verdict FROM bifrost.verification.results "
-            "WHERE binding_id = $1 ORDER BY ended_at",
-            [binding_id],
+    published = {execution["result_id"] for execution in executions}
+    deadline = time.monotonic() + WAIT_SECONDS
+    while True:
+        wyrd_server.flush_bifrost()
+        history = (
+            Bifrost(client=admin)
+            .sql(
+                "SELECT execution_id, result_id, verdict FROM bifrost.verification.executions "
+                "WHERE binding_id = $1 AND result_id IS NOT NULL ORDER BY ended_at",
+                [binding_id],
+            )
+            .to_arrow()
+            .to_pylist()
         )
-        .to_arrow()
-        .to_pylist()
-    )
+        if published <= {row["result_id"] for row in history}:
+            break
+        assert time.monotonic() < deadline, f"{published} are published: {history}"
+        time.sleep(0.5)
     assert [(row["execution_id"], row["verdict"]) for row in history] == [
         (execution["execution_id"], execution["result"]["outcome"]["verdict"])
         for execution in executions
@@ -930,8 +938,9 @@ def group_executions(server: WyrdTestServer, binding_id: str, groups: list[str])
     """The executions of ``binding_id``'s retained executions of ``groups``, oldest first."""
     server.flush_bifrost()
     rows = Bifrost(client=client_of(server)).sql(
-        "SELECT execution_id FROM bifrost.verification.results "
-        "WHERE binding_id = $1 AND group_id IN ($2, $3) ORDER BY ended_at",
+        "SELECT execution_id FROM bifrost.verification.executions "
+        "WHERE binding_id = $1 AND group_id IN ($2, $3) AND result_id IS NOT NULL "
+        "ORDER BY ended_at",
         [binding_id, *groups],
         model=Retained,
     )
@@ -1014,7 +1023,7 @@ def test_grouped_conversations_coexist_with_drift(
         b: (2, {"kind": "json", "value": [turn("b1"), turn("")]}, "failed"),
     }, "each conversation judges only its own pinned turns"
     ungrouped = Bifrost(client=admin).sql(
-        "SELECT execution_id FROM bifrost.verification.results "
+        "SELECT execution_id FROM bifrost.verification.executions "
         "WHERE execution_id = $1 AND group_id IS NULL",
         [solo.execution_id],
         model=Retained,
@@ -1169,6 +1178,6 @@ def test_verification_staging_refuses_and_recovers(tmp_path: Path) -> None:
 
         server.flush_bifrost()
         rows = Bifrost(client=client_of(server)).sql(
-            "SELECT count(*) AS n FROM bifrost.verification.execution_inputs", model=Count
+            "SELECT count(*) AS n FROM bifrost.verification.executions", model=Count
         )
         assert [row.n for row in rows] == [len(burst) + 3 + offered]

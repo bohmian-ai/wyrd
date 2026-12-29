@@ -60,8 +60,7 @@ pub use rum::EventsTable as RumEventsTable;
 pub use storage::ObjectsTable;
 pub use traces::SpansTable;
 pub use verification::{
-    ApprovalsTable, DeliveriesTable, EvidenceTable, ExecutionEventsTable, ExecutionHistoryTable,
-    ExecutionInputsTable, ExecutionOutputsTable, ExecutionsTable, ResultsTable,
+    ApprovalsTable, DeliveriesTable, EvidenceTable, ExecutionHistoryTable, ExecutionsTable,
 };
 
 /// Errors from pure table schema and projection operations.
@@ -1295,17 +1294,15 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of twenty-seven server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 27] = [
+/// The single canonical list of twenty-five server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 25] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
     definition::<RecordsTable>(),
     definition::<DriftObservationsTable>(),
-    definition::<ResultsTable>(),
-    definition::<ExecutionInputsTable>(),
-    definition::<ExecutionOutputsTable>(),
-    definition::<ExecutionEventsTable>(),
+    definition::<ExecutionsTable>(),
+    definition::<ExecutionHistoryTable>(),
     definition::<EvidenceTable>(),
     definition::<ApprovalsTable>(),
     definition::<DeliveriesTable>(),
@@ -1328,29 +1325,15 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 27] = [
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 27] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 25] {
     &BUILTIN_TABLES
 }
 
-/// Declared system tables no ordinary store creates: a shipped server neither
-/// lists nor resolves them, and a test creates them on its own isolated store.
-#[cfg(any(test, feature = "test-support"))]
-pub static PROSPECTIVE_TABLES: [BuiltinTableDefinition; 2] = [
-    definition::<ExecutionHistoryTable>(),
-    definition::<ExecutionsTable>(),
-];
-
 /// Resolve a canonical built-in by logical namespace and table name.
-///
-/// Under `test-support` this also resolves the [`PROSPECTIVE_TABLES`], which
-/// stay out of [`builtin_tables`].
 #[must_use]
 pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTableDefinition> {
-    let definitions = BUILTIN_TABLES.iter();
-    #[cfg(any(test, feature = "test-support"))]
-    let definitions = definitions.chain(&PROSPECTIVE_TABLES);
-    definitions
-        .into_iter()
+    BUILTIN_TABLES
+        .iter()
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 
@@ -1421,7 +1404,7 @@ pub fn expirable_builtins() -> impl Iterator<
     })
 }
 
-/// Return the twenty-seven built-in logical FQNs in canonical order.
+/// Return the twenty-five built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES

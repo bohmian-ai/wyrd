@@ -1,4 +1,4 @@
-//! GitHub delivery on a queue that selects progress: every outcome is a
+//! GitHub delivery outcomes as they are stored: every outcome is a
 //! private record beside the execution's history, so a restarted delivery
 //! owner sends only what no outcome was recorded for, a repeat replaces
 //! nothing, and no outcome moves the pair the queue selects.
@@ -42,33 +42,19 @@ const WAIT: Duration = Duration::from_mins(2);
 /// One stored outcome: its kind, revision, digest and content.
 type Stored = (String, i64, String, Value);
 
-/// Start with `verifiers` bound on a queue that selects progress, running
-/// queued work when `runtime` is set.
+/// Start with `verifiers` bound, running queued work when `runtime` is set.
 ///
 /// # Panics
-/// Panics when the deployment does not start or does not serve that queue.
-async fn selecting(verifiers: &[(&str, String)], runtime: bool) -> Deployment {
-    let deployment = Box::pin(bound_on(verifiers, &[], |builder| {
-        let builder = builder.with_selected_progress_for_test();
+/// Panics when the deployment does not start.
+async fn start(verifiers: &[(&str, String)], runtime: bool) -> Deployment {
+    Box::pin(bound_on(verifiers, &[], |builder| {
         if runtime {
             builder.with_verification_runtime_for_test()
         } else {
             builder
         }
     }))
-    .await;
-    let server = &deployment.server;
-    assert!(
-        server.state().postgres.wyrd().selects_progress(),
-        "the isolated queue is installed"
-    );
-    for table in ["execution_history", "executions"] {
-        server
-            .ensure_builtin_table_for_test(server.data_tenant_id(), "verification", table)
-            .await
-            .expect("the isolated table exists");
-    }
-    deployment
+    .await
 }
 
 /// A delivery owner started over the server's own state, as a restarted
@@ -286,7 +272,7 @@ async fn revoke_principal(deployment: &mut Deployment, execution: Uuid) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
     let verifiers = [("review", located()), ("gated", gated(&["first"]))];
-    let mut deployment = selecting(&verifiers, true).await;
+    let mut deployment = start(&verifiers, true).await;
     deployment.admit(&sha('a'), "opened").await;
     let (review, _) = checked(&deployment, "wyrd/review").await;
     let (waiting, check) = checked(&deployment, "wyrd/gated").await;
@@ -365,7 +351,7 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
 /// report or the selected pair changes.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_github_delivery_outcome_survives_a_later_refusal() {
-    let deployment = selecting(&[("review", located())], true).await;
+    let deployment = start(&[("review", located())], true).await;
     let held = deployment
         .mock
         .stall_next_delivery_request("POST /check-runs");
@@ -463,7 +449,7 @@ async fn uninstall(deployment: &Deployment) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_generation_is_sent_no_github_delivery() {
     for request in ["POST /check-runs"].into_iter().chain(LOOKUPS) {
-        let deployment = selecting(&[("review", located())], true).await;
+        let deployment = start(&[("review", located())], true).await;
         deployment.serve_b();
         let held = if LOOKUPS.contains(&request) {
             deployment.mock.hold_next_delivery_request(request)
@@ -517,7 +503,7 @@ async fn a_replaced_generation_is_sent_no_github_delivery() {
 #[tokio::test(flavor = "multi_thread")]
 async fn access_removed_during_a_lookup_is_sent_no_github_delivery() {
     for request in LOOKUPS {
-        let deployment = selecting(&[("review", located())], true).await;
+        let deployment = start(&[("review", located())], true).await;
         let held = deployment.mock.hold_next_delivery_request(request);
         let execution = deployment.admit(&sha('a'), "opened").await;
         held.arrived().await;
@@ -545,7 +531,7 @@ async fn access_removed_during_a_lookup_is_sent_no_github_delivery() {
 /// Panics when it is sent more than once, is lost, or selects anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_reservation_is_delivered_once_without_an_input() {
-    let mut deployment = selecting(&[("review", located())], false).await;
+    let mut deployment = start(&[("review", located())], false).await;
     let (_, reader) = user(&deployment, "delivery-reader", &["admin"]).await;
     let pool = deployment
         .server
@@ -594,7 +580,7 @@ async fn a_refused_reservation_is_delivered_once_without_an_input() {
 #[tokio::test(flavor = "multi_thread")]
 async fn inspecting_a_github_delivery_costs_the_same_at_any_number_of_outcomes() {
     let capture = StatementCapture::installed(&["detail.request"]);
-    let deployment = selecting(&[("review", located())], false).await;
+    let deployment = start(&[("review", located())], false).await;
     let execution = deployment.admit(&sha('a'), "opened").await;
     at_one_and_fifty(&deployment, execution, 0, async |count| {
         let warm = inspect(&deployment, execution).await;
@@ -629,7 +615,7 @@ async fn inspecting_a_github_delivery_costs_the_same_at_any_number_of_outcomes()
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owners_github_delivery_check_costs_the_same_at_any_number_of_outcomes() {
     let capture = StatementCapture::installed(&["deliver"]);
-    let deployment = selecting(&[("gated", gated(&["first"]))], true).await;
+    let deployment = start(&[("gated", gated(&["first"]))], true).await;
     let execution = deployment.admit(&sha('a'), "opened").await;
     recorded(&deployment, execution, "waiting").await;
     let seen = deployment.mock.delivery_requests().len();

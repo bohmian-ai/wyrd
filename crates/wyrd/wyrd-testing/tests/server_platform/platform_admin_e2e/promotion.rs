@@ -134,8 +134,8 @@ impl Deployment {
         self.server().arg("migrate").output().expect("migrate runs")
     }
 
-    /// Everything the upgrade must keep: selected versions, bindings, jobs,
-    /// history, and tenant grants, without the columns the upgrade adds.
+    /// Everything the upgrade must keep: selected versions, bindings, roles,
+    /// tenant grants and keys, without the columns the upgrade adds.
     ///
     /// # Panics
     /// Panics when a read fails.
@@ -144,13 +144,9 @@ impl Deployment {
             "SELECT body FROM (
                  SELECT 1 AS n, card_uid AS id, to_jsonb(c) AS body FROM wyrd.cards c
                  UNION ALL SELECT 2, binding_id, to_jsonb(b) FROM wyrd.verification_bindings b
-                 UNION ALL SELECT 3, execution_id, to_jsonb(e) FROM wyrd.verifier_executions e
-                 UNION ALL SELECT 4, dispatch_id,
-                           jsonb_build_object('status', d.status, 'operator', d.operator_uid)
-                      FROM wyrd.operator_dispatches d
-                 UNION ALL SELECT 5, id, to_jsonb(o) FROM wyrd.auth_roles o WHERE NOT builtin
-                 UNION ALL SELECT 6, id, to_jsonb(g) FROM wyrd.auth_role_bindings g
-                 UNION ALL SELECT 7, id, to_jsonb(k) FROM wyrd.auth_api_keys k
+                 UNION ALL SELECT 3, id, to_jsonb(o) FROM wyrd.auth_roles o WHERE NOT builtin
+                 UNION ALL SELECT 4, id, to_jsonb(g) FROM wyrd.auth_role_bindings g
+                 UNION ALL SELECT 5, id, to_jsonb(k) FROM wyrd.auth_api_keys k
              ) r ORDER BY n, id",
         )
         .fetch_all(self.pool())
@@ -218,10 +214,11 @@ impl Deployment {
 
 /// Promoting an earlier release refuses a tenant that still depends on a
 /// retired Card kind: `migrate` names the object, the serving binary will not
-/// boot on the database, and no job, grant or selected version moves. Once the
-/// retired Card is gone the same binary upgrades, serves, still holds every one
-/// of them, and lets the key that release issued list both Card versions and read the
-/// finished execution with the dispatch its Operator sent.
+/// boot on the database, and no grant or selected version moves. It also
+/// refuses a populated execution queue, clearing nothing. Once the retired
+/// Card is gone and the queue is empty the same binary upgrades, serves, still
+/// holds every one of them, and lets the key that release issued list both
+/// Card versions and read the binding.
 ///
 /// # Panics
 /// Panics when a retired object is upgraded or served, a refusal changes
@@ -259,6 +256,20 @@ async fn an_upgrade_refuses_retired_state_before_serving_and_keeps_the_rest() {
         .execute(deployment.pool())
         .await
         .expect("retired Card is removed");
+    let populated = deployment.migrate();
+    let stderr = String::from_utf8_lossy(&populated.stderr);
+    assert!(!populated.status.success(), "a populated queue upgraded");
+    assert!(stderr.contains("admission_at"), "{stderr}");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM wyrd.verifier_executions")
+        .fetch_one(deployment.pool())
+        .await
+        .expect("the earlier queue is still installed");
+    assert_eq!(kept, 2, "a refusal clears no execution");
+    sqlx::raw_sql("DELETE FROM wyrd.operator_dispatches; DELETE FROM wyrd.verifier_executions;")
+        .execute(deployment.pool())
+        .await
+        .expect("an administrator empties the queue");
+
     let migrated = deployment.migrate();
     assert!(
         migrated.status.success(),
@@ -292,7 +303,7 @@ async fn an_upgrade_refuses_retired_state_before_serving_and_keeps_the_rest() {
     assert_eq!(
         deployment.retained().await,
         supported,
-        "jobs, grants, keys and selected versions survive the upgrade and a boot"
+        "bindings, grants, keys and selected versions survive the upgrade and a boot"
     );
 
     let token = deployment.exchange_earlier_key().await;
@@ -311,18 +322,7 @@ async fn an_upgrade_refuses_retired_state_before_serving_and_keeps_the_rest() {
         )
         .await;
     assert_eq!(
-        binding["last_execution_id"], "00000000-0000-7000-8000-000000000022",
-        "the earlier release's history stays readable under its key: {binding}"
-    );
-    let execution = deployment
-        .read(
-            &token,
-            "verification/executions/00000000-0000-7000-8000-000000000022",
-        )
-        .await;
-    assert_eq!(execution["status"], "completed", "{execution}");
-    assert_eq!(
-        execution["dispatches"][0]["status"], "delivered",
-        "what a retired Operator sent stays in history: {execution}"
+        binding["binding_id"], "00000000-0000-7000-8000-000000000011",
+        "the earlier release's binding stays readable under its key: {binding}"
     );
 }

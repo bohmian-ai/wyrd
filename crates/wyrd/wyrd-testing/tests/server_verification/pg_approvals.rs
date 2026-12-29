@@ -121,10 +121,9 @@ impl Deployment {
     /// Panics when the read fails or the Verifier is not registered.
     async fn verifier_of(&self, execution: Uuid) -> CardPermissionScope {
         let mut conn = self.conn().await;
-        let (uid,): (Uuid,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT verifier_card_uid FROM {} WHERE execution_id = $1",
-            self.queue()
-        )))
+        let (uid,): (Uuid,) = sqlx::query_as(
+            "SELECT verifier_card_uid FROM wyrd.verification_queue WHERE execution_id = $1",
+        )
         .bind(execution)
         .fetch_one(&mut **conn.transaction())
         .await
@@ -245,8 +244,8 @@ impl Deployment {
         approval
     }
 
-    /// [`Self::decide`], sent again as its refusal asks while the history a
-    /// queue that selects progress just selected is not visible yet. Returns
+    /// [`Self::decide`], sent again as its refusal asks while the history the
+    /// queue just selected is not visible yet. Returns
     /// the answer and how many times it was sent.
     ///
     /// # Panics
@@ -258,14 +257,13 @@ impl Deployment {
         approval: &str,
         body: &Value,
     ) -> (StatusCode, Value, usize) {
-        let selects = self.server.state().postgres.wyrd().selects_progress();
         let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
         let mut sent = 0;
         loop {
             let (status, answer) = self.decide(jwt, execution, approval, body).await;
             sent += 1;
             let unavailable = answer["code"] == "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
-            if !(selects && unavailable && tokio::time::Instant::now() < deadline) {
+            if !(unavailable && tokio::time::Instant::now() < deadline) {
                 return (status, answer, sent);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -568,8 +566,7 @@ async fn a_pending_approval_is_decided_once_and_resumes_the_same_execution() {
     assert_eq!(deployment.decide_audits(scoped).await, ["allowed"]);
 }
 
-/// A signoff on a queue that selects progress outlives its server and a
-/// repeated webhook.
+/// A pending signoff outlives its server and a repeated webhook.
 ///
 /// The server restarts while the approval alone is pending. GitHub then
 /// redelivers the webhook that opened the pull request: the review keeps its
@@ -579,20 +576,17 @@ async fn a_pending_approval_is_decided_once_and_resumes_the_same_execution() {
 /// history and one result, which both published sources show.
 ///
 /// # Panics
-/// Panics when either server serves the ordinary queue, or an execution,
-/// occurrence, generation, selection, send, receipt or result is repeated or
-/// replaced.
+/// Panics when an execution, occurrence, generation, selection, send, receipt
+/// or result is repeated or replaced.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pending_signoff_survives_a_restart_and_a_redelivered_webhook() {
-    let selecting = |builder: WyrdTestServerBuilder| {
+    let hosted = |builder: WyrdTestServerBuilder| {
         builder
             .with_bifrost_target_for_test(ServerTarget::Worker)
             .with_verification_runtime_for_test()
             .with_verification_runtime_limits_for_test(limits(Duration::from_mins(5)))
-            .with_selected_progress_for_test()
     };
-    let deployment = Deployment::launch(selecting).await;
-    deployment.require_selected().await;
+    let deployment = Deployment::launch(hosted).await;
     deployment.signoff().await;
     deployment
         .mock
@@ -611,7 +605,7 @@ async fn a_pending_signoff_survives_a_restart_and_a_redelivered_webhook() {
     let sent = deployment.mock.delivery_requests().len();
 
     let wyrd_testing::server_journeys::github_pr::Deployment { mock, server, .. } = deployment.0;
-    let builder = selecting(WyrdTestServer::builder().with_github_app_for_test(&mock));
+    let builder = hosted(WyrdTestServer::builder().with_github_app_for_test(&mock));
     let server = Box::pin(server.restart_bound(builder))
         .await
         .expect("server restarts");
@@ -625,10 +619,8 @@ async fn a_pending_signoff_survives_a_restart_and_a_redelivered_webhook() {
     };
     let deployment =
         Deployment(wyrd_testing::server_journeys::github_pr::Deployment { mock, server, jwt });
-    deployment.require_selected().await;
-    // The queue holds a parked execution as pending, and so it is published.
     let (result, kinds) = deployment
-        .published(&deployment.jwt, execution, "pending")
+        .published(&deployment.jwt, execution, "waiting")
         .await;
     assert_eq!(result, "-", "nothing is judged yet");
     assert!(kinds.contains(&"input".to_owned()), "{kinds:?}");
@@ -1053,7 +1045,7 @@ async fn a_decision_outlives_its_retry_receipt() {
         &deployment.server,
         &[
             "bifrost.verification.approvals",
-            "bifrost.verification.execution_events",
+            "bifrost.verification.execution_history",
         ],
     )
     .await;
@@ -1305,7 +1297,7 @@ async fn a_decision_whose_target_no_longer_resolves_is_refused() {
 
     let mut conn = deployment.conn().await;
     let (subject,): (Uuid,) =
-        sqlx::query_as("SELECT card_uid FROM wyrd.verifier_executions WHERE execution_id = $1")
+        sqlx::query_as("SELECT card_uid FROM wyrd.verification_queue WHERE execution_id = $1")
             .bind(waiting)
             .fetch_one(&mut **conn.transaction())
             .await
@@ -1455,7 +1447,9 @@ async fn a_service_account_decides_on_a_users_behalf() {
 
     let (_, other) = on_behalf("approval-other-actor").await;
     for jwt in [&user_jwt, &other] {
-        let (status, refused) = deployment.decide(jwt, execution, &approval, &approve).await;
+        let (status, refused, _) = deployment
+            .decide_visible(jwt, execution, &approval, &approve)
+            .await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
         assert_eq!(
             refused["code"],

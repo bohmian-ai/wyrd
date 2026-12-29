@@ -54,7 +54,7 @@ pub(crate) struct OracleTableProvider {
     ///
     /// Sizing plans each scan's files before the physical plan does; a query
     /// that scans the same table multiple times with different filters (such as
-    /// verification joins over `execution_events`) retains up to
+    /// verification joins over `execution_history`) retains up to
     /// [`MAX_SCAN_MEMO_ENTRIES`] filter sets instead of thrashing a single
     /// slot, evicting the oldest entry when full and recomputing cleanly on a
     /// miss.

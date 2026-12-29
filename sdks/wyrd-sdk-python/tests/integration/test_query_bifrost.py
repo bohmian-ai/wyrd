@@ -55,7 +55,7 @@ def test_unwritten_builtin_table_reads_as_empty() -> None:
     # A fresh server, since the session server's journeys write and publish Verifier results.
     with WyrdTestServer(mutate_env=False) as server:
         [counted] = Bifrost(client=client_of(server)).sql(
-            "SELECT COUNT(*) AS n FROM bifrost.verification.execution_outputs", model=Count
+            "SELECT COUNT(*) AS n FROM bifrost.verification.execution_history", model=Count
         )
     assert counted.n == 0
 
@@ -166,7 +166,7 @@ def test_live_table_subqueries_match_their_joins(
     [
         f"SELECT r.valeu FROM {LIVE_ROWS} r",
         f"SELECT r.valeu, r.valeu AS again FROM {LIVE_ROWS} r JOIN {LIVE_ROWS} s ON r.id = s.id "
-        "JOIN bifrost.verification.results v ON v.result_id = s.value",
+        "JOIN bifrost.verification.executions v ON v.result_id = s.value",
         f"SELECT id FROM {LIVE_ROWS} WHERE id IN (SELECT r.valeu FROM {LIVE_ROWS} r)",
     ],
     ids=["single", "join", "subquery"],
@@ -219,7 +219,7 @@ def test_unauthorized_table_refusal_reveals_no_columns(
     with pytest.raises(WyrdError) as refused:
         reader.sql(
             f"SELECT q.id, v.verdcit FROM {live_table} q "
-            "JOIN bifrost.verification.results v ON v.result_id = q.value"
+            "JOIN bifrost.verification.executions v ON v.result_id = q.value"
         )
     assert refused.value.code == "WYRD_VALA_403_QUERY_FORBIDDEN"
     assert "verdcit" not in refused.value.detail and "verdict" not in refused.value.detail
@@ -259,7 +259,7 @@ def test_predicates_are_typed_bounded_and_tenant_scoped(
     )
     assert reader.validate_predicate(namespace, name, "id = 1") == "id = 1"
     with pytest.raises(WyrdError) as forbidden:
-        reader.validate_predicate("bifrost.verification", "results", "verdcit = 'passed'")
+        reader.validate_predicate("bifrost.verification", "executions", "verdcit = 'passed'")
     assert forbidden.value.code == "WYRD_VALA_403_QUERY_FORBIDDEN"
     assert "verdcit" not in forbidden.value.detail and "verdict" not in forbidden.value.detail
 

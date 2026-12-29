@@ -85,6 +85,8 @@ use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerChange};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::ids::{CardUid, EvidenceId, SlotName, VerificationResultId};
+use wyrd_spec::vala::api::{BifrostTableDescription, FieldSpec};
+use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::managed_columns::{
     RUN_ID, SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME, WORKLOAD_CARD_UID,
 };
@@ -93,6 +95,7 @@ use wyrd_spec::verification::execution::{InputWait, InvocationSettlement, Produc
 use wyrd_spec::verification::state::{
     ControlRecord, ExecutionIdentity, ExecutionState, RecordedApproval,
 };
+use wyrd_types::schema::field_to_spec;
 use wyrd_types::variant::variant_field;
 
 use super::rows::{FRAME_COLUMNS, FrameRows, LifecycleRows};
@@ -102,7 +105,6 @@ use crate::namespaces::BifrostNamespace;
 use crate::oracle::exec::{OracleTableProvider, project_plan_by_name};
 use crate::tables::fields::utf8;
 use crate::tables::staged::{Cell, StagedRow};
-use crate::tables::verification::{ACTIVATION, INPUTS, OUTPUT};
 use crate::tables::{DomainTable, ExecutionHistoryTable, ExecutionsTable, SHARED_DIMENSIONS};
 
 /// Rows staged before a batch is emitted.
@@ -113,6 +115,15 @@ const BATCH_BYTES: u64 = 4 << 20;
 
 /// The origin of an execution that never entered the queue.
 const DIRECT: &str = "direct";
+
+/// The Variant column holding an `input` row's named input declarations.
+const INPUTS: &str = "inputs";
+
+/// The Variant column holding an `input` row's accepted request context.
+const ACTIVATION: &str = "activation";
+
+/// The Variant column holding an `output` row's detailed judgment.
+const OUTPUT: &str = "output";
 
 /// The column holding the recorded progress of a `progress` row.
 const PROGRESS: &str = "progress";
@@ -244,6 +255,47 @@ impl PublishedSource {
             Self::History(kinds) => kinds,
         }
     }
+}
+
+/// `described`, the stored `table`, as SQL shows it to every reader but
+/// SYSTEM: `executions` and `execution_history` get the columns their
+/// published sources have, and any other table stays as it is.
+///
+/// # Errors
+/// Returns [`BifrostError::UnsupportedType`] when a published column has no
+/// wire type.
+pub fn describe_published(
+    table: &TableRef,
+    mut described: BifrostTableDescription,
+) -> Result<BifrostTableDescription, BifrostError> {
+    if !is_private(table) {
+        return Ok(described);
+    }
+    let source = if table.name == ExecutionsTable::NAME {
+        PublishedSource::Executions
+    } else {
+        PublishedSource::History(HistoryKinds {
+            input: true,
+            progress: true,
+            output: true,
+        })
+    };
+    let published = source.schema(&Schema::new(ExecutionsTable::arrow_fields()));
+    let stored = std::mem::take(&mut described.user_fields);
+    for field in published.fields() {
+        // A column stored under the same name keeps its field id.
+        let kept = stored.iter().find(|kept| kept.name == *field.name());
+        let mut shown = field_to_spec(field)?;
+        if let Some(kept) = kept {
+            shown.metadata.clone_from(&kept.metadata);
+        }
+        described.user_fields.push(shown);
+    }
+    if source != PublishedSource::Executions {
+        let repeated = |field: &FieldSpec| REPEATED.contains(&field.name.as_str());
+        described.envelope_fields.retain(repeated);
+    }
+    Ok(described)
 }
 
 impl HistoryKinds {
@@ -2173,7 +2225,6 @@ struct Ended {
 fn progress(state: ExecutionState, won: bool) -> Result<Value, serde_json::Error> {
     // Named in full, so a new field is shown only once someone decides so.
     let ExecutionState {
-        format: _,
         identity,
         sequence: _,
         invocations,

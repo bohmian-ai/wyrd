@@ -116,7 +116,8 @@ impl CutKeyLookup for BorrowedCutKey<'_> {
 struct CachedCut {
     /// Shared immutable cut exactly as Postgres returned it.
     cut: Arc<TableCut>,
-    /// When the statement that returned it completed.
+    /// When the read that returned it began, so the cut holds everything
+    /// committed before then.
     read_at: Instant,
 }
 
@@ -281,19 +282,23 @@ impl CutCache {
         self.cuts.fill_generation()
     }
 
-    /// Caches `cuts`, read under `generation` and completed at `read_at`,
-    /// unless the read began while not listening or an invalidation or lost
-    /// connection happened since.
+    /// Caches `cuts`, read under `generation` by a read that began at
+    /// `read_at`, unless it began while not listening or an invalidation or
+    /// lost connection happened since. A cut from a later read is kept.
     pub fn insert(&self, generation: Option<u64>, read_at: Instant, cuts: &[Arc<TableCut>]) {
         self.cuts.fill(generation, |entries| {
             for cut in cuts {
                 let identity = &cut.identity;
+                let key = CutKey {
+                    tenant: identity.tenant.as_uuid(),
+                    namespace: identity.namespace_name.clone(),
+                    table: identity.table_name.clone(),
+                };
+                if entries.get(&key).is_some_and(|held| held.read_at > read_at) {
+                    continue;
+                }
                 entries.insert(
-                    CutKey {
-                        tenant: identity.tenant.as_uuid(),
-                        namespace: identity.namespace_name.clone(),
-                        table: identity.table_name.clone(),
-                    },
+                    key,
                     CachedCut {
                         cut: Arc::clone(cut),
                         read_at,

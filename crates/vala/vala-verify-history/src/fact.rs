@@ -156,7 +156,7 @@ impl Admission {
     pub(crate) fn state(&self) -> ExecutionState {
         ExecutionState {
             identity: Some(self.identity.clone()),
-            ..ExecutionState::fresh()
+            ..ExecutionState::default()
         }
     }
 }

@@ -5,7 +5,7 @@
 //! composes up to four capability tasks, restarts any that exits or panics
 //! while the server is running, publishes their liveness through
 //! [`VerificationHealth`], and on shutdown lets each drain before returning.
-//! The durable queue in `wyrd.verifier_executions` is the only record of work; the
+//! The durable queue in `wyrd.verification_queue` is the only record of work; the
 //! runtime holds no process-local registry, so any process may crash and
 //! another reclaims its leases.
 
@@ -30,12 +30,12 @@ use crate::history::FrameOwner;
 #[cfg(any(test, feature = "test-support"))]
 use wyrd_server_auth::operators::OperatorSecrets;
 use wyrd_server_foundation::EngineWorker;
-use wyrd_server_outbox::{ResultRow, ScribeOutbox};
+use wyrd_server_outbox::ScribeOutbox;
 
 use crate::cache::VerifierCardCache;
 use crate::control::service::{HostedEngine, ScribeRecording};
 use crate::hosted::blocks::HostedBlocks;
-use crate::submissions::{Queued, QueuedInput, SubmissionOutbox, SubmissionQueue, SubmissionSink};
+use crate::submissions::{Queued, SubmissionOutbox, SubmissionQueue, SubmissionSink};
 
 use crate::authority::BackgroundAuthority;
 use crate::drift::DriftEngine;
@@ -103,8 +103,8 @@ impl Verification {
         execution_timeout: Duration,
         delivery: OperatorDelivery,
     ) -> Self {
-        let recording = ScribeRecording::new(Arc::clone(&scribe), workloads);
-        let submissions = SubmissionSink::outbox(postgres, scribe);
+        let recording = ScribeRecording::new(scribe, workloads);
+        let submissions = SubmissionSink::outbox(postgres);
         let queue = SubmissionQueue::new(Arc::clone(&submissions));
         Self {
             health: Arc::default(),
@@ -155,25 +155,6 @@ impl Verification {
         }
     }
 
-    /// Stage `tenant`'s input `row` and admit `queued` once Scribe
-    /// acknowledges that row: the one way any origin queues an execution.
-    ///
-    /// A lost row drops `queued`, releasing its producer's claim and closing
-    /// its reply.
-    pub(crate) fn submit(
-        &self,
-        capacity: SubmissionCapacity,
-        tenant: DataTenantId,
-        row: ResultRow,
-        queued: Queued,
-    ) {
-        let input = QueuedInput::new(row, &queued);
-        match &self.engine {
-            Engine::Hosting(engine) => engine.submit(capacity, tenant, input, queued),
-            Engine::QueueOnly(engine) => engine.submit(capacity, tenant, input, queued),
-        }
-    }
-
     /// Settle `tenant`'s `queued` submission, refused before any input was
     /// recorded, on the queue alone.
     pub(crate) fn submit_refused(
@@ -190,7 +171,11 @@ impl Verification {
 
     /// Stage `input` for `spec` as the first revision of `key`'s history,
     /// stored for `owner`, and admit `queued` with it selected once Scribe
-    /// acknowledges every frame, the counterpart of [`Self::submit`] where the queue selects progress.
+    /// acknowledges every frame: the one way any origin queues an execution
+    /// that can run.
+    ///
+    /// A lost frame drops `queued`, releasing its producer's claim and closing
+    /// its reply.
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationInputTooLarge`], holding nothing, when
@@ -200,7 +185,7 @@ impl Verification {
     /// Panics outside a Tokio runtime.
     pub(crate) fn submit_history(
         &self,
-        capacity: SubmissionCapacity,
+        reserve: impl FnOnce() -> Result<SubmissionCapacity, WyrdError>,
         key: HistoryKey,
         owner: &FrameOwner,
         spec: &VerifierSpec,
@@ -209,10 +194,10 @@ impl Verification {
     ) -> Result<(), WyrdError> {
         match &self.engine {
             Engine::Hosting(engine) => {
-                engine.submit_history(capacity, key, owner, spec, input, queued)
+                engine.submit_history(reserve, key, owner, spec, input, queued)
             }
             Engine::QueueOnly(engine) => {
-                engine.submit_history(capacity, key, owner, spec, input, queued)
+                engine.submit_history(reserve, key, owner, spec, input, queued)
             }
         }
     }
@@ -413,7 +398,7 @@ impl CapabilityCrash {
         assert!(!armed, "test-injected completion flush crash");
     }
 
-    /// Lose the replies of the next group commit that selects progress, once
+    /// Lose the replies of the next group commit of selections, once
     /// it committed, so each of its claims must reconcile the outcome.
     pub fn lose_next_selection_reply(&self) {
         self.selection_reply.store(true, Ordering::SeqCst);

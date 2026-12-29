@@ -2,7 +2,7 @@
 //! before it runs, and its domain owner still decides data access.
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use skald_spec::MediaFormat;
@@ -17,8 +17,15 @@ use super::*;
 
 use crate::control::service::ScribeRecording;
 use crate::domain_state::test_support::{test_caller as caller, test_state as state, test_tenant};
-use crate::state::{HostedRunState, stand_in_identity};
-use vala_verify::{RunState, StateRow};
+use crate::group_commit::GroupCommit;
+use crate::history::progress;
+use crate::state::HostedRunState;
+use vala_verify::RunState;
+use vala_verify_history::{Candidate, HeldFrame, HistoryKey, HistoryReader};
+use wyrd_runtime::AcceptedAuthority;
+use wyrd_sql::queries::verifier_executions::{
+    AcknowledgedInput, Submission, SubmittedInput, VerifierExecutionQueue,
+};
 
 /// Process resources with room for every test here.
 fn roomy() -> wyrd_runtime::resources::ProcessResources {
@@ -49,7 +56,7 @@ async fn idle_sandbox(limits: HostedLimits) -> Arc<Sandbox> {
 /// # Panics
 /// Panics when the workspace does not materialize or the sandbox does not
 /// start.
-async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation<ScribeRecording> {
+async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation {
     let workspace = Workspace::materialize(
         vec![Staged {
             path: "/inputs/notes.txt".to_owned(),
@@ -237,7 +244,7 @@ fn tools_refuse_forged_arguments_and_spent_budgets() {
 fn reading_tools_need_a_declared_workspace() {
     wyrd_runtime::runtime().block_on(async {
         let limits = HostedLimits::default();
-        let tools = HostedTools::<ScribeRecording>::new(
+        let tools = HostedTools::new(
             state().await,
             caller([Permission::tool_invoke_any()]),
             Arc::new(TenantEvidence::new(
@@ -301,7 +308,7 @@ fn reading_tools_need_a_declared_workspace() {
 fn retries_keep_their_actions_spent_time() {
     wyrd_runtime::runtime().block_on(async {
         let limits = HostedLimits::default();
-        let tools = HostedTools::<ScribeRecording>::new(
+        let tools = HostedTools::new(
             state().await,
             caller([]),
             Arc::new(TenantEvidence::new(
@@ -331,37 +338,100 @@ fn retries_keep_their_actions_spent_time() {
     });
 }
 
-/// A fresh queued execution state of Verifier `verifier` for `caller`,
-/// staging its revisions on `state`'s outbox under a lease never lost.
+/// The state of a claimed execution of Verifier `verifier` for `caller`,
+/// staging its revisions on `state`'s outbox.
 ///
 /// # Panics
-/// Panics when a `UUIDv7` is not a Card UID.
-fn execution(
+/// Panics when the execution is not admitted or claimed.
+async fn execution(
     state: &VerificationState,
     caller: &Caller,
     verifier: &CardUid,
 ) -> Arc<HostedRunState> {
     let subject = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("uid");
-    Arc::new(RunState::new(
-        ScribeRecording::new(
-            Arc::clone(state.bifrost.scribe_outbox()),
-            state.resources.workloads().clone(),
-        ),
+    let ledger = state.resources.memory();
+    let mut submission = Submission::new(
         test_tenant(),
-        StateRow {
-            execution_id: wyrd_spec::ids::ExecutionId::new_v7(),
-            identity: stand_in_identity(verifier, &subject),
-            verifier_uid: verifier.clone(),
-            card_uid: subject,
-            owner_card_uid: None,
-            run_id: None,
-            deployment_environment: None,
-            attribution: wyrd_spec::auth::Attribution::new(
-                caller.principal.id,
-                caller.principal.id,
-            ),
+        AcceptedAuthority::new(&caller.principal, &caller.delegation_chain).expect("an authority"),
+        serde_json::from_value(json!({ "verifier_card_uid": verifier, "card_uid": subject }))
+            .expect("a request"),
+        None,
+        None,
+    )
+    .expect("a submission");
+    let key = HistoryKey {
+        tenant: test_tenant(),
+        execution: submission.execution_id,
+        admission_at: chrono::DateTime::UNIX_EPOCH,
+    };
+    let named =
+        |kind: &str, uid| json!({"kind": kind, "name": "tools", "version": "1.0.0", "uid": uid});
+    let admission = serde_json::from_value(json!({
+        "identity": {
+            "verifier": named("Verifier", verifier),
+            "subject": named("Service", &subject),
         },
-        (0, wyrd_spec::verification::state::ExecutionState::fresh()),
+        "inputs": {},
+    }))
+    .expect("an admission");
+    let input = Candidate::input(key, &admission, ledger).expect("the input fits");
+    submission.input = Some(SubmittedInput::Acknowledged(AcknowledgedInput {
+        digest: *input.pointer().digest.as_bytes(),
+        admission_at: key.admission_at,
+    }));
+
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = state
+        .postgres
+        .wyrd()
+        .tenant_conn(key.tenant)
+        .await
+        .expect("a connection");
+    for (kind, uid) in [("Verifier", verifier), ("Service", &subject)] {
+        sqlx::query(
+            "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, \
+                                     spec_hash, status, sub_principal_id, act_principal_id) \
+             VALUES ($1, wyrd.current_tenant(), $2, $1::text, '1.0.0', '{}', 'h', 'active', $1, $1) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(uid.as_uuid())
+        .bind(kind)
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the Card exists");
+    }
+    queue
+        .accept_submissions(&mut conn, &[submission], &HashMap::new())
+        .await
+        .expect("the execution is admitted");
+    let half_hour = chrono::Duration::minutes(30);
+    let claimed = queue
+        .claim(&mut conn, half_hour, half_hour, 1)
+        .await
+        .expect("the queue reads")
+        .pop()
+        .expect("the execution is claimable");
+    conn.commit().await.expect("the claim commits");
+    assert_eq!(claimed.lease.execution_id, key.execution);
+
+    let mut reader = HistoryReader::new(ledger, &[(key, input.pointer())]).expect("room");
+    for frame in input.frames() {
+        let charge = ledger.try_charge(frame.bytes.len() as u64).expect("room");
+        reader.take(HeldFrame::new(frame.into_owned(), charge));
+    }
+    let (_, history) = reader.finish().next().expect("one history");
+    Arc::new(RunState::resume(
+        progress(
+            ScribeRecording::new(
+                Arc::clone(state.bifrost.scribe_outbox()),
+                state.resources.workloads().clone(),
+            ),
+            GroupCommit::new(state.postgres.wyrd(), queue),
+            key.tenant,
+            &claimed,
+            claimed.attribution.act_principal_id,
+        ),
+        history.expect("the input reads"),
         Instant::now() + Duration::from_secs(30),
         tokio_util::sync::CancellationToken::new(),
     ))
@@ -393,7 +463,7 @@ fn file_publications_decide_their_file_permission() {
             attempt: 1,
         };
         let publishing = async |caller: Caller| {
-            let run = execution(&recorded, &caller, &verifier);
+            let run = execution(&recorded, &caller, &verifier).await;
             Invocation {
                 state: recorded.clone(),
                 publisher: Some(
@@ -1108,9 +1178,7 @@ tokio::task_local! {
 ///
 /// # Panics
 /// Panics if the observer disappeared before the session opened.
-pub(super) async fn pause_at_open<W: ClaimRecording>(
-    invocation: Arc<Invocation<W>>,
-) -> Arc<Invocation<W>> {
+pub(super) async fn pause_at_open(invocation: Arc<Invocation>) -> Arc<Invocation> {
     if let Ok(Some(send)) = OPENED.try_with(std::cell::Cell::take) {
         assert!(send.send(invocation).is_ok(), "observer listening");
         return std::future::pending().await;
@@ -1126,7 +1194,7 @@ pub(super) async fn pause_at_open<W: ClaimRecording>(
 fn with_judge<T>(
     process: &wyrd_runtime::resources::ProcessResources,
     policy: Option<Value>,
-    inspect: impl FnOnce(&Invocation<ScribeRecording>) -> T,
+    inspect: impl FnOnce(&Invocation) -> T,
 ) -> T {
     use crate::hosted::blocks::{Execution, HostedBlocks};
     use crate::telemetry::ExecutionMode;
@@ -1194,7 +1262,7 @@ fn with_judge<T>(
         };
         let engine = blocks.engine(
             &state,
-            Execution::<ScribeRecording> {
+            Execution {
                 caller: &caller,
                 verifier: &scope,
                 routes: &BTreeMap::new(),
@@ -1221,7 +1289,7 @@ fn with_judge<T>(
             result = &mut run => panic!("execution ended before tool admission: {result:?}"),
             session = opened => session
                 .expect("opened session")
-                .downcast::<Invocation<ScribeRecording>>()
+                .downcast::<Invocation>()
                 .expect("a session recorded in Scribe"),
         };
         if !mounted {

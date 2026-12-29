@@ -38,7 +38,7 @@ use wyrd_spec::storage::{EffectTime, ObjectDetail, ObjectState, UploadId};
 use wyrd_sql::queries::cards::{get_card_by_uid, lock_version_line};
 use wyrd_sql::queries::verification::{InactivityTimeout, binding_activity};
 use wyrd_sql::queries::verifier_executions::{
-    ScheduleOutcome, ScheduleSkip, VerifierExecutionQueue,
+    DueSettlement, ScheduleOutcome, ScheduleSkip, VerifierExecutionQueue,
 };
 use wyrd_storage::settings::{BackendConfig, StorageSettings};
 use wyrd_storage::tenant_path;
@@ -4035,7 +4035,7 @@ async fn owner_activity(server: &WyrdTestServer, owner: Uuid) -> Vec<BindingActi
 /// activation and reaction are frozen by their canonical digests; then reads `status.verification.binding_ids`
 /// through the public route, re-applies the identical graph, and checks the
 /// under-privileged and cross-tenant reads. Before any exchange it proves
-/// declaration wrote no `wyrd.verifier_executions` row for the owner.
+/// declaration wrote no `wyrd.verification_queue` row for the owner.
 /// Finally it exchanges an API key for the Service family's runtime account,
 /// selecting the Service as root, through `/auth/token` and proves that
 /// exchange stamped the owner's activity
@@ -4282,7 +4282,7 @@ async fn owner_status_serves_stable_binding_ids_and_exchange_activates() {
         .await
         .expect("tenant connection opens");
     let registered_executions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM wyrd.verifier_executions \
+        "SELECT count(*) FROM wyrd.verification_queue \
           WHERE owner_card_uid = $1 OR card_uid = $1",
     )
     .bind(service_uid)
@@ -5328,15 +5328,21 @@ async fn runtime_activity_follows_only_qualifying_exchanges() {
                 .ok(),
             None => None,
         };
-        let tick = queue
-            .schedule_due(&mut conn, due, accepted)
+        let settled = queue
+            .settle_due(
+                &mut conn,
+                due,
+                accepted.ok_or(ScheduleSkip::AuthorityUnavailable),
+            )
             .await
-            .expect("scheduler ticks")
-            .outcome;
+            .expect("scheduler ticks");
+        let DueSettlement::Settled(tick) = settled else {
+            panic!("a missed occurrence is never admitted: {settled:?}");
+        };
         outcomes.push(tick.outcome);
     }
     let (executions, cursor_ahead): (i64, f64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM wyrd.verifier_executions WHERE owner_card_uid = $1), \
+        "SELECT (SELECT COUNT(*) FROM wyrd.verification_queue WHERE owner_card_uid = $1), \
                 (SELECT EXTRACT(EPOCH FROM next_run_at - statement_timestamp())::float8 \
                    FROM wyrd.verification_bindings \
                   WHERE owner_card_uid = $1 AND subject_occurrence_key = '$owner')",

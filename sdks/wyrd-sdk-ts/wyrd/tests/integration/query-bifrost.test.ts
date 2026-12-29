@@ -83,7 +83,7 @@ test("bound sql text is treated as data", async ({ bifrost }) => {
 
 test("unwritten builtin table reads as empty", async ({ bifrost }) => {
   const rows = await bifrost.sql(
-    "SELECT COUNT(*) AS n FROM bifrost.verification.execution_outputs",
+    "SELECT COUNT(*) AS n FROM bifrost.verification.execution_history",
     [],
     z.object({ n: z.bigint() }),
   );
@@ -237,7 +237,7 @@ test.for([
   { shape: "single", sql: `SELECT r.valeu FROM ${LIVE_ROWS} r` },
   {
     shape: "join",
-    sql: `SELECT r.valeu, r.valeu AS again FROM ${LIVE_ROWS} r JOIN ${LIVE_ROWS} s ON r.id = s.id JOIN bifrost.verification.results v ON v.result_id = s.value`,
+    sql: `SELECT r.valeu, r.valeu AS again FROM ${LIVE_ROWS} r JOIN ${LIVE_ROWS} s ON r.id = s.id JOIN bifrost.verification.executions v ON v.result_id = s.value`,
   },
   { shape: "subquery", sql: `SELECT id FROM ${LIVE_ROWS} WHERE id IN (SELECT r.valeu FROM ${LIVE_ROWS} r)` },
 ])("unknown column in a $shape query carries the planners suggestion", async ({ sql }, { bifrost, live }) => {
@@ -279,7 +279,7 @@ test("unauthorized table refusal reveals no columns", async ({ server, live }) =
 
   expect(await ids(reader, `SELECT id FROM ${live} ORDER BY id`)).toEqual([1n, 2n, 3n]);
   const refused = await reader
-    .sql(`SELECT q.id, v.verdcit FROM ${live} q JOIN bifrost.verification.results v ON v.result_id = q.value`)
+    .sql(`SELECT q.id, v.verdcit FROM ${live} q JOIN bifrost.verification.executions v ON v.result_id = q.value`)
     .then(
       () => undefined,
       (error: unknown) => error as { code: string; detail: string },
@@ -318,7 +318,7 @@ test("predicates are typed bounded and tenant scoped", async ({ server, bifrost,
     client: WyrdClient.connect({ credential: server.scopedApiKey("predicate_reader", [datasetsOnly]) }),
   });
   expect(await reader.validatePredicate(namespace, name, "id = 1")).toBe("id = 1");
-  const forbidden = await reader.validatePredicate("bifrost.verification", "results", "verdcit = 'passed'").then(
+  const forbidden = await reader.validatePredicate("bifrost.verification", "executions", "verdcit = 'passed'").then(
     () => undefined,
     (error: unknown) => error as { code: string; detail: string },
   );

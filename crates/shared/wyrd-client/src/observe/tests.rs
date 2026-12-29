@@ -1660,7 +1660,7 @@ async fn write_refuses_reserved_and_system_tables() {
         "bifrost.eval.observations",
         "bifrost.system.audit_log",
         "bifrost.traces.spans",
-        "bifrost.verification.results",
+        "bifrost.verification.executions",
         "app.events",
         "bifrost.datasets",
         "bifrost.datasets.nested.name",

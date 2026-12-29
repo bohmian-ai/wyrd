@@ -15,7 +15,6 @@ use wyrd_auth::revoke::revoke_principal_in_conn;
 use wyrd_server_auth::audit;
 use wyrd_server_http::TenantKey;
 use wyrd_server_http::{WyrdErrorResponse, internal_failure, path_rejection};
-use wyrd_server_outbox::stage_cancelled;
 use wyrd_sql::TenantConn;
 
 /// Revoke one principal under the caller's tenant.
@@ -116,18 +115,8 @@ pub async fn revoke_principal(
     {
         return outcome.map(drop).map_err(WyrdErrorResponse::from);
     }
-    let occurred_at = chrono::Utc::now();
     conn.commit().await.map_err(internal_error)?;
-    let cancelled = outcome.map_err(WyrdErrorResponse::from)?;
-    if !state.postgres.wyrd().selects_progress() {
-        stage_cancelled(
-            state.bifrost.scribe_outbox(),
-            tenant,
-            cancelled,
-            occurred_at,
-        );
-    }
-    Ok(())
+    outcome.map(drop).map_err(WyrdErrorResponse::from)
 }
 
 async fn acquire_conn(

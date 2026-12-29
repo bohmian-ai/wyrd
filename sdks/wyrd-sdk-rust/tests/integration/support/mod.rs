@@ -441,8 +441,8 @@ impl Deployment {
     }
 
     /// The first retained result of `binding`, read back as the
-    /// administrator: publish captured rows until `bifrost.verification.results`
-    /// names one, then wait for that execution's typed result by its ID.
+    /// administrator: publish captured rows until
+    /// `bifrost.verification.executions` names one, then wait for that execution's typed result by its ID.
     ///
     /// # Panics
     /// Panics when no result is retained within `timeout`, a read fails, or
@@ -452,7 +452,7 @@ impl Deployment {
         binding: &BindingId,
         timeout: Duration,
     ) -> VerificationResult {
-        /// One `bifrost.verification.results` row's execution identity.
+        /// One `bifrost.verification.executions` row's identity.
         #[derive(serde::Deserialize)]
         struct Retained {
             /// The execution the result belongs to.
@@ -467,7 +467,8 @@ impl Deployment {
             self.server.flush_bifrost().await.expect("rows publish");
             let rows: Vec<Retained> = bifrost
                 .sql_as(
-                    "SELECT execution_id FROM bifrost.verification.results WHERE binding_id = $1",
+                    "SELECT execution_id FROM bifrost.verification.executions \
+                     WHERE binding_id = $1 AND result_id IS NOT NULL",
                     &[QueryParam::String(binding.to_string())],
                 )
                 .await

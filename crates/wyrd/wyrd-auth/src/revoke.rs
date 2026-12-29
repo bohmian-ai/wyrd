@@ -33,8 +33,7 @@ use wyrd_sql::queries::verifier_executions::{CancelledExecution, VerifierExecuti
 /// acting on authority the commit retires. Every admission share-locks its
 /// principals' rows before it commits, so the suspension either waits for an
 /// admission in flight and then cancels its row, or commits first and the
-/// admission cancels its own row. Returns every execution cancelled, which
-/// the caller records once it commits.
+/// admission cancels its own row. Returns every execution cancelled.
 ///
 /// The kind is a selector, not a hint: principal ids are unique only within
 /// their table, so revoking on the caller's claim rather than on whichever

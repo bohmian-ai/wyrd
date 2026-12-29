@@ -2,115 +2,17 @@
 //! resume, and the fenced advance and reconciliation of it.
 //!
 //! The queue row holds only the pointer: a revision number and the digest of
-//! its history. `verification_progress` installs the columns, and the relation
-//! name, these statements use.
+//! its history.
 // raw-query grep allowlist: verifier execution tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use sqlx::{AssertSqlSafe, Error as SqlxError, SqlSafeStr as _, SqlStr};
+use sqlx::Error as SqlxError;
 use uuid::Uuid;
 
 use super::{EnqueueRefusal, ExecutionLease, VerifierExecutionQueue, fixed_width, timed};
 use crate::TenantConn;
-
-/// [`super::INSERT_SUBMISSIONS_SQL`] on `wyrd.verification_queue`: each
-/// admitted row also selects its acknowledged input, `$17`, as revision zero
-/// and keeps its admission instant, `$18`. A row settled `errored` here was
-/// never activated, so it selects nothing.
-pub(super) const INSERT_SUBMISSIONS_SQL: &str = r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, run_id,
-        sub_principal_id, act_principal_id, authority, cause_trace_id, cause_span_id,
-        idempotency_key, request_sha256, status, error, max_attempts,
-        next_attempt_at, settled_at, created_at, updated_at, cause_sampled, group_id,
-        deployment_environment, accepted_revision, accepted_digest, admission_at
-    )
-    SELECT r.execution_id, wyrd.current_tenant(), v.card_uid, v.version, s.card_uid,
-           'manual', r.run_id,
-           r.sub_principal_id, r.act_principal_id, r.authority, r.cause_trace_id,
-           r.cause_span_id, r.idempotency_key, r.request_sha256,
-           CASE WHEN r.error IS NULL THEN 'pending' ELSE 'errored' END, r.error, $15,
-           CASE WHEN r.error IS NULL THEN statement_timestamp() END,
-           CASE WHEN r.error IS NOT NULL THEN statement_timestamp() END,
-           statement_timestamp(), statement_timestamp(), r.cause_sampled, r.group_id,
-           r.deployment_environment,
-           CASE WHEN r.error IS NULL THEN 0 END,
-           CASE WHEN r.error IS NULL THEN r.input_digest END, r.admission_at
-      FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::uuid[],
-                  $6::uuid[], $7::jsonb[], $8::bytea[], $9::bytea[], $10::text[],
-                  $11::bytea[], $12::jsonb[], $13::bool[], $14::text[], $16::text[],
-                  $17::bytea[], $18::timestamptz[])
-           AS r(execution_id, verifier_card_uid, card_uid, run_id, sub_principal_id, act_principal_id, authority,
-                cause_trace_id, cause_span_id, idempotency_key, request_sha256,
-                error, cause_sampled, group_id, deployment_environment, input_digest, admission_at)
-      JOIN wyrd.cards v ON v.card_uid = r.verifier_card_uid
-      JOIN wyrd.cards s ON s.card_uid = r.card_uid
-    ON CONFLICT DO NOTHING
-";
-
-/// [`super::INSERT_SCHEDULED_SQL`] on `wyrd.verification_queue`: the admitted
-/// row also selects its acknowledged input, `$16`, as revision zero and keeps
-/// its admission instant, `$17`.
-pub(super) const INSERT_SCHEDULED_SQL: &str = r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
-        window_start, window_end, sub_principal_id, act_principal_id, authority,
-        max_attempts, next_attempt_at, created_at, updated_at,
-        accepted_revision, accepted_digest, admission_at
-    )
-    SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'schedule', $5, $6, $7, $8, $9,
-           $10, $11, $12, $13, $14, $15,
-           statement_timestamp(), statement_timestamp(), statement_timestamp(),
-           0, $16, $17
-     WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
-    ON CONFLICT DO NOTHING
-    RETURNING execution_id
-";
-
-/// [`super::INSERT_GROUP_SQL`] on `wyrd.verification_queue`: the admitted row
-/// also selects its acknowledged input, `$16`, as revision zero and keeps its
-/// admission instant, `$17`.
-pub(super) const INSERT_GROUP_SQL: &str = r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
-        group_id, group_snapshot_sha256,
-        sub_principal_id, act_principal_id, authority,
-        max_attempts, next_attempt_at, created_at, updated_at,
-        accepted_revision, accepted_digest, admission_at
-    )
-    SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'group', $5, $6, $7, $8, $9,
-           $10, $11, $12, $13, $14, $15,
-           statement_timestamp(), statement_timestamp(), statement_timestamp(),
-           0, $16, $17
-     WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
-    ON CONFLICT DO NOTHING
-    RETURNING execution_id
-";
-
-/// [`super::INSERT_GROUP_ERROR_SQL`] on `wyrd.verification_queue`: the refused
-/// row was admitted when it was recorded and selects no input.
-pub(super) const INSERT_GROUP_ERROR_SQL: &str = r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
-        group_id, sub_principal_id, act_principal_id, status, error, max_attempts,
-        created_at, updated_at, settled_at, admission_at
-    )
-    SELECT $1, wyrd.current_tenant(), b.verifier_card_uid, v.version, b.card_uid,
-           'group', b.owner_card_uid, b.binding_id, b.trigger_uid, b.trigger_digest,
-           b.operators, $3, $4, $5, 'errored', $6, $7,
-           statement_timestamp(), statement_timestamp(), statement_timestamp(),
-           statement_timestamp()
-      FROM wyrd.verification_bindings b
-      JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
-     WHERE b.binding_id = $2
-    RETURNING execution_id
-";
 
 /// The activation of reserved pull request executions on
 /// `wyrd.verification_queue`: each of `$1` becomes due and selects its
@@ -289,88 +191,24 @@ pub struct ObservedProgress {
     pub selected: ProgressPointer,
 }
 
-/// `sql` against the queue `conn` serves, whose row alias is `e`, also
-/// returning each row's selected revision and admission instant first in its
-/// `returning` list when that queue holds them, so an execution and what it
-/// resumes are one read.
-pub(super) fn progress_sql(conn: &TenantConn<'_>, sql: &'static str, returning: &str) -> SqlStr {
-    if conn.selects_progress() {
-        selecting_sql(sql, returning)
-    } else {
-        conn.queue_sql(sql)
-    }
-}
-
-/// `sql` as [`progress_sql`] runs it against a queue that selects progress.
-fn selecting_sql(sql: &'static str, returning: &str) -> SqlStr {
-    AssertSqlSafe(queue_sql(sql, true).as_str().replacen(
-        returning,
-        &format!("{returning}e.accepted_revision, e.accepted_digest, e.admission_at, "),
-        1,
-    ))
-    .into_sql_str()
-}
-
-/// `sql`, the insert of a pull request generation's row whose last column is
-/// its observation instant `observed_at`, against the queue `conn` serves. A
-/// queue that selects progress keeps that instant, which every replay of the
-/// generation shares, as the row's admission instant too, and no input.
-pub(super) fn reserving_sql(conn: &TenantConn<'_>, sql: &'static str, observed_at: &str) -> SqlStr {
-    if !conn.selects_progress() {
-        return conn.queue_sql(sql);
-    }
-    AssertSqlSafe(
-        queue_sql(sql, true)
-            .as_str()
-            .replacen("pr_observed_at", "pr_observed_at, admission_at", 1)
-            .replacen(observed_at, &format!("{observed_at}{observed_at}"), 1),
-    )
-    .into_sql_str()
-}
-
-/// `sql` against the installed queue relation: as written, or naming
-/// `wyrd.verification_queue` when `selects_progress`.
-pub(crate) fn queue_sql(sql: &'static str, selects_progress: bool) -> SqlStr {
-    if selects_progress {
-        AssertSqlSafe(sql.replace("wyrd.verifier_executions", "wyrd.verification_queue"))
-            .into_sql_str()
-    } else {
-        sql.into_sql_str()
-    }
-}
-
-/// The columns [`progress_sql`] adds to a row, absent, and so `None`, on a
-/// queue that selects no progress.
+/// A queue row's selection columns.
 #[derive(sqlx::FromRow)]
 pub(super) struct ProgressColumns {
-    /// Selected revision.
-    #[sqlx(default)]
+    /// Selected revision; null before activation.
     accepted_revision: Option<i64>,
-    /// Selected digest.
-    #[sqlx(default)]
+    /// Selected digest; null with the revision.
     accepted_digest: Option<Vec<u8>>,
     /// Admission instant.
-    #[sqlx(default)]
-    admission_at: Option<DateTime<Utc>>,
+    pub(super) admission_at: DateTime<Utc>,
 }
 
 impl ProgressColumns {
-    /// The row's admission instant, which it holds before it selects any
-    /// history; `None` on a queue that selects no progress.
-    pub(super) const fn admission(&self) -> Option<DateTime<Utc>> {
-        self.admission_at
-    }
-
-    /// What the row selects; `None` when nothing.
+    /// What the row selects; `None` before its input activated it.
     ///
     /// # Errors
     /// Returns [`SqlxError::Decode`] when the digest is not 32 bytes.
     pub(super) fn decode(self) -> Result<Option<ClaimedProgress>, SqlxError> {
-        let (Some(revision), Some(digest), Some(admission_at)) = (
-            self.accepted_revision,
-            self.accepted_digest,
-            self.admission_at,
-        ) else {
+        let (Some(revision), Some(digest)) = (self.accepted_revision, self.accepted_digest) else {
             return Ok(None);
         };
         Ok(Some(ClaimedProgress {
@@ -378,7 +216,7 @@ impl ProgressColumns {
                 revision,
                 digest: fixed_width(digest)?,
             },
-            admission_at,
+            admission_at: self.admission_at,
         }))
     }
 }
@@ -517,7 +355,7 @@ mod pg_tests {
 
     use super::super::CLAIM_SQL;
     use super::super::pull_requests::REFUSE_RESERVED_SQL;
-    use super::{ACTIVATE_PULL_REQUESTS_SQL, OBSERVE_SQL, SELECT_SQL, selecting_sql};
+    use super::{ACTIVATE_PULL_REQUESTS_SQL, OBSERVE_SQL, SELECT_SQL};
 
     /// Rows one tenant holds, analyzed only while the table was empty.
     const SEEDED: i32 = 100_000;
@@ -531,9 +369,7 @@ mod pg_tests {
     /// plan reads the queue other than by execution key.
     #[tokio::test]
     async fn selection_and_reconciliation_read_only_their_group() {
-        let fixture = PgFixture::start_selecting_progress()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         sqlx::query("ANALYZE wyrd.verification_queue")
             .execute(&superuser)
@@ -606,9 +442,7 @@ mod pg_tests {
     /// plan reads the queue other than by execution key.
     #[tokio::test]
     async fn activation_and_refusal_read_only_their_group() {
-        let fixture = PgFixture::start_selecting_progress()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         sqlx::query("ANALYZE wyrd.verification_queue")
             .execute(&superuser)
@@ -654,10 +488,8 @@ mod pg_tests {
         .fetch_one(&mut **conn.transaction())
         .await
         .expect("activation explains");
-        let refusal = super::super::queue_sql(REFUSE_RESERVED_SQL, true);
         let (Json(refuse),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
-            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
-            refusal.as_str()
+            "EXPLAIN (ANALYZE, FORMAT JSON) {REFUSE_RESERVED_SQL}"
         )))
         .bind(refused)
         .bind(vec![
@@ -726,9 +558,7 @@ mod pg_tests {
         /// sharing one time form one group, which is sorted whole however
         /// large it is.
         const READ: f64 = 20.0 + 33.0;
-        let fixture = PgFixture::start_selecting_progress()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         let mut seed = superuser.begin().await.expect("seed transaction");
         sqlx::query("SET LOCAL session_replication_role = replica")
@@ -767,11 +597,8 @@ mod pg_tests {
             .expect("the queue analyzes");
 
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-        let claim = selecting_sql(CLAIM_SQL, "RETURNING ");
-        assert!(claim.as_str().contains("e.accepted_revision"));
         let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
-            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
-            claim.as_str()
+            "EXPLAIN (ANALYZE, FORMAT JSON) {CLAIM_SQL}"
         )))
         .bind(60_000_i64)
         .bind(LIMIT)

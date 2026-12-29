@@ -284,7 +284,7 @@ def binding_status(server: WyrdTestServer, binding_id: str) -> dict[str, Any]:
 
 
 class Retained(BaseModel):
-    """One ``bifrost.verification.results`` row's execution identity."""
+    """One ``bifrost.verification.executions`` row's identity."""
 
     execution_id: str
 
@@ -300,7 +300,10 @@ def scheduled_result(
     """
     admin = client_of(server)
     bifrost = Bifrost(client=admin)
-    query = "SELECT execution_id FROM bifrost.verification.results WHERE binding_id = $1"
+    query = (
+        "SELECT execution_id FROM bifrost.verification.executions "
+        "WHERE binding_id = $1 AND result_id IS NOT NULL"
+    )
 
     def retained() -> set[str]:
         server.flush_bifrost()

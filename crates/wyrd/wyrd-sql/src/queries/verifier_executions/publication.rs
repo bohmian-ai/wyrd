@@ -159,9 +159,6 @@ pub struct PublishedLifecycle {
 impl VerifierExecutionQueue {
     /// List every tenant with an unpublished lifecycle version.
     ///
-    /// Only a queue that selects progress records versions, so the caller
-    /// must hold one.
-    ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
     /// a stored tenant key is malformed.
@@ -410,9 +407,7 @@ mod pg_tests {
     /// plan reads more than its page.
     #[tokio::test]
     async fn publication_reads_only_pending_rows() {
-        let fixture = PgFixture::start_selecting_progress()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let other = fixture
             .seed_additional_tenant("other-tenant")
             .await

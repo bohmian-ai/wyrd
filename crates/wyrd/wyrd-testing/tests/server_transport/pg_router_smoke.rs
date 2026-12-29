@@ -3178,7 +3178,7 @@ async fn assert_stream_disconnect_releases(
         let mut response = http
             .post(url)
             .header("x-wyrd-access-token", &bearer)
-            .json(&serde_json::json!({"sql":"SELECT COUNT(*) AS n FROM bifrost.verification.results","params":[],"profile":false}))
+            .json(&serde_json::json!({"sql":"SELECT COUNT(*) AS n FROM bifrost.verification.executions","params":[],"profile":false}))
             .send()
             .await
             .expect("stream opens");
@@ -3240,7 +3240,7 @@ async fn console_private_responses() {
         for allowed in [true, false] {
             let url = format!("{root}/{resource}");
             let mut request = if resource == "query" {
-                http.post(url).json(&serde_json::json!({"sql":"SELECT COUNT(*) AS n FROM bifrost.verification.results","params":[],"profile":false}))
+                http.post(url).json(&serde_json::json!({"sql":"SELECT COUNT(*) AS n FROM bifrost.verification.executions","params":[],"profile":false}))
             } else {
                 http.get(url)
             };

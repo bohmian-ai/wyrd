@@ -10,6 +10,7 @@ use axum::body::Body;
 use bifrost_oracle::bulk::BulkLoadRequest;
 use bifrost_oracle::catalog::{BifrostCatalogError, TableAlteration, TableRef};
 use bifrost_oracle::gate::AuthContext;
+use bifrost_oracle::oracle::verification::describe_published;
 use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::api::{
@@ -119,7 +120,7 @@ pub async fn list_tables(
     .map_err(map_engine_error)
 }
 
-/// Describe a single table (entry plus its stored field list).
+/// Describe a single table: its entry and its field list as SQL shows it.
 ///
 /// Describing requires `bifrost_table:read`. Either verdict stages exactly one
 /// canonical row naming the requested fully qualified table before the
@@ -151,13 +152,14 @@ pub async fn describe_table(
     )?;
     let ns = namespace_from_wire(&namespace)?;
     let table = TableRef::new(ns, name);
-    state
+    let described = state
         .bifrost
         .catalog()
         .ok_or(wyrd_spec::vala::BifrostError::ScribeRoleUnavailable)?
         .describe_table(&table, caller.data_tenant_id)
         .await
-        .map_err(map_engine_error)
+        .map_err(map_engine_error)?;
+    Ok(describe_published(&table, described)?)
 }
 
 /// Explicitly alter one table's definition in the caller's tenant.

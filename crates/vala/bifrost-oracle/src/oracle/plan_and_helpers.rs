@@ -1211,7 +1211,7 @@ pub(super) fn restrict_verification_rows(
         &wyrd_runtime::Action::Read,
     );
     let managed = [
-        format!("bifrost.{}.", crate::tables::ResultsTable::NAMESPACE),
+        format!("bifrost.{}.", crate::tables::ExecutionsTable::NAMESPACE),
         format!(
             "bifrost.{}.{}",
             crate::tables::PullRequestReviewsTable::NAMESPACE,

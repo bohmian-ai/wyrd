@@ -1,5 +1,7 @@
 //! Redux catalog error taxonomy.
 
+use std::sync::Arc;
+
 use thiserror::Error;
 
 /// Failures produced by the Redux-owned Bifrost catalog.
@@ -47,9 +49,36 @@ pub enum BifrostCatalogError {
     /// `DataFusion` provider construction failed.
     #[error("datafusion provider error: {0}")]
     DataFusion(#[from] datafusion::error::DataFusionError),
+    /// A catalog read shared by concurrent callers failed; each of them
+    /// reports the one failure.
+    #[error(transparent)]
+    Shared(Arc<BifrostCatalogError>),
 }
 
 impl BifrostCatalogError {
+    /// Returns the failure one caller of a shared read reports.
+    ///
+    /// The last holder takes the original. Any other caller gets a copy, or
+    /// [`Self::Shared`] for a variant whose source cannot be copied, so
+    /// `Shared` only ever wraps one of those.
+    pub(crate) fn from_shared(error: Arc<Self>) -> Self {
+        Arc::try_unwrap(error).unwrap_or_else(|error| match &*error {
+            Self::ReservedColumn(column) => Self::ReservedColumn(column.clone()),
+            Self::TableNotFound(table) => Self::TableNotFound(table.clone()),
+            Self::FingerprintMismatch(table) => Self::FingerprintMismatch(table.clone()),
+            Self::Registration(error) => Self::Registration(error.clone()),
+            Self::MetadataMismatch(detail) => Self::MetadataMismatch(detail.clone()),
+            Self::UnstableCut { attempts } => Self::UnstableCut {
+                attempts: *attempts,
+            },
+            Self::AmbiguousPublication => Self::AmbiguousPublication,
+            Self::InvalidBinding(detail) => Self::InvalidBinding(detail.clone()),
+            Self::Iceberg(_) | Self::Sql(_) | Self::DataFusion(_) | Self::Shared(_) => {
+                Self::Shared(error)
+            }
+        })
+    }
+
     /// Reports whether this failure is an object-store `NotFound`.
     ///
     /// Oracle reacquires its active cut once when the exact metadata document
@@ -58,7 +87,11 @@ impl BifrostCatalogError {
     /// survives as a source of the Iceberg error.
     #[must_use]
     pub fn is_missing_object(&self) -> bool {
-        matches!(self, Self::Iceberg(error) if crate::storage::error_chain_contains_not_found(error))
+        match self {
+            Self::Iceberg(error) => crate::storage::error_chain_contains_not_found(error),
+            Self::Shared(error) => error.is_missing_object(),
+            _ => false,
+        }
     }
 
     /// Convert the engine-local error into the stable public Bifrost catalog.
@@ -77,24 +110,24 @@ impl BifrostCatalogError {
             Self::UnstableCut { .. } | Self::AmbiguousPublication => {
                 PublicError::QueryVisibilityUnavailable
             }
-            Self::DataFusion(error) => {
-                tracing::error!(error = %error, "Redux DataFusion provider construction failed");
-                PublicError::CatalogUnreachable {
-                    detail: "query provider construction failed".to_owned(),
-                }
+            error @ (Self::DataFusion(_) | Self::Iceberg(_) | Self::Sql(_) | Self::Shared(_)) => {
+                error.unreachable()
             }
-            Self::Iceberg(error) => {
-                tracing::error!(error = %error, "Redux Iceberg catalog operation failed");
-                PublicError::CatalogUnreachable {
-                    detail: "catalog metadata operation failed".to_owned(),
-                }
-            }
-            Self::Sql(error) => {
-                tracing::error!(error = %error, "Redux catalog SQL operation failed");
-                PublicError::CatalogUnreachable {
-                    detail: "catalog database operation failed".to_owned(),
-                }
-            }
+        }
+    }
+
+    /// Logs a failure whose source stays private and returns its public form;
+    /// a shared failure maps exactly as the one it wraps.
+    fn unreachable(&self) -> wyrd_spec::vala::BifrostError {
+        let detail = match self {
+            Self::Shared(error) => return error.unreachable(),
+            Self::DataFusion(_) => "query provider construction failed",
+            Self::Sql(_) => "catalog database operation failed",
+            _ => "catalog metadata operation failed",
+        };
+        tracing::error!(error = %self, "Redux {detail}");
+        wyrd_spec::vala::BifrostError::CatalogUnreachable {
+            detail: detail.to_owned(),
         }
     }
 }
@@ -102,6 +135,45 @@ impl BifrostCatalogError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every caller of a failed shared read reports the same public error as
+    /// a caller that read alone, and a variant callers match on stays itself.
+    #[test]
+    fn shared_failures_keep_their_meaning() {
+        let missing = Arc::new(BifrostCatalogError::TableNotFound("t".to_owned()));
+        assert!(matches!(
+            BifrostCatalogError::from_shared(Arc::clone(&missing)),
+            BifrostCatalogError::TableNotFound(table) if table == "t"
+        ));
+        for (failure, expected) in [
+            (
+                BifrostCatalogError::Sql(vala_sql::SqlError::NoRows),
+                "catalog database operation failed",
+            ),
+            (
+                BifrostCatalogError::Iceberg(iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "unreadable",
+                )),
+                "catalog metadata operation failed",
+            ),
+        ] {
+            let held = Arc::new(failure);
+            let shared = BifrostCatalogError::from_shared(Arc::clone(&held)).into_public();
+            let last = BifrostCatalogError::from_shared(held).into_public();
+            assert_eq!(shared, last);
+            assert!(matches!(
+                shared,
+                wyrd_spec::vala::BifrostError::CatalogUnreachable { detail }
+                    if detail == expected
+            ));
+        }
+        let ambiguous = Arc::new(BifrostCatalogError::AmbiguousPublication);
+        assert!(matches!(
+            BifrostCatalogError::from_shared(Arc::clone(&ambiguous)).into_public(),
+            wyrd_spec::vala::BifrostError::QueryVisibilityUnavailable
+        ));
+    }
 
     /// Ambiguous publication metadata fails as visibility unavailable.
     #[test]

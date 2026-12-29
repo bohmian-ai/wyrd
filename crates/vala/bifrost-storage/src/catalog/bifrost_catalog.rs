@@ -16,6 +16,7 @@ use vala_sql::ValaPostgres;
 use vala_sql::queries::file_list::HotFileCut;
 use vala_sql::queries::oracle_reader_authority::{CutTableRef, OracleTableCuts, TableCut};
 use vala_sql::row_types::file_list::HotFileRow;
+use wyrd_runtime::Flights;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::vala::api::{
@@ -49,10 +50,25 @@ use iceberg_datafusion::IcebergStaticTableProvider;
 
 mod assignment;
 mod snapshot;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 
 pub use assignment::RegisteredTable;
 pub use snapshot::{CachedPinnedSnapshot, CachedSnapshotDataFile};
 use snapshot::{SNAPSHOT_CACHE_MAX_BYTES, SnapshotCache, SnapshotCacheKey};
+#[cfg(any(test, feature = "test-support"))]
+use test_support::{
+    TEST_ALTER_PAUSE, TEST_CUT_READS, TEST_METADATA_NOT_FOUND_FAULTS, TEST_METADATA_READS,
+    TEST_SEALED_PIN_COUNT, pause_for_test,
+};
+#[cfg(all(test, feature = "test-support"))]
+use test_support::{TEST_ELECTION_PAUSE, TEST_READ_PAUSE};
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::{
+    inject_metadata_not_found_for_test, pause_next_alter_after_publication_for_test,
+    reset_cut_reads_for_test, reset_metadata_reads_for_test, reset_sealed_pin_count_for_test,
+    sealed_pin_count_for_test,
+};
 
 /// Precomputed SHA-256 hex digest of an empty hot-file manifest, identical to
 /// `digest_strings(std::iter::empty())`.
@@ -317,10 +333,26 @@ pub struct BifrostCatalog {
     /// Node-local Oracle cut cache, served only while [`Self::watch_cuts`]
     /// is listening for invalidations.
     cut_cache: Arc<CutCache>,
+    /// Cut reads in flight, shared by every query missing the same tables.
+    /// Each yields the latest `not_before` its cut is known to satisfy.
+    cut_loads: Arc<CatalogLoads<Vec<TableRef>, BoundedCut>>,
     /// Deployment Forge file target a new table's version-1 definition stores
     /// when its registration declares none.
     default_target_file_size_bytes: u64,
 }
+
+/// Catalog reads in flight, by the fill generation they began under, tenant,
+/// and what they read.
+///
+/// Every invalidation, eviction, and listener change moves the generation, so
+/// a caller arriving after one never joins a read that began before it.
+/// ponytail: the generation is node-wide, so another table's notification also
+/// splits a cohort into two reads; fence per table if that shows up.
+type CatalogLoads<K, T> = Flights<(u64, DataTenantId, K), Result<T, Arc<BifrostCatalogError>>>;
+
+/// A shared cut read's result: the latest `not_before` it is known to satisfy,
+/// where `None` satisfies only an unbounded caller, and its cuts.
+type BoundedCut = (Option<std::time::Instant>, Vec<Arc<TableCut>>);
 
 /// The registrations and current definitions a node has loaded, keyed by
 /// tenant and table name.
@@ -410,115 +442,9 @@ const MANIFEST_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// tables with long snapshot histories make entries large.
 const METADATA_CACHE_ENTRIES: u64 = 1024;
 
-/// Catalog pins observed by production code paths during serialized tests.
-///
-/// Classification and execution each used to pin the catalog, costing every
-/// query two round trips for one file list. This counter lets a test assert
-/// that a locally led query pins exactly once per table.
-#[cfg(any(test, feature = "test-support"))]
-static TEST_SEALED_PIN_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Resets and returns the observed catalog-pin count for a serialized test.
-#[cfg(any(test, feature = "test-support"))]
-pub fn reset_sealed_pin_count_for_test() -> usize {
-    TEST_SEALED_PIN_COUNT.swap(0, std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Returns catalog pins observed since the last reset in a serialized test.
-#[must_use]
-#[cfg(any(test, feature = "test-support"))]
-pub fn sealed_pin_count_for_test() -> usize {
-    TEST_SEALED_PIN_COUNT.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Cut-read statements observed in serialized tests.
-///
-/// A successful query reads its whole cut in one statement and a metadata
-/// `NotFound` race in exactly two, so the count is the observable that proves
-/// neither per-table nor unbounded reads.
-#[cfg(any(test, feature = "test-support"))]
-static TEST_CUT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Cut metadata documents read from object storage, past the node's
-/// metadata cache, in serialized tests.
-#[cfg(any(test, feature = "test-support"))]
-static TEST_METADATA_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Resets and returns the cut metadata documents read from object storage.
-#[cfg(any(test, feature = "test-support"))]
-pub fn reset_metadata_reads_for_test() -> usize {
-    TEST_METADATA_READS.swap(0, std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Metadata reads still to be failed as object-store `NotFound`.
-#[cfg(any(test, feature = "test-support"))]
-static TEST_METADATA_NOT_FOUND_FAULTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Resets and returns the observed cut-read count.
-#[cfg(any(test, feature = "test-support"))]
-pub fn reset_cut_reads_for_test() -> usize {
-    TEST_CUT_READS.swap(0, std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Makes the next `count` cut metadata reads fail the way a removed
-/// document does: by reading a location that does not exist.
-///
-/// Stands in for a catalog move whose superseded document was deleted between
-/// cut read and the metadata read, which a test cannot place at that exact
-/// point from outside the query.
-#[cfg(any(test, feature = "test-support"))]
-pub fn inject_metadata_not_found_for_test(count: usize) {
-    TEST_METADATA_NOT_FOUND_FAULTS.store(count, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// How many times [`BifrostCatalog::alter_table`] plans and swaps an edit
 /// whose pointer concurrent data commits keep moving.
 const PUBLICATION_ATTEMPTS: usize = 4;
-
-/// The pause armed by [`pause_next_alter_after_publication_for_test`]: the
-/// alteration signals the first notify once its native publication is staged
-/// in its tenant transaction, then waits on the second.
-#[cfg(any(test, feature = "test-support"))]
-static TEST_ALTER_PAUSE: std::sync::Mutex<
-    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
-> = std::sync::Mutex::new(None);
-
-/// Pauses the next [`BifrostCatalog::alter_table`] right after its native
-/// publication is staged in its tenant transaction, before the control row,
-/// notification, response, and commit.
-///
-/// The alteration notifies `published` and then waits for `release`, so a
-/// test can place a competing edit, or drop the edit, at exactly that point.
-///
-/// # Panics
-/// Panics only if a thread panicked while holding the pause lock.
-#[cfg(any(test, feature = "test-support"))]
-pub fn pause_next_alter_after_publication_for_test(
-    published: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
-) {
-    *TEST_ALTER_PAUSE
-        .lock()
-        .expect("the alteration pause lock is never poisoned") = Some((published, release));
-}
-
-/// Takes and honors the pause armed for this alteration, if any.
-///
-/// # Panics
-/// Panics only if a thread panicked while holding the pause lock.
-#[cfg(any(test, feature = "test-support"))]
-async fn pause_after_alter_publication_for_test() {
-    let armed = TEST_ALTER_PAUSE
-        .lock()
-        .expect("the alteration pause lock is never poisoned")
-        .take();
-    if let Some((published, release)) = armed {
-        published.notify_one();
-        release.notified().await;
-    }
-}
 
 impl BifrostCatalog {
     /// Reads one query's complete cut in one read-only tenant statement.
@@ -595,12 +521,25 @@ impl BifrostCatalog {
             .map(|cuts| cuts.into_iter().map(Arc::unwrap_or_clone).collect())
     }
 
-    /// Like [`Self::read_cut_cached`], reusing already-resolved
-    /// [`TenantTableBinding`]s and returning shared `Arc<TableCut>` handles so
-    /// cache hits avoid deep-cloning `TableCut`.
+    /// Like [`Self::read_cut`], answering from the node's cut cache when it
+    /// can, with already-resolved [`TenantTableBinding`]s and shared
+    /// `Arc<TableCut>` handles so cache hits avoid deep-cloning `TableCut`.
+    ///
+    /// While this node is listening, concurrent misses of the same tenant and
+    /// ordered tables share one [`Self::read_cut`]. A caller never shares a
+    /// read that began before its `not_before` or before an invalidation this
+    /// node heard before the call. While not listening, every call reads
+    /// Postgres itself. Dropping the future leaves a shared read to its other
+    /// callers.
+    ///
+    /// The caller elected to read looks in the cache again first, because an
+    /// earlier read may have filled it and ended between this caller's miss and
+    /// its election. It answers under its own bound, so a caller that shared
+    /// that answer under a later one asks again.
     ///
     /// # Errors
-    /// Returns the errors of [`Self::read_cut`]; a cache hit cannot fail.
+    /// Returns the errors of [`Self::read_cut`], shared by every caller waiting
+    /// on the failed read and never kept; a cache hit cannot fail.
     pub async fn read_cut_cached_for_bindings(
         &self,
         tenant: DataTenantId,
@@ -615,19 +554,44 @@ impl BifrostCatalog {
                 table_name: &binding.table_name,
             })
             .collect::<Vec<_>>();
-        if let Some(cut) = self.cut_cache.get(tenant, &refs, not_before) {
-            return Ok(cut);
+        loop {
+            if let Some(cut) = self.cut_cache.get(tenant, &refs, not_before) {
+                return Ok(cut);
+            }
+            let Some(generation) = self.cut_cache.fill_generation() else {
+                let cut = self.read_cut(tenant, tables).await?;
+                return Ok(cut.into_iter().map(Arc::new).collect());
+            };
+            #[cfg(all(test, feature = "test-support"))]
+            pause_for_test(&TEST_ELECTION_PAUSE).await;
+            // Yields the cut and the bound it is known to satisfy.
+            let load = async {
+                if let Some(cut) = self.cut_cache.get(tenant, &refs, not_before) {
+                    #[cfg(all(test, feature = "test-support"))]
+                    pause_for_test(&TEST_READ_PAUSE).await;
+                    return Ok((not_before, cut));
+                }
+                let read_at = std::time::Instant::now();
+                let read = self.read_cut(tenant, tables).await;
+                #[cfg(all(test, feature = "test-support"))]
+                pause_for_test(&TEST_READ_PAUSE).await;
+                let cut: Vec<Arc<TableCut>> = read?.into_iter().map(Arc::new).collect();
+                self.cut_cache.insert(Some(generation), read_at, &cut);
+                Ok((Some(read_at), cut))
+            };
+            // Boxed: only a miss allocates, and the read is too large a future
+            // to hold inline in every query.
+            let (satisfies, cut) = Box::pin(self.cut_loads.share_since(
+                (generation, tenant, tables.to_vec()),
+                not_before,
+                async { load.await.map_err(Arc::new) },
+            ))
+            .await
+            .map_err(BifrostCatalogError::from_shared)?;
+            if not_before <= satisfies {
+                return Ok(cut);
+            }
         }
-        let generation = self.cut_cache.fill_generation();
-        let cut: Vec<Arc<TableCut>> = self
-            .read_cut(tenant, tables)
-            .await?
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        self.cut_cache
-            .insert(generation, std::time::Instant::now(), &cut);
-        Ok(cut)
     }
 
     /// Keeps the node's cut and definition caches coherent until `shutdown`:
@@ -999,6 +963,7 @@ impl BifrostCatalog {
             snapshot_cache,
             current: Arc::default(),
             cut_cache: Arc::default(),
+            cut_loads: Arc::default(),
             default_target_file_size_bytes:
                 crate::catalog::compaction::DEFAULT_TARGET_FILE_SIZE_BYTES,
         })
@@ -1328,7 +1293,7 @@ impl BifrostCatalog {
             }
         };
         #[cfg(any(test, feature = "test-support"))]
-        pause_after_alter_publication_for_test().await;
+        pause_for_test(&TEST_ALTER_PAUSE).await;
 
         record_altered_definition(
             &mut conn,
@@ -2482,6 +2447,9 @@ fn hot_cut_bytes(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "test-support"))]
+mod pg_shared_read_tests;
 
 #[cfg(all(test, feature = "test-support"))]
 mod production_pin_tests;

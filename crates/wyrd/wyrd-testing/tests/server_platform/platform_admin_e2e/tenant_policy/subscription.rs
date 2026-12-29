@@ -609,7 +609,8 @@ async fn live_work(capture: &GatewayCapture, admin: &str) {
     let query = Request::post("/v1/tenants/test-tenant-1/query")
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
+            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.executions" })
+                .to_string(),
         ))
         .expect("request builds");
     let answer = srv

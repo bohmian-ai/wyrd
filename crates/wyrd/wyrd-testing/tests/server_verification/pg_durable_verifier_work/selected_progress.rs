@@ -1,7 +1,6 @@
 //! Restarting hosted work from the history its queue row selects.
 //!
-//! A bound server over a database whose queue selects progress runs real
-//! workers against the repository Postgres, its own Scribe and a model that
+//! A bound server runs real workers against the repository Postgres, its own Scribe and a model that
 //! counts every request. Each test loses a worker, a reply or a stored frame
 //! at one exact point and reads what the next claim did.
 
@@ -10,7 +9,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound as _, Utc};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use tokio::task::JoinHandle;
@@ -305,12 +304,10 @@ struct Site {
 }
 
 impl Site {
-    /// Start the server on a queue that selects progress, with its model
-    /// answering `respond`.
+    /// Start the server with its model answering `respond`.
     ///
     /// # Panics
-    /// Panics when the server does not serve the isolated queue or a fixture
-    /// fails.
+    /// Panics when the server does not start or a fixture fails.
     async fn start(
         respond: impl Fn(&ModelRequest) -> ResponseTemplate + Send + Sync + 'static,
     ) -> Self {
@@ -322,22 +319,11 @@ impl Site {
             .await;
         let server = Box::pin(
             WyrdTestServer::builder()
-                .with_selected_progress_for_test()
                 .with_gateway_provider_root_for_test(model.uri().parse().expect("model URL"))
                 .start_bound(),
         )
         .await
         .expect("bound test server starts");
-        assert!(
-            server.state().postgres.wyrd().selects_progress(),
-            "the isolated queue is installed"
-        );
-        for table in ["execution_history", "executions"] {
-            server
-                .ensure_builtin_table_for_test(server.data_tenant_id(), "verification", table)
-                .await
-                .expect("the isolated table exists");
-        }
         server
             .deploy_gateway_model_for_test("gpt-4o", MODEL_ROLE)
             .await
@@ -1079,8 +1065,8 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
             disposition: Disposition::Won(Won {
                 result_id: terminal.result_id,
                 verdict: terminal.outcome.verdict,
-                started_at: terminal.started_at,
-                ended_at: terminal.ended_at,
+                started_at: terminal.started_at.trunc_subsecs(6),
+                ended_at: terminal.ended_at.trunc_subsecs(6),
             }),
         }),
         "the recorded outcome is what is published"
@@ -1109,7 +1095,7 @@ async fn a_lost_worker_resumes_only_from_its_selected_history() {
 
 /// A submission whose target is not a Verifier is accepted and settled as
 /// refused with its own admission instant. It selects no progress, and its
-/// input is stored neither as history nor in the older inputs table.
+/// input is not stored.
 ///
 /// # Panics
 /// Panics when the refusal is lost, selects progress, or its input is stored.
@@ -1164,6 +1150,5 @@ async fn a_refused_target_settles_without_an_input() {
         .await
         .expect("stored rows read");
     assert_eq!(rows, [[Some(sibling.to_string())]]);
-    assert_eq!(site.rows_stored("execution_inputs").await, 0);
     site.server.shutdown().await.expect("the server stops");
 }

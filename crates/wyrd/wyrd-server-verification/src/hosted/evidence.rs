@@ -59,9 +59,8 @@ use super::publications::published_object;
 use super::registry::refusal;
 use super::workspace::Staging;
 use super::{HostedLimits, extract_refused};
-use crate::control::service::ScribeRecording;
 use crate::domain_state::VerificationState;
-use vala_verify::{ClaimRecording, RunState};
+use crate::state::HostedRunState;
 use wyrd_server_auth::Caller;
 use wyrd_server_registry::cards::service::require_object;
 use wyrd_server_registry::cards::{authorize_card_ref, get_card_objects_by_ref_for};
@@ -76,7 +75,7 @@ struct Consumed {
 }
 
 /// Reads one execution's pinned evidence from its tenant's storage.
-pub struct TenantEvidence<W: ClaimRecording = ScribeRecording> {
+pub struct TenantEvidence {
     /// A test may pause a disk write while the worker owns its descriptor.
     #[cfg(test)]
     before_write: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -111,7 +110,7 @@ pub struct TenantEvidence<W: ClaimRecording = ScribeRecording> {
     limits: HostedLimits,
     /// The execution state whose accepted publications are readable; `None`
     /// for a reader bound to no execution.
-    execution: Option<Arc<RunState<W>>>,
+    execution: Option<Arc<HostedRunState>>,
     /// The process memory ledger every read is charged to before it runs.
     memory: ByteLedger,
     /// The process Citation Index, which workspaces and citation validation
@@ -225,10 +224,7 @@ impl TenantEvidence {
     /// whichever way that execution records its claim; `None` keeps it
     /// bound to no execution.
     #[must_use]
-    pub fn with_execution<W: ClaimRecording>(
-        self,
-        execution: Option<Arc<RunState<W>>>,
-    ) -> TenantEvidence<W> {
+    pub fn with_execution(self, execution: Option<Arc<HostedRunState>>) -> TenantEvidence {
         TenantEvidence {
             #[cfg(test)]
             before_write: self.before_write,
@@ -248,7 +244,7 @@ impl TenantEvidence {
     }
 }
 
-impl<W: ClaimRecording> TenantEvidence<W> {
+impl TenantEvidence {
     /// The Citation Index bound to this reader's tenant and storage, driving
     /// its storage IO on the current runtime.
     ///
@@ -1085,7 +1081,7 @@ pub(super) struct StoredFile {
 }
 
 #[async_trait]
-impl<W: ClaimRecording> EvidenceMedia for TenantEvidence<W> {
+impl EvidenceMedia for TenantEvidence {
     /// Read `evidence` as inline provider-native media, returned with the
     /// process memory charge for its encoding, which the Agent call holds
     /// while its provider request carries the media. The encoding is charged
@@ -1147,7 +1143,7 @@ impl<W: ClaimRecording> EvidenceMedia for TenantEvidence<W> {
 }
 
 #[async_trait]
-impl<W: ClaimRecording> EvidenceReader for TenantEvidence<W> {
+impl EvidenceReader for TenantEvidence {
     /// The inventory paths of exact Artifact `card` that `path` selects, in
     /// path order, under the caller's audited `card:read`.
     ///
@@ -1339,7 +1335,7 @@ impl<W: ClaimRecording> EvidenceReader for TenantEvidence<W> {
     }
 }
 
-impl<W: ClaimRecording> TenantEvidence<W> {
+impl TenantEvidence {
     /// Read `evidence` and extract it on the blocking pool into the locked
     /// `extract` output shape.
     ///

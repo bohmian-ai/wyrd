@@ -4,12 +4,12 @@
 //! from: every invocation attempt and its settlement, every accepted
 //! publication with the exact File descriptors that hold its bytes, the
 //! exact execution identity, and the selected terminal outcome or the
-//! failure the execution ended with. Each accepted revision is one
-//! `bifrost.verification.execution_events` row whose value is this state
-//! serialized whole, so recovery reads exactly one row. Runtime handles and
-//! credentials are never part of it, file bytes stay in verification File
-//! storage, and hosted Agent session continuations retain only from the
-//! latest compaction checkpoint onward.
+//! failure the execution ended with. It is held in memory only: what is
+//! stored is the input and the changes recorded since, which a replacement
+//! worker folds back into this state. Runtime handles and credentials are
+//! never part of it, file bytes stay in verification File storage, and
+//! hosted Agent session continuations retain only from the latest
+//! compaction checkpoint onward.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,36 +27,12 @@ use crate::ids::{ApprovalId, CardUid, EvidenceId, GroupId, SlotName, Verificatio
 use crate::reference::CardRef;
 use crate::storage::StoredObjectRef;
 
-/// The state format this release writes and reads.
-///
-/// A stored state of any other format is refused rather than reinterpreted,
-/// so a worker never resumes, or restarts as fresh, state it cannot read.
-/// Format 2 added the recorded identity and the terminal failure; format 3
-/// added the control records of fanout, repetition, and speculation, so a
-/// worker that cannot honour them refuses the state; format 1 never left
-/// development and is refused. Format 4 added the deferred inputs a parked
-/// execution waits for and the deferred evidence it accepted; a format 3
-/// state is a format 4 state holding neither, so it still decodes. Format 5
-/// added the approval occurrences an execution reached; a format 3 or 4
-/// state holds none. Format 6 added the tasks waiting for deferred inputs;
-/// an earlier state holds none, and resuming it reports them again. Format 7
-/// added bounded hosted Agent session continuations; an earlier state holds
-/// none.
-pub const EXECUTION_STATE_FORMAT: u32 = 7;
-
-/// The oldest stored format that decodes as [`EXECUTION_STATE_FORMAT`].
-const OLDEST_READABLE_FORMAT: u32 = 3;
-
 /// The complete recoverable state of one execution at one accepted revision.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ExecutionState {
-    /// The state format, [`EXECUTION_STATE_FORMAT`] when written.
-    pub format: u32,
     /// The exact execution identity every revision records, so retained
     /// reads never consult the registry; `None` only before the first
     /// revision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<ExecutionIdentity>,
     /// The last entry sequence assigned; each new invocation attempt or
     /// publication takes the next one, so listings keep commit order.
@@ -68,36 +44,28 @@ pub struct ExecutionState {
     pub publications: Vec<AcceptedPublication>,
     /// Every scheduling decision recovery must reproduce rather than make
     /// again: frozen fanout items and settled speculative dispositions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<ControlRecord>,
     /// The selected terminal outcome, once the execution produced one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalSelection>,
     /// How the execution ended without an outcome, once it did; never
     /// recorded beside a [`Self::terminal`] outcome.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<TerminalFailure>,
     /// The deferred inputs the execution was parked waiting for when no
     /// runnable step remained; empty while it runs or once it decided.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub waiting: BTreeSet<SlotName>,
     /// The published deferred evidence each deferred input was supplied
     /// from, once accepted; a resumption reads exactly this evidence.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evidence: BTreeMap<SlotName, EvidenceId>,
     /// Every approval occurrence the execution reached, with the identity
     /// a decision names, in the order first reached. An occurrence stays
     /// once recorded; its decision is accepted beside the state, never in it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<RecordedApproval>,
     /// The tasks the engine last reported holding for deferred inputs not
     /// yet consumed, in task order; empty once decided.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_waits: Vec<InputWait>,
     /// Persisted hosted Agent session turns keyed by session identifier,
     /// retaining from the latest compaction checkpoint onward so recovery
     /// resumes across replicas without unbounded state growth.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_sessions: BTreeMap<String, Vec<Value>>,
 }
 
@@ -279,50 +247,7 @@ pub struct TerminalSelection {
     pub outcome: ExecutedOutcome,
 }
 
-/// Why a stored state cannot be resumed.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ExecutionStateError {
-    /// The state names a format this release does not read.
-    #[error("execution state format {found} is not a format this release reads")]
-    Incompatible {
-        /// The stored format.
-        found: u64,
-    },
-    /// The state does not decode as its format.
-    #[error("execution state is malformed: {0}")]
-    Malformed(String),
-}
-
 impl ExecutionState {
-    /// An execution's state before any revision was accepted.
-    #[must_use]
-    pub fn fresh() -> Self {
-        Self {
-            format: EXECUTION_STATE_FORMAT,
-            ..Self::default()
-        }
-    }
-
-    /// Decode a stored state, refusing any format other than
-    /// [`EXECUTION_STATE_FORMAT`] or the format 3 it extends before reading
-    /// the rest; a format 3 state decodes as the current format.
-    ///
-    /// # Errors
-    /// Returns [`ExecutionStateError::Incompatible`] for another or missing
-    /// format, and [`ExecutionStateError::Malformed`] for a state that does
-    /// not decode.
-    pub fn decode(value: Value) -> Result<Self, ExecutionStateError> {
-        let found = value.get("format").and_then(Value::as_u64).unwrap_or(0);
-        if !(u64::from(OLDEST_READABLE_FORMAT)..=u64::from(EXECUTION_STATE_FORMAT)).contains(&found)
-        {
-            return Err(ExecutionStateError::Incompatible { found });
-        }
-        let mut state: Self = serde_json::from_value(value)
-            .map_err(|error| ExecutionStateError::Malformed(error.to_string()))?;
-        state.format = EXECUTION_STATE_FORMAT;
-        Ok(state)
-    }
-
     /// Supply deferred input `slot` from published `evidence`, which ends
     /// every wait for it and drops a task left waiting for nothing, and
     /// report whether anything changed.
@@ -370,10 +295,7 @@ fn is_checkpoint(turn: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ControlRecord, EXECUTION_STATE_FORMAT, ExecutionState, ExecutionStateError, InputWait,
-        Speculation, TaskId,
-    };
+    use super::{ControlRecord, ExecutionState, Speculation, TaskId};
 
     /// A step's recorded disposition is what inspection reports; a step
     /// with none recorded reports `none`.
@@ -391,81 +313,10 @@ mod tests {
                 speculation: Speculation::Discarded,
                 reason: "the reader failed".to_owned(),
             }],
-            ..ExecutionState::fresh()
+            ..ExecutionState::default()
         };
         assert_eq!(state.speculation(&critic), Speculation::Discarded);
         assert_eq!(state.speculation(&reader), Speculation::None);
-    }
-
-    /// Only [`EXECUTION_STATE_FORMAT`] and formats 3 to 6 decode, the earlier
-    /// ones as the current format with no input waits or agent sessions, and
-    /// the current format round trips its input waits and agent sessions: a
-    /// newer, missing, or earlier format is incompatible and a state that does
-    /// not decode is malformed, never fresh.
-    ///
-    /// # Panics
-    /// Panics when another format decodes, or a refusal is misclassified.
-    #[test]
-    fn only_the_current_format_decodes() {
-        let fresh = ExecutionState::fresh();
-        let stored = serde_json::to_value(&fresh).expect("state serializes");
-        assert_eq!(ExecutionState::decode(stored), Ok(fresh));
-        let newer = serde_json::json!({ "format": EXECUTION_STATE_FORMAT + 1, "future": [] });
-        assert_eq!(
-            ExecutionState::decode(newer),
-            Err(ExecutionStateError::Incompatible {
-                found: u64::from(EXECUTION_STATE_FORMAT + 1)
-            })
-        );
-        assert!(matches!(
-            ExecutionState::decode(serde_json::json!({})),
-            Err(ExecutionStateError::Incompatible { found: 0 })
-        ));
-        for previous in 3..EXECUTION_STATE_FORMAT {
-            let stored = serde_json::json!({ "format": previous, "sequence": 0, "invocations": [], "publications": [] });
-            assert_eq!(
-                ExecutionState::decode(stored),
-                Ok(ExecutionState::fresh()),
-                "format {previous} decodes with no input waits or agent sessions"
-            );
-        }
-        let mut waiting = ExecutionState {
-            input_waits: vec![InputWait {
-                task_id: TaskId::new("ci-review").expect("valid step id"),
-                slots: [crate::ids::SlotName::new("ci").expect("valid slot")].into(),
-            }],
-            ..ExecutionState::fresh()
-        };
-        waiting.record_agent_session_turn(
-            "exec:step:inspect:-:-",
-            serde_json::json!({ "role": "assistant", "content": "turn 1" }),
-        );
-        let stored = serde_json::to_value(&waiting).expect("state serializes");
-        assert_eq!(stored["format"], EXECUTION_STATE_FORMAT);
-        assert_eq!(
-            stored["input_waits"],
-            serde_json::json!([{ "task_id": "ci-review", "slots": ["ci"] }])
-        );
-        assert_eq!(
-            stored["agent_sessions"]["exec:step:inspect:-:-"],
-            serde_json::json!([{ "role": "assistant", "content": "turn 1" }])
-        );
-        assert_eq!(ExecutionState::decode(stored), Ok(waiting));
-        for earlier in 1..super::OLDEST_READABLE_FORMAT {
-            assert_eq!(
-                ExecutionState::decode(serde_json::json!({ "format": earlier, "sequence": 0 })),
-                Err(ExecutionStateError::Incompatible {
-                    found: u64::from(earlier)
-                }),
-                "format {earlier} predates the recorded controls"
-            );
-        }
-        assert!(matches!(
-            ExecutionState::decode(
-                serde_json::json!({ "format": EXECUTION_STATE_FORMAT, "sequence": "x" })
-            ),
-            Err(ExecutionStateError::Malformed(_))
-        ));
     }
 
     /// Recording a compaction checkpoint turn prunes superseded earlier turns
@@ -476,7 +327,7 @@ mod tests {
     /// Panics when superseded turns are not pruned or another session changes.
     #[test]
     fn agent_session_turns_prune_prior_turns_on_compaction_checkpoint() {
-        let mut state = ExecutionState::fresh();
+        let mut state = ExecutionState::default();
         let session = "exec:step:inspect:-:-";
         let other = "exec:step:other:-:-";
         state.record_agent_session_turn(

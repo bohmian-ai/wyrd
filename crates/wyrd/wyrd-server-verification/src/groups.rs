@@ -3,9 +3,9 @@
 //!
 //! [`GroupPoller`] serves one pending group claimed by
 //! [`VerifierExecutionQueue::claim_due_group`]. One Bifrost statement reads
-//! the identities of every input and result row of the group for the
-//! binding's exact source tuples admitted before the group's PostgreSQL due
-//! time, the exclusive cutoff of its cumulative history. Inputs deduplicate
+//! the published lifecycle and stored history ([`history`]) of the group for
+//! the binding's exact source tuples admitted before the group's PostgreSQL
+//! due time, the exclusive cutoff of its cumulative history. Inputs deduplicate
 //! by execution and results by result ID at their earliest ingest; each
 //! execution's selected result is its latest visible one by
 //! `(wyrd_ingested_at, result_id)`. Per source slot one list holds every
@@ -13,10 +13,9 @@
 //! Verifier's pinned `order_by` key when it declares one, then by the input's
 //! server-recorded `recorded_at`, then execution ID. Ingest time never orders
 //! a list: Scribe stamps it once per batch and promises no cross-batch order.
-//! Inputs are staged before results and outputs before their summaries, so a
-//! visible result without its input or output means the read caught rows
+//! A visible result without its input or history means the read caught rows
 //! mid-publication; that read selects nothing and the group is retried. The
-//! selection is recorded once, as the group execution's own input record
+//! selection is recorded once, as the group execution's own admitted input
 //! ([`GroupSelector`]), and resolved into values only when the execution
 //! runs; PostgreSQL keeps only its content digest, which makes an unchanged
 //! re-read enqueue nothing, whatever its cutoff. Every row time is Bifrost's
@@ -24,17 +23,12 @@
 //! the tenant's internal read principal ([`SystemReadAuthority`]), granted
 //! only the verification tables it reads and serving the binding owner, so no
 //! owner grant can block it; the owner filter stays in the statement.
-//!
-//! Where the queue selects progress the same rows come from the published
-//! lifecycle and the stored history instead ([`history`]), and the selection
-//! is the group execution's admitted input.
-
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::{Array, BooleanArray, RecordBatch, TimestampMicrosecondArray};
+use arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
 use arrow::util::display::array_value_to_string;
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
@@ -45,10 +39,9 @@ use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::verifier::{OrderBy, PathSegment, SourceText};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::{ExecutionId, IdError, SlotName, VerificationResultId};
+use wyrd_spec::ids::{ExecutionId, SlotName, VerificationResultId};
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryTerminalOutcome};
 use wyrd_spec::verification::GroupEndSettings;
-use wyrd_spec::verification::execution::InputDeclaration;
 use wyrd_sql::queries::verifier_executions::{
     DueGroup, ExecutionAuthority, GroupSelection, GroupedAdmission, PinnedGroup, Prepared,
     VerifierExecutionQueue,
@@ -59,13 +52,11 @@ use self::history::Evidence;
 use super::cache::{Db, Target};
 use super::drift::ObservationWindow;
 use super::history::{HISTORY_TABLE, Window};
-use super::inputs::{GroupSelector, InputResolver, SelectionRange, SlotSelection, SourceRef};
+use super::inputs::{GroupSelector, SelectionRange, SlotSelection, SourceRef};
 use super::published::EXECUTIONS_TABLE;
-use super::results::{InputRecord, ResultPayloadBuilder, ResultRun};
 use crate::domain_state::VerificationState;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
-use wyrd_server_outbox::ResultRow;
 
 mod history;
 pub(crate) mod values;
@@ -82,8 +73,7 @@ pub enum GroupPollError {
     #[error("group snapshot read failed: {0}")]
     Read(String),
     /// The read saw results of these source executions without their inputs
-    /// or outputs, which are staged first, so it caught rows
-    /// mid-publication; nothing was selected and a later read sees them.
+    /// or histories, so it caught rows mid-publication; nothing was selected and a later read sees them.
     #[error("group snapshot saw results without inputs or outputs: {0:?}")]
     Incomplete(Vec<ExecutionId>),
 }
@@ -96,16 +86,13 @@ impl From<WyrdError> for GroupPollError {
     }
 }
 
-/// A new group execution's selection, which only the scheduler can stage.
-pub struct GroupInput(pub(crate) Selection);
-
-/// What a [`GroupInput`] is staged as.
-pub(crate) enum Selection {
-    /// Its input record.
-    Recorded(ResultRow),
-    /// What its history is admitted with, and the exact Verifier and subject
-    /// it runs, where the queue selects progress.
-    Selected(GroupSelector, Arc<Target>),
+/// What a new group execution's history is admitted with, which only the
+/// scheduler can stage.
+pub struct GroupInput {
+    /// The pinned selection.
+    pub(crate) selector: GroupSelector,
+    /// The exact Verifier and subject it runs.
+    pub(crate) target: Arc<Target>,
 }
 
 /// Owner of the Bifrost read that selects one pending group's sources.
@@ -132,24 +119,23 @@ impl GroupPoller {
     /// nothing.
     ///
     /// The statement runs as the tenant's `system` principal holding
-    /// `bifrost_query:read` on exactly the registered verification inputs,
-    /// results, and outputs tables, recorded as serving the owner; the
+    /// `bifrost_query:read` on exactly the two execution tables, recorded as
+    /// serving the owner; the
     /// owner's own grants play no part in the read. It reads rows admitted
-    /// before `due.due_at`. A tenant without a results table is read from
-    /// inputs alone. An unchanged snapshot answers with its existing
+    /// before `due.due_at`. An unchanged snapshot answers with its existing
     /// execution; a new one is a candidate that keeps `authority` for its
     /// work, consumes `due`'s pending generation when admitted, and comes
     /// with its selection for the caller to stage. A read
-    /// showing a result without its execution's input or output selects
+    /// showing a result without its execution's input or history selects
     /// nothing.
     ///
     /// # Errors
     /// Returns [`GroupPollError::Sql`] when a Postgres statement fails and
     /// [`GroupPollError::Read`] when the read authority cannot be built, the
     /// read fails, is refused or degraded, a stored declaration or row is
-    /// malformed, or the selector record cannot be encoded, and
+    /// malformed, and
     /// [`GroupPollError::Incomplete`] naming the executions whose results
-    /// were visible without their inputs or outputs.
+    /// were visible without their inputs or histories.
     ///
     /// The `verification.group.snapshot` span carries the tenant, binding,
     /// group, rows read, and source executions selected; the Bifrost read is
@@ -175,14 +161,7 @@ impl GroupPoller {
         system: PrincipalId,
     ) -> Result<Prepared<(GroupedAdmission, GroupInput)>, GroupPollError> {
         let sources = Sources::new(&due.settings, &due.owner_card_uid.to_string())?;
-        let selected = self.state.postgres.wyrd().selects_progress();
-        let selector = if selected {
-            self.select_published(conn, due, &sources, authority, system)
-                .await?
-        } else {
-            self.select_recorded(conn, due, &sources, authority, system)
-                .await?
-        };
+        let selector = self.select(conn, due, &sources, authority, system).await?;
         let pinned = PinnedGroup::new(
             due.binding_id,
             due.group_id.clone(),
@@ -222,24 +201,21 @@ impl GroupPoller {
             Prepared::Existing(execution_id) => return Ok(Prepared::Existing(execution_id)),
             Prepared::Refused(refusal) => return Ok(Prepared::Refused(refusal)),
         };
-        let input = if selected {
-            let tenant = conn.data_tenant_id();
-            let cards = self.state.verification.verifier_cards();
-            let db = Db::Conn(conn.transaction());
+        let tenant = conn.data_tenant_id();
+        let cards = self.state.verification.verifier_cards();
+        let db = Db::Conn(conn.transaction());
+        Ok(
             match cards
                 .resolve(db, tenant, &due.verifier_card_uid, &due.card_uid)
                 .await?
             {
-                Ok(target) => Selection::Selected(selector, target),
-                Err(refusal) => return Ok(Prepared::Refused(refusal)),
-            }
-        } else {
-            Selection::Recorded(Self::record(due, admission.execution_id, &selector)?)
-        };
-        Ok(Prepared::Candidate((admission, GroupInput(input))))
+                Ok(target) => Prepared::Candidate((admission, GroupInput { selector, target })),
+                Err(refusal) => Prepared::Refused(refusal),
+            },
+        )
     }
 
-    /// The reader of `tables` as the tenant's `system` principal, serving
+    /// The reader of the two execution tables as the tenant's `system` principal, serving
     /// `authority`.
     ///
     /// # Errors
@@ -249,12 +225,9 @@ impl GroupPoller {
         tenant: DataTenantId,
         authority: &ExecutionAuthority,
         system: PrincipalId,
-        tables: &[&str],
     ) -> Result<Reader, GroupPollError> {
-        let tables: Vec<_> = tables
-            .iter()
-            .map(|name| TableRef::new(BifrostNamespace::Verification, *name))
-            .collect();
+        let tables = [EXECUTIONS_TABLE, HISTORY_TABLE]
+            .map(|name| TableRef::new(BifrostNamespace::Verification, name));
         let read = SystemReadAuthority::resolve(
             &self.state.bifrost,
             &self.state.postgres,
@@ -275,60 +248,13 @@ impl GroupPoller {
         })
     }
 
-    /// Select `due`'s snapshot of `sources` from the recorded inputs, results
-    /// and outputs.
-    ///
-    /// # Errors
-    /// As [`Self::poll`], but for its statements in Postgres.
-    async fn select_recorded(
-        &self,
-        conn: &TenantConn<'_>,
-        due: &DueGroup,
-        sources: &Sources,
-        authority: &ExecutionAuthority,
-        system: PrincipalId,
-    ) -> Result<GroupSelector, GroupPollError> {
-        let tables = ["execution_inputs", "results", "execution_outputs"];
-        let reader = self
-            .reader(conn.data_tenant_id(), authority, system, &tables)
-            .await?;
-        let group = format!(
-            "group_id = {} AND wyrd_ingested_at < {}",
-            ObservationWindow::text(due.group_id.as_str()),
-            ObservationWindow::instant(due.due_at),
-        );
-        let started = Instant::now();
-        let batches = match reader.run(&sources.read(&group, true)).await {
-            Err(GroupPollError::Read(error)) if error.contains(TABLE_NOT_FOUND) => {
-                match reader.run(&sources.read(&group, false)).await {
-                    Err(GroupPollError::Read(error)) if error.contains(TABLE_NOT_FOUND) => {
-                        Ok(Vec::new())
-                    }
-                    batches => batches,
-                }
-            }
-            batches => batches,
-        };
-        let batches = timed(started, batches)?;
-        let visible = sources.decode(&batches)?;
-        visible.observe(batches.iter().map(RecordBatch::num_rows).sum())?;
-        let mut lists = visible.lists(sources);
-        if let Some(order) = &sources.order {
-            let resolver = InputResolver::new(&reader.query, Some(reader.deadline_ms));
-            let list = &mut lists[order.tuple];
-            let keys = order.resolve(list, &resolver).await?;
-            order.sort(list, keys);
-        }
-        Ok(visible.selector(sources, due, &lists))
-    }
-
     /// Select `due`'s snapshot of `sources` from their published lifecycle
     /// and stored history, in one Bifrost statement and none in Postgres.
     ///
     /// # Errors
     /// As [`Self::poll`], but for its statements in Postgres.
     #[tracing::instrument(name = "verification.group.select", skip_all)]
-    async fn select_published(
+    async fn select(
         &self,
         conn: &TenantConn<'_>,
         due: &DueGroup,
@@ -337,8 +263,7 @@ impl GroupPoller {
         system: PrincipalId,
     ) -> Result<GroupSelector, GroupPollError> {
         let tenant = conn.data_tenant_id();
-        let tables = [EXECUTIONS_TABLE, HISTORY_TABLE];
-        let reader = self.reader(tenant, authority, system, &tables).await?;
+        let reader = self.reader(tenant, authority, system).await?;
         let ledger = self.state.resources.memory();
         // Declared before the read, so its buffers are gone first.
         let mut window = Window::open(ledger).map_err(malformed)?;
@@ -391,44 +316,9 @@ impl GroupPoller {
         system: PrincipalId,
     ) -> Result<String, GroupPollError> {
         let sources = Sources::new(&due.settings, &due.owner_card_uid.to_string())?;
-        let tables = [EXECUTIONS_TABLE, HISTORY_TABLE];
-        let reader = self.reader(tenant, authority, system, &tables).await?;
+        let reader = self.reader(tenant, authority, system).await?;
         let statement = reader.request(&history::statement(&sources, due));
         Ok(crate::history::explain(&reader.query, statement).await?)
-    }
-
-    /// The `origin = group` input record of new execution `execution_id`,
-    /// holding `selector`.
-    ///
-    /// # Errors
-    /// Returns [`GroupPollError::Read`] when the selector cannot be encoded.
-    fn record(
-        due: &DueGroup,
-        execution_id: ExecutionId,
-        selector: &GroupSelector,
-    ) -> Result<ResultRow, GroupPollError> {
-        let now = Utc::now();
-        ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id,
-                run_id: None,
-                // The inputs row records no Verifier version.
-                verifier_version: "",
-                card_uid: &due.card_uid,
-                subject: due.subject.as_ref(),
-                owner_card_uid: Some(&due.owner_card_uid),
-                group_id: Some(&due.group_id),
-                deployment_environment: None,
-                binding_id: Some(due.binding_id),
-                trigger: None,
-                window: None,
-            },
-            &due.verifier_card_uid,
-            now,
-            now,
-        )
-        .inputs(InputRecord::Group(selector))
-        .map_err(|error| GroupPollError::Read(error.to_string()))
     }
 }
 
@@ -441,26 +331,6 @@ struct Reader {
 }
 
 impl Reader {
-    /// Run `sql` and collect its batches.
-    ///
-    /// # Errors
-    /// Returns the query's error as [`GroupPollError::from`] classifies it,
-    /// or [`GroupPollError::Read`] when the terminal is degraded, since a snapshot missing a live source is not
-    /// the visible evidence.
-    async fn run(&self, sql: &str) -> Result<Vec<RecordBatch>, GroupPollError> {
-        let mut batches = Vec::new();
-        let outcome = self
-            .query
-            .run_with(self.request(sql), |batch| {
-                batches.push(batch);
-                Ok(())
-            })
-            .await
-            .map_err(GroupPollError::from)?;
-        succeeded(outcome.terminal.outcome)?;
-        Ok(batches)
-    }
-
     /// The request of `sql` under this reader's deadline.
     fn request(&self, sql: &str) -> BifrostQueryRequest {
         BifrostQueryRequest {
@@ -533,43 +403,6 @@ impl Order {
         let mut keyed: Vec<_> = list.drain(..).zip(keys).collect();
         keyed.sort_by(|(_, left), (_, right)| Self::compare(left.as_ref(), right.as_ref()));
         list.extend(keyed.into_iter().map(|(listed, _)| listed));
-    }
-
-    /// The key of each execution of `list`, its values resolved through
-    /// `resolver` as the execution will resolve them.
-    ///
-    /// # Errors
-    /// Returns [`GroupPollError::Read`] when a value read fails and
-    /// [`GroupPollError::Incomplete`] when a source's records are not visible
-    /// yet.
-    async fn resolve(
-        &self,
-        list: &[Listed],
-        resolver: &InputResolver<'_>,
-    ) -> Result<Vec<Option<Value>>, GroupPollError> {
-        let (slot, reference) = &self.slot;
-        let probe = BTreeMap::from([(
-            slot.clone(),
-            SlotSelection {
-                reference: reference.clone(),
-                executions: list.iter().map(|listed| source(*listed)).collect(),
-            },
-        )]);
-        let Some(mut resolved) = resolver.slots(&probe).await? else {
-            return Err(GroupPollError::Incomplete(
-                list.iter().map(|(execution, _)| *execution).collect(),
-            ));
-        };
-        let values = match resolved.remove(slot) {
-            Some(InputDeclaration::Json {
-                value: Value::Array(values),
-            }) => values,
-            _ => Vec::new(),
-        };
-        Ok(values
-            .iter()
-            .map(|value| self.key(value).cloned())
-            .collect())
     }
 
     /// The key `value` sorts by: the value at [`Self::path`], absent when
@@ -687,36 +520,6 @@ impl Sources {
         })
     }
 
-    /// The one statement reading the identities of every source row
-    /// matching `group`: `(surface, subject_card_uid, verifier_card_uid,
-    /// execution_id, result_id, at, recorded, complete)`, inputs alone
-    /// without a `results` table. `at` is the managed `wyrd_ingested_at`;
-    /// `recorded` is the server-recorded input time, or a result's execution
-    /// start; `complete` is whether a result's output record is visible. No
-    /// payload is read: values are resolved when the execution runs.
-    // ponytail: reads every row identity of the group's history, growing
-    // with its size; page it if the group-end benchmark shows one read matters.
-    fn read(&self, group: &str, results: bool) -> String {
-        let inputs = format!(
-            "SELECT 'i' AS surface, subject_card_uid, verifier_card_uid, execution_id, \
-             CAST(NULL AS VARCHAR) AS result_id, wyrd_ingested_at AS at, \
-             recorded_at AS recorded, true AS complete \
-             FROM bifrost.verification.execution_inputs WHERE {} AND {group}",
-            self.eligible,
-        );
-        if !results {
-            return inputs;
-        }
-        format!(
-            "{inputs} UNION ALL SELECT 'r' AS surface, subject_card_uid, verifier_card_uid, \
-             execution_id, result_id, wyrd_ingested_at AS at, started_at AS recorded, \
-             result_id IN (SELECT result_id FROM bifrost.verification.execution_outputs) \
-             AS complete \
-             FROM bifrost.verification.results WHERE {} AND {group}",
-            self.eligible,
-        )
-    }
-
     /// The source tuple of `row` in `batch`, `None` for a row of no tuple.
     ///
     /// # Errors
@@ -728,45 +531,6 @@ impl Sources {
         Ok(self.tuples.iter().position(|(c, v)| {
             card.as_deref() == Some(c.as_str()) && verifier.as_deref() == Some(v.as_str())
         }))
-    }
-
-    /// Decode the rows of one group read into its logical rows; rows of no
-    /// source tuple are dropped.
-    ///
-    /// # Errors
-    /// Returns [`GroupPollError::Read`] when a column is missing or a value
-    /// is malformed.
-    fn decode(&self, batches: &[RecordBatch]) -> Result<Visible, GroupPollError> {
-        let mut visible = Visible::default();
-        for batch in batches {
-            let times = times(batch, "at")?;
-            let recorded = self::times(batch, "recorded")?;
-            let complete: &BooleanArray = column(batch, "complete")?
-                .as_any()
-                .downcast_ref()
-                .ok_or_else(|| GroupPollError::Read("complete is not a boolean".to_owned()))?;
-            for row in 0..batch.num_rows() {
-                let Some(tuple) = self.tuple(batch, row)? else {
-                    continue;
-                };
-                let execution = id(batch, row)?;
-                let at = instant(times, row)?;
-                let recorded = instant(recorded, row)?;
-                if text(batch, "surface", row)?.as_deref() == Some("r") {
-                    let result = text(batch, "result_id", row)?
-                        .ok_or_else(|| GroupPollError::Read("null result_id".to_owned()))?
-                        .parse()
-                        .map_err(|error: IdError| malformed(error))?;
-                    visible.result(result, tuple, execution, at, recorded);
-                    if !(complete.is_valid(row) && complete.value(row)) {
-                        visible.unfinished.insert(execution);
-                    }
-                } else {
-                    visible.input(tuple, execution, at, recorded);
-                }
-            }
-        }
-        Ok(visible)
     }
 }
 
@@ -1001,18 +765,6 @@ fn text(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<String>, G
     array_value_to_string(column, row)
         .map(Some)
         .map_err(malformed)
-}
-
-/// Cell `row` of the `execution_id` column.
-///
-/// # Errors
-/// Returns [`GroupPollError::Read`] when the cell is absent, null, or not an
-/// execution ID.
-fn id(batch: &RecordBatch, row: usize) -> Result<ExecutionId, GroupPollError> {
-    text(batch, "execution_id", row)?
-        .ok_or_else(|| GroupPollError::Read("null execution_id".to_owned()))?
-        .parse()
-        .map_err(|error: IdError| malformed(error))
 }
 
 /// Timestamp column `name` of `batch`.

@@ -1,13 +1,9 @@
 //! Inspection and cancellation of executions.
 //!
-//! Where the queue selects progress, a published end is read alone and only
+//! A published end is read alone, for queued and direct work alike, and only
 //! an execution without one asks its queue row; see
-//! [`VerificationControl::selected`]. Elsewhere,
-//! inspection reads a queued execution from its accepted state, with or
-//! without a queue row, and a direct execution, which has no state, from its
-//! published `direct` input record and result. The Verifier is the queue
-//! row's while one exists, else the one the state or the direct result
-//! recorded. A read authorizes `executions:read` on the execution's trusted
+//! [`VerificationControl::selected`]. A read authorizes `executions:read` on
+//! the execution's trusted
 //! parent before anything is returned, so a grant scoped to one Card family
 //! inspects only its executions, and deleting a Card never hides the
 //! history retained under it. Invocation and publication history is queued-only: a
@@ -31,7 +27,6 @@ use wyrd_spec::error::WyrdError;
 
 use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::ids::{ApprovalId, ExecutionId, SlotName, VerificationResultId};
-use wyrd_spec::reference::CardRef;
 use wyrd_spec::storage::{DownloadInitResponse, StorageBackendKind};
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::RunId;
@@ -50,20 +45,17 @@ use wyrd_spec::verification::{
     PublicationName, TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 use wyrd_sql::TenantConn;
-use wyrd_sql::queries::cards::get_card_for_reconciliation;
 use wyrd_sql::queries::verifier_executions::ExecutionStatus;
 use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path::ValidatedPath;
 
-use super::{GET_EXECUTION, HISTORY_TABLES, RECORD_TABLES, VerificationControl};
+use super::{APPROVAL_TABLES, GET_EXECUTION, HISTORY_TABLES, VerificationControl};
 use crate::approvals::ApprovalDecisions;
-use crate::cache::exact_ref;
 use crate::github_delivery::outcomes::OutcomeKey;
 use crate::github_delivery::{GithubDeliveries, undelivered};
 use crate::hosted::publications::published_object;
-use crate::inputs::{DirectResult, InputOrigin, InputResolver};
+use crate::inputs::{InputOrigin, InputResolver};
 use crate::published::{Found, Published, PublishedReader, Summary};
-use crate::state;
 use vala_verify::StateError;
 use vala_verify_history::{
     Admission, Disposition, Footprint, GroupSelector, History, HistoryError, Terminal,
@@ -73,7 +65,6 @@ use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_foundation::registry_db_error;
-use wyrd_server_outbox::ScribeWrite;
 use wyrd_server_registry::storage::inventory::ObjectInventory;
 use wyrd_server_registry::storage::routes::minting_storage_caller;
 
@@ -303,8 +294,9 @@ pub(super) struct Retained {
     pub(super) revision: i64,
     /// Its accepted state.
     pub(super) state: ExecutionState,
-    /// The record reader it was read through.
-    pub(super) query: wyrd_server_bifrost::AuthorizedQueryRunner,
+    /// The reader it was read through, or that of approval decisions when
+    /// `state` recorded an approval.
+    pub(super) query: AuthorizedQueryRunner,
     /// A direct execution's published result and exact identity; `None` for
     /// a queued execution, whose `state` holds both.
     pub(super) direct: Option<(VerificationResultId, ExecutionIdentity)>,
@@ -318,29 +310,18 @@ pub(super) struct Retained {
     /// The trusted authorization parent the read was authorized against;
     /// `None` for delivery's own unauthorized read.
     pub(super) parent: Option<CardPermissionScope>,
-    /// Where its input and outcome are read from.
-    pub(super) source: Source,
+    /// The admitted input; `None` when none was activated.
+    pub(super) admission: Option<Box<Admission>>,
+    /// The application Run judged, when it named one.
+    run_id: Option<RunId>,
+    /// The GitHub delivery of a `pull_request` execution, pending while no
+    /// outcome of what is selected is visible; `None` for any other.
+    pub(super) delivery: Option<GithubDelivery>,
     /// With no queue row consulted, what its published summary says of it.
     pub(super) summary: Option<Summary>,
     /// What the state and input of a selected history occupy, charged while
     /// they are held.
     _memory: Option<ByteCharge>,
-}
-
-/// Where an inspected execution's input and outcome are read from.
-pub(super) enum Source {
-    /// Records of their own, read by identity.
-    Records,
-    /// The selected history, already read with the state.
-    History {
-        /// The admitted input; `None` when none was activated.
-        admission: Option<Box<Admission>>,
-        /// The application Run judged, when it named one.
-        run_id: Option<RunId>,
-        /// The GitHub delivery of a `pull_request` execution, pending while
-        /// no outcome of what is selected is visible; `None` for any other.
-        delivery: Option<GithubDelivery>,
-    },
 }
 
 /// One authorized inspection, as it is decided and audited.
@@ -380,7 +361,7 @@ impl Retained {
         delivery: Option<GithubDelivery>,
         query: AuthorizedQueryRunner,
     ) -> Result<Self, StateError> {
-        let (mut revision, mut state, mut admission) = (0, ExecutionState::fresh(), None);
+        let (mut revision, mut state, mut admission) = (0, ExecutionState::default(), None);
         let mut memory = None;
         if let Some(history) = history {
             revision = history.chain.selected().revision;
@@ -396,15 +377,13 @@ impl Retained {
             ));
         }
         Ok(Self {
-            source: Source::History {
-                admission: admission.map(Box::new),
-                run_id: queued.run_id.clone(),
-                delivery: queued
-                    .state
-                    .pull_request
-                    .is_some()
-                    .then(|| delivery.unwrap_or_else(undelivered)),
-            },
+            admission: admission.map(Box::new),
+            run_id: queued.run_id.clone(),
+            delivery: queued
+                .state
+                .pull_request
+                .is_some()
+                .then(|| delivery.unwrap_or_else(undelivered)),
             parent: queued.card_scope.clone(),
             queued: Some(queued),
             revision,
@@ -470,12 +449,11 @@ impl Retained {
     }
 
     /// Whether the execution may have Operator dispatches that were not read
-    /// with it: a queue that selects progress reads them by themselves. A
-    /// binding's execution gets them in the commit that ends it, so an
+    /// with it. A binding's execution gets them in the commit that ends it, so an
     /// unfinished one has none.
     pub(super) fn dispatched(&self) -> bool {
         let bound = self.summary.as_ref().is_none_or(|summary| summary.bound);
-        matches!(self.source, Source::History { .. }) && bound && !self.open()
+        bound && !self.open()
     }
 
     /// Whether an approval occurrence the execution recorded has no
@@ -527,29 +505,15 @@ impl Retained {
     }
 
     /// The selected result's application Run and outcome decoded as `O`,
-    /// with the evidence it judged; `None` without a selected result or while
-    /// its records are not visible.
+    /// with the evidence it judged; `None` without a selected result.
     ///
     /// # Errors
-    /// The errors of [`InputResolver::result`], and an internal error when
-    /// the recorded outcome does not decode as `O`.
-    pub(super) async fn outcome<O: serde::de::DeserializeOwned>(
+    /// Returns an internal error when the recorded outcome does not decode as
+    /// `O`.
+    pub(super) fn outcome<O: serde::de::DeserializeOwned>(
         &self,
     ) -> Result<Option<(Option<RunId>, O)>, WyrdError> {
-        let Source::History {
-            admission, run_id, ..
-        } = &self.source
-        else {
-            return match self.result_id() {
-                Some(result_id) => {
-                    InputResolver::new(&self.query, None)
-                        .result(result_id)
-                        .await
-                }
-                None => Ok(None),
-            };
-        };
-        let (Some(selected), Some(admission)) = (&self.state.terminal, admission) else {
+        let (Some(selected), Some(admission)) = (&self.state.terminal, &self.admission) else {
             return Ok(None);
         };
         let mut outcome = selected.outcome.clone();
@@ -559,20 +523,14 @@ impl Retained {
         let decoded = decoded.map_err(|error| {
             WyrdError::internal(format!("the recorded outcome is invalid: {error}"))
         })?;
-        Ok(Some((run_id.clone(), decoded)))
+        Ok(Some((self.run_id.clone(), decoded)))
     }
 
     /// The selection a group execution was admitted with, where its history
     /// pins it.
     pub(super) fn selection(&self) -> Option<&GroupSelector> {
-        match &self.source {
-            Source::History {
-                admission: Some(admission),
-                ..
-            } => match &admission.source {
-                Some(vala_verify_history::Source::Group(selector)) => Some(selector),
-                _ => None,
-            },
+        match &self.admission.as_ref()?.source {
+            Some(vala_verify_history::Source::Group(selector)) => Some(selector),
             _ => None,
         }
     }
@@ -584,14 +542,7 @@ impl Retained {
     /// Returns [`StateError::Busy`] when they do not fit now, and
     /// [`StateError::Corrupt`] when they do not encode.
     pub(super) fn charge_outcome(&self, memory: &mut ByteCharge) -> Result<(), StateError> {
-        let (
-            Some(selected),
-            Source::History {
-                admission: Some(admission),
-                ..
-            },
-        ) = (&self.state.terminal, &self.source)
-        else {
+        let (Some(selected), Some(admission)) = (&self.state.terminal, &self.admission) else {
             return Ok(());
         };
         let corrupt = |error: serde_json::Error| StateError::Corrupt(error.to_string());
@@ -625,8 +576,6 @@ impl Retained {
 pub(crate) struct Presented {
     /// The PR source it was admitted for.
     pub(crate) activation: PullRequestActivation,
-    /// Its accepted revision; 0 before any.
-    pub(crate) revision: i64,
     /// Its status, as inspection reports it.
     pub(crate) status: VerificationExecutionStatus,
     /// What a `waiting` execution waits for, one line each; empty otherwise.
@@ -635,11 +584,8 @@ pub(crate) struct Presented {
     pub(crate) outcome: Option<(VerificationVerdict, Vec<StepResult>)>,
     /// Its queue row.
     pub(crate) queued: ExecutionStatus,
-    /// The record reader it was read through.
-    pub(crate) query: wyrd_server_bifrost::AuthorizedQueryRunner,
-    /// Where the queue selects progress, the identity its outcome is
-    /// recorded under.
-    pub(crate) key: Option<OutcomeKey>,
+    /// The identity its outcome is recorded under.
+    pub(crate) key: OutcomeKey,
 }
 
 /// The not-found refusal of an execution the caller's tenant does not hold.
@@ -741,30 +687,22 @@ impl<'a> VerificationControl<'a> {
         Ok((conn, status))
     }
 
-    /// Read `execution_id`'s queue row, when it still has one, and its
-    /// accepted state and revision as the tenant's SYSTEM principal serving
-    /// `caller`, then authorize `operation` before returning either. An
+    /// Read `execution_id` as the tenant's SYSTEM principal serving `caller`,
+    /// authorizing `operation` before anything of it is returned. An
     /// execution with no accepted revision yet has fresh state at revision
-    /// 0. `query` is the record reader.
+    /// 0.
     ///
     /// Inspection passes `read`, which needs `executions:read` on the
     /// execution's trusted parent: the verified Card, which is the
     /// Repository for pull-request work. An approval decision passes
     /// `approve`, which needs `verifier:approve` on the exact Verifier and
-    /// then the same parent read. Both scopes come from the registered queue
-    /// row Cards, the accepted identity, or the direct result's exact Cards;
-    /// an unprovable one is not found.
-    ///
-    /// Where the queue selects progress, [`Self::selected`] reads it instead.
-    ///
-    /// An execution with neither a queue row nor accepted state is read as
-    /// direct work through its published `direct` result and both exact
-    /// Cards; until they are visible, or once a Card is gone, it is not found.
+    /// then the same parent read. Both scopes come from the published records
+    /// or the registered queue row Cards; an unprovable one is not found.
     ///
     /// # Errors
     /// Returns [`WyrdError::PermissionDeniedRbac`] when a decision lacks a
     /// grant, [`WyrdError::VerificationExecutionNotFound`] when the tenant has
-    /// neither a queue row nor an accepted state for the execution or a
+    /// neither a queue row nor a published record of the execution or a
     /// reader cannot read its trusted parent, a
     /// registry error when a read fails, and
     /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the accepted state
@@ -795,84 +733,8 @@ impl<'a> VerificationControl<'a> {
             operation,
             &read.resource,
         )?;
-        if self.state.postgres.wyrd().selects_progress() {
-            // Boxed: every record operation awaits this read.
-            return Box::pin(self.selected(&read)).await;
-        }
-        let mut conn = self
-            .state
-            .registry_tenant_conn(caller.data_tenant_id)
-            .await?;
-        let queued = self
-            .queue
-            .execution_status(&mut conn, execution_id)
-            .await
-            .map_err(registry_db_error)?;
-        conn.commit().await.map_err(registry_db_error)?;
-        let query = self
-            .records(caller.data_tenant_id, Some(caller), &RECORD_TABLES)
-            .await?;
-        let records = InputResolver::new(&query, None);
-        let (revision, state) = accepted(execution_id, queued.as_ref(), &records).await?;
-        let mut direct = None;
-        let exact = |reference: &CardRef| {
-            reference
-                .uid
-                .clone()
-                .map(|uid| CardPermissionScope::exact(reference, uid))
-        };
-        // The trusted scopes come from the queue row's registered Cards, or
-        // the accepted identity, or the published direct result's exact
-        // Cards, or, for queued work that never checkpointed, its input
-        // record's subject; never from caller input. An unprovable one hides
-        // the execution.
-        let (verifier, parent) = match (&queued, &state.identity) {
-            (Some(queued), _) => (queued.verifier_scope.clone(), queued.card_scope.clone()),
-            (None, Some(identity)) => (exact(&identity.verifier), exact(&identity.subject)),
-            (None, None) => match records.direct(execution_id).await? {
-                Some(found) => {
-                    let found = self.direct_identity(caller, execution_id, found).await?;
-                    let scopes = (exact(&found.1.verifier), exact(&found.1.subject));
-                    direct = Some(found);
-                    scopes
-                }
-                // Settled queued work is only read, so it needs no Verifier
-                // scope.
-                None => (None, records.parent(execution_id).await?),
-            },
-        };
-        let Some(parent) = parent else {
-            return Err(execution_not_found(execution_id));
-        };
-        self.authorize_action(&read, verifier)?;
-        self.authorize_parent(&read, &parent)?;
-        let decisions = self.decided(&read, &query, &state).await?;
-        let settled = if queued.is_none() && direct.is_none() {
-            records.settled(execution_id).await?.filter(|(status, _)| {
-                matches!(
-                    status,
-                    VerificationExecutionStatus::Completed
-                        | VerificationExecutionStatus::Cancelled
-                        | VerificationExecutionStatus::TimedOut
-                        | VerificationExecutionStatus::Errored
-                )
-            })
-        } else {
-            None
-        };
-        Ok(Retained {
-            queued,
-            revision,
-            state,
-            query,
-            direct,
-            decisions,
-            settled,
-            parent: Some(parent),
-            source: Source::Records,
-            summary: None,
-            _memory: None,
-        })
+        // Boxed: every record operation awaits this read.
+        Box::pin(self.selected(&read)).await
     }
 
     /// Require `read`'s action on the execution's exact `verifier`; reading
@@ -960,7 +822,7 @@ impl<'a> VerificationControl<'a> {
             .await
     }
 
-    /// Read an execution of a queue that selects progress.
+    /// Read the execution `read` was admitted for.
     ///
     /// Its published records and stored history are read in one statement. A
     /// published end is final whatever the queue still holds, so it answers by
@@ -1020,7 +882,7 @@ impl<'a> VerificationControl<'a> {
         Ok(Some(queued))
     }
 
-    /// `query`, or the reader of every record when `state` recorded an
+    /// `query`, or the reader of approval decisions when `state` recorded an
     /// approval, whose decisions are records of their own.
     ///
     /// # Errors
@@ -1035,7 +897,7 @@ impl<'a> VerificationControl<'a> {
             return Ok(query);
         }
         let caller = read.caller;
-        self.records(caller.data_tenant_id, Some(caller), &RECORD_TABLES)
+        self.records(caller.data_tenant_id, Some(caller), &APPROVAL_TABLES)
             .await
     }
 
@@ -1088,7 +950,7 @@ impl<'a> VerificationControl<'a> {
             .as_ref()
             .map_or(0, |history| history.chain.selected().revision);
         let (mut state, admission, memory) = found.history.map_or_else(
-            || (ExecutionState::fresh(), None, None),
+            || (ExecutionState::default(), None, None),
             |history| {
                 let admission = Some(history.admission);
                 (history.state, admission, Some(history.memory))
@@ -1128,12 +990,10 @@ impl<'a> VerificationControl<'a> {
             decisions,
             settled: Some((found.lifecycle.status, error)),
             parent: Some(found.parent),
-            source: Source::History {
-                admission: admission.map(Box::new),
-                run_id: found.run_id,
-                delivery: (found.origin == InputOrigin::PullRequest)
-                    .then(|| found.delivery.unwrap_or_else(undelivered)),
-            },
+            admission: admission.map(Box::new),
+            run_id: found.run_id,
+            delivery: (found.origin == InputOrigin::PullRequest)
+                .then(|| found.delivery.unwrap_or_else(undelivered)),
             summary: Some(found.summary),
             _memory: memory,
         })
@@ -1144,9 +1004,9 @@ impl<'a> VerificationControl<'a> {
     /// the tenant's SYSTEM principal serving no caller, with no
     /// authorization: delivery is server work on the execution's own
     /// accepted state. `None` when the execution has no queue row or is not
-    /// a `pull_request` execution, and on the queue that selects progress when
-    /// an outcome is already recorded for what the row selects, which that one
-    /// history statement answers before anything else is read.
+    /// a `pull_request` execution, and when an outcome is already recorded for
+    /// what the row selects, which the one history statement answers before
+    /// anything else is read.
     ///
     /// A completed execution also carries its selected result's verdict and
     /// final step results, read from its retained records, never recomputed.
@@ -1167,50 +1027,25 @@ impl<'a> VerificationControl<'a> {
             .await
             .map_err(registry_db_error)?;
         conn.commit().await.map_err(registry_db_error)?;
-        let Some(activation) = queued
-            .as_ref()
-            .and_then(|queued| queued.state.pull_request.clone())
-        else {
+        let Some(queued) = queued else {
             return Ok(None);
         };
-        let key = queued
-            .as_ref()
-            .and_then(|queued| OutcomeKey::queued(tenant, execution_id, queued));
-        let mut retained = match queued {
-            Some(queued) if key.is_some() => {
-                let query = self.records(tenant, None, &HISTORY_TABLES).await?;
-                let (queued, history, delivery) =
-                    PublishedReader::new(&query, tenant, self.state.resources.memory())
-                        .beside(execution_id, queued)
-                        .await?;
-                if delivery.is_some() {
-                    return Ok(None);
-                }
-                let mut retained = Retained::of_row(queued, history, None, query)?;
-                if !retained.state.approvals.is_empty() {
-                    retained.query = self.records(tenant, None, &RECORD_TABLES).await?;
-                }
-                retained
-            }
-            queued => {
-                let query = self.records(tenant, None, &RECORD_TABLES).await?;
-                let records = InputResolver::new(&query, None);
-                let (revision, state) = accepted(execution_id, queued.as_ref(), &records).await?;
-                Retained {
-                    queued,
-                    revision,
-                    state,
-                    query,
-                    direct: None,
-                    decisions: BTreeMap::new(),
-                    settled: None,
-                    parent: None,
-                    source: Source::Records,
-                    summary: None,
-                    _memory: None,
-                }
-            }
+        let Some(activation) = queued.state.pull_request.clone() else {
+            return Ok(None);
         };
+        let key = OutcomeKey::queued(tenant, execution_id, &queued);
+        let query = self.records(tenant, None, &HISTORY_TABLES).await?;
+        let (queued, history, delivery) =
+            PublishedReader::new(&query, tenant, self.state.resources.memory())
+                .beside(execution_id, queued)
+                .await?;
+        if delivery.is_some() {
+            return Ok(None);
+        }
+        let mut retained = Retained::of_row(queued, history, None, query)?;
+        if !retained.state.approvals.is_empty() {
+            retained.query = self.records(tenant, None, &APPROVAL_TABLES).await?;
+        }
         let approvals: Vec<ApprovalId> = retained
             .state
             .approvals
@@ -1246,8 +1081,7 @@ impl<'a> VerificationControl<'a> {
         let mut outcome = None;
         if status == VerificationExecutionStatus::Completed && retained.result_id().is_some() {
             let (_, details) = retained
-                .outcome::<OutcomeDetails>()
-                .await?
+                .outcome::<OutcomeDetails>()?
                 .ok_or(BifrostError::QueryVisibilityUnavailable)?;
             outcome = Some((details.verdict, details.steps));
         }
@@ -1256,54 +1090,12 @@ impl<'a> VerificationControl<'a> {
         };
         Ok(Some(Presented {
             activation,
-            revision: retained.revision,
             status,
             waiting,
             outcome,
             queued,
-            query: retained.query,
             key,
         }))
-    }
-
-    /// The result and exact identity of direct execution `execution_id`
-    /// from its published `found` summary, reading both Cards in the
-    /// caller's tenant with their retained tombstones, so a deleted subject
-    /// or Verifier keeps the execution's exact original identity. Public Card
-    /// reads still hide deleted definitions.
-    ///
-    /// # Errors
-    /// Returns [`WyrdError::VerificationExecutionNotFound`] when either Card
-    /// was never registered in the tenant, and a registry error when a read
-    /// fails.
-    async fn direct_identity(
-        &self,
-        caller: &Caller,
-        execution_id: ExecutionId,
-        found: DirectResult,
-    ) -> Result<(VerificationResultId, ExecutionIdentity), WyrdError> {
-        let mut conn = self
-            .state
-            .registry_tenant_conn(caller.data_tenant_id)
-            .await?;
-        let mut card = async |uid| match get_card_for_reconciliation(&mut conn, uid).await {
-            Ok(row) => Ok(exact_ref(&row)),
-            Err(WyrdError::RegistryCardNotFound { .. }) => Err(execution_not_found(execution_id)),
-            Err(error) => Err(error),
-        };
-        let verifier = card(&found.verifier_card_uid).await?;
-        let subject = card(&found.card_uid).await?;
-        drop(conn);
-        Ok((
-            found.result_id,
-            ExecutionIdentity {
-                verifier,
-                subject,
-                deployment_environment: found.deployment_environment,
-                group_id: found.group_id,
-                owner_card_uid: None,
-            },
-        ))
     }
 
     /// Read and authorize `execution_id` as [`Self::retained`] does.
@@ -1527,8 +1319,7 @@ impl<'a> VerificationControl<'a> {
     /// Returns [`WyrdError::VerificationExecutionNotFound`] when the execution
     /// or its input record is absent or hidden by parent scope,
     /// [`WyrdError::Validation`] when `slot` is absent or not an
-    /// [`InputDeclaration::File`], [`WyrdError::Internal`] when the retained
-    /// declaration is malformed, and query-visibility, registry, or storage
+    /// [`InputDeclaration::File`], and query-visibility, registry, or storage
     /// errors when backing reads fail.
     pub(crate) async fn download_input(
         &self,
@@ -1540,23 +1331,12 @@ impl<'a> VerificationControl<'a> {
             .retained(caller, execution_id, DOWNLOAD_INPUT, Action::Read)
             .await?;
         let absent = || invalid("execution has no such input slot", "slot");
-        let decl = match retained.source {
-            Source::History { admission, .. } => admission
-                .ok_or_else(|| execution_not_found(execution_id))?
-                .inputs
-                .remove(slot)
-                .ok_or_else(absent)?,
-            Source::Records => {
-                let row = InputResolver::new(&retained.query, None)
-                    .record(execution_id)
-                    .await?
-                    .ok_or_else(|| execution_not_found(execution_id))?;
-                let raw = row.inputs.get(slot.as_str()).ok_or_else(absent)?;
-                serde_json::from_value(raw.clone()).map_err(|error| {
-                    WyrdError::internal(format!("malformed input declaration: {error}"))
-                })?
-            }
-        };
+        let decl = retained
+            .admission
+            .ok_or_else(|| execution_not_found(execution_id))?
+            .inputs
+            .remove(slot)
+            .ok_or_else(absent)?;
         let InputDeclaration::File {
             sha256, size_bytes, ..
         } = decl
@@ -1692,11 +1472,10 @@ impl<'a> VerificationControl<'a> {
     /// cancellation fence commits.
     ///
     /// Unfinished work settles `cancelled` with its terminal delivery due.
-    /// Once that commits, its `cancelled` status row is staged on the Scribe
-    /// outbox without waiting, unless its queue publishes the change itself, and a `pull_request` execution's GitHub
+    /// The queue publishes the change, and a `pull_request` execution's GitHub
     /// delivery of the cancellation starts in the background. Settled work
     /// keeps its status, result, and publications, so a repeat answers the
-    /// current status and stages nothing.
+    /// current status.
     ///
     /// # Errors
     /// [`WyrdError::VerificationWrongTarget`] on a target that does not run
@@ -1722,22 +1501,7 @@ impl<'a> VerificationControl<'a> {
             .await
             .map_err(registry_db_error)?
             .ok_or_else(|| execution_not_found(execution_id))?;
-        let occurred_at = chrono::Utc::now();
         conn.commit().await.map_err(registry_db_error)?;
-        if cancelled && !self.state.postgres.wyrd().selects_progress() {
-            self.state.bifrost.scribe_outbox().stage(
-                caller.data_tenant_id,
-                ScribeWrite::status(
-                    execution_id,
-                    &status.verifier_card_uid,
-                    &status.card_uid,
-                    VerificationExecutionStatus::Cancelled,
-                    status.state.error.as_ref(),
-                    status.attribution,
-                    occurred_at,
-                ),
-            );
-        }
         if cancelled && status.state.pull_request.is_some() {
             GithubDeliveries::spawn(self.state.clone(), caller.data_tenant_id, execution_id);
         }
@@ -1775,24 +1539,6 @@ fn content_url(
         name.as_str(),
         query.finish()
     )
-}
-
-/// The accepted revision and state of `execution_id`, fresh at revision 0
-/// with no read when its queue row `queued` proves no claim ever leased it,
-/// since only a lease holder writes execution state. Without a queue row
-/// the state is recovered: retained history may outlive the row.
-///
-/// # Errors
-/// As [`state::accepted`].
-async fn accepted(
-    execution_id: ExecutionId,
-    queued: Option<&ExecutionStatus>,
-    records: &InputResolver<'_>,
-) -> Result<(i64, ExecutionState), StateError> {
-    if queued.is_some_and(|queued| !queued.claimed) {
-        return Ok((0, ExecutionState::fresh()));
-    }
-    state::accepted(execution_id, records).await
 }
 
 #[cfg(test)]

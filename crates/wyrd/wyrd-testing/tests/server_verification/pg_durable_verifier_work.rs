@@ -17,20 +17,22 @@ use skald_runtime::{MockProvider, Provider, ProviderRegistry};
 use skald_spec::MediaFormat;
 use skald_spec::ProviderName;
 use tokio_util::sync::CancellationToken;
-use vala_verify::{Decision, PublishCall, StateError, StateRow};
+use vala_verify::{PublishCall, StateError};
 use vala_verify_agent::{AgentExecutor, EvidenceMedia};
 use vala_verify_eval::{
-    ActionExecutor, BlockClock, BlockError, CallInput, CallValue, CheckExecutor, Checkpoints as _,
-    DriftChecks, EngineError, InMemoryTraceSource, VerificationGraph,
+    ActionExecutor, ActionOutput, BlockCall, BlockClock, BlockError, CallInput, CallValue,
+    CheckExecutor, Checkpoints as _, DriftChecks, EffectBound, EngineError, InMemoryTraceSource,
+    VerificationGraph,
 };
+use vala_verify_history::{HistoryKey, Pointer};
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
+use wyrd_runtime::resources::ByteLedger;
 use wyrd_server_auth::{Caller, SystemReadAuthority};
 use wyrd_server_bifrost::AuthorizedQueryRunner;
-use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeSink, ScribeWrite};
-use wyrd_server_outbox::{Checkpoint, GatewayCallContext};
+use wyrd_server_outbox::GatewayCallContext;
+use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeSink};
 use wyrd_server_registry::storage::inventory::ObjectInventory;
-use wyrd_server_verification::VerificationRuntime;
 use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::hosted::blocks::{Execution, HostedBlocks};
 use wyrd_server_verification::hosted::evidence::TenantEvidence;
@@ -38,25 +40,22 @@ use wyrd_server_verification::hosted::publications::Publications;
 use wyrd_server_verification::hosted::sandbox::Sandbox;
 use wyrd_server_verification::hosted::tools::HostedTools;
 use wyrd_server_verification::hosted::workspace::Workspace;
-use wyrd_server_verification::inputs::InputResolver;
 use wyrd_server_verification::leases::{HeldLease, LeaseRenewal};
-use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
-use wyrd_server_verification::state::{self, HostedRunState, revision_batch, stand_in_identity};
+use wyrd_server_verification::state::HostedRunState;
 use wyrd_server_verification::telemetry::{Envelopes, ExecutionMode};
+use wyrd_server_verification::{StoredHistory, VerificationRuntime};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::card::verifier::{Action, VerifierSpec};
-use wyrd_spec::ids::{CardUid, ExecutionId, SlotName};
+use wyrd_spec::ids::SlotName;
 use wyrd_spec::verification::execution::{
     ExecutedOutcome, InputDeclaration, InvocationSettlement, Producer, ProducerInvocation,
     PublicationCollection, PublicationContent, PublicationFile, PublicationKind,
     PublicationManifest, Speculation, StepStatus, VerificationResult,
 };
-use wyrd_spec::verification::state::{EXECUTION_STATE_FORMAT, ExecutionState, InvocationRecord};
+use wyrd_spec::verification::state::{ExecutionState, InvocationRecord};
 use wyrd_spec::verification::{PublicationName, TaskId};
-use wyrd_spec::verification::{
-    VerificationError, VerificationExecutionStatus, VerificationVerdict,
-};
+use wyrd_spec::verification::{VerificationError, VerificationVerdict};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::cards::card_scopes;
 use wyrd_sql::queries::verifier_executions::{
@@ -187,15 +186,6 @@ impl Leased {
         )
     }
 
-    /// A query caller reading the execution's records as SYSTEM.
-    ///
-    /// # Panics
-    /// Panics when the SYSTEM read authority does not resolve.
-    async fn query(server: &WyrdTestServer, system: PrincipalId) -> AuthorizedQueryRunner {
-        let tables = ["execution_inputs", "execution_outputs", "execution_events"];
-        Self::query_of(server, system, tables).await
-    }
-
     /// A query caller reading exactly the verification `tables` as SYSTEM.
     ///
     /// # Panics
@@ -222,8 +212,30 @@ impl Leased {
         )
     }
 
-    /// Recover `claimed`'s execution state for its lease, as a worker would,
-    /// staging its revisions on `outbox`, with the lease it holds.
+    /// The stored history of `lease`'s execution, admitted at `admission_at`,
+    /// read as SYSTEM.
+    ///
+    /// # Panics
+    /// Panics when the SYSTEM read authority does not resolve.
+    async fn history(
+        server: &WyrdTestServer,
+        system: PrincipalId,
+        lease: ExecutionLease,
+        admission_at: chrono::DateTime<chrono::Utc>,
+    ) -> StoredHistory {
+        StoredHistory::new(
+            Self::query_of(server, system, ["execution_history"]).await,
+            HistoryKey {
+                tenant: server.data_tenant_id(),
+                execution: lease.execution_id,
+                admission_at,
+            },
+            ByteLedger::new(u64::MAX),
+        )
+    }
+
+    /// Resume `claimed` from the history its claim selects, as a worker
+    /// would, staging its revisions on `outbox`, with the lease it holds.
     ///
     /// # Errors
     /// Returns the [`StateError`] refusing the recovery read.
@@ -238,32 +250,25 @@ impl Leased {
         system: PrincipalId,
         claimed: &ClaimedExecution,
     ) -> Result<(Arc<HostedRunState>, HeldLease), StateError> {
-        let tenant = server.data_tenant_id();
-        let query = Self::query(server, system).await;
-        let lease = renewal.hold(tenant, claimed.lease.token, &CancellationToken::new());
-        let run = state::recover(
-            server.state().verification_state(),
-            outbox,
-            tenant,
-            StateRow {
-                execution_id: claimed.lease.execution_id,
-                identity: stand_in_identity(&claimed.verifier_card_uid, &claimed.card_uid),
-                verifier_uid: claimed.verifier_card_uid.clone(),
-                card_uid: claimed.card_uid.clone(),
-                owner_card_uid: None,
-                run_id: None,
-                deployment_environment: claimed.deployment_environment.clone(),
-                attribution: Attribution::new(claimed.attribution.sub_principal_id, system),
-            },
-            tokio::time::Instant::now() + std::time::Duration::from_secs(300),
-            lease.lost().clone(),
-            &InputResolver::new(&query, None),
-        )
-        .await?;
+        let lease = renewal.hold(
+            server.data_tenant_id(),
+            claimed.lease.token,
+            &CancellationToken::new(),
+        );
+        let run = Self::history(server, system, claimed.lease, claimed.progress.admission_at)
+            .await
+            .resume(
+                server.state().verification_state(),
+                outbox,
+                claimed,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(300),
+                lease.lost().clone(),
+            )
+            .await?;
         Ok((Arc::new(run), lease))
     }
 
-    /// The execution's accepted state, read back from Bifrost.
+    /// The state the execution's queue row selects, read back from Bifrost.
     ///
     /// # Panics
     /// Panics when the state is unreadable.
@@ -271,15 +276,36 @@ impl Leased {
         self.revision().await.1
     }
 
-    /// The execution's accepted revision and state, read back from Bifrost.
+    /// The revision the execution's queue row selects and its state, read
+    /// back from Bifrost.
     ///
     /// # Panics
-    /// Panics when the state is unreadable.
+    /// Panics when the row or the state is unreadable.
     async fn revision(&self) -> (i64, ExecutionState) {
-        let query = Self::query(&self.server, self.system).await;
-        state::accepted(self.lease.execution_id, &InputResolver::new(&query, None))
+        let mut conn = self
+            .server
+            .tenant_conn_for(self.server.data_tenant_id())
             .await
-            .expect("the state reads")
+            .expect("tenant connection opens");
+        let (admission_at, revision, digest): (_, i64, Vec<u8>) = sqlx::query_as(
+            "SELECT admission_at, accepted_revision, accepted_digest \
+             FROM wyrd.verification_queue WHERE execution_id = $1",
+        )
+        .bind(self.lease.execution_id.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the selection reads");
+        conn.commit().await.expect("the read commits");
+        let digest: [u8; 32] = digest.try_into().expect("a digest");
+        let history = Self::history(&self.server, self.system, self.lease, admission_at)
+            .await
+            .recover(Pointer {
+                revision,
+                digest: digest.into(),
+            })
+            .await
+            .expect("the state reads");
+        (revision, history.state)
     }
 
     /// The publication `name` of `producer`, if accepted.
@@ -342,7 +368,7 @@ impl Leased {
             .await
             .expect("tenant connection opens");
         sqlx::query(
-            "UPDATE wyrd.verifier_executions SET lease_expires_at = statement_timestamp() \
+            "UPDATE wyrd.verification_queue SET lease_expires_at = statement_timestamp() \
              WHERE execution_id = $1",
         )
         .bind(self.lease.execution_id.as_uuid())
@@ -515,7 +541,7 @@ async fn file_and_json_publications_are_immutable() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     let producer = Producer {
@@ -633,7 +659,7 @@ async fn server_produced_files_open_no_upload_session() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     let producer = Producer {
@@ -728,7 +754,7 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
     Publications::new(
         server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     )
     .path(
@@ -913,7 +939,7 @@ async fn exhausted_object_capacity_refuses_new_file_publications() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     let producer = Producer {
@@ -1041,7 +1067,7 @@ async fn directory_snapshot_is_complete_or_rejected() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     let producer = Producer {
@@ -1242,7 +1268,7 @@ async fn publication_replay_preserves_attempt_identity() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     let first = Producer {
@@ -1386,7 +1412,7 @@ async fn publication_replay_preserves_attempt_identity() {
     Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*current,
+        &current,
         limits,
     )
     .json(&call("c5", &second, "late"), json!(null))
@@ -1435,7 +1461,7 @@ async fn publication_limits_survive_reclaim() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     let producer = Producer {
@@ -1498,7 +1524,7 @@ async fn publication_limits_survive_reclaim() {
     let resumed = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*current,
+        &current,
         limits,
     );
     resumed
@@ -1584,7 +1610,7 @@ async fn publication_mounts_preserve_status_and_lineage() {
     let publications = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     let producer = |step: &str, attempt| Producer {
@@ -1865,7 +1891,7 @@ async fn cancelled_work_keeps_checkpoints_and_fences_stale_writes() {
     let queue = VerifierExecutionQueue::default();
     let limits = HostedLimits::default();
     let caller = leased.publisher([]);
-    let publications = Publications::new(state.verification_state(), &caller, &*leased.run, limits);
+    let publications = Publications::new(state.verification_state(), &caller, &leased.run, limits);
     let task = TaskId::new("review").expect("task");
     let producer = Producer {
         step_id: task.clone(),
@@ -1934,7 +1960,7 @@ async fn cancelled_work_keeps_checkpoints_and_fences_stale_writes() {
     );
     assert_eq!(stale, (Settlement::StaleLease, Vec::new(), 0));
     let status: (String, Option<String>) = sqlx::query_as(
-        "SELECT status, error->>'code' FROM wyrd.verifier_executions WHERE execution_id = $1",
+        "SELECT status, error->>'code' FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
     .fetch_one(&mut **tx.transaction())
@@ -1969,6 +1995,32 @@ async fn cancelled_work_keeps_checkpoints_and_fences_stale_writes() {
         .shutdown()
         .await
         .expect("test server shuts down");
+}
+
+/// An [`AgentExecutor`] whose actions declare the most they may record, as the
+/// hosted dispatch does; without one an execution's history refuses them.
+struct Bounded(Arc<AgentExecutor>);
+
+#[async_trait::async_trait]
+impl ActionExecutor for Bounded {
+    /// Room for several turns and publications of the small payloads here.
+    fn bound(&self, _call: &BlockCall<'_, Action>) -> Option<EffectBound> {
+        Some(EffectBound {
+            result_bytes: 64 * 1024,
+            tool_calls: 32,
+            records: 16,
+            record_bytes: 64 * 1024,
+            evidence_bytes: 64 * 1024,
+        })
+    }
+
+    /// Run the Agent's action.
+    ///
+    /// # Errors
+    /// Returns the Agent's own failure.
+    async fn execute(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
+        ActionExecutor::execute(&*self.0, call).await
+    }
 }
 
 /// A hosted Agent engine over `run`'s execution state: every model call is
@@ -2017,7 +2069,7 @@ fn agent_engine(
         .with_evidence(evidence as Arc<dyn EvidenceMedia>),
     );
     VerificationGraph::new(
-        Arc::clone(&agent) as Arc<dyn ActionExecutor>,
+        Arc::new(Bounded(Arc::clone(&agent))) as Arc<dyn ActionExecutor>,
         agent as Arc<dyn CheckExecutor>,
         Arc::new(InMemoryTraceSource::new()),
         std::num::NonZeroUsize::MIN,
@@ -2374,7 +2426,7 @@ async fn agent_publications_reach_a_recovered_consumer() {
         let replayed = Publications::new(
             leased.server.state().verification_state(),
             &blind,
-            &*current,
+            &current,
             limits,
         )
         .path(
@@ -2530,7 +2582,7 @@ async fn publication_receipt_survives_a_lost_reply() {
         let first = Publications::new(
             leased.server.state().verification_state(),
             &caller,
-            &*leased.run,
+            &leased.run,
             limits,
         )
         .path(&publish, &workspace, "/work/report.md", &work)
@@ -2584,7 +2636,7 @@ async fn publication_receipt_survives_a_lost_reply() {
     let retried = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*current,
+        &current,
         limits,
     )
     .path(&publish, &workspace, "/work/report.md", &work)
@@ -2874,7 +2926,7 @@ async fn publications_recover_exact_descriptors_from_run_state() {
     let first = Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     );
     first
@@ -2903,7 +2955,7 @@ async fn publications_recover_exact_descriptors_from_run_state() {
     Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*current,
+        &current,
         limits,
     )
     .path(
@@ -2984,7 +3036,7 @@ async fn terminal_selection_and_inspection_use_run_state() {
     Publications::new(
         leased.server.state().verification_state(),
         &caller,
-        &*leased.run,
+        &leased.run,
         limits,
     )
     .json(&call("p1", &producer, "report"), json!({"v": 1}))
@@ -3002,17 +3054,9 @@ async fn terminal_selection_and_inspection_use_run_state() {
         .await
         .expect("the selection is accepted");
     let written = leased.run.snapshot();
-    let query = Leased::query(&leased.server, leased.system).await;
-    let (newest, value) = InputResolver::new(&query, None)
-        .latest_state(leased.lease.execution_id)
-        .await
-        .expect("the newest revision reads")
-        .expect("a revision is readable");
+    let (newest, accepted) = leased.revision().await;
     assert!(newest > earlier, "{newest} follows {earlier}");
-    assert_eq!(
-        value,
-        serde_json::to_value(&written).expect("state encodes")
-    );
+    assert_eq!(accepted, written);
 
     let current = leased.reclaim().await;
     assert_eq!(current.snapshot(), written);
@@ -3076,24 +3120,6 @@ async fn terminal_selection_and_inspection_use_run_state() {
         [json!("report")],
         "{publications}"
     );
-    leased.forget_queue_and_cards().await;
-    let retained = read("").await;
-    let (Decision::Selected(selection), Some(identity)) = (&selected, &written.identity) else {
-        panic!("the state holds a selected outcome and an identity");
-    };
-    assert_eq!(
-        (
-            &retained["status"],
-            &retained["result_id"],
-            &retained["verifier_card_uid"],
-        ),
-        (
-            &json!("completed"),
-            &json!(selection.value.result_id),
-            &json!(identity.verifier.uid),
-        ),
-        "{retained}"
-    );
     leased
         .server
         .shutdown()
@@ -3149,241 +3175,22 @@ async fn respond(
     )
 }
 
-impl Leased {
-    /// Delete the execution's queue row, then its Verifier and subject Cards.
-    ///
-    /// # Panics
-    /// Panics as [`forget`] does.
-    async fn forget_queue_and_cards(&self) {
-        forget(&self.server, &[self.lease.execution_id]).await;
-    }
-}
-
-/// Delete `executions`' queue rows, then every Verifier and subject Card they
-/// name.
-///
-/// # Panics
-/// Panics when a delete fails or deletes less than every row and Card.
-async fn forget(server: &WyrdTestServer, executions: &[ExecutionId]) {
-    let mut conn = server
-        .tenant_conn_for(server.data_tenant_id())
-        .await
-        .expect("tenant connection opens");
-    let ids: Vec<uuid::Uuid> = executions.iter().map(ExecutionId::as_uuid).collect();
-    let rows: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
-        "DELETE FROM wyrd.verifier_executions WHERE execution_id = ANY($1) \
-         RETURNING verifier_card_uid, card_uid",
-    )
-    .bind(&ids)
-    .fetch_all(&mut **conn.transaction())
-    .await
-    .expect("the queue rows delete");
-    assert_eq!(rows.len(), executions.len(), "every queue row deletes");
-    let cards: BTreeSet<uuid::Uuid> = rows.into_iter().flat_map(|(v, c)| [v, c]).collect();
-    let deleted = sqlx::query("DELETE FROM wyrd.cards WHERE card_uid = ANY($1)")
-        .bind(cards.iter().copied().collect::<Vec<_>>())
-        .execute(&mut **conn.transaction())
-        .await
-        .expect("the Cards delete")
-        .rows_affected();
-    assert_eq!(deleted, cards.len() as u64, "every Card deletes");
-    conn.commit().await.expect("the deletes commit");
-}
-
-/// The table every execution state revision is written to.
-const EVENTS: &str = "bifrost.verification.execution_events";
-
-/// An engine failure recorded in the state is the execution's historical
-/// error: the public read answers it over a different queue error, and
-/// still answers it once the queue row and both Cards are gone. A later
-/// failure does not replace it.
-///
-/// # Panics
-/// Panics when a revision is refused or a read differs from the recorded
-/// failure.
-#[tokio::test(flavor = "multi_thread")]
-async fn failures_read_back_from_state_instead_of_the_queue_payload() {
-    let leased = Leased::start().await;
-    let execution = leased.lease.execution_id;
-    let engine = VerificationError {
-        code: "engine_failed".to_owned(),
-        message: "the engine failed".to_owned(),
-    };
-    leased
-        .run
-        .fail(VerificationExecutionStatus::Errored, &engine)
-        .expect("the failure is recorded");
-    leased
-        .run
-        .fail(
-            VerificationExecutionStatus::TimedOut,
-            &VerificationError {
-                code: "later".to_owned(),
-                message: "a later failure".to_owned(),
-            },
-        )
-        .expect("a repeated failure answers the first");
-    leased
-        .run
-        .persisted()
-        .await
-        .expect("the failure is accepted");
-    let mut conn = leased
-        .server
-        .tenant_conn_for(leased.server.data_tenant_id())
-        .await
-        .expect("tenant connection opens");
-    VerifierExecutionQueue::default()
-        .terminate(
-            &mut conn,
-            leased.lease,
-            TerminalStatus::Errored,
-            &VerificationError {
-                code: "queue_only".to_owned(),
-                message: "the queue's copy".to_owned(),
-            },
-        )
-        .await
-        .expect("terminate runs");
-    conn.commit().await.expect("the settlement commits");
-
-    let viewer = jwt(&leased.server, "failure-reader", &["viewer"]).await;
-    let read = async || {
-        let (status, body) = respond(&leased.server, &viewer, "GET", &execution.to_string()).await;
-        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        (body["status"].clone(), body["error"]["code"].clone())
-    };
-    let expected = (json!("errored"), json!("engine_failed"));
-    assert_eq!(
-        read().await,
-        expected,
-        "a queued read answers the state's error"
-    );
-    leased.forget_queue_and_cards().await;
-    assert_eq!(
-        read().await,
-        expected,
-        "a retained read answers the state's error"
-    );
-    leased
-        .server
-        .shutdown()
-        .await
-        .expect("test server shuts down");
-}
-
-/// A state in a format this worker does not run keeps its custody: a
-/// reclaim refuses it as incompatible instead of resuming or starting fresh,
-/// and the accepted revision is left unchanged. A read that fails is
-/// unavailable instead.
-///
-/// # Panics
-/// Panics when the forged revision is not accepted, the reclaim resumes or
-/// starts fresh, the accepted revision changes, or a failed read answers.
-#[tokio::test(flavor = "multi_thread")]
-async fn state_format_changes_preserve_existing_custody() {
-    let leased = Leased::start().await;
-    let state = leased.server.state();
-    let tenant = leased.server.data_tenant_id();
-    let mut newer = serde_json::to_value(ExecutionState::fresh()).expect("state encodes");
-    newer["format"] = json!(EXECUTION_STATE_FORMAT + 1);
-    newer["sequence"] = json!(7);
-    let verifier_version = String::new();
-    let mut conn = leased
-        .server
-        .tenant_conn_for(tenant)
-        .await
-        .expect("tenant connection opens");
-    let (card, verifier): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
-        "SELECT card_uid, verifier_card_uid FROM wyrd.verifier_executions \
-         WHERE execution_id = $1",
-    )
-    .bind(leased.lease.execution_id.as_uuid())
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("the execution's Cards read");
-    drop(conn);
-    let card_uid = CardUid::from_uuid(card).expect("uid");
-    let verifier_uid = CardUid::from_uuid(verifier).expect("uid");
-    let row = ResultPayloadBuilder::new(
-        ResultRun {
-            execution_id: leased.lease.execution_id,
-            run_id: None,
-            verifier_version: &verifier_version,
-            card_uid: &card_uid,
-            subject: None,
-            owner_card_uid: None,
-            group_id: None,
-            deployment_environment: None,
-            binding_id: None,
-            trigger: None,
-            window: None,
-        },
-        &verifier_uid,
-        chrono::Utc::now(),
-        chrono::Utc::now(),
-    )
-    .checkpoint(1, false, &newer)
-    .expect("the revision row builds");
-    let (sender, acked) = tokio::sync::oneshot::channel();
-    state.bifrost.scribe_outbox().stage(
-        tenant,
-        ScribeWrite::ExecutionState {
-            batch: revision_batch(leased.lease.execution_id, 1),
-            checkpoint: Arc::new(Checkpoint::from_prepared(
-                leased.lease.execution_id,
-                row.row,
-            )),
-            attribution: Attribution::new(leased.system, leased.system),
-            acked: std::sync::Mutex::new(Some(sender)),
-        },
-    );
-    acked.await.expect("the newer-format revision is accepted");
-
-    let refused = leased.try_reclaim().await;
-    assert!(
-        matches!(refused, Err(StateError::Incompatible(_))),
-        "a newer state format is refused: {:?}",
-        refused.as_ref().err()
-    );
-    let query = Leased::query(&leased.server, leased.system).await;
-    let kept = state::accepted(leased.lease.execution_id, &InputResolver::new(&query, None)).await;
-    assert!(
-        matches!(kept, Err(StateError::Incompatible(_))),
-        "the accepted revision is unchanged and still refused: {:?}",
-        kept.as_ref().err()
-    );
-    let expired = InputResolver::new(&query, Some(0));
-    let unread = state::accepted(leased.lease.execution_id, &expired).await;
-    assert!(
-        matches!(unread, Err(StateError::Unavailable(_))),
-        "a failed read is unavailable, never fresh: {unread:?}"
-    );
-    leased
-        .server
-        .shutdown()
-        .await
-        .expect("test server shuts down");
-}
-
-/// Only queued verification keeps Bifrost execution state; direct
-/// verification records its input, output and result alone.
+/// Only queued verification admits a queue row; direct verification records
+/// the same history without one.
 ///
 /// Two direct executions of one assertion Verifier get distinct identities
-/// and admit no queue record. Once their records drain, neither has an
-/// execution state revision, and the status read, which resolves through
-/// the execution's `direct` input record and its result, returns the
-/// outcome the call returned. A queued
+/// and admit no queue row. Once their records drain, each has its input,
+/// progress and output, and the status read, which resolves through the
+/// published execution, returns the outcome the call returned. A queued
 /// submission of the same request run by the runtime completes with the
 /// result its accepted state selected.
 ///
 /// # Panics
 /// Panics when provisioning or a request fails, a direct execution shares an
-/// identity, admits a queue record, keeps execution state or reads back
-/// another outcome, or the queued result
-/// differs from its selected one.
+/// identity, admits a queue row, misses a record or reads back another
+/// outcome, or the queued result differs from its selected one.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_queued_verification_keeps_run_state() {
+async fn only_queued_verification_admits_a_queue_row() {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -3458,15 +3265,22 @@ async fn only_queued_verification_keeps_run_state() {
         .await
         .expect("the direct records drain");
     for result in &results {
-        assert!(
-            fixture
-                .execution_state(server.state(), result.execution_id)
-                .await
-                .expect("the state reads")
-                .is_none(),
-            "a direct execution keeps no execution state"
-        );
         let id = result.execution_id.to_string();
+        let kinds = server
+            .retained_records(
+                tenant,
+                format!(
+                    "SELECT DISTINCT kind FROM bifrost.verification.execution_history \
+                     WHERE execution_id = '{id}' ORDER BY kind"
+                ),
+            )
+            .await
+            .expect("the direct history reads");
+        assert_eq!(
+            kinds,
+            ["input", "output", "progress"].map(|kind| [Some(kind.to_owned())]),
+            "a direct execution records what a queued one does"
+        );
         let response = server
             .oneshot_authenticated(
                 &jwt,
@@ -3541,6 +3355,9 @@ async fn only_queued_verification_keeps_run_state() {
     server.shutdown().await.expect("test server shuts down");
 }
 
+/// The table every execution state revision is written to.
+const HISTORY: &str = "bifrost.verification.execution_history";
+
 /// A Scribe that admits every frame through the server's own, holding each
 /// execution state revision until `release` has a permit.
 struct HeldRevisions {
@@ -3563,7 +3380,7 @@ impl Scribe for HeldRevisions {
     /// # Panics
     /// Panics when the release semaphore closes while a revision waits.
     async fn ingest_frame(&self, frame: ScribeIngressFrame) -> Result<FrameAdmission, ScribeError> {
-        if frame.table.fqn() == EVENTS {
+        if frame.table.fqn() == HISTORY {
             self.arrived.notify_one();
             self.release
                 .acquire()
@@ -3589,20 +3406,20 @@ impl Scribe for HeldRevisions {
 
 /// A reclaim recovers exactly the revisions Scribe accepted while the old
 /// writer kept recording progress in memory, and the old writer's late
-/// revision is refused.
+/// revision is never selected.
 ///
 /// The factual check's revision is held at Scribe while the sensitive check
 /// records its start from memory. Once the factual revision alone is
 /// accepted, the old writer's next revision, holding both checks, is held,
 /// and the reclaim resumes from the factual check without the sensitive
 /// one. The new writer records the combination and the sensitive check and
-/// persists them; the old writer's late revision then conflicts with the
-/// new writer's, so the old writer stops and the accepted state holds the
+/// persists them; the old writer's late revision is then stored but not
+/// selected, so the old writer stops and the accepted state holds the
 /// new writer's three checks.
 ///
 /// # Panics
 /// Panics when a step waits for Scribe, the recovered state holds an
-/// unaccepted change, or the replaced writer's revision is accepted.
+/// unaccepted change, or the replaced writer's revision is selected.
 #[tokio::test(flavor = "multi_thread")]
 async fn batched_checkpoints_recover_exactly_the_accepted_batch() {
     let leased = Leased::start().await;

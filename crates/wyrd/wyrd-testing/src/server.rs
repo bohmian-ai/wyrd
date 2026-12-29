@@ -294,6 +294,8 @@ struct WyrdTestServerInner {
     forge_process_role: ServerTarget,
     /// Stable identity assigned to this server process.
     node_id: NodeId,
+    /// Whether this server runs the verification runtime once bound.
+    verification_runtime: bool,
     /// Every notification-backed schema stall armed, newest last.
     ///
     /// Retained so a journey holding several stalled queries can still resolve
@@ -585,8 +587,6 @@ pub struct WyrdTestServerBuilder {
     forge_config: Option<ForgeConfig>,
     /// Force readiness failure after listeners are bound for rollback tests.
     readiness_failure: bool,
-    /// Start on a database whose queue selects each execution's progress.
-    selected_progress: bool,
     /// Compose the server with no token verifier configured.
     omit_token_verifier: bool,
     /// Optional non-default edge limits applied to the composed `AppState`.
@@ -761,7 +761,6 @@ impl Default for WyrdTestServerBuilder {
             forge_catalog: None,
             forge_config: None,
             readiness_failure: false,
-            selected_progress: false,
             omit_token_verifier: false,
             limits: None,
             gateway_endpoints: None,
@@ -1441,11 +1440,14 @@ impl WyrdTestServer {
     /// the writes staged before the call are in Scribe's memtable and
     /// queryable, and nothing has been sealed or published, so a journey can
     /// query rows that are still live. Every queued execution whose input
-    /// Scribe acknowledged is then admitted into the queue.
+    /// Scribe acknowledged is then admitted into the queue, and every one that
+    /// already ended is published when this server runs the verification
+    /// runtime, which is what publishes them.
     ///
     /// # Errors
-    /// Returns an error when staged writes do not reach Scribe, or
-    /// acknowledged executions are not admitted, within the bound.
+    /// Returns an error when staged writes do not reach Scribe, acknowledged
+    /// executions are not admitted, or ended ones are not published, within
+    /// the bound, or the queue cannot be read.
     pub async fn settle_bifrost_outbox(&self) -> Result<(), WyrdTestServerError> {
         let deadline = std::time::Instant::now() + FLUSH_BIFROST_BOUND;
         let unwritten = self
@@ -1472,13 +1474,59 @@ impl WyrdTestServer {
                 "{unadmitted} acknowledged executions were not admitted within {FLUSH_BIFROST_BOUND:?}"
             )));
         }
+        if self.inner.verification_runtime && self.serve_handle.is_some() {
+            self.await_executions_published().await?;
+        }
+        Ok(())
+    }
+
+    /// Wait until every execution that has ended by now is published. A
+    /// journey driving its own verification runtime calls this before stopping
+    /// it, since a stopped runtime leaves the rest to the next one.
+    ///
+    /// # Errors
+    /// Returns an error when one is still unpublished within the flush bound,
+    /// or the queue cannot be read.
+    pub async fn await_executions_published(&self) -> Result<(), WyrdTestServerError> {
+        let deadline = std::time::Instant::now() + FLUSH_BIFROST_BOUND;
+        let failed = |error: &dyn std::fmt::Display| WyrdTestServerError::Flush(error.to_string());
+        let pool = self
+            .inner
+            .fixture
+            .superuser_pool()
+            .map_err(|error| failed(&error))?;
+        let mut ended: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT execution_id FROM wyrd.verification_queue \
+             WHERE publication_pending \
+             AND status IN ('completed', 'cancelled', 'timed_out', 'errored')",
+        )
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| failed(&error))?;
+        while !ended.is_empty() {
+            if std::time::Instant::now() >= deadline {
+                return Err(WyrdTestServerError::Flush(format!(
+                    "{} ended executions were not published within {FLUSH_BIFROST_BOUND:?}",
+                    ended.len()
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            ended = sqlx::query_scalar(
+                "SELECT execution_id FROM wyrd.verification_queue \
+                 WHERE publication_pending AND execution_id = ANY($1)",
+            )
+            .bind(&ended)
+            .fetch_all(&pool)
+            .await
+            .map_err(|error| failed(&error))?;
+        }
         Ok(())
     }
 
     /// Flush the server-owned Scribe through its staged and claim lifecycle.
     ///
     /// The server's Scribe outbox settles first, so audit decisions, gateway
-    /// captures, and Verifier results staged before the call reach Scribe
+    /// captures, and the executions that ended before the call reach Scribe
     /// before it flushes. This is intentionally test-tier only: production
     /// callers use the generation and shutdown coordinators rather than
     /// reaching into Scribe. The flush itself is the production path, so what
@@ -2466,7 +2514,7 @@ impl WyrdTestServer {
     /// context, every selected column decoded as text or Variant JSON.
     ///
     /// A journey reads retained tables that have no dedicated reader here,
-    /// such as `bifrost.verification.execution_inputs`, through this one query
+    /// such as `bifrost.verification.execution_history`, through this one query
     /// path; the audit and span readers frame their SQL around it.
     ///
     /// # Errors
@@ -5111,20 +5159,23 @@ impl WyrdTestServer {
             .destination_id)
     }
 
-    /// Remove settled `execution`'s scheduling row, so a journey reads the
-    /// execution from its retained records alone.
+    /// Remove settled `execution`'s scheduling row once it is published, so a
+    /// journey reads the execution from its retained records alone.
     ///
     /// Delegates to [`VerificationFixture::remove_settled_execution_row`];
     /// no production owner removes these rows yet, so this stands in for
     /// cleanup of terminal coordination state.
     ///
     /// # Errors
-    /// Returns [`WyrdTestServerError::Sql`] when the fixture tenant cannot be
+    /// Returns [`WyrdTestServerError::Flush`] as
+    /// [`Self::await_executions_published`] does, and
+    /// [`WyrdTestServerError::Sql`] when the fixture tenant cannot be
     /// opened, the execution has no settled row, or the delete fails.
     pub async fn remove_settled_execution_row(
         &self,
         execution: wyrd_spec::ids::ExecutionId,
     ) -> Result<(), WyrdTestServerError> {
+        self.await_executions_published().await?;
         self.verification_fixture()
             .await
             .map_err(|error| WyrdTestServerError::Sql(error.to_string()))?
@@ -5724,19 +5775,6 @@ impl WyrdTestServerBuilder {
         self
     }
 
-    /// Start on a fresh database holding the prospective
-    /// `verification_progress` migration, so submissions and queued claims
-    /// select their Bifrost history through `wyrd.verification_queue`. The
-    /// public verification SQL sources are answered from that history.
-    ///
-    /// Its Bifrost tables are not built in; a test creates them with
-    /// [`WyrdTestServer::ensure_builtin_table_for_test`].
-    #[must_use]
-    pub const fn with_selected_progress_for_test(mut self) -> Self {
-        self.selected_progress = true;
-        self
-    }
-
     /// Panic the bound serve task once its production drain has returned.
     ///
     /// The panic is deferred until after `BoundServer::run` completes so bound
@@ -6191,11 +6229,7 @@ impl WyrdTestServerBuilder {
                 .ok()
                 .map(|(guard, _capture)| guard);
         }
-        let fixture = if self.selected_progress {
-            PgFixture::start_selecting_progress().await
-        } else {
-            PgFixture::start().await
-        };
+        let fixture = PgFixture::start().await;
         let fixture =
             Arc::new(fixture.map_err(|error| WyrdTestServerError::Start(error.to_string()))?);
         let tenant_id = fixture.data_tenant_id();
@@ -6606,11 +6640,6 @@ impl WyrdTestServerBuilder {
             .ok_or_else(|| start("startup composed no issuing key".to_owned()))?;
         let (forge_publisher, _forge_inbox) = staging_file_channel(16)
             .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
-        if self.selected_progress
-            && let Some(query) = state.bifrost_query()
-        {
-            query.oracle().publish_verification_sources_for_test();
-        }
         let mut router = build_router(state.clone());
         let request_gate = self.request_gate.clone();
         if let Some(gate) = self.request_gate {
@@ -6642,6 +6671,7 @@ impl WyrdTestServerBuilder {
                 object_reads,
                 forge_process_role: self.forge_process_role,
                 node_id,
+                verification_runtime: self.verification_runtime,
                 query_stream_stall: std::sync::Mutex::new(Vec::new()),
                 _coordination_runtime: coordination_runtime,
                 _compaction_runtime: compaction_runtime,

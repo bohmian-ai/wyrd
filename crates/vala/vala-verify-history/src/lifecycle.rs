@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::{ExecutionId, VerificationResultId};
@@ -28,6 +29,9 @@ pub struct End {
     pub input: Sha256Hex,
     /// The outcome it selects; `None` when it does not end in one.
     pub selected: Option<Won>,
+    /// Whether it ends in a wait for deferred inputs or approvals, with
+    /// nothing recorded since.
+    pub parked: bool,
 }
 
 impl End {
@@ -38,6 +42,7 @@ impl End {
         Self {
             input,
             selected: None,
+            parked: false,
         }
     }
 }
@@ -55,12 +60,15 @@ pub struct Won {
     pub ended_at: DateTime<Utc>,
 }
 
-/// A revision's last fact, decoded no further than an outcome's summary, so
-/// reading it allocates nothing for the detail beside it.
+/// A revision's last fact, decoded no further than whether it is a wait and an
+/// outcome's summary, so reading it allocates nothing for the detail beside
+/// it.
 #[derive(Deserialize)]
 pub(crate) struct LastFact {
     /// The selection, when the fact is one.
     selected: Option<SelectionSummary>,
+    /// What the execution waits for, when the fact is a wait.
+    waiting: Option<IgnoredAny>,
 }
 
 /// The parts of a terminal selection a lifecycle records.
@@ -84,6 +92,11 @@ struct OutcomeSummary {
 }
 
 impl LastFact {
+    /// Whether the fact parks the execution.
+    pub(crate) const fn parks(&self) -> bool {
+        self.waiting.is_some()
+    }
+
     /// The outcome the fact selects, if it selects one.
     pub(crate) fn won(self) -> Option<Won> {
         self.selected.map(|selected| Won {
@@ -208,7 +221,8 @@ pub struct Lifecycle {
     pub execution: ExecutionId,
     /// Its committed version.
     pub version: i64,
-    /// The status that version records.
+    /// The status that version records; `waiting` for queued work whose
+    /// history ends in a wait.
     pub status: VerificationExecutionStatus,
     /// The digest of its admitted input, once that was activated.
     pub input: Option<Sha256Hex>,
@@ -245,8 +259,10 @@ impl Lifecycle {
     /// The version `committed` records, joined with the verified `end` of the
     /// history it selects, if it selects one.
     ///
-    /// Only a completed execution takes anything but its input from `end`: an
-    /// outcome selected before a cancellation won stays private.
+    /// Only a completed execution takes an outcome from `end`: one selected
+    /// before a cancellation won stays private. A queue row cannot tell parked
+    /// work from work due again, so one still queued reads as `waiting` while
+    /// its history ends in a wait.
     ///
     /// # Errors
     /// Returns [`LifecycleError::ResultMismatch`] when a completed row's
@@ -266,10 +282,16 @@ impl Lifecycle {
                 committed.error.ok_or(LifecycleError::Undisposed)?,
             )),
         };
+        let status = match committed.status {
+            Status::Pending | Status::Retrying if end.is_some_and(|end| end.parked) => {
+                Status::Waiting
+            }
+            status => status,
+        };
         Ok(Self {
             execution: committed.execution,
             version: committed.version,
-            status: committed.status,
+            status,
             input: end.map(|end| end.input),
             terminal: disposition.map(|disposition| Terminal {
                 selected: committed.selected,
@@ -342,6 +364,7 @@ mod tests {
                 started_at: DateTime::UNIX_EPOCH,
                 ended_at: DateTime::UNIX_EPOCH,
             }),
+            parked: false,
         }
     }
 
@@ -396,6 +419,35 @@ mod tests {
         retrying.error = Some(error);
         let retrying = Lifecycle::committed(retrying, Some(&end)).expect("it has not ended");
         assert_eq!((retrying.terminal, retrying.input), (None, Some(end.input)));
+    }
+
+    /// Queued work whose history ends in a wait is published as waiting,
+    /// whether it was retried before or not; a claim that runs it and a
+    /// cancellation keep their own status.
+    ///
+    /// # Panics
+    /// Panics when another status is published.
+    #[test]
+    fn only_queued_work_that_parked_is_waiting() {
+        use VerificationExecutionStatus as Status;
+        let parked = End {
+            parked: true,
+            ..End::admitted(Sha256Hex::from([1; 32]))
+        };
+        for (status, published) in [
+            (Status::Pending, Status::Waiting),
+            (Status::Retrying, Status::Waiting),
+            (Status::Running, Status::Running),
+            (Status::Cancelled, Status::Cancelled),
+        ] {
+            let mut committed = row(ExecutionId::new_v7(), 3, status);
+            committed.error = Some(VerificationError {
+                code: "earlier".to_owned(),
+                message: "earlier".to_owned(),
+            });
+            let lifecycle = Lifecycle::committed(committed, Some(&parked)).expect("valid");
+            assert_eq!(lifecycle.status, published, "{status:?}");
+        }
     }
 
     /// Whatever the order, repeats and gaps, the greatest version is current;

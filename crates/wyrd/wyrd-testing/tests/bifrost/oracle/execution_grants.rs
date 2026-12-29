@@ -211,7 +211,7 @@ impl Published {
     ///
     /// Returns the first boot, provisioning, or declaration failure.
     async fn start(admin_name: &str) -> Result<(Self, Reader), JourneyError> {
-        let cluster = PeerCluster::start_selecting_progress(&[
+        let cluster = PeerCluster::start_with_executions(&[
             ServerTarget::BifrostQuery,
             ServerTarget::BifrostQuery,
             ServerTarget::Direct,
@@ -453,7 +453,7 @@ impl Published {
 /// outputs of that parent, and loses each half of the grant when it is
 /// unbound.
 ///
-/// Four pods share one store that selects progress: two that only query, a
+/// Four pods share one store: two that only query, a
 /// `direct` one that judges replies about two parents as their callers wait,
 /// and a `worker` that claims queued ones. Twice, with its rows in memory and
 /// then with all of them persisted, a queued execution completes with a

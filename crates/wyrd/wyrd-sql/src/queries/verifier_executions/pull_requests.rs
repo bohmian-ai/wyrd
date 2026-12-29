@@ -36,7 +36,7 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::execution::PullRequestActivation;
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
-use super::progress::{ACTIVATE_PULL_REQUESTS_SQL, reserving_sql};
+use super::progress::ACTIVATE_PULL_REQUESTS_SQL;
 use super::{
     AcknowledgedInput, Admitted, CancelledExecution, CancelledRow, EnqueueRefusal,
     ExecutionAuthority, VerifierExecutionQueue, resolve_binding, stored, subject_columns,
@@ -65,7 +65,7 @@ macro_rules! this_pull_request {
 /// The latest observation of the PR: its newest generation or deactivation.
 const LATEST_SQL: &str = concat!(
     "SELECT max(GREATEST(pr_observed_at, COALESCE(pr_deactivated_at, '-infinity')))
-       FROM wyrd.verifier_executions WHERE ",
+       FROM wyrd.verification_queue WHERE ",
     this_pull_request!()
 );
 
@@ -80,7 +80,7 @@ macro_rules! generation_columns {
                     pull_request->'repository' AS repository_ref, pr_observed_at,
                     pr_deactivated_at, ",
             subject_columns!("e"),
-            " FROM wyrd.verifier_executions e WHERE "
+            " FROM wyrd.verification_queue e WHERE "
         )
     };
 }
@@ -89,7 +89,7 @@ macro_rules! generation_columns {
 const CURRENT_SQL: &str = concat!(
     generation_columns!(),
     this_pull_request!(),
-    " AND pr_observed_at = (SELECT max(pr_observed_at) FROM wyrd.verifier_executions WHERE ",
+    " AND pr_observed_at = (SELECT max(pr_observed_at) FROM wyrd.verification_queue WHERE ",
     this_pull_request!(),
     ") ORDER BY binding_id"
 );
@@ -103,18 +103,17 @@ const REQUESTED_SQL: &str = concat!(
 );
 
 /// Every tenant holding an execution of a PR generation not deactivated.
-const PULL_REQUEST_TENANTS_SQL: &str =
-    "SELECT DISTINCT data_tenant_id FROM wyrd.verifier_executions
+const PULL_REQUEST_TENANTS_SQL: &str = "SELECT DISTINCT data_tenant_id FROM wyrd.verification_queue
       WHERE origin = 'pull_request' AND pr_deactivated_at IS NULL
         AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
                                     WHERE state <> 'restored')";
 
 /// Every execution of each PR's newest generation that is not deactivated,
 /// oldest observation first.
-const CURRENT_EXECUTIONS_SQL: &str = "SELECT e.execution_id FROM wyrd.verifier_executions e
+const CURRENT_EXECUTIONS_SQL: &str = "SELECT e.execution_id FROM wyrd.verification_queue e
       WHERE e.origin = 'pull_request' AND e.pr_deactivated_at IS NULL
         AND e.pr_observed_at = (
-            SELECT max(c.pr_observed_at) FROM wyrd.verifier_executions c
+            SELECT max(c.pr_observed_at) FROM wyrd.verification_queue c
              WHERE c.origin = 'pull_request'
                AND c.pull_request->>'host' = e.pull_request->>'host'
                AND c.pull_request->>'repository_id' = e.pull_request->>'repository_id'
@@ -126,7 +125,7 @@ const CURRENT_EXECUTIONS_SQL: &str = "SELECT e.execution_id FROM wyrd.verifier_e
 /// deactivated as deactivated at `$5`, or at statement time when `$5` is
 /// null.
 const DEACTIVATE_SQL: &str = concat!(
-    "UPDATE wyrd.verifier_executions
+    "UPDATE wyrd.verification_queue
         SET status = CASE WHEN status IN ('pending', 'retrying', 'running')
                           THEN 'cancelled' ELSE status END,
             error = CASE WHEN status IN ('pending', 'retrying', 'running') THEN $4 ELSE error END,
@@ -148,7 +147,7 @@ const DEACTIVATE_SQL: &str = concat!(
 /// Cancel the PR's unfinished executions superseded by a new generation with
 /// error `$4`, fencing their workers as [`super::CANCEL_SQL`] does.
 const SUPERSEDE_SQL: &str = concat!(
-    "UPDATE wyrd.verifier_executions
+    "UPDATE wyrd.verification_queue
         SET status = 'cancelled', error = $4, lease_expires_at = NULL, next_attempt_at = NULL,
             settled_at = statement_timestamp(), updated_at = statement_timestamp()
       WHERE ",
@@ -161,7 +160,7 @@ const SUPERSEDE_SQL: &str = concat!(
 /// of `$2`, or of every repository when `$2` is null, with error `$3`, and
 /// deactivate their generations at statement time.
 const CANCEL_REPOSITORIES_SQL: &str = "
-    UPDATE wyrd.verifier_executions
+    UPDATE wyrd.verification_queue
        SET status = CASE WHEN status IN ('pending', 'retrying', 'running')
                          THEN 'cancelled' ELSE status END,
            error = CASE WHEN status IN ('pending', 'retrying', 'running') THEN $3 ELSE error END,
@@ -200,7 +199,7 @@ const SUBSCRIBERS_SQL: &str = "
      WHERE owner_card_uid = $1 AND activation = 'pull_request'
     UNION
     SELECT verifier_card_uid, card_uid
-      FROM wyrd.verifier_executions
+      FROM wyrd.verification_queue
      WHERE origin = 'pull_request' AND pull_request->>'host' = $2
        AND pull_request->>'repository_id' = $3 AND pull_request->'head'->>'sha' = $4
        AND status IN ('pending', 'retrying', 'running')
@@ -213,7 +212,7 @@ const SUBSCRIBERS_SQL: &str = "
 /// or already due execution is left as it is.
 // ponytail: also wakes a consumer in retry backoff; a parked flag if early retries ever matter.
 const WAKE_SQL: &str = "
-    UPDATE wyrd.verifier_executions
+    UPDATE wyrd.verification_queue
        SET next_attempt_at = statement_timestamp(), updated_at = statement_timestamp()
      WHERE origin = 'pull_request' AND pull_request->>'host' = $1
        AND pull_request->>'repository_id' = $2 AND pull_request->'head'->>'sha' = $3
@@ -243,13 +242,15 @@ macro_rules! card_ref {
 /// Reserve one runnable execution of binding `$6` for PR pins `$14` observed
 /// at `$15`: `pending` and due at `infinity` until its handoff activates it.
 /// Its pins also freeze the exact Verifier `$2` and Repository `$5` Card
-/// references. A binding deleted since its target was read joins no row.
+/// references. `$15`, which every replay of the generation shares, is also the
+/// admission instant; the row selects no input until its handoff. A binding
+/// deleted since its target was read joins no row.
 const RESERVE_SQL: &str = concat!(
-    "INSERT INTO wyrd.verifier_executions (
+    "INSERT INTO wyrd.verification_queue (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
         sub_principal_id, act_principal_id, authority, max_attempts,
-        next_attempt_at, created_at, updated_at, pull_request, pr_observed_at
+        next_attempt_at, created_at, updated_at, pull_request, pr_observed_at, admission_at
     )
     SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'pull_request', $5, $6, $7, $8, $9,
            $10, $11, $12, $13, 'infinity', statement_timestamp(), statement_timestamp(),
@@ -257,7 +258,7 @@ const RESERVE_SQL: &str = concat!(
     card_ref!("v"),
     ", 'repository', ",
     card_ref!("r"),
-    "), $15
+    "), $15, $15
       FROM wyrd.cards v, wyrd.cards r
      WHERE v.card_uid = $2 AND r.card_uid = $5
        AND EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)"
@@ -269,11 +270,11 @@ const RESERVE_SQL: &str = concat!(
 /// Card references. A missing binding, Verifier or Repository Card inserts
 /// nothing.
 const REFUSE_SQL: &str = concat!(
-    "INSERT INTO wyrd.verifier_executions (
+    "INSERT INTO wyrd.verification_queue (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
         sub_principal_id, act_principal_id, status, error, max_attempts,
-        created_at, updated_at, settled_at, pull_request, pr_observed_at
+        created_at, updated_at, settled_at, pull_request, pr_observed_at, admission_at
     )
     SELECT $1, wyrd.current_tenant(), b.verifier_card_uid, v.version, b.card_uid,
            'pull_request', b.owner_card_uid, b.binding_id, b.trigger_uid, b.trigger_digest,
@@ -283,23 +284,12 @@ const REFUSE_SQL: &str = concat!(
     card_ref!("v"),
     ", 'repository', ",
     card_ref!("r"),
-    "), $8
+    "), $8, $8
       FROM wyrd.verification_bindings b
       JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
       JOIN wyrd.cards r ON r.card_uid = b.owner_card_uid
      WHERE b.binding_id = $2"
 );
-
-/// Make reserved executions `$1` due at statement time; an execution already
-/// activated, cancelled or settled is left as it is.
-const ACTIVATE_SQL: &str = "
-    UPDATE wyrd.verifier_executions
-       SET next_attempt_at = statement_timestamp(), created_at = statement_timestamp(),
-           updated_at = statement_timestamp()
-     WHERE execution_id = ANY($1) AND origin = 'pull_request'
-       AND status = 'pending' AND next_attempt_at = 'infinity'
-    RETURNING execution_id
-";
 
 /// Settle each reserved execution `$1` `errored` with the error at the same
 /// position of `$2`; one already activated, cancelled or settled is left as
@@ -311,14 +301,14 @@ pub(super) const REFUSE_RESERVED_SQL: &str = "
                  ORDER BY u.execution_id) r
          CROSS JOIN LATERAL (
                SELECT q.origin, q.status, q.next_attempt_at
-                 FROM wyrd.verifier_executions q
+                 FROM wyrd.verification_queue q
                 WHERE q.execution_id = r.execution_id
                 LIMIT 1
                   FOR UPDATE) q
          WHERE q.origin = 'pull_request' AND q.status = 'pending'
            AND q.next_attempt_at = 'infinity'
     )
-    UPDATE wyrd.verifier_executions e
+    UPDATE wyrd.verification_queue e
        SET status = 'errored', error = reserved.error, next_attempt_at = NULL,
            settled_at = statement_timestamp(), updated_at = statement_timestamp()
       FROM reserved
@@ -333,14 +323,14 @@ pub(super) const REFUSE_RESERVED_SQL: &str = "
 const BASELINE_SQL: &str = "
     WITH current AS (
         SELECT e.pull_request, e.pr_observed_at, e.verifier_card_uid, v.kind, v.name
-          FROM wyrd.verifier_executions e
+          FROM wyrd.verification_queue e
           JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
          WHERE e.execution_id = $1 AND e.origin = 'pull_request'
     )
     SELECT e.execution_id, e.pull_request->'head'->>'sha' AS head,
            e.verifier_card_uid = c.verifier_card_uid AS same_policy
       FROM current c
-      JOIN wyrd.verifier_executions e
+      JOIN wyrd.verification_queue e
         ON e.origin = 'pull_request' AND e.status = 'completed' AND e.pr_source_extracted
        AND e.pull_request->>'host' = c.pull_request->>'host'
        AND e.pull_request->>'repository_id' = c.pull_request->>'repository_id'
@@ -768,13 +758,13 @@ impl VerifierExecutionQueue {
                 ))
                 .execute(&mut **conn.transaction())
                 .await?;
-            let latest_at: Option<DateTime<Utc>> = sqlx::query_scalar(conn.queue_sql(LATEST_SQL))
+            let latest_at: Option<DateTime<Utc>> = sqlx::query_scalar(LATEST_SQL)
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(number)
                 .fetch_one(&mut **conn.transaction())
                 .await?;
-            let rows: Vec<GenerationRow> = sqlx::query_as(conn.queue_sql(CURRENT_SQL))
+            let rows: Vec<GenerationRow> = sqlx::query_as(CURRENT_SQL)
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(number)
@@ -810,7 +800,7 @@ impl VerifierExecutionQueue {
         request_key: &str,
     ) -> Result<Option<PullRequestGeneration>, SqlxError> {
         timed("pull_request_requested", async {
-            let rows: Vec<GenerationRow> = sqlx::query_as(conn.queue_sql(REQUESTED_SQL))
+            let rows: Vec<GenerationRow> = sqlx::query_as(REQUESTED_SQL)
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(key.number()?)
@@ -862,7 +852,7 @@ impl VerifierExecutionQueue {
         (host, repository_id, commit): (&str, &RepositoryId, &str),
     ) -> Result<Vec<(CardUid, CardUid)>, SqlxError> {
         timed("evidence_subscribers", async {
-            let rows = sqlx::query(conn.queue_sql(SUBSCRIBERS_SQL))
+            let rows = sqlx::query(SUBSCRIBERS_SQL)
                 .bind(selected.map(CardUid::as_uuid))
                 .bind(host)
                 .bind(repository_id.as_str())
@@ -900,7 +890,7 @@ impl VerifierExecutionQueue {
     ) -> Result<Vec<ExecutionId>, SqlxError> {
         timed("evidence_wake", async {
             let verifiers: Vec<Uuid> = verifiers.iter().map(CardUid::as_uuid).collect();
-            let rows = sqlx::query(conn.queue_sql(WAKE_SQL))
+            let rows = sqlx::query(WAKE_SQL)
                 .bind(host)
                 .bind(repository_id.as_str())
                 .bind(commit)
@@ -917,7 +907,7 @@ impl VerifierExecutionQueue {
     /// Cancel the locked PR's unfinished executions because of `end`, and
     /// deactivate its generations as of `observed_at`, so none of them is
     /// replayed as current again. Returns the executions this call
-    /// cancelled, with the identities their status rows carry. History keeps
+    /// cancelled. History keeps
     /// its pins and status.
     ///
     /// # Errors
@@ -934,7 +924,7 @@ impl VerifierExecutionQueue {
         end: PullRequestEnd,
     ) -> Result<Vec<CancelledExecution>, SqlxError> {
         timed("pull_request_deactivate", async {
-            let rows: Vec<EndedRow> = sqlx::query_as(conn.queue_sql(DEACTIVATE_SQL))
+            let rows: Vec<EndedRow> = sqlx::query_as(DEACTIVATE_SQL)
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(key.number()?)
@@ -951,8 +941,7 @@ impl VerifierExecutionQueue {
     /// `repositories`, or of every repository when `None`, because the
     /// tenant's connection no longer reaches it, and deactivate their
     /// generations. Runs in the access change's own transaction. Returns the
-    /// executions this call cancelled, with the identities their status rows
-    /// carry.
+    /// executions this call cancelled.
     ///
     /// # Errors
     /// Returns the database error when the update fails.
@@ -967,7 +956,7 @@ impl VerifierExecutionQueue {
         repositories: Option<&[String]>,
     ) -> Result<Vec<CancelledExecution>, SqlxError> {
         timed("pull_request_access_lost", async {
-            let rows: Vec<EndedRow> = sqlx::query_as(conn.queue_sql(CANCEL_REPOSITORIES_SQL))
+            let rows: Vec<EndedRow> = sqlx::query_as(CANCEL_REPOSITORIES_SQL)
                 .bind(host)
                 .bind(repositories)
                 .bind(Json(access_lost()))
@@ -1010,7 +999,7 @@ impl VerifierExecutionQueue {
                 repository_id: &activation.repository_id,
                 number: activation.number,
             };
-            let superseded_rows: Vec<CancelledRow> = sqlx::query_as(conn.queue_sql(SUPERSEDE_SQL))
+            let superseded_rows: Vec<CancelledRow> = sqlx::query_as(SUPERSEDE_SQL)
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(key.number()?)
@@ -1025,7 +1014,7 @@ impl VerifierExecutionQueue {
                 let refusal = match &target.authority {
                     Ok(authority) => match resolve_binding(conn, target.binding_id).await? {
                         Ok(resolved) => {
-                            let inserted = sqlx::query(reserving_sql(conn, RESERVE_SQL, ", $15"))
+                            let inserted = sqlx::query(RESERVE_SQL)
                                 .bind(execution_id.as_uuid())
                                 .bind(resolved.verifier_card_uid)
                                 .bind(resolved.verifier_version.as_deref().unwrap_or_default())
@@ -1055,7 +1044,7 @@ impl VerifierExecutionQueue {
                     Err((attribution, error)) => (*attribution, error.clone()),
                 };
                 let (attribution, error) = refusal;
-                let inserted = sqlx::query(reserving_sql(conn, REFUSE_SQL, ", $8"))
+                let inserted = sqlx::query(REFUSE_SQL)
                     .bind(execution_id.as_uuid())
                     .bind(target.binding_id.as_uuid())
                     .bind(attribution.sub_principal_id.as_uuid())
@@ -1106,11 +1095,10 @@ impl VerifierExecutionQueue {
         execution: ExecutionId,
     ) -> Result<PullRequestBaseline, SqlxError> {
         timed("pull_request_baseline", async {
-            let row: Option<(Uuid, Option<String>, bool)> =
-                sqlx::query_as(conn.queue_sql(BASELINE_SQL))
-                    .bind(execution.as_uuid())
-                    .fetch_optional(&mut **conn.transaction())
-                    .await?;
+            let row: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(BASELINE_SQL)
+                .bind(execution.as_uuid())
+                .fetch_optional(&mut **conn.transaction())
+                .await?;
             Ok(match row {
                 None => PullRequestBaseline::FirstReview,
                 Some((_, _, false)) => PullRequestBaseline::PolicyChanged,
@@ -1126,39 +1114,16 @@ impl VerifierExecutionQueue {
     }
 
     /// Admit reserved PR executions whose input records Scribe
-    /// acknowledged: each still reserved becomes due at statement time.
+    /// acknowledged: each still reserved selects
+    /// its input as revision zero and becomes due at statement time.
     /// Returns the executions this call activated; one already activated,
     /// superseded or settled is left unchanged, so a replayed handoff admits
     /// nothing twice.
     ///
     /// # Errors
     /// Returns the database error when the update fails.
+    #[tracing::instrument(skip_all, fields(operation = "verification.pull_request.activate", executions = inputs.len()))]
     pub async fn activate_pull_requests(
-        &self,
-        conn: &mut TenantConn<'_>,
-        executions: &[ExecutionId],
-    ) -> Result<Vec<ExecutionId>, SqlxError> {
-        timed("pull_request_activate", async {
-            let ids: Vec<Uuid> = executions.iter().map(ExecutionId::as_uuid).collect();
-            let rows: Vec<Uuid> = sqlx::query_scalar(conn.queue_sql(ACTIVATE_SQL))
-                .bind(&ids)
-                .fetch_all(&mut **conn.transaction())
-                .await?;
-            rows.into_iter()
-                .map(|id| stored(ExecutionId::new(id)))
-                .collect()
-        })
-        .await
-    }
-
-    /// Admit reserved PR executions as [`Self::activate_pull_requests`] does,
-    /// on a queue that selects progress: each still reserved also selects
-    /// its acknowledged input as revision zero.
-    ///
-    /// # Errors
-    /// Returns the database error when the update fails.
-    #[tracing::instrument(skip_all, fields(operation = "verification.pull_request.select", executions = inputs.len()))]
-    pub async fn select_pull_request_inputs(
         &self,
         conn: &mut TenantConn<'_>,
         inputs: &[(ExecutionId, AcknowledgedInput)],
@@ -1199,7 +1164,7 @@ impl VerifierExecutionQueue {
         refused: &[(ExecutionId, VerificationError)],
     ) -> Result<Vec<ExecutionId>, SqlxError> {
         timed("pull_request_refuse", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(conn.queue_sql(REFUSE_RESERVED_SQL))
+            let rows: Vec<Uuid> = sqlx::query_scalar(REFUSE_RESERVED_SQL)
                 .bind(
                     refused
                         .iter()
@@ -1233,7 +1198,7 @@ impl VerifierExecutionQueue {
         operator: &OperatorPool,
     ) -> Result<Vec<DataTenantId>, SqlxError> {
         timed("pull_request_tenants", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(operator.queue_sql(PULL_REQUEST_TENANTS_SQL))
+            let rows: Vec<Uuid> = sqlx::query_scalar(PULL_REQUEST_TENANTS_SQL)
                 .fetch_all(operator.pool())
                 .await?;
             rows.into_iter()
@@ -1255,7 +1220,7 @@ impl VerifierExecutionQueue {
         conn: &mut TenantConn<'_>,
     ) -> Result<Vec<ExecutionId>, SqlxError> {
         timed("pull_request_current", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(conn.queue_sql(CURRENT_EXECUTIONS_SQL))
+            let rows: Vec<Uuid> = sqlx::query_scalar(CURRENT_EXECUTIONS_SQL)
                 .fetch_all(&mut **conn.transaction())
                 .await?;
             rows.into_iter()

@@ -11,7 +11,7 @@ use wyrd_tonic::otlp::common::v1::any_value::Value;
 use wyrd_tonic::otlp::common::v1::{AnyValue, KeyValue};
 
 use super::*;
-use fields::{boolean, float64, int64, ts_us_utc, utf8};
+use fields::{float64, int64, ts_us_utc, utf8};
 use wyrd_queue::variant::VariantViolation;
 use wyrd_spec::vala::api::{VARIANT_MAX_DEPTH, VARIANT_MAX_ENCODED_BYTES};
 use wyrd_spec::vala::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID};
@@ -196,8 +196,10 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
         let usage = definition.name == "usage_hourly";
         let storage_hourly = definition.name == "storage_hourly";
         // Tracking sorts and Blooms are their own approved layouts, pinned
-        // by `tables::experiments`' layout test.
-        let tracking = definition.namespace == "experiments";
+        // by `tables::experiments`' layout test. The execution tables' are
+        // pinned by their clustering and contract tests here.
+        let own_layout = definition.namespace == "experiments"
+            || matches!(definition.name, "executions" | "execution_history");
         let declared = (definition.physical_layout)();
         assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
         assert_eq!(
@@ -207,7 +209,7 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
         );
         let (sort, blooms) =
             expected_builtin_sort_and_blooms(definition.namespace, definition.name, column, lookup);
-        if !tracking {
+        if !own_layout {
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
             assert_eq!(declared.bloom_columns, blooms, "{fqn} Bloom defaults");
         }
@@ -288,10 +290,6 @@ struct VerificationContract {
 fn verification_contracts() -> Vec<VerificationContract> {
     vec![
         drift_observations_contract(),
-        verification_results_contract(),
-        verification_execution_inputs_contract(),
-        verification_execution_outputs_contract(),
-        verification_execution_events_contract(),
         verification_evidence_contract(),
         verification_approvals_contract(),
         verification_deliveries_contract(),
@@ -326,115 +324,6 @@ fn drift_observations_contract() -> VerificationContract {
             SUBJECT_CARD_UID,
             RUN_ID,
             "series",
-        ],
-    }
-}
-
-/// The approved contract for `verification.execution_inputs`.
-fn verification_execution_inputs_contract() -> VerificationContract {
-    VerificationContract {
-        namespace: "verification",
-        name: "execution_inputs",
-        columns: vec![
-            utf8("execution_id", false),
-            utf8("verifier_card_uid", false),
-            utf8("binding_id", true),
-            utf8("group_id", true),
-            utf8("origin", false),
-            boolean("queue_execution", false),
-            variant_field("inputs", false),
-            variant_field("activation", true),
-            ts_us_utc("recorded_at", false),
-            utf8("service_name", true),
-            utf8("service_version", true),
-            utf8("deployment_environment", true),
-            utf8("subject_kind", true),
-            utf8("subject_name", true),
-            utf8("subject_version", true),
-        ],
-        blooms: &[
-            "service_name",
-            "subject_name",
-            WORKLOAD_CARD_UID,
-            SUBJECT_CARD_UID,
-            RUN_ID,
-            "execution_id",
-            "verifier_card_uid",
-            "binding_id",
-            "group_id",
-        ],
-    }
-}
-
-/// The approved contract for `verification.execution_outputs`.
-fn verification_execution_outputs_contract() -> VerificationContract {
-    VerificationContract {
-        namespace: "verification",
-        name: "execution_outputs",
-        columns: vec![
-            utf8("result_id", false),
-            utf8("execution_id", false),
-            ts_us_utc("ended_at", false),
-            variant_field("output", false),
-            utf8("service_name", true),
-            utf8("service_version", true),
-            utf8("deployment_environment", true),
-            utf8("subject_kind", true),
-            utf8("subject_name", true),
-            utf8("subject_version", true),
-        ],
-        blooms: &[
-            "service_name",
-            "subject_name",
-            WORKLOAD_CARD_UID,
-            SUBJECT_CARD_UID,
-            RUN_ID,
-            "result_id",
-            "execution_id",
-        ],
-    }
-}
-
-/// The approved contract for `verification.execution_events`.
-fn verification_execution_events_contract() -> VerificationContract {
-    VerificationContract {
-        namespace: "verification",
-        name: "execution_events",
-        columns: vec![
-            utf8("event_id", false),
-            utf8("execution_id", false),
-            int64("sequence", false),
-            utf8("event", false),
-            utf8("status", true),
-            utf8("verifier_card_uid", false),
-            utf8("step_id", true),
-            int64("item_index", true),
-            int64("iteration_index", true),
-            int64("attempt", true),
-            utf8("publication_name", true),
-            utf8("publication_kind", true),
-            int64("size_bytes", true),
-            int64("file_count", true),
-            utf8("sha256", true),
-            utf8("reason", true),
-            variant_field("value", true),
-            ts_us_utc("occurred_at", false),
-            utf8("service_name", true),
-            utf8("service_version", true),
-            utf8("deployment_environment", true),
-            utf8("subject_kind", true),
-            utf8("subject_name", true),
-            utf8("subject_version", true),
-        ],
-        blooms: &[
-            "service_name",
-            "subject_name",
-            WORKLOAD_CARD_UID,
-            SUBJECT_CARD_UID,
-            RUN_ID,
-            "event_id",
-            "execution_id",
-            "verifier_card_uid",
         ],
     }
 }
@@ -620,20 +509,18 @@ fn verification_executions_contract() -> VerificationContract {
     }
 }
 
-/// The execution tables an isolated store creates are not built-ins of an
-/// ordinary one, and cluster an execution's rows inside its admission day.
+/// Both execution tables cluster an execution's rows inside its admission
+/// day.
 ///
 /// # Panics
-/// Panics when an ordinary store would create one, or its clustering drifts.
+/// Panics when either is not a built-in or its clustering drifts.
 #[test]
-fn prospective_tables_stay_out_of_the_inventory() {
-    let clusters = [
+fn execution_tables_cluster_inside_the_admission_day() {
+    for (name, cluster) in [
         ("execution_history", ["execution_id", "sequence"]),
         ("executions", ["admission_at", "execution_id"]),
-    ];
-    for (definition, (name, cluster)) in PROSPECTIVE_TABLES.iter().zip(clusters) {
-        assert_eq!(definition.name, name);
-        assert!(!builtin_fqns().contains(&format!("bifrost.verification.{name}")));
+    ] {
+        let definition = builtin_table("verification", name).expect("built-in");
         let layout = (definition.physical_layout)();
         assert_eq!(
             layout.time_column.as_deref(),
@@ -641,48 +528,6 @@ fn prospective_tables_stay_out_of_the_inventory() {
             "{name}"
         );
         assert_eq!(layout.sort_keys, cluster.map(sort_asc), "{name}");
-    }
-}
-
-/// The approved contract for `verification.results`, the payload-free
-/// result summary.
-fn verification_results_contract() -> VerificationContract {
-    VerificationContract {
-        namespace: "verification",
-        name: "results",
-        columns: vec![
-            utf8("result_id", false),
-            utf8("execution_id", false),
-            utf8("execution_status", false),
-            utf8("verdict", false),
-            utf8("verifier_version", false),
-            utf8("verifier_card_uid", false),
-            utf8("binding_id", true),
-            utf8("group_id", true),
-            utf8("trigger_identity", true),
-            ts_us_utc("window_start", true),
-            ts_us_utc("window_end", true),
-            ts_us_utc("started_at", false),
-            ts_us_utc("ended_at", false),
-            utf8("service_name", true),
-            utf8("service_version", true),
-            utf8("deployment_environment", true),
-            utf8("subject_kind", true),
-            utf8("subject_name", true),
-            utf8("subject_version", true),
-        ],
-        blooms: &[
-            "service_name",
-            "subject_name",
-            WORKLOAD_CARD_UID,
-            SUBJECT_CARD_UID,
-            RUN_ID,
-            "result_id",
-            "execution_id",
-            "verifier_card_uid",
-            "binding_id",
-            "group_id",
-        ],
     }
 }
 
@@ -1796,7 +1641,7 @@ fn every_builtin_declares_its_iceberg_form() {
         crate::schema::SchemaFingerprint::from_arrow_schema_exact(&Schema::new(vec![field.clone()]))
     };
     let mut differing = Vec::new();
-    for definition in builtin_tables().iter().chain(&PROSPECTIVE_TABLES) {
+    for definition in builtin_tables() {
         for declared in (definition.schema)().fields() {
             let stored = iceberg_form(declared).expect("every built-in column has an Iceberg type");
             if exact(declared) != exact(&stored) {
@@ -2398,14 +2243,7 @@ fn assert_builtin_variant_columns() {
                 "scope_attributes",
             ][..],
         ),
-        ("verification", "execution_outputs", &["output"][..]),
-        ("verification", "execution_events", &["value"][..]),
         ("verification", "evidence", &["value"][..]),
-        (
-            "verification",
-            "execution_inputs",
-            &["inputs", "activation"][..],
-        ),
         (
             "gateway",
             "calls",

@@ -35,9 +35,6 @@ use crate::{SqlError, TenantConn};
 pub struct OperatorPool {
     /// Operator-session pool.
     pool: PgPool,
-    /// Whether the database's queue selects progress.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) selects_progress: bool,
 }
 
 impl OperatorPool {
@@ -171,32 +168,11 @@ impl OperatorPool {
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
-
-    /// Whether this handle serves a database whose queue selects progress.
-    ///
-    /// Always `false` in a shipped build: only a test composition installs
-    /// `verification_progress`.
-    #[must_use]
-    pub(crate) const fn selects_progress(&self) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
-        return self.selects_progress;
-        #[cfg(not(any(test, feature = "test-support")))]
-        false
-    }
-
-    /// `sql` against the queue relation this database installed.
-    pub(crate) fn queue_sql(&self, sql: &'static str) -> sqlx::SqlStr {
-        crate::queries::verifier_executions::queue_sql(sql, self.selects_progress())
-    }
 }
 
 impl From<PgPool> for OperatorPool {
     fn from(pool: PgPool) -> Self {
-        Self {
-            pool,
-            #[cfg(any(test, feature = "test-support"))]
-            selects_progress: false,
-        }
+        Self { pool }
     }
 }
 

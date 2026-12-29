@@ -1242,14 +1242,20 @@ async fn after_queue_cleanup(deployment: &Deployment, execution: Uuid, before: &
         .pg_fixture()
         .superuser_pool()
         .expect("fixture exposes a superuser pool");
-    let deleted = sqlx::query("DELETE FROM wyrd.verifier_executions WHERE execution_id = $1")
+    // Cleanup removes a row only once its last version is published.
+    deployment
+        .server
+        .flush_bifrost()
+        .await
+        .expect("the execution publishes");
+    let deleted = sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
         .bind(execution)
         .execute(&pool)
         .await
         .expect("the queue row deletes")
         .rows_affected();
     assert_eq!(deleted, 1, "the terminal scheduling row is removed");
-    let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM wyrd.verifier_executions")
+    let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM wyrd.verification_queue")
         .fetch_one(&pool)
         .await
         .expect("executions count");
@@ -1270,7 +1276,7 @@ async fn after_queue_cleanup(deployment: &Deployment, execution: Uuid, before: &
         served["pull_request"]["head"]["sha"].is_string(),
         "{served}"
     );
-    let (after,): (i64,) = sqlx::query_as("SELECT count(*) FROM wyrd.verifier_executions")
+    let (after,): (i64,) = sqlx::query_as("SELECT count(*) FROM wyrd.verification_queue")
         .fetch_one(&pool)
         .await
         .expect("executions count");
@@ -1418,7 +1424,7 @@ async fn a_recorded_outcome_outlives_its_retry_receipts() {
 
     expire_receipts(
         &deployment.server,
-        &["bifrost.verification.execution_events"],
+        &["bifrost.verification.execution_history"],
     )
     .await;
     let served = deployment

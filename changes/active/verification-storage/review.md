@@ -195,7 +195,16 @@ acceptance remain open.
 ## TASK-012
 
 - **Candidate:** `982dd66b6` (repair of `a4bd27f2c`, plus maintainer `TESTING.md` doc commit `d5205d5a8`; base `5959d0f235`, `main` `5959d0f235`)
+- **Landed:** PR #332 (`29fd06b93c` on `main`, verified exact patch match)
 - **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
 - **Verdict:** `PASS` (Round 2)
 - **Closed findings:** F1 (captured Verify's `executed_params` and asserted submitted parameters and server-reported `executed.params` match on both Query runs), F2 (asserted absence of `input_digest`, `accepted_revision`, and `accepted_digest` across Verify's search response, both Query responses, and the downloaded CSV).
 - **Summary:** Proved warm Verify facet/request budgets with Status and Verdict explicitly open together (overlapping search, summary, and one shared values request for both fields; closed facets search+summary only; zero warm session reads and single cold session read; 1-request paging/sorting/regrouping/uncached opening and 0-request closing/cached reopening) and the scoped Verify → Query → edited rerun → CSV download journey over HTTP-admitted, runtime-claimed/published executions (including held running executions before progress and a hidden sibling) on an isolated selected `BoardVerify` deployment reusing TASK-011's `ExecutionGrants` while leaving the shared ordinary Board server intact. Also includes maintainer's `TESTING.md` single-command handoff Clippy update.
+
+## TASK-014
+
+- **Candidate:** `370608dab` (repair of `ad11e871c`; base `29fd06b93c`, `main` `29fd06b93c`)
+- **Reviewer:** Codex `gpt-6.3-astra` (`medium`, read-only)
+- **Verdict:** `PASS` (Round 2)
+- **Closed findings:** F1 (both exact approval selectors `an_agent_approves_a_pending_signoff` in MCP and `test_a_person_approves_the_pending_signoff` in Python on rebuilt extension passed), F2 (rustdoc added on both `LIMITED` items in `vala-verify/src/state.rs` and on `intake_batch_key_is_deterministic_and_distinct` with `# Panics` in `wyrd-server-outbox/src/scribe_outbox.rs`).
+- **Summary:** Promoted `20261220100000_verification_progress.sql` into `wyrd-sql/migrations/` (`R100`), switched all remaining SQL callers/registrations/Gate/grants/outbox/scheduler/worker/publisher/Oracle/consumers onto `wyrd.verification_queue`, `bifrost.verification.executions`, and `bifrost.verification.execution_history`, deleted serving-only paths/isolated switches/superseded tables/grants/cumulative recovery/separate result retries, published `sql-grants.md` and saved-query guidance across docs/fixtures/examples/generated surfaces, resolved all eight activation fixes (including closing TASK-010's `waiting` vs `pending` Verify discrepancy), and ported `wyrd-vortex`'s canonical `239d01fe0e` cut-read single-flight fix (`74/74` catalog/flights tests + `3/3` 200-run concurrency runs). Verified `mise run test:sql`, focused journeys across Rust/MCP/Python/TS/examples/peer, single-command 23-package Clippy, `docs:check`, `codegen:check`, `check:deps`, `check:tenant-isolation`, `check:workspace-hack`, `lint:bifrost:file-lines`, `fmt:check`, and `git diff --check` clean. Remaining CI/integrated lanes explicitly documented in `TASK-014-activate-storage.md`.

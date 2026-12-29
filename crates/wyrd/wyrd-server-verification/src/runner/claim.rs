@@ -1,29 +1,34 @@
-//! The claim of an execution whose queue row selects its history.
+//! One claim's reads and engine over the history its queue row selects.
 //!
-//! [`SelectedClaim`] is a [`HostedClaim`] that differs only in where progress
-//! and input come from: Vala's [`SelectedProgress`] resumes exactly the
-//! revision the claim statement returned, and the engine runs over the
-//! admission that revision's history pins, a group's sources read again from
-//! the selection it holds.
+//! [`HostedClaim`] resumes exactly the revision the claim statement returned,
+//! through Vala's [`SelectedProgress`], and runs the engine over the admission
+//! that revision's history pins, a group's sources read again from the
+//! selection it holds.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use vala_verify::{ClaimHost, EngineOutcome, ReadFailure, RunState, SelectedProgress, StateError};
+use tracing::Instrument as _;
+use vala_verify::{ClaimHost, EngineOutcome, ReadFailure, SelectedProgress, StateError};
 use vala_verify_eval::{Decisions, DriftChecks, HostWork, Retained};
 use vala_verify_history::{GroupSelector, HistoryKey, Pointer, Source};
+use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::resources::ByteCharge;
-use wyrd_spec::auth::{Attribution, PrincipalId};
+use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::verification::state::{RecordedApproval, TerminalSelection};
-use wyrd_sql::queries::verifier_executions::{ClaimedProgress, Completion, ExecutionInput};
+use wyrd_sql::queries::verifier_executions::{ClaimedExecution, Completion, ExecutionInput};
 
-use super::{HostedClaim, completion};
+use super::VerifierRunner;
 use crate::cache::Target;
 use crate::control::service::ScribeRecording;
+use crate::engines;
 use crate::groups::values::{Slots, SourceReader};
-use crate::history::{FrameOwner, HISTORY_TABLE, ProgressLease, ScribeFrames, selected};
+use crate::history::{HISTORY_TABLE, ScribeFrames, progress, selected};
 use crate::published::EXECUTIONS_TABLE;
+use crate::state::HostedRunState;
 use crate::submissions::SubmissionQueue;
+use crate::telemetry::{ExecutionTelemetry, Phase};
 
 /// Have `completed` hold `memory`, which pays for evidence it returns.
 ///
@@ -36,25 +41,90 @@ fn keep<T>(completed: &mut Retained<T>, memory: ByteCharge) {
     }
 }
 
-/// One claim resuming the history its queue row selects.
-pub(super) struct SelectedClaim<'a> {
-    /// The claim's reads, engine and result encoding.
-    claim: HostedClaim<'a>,
+/// One claim resuming the history its queue row selects: its authorized reads
+/// and engine, supplied to the claim's operation.
+pub(super) struct HostedClaim<'a> {
+    /// The runner whose stores, blocks and outbox the claim uses.
+    runner: &'a VerifierRunner,
+    /// The execution's tenant.
+    tenant: DataTenantId,
+    /// The claimed execution.
+    run: &'a ClaimedExecution,
+    /// The accepted authority the history read serves; `None` for a refused
+    /// target, whose record serves no one.
+    served: Option<&'a AcceptedAuthority>,
+    /// The attempt's telemetry.
+    telemetry: &'a ExecutionTelemetry,
     /// The execution, under the admission instant its frames are stored at.
     key: HistoryKey,
     /// The revision the claim statement returned.
     selected: Pointer,
 }
 
-impl<'a> SelectedClaim<'a> {
-    /// `claim` resuming from `progress`, which its claim statement returned.
-    pub(super) fn new(claim: HostedClaim<'a>, progress: ClaimedProgress) -> Self {
-        let (key, selected) = selected(claim.tenant, claim.run.lease.execution_id, progress);
+impl<'a> HostedClaim<'a> {
+    /// `runner`'s claim of `tenant`'s `run`, resuming from the progress its
+    /// claim statement returned.
+    pub(super) fn new(
+        runner: &'a VerifierRunner,
+        tenant: DataTenantId,
+        run: &'a ClaimedExecution,
+        served: Option<&'a AcceptedAuthority>,
+        telemetry: &'a ExecutionTelemetry,
+    ) -> Self {
+        let (key, selected) = selected(tenant, run.lease.execution_id, run.progress);
         Self {
-            claim,
+            runner,
+            tenant,
+            run,
+            served,
+            telemetry,
             key,
             selected,
         }
+    }
+
+    /// Run `engine`, the whole attempt with its input reads, in the claim's
+    /// `engine` phase as one operation that pressure admits now or defers,
+    /// leaving to `work` the host work it does not await. Under
+    /// `test-support` a scripted outcome, when queued, replaces it.
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime with time enabled.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            unused_variables,
+            reason = "only a scripted outcome leaves host work here"
+        )
+    )]
+    async fn compute(
+        &self,
+        work: &HostWork,
+        engine: impl Future<Output = EngineOutcome> + Send,
+    ) -> EngineOutcome {
+        let runner = self.runner;
+        #[cfg(any(test, feature = "test-support"))]
+        let engine = async {
+            if let Some(script) = &runner.script
+                && let Some(outcome) = script.next(work).await
+            {
+                return outcome;
+            }
+            engine.await
+        };
+        let engine = Box::pin(crate::hosted::blocks::as_admitted_operation(
+            &runner.state,
+            self.tenant,
+            tokio::time::Instant::now(),
+            engine,
+        ));
+        self.telemetry
+            .phase(
+                Phase::Engine,
+                engine.instrument(tracing::info_span!("verification.engine")),
+            )
+            .await
+            .unwrap_or_else(|error| EngineOutcome::classify(self.run.lease.execution_id, error))
     }
 
     /// The slots of the group selection `selector` this execution was admitted
@@ -69,13 +139,13 @@ impl<'a> SelectedClaim<'a> {
         system: PrincipalId,
         selector: &GroupSelector,
     ) -> Result<Slots, ReadFailure> {
-        let HostedClaim {
+        let Self {
             runner,
             tenant,
             served,
             run,
             ..
-        } = self.claim;
+        } = *self;
         let unreadable = |error: &dyn std::fmt::Display| {
             tracing::warn!(execution_id = %run.lease.execution_id, %error, "a group's selected sources cannot be read now");
             ReadFailure::SourcesUnreadable
@@ -94,28 +164,24 @@ impl<'a> SelectedClaim<'a> {
     }
 }
 
-impl ClaimHost for SelectedClaim<'_> {
+impl ClaimHost for HostedClaim<'_> {
     type Target = Arc<Target>;
-    type Recording = SelectedProgress<ScribeRecording, ProgressLease>;
+    type Recording = ScribeRecording;
     type Queue = SubmissionQueue;
 
-    /// The process Scribe outbox, selected under this claim's lease.
-    fn recording(&self) -> Self::Recording {
-        let runner = self.claim.runner;
-        SelectedProgress::new(
-            self.claim.recording(),
-            FrameOwner {
-                parent: self.claim.run.card_uid.clone(),
-                attribution: self.claim.run.attribution,
-                activity: None,
-            },
-            ProgressLease::new(
-                runner.commits.clone(),
-                self.claim.tenant,
-                self.claim.run.lease,
+    /// The execution's progress on the process Scribe outbox, preparing
+    /// revisions on its shared lanes and selected under this claim's lease.
+    fn progress(&self, system: PrincipalId) -> SelectedProgress<ScribeRecording> {
+        let runner = self.runner;
+        progress(
+            ScribeRecording::new(
+                Arc::clone(&runner.outbox),
+                runner.state.resources.workloads().clone(),
             ),
-            self.key,
-            self.selected,
+            runner.commits.clone(),
+            self.tenant,
+            self.run,
+            system,
         )
     }
 
@@ -125,13 +191,13 @@ impl ClaimHost for SelectedClaim<'_> {
     /// # Errors
     /// Returns [`StateError::Unavailable`] when its authority cannot be
     /// built.
-    async fn stored_state(&self, system: PrincipalId) -> Result<ScribeFrames, StateError> {
-        let HostedClaim {
+    async fn stored_frames(&self, system: PrincipalId) -> Result<ScribeFrames, StateError> {
+        let Self {
             runner,
             tenant,
             served,
             ..
-        } = self.claim;
+        } = *self;
         let query = runner
             .reading(tenant, system, served, [HISTORY_TABLE])
             .await
@@ -146,8 +212,8 @@ impl ClaimHost for SelectedClaim<'_> {
     /// Run the engine over the admission the restored history pins, reading
     /// no input record: a scheduled execution scores its pinned population,
     /// a group judges the sources its pinned selection names, never selecting
-    /// again, and a pull request supplies its deferred evidence as
-    /// [`HostedClaim`] does.
+    /// again, and a pull request supplies the deferred evidence accepted for
+    /// its head commit.
     ///
     /// A group whose sources cannot be read whole now defers before anything
     /// is judged. An origin its history does not pin is unreadable input
@@ -159,17 +225,17 @@ impl ClaimHost for SelectedClaim<'_> {
         &self,
         verifier: &Arc<Target>,
         system: PrincipalId,
-        state: &Arc<RunState<Self::Recording>>,
+        state: &Arc<HostedRunState>,
         work: &HostWork,
         defer_unlanded_traces: bool,
     ) -> EngineOutcome {
-        let HostedClaim {
+        let Self {
             runner,
             tenant,
             run,
             telemetry,
             ..
-        } = self.claim;
+        } = *self;
         let engine = async {
             let spec = &verifier.spec;
             // Declared before the lists it pays for, so they are gone first.
@@ -230,10 +296,11 @@ impl ClaimHost for SelectedClaim<'_> {
             }
             outcome
         };
-        self.claim.compute(work, engine).await
+        self.compute(work, engine).await
     }
 
-    /// As [`HostedClaim`] reads them.
+    /// The claimed execution's accepted decisions, read as its engine reads
+    /// them.
     ///
     /// # Errors
     /// Returns [`ReadFailure::ApprovalsUnreadable`] when a decision cannot be
@@ -243,16 +310,22 @@ impl ClaimHost for SelectedClaim<'_> {
         system: PrincipalId,
         recorded: &[RecordedApproval],
     ) -> Result<Decisions, ReadFailure> {
-        self.claim.decisions(system, recorded).await
+        self.runner
+            .decisions(self.tenant, self.run, system, recorded)
+            .await
     }
 
-    /// The completion that settles with `selected`, whose detail its history
-    /// already holds.
-    fn result(
-        &self,
-        selected: &TerminalSelection,
-        _attribution: Attribution,
-    ) -> Option<(Completion, ())> {
-        Some((completion(self.claim.run, selected), ()))
+    /// The completion that settles the claimed run with `selected`, whose
+    /// detail its history already holds.
+    fn completion(&self, selected: &TerminalSelection) -> Completion {
+        let outcome = &selected.outcome;
+        Completion {
+            lease: self.run.lease,
+            result_id: selected.result_id,
+            verdict: outcome.verdict,
+            summary: engines::summary(outcome),
+            drift: engines::drift_counts(outcome),
+            pr_source_extracted: engines::pr_source_extracted(outcome),
+        }
     }
 }

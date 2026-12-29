@@ -4,11 +4,10 @@
 //! recovers the accepted state, honors a decision that state already holds,
 //! ends a refused, exhausted or expired execution, and otherwise runs the
 //! engine and classifies what it returned. It then waits until every change
-//! that decision depends on is accepted, delivers a selected outcome until
-//! its result is durable, and only then settles the claim through the
-//! [`VerificationQueue`], fenced by its lease. Each wait is background work
-//! under that lease. The host reads, computes and builds the result through
-//! [`ClaimHost`].
+//! that decision depends on is accepted, a selected outcome included, and
+//! only then settles the claim through the [`VerificationQueue`], fenced by
+//! its lease. Each wait is background work under that lease. The host reads
+//! and computes through [`ClaimHost`].
 //!
 //! Every failure of a claim is classified here: [`EngineOutcome::classify`]
 //! for the engine, [`ReadFailure`] for the host's reads of an execution's
@@ -24,22 +23,18 @@ use chrono::Utc;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use vala_verify_eval::{Decisions, EngineError, HostWork, Retained};
-use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{Attribution, PrincipalId};
+use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::card::verifier::VerifierSpec;
-use wyrd_spec::ids::{CardUid, ExecutionId, GroupId, SlotName};
+use wyrd_spec::ids::{ExecutionId, SlotName};
 use wyrd_spec::reference::CardRef;
-use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::verification::execution::ExecutedOutcome;
-use wyrd_spec::verification::state::{
-    ApprovalOccurrence, ExecutionIdentity, RecordedApproval, TerminalSelection,
-};
+use wyrd_spec::verification::state::{ApprovalOccurrence, RecordedApproval, TerminalSelection};
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
 use crate::engine::tightened;
-use crate::progress::ClaimRecording;
 use crate::{
-    ClaimSettlement, Decision, RunState, Settled, StateError, StateRow, VerificationQueue,
+    ClaimSettlement, Decision, HistoryRecording, RunState, SelectedProgress, Settled, StateError,
+    VerificationQueue,
 };
 
 /// Stable error code when an execution exceeded its deadline.
@@ -48,7 +43,7 @@ pub const EXECUTION_TIMED_OUT: &str = "execution_timed_out";
 pub const VERIFIER_INVALID: &str = "verifier_invalid";
 /// Stable error code when a block task stopped unexpectedly.
 pub const EXECUTION_INTERRUPTED: &str = "execution_interrupted";
-/// Stable error code when a completed result could not be encoded.
+/// Stable error code when a requirement's actual value cannot be captured.
 pub const RESULT_INVALID: &str = "result_invalid";
 /// Stable error code when a block was refused process capacity, so the
 /// execution is deferred.
@@ -77,47 +72,21 @@ pub const EXECUTION_EXHAUSTED: &str = "execution_history_exhausted";
 /// Stable error code when the lease of an execution's final attempt expired
 /// before it recorded a decision.
 const LEASE_EXPIRED: &str = "lease_expired";
-/// Stable error code when the host did not durably record a selected result,
-/// so the attempt is retried within its budget.
-const RESULT_UNDELIVERED: &str = "result_undelivered";
-
 /// First wait before a failed settlement is offered again.
 const SETTLE_INITIAL: Duration = Duration::from_millis(50);
 /// Longest wait between settlement attempts.
 const SETTLE_MAX: Duration = Duration::from_secs(5);
-
-/// How long after its admission a queued execution waits without spending
-/// attempts for its input record to publish: the same bound an incomplete
-/// group selection retries within.
-const PUBLICATION_BOUND: Duration = Duration::from_mins(5);
 
 /// How long a parked execution stays queued before its claim rechecks the
 /// accepted evidence itself, which repairs a publication whose wake was
 /// lost; a publication wakes it at once, and the deadline bounds it.
 const PARK_RECHECK: Duration = Duration::from_mins(1);
 
-/// What the host's durable claim froze about one execution, borrowed from it
-/// so a claim that ends before its state is recovered copies nothing.
-#[derive(Debug, Clone)]
-pub struct ClaimFacts<'a> {
-    /// The execution's tenant.
-    pub tenant: DataTenantId,
+/// What the host's durable claim froze about one execution.
+#[derive(Debug, Clone, Copy)]
+pub struct ClaimFacts {
     /// The execution.
     pub execution_id: ExecutionId,
-    /// The Verifier running it.
-    pub verifier_uid: &'a CardUid,
-    /// The Card verified.
-    pub card_uid: &'a CardUid,
-    /// The owner Service, when known.
-    pub owner_card_uid: Option<&'a CardUid>,
-    /// The application Run judged, when there is one.
-    pub run_id: Option<&'a RunId>,
-    /// The caller group the execution belongs to, or the group it judges.
-    pub group_id: Option<&'a GroupId>,
-    /// The accepted deployment environment tag.
-    pub deployment_environment: Option<&'a str>,
-    /// The subject the execution serves.
-    pub subject: PrincipalId,
     /// This attempt's number, starting at 1.
     pub attempt: i32,
     /// The attempt budget frozen at admission.
@@ -125,9 +94,6 @@ pub struct ClaimFacts<'a> {
     /// Whether the claim took the expired lease of the final attempt, so it
     /// only ends the execution and never computes.
     pub exhausted: bool,
-    /// Whether an earlier claim leased the execution. Only a lease holder
-    /// writes its state, so `false` proves there is none to recover.
-    pub claimed_before: bool,
     /// No later than the instant `age` and `remaining` were read, so loading
     /// and handing off the claim spend the deadline.
     pub claimed_at: Instant,
@@ -137,7 +103,7 @@ pub struct ClaimFacts<'a> {
     pub remaining: Duration,
 }
 
-impl ClaimFacts<'_> {
+impl ClaimFacts {
     /// The original deadline, or `spec`'s own `limits.timeout_seconds` after
     /// admission when that is sooner. Queue and retry waits spend both, and
     /// a reclaim never replenishes either.
@@ -146,33 +112,6 @@ impl ClaimFacts<'_> {
         spec.map_or(ceiling, |spec| {
             tightened(spec, self.claimed_at, self.age, ceiling)
         })
-    }
-
-    /// The row every revision of the execution records, written as `system`
-    /// under `identity`.
-    fn row(&self, system: PrincipalId, identity: ExecutionIdentity) -> StateRow {
-        StateRow {
-            execution_id: self.execution_id,
-            verifier_uid: self.verifier_uid.clone(),
-            card_uid: self.card_uid.clone(),
-            owner_card_uid: self.owner_card_uid.cloned(),
-            run_id: self.run_id.cloned(),
-            deployment_environment: self.deployment_environment.map(str::to_owned),
-            attribution: Attribution::new(self.subject, system),
-            identity,
-        }
-    }
-
-    /// The exact identity of `verifier` judging `subject` under the group,
-    /// owner and environment the claim froze.
-    fn identity(&self, verifier: CardRef, subject: CardRef) -> ExecutionIdentity {
-        ExecutionIdentity {
-            verifier,
-            subject,
-            deployment_environment: self.deployment_environment.map(str::to_owned),
-            group_id: self.group_id.cloned(),
-            owner_card_uid: self.owner_card_uid.cloned(),
-        }
     }
 }
 
@@ -185,18 +124,15 @@ pub enum ClaimTarget<'a, T> {
         target: &'a T,
         /// The Verifier's building-block spec.
         spec: &'a VerifierSpec,
-        /// The exact Verifier its state records.
+        /// The exact Verifier its history must name.
         verifier: &'a CardRef,
-        /// The exact subject its state records.
+        /// The exact subject its history must name.
         subject: &'a CardRef,
     },
     /// The target cannot run, so nothing is computed.
     Refused {
         /// The error the execution ends with.
         error: VerificationError,
-        /// The exact Verifier and subject to record it under when the state
-        /// holds no identity; `None` when either cannot be read.
-        cards: Option<(CardRef, CardRef)>,
     },
 }
 
@@ -204,7 +140,7 @@ pub enum ClaimTarget<'a, T> {
 #[derive(Debug)]
 pub struct Claim<'a, T> {
     /// What the durable claim froze.
-    pub facts: ClaimFacts<'a>,
+    pub facts: ClaimFacts,
     /// The tenant's SYSTEM principal the execution runs and records as, when
     /// it has one.
     pub system: Option<PrincipalId>,
@@ -223,36 +159,31 @@ pub struct Claim<'a, T> {
 /// The queue completion of `H`'s claims.
 type Completion<H> = <<H as ClaimHost>::Queue as VerificationQueue>::Completion;
 
-/// The built result of `H`'s claims.
-type Recorded<H> = <<H as ClaimHost>::Recording as ClaimRecording>::Result;
-
-/// One claim's authorized reads, engine and result encoding, supplied by its
-/// host.
+/// One claim's authorized reads and engine, supplied by its host.
 pub trait ClaimHost: Send + Sync {
     /// The host's resolved target.
     type Target: Send + Sync;
 
-    /// Where the claim's state revisions are recorded.
-    type Recording: ClaimRecording;
+    /// Where the claim's history is recorded.
+    type Recording: HistoryRecording;
 
     /// The queue the claim was taken from.
     type Queue: VerificationQueue;
 
-    /// The recording this claim's state and result are written through.
-    fn recording(&self) -> Self::Recording;
+    /// The progress this claim found selected and advances, recorded as
+    /// `system`'s work.
+    fn progress(&self, system: PrincipalId) -> SelectedProgress<Self::Recording>;
 
-    /// The execution's stored state, read as `system`. A recording of whole
-    /// checkpoints reads the newest accepted revision and its value, `None`
-    /// when none was accepted; one of selected progress reads the frames the
-    /// claim's revision and those before it may be made of.
+    /// Open the read, as `system`, of the stored frames the claim's selected
+    /// revision and those before it may be made of.
     ///
     /// # Errors
     /// Returns [`StateError::Busy`] when the host does not admit the read
     /// now, and [`StateError::Unavailable`] when it fails.
-    fn stored_state(
+    fn stored_frames(
         &self,
         system: PrincipalId,
-    ) -> impl Future<Output = Result<<Self::Recording as ClaimRecording>::Stored, StateError>> + Send;
+    ) -> impl Future<Output = Result<<Self::Recording as HistoryRecording>::Frames, StateError>> + Send;
 
     /// Run `target`'s engine over the execution's frozen input as `system`,
     /// resuming `state` and leaving to `work` the host work it does not
@@ -281,17 +212,9 @@ pub trait ClaimHost: Send + Sync {
         recorded: &[RecordedApproval],
     ) -> impl Future<Output = Result<Decisions, ReadFailure>> + Send;
 
-    /// Build the outcome `selected` into the result to record, attributed to
-    /// `attribution`, and the completion that settles with it.
-    ///
-    /// It carries the selected identity, times and detail, so every delivery
-    /// of one selection records the same result. `None` when it cannot be
-    /// encoded; the host logs why.
-    fn result(
-        &self,
-        selected: &TerminalSelection,
-        attribution: Attribution,
-    ) -> Option<(Completion<Self>, Recorded<Self>)>;
+    /// The completion that settles with `selected`, whose detail its history
+    /// already holds.
+    fn completion(&self, selected: &TerminalSelection) -> Completion<Self>;
 }
 
 /// The typed result of one engine execution, before the attempt limit
@@ -388,13 +311,8 @@ impl EngineOutcome {
 /// The host logs the cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadFailure {
-    /// The input record, or a record it names, could not be read.
+    /// The admitted history does not pin the kind of input the claim runs.
     InputUnreadable,
-    /// The input record, or a record it names, is not visible yet.
-    InputUnpublished {
-        /// How long before the claim the execution was admitted.
-        age: Duration,
-    },
     /// The accepted evidence of a deferred input could not be read.
     EvidenceUnreadable,
     /// The decisions of recorded approvals could not be read.
@@ -406,24 +324,13 @@ pub enum ReadFailure {
 }
 
 impl From<ReadFailure> for EngineOutcome {
-    /// An unreadable input record retries. One not visible yet defers for its
-    /// first five minutes and retries afterwards, so a record that
-    /// never publishes ends the execution instead of deferring it forever.
-    /// Unreadable evidence, decisions or selected sources defer, and so does
+    /// An unreadable input retries within the attempt budget. Unreadable evidence, decisions or selected sources defer, and so does
     /// memory pressure.
     fn from(read: ReadFailure) -> Self {
         let unavailable = |message: &str| failure(EVIDENCE_UNAVAILABLE, message);
         match read {
             ReadFailure::InputUnreadable => {
-                Self::Retry(unavailable("the execution's input record cannot be read"))
-            }
-            ReadFailure::InputUnpublished { age } => {
-                let error = unavailable("the execution's input record is not visible yet");
-                if age < PUBLICATION_BOUND {
-                    Self::Deferred(error)
-                } else {
-                    Self::Retry(error)
-                }
+                Self::Retry(unavailable("the execution's input cannot be read"))
             }
             ReadFailure::EvidenceUnreadable => Self::Deferred(unavailable(
                 "the execution's deferred evidence cannot be read now",
@@ -498,12 +405,12 @@ enum Ending {
 }
 
 /// How one claim ends.
-enum ClaimEnd<W: ClaimRecording> {
+enum ClaimEnd<W: HistoryRecording> {
     /// The claim holds this state. Its ending applies only once
     /// [`RunState::persisted`] accepts every change it depends on.
     Held(RunState<W>, Ending),
-    /// The execution ends `errored` with no state record, because it has no
-    /// SYSTEM principal or no identity to write one under.
+    /// The execution ends `errored` with no state record, because its tenant
+    /// has no SYSTEM principal to write one as.
     Unrecorded(VerificationError),
     /// The state could not be recovered, so nothing was decided or changed.
     Unrecovered(Requeue),
@@ -587,10 +494,8 @@ impl<T: Send + Sync> Claim<'_, T> {
     ///
     /// The claim is [decided](Self::decide), then an accepted revision of its
     /// state must hold every change it made, whatever it ends in, so the next
-    /// claim recovers them. A selected outcome is built once, releasing the
-    /// decision's charge, and completes only once its result is durable;
-    /// until then a later claim delivers the same selection again. A lease
-    /// lost while the result is built delivers nothing.
+    /// claim recovers them. A selected outcome is then durable in the history,
+    /// so completing the execution is all that is left.
     ///
     /// Host work the engine started and did not await is left to `work`.
     ///
@@ -601,13 +506,15 @@ impl<T: Send + Sync> Claim<'_, T> {
         host: &H,
         work: &HostWork,
     ) -> Option<ClaimSettlement<Completion<H>>> {
-        let tenant = self.facts.tenant;
         let lost = self.lost.clone();
-        let errored =
-            |error| ClaimSettlement::Terminate(VerificationExecutionStatus::Errored, error);
         let (state, ending) = match self.decide(host, work).await {
             ClaimEnd::Held(state, ending) => (state, ending),
-            ClaimEnd::Unrecorded(error) => return Some(errored(error)),
+            ClaimEnd::Unrecorded(error) => {
+                return Some(ClaimSettlement::Terminate(
+                    VerificationExecutionStatus::Errored,
+                    error,
+                ));
+            }
             ClaimEnd::Unrecovered(requeue) => return Some(ClaimSettlement::Requeue(requeue)),
         };
         if let Err(error) = state.persisted().await {
@@ -615,42 +522,23 @@ impl<T: Send + Sync> Claim<'_, T> {
                 ClaimSettlement::Requeue(Requeue::unusable(state.execution_id(), &error))
             });
         }
-        let selected = match ending {
-            Ending::Undecided(requeue) => return Some(ClaimSettlement::Requeue(requeue)),
+        Some(match ending {
+            Ending::Undecided(requeue) => ClaimSettlement::Requeue(requeue),
             Ending::Decided(Decision::Failed(failure)) => {
-                return Some(ClaimSettlement::Terminate(failure.status, failure.error));
+                ClaimSettlement::Terminate(failure.status, failure.error)
             }
-            Ending::Decided(Decision::Selected(selected)) => selected,
-        };
-        let built = host.result(&selected, state.attribution());
-        // Building awaits nothing, so `run` cannot have seen a lease lost
-        // meanwhile. Each later poll checks it before the delivery resumes.
-        if lost.is_cancelled() {
-            return None;
-        }
-        let Some((completion, result)) = built else {
-            return Some(errored(failure(
-                RESULT_INVALID,
-                "the verification result cannot be encoded",
-            )));
-        };
-        drop(selected);
-        Some(if host.recording().deliver(tenant, result).await {
-            ClaimSettlement::Complete(completion)
-        } else {
-            ClaimSettlement::Requeue(Requeue::Retry(failure(
-                RESULT_UNDELIVERED,
-                "Scribe did not accept the verification result",
-            )))
+            Ending::Decided(Decision::Selected(selected)) => {
+                ClaimSettlement::Complete(host.completion(&selected))
+            }
         })
     }
 
     /// Decide how this claim ends through `host`.
     ///
     /// An execution without a SYSTEM principal errors with no state record.
-    /// The state is then recovered by its recording's protocol, which may
-    /// refuse a target its admission does not name, and a decision it already
-    /// holds is the answer whether the target is refused,
+    /// The state is then recovered from the selected history, refused when its
+    /// admission names other Cards, and a decision it already holds is the
+    /// answer whether the target is refused,
     /// the attempts are exhausted or the deadline has passed. Otherwise a
     /// refused target ends with its own error, an exhausted claim errors, an
     /// execution past its deadline times out without dispatching anything,
@@ -681,54 +569,35 @@ impl<T: Send + Sync> Claim<'_, T> {
                     SYSTEM_PRINCIPAL_MISSING,
                     "the tenant has no SYSTEM principal to execute the Verifier as",
                 ),
-                ClaimTarget::Refused { error, .. } => {
+                ClaimTarget::Refused { error } => {
                     tracing::warn!(execution_id = %execution, "the tenant has no SYSTEM principal; the failure is not recorded in the execution state");
                     error
                 }
             });
         };
-        let recording = host.recording();
+        let progress = host.progress(system);
         let cards = match &target {
             ClaimTarget::Ready {
                 verifier, subject, ..
             } => Some((*verifier, *subject)),
             ClaimTarget::Refused { .. } => None,
         };
-        let accepted = match recording.recover(host, &facts, system, cards).await {
+        let recovered = async {
+            progress
+                .recover(host.stored_frames(system).await?, cards)
+                .await
+        };
+        let accepted = match recovered.await {
             Ok(accepted) => accepted,
             Err(error) => return ClaimEnd::Unrecovered(Requeue::unusable(execution, &error)),
         };
-        let (runnable, identity) = match target {
-            ClaimTarget::Ready {
-                target,
-                spec,
-                verifier,
-                subject,
-            } => (
-                Ok((target, spec)),
-                facts.identity(verifier.clone(), subject.clone()),
-            ),
-            ClaimTarget::Refused { error, cards } => {
-                let held = accepted.state.identity.clone();
-                let Some(identity) = held
-                    .or_else(|| cards.map(|(verifier, subject)| facts.identity(verifier, subject)))
-                else {
-                    tracing::warn!(execution_id = %execution, "the execution's identity cannot be read; the failure is not recorded in the execution state");
-                    return ClaimEnd::Unrecorded(error);
-                };
-                (Err(error), identity)
-            }
+        let runnable = match target {
+            ClaimTarget::Ready { target, spec, .. } => Ok((target, spec)),
+            ClaimTarget::Refused { error } => Err(error),
         };
         let deadline = facts.deadline(runnable.as_ref().ok().map(|(_, spec)| *spec));
         let last_attempt = facts.attempt >= facts.max_attempts;
-        let state = RunState::resume(
-            recording,
-            facts.tenant,
-            facts.row(system, identity),
-            accepted,
-            deadline,
-            lost,
-        );
+        let state = RunState::resume(progress, accepted, deadline, lost);
         let errored = |error: &VerificationError| {
             state
                 .fail(VerificationExecutionStatus::Errored, error)
@@ -806,9 +675,8 @@ async fn compute<H: ClaimHost>(
     };
     let decision = match outcome {
         EngineOutcome::Completed(mut outcome) => {
-            // The input record owns the declared evidence; the outcome keeps
-            // only the slots the engine added, whose originals its output
-            // record stores.
+            // The admitted input owns the declared evidence; the outcome keeps
+            // only the slots the engine added.
             outcome
                 .value
                 .evidence

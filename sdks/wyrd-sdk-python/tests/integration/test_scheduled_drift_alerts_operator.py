@@ -52,7 +52,7 @@ HOOK = "/hooks/latency-shift"
 
 
 class Origin(BaseModel):
-    """One ``bifrost.verification.execution_inputs`` row's origin."""
+    """What admitted one execution, from its input record."""
 
     origin: str
 
@@ -116,7 +116,8 @@ def test_passing_window_alerts_no_one(latency_watch: Watch) -> None:
     [requirement] = result.requirements
     assert requirement["detail"]["drift"]["features"]["latency"]["score"] is not None
     records = Bifrost(client=client_of(latency_watch.server)).sql(
-        "SELECT origin FROM bifrost.verification.execution_inputs WHERE execution_id = $1",
+        "SELECT origin FROM bifrost.verification.execution_history "
+        "WHERE kind = 'input' AND execution_id = $1",
         [result.execution_id],
         model=Origin,
     )
@@ -281,7 +282,8 @@ def window_verdict(server: WyrdTestServer, at: float) -> str:
     uid = Cards(admin).get(CardRef("Verifier", "latency-budget", "1.0.0")).card_ref.uid
     query = (
         "SELECT to_unixtime(window_start) AS opened, to_unixtime(window_end) AS closed, verdict"
-        " FROM bifrost.verification.results WHERE verifier_card_uid = $1"
+        " FROM bifrost.verification.executions"
+        " WHERE verifier_card_uid = $1 AND result_id IS NOT NULL"
     )
     deadline = time.monotonic() + WAIT_SECONDS
     while True:

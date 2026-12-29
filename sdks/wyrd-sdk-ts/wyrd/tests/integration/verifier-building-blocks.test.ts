@@ -1109,7 +1109,7 @@ test("delegated tools keep the narrower authority", async ({ server, provider, d
   await assertTools(provider, result, "delegated", [TOOLS[0]]);
   server.flushBifrost();
   const attributed = await (await Bifrost.connect()).sql(
-    "SELECT sub_principal_id, act_principal_id FROM bifrost.verification.results WHERE execution_id = $1",
+    "SELECT sub_principal_id, act_principal_id FROM bifrost.verification.executions WHERE execution_id = $1",
     [result.execution_id],
     z.object({ sub_principal_id: z.string(), act_principal_id: z.string() }),
   );
@@ -1192,7 +1192,7 @@ test("code_mode_reduces_evidence_and_preserves_citations", async ({ server, prov
   expect((await submitted.execution.status()).result).toEqual(waited);
   server.flushBifrost();
   const rows = await (await Bifrost.connect()).sql(
-    "SELECT to_json(output) AS output FROM bifrost.verification.execution_outputs WHERE execution_id = $1",
+    "SELECT to_json(output) AS output FROM bifrost.verification.execution_history WHERE kind = 'output' AND execution_id = $1",
     [waited.execution_id],
     z.object({ output: z.string() }),
   );
@@ -1301,7 +1301,7 @@ test("custom_verdict_data_survives_readback", async ({ server, desk }) => {
   const retained = async (executionId: string): Promise<unknown> => {
     server.flushBifrost();
     const rows = await (await Bifrost.connect()).sql(
-      "SELECT to_json(output) AS output FROM bifrost.verification.execution_outputs WHERE execution_id = $1",
+      "SELECT to_json(output) AS output FROM bifrost.verification.execution_history WHERE kind = 'output' AND execution_id = $1",
       [executionId],
       z.object({ output: z.string() }),
     );

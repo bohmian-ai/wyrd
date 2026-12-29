@@ -217,7 +217,7 @@ mod tests {
     /// Panics when an exchange replays or the checkpoint is hidden.
     #[tokio::test]
     async fn only_the_compaction_checkpoint_is_replayed() {
-        let state = Mutex::new(ExecutionState::fresh());
+        let state = Mutex::new(ExecutionState::default());
         let memory = QueuedSession::new(Arc::new(Recorded(state)));
         let session = SessionId::new("tenant:exec:step:inspect:-:-");
         for turn in [text(Role::User, "task"), exchange("before", "scratch")] {

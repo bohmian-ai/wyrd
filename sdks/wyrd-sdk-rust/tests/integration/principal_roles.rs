@@ -1277,9 +1277,9 @@ struct Parent {
     subject_name: String,
 }
 
-/// Viewer bound at the `support-reply` Service family lets a local User
-/// query, through raw SQL, only the verification records retained under that
-/// family. The administrator sees both Services that share the
+/// Viewer bound at the `support-reply` Service family, beside the grants of
+/// execution records, lets a local User query, through raw SQL, only the
+/// verification records retained under that family. The administrator sees both Services that share the
 /// `no-refund-promise` Verifier. Alice's scans, joins, filters naming the
 /// other family, and counts all see only her family's rows. A table she holds
 /// no grant for is refused.
@@ -1293,6 +1293,7 @@ async fn a_family_bound_viewer_queries_only_that_familys_records() {
     use wyrd_ai::state::DeclareOptions;
     use wyrd_spec::auth::CardPermissionScope;
     use wyrd_spec::ids::CardName;
+    use wyrd_testing::verification::{ExecutionGrant, execution_read};
 
     let deployment =
         Deployment::start_with(WyrdTestServer::builder().with_verification_runtime_for_test())
@@ -1326,6 +1327,20 @@ async fn a_family_bound_viewer_queries_only_that_familys_records() {
         .await
         .expect("rows publish");
 
+    // Execution SQL shows a family's records only beside a grant of each kind.
+    let tenant = deployment.server().data_tenant_id();
+    deployment
+        .server()
+        .seed_role(
+            "execution_records",
+            &[json!({"resource": "bifrost_query", "action": "read", "scope": "all"})],
+        )
+        .await
+        .expect("role seeds");
+    let records = ExecutionGrant::ALL.map(|kind| ScopedRoleAssignment {
+        role: "execution_records".to_owned(),
+        scope: execution_read(tenant, kind).scope,
+    });
     let password = "alice payments password";
     Principals::connect_with(&deployment.admin())
         .await
@@ -1333,13 +1348,15 @@ async fn a_family_bound_viewer_queries_only_that_familys_records() {
         .create_user(&CreateUserRequest {
             username: "alice".to_owned(),
             password: SecretBearer::new(password.to_owned()),
-            assignments: vec![ScopedRoleAssignment {
+            assignments: std::iter::once(ScopedRoleAssignment {
                 role: "viewer".to_owned(),
                 scope: PermissionScope::Card(CardPermissionScope::family(
                     CardKind::Service,
                     CardName::new("support-reply").expect("valid name"),
                 )),
-            }],
+            })
+            .chain(records)
+            .collect(),
         })
         .await
         .expect("an administrator creates Alice");
@@ -1359,16 +1376,16 @@ async fn a_family_bound_viewer_queries_only_that_familys_records() {
             .map(|row| row.subject_name)
             .collect::<BTreeSet<_>>()
     };
-    let results = "SELECT subject_name FROM bifrost.verification.results";
+    let results = "SELECT subject_name FROM bifrost.verification.executions";
     assert_eq!(
         families(&admin, results).await,
         BTreeSet::from(["other-reply".to_owned(), "support-reply".to_owned()])
     );
     for sql in [
         results,
-        "SELECT subject_name FROM bifrost.verification.execution_inputs",
-        "SELECT r.subject_name FROM bifrost.verification.results r \
-         JOIN bifrost.verification.execution_inputs i ON r.execution_id = i.execution_id",
+        "SELECT subject_name FROM bifrost.verification.execution_history",
+        "SELECT r.subject_name FROM bifrost.verification.executions r \
+         JOIN bifrost.verification.execution_history i ON r.execution_id = i.execution_id",
     ] {
         assert_eq!(
             families(&own, sql).await,
@@ -1379,7 +1396,7 @@ async fn a_family_bound_viewer_queries_only_that_familys_records() {
     assert!(
         families(
             &own,
-            "SELECT subject_name FROM bifrost.verification.results \
+            "SELECT subject_name FROM bifrost.verification.executions \
              WHERE subject_name = 'other-reply'"
         )
         .await
@@ -1388,7 +1405,7 @@ async fn a_family_bound_viewer_queries_only_that_familys_records() {
     let count = async |bifrost: &Bifrost| {
         let rows: Vec<Count> = bifrost
             .sql_as(
-                "SELECT COUNT(*) AS n FROM bifrost.verification.results \
+                "SELECT COUNT(*) AS n FROM bifrost.verification.executions \
                  WHERE subject_name = 'support-reply'",
                 &[],
             )
@@ -1398,7 +1415,7 @@ async fn a_family_bound_viewer_queries_only_that_familys_records() {
     };
     let total: Vec<Count> = own
         .sql_as(
-            "SELECT COUNT(*) AS n FROM bifrost.verification.results",
+            "SELECT COUNT(*) AS n FROM bifrost.verification.executions",
             &[],
         )
         .await

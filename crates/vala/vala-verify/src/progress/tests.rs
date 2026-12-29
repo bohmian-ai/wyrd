@@ -1,7 +1,7 @@
 //! One claim's incremental writer against storage and a queue that lose
 //! replies, hold writes and change owner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,33 +15,39 @@ use vala_verify_agent::SessionState as _;
 use vala_verify_eval::{
     BlockClock, Checkpoints as _, DriftChecks, EffectBound, EngineError, Growth,
 };
-use vala_verify_history::{Admission, Candidate, Extent, FRAME_BYTES, Frame, HistoryKey, Pointer};
+use vala_verify_history::{
+    Admission, Candidate, Extent, FRAME_BYTES, Frame, History, HistoryKey, Pointer,
+};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{EvidenceId, ExecutionId, SlotName};
 use wyrd_spec::verification::execution::{
     ExecutedOutcome, InputWait, InvocationSettlement, Producer, Speculation,
 };
-use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord, ExecutionState};
+use wyrd_spec::verification::state::{
+    ApprovalOccurrence, ControlRecord, ExecutionIdentity, ExecutionState,
+};
 use wyrd_spec::verification::{
     TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 
-use super::{HistoryQueue, Recovered, SelectedProgress, Selection};
+use super::{HistoryQueue, SelectedProgress, Selection};
 use crate::dispatch::Dispatcher;
 use crate::dispatch::tests::MemoryScope;
 use crate::engine::tests::{
-    Delivery, LEASE, MemoryHistory, MemoryLease, MemoryQueue, MemoryRecording,
+    Delivery, LEASE, MemoryHistory, MemoryLease, MemoryQueue, MemoryRecording, reference,
 };
-use crate::state::tests::{publish, publish_report, row, succeeded};
+use crate::state::tests::{publish, publish_report, succeeded};
 use crate::{PublicationAcceptance, RunState, StateError, VerificationQueue as _};
 
 /// A claim's live state here.
-pub(crate) type Live = RunState<SelectedProgress<MemoryRecording, MemoryLease>>;
+pub(crate) type Live = RunState<MemoryRecording>;
 
 /// One admitted execution, its storage and its queue.
 pub(crate) struct Admitted {
     /// The execution.
-    key: HistoryKey,
+    pub(crate) key: HistoryKey,
+    /// The exact Cards it was admitted for.
+    pub(crate) identity: ExecutionIdentity,
     /// Its storage.
     pub(crate) recording: MemoryRecording,
     /// Its queue.
@@ -61,6 +67,15 @@ impl Admitted {
         Self::beside(recording, MemoryQueue::default())
     }
 
+    /// As [`Self::new`], over storage that holds every write until a test
+    /// releases it.
+    ///
+    /// # Panics
+    /// As [`Self::new`].
+    pub(crate) fn held() -> Self {
+        Self::beside(MemoryRecording::default(), MemoryQueue::default())
+    }
+
     /// As [`Self::new`], over the shared `recording` and `queue`.
     ///
     /// # Panics
@@ -71,8 +86,15 @@ impl Admitted {
             execution: ExecutionId::new_v7(),
             admission_at: DateTime::UNIX_EPOCH,
         };
+        let identity = ExecutionIdentity {
+            verifier: reference("Verifier"),
+            subject: reference("Service"),
+            deployment_environment: None,
+            group_id: None,
+            owner_card_uid: None,
+        };
         let input = Admission {
-            identity: row().identity,
+            identity: identity.clone(),
             inputs: BTreeMap::new(),
             routes: BTreeMap::new(),
             source: None,
@@ -89,19 +111,29 @@ impl Admitted {
         MemoryQueue::activate(slot, key, input.pointer(), "progress");
         Self {
             key,
+            identity,
             recording,
             queue,
         }
     }
 
     /// The pair the row holds.
-    fn selected(&self) -> Pointer {
+    pub(crate) fn selected(&self) -> Pointer {
         self.queue.selected(self.key)
     }
 
     /// The execution's stored history.
-    fn history(&self) -> &MemoryHistory {
+    pub(crate) fn history(&self) -> &MemoryHistory {
         &self.recording.history
+    }
+
+    /// The progress a claim under `lease` finds selected and advances.
+    ///
+    /// # Panics
+    /// Panics when the row selects nothing.
+    pub(crate) fn progress(&self, lease: &MemoryLease) -> SelectedProgress<MemoryRecording> {
+        let recording = self.recording.clone();
+        SelectedProgress::new(recording, (), lease.clone(), self.key, self.selected())
     }
 
     /// Claim the execution and resume what its row selects.
@@ -109,32 +141,27 @@ impl Admitted {
     /// # Panics
     /// Panics when it is not runnable or its history cannot be read.
     pub(crate) fn claim(&self) -> (Live, MemoryLease) {
-        let (selected, lease) = (self.selected(), self.queue.claim());
-        let history = self.history().inspect(self.key, selected);
-        let history = history.expect("the selected history reads");
-        let state = RunState::resume(
-            SelectedProgress::new(
-                self.recording.clone(),
-                (),
-                lease.clone(),
-                self.key,
-                selected,
-            ),
-            self.key.tenant,
-            crate::StateRow {
-                execution_id: self.key.execution,
-                ..row()
-            },
-            Recovered {
-                position: history.chain,
-                state: history.state,
-                origin: history.admission,
-                memory: Some(history.memory),
-            },
-            Instant::now() + Duration::from_mins(1),
-            CancellationToken::new(),
-        );
+        self.claim_until(CancellationToken::new())
+    }
+
+    /// As [`Self::claim`], until the lease is `lost`.
+    ///
+    /// # Panics
+    /// As [`Self::claim`].
+    pub(crate) fn claim_until(&self, lost: CancellationToken) -> (Live, MemoryLease) {
+        let lease = self.queue.claim();
+        let deadline = Instant::now() + Duration::from_mins(1);
+        let state = RunState::resume(self.progress(&lease), self.stored(), deadline, lost);
         (state, lease)
+    }
+
+    /// The selected history, read back through the shared decoder.
+    ///
+    /// # Panics
+    /// Panics when it cannot be read.
+    pub(crate) fn stored(&self) -> History {
+        let history = self.history().inspect(self.key, self.selected());
+        history.expect("the selected history reads")
     }
 
     /// Assert the row selects exactly what `state` holds, read back through
@@ -143,9 +170,7 @@ impl Admitted {
     /// # Panics
     /// Panics when it does not.
     fn assert_holds(&self, state: &Live, case: &str) {
-        let history = self.history().inspect(self.key, self.selected());
-        let stored = history.expect("the selected history reads").state;
-        assert_eq!(stored, state.snapshot(), "{case}");
+        assert_eq!(self.stored().state, state.snapshot(), "{case}");
     }
 }
 
@@ -479,6 +504,19 @@ async fn divergence_and_refusal_stop_the_writer() {
 /// One change a claim makes to its state, and what it is called.
 type Change = (&'static str, Box<dyn Fn(&Live)>);
 
+/// The occurrence of the approval step for `item`.
+///
+/// # Panics
+/// Panics when the static step name is invalid.
+fn occurrence(item: Option<u32>) -> ApprovalOccurrence {
+    ApprovalOccurrence {
+        step: TaskId::new("sign-off").expect("task id"),
+        item,
+        iteration: None,
+        message: "Ship?".to_owned(),
+    }
+}
+
 /// Every kind of change a claim records before it decides, in an order one
 /// execution could make them.
 ///
@@ -486,12 +524,6 @@ type Change = (&'static str, Box<dyn Fn(&Live)>);
 /// Panics when a static name is invalid; a change panics when it is refused.
 fn changes() -> Vec<Change> {
     let slot = |name: &str| SlotName::new(name).expect("slot");
-    let occurrence = |item| ApprovalOccurrence {
-        step: TaskId::new("sign-off").expect("task id"),
-        item,
-        iteration: None,
-        message: "Ship?".to_owned(),
-    };
     let evidence = EvidenceId::new_v7();
     let turn = |turn: Value| -> Box<dyn Fn(&Live)> {
         Box::new(move |state| state.record("session", turn.clone()).expect("a turn"))
@@ -593,6 +625,46 @@ fn changes() -> Vec<Change> {
         ),
         ("turn after", turn(json!({ "role": "user", "at": 2 }))),
     ]
+}
+
+/// A history that parks ends in its wait however it got there: with the
+/// approval already reached, and again after a resumed claim worked on. A
+/// claim that only rechecks the wait records nothing, however often.
+///
+/// # Panics
+/// Panics when a parked history ends otherwise or a recheck is recorded.
+#[tokio::test(start_paused = true)]
+async fn a_parked_history_ends_in_its_wait() {
+    let admitted = Admitted::new();
+    let park = |state: &Live| {
+        let waited = state.wait(BTreeSet::new(), vec![occurrence(None)]);
+        waited.expect("parked");
+    };
+    let mut advances = 0;
+    for (case, works, parks) in [
+        ("reached", true, true),
+        ("rechecked", false, true),
+        ("rechecked again", false, true),
+        ("released", true, false),
+        ("parked again", false, true),
+    ] {
+        let (state, _lease) = admitted.claim();
+        if works {
+            state.reached(&occurrence(None)).expect("reached");
+            let turn = json!({ "role": "user", "content": case });
+            state.record("session", turn).expect("recorded");
+            advances += 1;
+        }
+        if parks {
+            let parked = admitted.stored().parked;
+            park(&state);
+            advances += usize::from(!works && !parked);
+        }
+        persisted(&state).await.expect(case);
+        assert_eq!(admitted.stored().parked, parks, "{case}");
+        assert_eq!(admitted.queue.advances().len(), advances, "{case}");
+        admitted.queue.expire();
+    }
 }
 
 /// Every kind of change a claim can make reads back as the live state it

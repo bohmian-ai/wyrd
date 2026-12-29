@@ -188,7 +188,7 @@ test("passing window alerts no one", async ({ server, hooks, cards, watch }) => 
   const [requirement] = result.outcome.requirements;
   expect(requirement?.detail?.drift.features.latency?.score).toEqual(expect.any(Number));
   const records = await (await Bifrost.connect()).sql(
-    "SELECT origin FROM bifrost.verification.execution_inputs WHERE execution_id = $1",
+    "SELECT origin FROM bifrost.verification.execution_history WHERE kind = 'input' AND execution_id = $1",
     [result.execution_id],
     z.object({ origin: z.string() }),
   );

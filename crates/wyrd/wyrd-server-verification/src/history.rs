@@ -29,8 +29,8 @@ use uuid::Uuid;
 #[cfg(any(test, feature = "test-support"))]
 use vala_verify::read_history;
 use vala_verify::{
-    Append, HistoryFrames, HistoryLease, HistoryQueue, HistoryRecording, Observed, Selection,
-    StateError, VerificationQueue,
+    Append, HistoryFrames, HistoryLease, HistoryQueue, HistoryRecording, Observed,
+    SelectedProgress, Selection, StateError, VerificationQueue,
 };
 #[cfg(any(test, feature = "test-support"))]
 use vala_verify_history::History;
@@ -43,7 +43,7 @@ use wyrd_runtime::resources::{ByteCharge, ByteLedger, LedgerRefusal};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_server_outbox::{InputActivity, ScribeSink, ScribeTable, ScribeWrite};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{Attribution, Sha256Hex};
+use wyrd_spec::auth::{Attribution, PrincipalId, Sha256Hex};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardUid, ExecutionId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
@@ -51,8 +51,8 @@ use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_U
 use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_spec::verification::state::TerminalSelection;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, Admission, ClaimedProgress, ExecutionLease, GroupActivity, ProgressAdvance,
-    ProgressPointer, SubmittedInput,
+    AcknowledgedInput, Admission, ClaimedExecution, ClaimedProgress, ExecutionLease, GroupActivity,
+    ProgressAdvance, ProgressPointer, SubmittedInput,
 };
 
 use crate::control::service::{CAPACITY_WAIT, ScribeRecording, staging_full};
@@ -255,7 +255,7 @@ pub(crate) fn row(
 ///
 /// The three name one execution, admission instant, input digest and result.
 /// They are not fenced: the outbox delivers a direct execution once.
-pub(crate) struct DirectHistory {
+pub struct DirectHistory {
     /// The admitted input.
     input: Candidate,
     /// The outcome, following that input.
@@ -271,7 +271,7 @@ impl DirectHistory {
     /// # Errors
     /// Returns [`CandidateError`] when either does not encode or fit a
     /// history.
-    pub(crate) fn new(
+    pub fn new(
         key: HistoryKey,
         admission: &InputAdmission,
         selected: &TerminalSelection,
@@ -304,7 +304,7 @@ impl DirectHistory {
     }
 
     /// The published lifecycle.
-    pub(crate) const fn lifecycle(&self) -> &Lifecycle {
+    pub const fn lifecycle(&self) -> &Lifecycle {
         &self.lifecycle
     }
 
@@ -312,7 +312,7 @@ impl DirectHistory {
     ///
     /// # Errors
     /// Returns [`ArrowError`] when a frame does not fit the table.
-    pub(crate) fn rows(
+    pub fn rows(
         &self,
         subject: &CardUid,
     ) -> Result<[Vec<(ScribeTable, StagedRow)>; 2], ArrowError> {
@@ -334,6 +334,7 @@ impl DirectHistory {
 impl HistoryRecording for ScribeRecording {
     type Frames = ScribeFrames;
     type Owner = FrameOwner;
+    type Lease = ProgressLease;
 
     /// The process memory ledger.
     fn ledger(&self) -> &ByteLedger {
@@ -711,6 +712,34 @@ pub(crate) fn selected(
     (key, pointer(progress.selected))
 }
 
+/// The progress of `tenant`'s claimed `run`, recorded through `recording` and
+/// selected under the claim's lease through `commits`. `system` produces it
+/// for the run's subject.
+pub(crate) fn progress(
+    recording: ScribeRecording,
+    commits: GroupCommit,
+    tenant: DataTenantId,
+    run: &ClaimedExecution,
+    system: PrincipalId,
+) -> SelectedProgress<ScribeRecording> {
+    let (key, selected) = selected(tenant, run.lease.execution_id, run.progress);
+    SelectedProgress::new(
+        recording,
+        FrameOwner {
+            parent: run.card_uid.clone(),
+            attribution: Attribution::new(run.attribution.sub_principal_id, system),
+            activity: None,
+        },
+        ProgressLease {
+            commits,
+            tenant,
+            lease: run.lease,
+        },
+        key,
+        selected,
+    )
+}
+
 /// `stored` as Vala names it.
 pub(crate) fn pointer(stored: ProgressPointer) -> Pointer {
     Pointer {
@@ -728,21 +757,6 @@ pub struct ProgressLease {
     tenant: DataTenantId,
     /// The claim, whose token fences every change.
     lease: ExecutionLease,
-}
-
-impl ProgressLease {
-    /// The access of `lease`, claimed for `tenant`.
-    pub(crate) const fn new(
-        commits: GroupCommit,
-        tenant: DataTenantId,
-        lease: ExecutionLease,
-    ) -> Self {
-        Self {
-            commits,
-            tenant,
-            lease,
-        }
-    }
 }
 
 impl HistoryLease for ProgressLease {
@@ -845,6 +859,39 @@ impl StoredHistory {
             selected,
         )
         .await
+    }
+
+    /// The live state of a worker holding the claim `run` of this execution
+    /// until `deadline` or `lost`, over the owners of `state`, recording its
+    /// revisions through `outbox`.
+    ///
+    /// # Errors
+    /// As [`read_history`].
+    ///
+    /// # Panics
+    /// Panics outside a Tokio runtime.
+    pub async fn resume(
+        &self,
+        state: &VerificationState,
+        outbox: Arc<wyrd_server_outbox::ScribeOutbox>,
+        run: &ClaimedExecution,
+        deadline: tokio::time::Instant,
+        lost: tokio_util::sync::CancellationToken,
+    ) -> Result<crate::state::HostedRunState, StateError> {
+        let progress = progress(
+            ScribeRecording::new(outbox, state.resources.workloads().clone()),
+            GroupCommit::new(
+                state.postgres.wyrd(),
+                wyrd_sql::queries::verifier_executions::VerifierExecutionQueue::default(),
+            ),
+            self.key.tenant,
+            run,
+            run.attribution.act_principal_id,
+        );
+        let history = self.recover(pointer(run.progress.selected)).await?;
+        Ok(vala_verify::RunState::resume(
+            progress, history, deadline, lost,
+        ))
     }
 
     /// Every stored frame through revision `newest`, newest revision first,

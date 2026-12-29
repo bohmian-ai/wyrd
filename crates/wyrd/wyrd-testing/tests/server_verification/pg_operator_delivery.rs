@@ -3127,7 +3127,7 @@ async fn operator_permits_cap_each_tenant_without_starving_another() {
 /// Panics when either table cannot be read.
 async fn running(pool: &PgPool, tenant: DataTenantId) -> (i64, i64) {
     sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM wyrd.verifier_executions \
+        "SELECT (SELECT COUNT(*) FROM wyrd.verification_queue \
                   WHERE data_tenant_id = $1 AND status = 'running'), \
                 (SELECT COUNT(*) FROM wyrd.operator_dispatches \
                   WHERE data_tenant_id = $1 AND status = 'running')",

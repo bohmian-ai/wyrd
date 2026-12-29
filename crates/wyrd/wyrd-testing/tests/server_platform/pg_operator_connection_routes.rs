@@ -1746,7 +1746,7 @@ async fn saved_and_draft_tests_need_exactly_their_grants() {
         .expect("tenant connection opens");
     let started: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM wyrd.verification_bindings) \
-              + (SELECT count(*) FROM wyrd.verifier_executions) \
+              + (SELECT count(*) FROM wyrd.verification_queue) \
               + (SELECT count(*) FROM wyrd.operator_dispatches)",
     )
     .fetch_one(&mut **conn.transaction())
@@ -1990,7 +1990,8 @@ async fn destination_reads_cost_the_same_at_one_and_fifty() {
         .uri("/v1/tenants/test-tenant-1/query")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
+            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.executions" })
+                .to_string(),
         ))
         .expect("request builds");
     let response = fixture

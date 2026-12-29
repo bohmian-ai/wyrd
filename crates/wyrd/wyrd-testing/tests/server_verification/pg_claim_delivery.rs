@@ -51,7 +51,7 @@ async fn a_held_settlement_keeps_its_lease_and_slot_until_it_commits() {
              IF current_query() LIKE '%complete_verifier_executions%' THEN \
              PERFORM pg_advisory_xact_lock({SETTLEMENT}); END IF; RETURN NULL; END $$"
         ),
-        "CREATE TRIGGER hold_settlement BEFORE UPDATE ON wyrd.verifier_executions \
+        "CREATE TRIGGER hold_settlement BEFORE UPDATE ON wyrd.verification_queue \
          FOR EACH STATEMENT EXECUTE FUNCTION public.hold_settlement()"
             .to_owned(),
     ] {
@@ -83,13 +83,6 @@ async fn a_held_settlement_keeps_its_lease_and_slot_until_it_commits() {
 
     harness.wait_advisory_waiter(SETTLEMENT).await;
     let selected = harness.state(first).await.terminal.expect("a selection");
-    let result = selected.result_id.to_string();
-    let (outputs, verdicts) = harness.retained_result(&result).await;
-    assert_eq!(
-        (outputs, verdicts.len()),
-        (1, 1),
-        "the result is durable before its settlement"
-    );
     let (token, expiry) = harness.lease(first).await;
     assert!(token.is_some(), "the claim holds its lease");
     tokio::time::sleep(lease * 2).await;
@@ -108,6 +101,7 @@ async fn a_held_settlement_keeps_its_lease_and_slot_until_it_commits() {
         let row = harness.wait_execution(run, status("completed")).await;
         assert_eq!(row.attempts, 1, "{run} completes on its first attempt");
     }
+    let published = harness.results(2).await;
     runtime.stop().await;
     assert_eq!(script.entered(), 2, "each execution computes once");
     let commits: Vec<(uuid::Uuid, String)> =
@@ -129,7 +123,11 @@ async fn a_held_settlement_keeps_its_lease_and_slot_until_it_commits() {
         settled < at(second, "running")[0],
         "the waiting execution is claimed once the slot frees: {commits:?}"
     );
-    assert_eq!(harness.retained_result(&result).await, (1, verdicts));
+    assert_eq!(
+        published[0],
+        selected.result_id.as_uuid(),
+        "the result selected before the settlement is the one published"
+    );
 }
 
 /// A claim that loses its lease keeps its execution slot until the host work
@@ -163,7 +161,7 @@ async fn a_lost_lease_keeps_its_slot_until_started_host_work_ends() {
     wait_until("the first claim", || script.entered() == 1).await;
     let second = harness.submit().await;
     sqlx::query(
-        "UPDATE wyrd.verifier_executions SET lease_token = gen_random_uuid(), \
+        "UPDATE wyrd.verification_queue SET lease_token = gen_random_uuid(), \
          lease_expires_at = statement_timestamp() + INTERVAL '1 hour' WHERE execution_id = $1",
     )
     .bind(first.as_uuid())
@@ -191,7 +189,7 @@ async fn a_lost_lease_keeps_its_slot_until_started_host_work_ends() {
 /// the first claim's settlement never commits, so after its lease expires
 /// another claim delivers the recorded selection. That claim asks the model
 /// nothing, and the execution completes with the same identity, times and
-/// detail, retained once.
+/// detail, readable only then and retained once.
 ///
 /// A test-only trigger fails every completion of the first attempt, and its
 /// sequence counts them: a claim offers one only once its result is durable.
@@ -263,7 +261,7 @@ async fn a_redelivered_result_is_judged_once() {
         "CREATE FUNCTION public.fail_first_attempt() RETURNS trigger LANGUAGE plpgsql \
          SECURITY DEFINER AS $$ BEGIN PERFORM nextval('public.failed_settlements'); \
          RAISE EXCEPTION 'test-only settlement failure'; END $$",
-        "CREATE TRIGGER fail_first_attempt BEFORE UPDATE ON wyrd.verifier_executions \
+        "CREATE TRIGGER fail_first_attempt BEFORE UPDATE ON wyrd.verification_queue \
          FOR EACH ROW WHEN (NEW.status = 'completed' AND NEW.attempts = 1) \
          EXECUTE FUNCTION public.fail_first_attempt()",
     ] {
@@ -278,12 +276,8 @@ async fn a_redelivered_result_is_judged_once() {
         server
             .retained_records(
                 fixture.seed.tenant(),
-                "SELECT CAST(r.result_id AS VARCHAR), r.verdict, \
-                 CAST(r.started_at AS VARCHAR), CAST(r.ended_at AS VARCHAR), \
-                 CAST(o.result_id AS VARCHAR) \
-                 FROM bifrost.verification.results r \
-                 JOIN bifrost.verification.execution_outputs o \
-                 ON o.execution_id = r.execution_id"
+                "SELECT CAST(result_id AS VARCHAR), output \
+                 FROM bifrost.verification.execution_history WHERE kind = 'output'"
                     .to_owned(),
             )
             .await
@@ -322,9 +316,12 @@ async fn a_redelivered_result_is_judged_once() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(judgments().await, 1, "one initial judgment");
-    let (selected, delivered) = (selection(run).await, retained().await);
-    assert_eq!(delivered.len(), 1, "{delivered:?}");
-    assert_eq!(delivered[0][1].as_deref(), Some("passed"));
+    let selected = selection(run).await;
+    assert_eq!(
+        retained().await,
+        Vec::<Vec<Option<String>>>::new(),
+        "a selected outcome nothing settled is not readable"
+    );
 
     fixture
         .seed
@@ -335,7 +332,14 @@ async fn a_redelivered_result_is_judged_once() {
     assert_eq!(row.attempts, 2, "another claim completes it");
     assert_eq!(judgments().await, 1, "no judgment on redelivery");
     assert_eq!(selection(run).await, selected, "the selection is unchanged");
-    assert_eq!(retained().await, delivered, "the result is retained once");
+    let delivered = retained().await;
+    let [output] = delivered.as_slice() else {
+        panic!("the result is retained once: {delivered:?}");
+    };
+    assert_eq!(output[0], Some(selected.result_id.to_string()));
+    let output: Value =
+        serde_json::from_str(output[1].as_deref().expect("an output")).expect("output JSON");
+    assert_eq!(output["requirements"][0]["outcome"], "passed", "{output}");
     assert_eq!(row.result_id, Some(selected.result_id.as_uuid()));
     let details = visible_details(&server, &jwt, &run.to_string()).await;
     assert!(details.to_string().contains(REASON), "{details}");

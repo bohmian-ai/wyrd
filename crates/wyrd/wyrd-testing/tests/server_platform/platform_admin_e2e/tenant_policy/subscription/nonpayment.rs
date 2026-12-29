@@ -516,7 +516,7 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
     assert_eq!(within_propagation(&refused(), probe).await, refused());
     assert!(held.offers.is_empty(), "it pays its invoice instead");
     assert!(
-        counted(srv, &admin, "bifrost.verification.results")
+        counted(srv, &admin, "bifrost.verification.executions")
             .await
             .is_ok()
     );
@@ -816,7 +816,7 @@ async fn a_known_workspace_is_admitted_from_memory_at_every_boundary() {
     let admin = user(srv, "warm-admin", &["admin"]).await;
     let (_, judged) = judgeable(srv).await;
     capture.capture_call().await.expect("the Gateway answers");
-    let results = "bifrost.verification.results";
+    let results = "bifrost.verification.executions";
     assert_eq!(export(srv, &admin).await.0, StatusCode::OK);
     srv.flush_bifrost().await.expect("the span lands");
     let seeded = "bifrost.traces.spans WHERE name = 'live work'";

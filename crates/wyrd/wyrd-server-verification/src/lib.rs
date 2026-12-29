@@ -52,7 +52,7 @@ pub use gateway_caller::ServerWyrdGatewayCaller;
 pub use github_delivery::GithubDeliveries;
 pub use github_pull_requests::GithubPullRequests;
 #[cfg(any(test, feature = "test-support"))]
-pub use history::{FrameOwner, StoredHistory};
+pub use history::{DirectHistory, FrameOwner, StoredHistory};
 pub use hosted::HostedLimits;
 #[cfg(any(test, feature = "test-support"))]
 pub use runtime::CapabilityCrash;

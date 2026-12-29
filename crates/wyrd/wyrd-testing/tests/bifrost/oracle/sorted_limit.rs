@@ -14,11 +14,11 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use wyrd_client::WyrdClient;
 use wyrd_server_outbox::scribe_outbox::{ScribeSink, ScribeTable, ScribeWrite};
-use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::results::ResultRun;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PrincipalId};
 use wyrd_spec::card::verifier::Check;
-use wyrd_spec::ids::{BindingId, CardUid, ExecutionId};
+use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, VerificationResultId};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::verification::TaskId;
@@ -28,7 +28,7 @@ use wyrd_spec::verification::execution::{
 };
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, ScribeCacheMode, WyrdTestCluster};
-use wyrd_testing::verification::VerificationFixture;
+use wyrd_testing::verification::{RecordedExecution, VerificationFixture, execution_at, recorded};
 
 use crate::support::{JourneyError, client, compact_sealed_batch, file_tier_counts, render_rows};
 
@@ -131,8 +131,8 @@ async fn prove_sorted_limits() -> Result<(), JourneyError> {
     let tenant = cluster.data_tenant_id();
     for (namespace, name) in [
         ("github", "pull_request_reviews"),
-        ("verification", "results"),
-        ("verification", "execution_outputs"),
+        ("verification", "executions"),
+        ("verification", "execution_history"),
     ] {
         server
             .ensure_builtin_table_for_test(tenant, namespace, name)
@@ -179,7 +179,7 @@ async fn prove_sorted_limits() -> Result<(), JourneyError> {
             server.flush_bifrost().await?;
         }
         if day == 2 {
-            for table in ["pull_request_reviews", "results", "execution_outputs"] {
+            for table in ["pull_request_reviews", "executions", "execution_history"] {
                 let (_, hot) = file_tier_counts(&cluster, tenant, table).await?;
                 compact_sealed_batch(&cluster, tenant, table, hot).await?;
             }
@@ -194,7 +194,7 @@ async fn prove_sorted_limits() -> Result<(), JourneyError> {
         written.elapsed()
     );
     cluster.refresh_oracle_snapshots().await?;
-    for table in ["pull_request_reviews", "results", "execution_outputs"] {
+    for table in ["pull_request_reviews", "executions", "execution_history"] {
         let (published, hot) = file_tier_counts(&cluster, tenant, table).await?;
         println!("tiers {table}: published inputs {published}, hot files {hot}");
     }
@@ -240,15 +240,15 @@ async fn prove_sorted_limits() -> Result<(), JourneyError> {
     newest.sort_unstable();
     let binding = writer.active_binding;
     let results = format!(
-        "SELECT execution_id, ended_at FROM bifrost.verification.results \
-         WHERE binding_id = '{binding}' AND ended_at <= TIMESTAMP '{}' \
+        "SELECT execution_id, ended_at FROM bifrost.verification.executions \
+         WHERE result_id IS NOT NULL AND binding_id = '{binding}' AND ended_at <= TIMESTAMP '{}' \
          ORDER BY ended_at DESC LIMIT 30",
         at(upper)
     );
     let drift_rows = format!(
         "SELECT r.execution_id, r.ended_at, r.window_start, r.window_end, to_json(o.output) AS output \
-         FROM bifrost.verification.results r JOIN bifrost.verification.execution_outputs o \
-         ON o.result_id = r.result_id \
+         FROM bifrost.verification.executions r JOIN bifrost.verification.execution_history o \
+         ON o.result_id = r.result_id AND o.kind = 'output' \
          WHERE r.binding_id = '{binding}' AND r.ended_at <= TIMESTAMP '{}' \
          ORDER BY r.ended_at DESC LIMIT 30",
         at(upper)
@@ -417,7 +417,7 @@ impl SeedWriter<'_> {
             {
                 observed_at = previous;
             }
-            let execution = ExecutionId::new_v7();
+            let execution = execution_at(observed_at);
             let generation = uuid::Uuid::now_v7().to_string();
             let execution_text = execution.to_string();
             let rows = PullRequestReview {
@@ -455,8 +455,8 @@ impl SeedWriter<'_> {
                 );
             }
             if active {
-                let ended = observed_at + chrono::Duration::seconds(30);
-                self.stage_result(&outbox, execution, Some(self.active_binding), ended)?;
+                let ended =
+                    self.stage_result(&outbox, execution, self.active_binding, observed_at)?;
                 results.push((ended, execution_text));
                 previous = Some(observed_at);
             }
@@ -468,12 +468,12 @@ impl SeedWriter<'_> {
         }
         for index in 0..UNRELATED_RESULTS_PER_DAY {
             let offset = i32::try_from(index).map_err(|_| "too many rows")?;
-            let ended = start + (span / 200) * offset;
+            let admitted = start + (span / 200) * offset;
             self.stage_result(
                 &outbox,
-                ExecutionId::new_v7(),
-                Some(BindingId::new_v7()),
-                ended,
+                execution_at(admitted),
+                BindingId::new_v7(),
+                admitted,
             )?;
         }
         let lost = outbox
@@ -485,8 +485,8 @@ impl SeedWriter<'_> {
         Ok((generations, results))
     }
 
-    /// Stages one passed result of `execution` under `binding`, ending at
-    /// `ended`, with its output row.
+    /// Stages the whole history of `execution`, admitted under `binding` at
+    /// `admitted` and passed half a minute later; returns when it ended.
     ///
     /// # Errors
     ///
@@ -495,9 +495,9 @@ impl SeedWriter<'_> {
         &self,
         outbox: &Arc<wyrd_server_outbox::scribe_outbox::ScribeOutbox>,
         execution: ExecutionId,
-        binding: Option<BindingId>,
-        ended: DateTime<Utc>,
-    ) -> Result<(), JourneyError> {
+        binding: BindingId,
+        admitted: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, JourneyError> {
         let outcome = ExecutedOutcome {
             verdict: VerificationVerdict::Passed,
             requirements: vec![ExecutedRequirement {
@@ -524,33 +524,34 @@ impl SeedWriter<'_> {
             steps: Vec::new(),
             evidence: BTreeMap::new(),
         };
-        let payload = ResultPayloadBuilder::new(
+        let ended = admitted + chrono::Duration::seconds(30);
+        let rows = RecordedExecution::new(
+            self.tenant,
             ResultRun {
-                execution_id: execution,
                 run_id: None,
+                verifier_uid: &self.verifier_uid,
                 verifier_version: "1.0.0",
                 card_uid: &self.subject,
                 subject: None,
                 owner_card_uid: Some(&self.subject),
                 group_id: None,
                 deployment_environment: None,
-                binding_id: binding,
+                binding_id: Some(binding),
                 trigger: None,
                 window: None,
             },
-            &self.verifier_uid,
-            ended - chrono::Duration::seconds(5),
-            ended,
+            admitted,
         )
-        .build(&outcome)?;
+        .identified(execution)
+        .completed(
+            VerificationResultId::new_v7(),
+            (ended - chrono::Duration::seconds(5), ended),
+            &outcome,
+        );
         outbox.stage(
             self.tenant,
-            ScribeWrite::Result {
-                payload,
-                attribution: Attribution::direct(self.system),
-                acked: std::sync::Mutex::new(None),
-            },
+            recorded(rows, Attribution::direct(self.system)),
         );
-        Ok(())
+        Ok(ended)
     }
 }

@@ -210,37 +210,6 @@ impl PgFixture {
         Self::start_seeded(data_tenant_id, tenant_slug).await
     }
 
-    /// Start a fixture whose Verifier execution queue selects progress: the
-    /// ordinary migrations and then the prospective `verification_progress`,
-    /// applied to this database alone.
-    ///
-    /// Every handle it hands out, [`Self::fresh_runtime_handles`] included,
-    /// names the queue relation that migration installs.
-    ///
-    /// # Errors
-    /// Returns [`FixtureError`] when fixture startup or the migration fails.
-    pub async fn start_selecting_progress() -> Result<Self, FixtureError> {
-        let mut fixture = Self::start().await?;
-        fixture.apply_verification_progress().await?;
-        fixture.wyrd = fixture.wyrd.with_selected_progress();
-        Ok(fixture)
-    }
-
-    /// Apply the prospective `verification_progress` migration to this
-    /// database under the migration lease, leaving its handles unchanged.
-    ///
-    /// # Errors
-    /// Returns [`SqlError`] when the lease or the migration fails.
-    pub async fn apply_verification_progress(&self) -> Result<(), SqlError> {
-        let mut lease = self
-            .operator_pool
-            .migration_lease(MIGRATION_LEASE_WAIT)
-            .await?;
-        let migrated = wyrd_sql::migrate_verification_progress(&mut lease).await;
-        let released = lease.release().await;
-        migrated.and(released)
-    }
-
     /// Start a fixture with a caller-supplied tenant slug.
     ///
     /// The tenant isolation key is still generated as a UUIDv7
@@ -363,10 +332,7 @@ impl PgFixture {
     /// or either fresh runtime pool graph cannot connect.
     pub async fn fresh_runtime_handles(&self) -> Result<(WyrdPostgres, ValaPostgres), SqlError> {
         let dsns = self.runtime_dsns()?;
-        let mut wyrd = WyrdPostgres::connect_from_dsns(&dsns).await?;
-        if self.wyrd.selects_progress() {
-            wyrd = wyrd.with_selected_progress();
-        }
+        let wyrd = WyrdPostgres::connect_from_dsns(&dsns).await?;
         let vala = ValaPostgres::connect_from_dsns(&dsns).await?;
         Ok((wyrd, vala))
     }
@@ -1319,9 +1285,9 @@ mod pg_tests {
                 "tenants",
             ),
             (
-                "CREATE POLICY widened ON wyrd.verifier_executions USING (true)",
-                "DROP POLICY widened ON wyrd.verifier_executions",
-                "verifier_executions",
+                "CREATE POLICY widened ON wyrd.verification_queue USING (true)",
+                "DROP POLICY widened ON wyrd.verification_queue",
+                "verification_queue",
             ),
             (
                 "GRANT TRUNCATE ON wyrd.cards TO wyrd_tenant",

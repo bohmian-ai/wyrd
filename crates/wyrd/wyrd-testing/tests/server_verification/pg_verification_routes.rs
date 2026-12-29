@@ -326,11 +326,12 @@ pub(crate) async fn read_response(server: &WyrdTestServer, jwt: &str, uri: &str)
 ///
 /// Enqueue answers before Scribe acknowledges the inputs and the batched
 /// writer accepts the submission, so the status read answers not found until
-/// then; this polls through that window.
+/// then, and visibility unavailable when the execution advances during the
+/// read. This polls through both, as an SDK wait does.
 ///
 /// # Panics
 /// Panics when the execution is not readable within [`VISIBLE`] or a read
-/// answers anything but OK or the execution-not-found refusal.
+/// answers anything but OK or those two refusals.
 async fn visible_execution(server: &WyrdTestServer, jwt: &str, execution: ExecutionId) -> Value {
     let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + VISIBLE;
@@ -339,13 +340,17 @@ async fn visible_execution(server: &WyrdTestServer, jwt: &str, execution: Execut
         if status == StatusCode::OK {
             return body;
         }
-        assert_eq!(
-            body["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
+        assert!(
+            [
+                "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
+                "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE",
+            ]
+            .contains(&body["code"].as_str().unwrap_or_default()),
             "{status}: {body}"
         );
         assert!(
             tokio::time::Instant::now() < deadline,
-            "execution {execution} never became readable"
+            "execution {execution} never became readable: {body}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -476,7 +481,7 @@ async fn execution_identity(
         .expect("tenant connection opens");
     let row = sqlx::query_as(
         "SELECT origin, owner_card_uid, binding_id, sub_principal_id \
-           FROM wyrd.verifier_executions WHERE execution_id = $1",
+           FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(execution.as_uuid())
     .fetch_one(&mut **conn.transaction())
@@ -616,17 +621,21 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
     server.shutdown().await.expect("test server shuts down");
 }
 
-/// Count the tenant's retained `bifrost.verification.execution_inputs` rows,
-/// in total and for `execution`, after the Scribe outbox settles.
+/// Count the tenant's stored execution inputs, in total and for `execution`,
+/// after the Scribe outbox settles. It reads as SYSTEM, so one whose lifecycle
+/// no runtime has published counts too. An input counts once however many
+/// frames store it.
 ///
 /// # Panics
 /// Panics when staged writes do not publish or the rows cannot be read.
 pub(crate) async fn input_rows(server: &WyrdTestServer, execution: ExecutionId) -> (usize, usize) {
     server.flush_bifrost().await.expect("inputs publish");
     let rows = server
-        .retained_records(
+        .retained_system_records(
             server.data_tenant_id(),
-            "SELECT execution_id FROM bifrost.verification.execution_inputs".to_owned(),
+            "SELECT execution_id FROM bifrost.verification.execution_history \
+             WHERE kind = 'input' AND ordinal = 0"
+                .to_owned(),
         )
         .await
         .expect("inputs rows read");
@@ -665,6 +674,30 @@ async fn staging_refusal_recovers_the_same_enqueue_identity() {
         .expect("test server starts");
     let fixture = Fixture::seed(&server).await;
     let (_, jwt) = user(&server, "vr-pressure", &["editor"]).await;
+    // More work than one execution can record.
+    let wide = fixture
+        .seed
+        .verifier(
+            "vr-wide",
+            &json!({
+                "inputs": { "answer": { "type": "json" } },
+                "steps": [{
+                    "id": "wide", "foreach": { "count": 25_000 },
+                    "action": {
+                        "kind": "code", "entrypoint": "f",
+                        "source": { "inline": "def f(n):\n    return n\n" },
+                        "inputs": { "n": "inputs.answer" }
+                    }
+                }],
+                "requirements": [{
+                    "id": "ran", "statement": "It ran.",
+                    "check": { "kind": "assert", "path": "steps.wide.status",
+                               "operator": "equals", "expected": "succeeded" }
+                }]
+            }),
+        )
+        .await
+        .expect("the wide Verifier registers");
     server.flush_bifrost().await.expect("setup settles");
 
     let body = fixture.request(&fixture.assertion, json!(1));
@@ -685,9 +718,7 @@ async fn staging_refusal_recovers_the_same_enqueue_identity() {
         .reserve(ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY * taken / of)
         .expect("the settled share is free");
     let (status, refused) = enqueue(&server, &jwt, &body, Some("vr-pressure-0001")).await;
-    // Nests past what a Variant can hold, inside the body limit.
-    let oversized = (0..100).fold(json!(1), |value, _| json!([value]));
-    let oversized = fixture.request(&fixture.assertion, oversized);
+    let oversized = fixture.request(&wide, json!(1));
     let (invalid, reason) = enqueue(&server, &jwt, &oversized, None).await;
     drop(share);
     assert_eq!(
@@ -3640,16 +3671,13 @@ async fn details_preserve_retained_execution_evidence() {
 
 /// Details report absence rather than empty evidence when what they read was
 /// never retained. A known queued execution that has not run keeps its
-/// pending status without a result while its details are not found; a
-/// completed execution whose retained result is unavailable keeps its
-/// completed status without a result while its details are not found; and a
+/// pending status without a result while its details are not found, and a
 /// direct execution whose result recording is refused still answers its
 /// compact judgment at once, while its details are not found until the
 /// recording lands.
 ///
 /// The queued execution stays queued because this server runs no Verifier
-/// runner. The unavailable result is a completed row naming a result no
-/// record holds. Recording is refused by the Scribe WAL disk-full breaker.
+/// runner. Recording is refused by the Scribe WAL disk-full breaker.
 ///
 /// # Panics
 /// Panics when the server fails to start, a fixture write fails, a route
@@ -3681,27 +3709,6 @@ async fn details_report_absence_when_retained_records_are_missing() {
     assert_eq!(state.get("result"), None, "{state}");
     let details = format!("/v1/tenants/test-tenant-1/verification/executions/{queued}/details");
     not_found("queued", &get(&server, &jwt, &details).await);
-
-    let pool = server
-        .pg_fixture()
-        .superuser_pool()
-        .expect("superuser pool opens");
-    let completed = sqlx::query(
-        "UPDATE wyrd.verifier_executions SET status = 'completed', \
-         result_id = $2, error = NULL, next_attempt_at = NULL, \
-         lease_token = NULL, lease_expires_at = NULL, settled_at = statement_timestamp() \
-         WHERE execution_id = $1",
-    )
-    .bind(queued.as_uuid())
-    .bind(Uuid::now_v7())
-    .execute(&pool)
-    .await
-    .expect("execution completes");
-    assert_eq!(completed.rows_affected(), 1);
-    let state = visible_execution(&server, &jwt, queued).await;
-    assert_eq!(state["status"], "completed", "{state}");
-    assert_eq!(state.get("result"), None, "{state}");
-    not_found("unretained", &get(&server, &jwt, &details).await);
 
     server
         .trip_bifrost_wal_disk_full_for_test()

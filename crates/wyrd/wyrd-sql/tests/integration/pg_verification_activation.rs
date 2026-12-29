@@ -73,9 +73,7 @@ async fn held(conn: &mut TenantConn<'_>, execution: ExecutionId) -> Option<Held>
 /// the first, or a stale skip moves an edited schedule.
 #[tokio::test]
 async fn a_scheduled_occurrence_selects_its_input_once() {
-    let fixture = PgFixture::start_selecting_progress()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -149,7 +147,7 @@ async fn a_scheduled_occurrence_selects_its_input_once() {
     let [claimed] = &claimed[..] else {
         panic!("one execution runs: {claimed:?}");
     };
-    let progress = claimed.progress.expect("a claim carries its selection");
+    let progress = claimed.progress;
     assert_eq!(
         progress.selected,
         ProgressPointer {
@@ -182,9 +180,7 @@ async fn a_scheduled_occurrence_selects_its_input_once() {
 /// Panics when a repeat is refused, dispatches again, or is a new version.
 #[tokio::test]
 async fn a_repeated_completion_keeps_its_dispatches_and_version() {
-    let fixture = PgFixture::start_selecting_progress()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -263,9 +259,7 @@ async fn a_repeated_completion_keeps_its_dispatches_and_version() {
 /// Panics when the binding names the execution admitted before midnight.
 #[tokio::test]
 async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
-    let fixture = PgFixture::start_selecting_progress()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -358,9 +352,7 @@ async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
 /// admission instant differs.
 #[tokio::test]
 async fn an_ended_reservation_never_selects_a_late_input() {
-    let fixture = PgFixture::start_selecting_progress()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -381,7 +373,7 @@ async fn an_ended_reservation_never_selects_a_late_input() {
     let late = [(first[0], input(1)), (first[1], input(2))];
     for activated in [&first[1..], &[]] {
         let selected = queue
-            .select_pull_request_inputs(&mut conn, &late)
+            .activate_pull_requests(&mut conn, &late)
             .await
             .expect("activation runs");
         assert_eq!(selected, activated, "only what waits, and once");
@@ -431,7 +423,7 @@ async fn an_ended_reservation_never_selects_a_late_input() {
         .map(|execution| (*execution, input(3)))
         .collect();
     let selected = queue
-        .select_pull_request_inputs(&mut conn, &late)
+        .activate_pull_requests(&mut conn, &late)
         .await
         .expect("activation runs");
     assert!(selected.is_empty(), "ended work is revived: {selected:?}");
@@ -465,9 +457,7 @@ async fn an_ended_reservation_never_selects_a_late_input() {
 async fn activating_a_generation_costs_one_statement_at_any_size() {
     let capture = StatementCapture::installed(&["measured"]);
     for count in [1_usize, 50] {
-        let fixture = PgFixture::start_selecting_progress()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let actor = actor(fixture.data_tenant_id());
         let queue = VerifierExecutionQueue::default();
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -478,7 +468,7 @@ async fn activating_a_generation_costs_one_statement_at_any_size() {
         let inputs: Vec<_> = members.iter().map(|member| (*member, input(1))).collect();
         capture.take();
         let mut selected = queue
-            .select_pull_request_inputs(&mut conn, &inputs)
+            .activate_pull_requests(&mut conn, &inputs)
             .instrument(tracing::info_span!("measured"))
             .await
             .expect("activation runs");

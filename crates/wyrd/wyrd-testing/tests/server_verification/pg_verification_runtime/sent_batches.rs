@@ -1,18 +1,48 @@
-//! Readers of the result batches a run submitted to Scribe.
+//! Readers of the batches a runtime submitted to Scribe.
 
 use std::collections::BTreeSet;
 
+use arrow::ipc::reader::StreamReader;
+use arrow::record_batch::RecordBatch;
+use uuid::Uuid;
 use wyrd_server_verification::fault::SentBatch;
 
-/// The `result_id` every row of one submitted result batch carries.
+/// One submitted version of an execution's lifecycle.
+#[derive(Debug)]
+pub(super) struct SentVersion {
+    /// The execution.
+    pub(super) execution_id: Uuid,
+    /// Its version, greater for every later change.
+    pub(super) lifecycle_version: i64,
+    /// The status it was committed with.
+    pub(super) status: String,
+    /// The winning result, on a completed execution's end alone.
+    pub(super) result_id: Option<Uuid>,
+    /// That result's verdict, empty without one.
+    pub(super) verdict: String,
+}
+
+/// Every version one submitted `executions` batch carries.
 ///
 /// # Panics
-/// Panics when [`sent_values`] does, or the batch's rows name more than one
-/// result.
-pub(super) fn sent_result_id(sent: &SentBatch) -> String {
-    let mut ids = sent_values(sent, "result_id");
-    assert_eq!(ids.len(), 1, "one batch names one result: {ids:?}");
-    ids.pop_first().expect("one result identity")
+/// Panics when the batch is not an Arrow IPC stream of lifecycle versions.
+pub(super) fn sent_versions(sent: &SentBatch) -> Vec<SentVersion> {
+    let mut versions = Vec::new();
+    for batch in batches(sent) {
+        for row in 0..batch.num_rows() {
+            let text = |column: &str| rendered(&batch, column, row);
+            versions.push(SentVersion {
+                execution_id: text("execution_id").parse().expect("an execution"),
+                lifecycle_version: text("lifecycle_version").parse().expect("a version"),
+                status: text("status"),
+                result_id: Some(text("result_id"))
+                    .filter(|id| !id.is_empty())
+                    .map(|id| id.parse().expect("a result")),
+                verdict: text("verdict"),
+            });
+        }
+    }
+    versions
 }
 
 /// The distinct rendered values of `column` across one submitted batch.
@@ -20,19 +50,30 @@ pub(super) fn sent_result_id(sent: &SentBatch) -> String {
 /// # Panics
 /// Panics when the batch is not an Arrow IPC stream with `column`.
 pub(super) fn sent_values(sent: &SentBatch, column: &str) -> BTreeSet<String> {
-    let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(&sent.bytes), None)
-        .expect("a sent batch is an Arrow IPC stream");
-    let mut values = BTreeSet::new();
-    for batch in reader {
-        let batch = batch.expect("the stream decodes");
-        let array = batch
-            .column_by_name(column)
-            .unwrap_or_else(|| panic!("a {column} column"));
-        for row in 0..batch.num_rows() {
-            values.insert(
-                arrow::util::display::array_value_to_string(array, row).expect("the value renders"),
-            );
-        }
-    }
-    values
+    batches(sent)
+        .iter()
+        .flat_map(|batch| (0..batch.num_rows()).map(|row| rendered(batch, column, row)))
+        .collect()
+}
+
+/// The rows of one submitted batch.
+///
+/// # Panics
+/// Panics when it is not an Arrow IPC stream.
+fn batches(sent: &SentBatch) -> Vec<RecordBatch> {
+    StreamReader::try_new(std::io::Cursor::new(&sent.bytes), None)
+        .expect("a sent batch is an Arrow IPC stream")
+        .collect::<Result<_, _>>()
+        .expect("the stream decodes")
+}
+
+/// `column` of `row` as text, empty when null.
+///
+/// # Panics
+/// Panics when `batch` has no such column or its value does not render.
+fn rendered(batch: &RecordBatch, column: &str, row: usize) -> String {
+    let array = batch
+        .column_by_name(column)
+        .unwrap_or_else(|| panic!("a {column} column"));
+    arrow::util::display::array_value_to_string(array, row).expect("the value renders")
 }

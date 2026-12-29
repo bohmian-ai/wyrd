@@ -1576,7 +1576,7 @@ async fn v3_row_lineage_survives_repeated_rewrite() {
     let builtin = fixture
         .seal_builtin_table(
             BifrostNamespace::Verification,
-            "results",
+            "approvals",
             0,
             builtin_files,
             3,
@@ -1593,7 +1593,7 @@ async fn v3_row_lineage_survives_repeated_rewrite() {
     .await;
     let mut tables = [
         LineageTable::new(fixture.binding.clone(), "value"),
-        LineageTable::new(builtin, "result_id"),
+        LineageTable::new(builtin, "approval_id"),
     ];
     assert_eq!(
         tables[0].load(fixture).await.metadata().format_version(),
@@ -1631,7 +1631,7 @@ async fn v3_row_lineage_survives_repeated_rewrite() {
             fixture
                 .seal_builtin_table(
                     BifrostNamespace::Verification,
-                    "results",
+                    "approvals",
                     builtin_files,
                     1,
                     3,

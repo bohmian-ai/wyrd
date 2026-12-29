@@ -927,6 +927,10 @@ impl datafusion::physical_optimizer::PhysicalOptimizerRule for LiveUnionBoundary
     /// left above such a union onto each of its inputs, and pushes the
     /// leading key of a sort above such a union into its non-live siblings.
     ///
+    /// A union that wrapping would leave without an ordering or a constant it
+    /// provides is not wrapped: an operator above may rely on either, so its
+    /// siblings are read on the leader instead.
+    ///
     /// `DataFusion` moves a projection below a union only when it narrows
     /// the columns, so a projection computing a Variant path stays above
     /// and the live leaf would ship the whole root. Below the union,
@@ -996,13 +1000,29 @@ impl datafusion::physical_optimizer::PhysicalOptimizerRule for LiveUnionBoundary
             if !live {
                 return Ok(Transformed::no(node));
             }
-            node.replace_children(
+            let wrapped = Arc::clone(&node).replace_children(
                 children,
                 datafusion::physical_plan::ReplaceChildrenOptions::new(
                     datafusion::physical_plan::ChildrenPropertiesMode::Recompute,
                 ),
-            )
-            .map(Transformed::yes)
+            )?;
+            // Merging partitions forgets a column known constant only within
+            // each of them, such as a cast literal, and any ordering that
+            // rests on it.
+            let had = &node.properties().eq_properties;
+            let has = &wrapped.properties().eq_properties;
+            let mut kept = had
+                .constants()
+                .iter()
+                .all(|constant| has.is_expr_constant(&constant.expr).is_some());
+            for ordering in had.oeq_class().iter() {
+                kept = kept && has.ordering_satisfy(ordering.clone())?;
+            }
+            Ok(if kept {
+                Transformed::yes(wrapped)
+            } else {
+                Transformed::no(node)
+            })
         })
         .map(|transformed| transformed.data)
     }

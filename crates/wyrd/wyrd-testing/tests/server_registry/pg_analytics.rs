@@ -3312,168 +3312,10 @@ async fn run_starters(server: &WyrdTestServer, jwt: &str, range: &Value) -> Valu
     run
 }
 
-/// Home counts an execution when it completed, once, by the result its
-/// lineage selected. One accepted three hours ago that completed inside the
-/// last hour counts, although its input lies outside the range. A queued one
-/// judged twice inside the range counts only as the verdict its checkpoint
-/// selected. One completed before the range, and a queued result no
-/// checkpoint selected, never count.
-///
-/// # Panics
-/// Panics when seeding or the route fails, or a count differs.
-#[tokio::test(flavor = "multi_thread")]
-async fn home_outcomes_count_each_execution_by_its_winning_result() {
-    use std::sync::{Arc, Mutex};
-
-    use wyrd_server_outbox::Checkpoint;
-    use wyrd_server_outbox::scribe_outbox::ScribeWrite;
-    use wyrd_server_verification::inputs::{GroupSelector, SelectionRange};
-    use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
-    use wyrd_server_verification::state::revision_batch;
-    use wyrd_spec::auth::Attribution;
-    use wyrd_spec::ids::{ExecutionId, VerificationResultId};
-    use wyrd_spec::verification::execution::ExecutedOutcome;
-
-    let server = start().await;
-    let (_, alice) = user(&server, "ho-alice", &["admin"]).await;
-    let fixture = wyrd_testing::verification::VerificationFixture::provision(
-        server.state(),
-        server.data_tenant_id(),
-    )
-    .await
-    .expect("fixture provisions");
-    let (card, _) = fixture.service("home-outcomes").await.expect("service");
-    let verifier = fixture
-        .drift_verifier("home-outcomes")
-        .await
-        .expect("verifier");
-
-    let builder = |execution_id: ExecutionId, at: DateTime<Utc>| {
-        ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id,
-                run_id: None,
-                verifier_version: "1.0.0",
-                card_uid: &card,
-                subject: None,
-                owner_card_uid: None,
-                group_id: None,
-                deployment_environment: None,
-                binding_id: None,
-                trigger: None,
-                window: None,
-            },
-            &verifier,
-            at,
-            at,
-        )
-    };
-    let stage = |write: ScribeWrite| {
-        assert!(
-            server
-                .state()
-                .bifrost
-                .scribe_outbox()
-                .stage(server.data_tenant_id(), write),
-            "the outbox accepts the row"
-        );
-    };
-    let accept = |execution_id, at, record: InputRecord<'_>| {
-        stage(ScribeWrite::ExecutionInputs {
-            row: builder(execution_id, at)
-                .inputs(record)
-                .expect("input row builds"),
-            attribution: Attribution::unresolved(),
-            queued: None,
-        });
-    };
-    let judge = |execution_id, at, verdict: VerificationVerdict| {
-        let result_id = VerificationResultId::new_v7();
-        stage(ScribeWrite::Result {
-            payload: builder(execution_id, at)
-                .build_as(
-                    result_id,
-                    &ExecutedOutcome {
-                        verdict,
-                        requirements: Vec::new(),
-                        steps: Vec::new(),
-                        evidence: BTreeMap::new(),
-                    },
-                )
-                .expect("result payload builds"),
-            attribution: Attribution::unresolved(),
-            acked: Mutex::new(None),
-        });
-        result_id
-    };
-
-    let now = Utc::now();
-    let ago = |minutes: i64| now - Duration::minutes(minutes);
-    let direct = BTreeMap::new();
-    let queued = GroupSelector {
-        range: SelectionRange {
-            start: ago(60),
-            end: ago(30),
-        },
-        slots: BTreeMap::new(),
-    };
-
-    // Accepted before the range and completed inside it.
-    let carried = ExecutionId::new_v7();
-    accept(carried, ago(180), InputRecord::Direct(&direct));
-    judge(carried, ago(40), Failed);
-    // Judged twice inside the range; the checkpoint selected the later one.
-    let retried = ExecutionId::new_v7();
-    accept(retried, ago(30), InputRecord::Group(&queued));
-    judge(retried, ago(20), Failed);
-    let winner = judge(retried, ago(10), Passed);
-    let selected = builder(retried, ago(10))
-        .checkpoint(1, true, &json!({"terminal": {"result_id": winner}}))
-        .expect("checkpoint row builds");
-    stage(ScribeWrite::ExecutionState {
-        batch: revision_batch(retried, 1),
-        checkpoint: Arc::new(Checkpoint::from_prepared(retried, selected.row)),
-        attribution: Attribution::unresolved(),
-        acked: Mutex::new(None),
-    });
-    // Completed before the range.
-    let earlier = ExecutionId::new_v7();
-    accept(earlier, ago(180), InputRecord::Direct(&direct));
-    judge(earlier, ago(120), Passed);
-    // Judged inside the range, but never selected.
-    let unselected = ExecutionId::new_v7();
-    accept(unselected, ago(30), InputRecord::Group(&queued));
-    judge(unselected, ago(15), Passed);
-    server.flush_bifrost().await.expect("flush");
-
-    let run = run_starters(&server, &alice, &json!({"from": ago(60), "to": now})).await;
-    let panels = run["panels"].as_array().expect("panels");
-    assert_eq!(
-        panels
-            .iter()
-            .map(|panel| panel["id"].as_str().expect("panel id"))
-            .collect::<Vec<_>>(),
-        ["operations", "outcomes"]
-    );
-    let outcomes = &panels[1]["outcome"];
-    assert_eq!(outcomes["state"], "populated", "{run}");
-    let counted: Vec<(&Value, &Value)> = outcomes["result"]["rows"]
-        .as_array()
-        .expect("rows")
-        .iter()
-        .map(|row| (&row[1], &row[2]))
-        .collect();
-    assert_eq!(
-        counted,
-        [(&json!("failed"), &json!(1)), (&json!("passed"), &json!(1))],
-        "one carried failure, then one winning pass: {outcomes}"
-    );
-}
-
-/// An isolated Home: a store that selects progress and publishes lifecycles,
-/// and the Cards whose executions a test publishes.
+/// A Home over published lifecycles, and the Cards whose executions a test
+/// publishes.
 struct PublishedHome {
-    /// The server, whose database selects progress.
+    /// The server.
     server: WyrdTestServer,
     /// A caller who may read everything.
     admin: String,
@@ -3494,14 +3336,9 @@ impl PublishedHome {
     /// # Panics
     /// Panics when the server, a table or a fixture is not provisioned.
     async fn start() -> Self {
-        let server = Box::pin(
-            WyrdTestServer::builder()
-                .with_selected_progress_for_test()
-                .start_bound(),
-        )
-        .await
-        .expect("bound test server starts");
-        assert!(server.state().postgres.wyrd().selects_progress());
+        let server = Box::pin(WyrdTestServer::builder().start_bound())
+            .await
+            .expect("bound test server starts");
         for (namespace, table) in [
             ("traces", "spans"),
             ("verification", "execution_history"),

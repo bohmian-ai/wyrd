@@ -8,35 +8,41 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vala_verify_agent::{
     AgentResources, AgentTool, AgentToolset, ProviderError, ProviderResponse, ToolError,
     ToolLimits, ToolRegistry, ToolSession, WyrdGatewayCall, WyrdGatewayCaller,
 };
-use vala_verify_eval::{BlockError, CallInput, VerificationGraph};
-use wyrd_spec::DataTenantId;
+use vala_verify_eval::{BlockError, CallInput, EffectBound, VerificationGraph};
 use wyrd_spec::card::agent::{BuiltinTool, McpSelection};
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{Producer, StepStatus};
-use wyrd_spec::verification::state::ExecutionState;
 
 use super::{MemoryScope, agent, run, verifier};
-use crate::engine::tests::{MemoryCheckpoints, MemoryRecording};
-use crate::state::tests::{claim, fresh, row};
-use crate::state::{RunState, StateRow};
+use crate::engine::tests::MemoryRecording;
+use crate::progress::tests::Admitted;
+use crate::state::RunState;
 
 /// Most tool requests one logical invocation may make.
 const MAX_CALLS: u32 = 3;
+
+/// The most one attempt here records: its verdict, its tool runs, and turns
+/// holding what they returned.
+const BOUND: EffectBound = EffectBound {
+    result_bytes: 16 * 1024,
+    tool_calls: MAX_CALLS,
+    records: 16,
+    record_bytes: 32 * 1024,
+    evidence_bytes: 1024,
+};
 
 /// One claim of a queued execution: its live state and the model and tool
 /// its Agent reaches, which record what arrives.
 pub(super) struct Claim {
     /// The claim's live state.
     run: Arc<RunState<MemoryRecording>>,
-    /// The storage the claim's revisions reach.
-    storage: Arc<MemoryCheckpoints>,
     /// The assistant messages the model answers with, in order; once spent,
     /// a model call never returns.
     replies: Mutex<VecDeque<Value>>,
@@ -51,26 +57,23 @@ pub(super) struct Claim {
 }
 
 impl Claim {
-    /// A shared scope holding a claim of `tenant`'s execution `row` resuming
-    /// `accepted`, whose model answers with `replies`.
+    /// A shared scope holding a claim of `execution`, whose model answers with
+    /// `replies`.
     fn shared_scope(
-        tenant: DataTenantId,
-        row: StateRow,
-        accepted: (i64, ExecutionState),
+        execution: &Admitted,
         replies: impl IntoIterator<Item = Value>,
     ) -> Arc<MemoryScope> {
-        let (run, storage) = claim(tenant, row, accepted, CancellationToken::new());
-        storage.release.add_permits(Semaphore::MAX_PERMITS);
+        let (run, _lease) = execution.claim();
         Arc::new(MemoryScope {
             claim: Some(Arc::new(Self {
                 run: Arc::new(run),
-                storage,
                 replies: Mutex::new(replies.into_iter().collect()),
                 requests: Mutex::default(),
                 stalled: Notify::new(),
                 attempts: Mutex::default(),
                 reads: Arc::default(),
             })),
+            bound: Some(Box::new(|_| Some(BOUND))),
             ..MemoryScope::default()
         })
     }
@@ -227,7 +230,7 @@ pub(crate) fn request(tool: BuiltinTool, text: &str) -> Value {
 }
 
 /// A claim interrupted after its Agent compacted, then read once more,
-/// leaves a later claim holding only the stored revision the accepted
+/// leaves a later claim holding only the selected history the accepted
 /// continuation, the next attempt, and the tool requests not yet spent.
 ///
 /// The first claim spends two of three requests and stops inside a model
@@ -249,11 +252,11 @@ async fn a_resumed_agent_keeps_its_compaction_attempt_and_remaining_calls() {
     let steps = json!([{"id": "inspect", "action": inspect, "retries": 1}]);
     let present = json!({"kind": "assert", "path": "inputs.claim", "operator": "is_not_null"});
     let spec = verifier(&steps, &[present]);
-    let (tenant, row) = (DataTenantId::new_v7(), row());
+    let execution = Admitted::new();
 
     let summary = json!({"role": "assistant", "content": "FINDING-A was read."});
     let replies = [read(&"superseded ".repeat(1000)), summary, read("trailing")];
-    let first = Claim::shared_scope(tenant, row.clone(), fresh(), replies);
+    let first = Claim::shared_scope(&execution, replies);
     let interrupted = first.claim.as_ref().expect("a claim");
     tokio::time::timeout(Duration::from_secs(20), async {
         tokio::select! {
@@ -267,11 +270,10 @@ async fn a_resumed_agent_keeps_its_compaction_attempt_and_remaining_calls() {
     assert_eq!(interrupted.reads.load(Ordering::SeqCst), 2);
     let sent = interrupted.requests.lock().expect("requests").pop();
     assert!(sent.expect("the stalled request").contains("trailing"));
-    let stored = interrupted.storage.accepted().pop();
     drop(first);
 
-    let accepted = vala_verify_history::restore(stored).expect("the revision restores");
-    let next = Claim::shared_scope(tenant, row, accepted, [read("third"), read("fourth")]);
+    execution.queue.expire();
+    let next = Claim::shared_scope(&execution, [read("third"), read("fourth")]);
     let judged = run(&next, spec, "x").await;
     let resumed = next.claim.as_ref().expect("a claim");
     let requests = resumed.requests.lock().expect("requests").clone();

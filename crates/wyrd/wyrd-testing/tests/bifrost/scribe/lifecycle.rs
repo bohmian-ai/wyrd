@@ -1,5 +1,5 @@
 //! Shutdown ownership: what a pod publishes before it stops and what it keeps,
-//! and how a fenced execution state recovers across takeover and restart.
+//! and how an execution's selected history recovers across takeover and restart.
 
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use bifrost_oracle::scribe::persistence::PersistenceFaults;
 use uuid::Uuid;
 use vala_verify::StateError;
 use vala_verify_eval::Checkpoints as _;
-use wyrd_server_verification::state::{HostedRunState, revision_fence};
+use wyrd_server_verification::state::HostedRunState;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
@@ -23,7 +23,7 @@ use wyrd_testing::verification::VerificationFixture;
 
 use super::support::{
     INGEST_BUSY, append_values, await_persistence_drained, endpoint_client, published_rows,
-    read_sql, register_table, sorted_values, tenant_client, tenant_key, unique_table,
+    register_table, sorted_values, tenant_client, tenant_key, unique_table,
 };
 
 /// Retention the idle-publication case configures.
@@ -1595,130 +1595,18 @@ fn invocations(state: &ExecutionState) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// Recovery loads the newest readable revision and never overwrites a newer one.
-///
-/// A writer accepts two invocations, which background persistence may
-/// coalesce into one revision or write as two. When the next revision's
-/// batch is held but its row is not visible, as when the Scribe holding it
-/// was unavailable before the read discovered it, a takeover recovers the
-/// newest readable revision, and its own write of the next revision is
-/// refused, so it never overwrites the held one. Once nothing else holds
-/// the revision, a takeover loads the accepted revision exactly, and the
-/// same revision reads back after the pod restarts on its retained data
-/// root and replays its WAL.
-///
-/// # Panics
-///
-/// Panics when the pod cannot start or restart, a revision is not accepted,
-/// recovery starts fresh, a takeover overwrites a held revision, or a recovered state
-/// differs from the accepted one.
-#[tokio::test]
-#[ignore = "requires Postgres and object storage"]
-async fn execution_recovery_requires_exact_accepted_state() {
-    let root = tempfile::tempdir().expect("durable Bifrost data root");
-    let (server, fixture, execution) = execution_pod(root.path()).await;
-    let (_, first) = fixture
-        .claim_state(server.state())
-        .await
-        .expect("the execution is claimable");
-    let first = first.expect("a fresh execution's state claims");
-    for step in ["review", "judge"] {
-        first
-            .begin(&Producer::plain(&TaskId::new(step).expect("task"), 1))
-            .expect("the revision is accepted");
-    }
-    first.persisted().await.expect("the revisions are accepted");
-    let accepted = first.snapshot();
-    drop(first);
-
-    let pool = server
-        .pg_fixture()
-        .superuser_pool()
-        .expect("fixture exposes a superuser pool");
-    let fences: Vec<Uuid> = (1..=2)
-        .map(|revision| revision_fence(server.data_tenant_id(), execution, revision))
-        .collect();
-    let (last,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM vala.scribe_batch_commits WHERE batch_id = ANY($1)")
-            .bind(&fences)
-            .fetch_one(&pool)
-            .await
-            .expect("the accepted fences read");
-    assert!(last >= 1, "the accepted invocations are fenced");
-    let unseen = revision_fence(server.data_tenant_id(), execution, last + 1);
-    let fenced = sqlx::query(
-        "INSERT INTO vala.scribe_batch_commits \
-         SELECT (jsonb_populate_record(c, jsonb_build_object('batch_id', $2::uuid))).* \
-           FROM vala.scribe_batch_commits c \
-          WHERE logical_table_fqn = 'bifrost.verification.execution_events' AND batch_id = $1",
-    )
-    .bind(revision_fence(server.data_tenant_id(), execution, last))
-    .bind(unseen)
-    .execute(&pool)
-    .await
-    .expect("the next revision's fence is durable");
-    assert_eq!(
-        fenced.rows_affected(),
-        1,
-        "exactly the next fence is copied"
-    );
-    let behind = take_over(&fixture, &server, execution)
-        .await
-        .expect("the newest readable revision recovers");
-    assert_eq!(behind.snapshot(), accepted);
-    behind
-        .begin(&Producer::plain(&TaskId::new("verdict").expect("task"), 1))
-        .expect("the change is recorded in memory");
-    assert!(
-        matches!(behind.persisted().await, Err(StateError::Stale)),
-        "a revision another batch holds is never overwritten"
-    );
-    drop(behind);
-    sqlx::query("DELETE FROM vala.scribe_batch_commits WHERE batch_id = $1")
-        .bind(unseen)
-        .execute(&pool)
-        .await
-        .expect("the unseen fence is withdrawn");
-    let recovered = take_over(&fixture, &server, execution)
-        .await
-        .expect("the accepted revision recovers");
-    assert_eq!(recovered.snapshot(), accepted);
-    assert_eq!(
-        invocations(&accepted),
-        [("review".to_owned(), 1), ("judge".to_owned(), 1)]
-    );
-    drop(recovered);
-
-    let server = Box::pin(server.restart_bound(
-        WyrdTestServer::builder().with_durable_bifrost_data_root(root.path().to_path_buf()),
-    ))
-    .await
-    .expect("the pod restarts on its retained data root");
-    assert_eq!(
-        fixture
-            .execution_state(server.state(), execution)
-            .await
-            .expect("the accepted revision reads after replay"),
-        Some(accepted)
-    );
-    server.shutdown().await.expect("the server drains cleanly");
-}
-
 /// An execution's accepted revisions outlive their retry receipts.
 ///
 /// A writer accepts two invocations and the pod publishes them, so their
 /// rows have custody of their own. Every revision receipt is then removed,
 /// as cleanup removes receipts outside recent history: a takeover still
 /// recovers the exact accepted state from its Bifrost records instead of
-/// starting fresh. A receipt for the revision after the newest visible one
-/// stands for an accepted row no read can see yet: a takeover recovers the
-/// newest readable revision, and its write of the held revision is refused.
+/// starting fresh.
 ///
 /// # Panics
 ///
 /// Panics when the pod cannot start or publish, a revision is not accepted,
-/// recovery starts fresh, a takeover overwrites a held revision, or a recovered
-/// state differs from the accepted one.
+/// recovery starts fresh, or the recovered state differs from the accepted one.
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn execution_recovery_outlives_its_revision_receipts() {
@@ -1746,26 +1634,16 @@ async fn execution_recovery_outlives_its_revision_receipts() {
         .pg_fixture()
         .superuser_pool()
         .expect("fixture exposes a superuser pool");
-    let tenant = server.data_tenant_id();
-    let fences: Vec<Uuid> = (1..=2)
-        .map(|revision| revision_fence(tenant, execution, revision))
-        .collect();
-    let (last,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM vala.scribe_batch_commits WHERE batch_id = ANY($1)")
-            .bind(&fences)
-            .fetch_one(&pool)
-            .await
-            .expect("the accepted fences read");
-    assert!(last >= 1, "the accepted invocations are fenced");
-    let expired = sqlx::query("DELETE FROM vala.scribe_batch_commits WHERE batch_id = ANY($1)")
-        .bind(&fences)
-        .execute(&pool)
-        .await
-        .expect("the revision receipts are removed");
-    assert_eq!(
-        expired.rows_affected(),
-        u64::try_from(last).expect("count"),
-        "every receipt is gone"
+    let expired = sqlx::query(
+        "DELETE FROM vala.scribe_batch_commits \
+          WHERE logical_table_fqn = 'bifrost.verification.execution_history'",
+    )
+    .execute(&pool)
+    .await
+    .expect("the revision receipts are removed");
+    assert!(
+        expired.rows_affected() >= 2,
+        "the input and the accepted revision had receipts"
     );
     let recovered = take_over(&fixture, &server, execution)
         .await
@@ -1775,44 +1653,6 @@ async fn execution_recovery_outlives_its_revision_receipts() {
         accepted,
         "recovery neither resets nor truncates the accepted revisions"
     );
-    drop(recovered);
-
-    let unseen = revision_fence(tenant, execution, last + 1);
-    sqlx::query(
-        "INSERT INTO vala.scribe_batch_commits \
-         (data_tenant_id, logical_table_fqn, batch_id, slice_set_digest, slice_count, \
-          wal_node_id, wal_writer_epoch, wal_shard_id, wal_segment_sequence, wal_lsn_min, \
-          wal_lsn_max, request_id, ingested_at, table_version) \
-         VALUES ($1, 'bifrost.verification.execution_events', $2, \
-                 decode(repeat('00', 16), 'hex'), 1, gen_random_uuid(), 1, 0, 0, 0, 0, \
-                 gen_random_uuid(), statement_timestamp(), 1)",
-    )
-    .bind(tenant.as_uuid())
-    .bind(unseen)
-    .execute(&pool)
-    .await
-    .expect("the next revision's receipt is recent");
-    let behind = take_over(&fixture, &server, execution)
-        .await
-        .expect("the newest readable revision recovers");
-    assert_eq!(behind.snapshot(), accepted);
-    behind
-        .begin(&Producer::plain(&TaskId::new("verdict").expect("task"), 1))
-        .expect("the change is recorded in memory");
-    assert!(
-        matches!(behind.persisted().await, Err(StateError::Stale)),
-        "a revision another batch holds is never overwritten"
-    );
-    drop(behind);
-    sqlx::query("DELETE FROM vala.scribe_batch_commits WHERE batch_id = $1")
-        .bind(unseen)
-        .execute(&pool)
-        .await
-        .expect("the unseen receipt is withdrawn");
-    let recovered = take_over(&fixture, &server, execution)
-        .await
-        .expect("the accepted revision recovers again");
-    assert_eq!(recovered.snapshot(), accepted);
     drop(recovered);
     server.shutdown().await.expect("the server drains cleanly");
 }
@@ -1885,6 +1725,8 @@ async fn restart_recovers_an_acknowledged_unpublished_checkpoint() {
     publishing.abort();
     assert_eq!(
         fixture
+            .clone()
+            .with_state(server.state())
             .execution_state(server.state(), execution)
             .await
             .expect("the acknowledged revision reads after restart"),
@@ -1911,8 +1753,7 @@ async fn restart_recovers_an_acknowledged_unpublished_checkpoint() {
 /// inherits it. B accepts the next revision; A, delayed past the takeover,
 /// offers its own rows for that same revision and is refused. After the pod
 /// restarts on its retained data root and replays its WAL, the execution
-/// holds exactly B's two revisions, one row each, and a further takeover
-/// recovers B's state.
+/// reads back exactly as B left it, and a further takeover recovers B's state.
 ///
 /// # Panics
 ///
@@ -1965,18 +1806,15 @@ async fn execution_takeover_rejects_late_writes_after_replay() {
     .await
     .expect("the pod restarts on its retained data root");
     server.flush_bifrost().await.expect("the replay publishes");
-    let client = tenant_client(&server, server.data_tenant_id()).await;
     assert_eq!(
-        read_sql(
-            &client,
-            &format!(
-                "SELECT sequence AS value FROM bifrost.verification.execution_events \
-                 WHERE execution_id = '{execution}' ORDER BY sequence"
-            ),
-        )
-        .await,
-        [1, 2],
-        "exactly the accepted revisions are retained once each"
+        fixture
+            .clone()
+            .with_state(server.state())
+            .execution_state(server.state(), execution)
+            .await
+            .expect("the selected history reads after replay"),
+        Some(accepted.clone()),
+        "nothing the replaced writer offered is ever selected"
     );
     let recovered = take_over(&fixture, &server, execution)
         .await

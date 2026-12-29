@@ -3,9 +3,9 @@ import { Bifrost, Cards, verify } from "wyrd-ai";
 import { z } from "zod";
 
 const FAILED_SINCE = `
-SELECT execution_id FROM bifrost.verification.results
-WHERE verifier_card_uid = $1 AND subject_card_uid = $2 AND verdict = 'failed'
-  AND to_unixtime(window_end) > $3
+SELECT execution_id FROM bifrost.verification.executions
+WHERE verifier_card_uid = $1 AND subject_card_uid = $2
+  AND result_id IS NOT NULL AND verdict = 'failed' AND to_unixtime(window_end) > $3
 ORDER BY window_start DESC LIMIT 1
 `;
 const Row = z.object({ execution_id: z.string() });

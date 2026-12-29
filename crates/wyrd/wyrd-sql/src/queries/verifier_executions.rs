@@ -1,6 +1,6 @@
 //! Verifier execution queue: acceptance, scheduling, claims, settlement, and status.
 //!
-//! `wyrd.verifier_executions` is the only Verifier execution queue and
+//! `wyrd.verification_queue` is the only Verifier execution queue and
 //! `wyrd.operator_dispatches` the durable handoff to the Operator worker.
 //! [`VerifierExecutionQueue`] owns the retry policy and activity window every
 //! transition applies, and each tenant operation runs on the caller's
@@ -53,7 +53,6 @@ mod progress;
 mod publication;
 mod pull_requests;
 
-pub(crate) use progress::queue_sql;
 pub use progress::{
     AcknowledgedInput, ClaimedProgress, ObservedProgress, ProgressAdvance, ProgressPointer,
     SubmittedInput,
@@ -88,16 +87,21 @@ const RESOLVE_BINDING_SQL: &str = r"
 /// owner's accepted authority, frozen from the [`ExecutionAuthority`]. The
 /// execution becomes claimable on the same clock the claim predicate reads,
 /// so no scheduling process can write work into the queue's future or past.
+///
+/// The row selects its acknowledged input, `$16`, as revision zero and keeps
+/// its admission instant, `$17`.
 const INSERT_SCHEDULED_SQL: &str = r"
-    INSERT INTO wyrd.verifier_executions (
+    INSERT INTO wyrd.verification_queue (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
         window_start, window_end, sub_principal_id, act_principal_id, authority,
-        max_attempts, next_attempt_at, created_at, updated_at
+        max_attempts, next_attempt_at, created_at, updated_at,
+        accepted_revision, accepted_digest, admission_at
     )
     SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'schedule', $5, $6, $7, $8, $9,
            $10, $11, $12, $13, $14, $15,
-           statement_timestamp(), statement_timestamp(), statement_timestamp()
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           0, $16, $17
      WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
     ON CONFLICT DO NOTHING
     RETURNING execution_id
@@ -106,7 +110,7 @@ const INSERT_SCHEDULED_SQL: &str = r"
 /// Find the execution that already holds a binding's scheduled occurrence.
 const EXISTING_OCCURRENCE_SQL: &str = r"
     SELECT execution_id
-      FROM wyrd.verifier_executions
+      FROM wyrd.verification_queue
      WHERE binding_id = $1
        AND origin = 'schedule'
        AND window_end = $2
@@ -120,14 +124,18 @@ const EXISTING_OCCURRENCE_SQL: &str = r"
 /// Card the tenant does not hold joins no row, so the statement skips that
 /// submission rather than failing the batch on a foreign key. An existing
 /// execution ID inserts nothing, which absorbs a retried batch.
+///
+/// Each admitted row also selects its acknowledged input, `$17`, as revision
+/// zero and keeps its admission instant, `$18`. A row settled `errored` here
+/// was never activated, so it selects nothing.
 const INSERT_SUBMISSIONS_SQL: &str = r"
-    INSERT INTO wyrd.verifier_executions (
+    INSERT INTO wyrd.verification_queue (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, run_id,
         sub_principal_id, act_principal_id, authority, cause_trace_id, cause_span_id,
         idempotency_key, request_sha256, status, error, max_attempts,
         next_attempt_at, settled_at, created_at, updated_at, cause_sampled, group_id,
-        deployment_environment
+        deployment_environment, accepted_revision, accepted_digest, admission_at
     )
     SELECT r.execution_id, wyrd.current_tenant(), v.card_uid, v.version, s.card_uid,
            'manual', r.run_id,
@@ -137,13 +145,16 @@ const INSERT_SUBMISSIONS_SQL: &str = r"
            CASE WHEN r.error IS NULL THEN statement_timestamp() END,
            CASE WHEN r.error IS NOT NULL THEN statement_timestamp() END,
            statement_timestamp(), statement_timestamp(), r.cause_sampled, r.group_id,
-           r.deployment_environment
+           r.deployment_environment,
+           CASE WHEN r.error IS NULL THEN 0 END,
+           CASE WHEN r.error IS NULL THEN r.input_digest END, r.admission_at
       FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::uuid[],
                   $6::uuid[], $7::jsonb[], $8::bytea[], $9::bytea[], $10::text[],
-                  $11::bytea[], $12::jsonb[], $13::bool[], $14::text[], $16::text[])
+                  $11::bytea[], $12::jsonb[], $13::bool[], $14::text[], $16::text[],
+                  $17::bytea[], $18::timestamptz[])
            AS r(execution_id, verifier_card_uid, card_uid, run_id, sub_principal_id, act_principal_id, authority,
                 cause_trace_id, cause_span_id, idempotency_key, request_sha256,
-                error, cause_sampled, group_id, deployment_environment)
+                error, cause_sampled, group_id, deployment_environment, input_digest, admission_at)
       JOIN wyrd.cards v ON v.card_uid = r.verifier_card_uid
       JOIN wyrd.cards s ON s.card_uid = r.card_uid
     ON CONFLICT DO NOTHING
@@ -151,7 +162,7 @@ const INSERT_SUBMISSIONS_SQL: &str = r"
 
 /// The batch's execution IDs that already exist in the caller's tenant.
 const EXISTING_EXECUTIONS_SQL: &str = r"
-    SELECT execution_id FROM wyrd.verifier_executions WHERE execution_id = ANY($1)
+    SELECT execution_id FROM wyrd.verification_queue WHERE execution_id = ANY($1)
 ";
 
 /// Serialize concurrent submissions that share one subject, actor, and key,
@@ -184,7 +195,7 @@ const KEYED_EXECUTIONS_SQL: &str = r"
       FROM unnest($1::uuid[], $2::uuid[], $3::text[]) WITH ORDINALITY AS k(subject, actor, key, position)
      CROSS JOIN LATERAL (
            SELECT execution_id, request_sha256
-             FROM wyrd.verifier_executions
+             FROM wyrd.verification_queue
             WHERE data_tenant_id = wyrd.current_tenant()
               AND sub_principal_id = k.subject
               AND act_principal_id = k.actor
@@ -301,17 +312,22 @@ const CONSUME_GROUP_GENERATION_SQL: &str = r"
 /// content digest (`$11`) for the binding and group conflicts on its unique
 /// index and a binding deleted since preparation joins no row, so either
 /// inserts nothing.
+///
+/// The row selects its acknowledged input, `$16`, as revision zero and keeps
+/// its admission instant, `$17`.
 const INSERT_GROUP_SQL: &str = r"
-    INSERT INTO wyrd.verifier_executions (
+    INSERT INTO wyrd.verification_queue (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
         group_id, group_snapshot_sha256,
         sub_principal_id, act_principal_id, authority,
-        max_attempts, next_attempt_at, created_at, updated_at
+        max_attempts, next_attempt_at, created_at, updated_at,
+        accepted_revision, accepted_digest, admission_at
     )
     SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'group', $5, $6, $7, $8, $9,
            $10, $11, $12, $13, $14, $15,
-           statement_timestamp(), statement_timestamp(), statement_timestamp()
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           0, $16, $17
      WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
     ON CONFLICT DO NOTHING
     RETURNING execution_id
@@ -323,17 +339,20 @@ const INSERT_GROUP_SQL: &str = r"
 /// `$4` is the stored owner principal it would have served, `$5` the SYSTEM
 /// principal recording the refusal, `$6` the structured error. A missing
 /// binding or Verifier Card inserts nothing.
+///
+/// The refused row was admitted when it was recorded and selects no input.
 const INSERT_GROUP_ERROR_SQL: &str = r"
-    INSERT INTO wyrd.verifier_executions (
+    INSERT INTO wyrd.verification_queue (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
         group_id, sub_principal_id, act_principal_id, status, error, max_attempts,
-        created_at, updated_at, settled_at
+        created_at, updated_at, settled_at, admission_at
     )
     SELECT $1, wyrd.current_tenant(), b.verifier_card_uid, v.version, b.card_uid,
            'group', b.owner_card_uid, b.binding_id, b.trigger_uid, b.trigger_digest,
            b.operators, $3, $4, $5, 'errored', $6, $7,
-           statement_timestamp(), statement_timestamp(), statement_timestamp()
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           statement_timestamp()
       FROM wyrd.verification_bindings b
       JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
      WHERE b.binding_id = $2
@@ -343,7 +362,7 @@ const INSERT_GROUP_ERROR_SQL: &str = r"
 /// Find the group execution of one binding and group holding a snapshot digest.
 const EXISTING_SNAPSHOT_SQL: &str = r"
     SELECT execution_id
-      FROM wyrd.verifier_executions
+      FROM wyrd.verification_queue
      WHERE binding_id = $1 AND group_id = $2 AND origin = 'group'
        AND group_snapshot_sha256 = $3
 ";
@@ -358,7 +377,7 @@ type SettledRow = (Option<Uuid>, Json<Vec<FrozenTarget>>, bool, bool);
 const LOCK_GROUP_BINDING_SQL: &str = r"
     SELECT b.binding_id
       FROM wyrd.verification_bindings b
-      JOIN wyrd.verifier_executions e ON e.binding_id = b.binding_id
+      JOIN wyrd.verification_queue e ON e.binding_id = b.binding_id
      WHERE e.execution_id = $1 AND e.origin = 'group'
        FOR UPDATE OF b
 ";
@@ -367,8 +386,8 @@ const LOCK_GROUP_BINDING_SQL: &str = r"
 /// group, in settlement order, which its verdict is compared with.
 const PREVIOUS_GROUP_SQL: &str = r"
     SELECT p.result_id, p.group_verdict
-      FROM wyrd.verifier_executions e
-      JOIN wyrd.verifier_executions p
+      FROM wyrd.verification_queue e
+      JOIN wyrd.verification_queue p
         ON p.binding_id = e.binding_id AND p.group_id = e.group_id
      WHERE e.execution_id = $1
        AND p.execution_id <> e.execution_id
@@ -427,7 +446,7 @@ const CLAIM_SQL: &str = r"
     WITH due AS (
         SELECT execution_id, next_attempt_at AS due_at, false AS exhausted,
                lease_token IS NOT NULL AS claimed_before
-          FROM wyrd.verifier_executions
+          FROM wyrd.verification_queue
          WHERE status IN ('pending', 'retrying') AND next_attempt_at <= statement_timestamp()
          ORDER BY next_attempt_at, execution_id
          LIMIT $2
@@ -436,7 +455,7 @@ const CLAIM_SQL: &str = r"
     expired AS (
         SELECT execution_id, lease_expires_at AS due_at, attempts >= max_attempts AS exhausted,
                true AS claimed_before
-          FROM wyrd.verifier_executions
+          FROM wyrd.verification_queue
          WHERE status = 'running' AND lease_expires_at <= statement_timestamp()
          ORDER BY lease_expires_at, execution_id
          LIMIT $2
@@ -449,7 +468,7 @@ const CLAIM_SQL: &str = r"
         ORDER BY due_at, execution_id
         LIMIT $2
     )
-    UPDATE wyrd.verifier_executions e
+    UPDATE wyrd.verification_queue e
        SET status = 'running',
            attempts = CASE WHEN candidate.exhausted THEN e.attempts ELSE e.attempts + 1 END,
            lease_token = gen_random_uuid(),
@@ -457,7 +476,8 @@ const CLAIM_SQL: &str = r"
            next_attempt_at = NULL, updated_at = statement_timestamp()
       FROM candidate
      WHERE e.execution_id = candidate.execution_id
-    RETURNING e.execution_id, e.lease_token, e.verifier_card_uid, e.verifier_version, e.card_uid,
+    RETURNING e.accepted_revision, e.accepted_digest, e.admission_at,
+              e.execution_id, e.lease_token, e.verifier_card_uid, e.verifier_version, e.card_uid,
               e.origin, e.owner_card_uid, e.binding_id, e.trigger_uid,
               e.trigger_digest, e.window_start, e.window_end,
               e.run_id,
@@ -502,7 +522,7 @@ const RENEW_LEASES_SQL: &str = r"
 /// execution had already completed before this statement, read from the
 /// statement's snapshot of the row.
 const COMPLETE_SQL: &str = r"
-    UPDATE wyrd.verifier_executions e
+    UPDATE wyrd.verification_queue e
        SET status = 'completed', result_id = $3, error = NULL,
            group_verdict = CASE WHEN e.origin = 'group' THEN $4 END,
            pr_source_extracted = $5,
@@ -510,7 +530,7 @@ const COMPLETE_SQL: &str = r"
            settled_at = COALESCE(e.settled_at, statement_timestamp()),
            updated_at = statement_timestamp()
       FROM (SELECT status = 'completed' AS replayed
-              FROM wyrd.verifier_executions WHERE execution_id = $1) prior
+              FROM wyrd.verification_queue WHERE execution_id = $1) prior
      WHERE e.execution_id = $1
        AND e.lease_token = $2
        AND (e.status = 'running' OR (e.status = 'completed' AND e.result_id = $3))
@@ -580,7 +600,7 @@ const INSERT_DISPATCH_SQL: &str = r"
                               'previous_result_id', $8::uuid,
                               'previous_verdict', $9::text)) END,
            statement_timestamp(), statement_timestamp(), statement_timestamp()
-      FROM wyrd.verifier_executions e
+      FROM wyrd.verification_queue e
       JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
       JOIN wyrd.cards s ON s.card_uid = e.card_uid
       LEFT JOIN wyrd.card_destination_references r
@@ -593,7 +613,7 @@ const INSERT_DISPATCH_SQL: &str = r"
 /// Lock a leased execution's attempt budget before deciding retry or exhaustion.
 const LEASED_ATTEMPTS_SQL: &str = r"
     SELECT attempts, max_attempts
-      FROM wyrd.verifier_executions
+      FROM wyrd.verification_queue
      WHERE execution_id = $1 AND lease_token = $2 AND status = 'running'
        FOR UPDATE
 ";
@@ -604,7 +624,7 @@ const LEASED_ATTEMPTS_SQL: &str = r"
 /// statement time plus that delay, and the statement returns it so the caller
 /// reports the stored instant rather than a locally derived one.
 const RETRY_SQL: &str = r"
-    UPDATE wyrd.verifier_executions
+    UPDATE wyrd.verification_queue
        SET status = 'retrying', error = $3,
            next_attempt_at = statement_timestamp() + ($4::bigint * INTERVAL '1 millisecond'),
            lease_expires_at = NULL, updated_at = statement_timestamp()
@@ -614,7 +634,7 @@ const RETRY_SQL: &str = r"
 
 /// Settle a leased execution in a terminal non-completed status.
 const TERMINATE_SQL: &str = r"
-    UPDATE wyrd.verifier_executions
+    UPDATE wyrd.verification_queue
        SET status = $3, error = $4, lease_expires_at = NULL,
            next_attempt_at = NULL, settled_at = statement_timestamp(),
            updated_at = statement_timestamp()
@@ -625,7 +645,7 @@ const TERMINATE_SQL: &str = r"
 /// delay in milliseconds before it is due again. Returns the status it is
 /// returned to.
 const RELEASE_SQL: &str = r"
-    UPDATE wyrd.verifier_executions
+    UPDATE wyrd.verification_queue
        SET status = CASE WHEN attempts > 1 THEN 'retrying' ELSE 'pending' END,
            attempts = attempts - 1, lease_expires_at = NULL,
            next_attempt_at = statement_timestamp() + ($3::bigint * INTERVAL '1 millisecond'),
@@ -639,7 +659,7 @@ const RELEASE_SQL: &str = r"
 /// Clearing the lease and leaving `running` fences the worker holding it: every
 /// later write it attempts is fenced on `status = 'running'` and its lease.
 const CANCEL_SQL: &str = r"
-    UPDATE wyrd.verifier_executions
+    UPDATE wyrd.verification_queue
        SET status = 'cancelled', error = $2, lease_expires_at = NULL,
            next_attempt_at = NULL, settled_at = statement_timestamp(),
            updated_at = statement_timestamp()
@@ -649,7 +669,7 @@ const CANCEL_SQL: &str = r"
 /// Cancel every unfinished execution a principal submitted or accepted,
 /// returning each cancelled execution's identity and attribution.
 const CANCEL_PRINCIPAL_SQL: &str = r"
-    UPDATE wyrd.verifier_executions
+    UPDATE wyrd.verification_queue
        SET status = 'cancelled', error = $2, lease_expires_at = NULL,
            next_attempt_at = NULL, settled_at = statement_timestamp(),
            updated_at = statement_timestamp()
@@ -679,7 +699,8 @@ const INACTIVE_PRINCIPALS_SQL: &str = r"
 
 /// Read one execution's control-plane status.
 const STATUS_SQL: &str = r"
-    SELECT e.execution_id, e.status, e.sub_principal_id, e.act_principal_id,
+    SELECT e.accepted_revision, e.accepted_digest, e.admission_at,
+           e.execution_id, e.status, e.sub_principal_id, e.act_principal_id,
            e.verifier_card_uid, e.card_uid, e.result_id, e.error,
            e.group_id, e.owner_card_uid, e.deployment_environment, e.pull_request, e.run_id,
            e.lease_token IS NOT NULL AS claimed,
@@ -689,7 +710,7 @@ const STATUS_SQL: &str = r"
            CASE WHEN s.card_uid IS NOT NULL THEN jsonb_build_object('version',
                 jsonb_build_object('kind', s.kind, 'name', s.name, 'uid', s.card_uid))
            END AS card_scope
-      FROM wyrd.verifier_executions e
+      FROM wyrd.verification_queue e
       LEFT JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
       LEFT JOIN wyrd.cards s ON s.card_uid = e.card_uid
      WHERE e.execution_id = $1
@@ -724,7 +745,7 @@ const BINDING_TARGETS_SQL: &str = r"
       FROM wyrd.verification_bindings b
       JOIN wyrd.cards o ON o.card_uid = b.owner_card_uid
       LEFT JOIN LATERAL (
-           SELECT e.execution_id, e.card_uid FROM wyrd.verifier_executions e
+           SELECT e.execution_id, e.card_uid FROM wyrd.verification_queue e
             WHERE e.binding_id = b.binding_id
             ORDER BY e.created_at DESC, e.execution_id DESC LIMIT 1) last ON TRUE
       LEFT JOIN wyrd.cards s ON s.card_uid = last.card_uid
@@ -767,21 +788,21 @@ struct BindingTargetsRow {
 /// grouping the claimable rows instead read the whole backlog every round.
 const RUNNABLE_TENANTS_SQL: &str = r"
     WITH RECURSIVE queued(tenant) AS (
-        (SELECT data_tenant_id FROM wyrd.verifier_executions
+        (SELECT data_tenant_id FROM wyrd.verification_queue
           WHERE status IN ('pending', 'retrying')
           ORDER BY data_tenant_id DESC, next_attempt_at DESC LIMIT 1)
         UNION ALL
-        SELECT (SELECT e.data_tenant_id FROM wyrd.verifier_executions e
+        SELECT (SELECT e.data_tenant_id FROM wyrd.verification_queue e
                  WHERE e.status IN ('pending', 'retrying') AND e.data_tenant_id < q.tenant
                  ORDER BY e.data_tenant_id DESC, e.next_attempt_at DESC LIMIT 1)
           FROM queued q
          WHERE q.tenant IS NOT NULL
     ), leased(tenant) AS (
-        (SELECT data_tenant_id FROM wyrd.verifier_executions
+        (SELECT data_tenant_id FROM wyrd.verification_queue
           WHERE status = 'running'
           ORDER BY data_tenant_id DESC, lease_expires_at DESC LIMIT 1)
         UNION ALL
-        SELECT (SELECT e.data_tenant_id FROM wyrd.verifier_executions e
+        SELECT (SELECT e.data_tenant_id FROM wyrd.verification_queue e
                  WHERE e.status = 'running' AND e.data_tenant_id < l.tenant
                  ORDER BY e.data_tenant_id DESC, e.lease_expires_at DESC LIMIT 1)
           FROM leased l
@@ -789,11 +810,11 @@ const RUNNABLE_TENANTS_SQL: &str = r"
     ), waiting AS MATERIALIZED (
         SELECT t.tenant,
                LEAST(
-                   (SELECT min(e.next_attempt_at) FROM wyrd.verifier_executions e
+                   (SELECT min(e.next_attempt_at) FROM wyrd.verification_queue e
                      WHERE e.data_tenant_id = t.tenant
                        AND e.status IN ('pending', 'retrying')
                        AND e.next_attempt_at <= statement_timestamp()),
-                   (SELECT min(e.lease_expires_at) FROM wyrd.verifier_executions e
+                   (SELECT min(e.lease_expires_at) FROM wyrd.verification_queue e
                      WHERE e.data_tenant_id = t.tenant
                        AND e.status = 'running'
                        AND e.lease_expires_at <= statement_timestamp())) AS since
@@ -838,9 +859,9 @@ const DUE_GROUP_TENANTS_SQL: &str = r"
 /// Count non-terminal executions and dispatches by status across every tenant.
 const QUEUE_DEPTH_SQL: &str = r"
     SELECT
-        (SELECT count(*) FROM wyrd.verifier_executions WHERE status = 'pending') AS executions_pending,
-        (SELECT count(*) FROM wyrd.verifier_executions WHERE status = 'retrying') AS executions_retrying,
-        (SELECT count(*) FROM wyrd.verifier_executions WHERE status = 'running') AS executions_running,
+        (SELECT count(*) FROM wyrd.verification_queue WHERE status = 'pending') AS executions_pending,
+        (SELECT count(*) FROM wyrd.verification_queue WHERE status = 'retrying') AS executions_retrying,
+        (SELECT count(*) FROM wyrd.verification_queue WHERE status = 'running') AS executions_running,
         (SELECT count(*) FROM wyrd.operator_dispatches WHERE status = 'pending') AS dispatches_pending,
         (SELECT count(*) FROM wyrd.operator_dispatches WHERE status = 'retrying') AS dispatches_retrying,
         (SELECT count(*) FROM wyrd.operator_dispatches WHERE status = 'running') AS dispatches_running
@@ -900,7 +921,7 @@ async fn insert_dispatches(
             FrozenTarget::Uid(uid) => (Some(uid.as_uuid()), None),
             FrozenTarget::Digest(digest) => (None, Some(digest.as_str())),
         };
-        sqlx::query(conn.queue_sql(INSERT_DISPATCH_SQL))
+        sqlx::query(INSERT_DISPATCH_SQL)
             .bind(OperatorDispatchId::new_v7().as_uuid())
             .bind(execution.as_uuid())
             .bind(uid)
@@ -1076,15 +1097,14 @@ impl EnqueueRefusal {
 }
 
 /// One execution a principal cancellation settled `cancelled`, as
-/// [`CANCEL_PRINCIPAL_SQL`] returns it: what its committing owner needs to
-/// record the transition.
+/// [`CANCEL_PRINCIPAL_SQL`] returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelledExecution {
     /// The cancelled execution.
     pub execution_id: ExecutionId,
     /// The Verifier that would have run it.
     pub verifier_card_uid: CardUid,
-    /// The Card it would have verified, its records' trusted read parent.
+    /// The Card it would have verified.
     pub card_uid: CardUid,
     /// Its subject and accepting actor.
     pub attribution: Attribution,
@@ -1130,7 +1150,7 @@ impl CancelledRow {
 }
 
 /// An admission's outcome and the executions its principal fence cancelled
-/// before the caller's commit, which the caller records once it commits.
+/// before the caller's commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admitted<T> {
     /// What the admission answers.
@@ -1198,8 +1218,8 @@ pub struct ScheduledAdmission {
     cursor: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// The attempt budget frozen at preparation.
     max_attempts: i32,
-    /// Its acknowledged input, which a queue that selects progress requires;
-    /// `None` until then and on every other queue.
+    /// Its acknowledged input, which admission requires; `None` until Scribe
+    /// acknowledges it.
     pub input: Option<AcknowledgedInput>,
 }
 
@@ -1253,8 +1273,8 @@ pub struct GroupedAdmission {
     generation: Option<Uuid>,
     /// The attempt budget frozen at preparation.
     max_attempts: i32,
-    /// Its acknowledged input, which a queue that selects progress requires;
-    /// `None` until then and on every other queue.
+    /// Its acknowledged input, which admission requires; `None` until Scribe
+    /// acknowledges it.
     pub input: Option<AcknowledgedInput>,
 }
 
@@ -1289,15 +1309,16 @@ pub enum Admission {
     PullRequest(PullRequestAdmission),
 }
 
-/// One reserved pull request execution whose input record Scribe
-/// acknowledged; everything else was frozen when it was reserved.
+/// One reserved pull request execution, activated once Scribe acknowledges its
+/// input; everything else was frozen when it was reserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PullRequestAdmission {
     /// The reserved execution.
     pub execution_id: ExecutionId,
     /// Who it serves and who accepted it.
     pub attribution: Attribution,
-    /// Its acknowledged input on a queue that selects progress, else `None`.
+    /// Its acknowledged input, which activation requires; `None` until Scribe
+    /// acknowledges it.
     pub input: Option<AcknowledgedInput>,
 }
 
@@ -1430,7 +1451,7 @@ pub struct Submission {
     /// The request's `Idempotency-Key`, when it carried one.
     pub key: Option<RequestKey>,
     /// What the execution enters `wyrd.verification_queue` with, which that
-    /// queue requires; `None` while the installed queue selects no progress.
+    /// queue requires; `None` until Scribe acknowledges its input.
     pub input: Option<SubmittedInput>,
 }
 
@@ -1831,9 +1852,8 @@ pub struct ClaimedExecution {
     /// claim's execution timeout, as of this claim's PostgreSQL instant; zero
     /// once it has passed. A reclaim never replenishes it.
     pub remaining: std::time::Duration,
-    /// The history revision the claim resumes from; `None` while the
-    /// installed queue selects no progress.
-    pub progress: Option<ClaimedProgress>,
+    /// The history revision the claim resumes from.
+    pub progress: ClaimedProgress,
     /// The Verifier's ready fitted Drift baselines keyed by requirement ID,
     /// read in the claim transaction; empty when it has none.
     pub fitted_baselines: BTreeMap<TaskId, Value>,
@@ -1930,13 +1950,12 @@ pub struct ExecutionStatus {
     /// Whether any claim ever leased the execution; `false` proves it holds
     /// no execution state.
     pub claimed: bool,
-    /// The history revision the queue has selected; `None` while the
-    /// installed queue selects no progress.
+    /// The history revision the queue has selected; `None` before its input
+    /// activated it.
     pub progress: Option<ClaimedProgress>,
     /// When the execution was admitted, which names its reservation before
-    /// it selects any history; `None` while the installed queue selects no
-    /// progress.
-    pub admission_at: Option<DateTime<Utc>>,
+    /// it selects any history.
+    pub admission_at: DateTime<Utc>,
 }
 
 /// Bounded retry of engine failures: attempts and exponential backoff.
@@ -2068,13 +2087,12 @@ impl VerifierExecutionQueue {
                 .iter()
                 .map(|submission| submission.execution_id.as_uuid())
                 .collect();
-            let mut decided: HashSet<Uuid> =
-                sqlx::query_scalar(conn.queue_sql(EXISTING_EXECUTIONS_SQL))
-                    .bind(&ids)
-                    .fetch_all(&mut **conn.transaction())
-                    .await?
-                    .into_iter()
-                    .collect();
+            let mut decided: HashSet<Uuid> = sqlx::query_scalar(EXISTING_EXECUTIONS_SQL)
+                .bind(&ids)
+                .fetch_all(&mut **conn.transaction())
+                .await?
+                .into_iter()
+                .collect();
             let keys: Vec<_> = submissions
                 .iter()
                 .filter(|submission| !decided.contains(&submission.execution_id.as_uuid()))
@@ -2187,13 +2205,12 @@ impl VerifierExecutionQueue {
             .bind(&names)
             .execute(&mut **conn.transaction())
             .await?;
-        let existing: Vec<(i64, Uuid, Option<Vec<u8>>)> =
-            sqlx::query_as(conn.queue_sql(KEYED_EXECUTIONS_SQL))
-                .bind(&subjects)
-                .bind(&actors)
-                .bind(&names)
-                .fetch_all(&mut **conn.transaction())
-                .await?;
+        let existing: Vec<(i64, Uuid, Option<Vec<u8>>)> = sqlx::query_as(KEYED_EXECUTIONS_SQL)
+            .bind(&subjects)
+            .bind(&actors)
+            .bind(&names)
+            .fetch_all(&mut **conn.transaction())
+            .await?;
         existing
             .into_iter()
             .map(|(position, execution_id, request_sha256)| {
@@ -2233,105 +2250,98 @@ impl VerifierExecutionQueue {
             .collect();
         let causes = || rows.iter().map(|row| row.submission.cause.as_ref());
         let requests = || rows.iter().map(|row| &row.submission.request);
-        let selects_progress = conn.selects_progress();
-        let mut insert = sqlx::query(if selects_progress {
-            progress::INSERT_SUBMISSIONS_SQL
-        } else {
-            INSERT_SUBMISSIONS_SQL
-        })
-        .bind(
-            rows.iter()
-                .map(|row| row.submission.execution_id.as_uuid())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            requests()
-                .map(|request| request.verifier_card_uid.as_uuid())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            requests()
-                .map(|request| request.card_uid.as_uuid())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            requests()
-                .map(|request| request.run_id.as_ref().map(RunId::as_str))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            attributions
-                .iter()
-                .map(|attribution| attribution.sub_principal_id.as_uuid())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            attributions
-                .iter()
-                .map(|attribution| attribution.act_principal_id.as_uuid())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| Json(&row.submission.authority))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            causes()
-                .map(|cause| cause.map(|cause| cause.trace_id.as_bytes().as_slice()))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            causes()
-                .map(|cause| cause.map(|cause| cause.span_id.as_bytes().as_slice()))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.key.map(|key| key.key.as_str()))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.key.map(|key| key.request_sha256.as_slice()))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            rows.iter()
-                .map(|row| row.error.as_ref().map(Json))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            causes()
-                .map(|cause| cause.map(|cause| cause.sampled))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            requests()
-                .map(|request| request.group_id.as_ref().map(GroupId::as_str))
-                .collect::<Vec<_>>(),
-        )
-        .bind(self.retry.max_attempts)
-        .bind(
-            requests()
-                .map(|request| request.deployment_environment.as_deref())
-                .collect::<Vec<_>>(),
-        );
-        if selects_progress {
-            let inputs = || rows.iter().map(|row| row.submission.input.as_ref());
-            insert = insert
-                .bind(
-                    inputs()
-                        .map(|input| Some(input?.digest()?.as_slice()))
-                        .collect::<Vec<_>>(),
-                )
-                .bind(
-                    inputs()
-                        .map(|input| input.map(SubmittedInput::admission_at))
-                        .collect::<Vec<_>>(),
-                );
-        }
-        insert.execute(&mut **conn.transaction()).await?;
+        let inputs = || rows.iter().map(|row| row.submission.input.as_ref());
+        sqlx::query(INSERT_SUBMISSIONS_SQL)
+            .bind(
+                rows.iter()
+                    .map(|row| row.submission.execution_id.as_uuid())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                requests()
+                    .map(|request| request.verifier_card_uid.as_uuid())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                requests()
+                    .map(|request| request.card_uid.as_uuid())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                requests()
+                    .map(|request| request.run_id.as_ref().map(RunId::as_str))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                attributions
+                    .iter()
+                    .map(|attribution| attribution.sub_principal_id.as_uuid())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                attributions
+                    .iter()
+                    .map(|attribution| attribution.act_principal_id.as_uuid())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                rows.iter()
+                    .map(|row| Json(&row.submission.authority))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                causes()
+                    .map(|cause| cause.map(|cause| cause.trace_id.as_bytes().as_slice()))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                causes()
+                    .map(|cause| cause.map(|cause| cause.span_id.as_bytes().as_slice()))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                rows.iter()
+                    .map(|row| row.key.map(|key| key.key.as_str()))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                rows.iter()
+                    .map(|row| row.key.map(|key| key.request_sha256.as_slice()))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                rows.iter()
+                    .map(|row| row.error.as_ref().map(Json))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                causes()
+                    .map(|cause| cause.map(|cause| cause.sampled))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                requests()
+                    .map(|request| request.group_id.as_ref().map(GroupId::as_str))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(self.retry.max_attempts)
+            .bind(
+                requests()
+                    .map(|request| request.deployment_environment.as_deref())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                inputs()
+                    .map(|input| Some(input?.digest()?.as_slice()))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(
+                inputs()
+                    .map(|input| input.map(SubmittedInput::admission_at))
+                    .collect::<Vec<_>>(),
+            )
+            .execute(&mut **conn.transaction())
+            .await?;
         self.fence_principals(conn, attributions.iter().copied())
             .await
     }
@@ -2444,38 +2454,31 @@ impl VerifierExecutionQueue {
         timed("accept_scheduled", async {
             let target = &admission.target;
             let attribution = admission.authority.attribution();
-            let selects_progress = conn.selects_progress();
-            let mut insert = sqlx::query_scalar::<_, Uuid>(if selects_progress {
-                progress::INSERT_SCHEDULED_SQL
-            } else {
-                INSERT_SCHEDULED_SQL
-            })
-            .bind(admission.execution_id.as_uuid())
-            .bind(target.verifier_card_uid)
-            .bind(
-                target
-                    .verifier_version
-                    .as_deref()
-                    .expect("invariant: a ready Verifier has a Card version"),
-            )
-            .bind(target.card_uid)
-            .bind(target.owner_card_uid)
-            .bind(target.binding_id)
-            .bind(target.trigger_uid)
-            .bind(target.trigger_digest.as_deref())
-            .bind(&target.operators)
-            .bind(admission.window.start)
-            .bind(admission.window.end)
-            .bind(attribution.sub_principal_id.as_uuid())
-            .bind(attribution.act_principal_id.as_uuid())
-            .bind(Json(admission.authority.authority()))
-            .bind(admission.max_attempts);
-            if selects_progress {
-                insert = insert
-                    .bind(admission.input.map(|input| input.digest.to_vec()))
-                    .bind(admission.input.map(|input| input.admission_at));
-            }
-            let inserted = insert.fetch_optional(&mut **conn.transaction()).await?;
+            let inserted = sqlx::query_scalar::<_, Uuid>(INSERT_SCHEDULED_SQL)
+                .bind(admission.execution_id.as_uuid())
+                .bind(target.verifier_card_uid)
+                .bind(
+                    target
+                        .verifier_version
+                        .as_deref()
+                        .expect("invariant: a ready Verifier has a Card version"),
+                )
+                .bind(target.card_uid)
+                .bind(target.owner_card_uid)
+                .bind(target.binding_id)
+                .bind(target.trigger_uid)
+                .bind(target.trigger_digest.as_deref())
+                .bind(&target.operators)
+                .bind(admission.window.start)
+                .bind(admission.window.end)
+                .bind(attribution.sub_principal_id.as_uuid())
+                .bind(attribution.act_principal_id.as_uuid())
+                .bind(Json(admission.authority.authority()))
+                .bind(admission.max_attempts)
+                .bind(admission.input.map(|input| input.digest.to_vec()))
+                .bind(admission.input.map(|input| input.admission_at))
+                .fetch_optional(&mut **conn.transaction())
+                .await?;
             let mut cancelled = Vec::new();
             let outcome = match inserted {
                 Some(execution_id) => {
@@ -2535,34 +2538,6 @@ impl VerifierExecutionQueue {
         Ok(())
     }
 
-    /// Enqueue one occurrence of a scheduled binding at once: prepare it
-    /// through [`Self::prepare_scheduled`] and admit it through
-    /// [`Self::accept_scheduled`] on the caller's transaction, moving no
-    /// cursor.
-    ///
-    /// # Errors
-    /// Returns the database error when a read or the insert fails, or a
-    /// decode error when stored identities are malformed.
-    #[tracing::instrument(skip(self, conn, authority), fields(operation = "verification.executions.enqueue_scheduled", %binding_id))]
-    pub async fn enqueue_scheduled(
-        &self,
-        conn: &mut TenantConn<'_>,
-        binding_id: BindingId,
-        window: DriftWindow,
-        authority: &ExecutionAuthority,
-    ) -> Result<Admitted<EnqueueOutcome>, SqlxError> {
-        match self
-            .prepare_scheduled(conn, binding_id, window, authority, None)
-            .await?
-        {
-            Prepared::Candidate(admission) => self.accept_scheduled(conn, &admission).await,
-            Prepared::Existing(existing) => {
-                Ok(Admitted::settled(EnqueueOutcome::AlreadyEnqueued(existing)))
-            }
-            Prepared::Refused(refusal) => Ok(Admitted::refused(refusal)),
-        }
-    }
-
     /// The execution that already holds `binding_id`'s occurrence ending at
     /// `window.end`, if any.
     ///
@@ -2574,7 +2549,7 @@ impl VerifierExecutionQueue {
         binding_id: BindingId,
         window: &DriftWindow,
     ) -> Result<Option<ExecutionId>, SqlxError> {
-        let existing: Option<Uuid> = sqlx::query_scalar(conn.queue_sql(EXISTING_OCCURRENCE_SQL))
+        let existing: Option<Uuid> = sqlx::query_scalar(EXISTING_OCCURRENCE_SQL)
             .bind(binding_id.as_uuid())
             .bind(window.end)
             .fetch_optional(&mut **conn.transaction())
@@ -2749,38 +2724,6 @@ impl VerifierExecutionQueue {
             }))
         })
         .await
-    }
-
-    /// Settle one tick claimed by [`Self::claim_due`] at once: decide it
-    /// through [`Self::settle_due`] and admit a candidate through
-    /// [`Self::accept_scheduled`] on the caller's transaction.
-    ///
-    /// # Errors
-    /// Returns the database error when a read, the insert, or the cursor
-    /// write fails.
-    pub async fn schedule_due(
-        &self,
-        conn: &mut TenantConn<'_>,
-        due: DueBinding,
-        authority: Option<ExecutionAuthority>,
-    ) -> Result<Admitted<ScheduleTick>, SqlxError> {
-        let authority = authority.ok_or(ScheduleSkip::AuthorityUnavailable);
-        let admission = match self.settle_due(conn, due, authority).await? {
-            DueSettlement::Settled(tick) => return Ok(Admitted::settled(tick)),
-            DueSettlement::Candidate(admission) => admission,
-        };
-        let Admitted { outcome, cancelled } = self.accept_scheduled(conn, &admission).await?;
-        let outcome = match outcome {
-            EnqueueOutcome::Enqueued(id) => ScheduleOutcome::Enqueued(id),
-            EnqueueOutcome::AlreadyEnqueued(id) => ScheduleOutcome::AlreadyEnqueued(id),
-            EnqueueOutcome::Refused(refusal) => {
-                ScheduleOutcome::Skipped(ScheduleSkip::Refused(refusal))
-            }
-        };
-        Ok(Admitted {
-            outcome: admission.tick(outcome),
-            cancelled,
-        })
     }
 
     /// Store a claimed binding's next cursor.
@@ -3026,11 +2969,7 @@ impl VerifierExecutionQueue {
         system: PrincipalId,
         error: &VerificationError,
     ) -> Result<ExecutionId, SqlxError> {
-        let insert = if conn.selects_progress() {
-            progress::INSERT_GROUP_ERROR_SQL
-        } else {
-            INSERT_GROUP_ERROR_SQL
-        };
+        let insert = INSERT_GROUP_ERROR_SQL;
         let execution_id: Uuid = sqlx::query_scalar(insert)
             .bind(ExecutionId::new_v7().as_uuid())
             .bind(binding_id.as_uuid())
@@ -3119,38 +3058,31 @@ impl VerifierExecutionQueue {
         timed("accept_grouped", async {
             let target = &admission.target;
             let attribution = admission.authority.attribution();
-            let selects_progress = conn.selects_progress();
-            let mut insert = sqlx::query_scalar::<_, Uuid>(if selects_progress {
-                progress::INSERT_GROUP_SQL
-            } else {
-                INSERT_GROUP_SQL
-            })
-            .bind(admission.execution_id.as_uuid())
-            .bind(target.verifier_card_uid)
-            .bind(
-                target
-                    .verifier_version
-                    .as_deref()
-                    .expect("invariant: a ready Verifier has a Card version"),
-            )
-            .bind(target.card_uid)
-            .bind(target.owner_card_uid)
-            .bind(target.binding_id)
-            .bind(target.trigger_uid)
-            .bind(target.trigger_digest.as_deref())
-            .bind(&target.operators)
-            .bind(admission.group_id.as_str())
-            .bind(admission.digest.as_slice())
-            .bind(attribution.sub_principal_id.as_uuid())
-            .bind(attribution.act_principal_id.as_uuid())
-            .bind(Json(admission.authority.authority()))
-            .bind(admission.max_attempts);
-            if selects_progress {
-                insert = insert
-                    .bind(admission.input.map(|input| input.digest.to_vec()))
-                    .bind(admission.input.map(|input| input.admission_at));
-            }
-            let inserted = insert.fetch_optional(&mut **conn.transaction()).await?;
+            let inserted = sqlx::query_scalar::<_, Uuid>(INSERT_GROUP_SQL)
+                .bind(admission.execution_id.as_uuid())
+                .bind(target.verifier_card_uid)
+                .bind(
+                    target
+                        .verifier_version
+                        .as_deref()
+                        .expect("invariant: a ready Verifier has a Card version"),
+                )
+                .bind(target.card_uid)
+                .bind(target.owner_card_uid)
+                .bind(target.binding_id)
+                .bind(target.trigger_uid)
+                .bind(target.trigger_digest.as_deref())
+                .bind(&target.operators)
+                .bind(admission.group_id.as_str())
+                .bind(admission.digest.as_slice())
+                .bind(attribution.sub_principal_id.as_uuid())
+                .bind(attribution.act_principal_id.as_uuid())
+                .bind(Json(admission.authority.authority()))
+                .bind(admission.max_attempts)
+                .bind(admission.input.map(|input| input.digest.to_vec()))
+                .bind(admission.input.map(|input| input.admission_at))
+                .fetch_optional(&mut **conn.transaction())
+                .await?;
             let mut cancelled = Vec::new();
             let outcome = match inserted {
                 Some(execution_id) => {
@@ -3182,34 +3114,6 @@ impl VerifierExecutionQueue {
         .await
     }
 
-    /// Enqueue one group execution of `binding_id` judging `pinned` at once:
-    /// prepare it through [`Self::prepare_group`] and admit it through
-    /// [`Self::accept_grouped`] on the caller's transaction, consuming no
-    /// pending row.
-    ///
-    /// # Errors
-    /// Returns the database error when a read or the insert fails, or a
-    /// decode error when a stored identity is malformed.
-    #[tracing::instrument(skip(self, conn, pinned, authority), fields(operation = "verification.group.enqueue", %binding_id, group_id = %pinned.group_id))]
-    pub async fn enqueue_group(
-        &self,
-        conn: &mut TenantConn<'_>,
-        binding_id: BindingId,
-        pinned: &PinnedGroup,
-        authority: &ExecutionAuthority,
-    ) -> Result<Admitted<EnqueueOutcome>, SqlxError> {
-        match self
-            .prepare_group(conn, binding_id, pinned, authority, None)
-            .await?
-        {
-            Prepared::Candidate(admission) => self.accept_grouped(conn, &admission).await,
-            Prepared::Existing(existing) => {
-                Ok(Admitted::settled(EnqueueOutcome::AlreadyEnqueued(existing)))
-            }
-            Prepared::Refused(refusal) => Ok(Admitted::refused(refusal)),
-        }
-    }
-
     /// The group execution of `binding_id` and `group_id` that already holds
     /// snapshot `digest`, if any.
     ///
@@ -3222,7 +3126,7 @@ impl VerifierExecutionQueue {
         group_id: &GroupId,
         digest: &[u8; 32],
     ) -> Result<Option<ExecutionId>, SqlxError> {
-        let existing: Option<Uuid> = sqlx::query_scalar(conn.queue_sql(EXISTING_SNAPSHOT_SQL))
+        let existing: Option<Uuid> = sqlx::query_scalar(EXISTING_SNAPSHOT_SQL)
             .bind(binding_id.as_uuid())
             .bind(group_id.as_str())
             .bind(digest.as_slice())
@@ -3263,13 +3167,12 @@ impl VerifierExecutionQueue {
         limit: u32,
     ) -> Result<Vec<ClaimedExecution>, SqlxError> {
         timed("claim", async {
-            let rows: Vec<ClaimedRow> =
-                sqlx::query_as(progress::progress_sql(conn, CLAIM_SQL, "RETURNING "))
-                    .bind(lease_for.num_milliseconds())
-                    .bind(i64::from(limit))
-                    .bind(deadline_for.num_milliseconds())
-                    .fetch_all(&mut **conn.transaction())
-                    .await?;
+            let rows: Vec<ClaimedRow> = sqlx::query_as(CLAIM_SQL)
+                .bind(lease_for.num_milliseconds())
+                .bind(i64::from(limit))
+                .bind(deadline_for.num_milliseconds())
+                .fetch_all(&mut **conn.transaction())
+                .await?;
             rows.into_iter().map(ClaimedRow::into_claimed).collect()
         })
         .await
@@ -3353,11 +3256,11 @@ impl VerifierExecutionQueue {
         } = *completion;
         timed("complete", async {
             let verdict_text: &'static str = verdict.into();
-            sqlx::query(conn.queue_sql(LOCK_GROUP_BINDING_SQL))
+            sqlx::query(LOCK_GROUP_BINDING_SQL)
                 .bind(lease.execution_id.as_uuid())
                 .fetch_optional(&mut **conn.transaction())
                 .await?;
-            let settled: Option<SettledRow> = sqlx::query_as(conn.queue_sql(COMPLETE_SQL))
+            let settled: Option<SettledRow> = sqlx::query_as(COMPLETE_SQL)
                 .bind(lease.execution_id.as_uuid())
                 .bind(lease.token.0)
                 .bind(result_id.as_uuid())
@@ -3372,11 +3275,10 @@ impl VerifierExecutionQueue {
                 if replayed {
                     return Ok(Settlement::Applied);
                 }
-                let previous: Option<(Uuid, String)> =
-                    sqlx::query_as(conn.queue_sql(PREVIOUS_GROUP_SQL))
-                        .bind(lease.execution_id.as_uuid())
-                        .fetch_optional(&mut **conn.transaction())
-                        .await?;
+                let previous: Option<(Uuid, String)> = sqlx::query_as(PREVIOUS_GROUP_SQL)
+                    .bind(lease.execution_id.as_uuid())
+                    .fetch_optional(&mut **conn.transaction())
+                    .await?;
                 match previous {
                     Some(previous) if previous.1 != verdict_text => Some(previous),
                     _ => return Ok(Settlement::Applied),
@@ -3490,7 +3392,7 @@ impl VerifierExecutionQueue {
         error: &VerificationError,
     ) -> Result<RetryOutcome, SqlxError> {
         timed("retry", async {
-            let budget: Option<(i32, i32)> = sqlx::query_as(conn.queue_sql(LEASED_ATTEMPTS_SQL))
+            let budget: Option<(i32, i32)> = sqlx::query_as(LEASED_ATTEMPTS_SQL)
                 .bind(lease.execution_id.as_uuid())
                 .bind(lease.token.0)
                 .fetch_optional(&mut **conn.transaction())
@@ -3503,14 +3405,13 @@ impl VerifierExecutionQueue {
                     .await?;
                 return Ok(RetryOutcome::Exhausted);
             }
-            let next_attempt_at: Option<DateTime<Utc>> =
-                sqlx::query_scalar(conn.queue_sql(RETRY_SQL))
-                    .bind(lease.execution_id.as_uuid())
-                    .bind(lease.token.0)
-                    .bind(Json(error))
-                    .bind(self.retry.delay_after(attempts).num_milliseconds())
-                    .fetch_optional(&mut **conn.transaction())
-                    .await?;
+            let next_attempt_at: Option<DateTime<Utc>> = sqlx::query_scalar(RETRY_SQL)
+                .bind(lease.execution_id.as_uuid())
+                .bind(lease.token.0)
+                .bind(Json(error))
+                .bind(self.retry.delay_after(attempts).num_milliseconds())
+                .fetch_optional(&mut **conn.transaction())
+                .await?;
             Ok(next_attempt_at.map_or(RetryOutcome::StaleLease, RetryOutcome::Scheduled))
         })
         .await
@@ -3532,7 +3433,7 @@ impl VerifierExecutionQueue {
         error: &VerificationError,
     ) -> Result<Settlement, SqlxError> {
         timed("terminate", async {
-            let result = sqlx::query(conn.queue_sql(TERMINATE_SQL))
+            let result = sqlx::query(TERMINATE_SQL)
                 .bind(lease.execution_id.as_uuid())
                 .bind(lease.token.0)
                 .bind(status.as_str())
@@ -3565,7 +3466,7 @@ impl VerifierExecutionQueue {
         delay: Duration,
     ) -> Result<Option<VerificationExecutionStatus>, SqlxError> {
         timed("release", async {
-            let status: Option<String> = sqlx::query_scalar(conn.queue_sql(RELEASE_SQL))
+            let status: Option<String> = sqlx::query_scalar(RELEASE_SQL)
                 .bind(lease.execution_id.as_uuid())
                 .bind(lease.token.0)
                 .bind(delay.num_milliseconds())
@@ -3601,7 +3502,7 @@ impl VerifierExecutionQueue {
                 code: "cancelled".to_owned(),
                 message: "the execution was cancelled".to_owned(),
             };
-            let result = sqlx::query(conn.queue_sql(CANCEL_SQL))
+            let result = sqlx::query(CANCEL_SQL)
                 .bind(execution.as_uuid())
                 .bind(Json(&error))
                 .execute(&mut **conn.transaction())
@@ -3634,7 +3535,7 @@ impl VerifierExecutionQueue {
                 code: "principal_revoked".to_owned(),
                 message: "the principal the execution acts for was revoked".to_owned(),
             };
-            sqlx::query_as::<_, CancelledRow>(conn.queue_sql(CANCEL_PRINCIPAL_SQL))
+            sqlx::query_as::<_, CancelledRow>(CANCEL_PRINCIPAL_SQL)
                 .bind(principal.as_uuid())
                 .bind(Json(&error))
                 .fetch_all(&mut **conn.transaction())
@@ -3700,11 +3601,10 @@ impl VerifierExecutionQueue {
         execution_id: ExecutionId,
     ) -> Result<Option<ExecutionStatus>, SqlxError> {
         timed("execution_status", async {
-            let row: Option<StatusRow> =
-                sqlx::query_as(progress::progress_sql(conn, STATUS_SQL, "SELECT "))
-                    .bind(execution_id.as_uuid())
-                    .fetch_optional(&mut **conn.transaction())
-                    .await?;
+            let row: Option<StatusRow> = sqlx::query_as(STATUS_SQL)
+                .bind(execution_id.as_uuid())
+                .fetch_optional(&mut **conn.transaction())
+                .await?;
             let Some(row) = row else {
                 return Ok(None);
             };
@@ -3748,7 +3648,7 @@ impl VerifierExecutionQueue {
                 deployment_environment: row.deployment_environment,
                 run_id: row.run_id.map(RunId::from_string),
                 claimed: row.claimed,
-                admission_at: row.progress.admission(),
+                admission_at: row.progress.admission_at,
                 progress: row.progress.decode()?,
             }))
         })
@@ -3776,7 +3676,7 @@ impl VerifierExecutionQueue {
             let Some(activity) = binding_activity(conn, binding_id, self.inactivity).await? else {
                 return Ok(None);
             };
-            let targets: BindingTargetsRow = sqlx::query_as(conn.queue_sql(BINDING_TARGETS_SQL))
+            let targets: BindingTargetsRow = sqlx::query_as(BINDING_TARGETS_SQL)
                 .bind(binding_id.as_uuid())
                 .fetch_one(&mut **conn.transaction())
                 .await?;
@@ -3824,7 +3724,7 @@ impl VerifierExecutionQueue {
         operator: &OperatorPool,
     ) -> Result<Vec<DataTenantId>, SqlxError> {
         timed("runnable_scan", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(operator.queue_sql(RUNNABLE_TENANTS_SQL))
+            let rows: Vec<Uuid> = sqlx::query_scalar(RUNNABLE_TENANTS_SQL)
                 .fetch_all(operator.pool())
                 .await?;
             rows.into_iter()
@@ -3910,7 +3810,7 @@ impl VerifierExecutionQueue {
                 pending,
                 retrying,
                 running,
-            ): (i64, i64, i64, i64, i64, i64) = sqlx::query_as(operator.queue_sql(QUEUE_DEPTH_SQL))
+            ): (i64, i64, i64, i64, i64, i64) = sqlx::query_as(QUEUE_DEPTH_SQL)
                 .fetch_one(operator.pool())
                 .await?;
             Ok(QueueDepth {
@@ -4208,7 +4108,9 @@ impl ClaimedRow {
             ))?),
             age: std::time::Duration::from_millis(stored(u64::try_from(self.age_ms))?),
             remaining: std::time::Duration::from_millis(stored(u64::try_from(self.remaining_ms))?),
-            progress: self.progress.decode()?,
+            progress: self.progress.decode()?.ok_or_else(|| {
+                SqlxError::Decode("a claimed execution selects no history".into())
+            })?,
             fitted_baselines: self
                 .fitted_baselines
                 .map(|Json(fitted)| fitted)
@@ -4558,7 +4460,7 @@ mod pg_tests {
     /// tenant is the plan a row-estimate join picks.
     const SEEDED: i32 = 100_000;
 
-    /// Analyze `verifier_executions` while empty, then insert [`SEEDED`] rows
+    /// Analyze `verification_queue` while empty, then insert [`SEEDED`] rows
     /// for the fixture's tenant through `insert`, which binds the tenant as
     /// `$1`, `principal` as `$2`, and the row count as `$3`. Statistics are
     /// left stale, as on a table that filled after its last analyze.
@@ -4567,7 +4469,7 @@ mod pg_tests {
     /// Panics when analyzing, seeding, or committing fails.
     async fn seed_stale(fixture: &PgFixture, principal: Uuid, insert: &'static str) {
         let superuser = fixture.superuser_pool().expect("superuser pool");
-        sqlx::query("ANALYZE wyrd.verifier_executions")
+        sqlx::query("ANALYZE wyrd.verification_queue")
             .execute(&superuser)
             .await
             .expect("empty table analyzes");
@@ -4586,13 +4488,13 @@ mod pg_tests {
         seed.commit().await.expect("seed commits");
     }
 
-    /// Every node of `plan` that reads `verifier_executions`, as its node
+    /// Every node of `plan` that reads `verification_queue`, as its node
     /// type and index name.
     fn execution_reads(plan: &Value) -> Vec<(Value, Value)> {
         let mut reads = Vec::new();
         let mut nodes = vec![&plan[0]["Plan"]];
         while let Some(node) = nodes.pop() {
-            if node["Relation Name"] == "verifier_executions" {
+            if node["Relation Name"] == "verification_queue" {
                 reads.push((node["Node Type"].clone(), node["Index Name"].clone()));
             }
             nodes.extend(node["Plans"].as_array().into_iter().flatten());
@@ -4602,13 +4504,13 @@ mod pg_tests {
     }
 
     /// The idempotency lookup probes `verifier_runs_manual_idempotency` once
-    /// per key and reads `verifier_executions` through nothing else, even
+    /// per key and reads `verification_queue` through nothing else, even
     /// when the table was analyzed empty and then filled, so a batch's cost
     /// never follows the tenant's execution count.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
-    /// the plan reads `verifier_executions` other than through that index.
+    /// the plan reads `verification_queue` other than through that index.
     #[tokio::test]
     async fn keyed_lookup_probes_the_idempotency_index_however_large_the_tenant() {
         let fixture = PgFixture::start().await.expect("fixture starts");
@@ -4616,14 +4518,14 @@ mod pg_tests {
         seed_stale(
             &fixture,
             principal,
-            "INSERT INTO wyrd.verifier_executions (
+            "INSERT INTO wyrd.verification_queue (
                  execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
                  origin, sub_principal_id, act_principal_id, authority, status, error,
                  max_attempts, created_at, updated_at, settled_at, idempotency_key,
-                 request_sha256)
+                 request_sha256, admission_at)
              SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
                     'manual', $2, $2, '{}', 'errored', '{}', 3, now(), now(), now(),
-                    'key-' || g, '\\x00'
+                    'key-' || g, '\\x00', now()
                FROM generate_series(1, $3) AS g",
         )
         .await;
@@ -4649,13 +4551,13 @@ mod pg_tests {
         }
     }
 
-    /// The runnable-tenant scan reads `verifier_executions` only through its
+    /// The runnable-tenant scan reads `verification_queue` only through its
     /// claim indexes, never the table or a bitmap of the backlog, so each
     /// claim round costs the tenants with work and not the rows queued.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
-    /// the plan reads `verifier_executions` other than through
+    /// the plan reads `verification_queue` other than through
     /// `verifier_runs_due` or `verifier_runs_leased`.
     #[tokio::test]
     async fn runnable_scan_walks_the_claim_indexes_however_large_the_backlog() {
@@ -4663,13 +4565,14 @@ mod pg_tests {
         seed_stale(
             &fixture,
             Uuid::now_v7(),
-            "INSERT INTO wyrd.verifier_executions (
+            "INSERT INTO wyrd.verification_queue (
                  execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
                  origin, sub_principal_id, act_principal_id, authority, status,
-                 max_attempts, next_attempt_at, created_at, updated_at)
+                 max_attempts, next_attempt_at, created_at, updated_at,
+                 accepted_revision, accepted_digest, admission_at)
              SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
                     'manual', $2, $2, '{}', 'pending', 3, now() - g * INTERVAL '1 ms',
-                    now(), now()
+                    now(), now(), 0, sha256('input'), now()
                FROM generate_series(1, $3) AS g",
         )
         .await;
@@ -4717,22 +4620,22 @@ mod pg_tests {
                    FROM generate_series(1, 5000)
                  RETURNING binding_id, owner_card_uid, verifier_card_uid, card_uid
              ), numbered AS (SELECT *, row_number() OVER () AS n FROM bindings)
-             INSERT INTO wyrd.verifier_executions (
+             INSERT INTO wyrd.verification_queue (
                  execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
                  origin, owner_card_uid, binding_id, trigger_digest, window_start, window_end,
                  sub_principal_id, act_principal_id, authority, status, error, max_attempts,
-                 settled_at, created_at, updated_at)
+                 settled_at, created_at, updated_at, admission_at)
              SELECT wyrd.uuid_v7(), $1, b.verifier_card_uid, '1.0.0', b.card_uid, 'schedule',
                     b.owner_card_uid, b.binding_id, 'sha256:a',
                     now() + g * INTERVAL '1 minute', now() + (g + 1) * INTERVAL '1 minute',
-                    $2, $2, '{}', 'errored', '{}', 3, now(), now(), now()
+                    $2, $2, '{}', 'errored', '{}', 3, now(), now(), now(), now()
                FROM generate_series(1, $3) AS g
                JOIN numbered b ON b.n = CASE WHEN g % 2 = 0 THEN 1 ELSE 1 + g % 5000 END",
         )
         .await;
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
         let binding: Uuid = sqlx::query_scalar(
-            "SELECT binding_id FROM wyrd.verifier_executions
+            "SELECT binding_id FROM wyrd.verification_queue
               GROUP BY binding_id ORDER BY count(*) DESC LIMIT 1",
         )
         .fetch_one(&mut **conn.transaction())

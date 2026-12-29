@@ -12,9 +12,9 @@ use wyrd_ai::verify::Execution;
 use wyrd_ai::{Bifrost, ExecutionId};
 
 /// The newest failed window that closes after `$3`, in Unix seconds.
-const FAILED_SINCE: &str = "SELECT execution_id FROM bifrost.verification.results \
-    WHERE verifier_card_uid = $1 AND subject_card_uid = $2 AND verdict = 'failed' \
-    AND to_unixtime(window_end) > $3 \
+const FAILED_SINCE: &str = "SELECT execution_id FROM bifrost.verification.executions \
+    WHERE verifier_card_uid = $1 AND subject_card_uid = $2 \
+    AND result_id IS NOT NULL AND verdict = 'failed' AND to_unixtime(window_end) > $3 \
     ORDER BY window_start DESC LIMIT 1";
 
 /// One failed window's execution.

@@ -2204,14 +2204,6 @@ async fn refinement_progresses_while_persistence_is_held() {
     let fixture = desk.fixture().await;
     assert!(
         fixture
-            .execution_state(desk.deployment.server().state(), direct.execution_id)
-            .await
-            .expect("the state reads")
-            .is_none(),
-        "a direct execution keeps no execution state"
-    );
-    assert!(
-        fixture
             .executions()
             .await
             .expect("executions read")

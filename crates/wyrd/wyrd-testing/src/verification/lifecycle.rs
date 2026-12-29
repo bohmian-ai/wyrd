@@ -1,5 +1,4 @@
-//! Published lifecycles of a store that selects progress, at times and in an
-//! order a test chooses.
+//! Published lifecycles at times and in an order a test chooses.
 //!
 //! A runtime publishes an execution as it happens, so it can neither place one
 //! across a past midnight nor deliver its versions out of order.
@@ -13,7 +12,6 @@ use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
-use uuid::{NoContext, Timestamp, Uuid};
 use vala_verify_history::{
     Admission, Candidate, Chain, Disposition, Fact, Facts, HistoryKey, Lifecycle, Terminal, Won,
 };
@@ -21,7 +19,7 @@ use wyrd_runtime::resources::ByteLedger;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_outbox::scribe_outbox::{ScribeTable, ScribeWrite};
 use wyrd_server_verification::inputs::InputOrigin;
-use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::results::ResultRun;
 use wyrd_server_verification::{FrameOwner, StoredHistory};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, VerificationResultId};
@@ -30,6 +28,7 @@ use wyrd_spec::verification::{
     VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 
+use super::recorded::execution_at;
 use super::{VerificationFixture, drift_outcome};
 use crate::WyrdTestServer;
 
@@ -158,10 +157,7 @@ impl<'a> PublishedLifecycle<'a> {
         admission_at: DateTime<Utc>,
         won: Option<(DateTime<Utc>, VerificationVerdict, f64)>,
     ) -> Self {
-        let seconds = u64::try_from(admission_at.timestamp()).expect("after the epoch");
-        let instant =
-            Timestamp::from_unix(NoContext, seconds, admission_at.timestamp_subsec_nanos());
-        let execution = ExecutionId::new(Uuid::new_v7(instant)).expect("a version 7 UUID");
+        let execution = execution_at(admission_at);
         let key = HistoryKey {
             tenant: fixture.tenant,
             execution,
@@ -280,27 +276,21 @@ impl<'a> PublishedLifecycle<'a> {
         let origin = self
             .binding
             .map_or(InputOrigin::Submitted, |_| InputOrigin::Schedule);
-        let row = ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id: self.key.execution,
-                run_id: None,
-                verifier_version: "1.0.0",
-                card_uid: self.card,
-                subject: None,
-                owner_card_uid: Some(self.card),
-                group_id: None,
-                deployment_environment: None,
-                binding_id: self.binding,
-                trigger: None,
-                window: None,
-            },
-            self.verifier,
-            at,
-            at,
-        )
-        .lifecycle(&lifecycle, origin, at)
-        .expect("the lifecycle row builds")
-        .row;
+        let row = ResultRun {
+            run_id: None,
+            verifier_uid: self.verifier,
+            verifier_version: "1.0.0",
+            card_uid: self.card,
+            subject: None,
+            owner_card_uid: Some(self.card),
+            group_id: None,
+            deployment_environment: None,
+            binding_id: self.binding,
+            trigger: None,
+            window: None,
+        }
+        .lifecycle(&lifecycle, origin, at, at)
+        .expect("the lifecycle row builds");
         let staged = self.fixture.outbox.stage(
             self.key.tenant,
             ScribeWrite::Direct {

@@ -49,8 +49,8 @@ SPANS = "bifrost.traces.spans"
 LOGS = "bifrost.logs.records"
 METRICS = "bifrost.metrics.points"
 CALLS = "bifrost.gateway.calls"
-RESULTS = "bifrost.verification.results"
-INPUTS = "bifrost.verification.execution_inputs"
+RESULTS = "bifrost.verification.executions"
+INPUTS = "(SELECT * FROM bifrost.verification.execution_history WHERE kind = 'input') AS inputs"
 
 CONTEXT = (
     "service_name, service_version, deployment_environment, "
@@ -241,11 +241,11 @@ def test_configure_stamps_every_table_and_each_context_column_finds_the_records(
     ]
     assert query(
         server,
-        f"SELECT CAST(execution_id AS VARCHAR) AS execution, queue_execution "
-        f"FROM {INPUTS} WHERE {prod_only} ORDER BY queue_execution",
+        f"SELECT CAST(execution_id AS VARCHAR) AS execution, origin "
+        f"FROM {INPUTS} WHERE {prod_only} ORDER BY origin",
     ) == [
-        {"execution": prod_verified, "queue_execution": False},
-        {"execution": prod_submitted, "queue_execution": True},
+        {"execution": prod_verified, "origin": "direct"},
+        {"execution": prod_submitted, "origin": "submitted"},
     ]
 
     # Each shared context column alone finds both environments' records.

@@ -10,14 +10,13 @@
 //! no new run moves the cursor and commits. A run is prepared, never
 //! written: the transaction rolls back, [`DriftEngine::select`] freezes its
 //! observation population, and its schedule input record is staged with
-//! its [`Queued`] admission through `Verification::submit`, on the
-//! queue and Scribe slots reserved before the claim. Only once Scribe
+//! its [`Queued`] admission through `Verification::submit_history`, on the
+//! queue and Scribe slots reserved before the claim: the execution's admitted
+//! input pins the window and its population, or a group's selection, as
+//! revision zero, and the admission selects it. Only once Scribe
 //! acknowledges that record does the queue writer admit the run and move the
 //! expected cursor in one transaction, so no run is claimable before its
-//! input is durable. On a queue that selects progress the same handoff goes
-//! through `submit_history`: the execution's admitted input pins the window
-//! and its population, or a group's selection, as revision zero, and the
-//! admission selects it. An occurrence whose Verifier could never record its
+//! input is durable. An occurrence whose Verifier could never record its
 //! run is skipped, moving the cursor; such a group is refused, consuming the
 //! activity it was selected from.
 //!
@@ -69,13 +68,11 @@ use super::authority::{AuthorityRefusal, BackgroundAuthority};
 use super::cache::{Db, Target};
 use super::control::service::admission_instant;
 use super::drift::DriftEngine;
-use super::groups::{GroupInput, GroupPollError, GroupPoller, Selection};
+use super::groups::{GroupInput, GroupPollError, GroupPoller};
 use super::history::FrameOwner;
-use super::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
 use super::runtime::SubmissionCapacity;
 use super::submissions::Queued;
 use wyrd_server_auth::tenant_policy::TenantPolicies;
-use wyrd_server_outbox::ResultRow;
 
 #[cfg(any(test, feature = "test-support"))]
 use super::CapabilityCrash;
@@ -174,16 +171,7 @@ enum Step<'c, O> {
     /// Settled without new work; the connection commits it.
     Settled(TenantConn<'c>, O),
     /// New work and its claim, rolled back, to stage.
-    Candidate(O, Candidate),
-}
-
-/// One scheduled or group candidate ready to stage.
-enum Candidate {
-    /// Its admission and the input row whose acknowledgement admits it.
-    Recorded(Box<Queued>, ResultRow),
-    /// Its admission and the history whose acknowledgement admits it, where
-    /// the queue selects progress.
-    Selected(Box<SelectedHistory>),
+    Candidate(O, Box<SelectedHistory>),
 }
 
 /// A candidate and the first revision of its history.
@@ -612,8 +600,8 @@ impl VerificationScheduler {
                     None => Err(ScheduleSkip::AuthorityUnavailable),
                 };
                 let prepared = due.clone();
-                let (authority, target) = match authority {
-                    Ok(authority) if self.postgres.selects_progress() => {
+                let admitted = match authority {
+                    Ok(authority) => {
                         let target = verification
                             .verifier_cards()
                             .resolve(
@@ -624,15 +612,23 @@ impl VerificationScheduler {
                             )
                             .await?;
                         match target {
-                            Ok(target) => (Ok(authority), Some(target)),
-                            Err(refusal) => (Err(ScheduleSkip::Refused(refusal)), None),
+                            Ok(target) => Ok((authority, target)),
+                            Err(refusal) => Err(ScheduleSkip::Refused(refusal)),
                         }
                     }
-                    authority => (authority, None),
+                    Err(skip) => Err(skip),
+                };
+                let (authority, target) = match admitted {
+                    Ok((authority, target)) => (Ok(authority), Some(target)),
+                    Err(skip) => (Err(skip), None),
                 };
                 let admission = match self.queue.settle_due(&mut conn, due, authority).await? {
                     DueSettlement::Settled(tick) => return Ok(Some(Step::Settled(conn, tick))),
                     DueSettlement::Candidate(admission) => *admission,
+                };
+                // Only an accepted authority, which has its target, is admitted.
+                let Some(target) = target else {
+                    return Ok(None);
                 };
                 let Some(claim) = self
                     .in_flight
@@ -642,24 +638,13 @@ impl VerificationScheduler {
                 };
                 drop(conn);
                 let tick = admission.tick(ScheduleOutcome::Enqueued(admission.execution_id));
-                let candidate = async {
-                    let selector = self.selector(tenant, &prepared, &admission).await?;
-                    Ok::<_, String>(if let Some(target) = target {
-                        Candidate::Selected(Box::new(SelectedHistory::scheduled(
+                match self.selector(tenant, &prepared, &admission).await {
+                    Ok(selector) => Ok(Some(Step::Candidate(
+                        tick,
+                        Box::new(SelectedHistory::scheduled(
                             tenant, &prepared, target, admission, claim, selector,
-                        )))
-                    } else {
-                        let row = input_row(&prepared, &admission, &selector)?;
-                        let queued = Queued {
-                            admission: Admission::Scheduled(admission),
-                            claim: Some(claim),
-                            reply: None,
-                        };
-                        Candidate::Recorded(Box::new(queued), row)
-                    })
-                };
-                match candidate.await {
-                    Ok(candidate) => Ok(Some(Step::Candidate(tick, candidate))),
+                        )),
+                    ))),
                     Err(error) => {
                         tracing::warn!(%tenant, binding_id = %prepared.binding_id, %error, "scheduled population selection failed; the occurrence stays due");
                         Ok(None)
@@ -677,11 +662,7 @@ impl VerificationScheduler {
                     conn.commit().await?;
                     tick
                 }
-                Some(Step::Candidate(tick, Candidate::Recorded(queued, row))) => {
-                    verification.submit(capacity, tenant, row, *queued);
-                    tick
-                }
-                Some(Step::Candidate(tick, Candidate::Selected(history))) => {
+                Some(Step::Candidate(tick, history)) => {
                     match self.submit_history(tenant, capacity, *history).await? {
                         Staging::Staged => tick,
                         Staging::Skipped(skipped) => skipped,
@@ -737,7 +718,7 @@ impl VerificationScheduler {
         };
         let verification = self.drift.verification();
         let Err(error) =
-            verification.submit_history(capacity, key, &owner, &target.spec, &input, queued)
+            verification.submit_history(|| Ok(capacity), key, &owner, &target.spec, &input, queued)
         else {
             return Ok(Staging::Staged);
         };
@@ -864,21 +845,14 @@ impl VerificationScheduler {
                         let handoff = GroupHandoff::Enqueued(admission.execution_id);
                         Ok(Some(Step::Candidate(
                             handoff,
-                            match input.0 {
-                                Selection::Selected(selector, target) => {
-                                    Candidate::Selected(Box::new(SelectedHistory::grouped(
-                                        tenant, &due, target, admission, claim, selector,
-                                    )))
-                                }
-                                Selection::Recorded(row) => {
-                                    let queued = Queued {
-                                        admission: Admission::Grouped(admission),
-                                        claim: Some(claim),
-                                        reply: None,
-                                    };
-                                    Candidate::Recorded(Box::new(queued), row)
-                                }
-                            },
+                            Box::new(SelectedHistory::grouped(
+                                tenant,
+                                &due,
+                                input.target,
+                                admission,
+                                claim,
+                                input.selector,
+                            )),
                         )))
                     }
                 }
@@ -893,11 +867,7 @@ impl VerificationScheduler {
                     record_pass("group_handoff", started, conn.commit().await)?;
                     handoff
                 }
-                Ok(Some(Step::Candidate(handoff, Candidate::Recorded(queued, row)))) => {
-                    verification.submit(capacity, tenant, row, *queued);
-                    record_pass("group_handoff", started, Ok(handoff))?
-                }
-                Ok(Some(Step::Candidate(handoff, Candidate::Selected(history)))) => {
+                Ok(Some(Step::Candidate(handoff, history))) => {
                     let staged = self.submit_history(tenant, capacity, *history).await;
                     match record_pass("group_handoff", started, staged)? {
                         Staging::Staged => handoff,
@@ -930,7 +900,7 @@ impl VerificationScheduler {
     /// recorded through [`VerifierExecutionQueue::refuse_group`] as one
     /// terminal errored execution, serving the owner's stored principal and
     /// recorded by SYSTEM, as is a snapshot still incomplete (a result
-    /// visible without its input or output) more than five minutes past due, with
+    /// visible without its input or history) more than five minutes past due, with
     /// `WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE` naming the executions.
     /// Everything else is a Wyrd-side blockage that is
     /// traced and leaves the group pending: an owner with no Card-bound
@@ -1019,7 +989,7 @@ impl VerificationScheduler {
                     let ids: Vec<_> = executions.iter().map(ToString::to_string).collect();
                     break 'refusal WyrdError::VerificationSnapshotIncomplete {
                         message: format!(
-                            "group snapshot still saw results without their inputs or outputs \
+                            "group snapshot still saw results without their inputs or histories \
                              more than five minutes past due for executions {}",
                             ids.join(", ")
                         ),
@@ -1090,40 +1060,6 @@ impl VerificationScheduler {
         record_depth("dispatches", depth.dispatches);
         Ok(())
     }
-}
-
-/// The schedule input record of `admission`, the run prepared for `due` over
-/// `selector`.
-///
-/// # Errors
-/// Returns the record's encoding failure.
-fn input_row(
-    due: &DueBinding,
-    admission: &ScheduledAdmission,
-    selector: &ScheduleSelector,
-) -> Result<ResultRow, String> {
-    let now = chrono::Utc::now();
-    ResultPayloadBuilder::new(
-        ResultRun {
-            execution_id: admission.execution_id,
-            run_id: None,
-            // The inputs row records no Verifier version.
-            verifier_version: "",
-            card_uid: &due.card_uid,
-            subject: due.subject.as_ref(),
-            owner_card_uid: due.owner().map(|(_, root)| root),
-            group_id: None,
-            deployment_environment: None,
-            binding_id: Some(due.binding_id),
-            trigger: None,
-            window: Some(&selector.window),
-        },
-        &due.verifier_card_uid,
-        now,
-        now,
-    )
-    .inputs(InputRecord::Schedule(selector))
-    .map_err(|error: ResultPayloadError| error.to_string())
 }
 
 /// Set the depth gauge of one queue's three non-terminal states.

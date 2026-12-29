@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use axum::http::Method;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound as _, Utc};
 use serde_json::json;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
@@ -287,8 +287,8 @@ async fn a_late_success_loses_to_whatever_ended_its_execution() {
                 let won = Won {
                     result_id: terminal.result_id,
                     verdict: VerificationVerdict::Failed,
-                    started_at: terminal.started_at,
-                    ended_at: terminal.ended_at,
+                    started_at: terminal.started_at.trunc_subsecs(6),
+                    ended_at: terminal.ended_at.trunc_subsecs(6),
                 };
                 assert_eq!(end.disposition, Disposition::Won(won));
                 assert_eq!(dispatches.len(), REACTIONS.len(), "each once");

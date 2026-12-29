@@ -52,9 +52,6 @@ pub use super::sql::{
 };
 use crate::domain_state::VerificationState;
 
-/// Status the shared selection gives a direct execution with no result.
-const NOT_RECORDED: &str = "not recorded";
-
 /// Most timeline rows read: every bucket times a generous bound on the
 /// distinct verdict and status pairs in one bucket.
 const TIMELINE_MAX_ROWS: usize = MAX_BUCKET_GRID_POINTS * 16;
@@ -72,12 +69,6 @@ impl<'a> VerifySearch<'a> {
     #[must_use]
     pub const fn new(state: &'a VerificationState, caller: &'a Caller) -> Self {
         Self { state, caller }
-    }
-
-    /// Whether the store publishes the lifecycle of every execution, which
-    /// these reads then discover executions through.
-    pub(super) fn lifecycles(&self) -> bool {
-        self.state.postgres.wyrd().selects_progress()
     }
 
     /// Execute one statement as the verified caller through the shared
@@ -158,8 +149,7 @@ impl<'a> VerifySearch<'a> {
         request: VerifySearchRequest,
     ) -> Result<VerifySearchResponse, WyrdError> {
         let tenant = self.caller.data_tenant_id.to_string();
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?
-            .over_lifecycles(self.lifecycles());
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
         let page = VerifyPage::new(&request)?;
         let plan = verify.page(&tenant, &page)?;
 
@@ -216,8 +206,7 @@ impl<'a> VerifySearch<'a> {
         &self,
         request: VerifySummaryRequest,
     ) -> Result<VerifySummaryResponse, WyrdError> {
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?
-            .over_lifecycles(self.lifecycles());
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
         let bucket = resolve_bucket_interval(request.from, request.to);
         let wants =
             |kind: VerifySeriesKind| request.series.is_empty() || request.series.contains(&kind);
@@ -342,8 +331,7 @@ impl<'a> VerifySearch<'a> {
         &self,
         request: VerifyValuesRequest,
     ) -> Result<VerifyValuesResponse, WyrdError> {
-        let verify = VerifySql::new(request.from, request.to, &request.filters)?
-            .over_lifecycles(self.lifecycles());
+        let verify = VerifySql::new(request.from, request.to, &request.filters)?;
         let limit = request.limit.unwrap_or(VERIFY_FACET_DEFAULT);
         let search = request.search.as_deref();
         let tenant = self.caller.data_tenant_id.to_string();
@@ -492,11 +480,7 @@ impl<'a> VerifySearch<'a> {
         slot: &SlotName,
     ) -> Result<ExecutionInputSlotResponse, WyrdError> {
         let rows = self
-            .query(
-                VerifySql::input_slot(execution_id, slot, self.lifecycles()),
-                1,
-                None,
-            )
+            .query(VerifySql::input_slot(execution_id, slot), 1, None)
             .await?;
         let row = rows
             .first()
@@ -529,8 +513,7 @@ impl<'a> VerifySearch<'a> {
             details: serde_json::json!({ "field": "slot" }),
         })?;
         let limit = query.limit.unwrap_or(GROUP_MEMBERS_MAX);
-        let statement =
-            VerifySql::group_members(execution_id, &slot, query.offset, limit, self.lifecycles())?;
+        let statement = VerifySql::group_members(execution_id, &slot, query.offset, limit)?;
         let rows = self.query(statement, row_count(limit), None).await?;
         let parent = rows
             .first()
@@ -563,11 +546,7 @@ impl<'a> VerifySearch<'a> {
         query: &ExecutionDriftQuery,
     ) -> Result<ExecutionDriftHistoryResponse, WyrdError> {
         let rows = self
-            .query(
-                VerifySql::drift_current(execution_id, self.lifecycles()),
-                1,
-                None,
-            )
+            .query(VerifySql::drift_current(execution_id), 1, None)
             .await?;
         let own = rows
             .first()
@@ -590,12 +569,7 @@ impl<'a> VerifySearch<'a> {
         let history = match (opt_str(own, "binding_id")?, opt_ts(own, "ended_at")?) {
             (Some(binding_id), Some(ended_at)) => self
                 .query(
-                    VerifySql::drift_predecessors(
-                        &binding_id,
-                        ended_at,
-                        execution_id,
-                        self.lifecycles(),
-                    ),
+                    VerifySql::drift_predecessors(&binding_id, ended_at, execution_id),
                     row_count(DRIFT_HISTORY_LIMIT),
                     Some(DRIFT_HISTORY_LIMIT),
                 )
@@ -707,8 +681,7 @@ enum ExecutionOutcome {
     Judged(VerificationVerdict),
     /// It is still queued, running, or waiting.
     Unfinished,
-    /// It ended without a visible verdict: cancelled, timed out, errored, or
-    /// its result was never recorded.
+    /// It ended without a visible verdict: cancelled, timed out or errored.
     NoVerdict,
 }
 
@@ -727,9 +700,6 @@ impl ExecutionOutcome {
                 });
         }
         let status = req_str(row, "status")?;
-        if status == NOT_RECORDED {
-            return Ok(Self::NoVerdict);
-        }
         match VerificationExecutionStatus::from_str(&status) {
             Ok(
                 VerificationExecutionStatus::Pending
@@ -1025,7 +995,7 @@ mod tests {
                 counted(json!("failed"), "completed"),
                 counted(Value::Null, "running"),
                 counted(Value::Null, "timed_out"),
-                counted(Value::Null, NOT_RECORDED),
+                counted(Value::Null, "errored"),
             ],
             &starts,
             60_000,

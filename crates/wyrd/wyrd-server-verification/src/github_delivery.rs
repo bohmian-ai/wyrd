@@ -19,45 +19,32 @@
 //! PR's current generation are checked: an execution whose access was removed or whose generation was superseded is
 //! recorded `skipped` and never written again.
 //!
-//! On a queue that selects progress, one outcome is recorded per selected
-//! pair in the private `bifrost.verification.execution_history`, under the
-//! identity of [`outcomes`], where it selects nothing and is read in the same
-//! statement as the history it presents. Everything below holds there too.
-//!
-//! One outcome is recorded per accepted state revision as a `github_delivery`
-//! row of `bifrost.verification.execution_events`, under a batch id derived
-//! from the event, execution and revision, so a re-park at the same revision
-//! delivers nothing and the first recorded outcome is final. Cancellation
+//! One outcome is recorded per selected pair in the private
+//! `bifrost.verification.execution_history`, under the identity of
+//! [`outcomes`], where it selects nothing and is read in the same statement as
+//! the history it presents. A re-park at the same pair therefore delivers
+//! nothing and the first recorded outcome is final. Cancellation
 //! settles only the queue row and writes no revision, so a cancelled
 //! execution's outcome is a separate `github_delivery_cancelled` row at the
-//! same revision: cancelling delivers once more and updates the Check to
+//! same pair: cancelling delivers once more and updates the Check to
 //! `cancelled`. Public cancellation starts that delivery; a principal
 //! revocation's is delivered by restart recovery. Inspection reads the
-//! outcome the current status and revision need; without one it is
+//! outcome the current status and pair need; without one it is
 //! `pending`.
 
 pub(crate) mod outcomes;
 
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use bifrost_oracle::tables::DomainTable;
-use bifrost_oracle::tables::staged::{Cell, StagedRow};
-use bifrost_oracle::tables::verification::ExecutionEventsTable;
-use chrono::Utc;
 use secrecy::SecretString;
-use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
-use wyrd_queue::variant::EncodedVariant;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::envelope::Spec;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::vala::BifrostError;
-use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
 use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_spec::verification::execution::{
     GithubDelivery, GithubDeliveryReason, GithubDeliveryStatus, PullRequestActivation, StepResult,
@@ -70,8 +57,6 @@ use self::outcomes::Outcome;
 use crate::control::service::{Presented, VerificationControl};
 use crate::domain_state::VerificationState;
 use crate::history::HISTORY_TABLE;
-use crate::inputs::InputResolver;
-use crate::state::STATE_TABLE;
 use wyrd_server_foundation::registry_db_error;
 use wyrd_server_github::app::{DeliveryFailure, GithubApp};
 use wyrd_server_github::presentation::retained_extraction;
@@ -99,17 +84,6 @@ const RECORD_DEADLINE: Duration = Duration::from_secs(30);
 /// How long restart recovery waits before scanning again after a failed
 /// scan.
 const RECOVERY_RETRY: Duration = Duration::from_secs(60);
-
-/// The schema every outcome row shares: the table's fields, then the
-/// workload, subject, and run columns Scribe attributes rows by.
-static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
-    let mut fields = ExecutionEventsTable::arrow_fields();
-    fields.extend(
-        [WORKLOAD_CARD_UID, SUBJECT_CARD_UID, RUN_ID]
-            .map(|name| Field::new(name, DataType::Utf8, true)),
-    );
-    Arc::new(Schema::new(fields))
-});
 
 /// Why one delivery attempt did not finish.
 enum Halt {
@@ -331,16 +305,13 @@ impl<'a> GithubDeliveries<'a> {
     /// anything else returns at once.
     ///
     /// # Errors
-    /// Returns the read errors of [`VerificationControl::presented`] and
-    /// [`Self::recorded`], a registry error when the Verifier cannot be
+    /// Returns the read errors of [`VerificationControl::presented`], a registry error when the Verifier cannot be
     /// read, and `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when the
     /// outcome is not acknowledged.
     #[tracing::instrument(skip(self), fields(tenant = %self.tenant))]
     pub(crate) async fn deliver(&self, execution_id: ExecutionId) -> Result<(), WyrdError> {
-        let Some(presented) = VerificationControl::new(self.app)
-            .presented(self.tenant, execution_id)
-            .await?
-        else {
+        let control = VerificationControl::new(self.app);
+        let Some(presented) = Box::pin(control.presented(self.tenant, execution_id)).await? else {
             return Ok(());
         };
         if matches!(
@@ -350,15 +321,6 @@ impl<'a> GithubDeliveries<'a> {
                 | VerificationExecutionStatus::Running
         ) {
             return Ok(());
-        }
-        if presented.key.is_none() {
-            let records = InputResolver::new(&presented.query, None);
-            let recorded = self
-                .recorded(&records, execution_id, presented.revision, presented.status)
-                .await?;
-            if recorded.is_some() {
-                return Ok(());
-            }
         }
         let (presentation, report) = self.render(execution_id, &presented).await?;
         let delivery = match self.send(execution_id, &presented, &presentation).await {
@@ -384,33 +346,7 @@ impl<'a> GithubDeliveries<'a> {
             },
         };
         tracing::info!(%execution_id, status = ?delivery.status, reason = ?delivery.reason, "GitHub delivery recorded");
-        self.record(execution_id, &presented, delivery, report)
-            .await
-    }
-
-    /// The outcome recorded for `execution_id` in `status` at `revision`,
-    /// read through `records`: a cancelled execution's own outcome, else its
-    /// revision's; `None` while none is recorded.
-    ///
-    /// Reads come only from Bifrost. An outcome Scribe accepted but no query
-    /// sees yet is `None` here: delivery runs again, its lookup-before-create
-    /// updates the same Check and review, and recording the outcome again is
-    /// absorbed, or refused when different, under the outcome's batch id, so
-    /// the first recorded outcome stays final.
-    ///
-    /// # Errors
-    /// Returns the query error, or an internal error when the row is
-    /// malformed.
-    pub(crate) async fn recorded(
-        &self,
-        records: &InputResolver<'_>,
-        execution_id: ExecutionId,
-        revision: i64,
-        status: VerificationExecutionStatus,
-    ) -> Result<Option<GithubDelivery>, WyrdError> {
-        records
-            .delivery(execution_id, revision, event(status))
-            .await
+        self.record(&presented, delivery, report).await
     }
 
     /// What `presented` shows on GitHub: a completed execution's report is
@@ -623,7 +559,7 @@ impl<'a> GithubDeliveries<'a> {
 
     /// Record `delivery` as the outcome of `presented`'s current state, of
     /// the report at `report`, and wait for its Scribe acknowledgement. A second record of the same
-    /// revision is absorbed or refused by its batch fence; the first stays.
+    /// pair is absorbed or refused by its batch fence; the first stays.
     ///
     /// Once staged, the row is flushed even when this future is dropped or
     /// times out waiting; a delivery that then runs again finds it through
@@ -635,37 +571,22 @@ impl<'a> GithubDeliveries<'a> {
     /// error when its row cannot be built.
     async fn record(
         &self,
-        execution_id: ExecutionId,
         presented: &Presented,
         delivery: GithubDelivery,
         report: Option<ReportSource>,
     ) -> Result<(), WyrdError> {
-        let (table, name, batch, row) = if let Some(own) = presented.key {
-            let outcome = Outcome {
-                delivery,
-                result_id: presented.queued.result_id,
-                report,
-            };
-            let row = own
-                .row(&outcome, &presented.queued.card_uid)
-                .map_err(|error| WyrdError::internal(format!("delivery row: {error}")))?;
-            (
-                ScribeTable::ExecutionHistory,
-                HISTORY_TABLE,
-                own.batch(),
-                row,
-            )
-        } else {
-            (
-                ScribeTable::ExecutionEvents,
-                STATE_TABLE,
-                key(event(presented.status), execution_id, presented.revision),
-                row(execution_id, presented, &delivery)?,
-            )
+        let outcome = Outcome {
+            delivery,
+            result_id: presented.queued.result_id,
+            report,
         };
+        let row = presented
+            .key
+            .row(&outcome, &presented.queued.card_uid)
+            .map_err(|error| WyrdError::internal(format!("delivery row: {error}")))?;
         let writer = || {
             WyrdError::from(BifrostError::WriterUnavailable {
-                table: name.to_owned(),
+                table: HISTORY_TABLE.to_owned(),
             })
         };
         let deadline = Instant::now() + RECORD_DEADLINE;
@@ -680,8 +601,8 @@ impl<'a> GithubDeliveries<'a> {
         slot.stage(
             self.tenant,
             ScribeWrite::Fenced {
-                table,
-                batch,
+                table: ScribeTable::ExecutionHistory,
+                batch: presented.key.batch(),
                 row,
                 attribution: presented.queued.attribution,
                 activity: None,
@@ -705,26 +626,13 @@ pub(crate) const fn undelivered() -> GithubDelivery {
 }
 
 /// The outcome event of an execution in `status`: a cancelled execution
-/// has its own, apart from its revision's.
+/// has its own, apart from its pair's.
 fn event(status: VerificationExecutionStatus) -> &'static str {
     if status == VerificationExecutionStatus::Cancelled {
         CANCELLED_EVENT
     } else {
         EVENT
     }
-}
-
-/// The batch identity of the `event` outcome of `execution`'s state at
-/// `revision`, apart from every state revision's and the other event's.
-fn key(event: &str, execution: ExecutionId, revision: i64) -> Uuid {
-    let digest = Sha256::new()
-        .chain_update(event.as_bytes())
-        .chain_update(execution.as_uuid().as_bytes())
-        .chain_update(revision.to_be_bytes())
-        .finalize();
-    let mut bytes = [0_u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
 /// The numeric GitHub repository id of `activation`.
@@ -738,84 +646,4 @@ fn repository(activation: &PullRequestActivation) -> Result<u64, Halt> {
         .as_str()
         .parse()
         .map_err(|_| Halt::Skipped(GithubDeliveryReason::AccessRemoved))
-}
-
-/// `delivery` as the outcome row of `presented`'s current state.
-///
-/// # Errors
-/// Returns an internal error when a value does not fit its column.
-fn row(
-    execution_id: ExecutionId,
-    presented: &Presented,
-    delivery: &GithubDelivery,
-) -> Result<StagedRow, WyrdError> {
-    let text = |value: serde_json::Value| value.as_str().map(str::to_owned);
-    let status = text(serde_json::json!(delivery.status));
-    let reason = delivery
-        .reason
-        .and_then(|reason| text(serde_json::json!(reason)));
-    let mut value = if delivery.problems.is_empty() {
-        None
-    } else {
-        Some(
-            EncodedVariant::from_serialize(&delivery.problems)
-                .map_err(|violation| WyrdError::from(violation.into_error("value", 0)))?,
-        )
-    };
-    let (event_id, execution, verifier, subject) = (
-        Uuid::now_v7().to_string(),
-        execution_id.to_string(),
-        presented.queued.verifier_card_uid.to_string(),
-        presented.queued.card_uid.to_string(),
-    );
-    let cells = SCHEMA
-        .fields()
-        .iter()
-        .map(|field| match field.name().as_str() {
-            "event_id" => Cell::text(Some(event_id.as_str())),
-            "execution_id" => Cell::text(Some(execution.as_str())),
-            "sequence" => Cell::Int(Some(presented.revision)),
-            "event" => Cell::text(Some(event(presented.status))),
-            "status" => Cell::text(status.as_deref()),
-            "verifier_card_uid" => Cell::text(Some(verifier.as_str())),
-            // The execution's subject, the row's trusted read parent.
-            "subject_card_uid" => Cell::text(Some(subject.as_str())),
-            "reason" => Cell::text(reason.as_deref()),
-            "value" => Cell::Variant(value.take()),
-            "occurred_at" => Cell::Micros(Some(Utc::now().timestamp_micros())),
-            "item_index" | "iteration_index" | "attempt" | "size_bytes" | "file_count" => {
-                Cell::Int(None)
-            }
-            // Shared dimensions and the workload, subject, and run columns.
-            _ => Cell::text(None::<&str>),
-        })
-        .collect();
-    StagedRow::new(Arc::clone(&SCHEMA), cells)
-        .map_err(|error| WyrdError::internal(format!("delivery row: {error}")))
-}
-
-/// Unit proofs of outcome identity.
-#[cfg(test)]
-mod tests {
-    use wyrd_spec::ids::ExecutionId;
-
-    use super::{CANCELLED_EVENT, EVENT, key};
-
-    /// Proves an outcome's batch identity is stable for one event,
-    /// execution and revision and differs for another of any of them.
-    ///
-    /// # Panics
-    /// Panics when two identities that must match differ, or two that must
-    /// differ match.
-    #[test]
-    fn outcome_identity_is_per_event_execution_and_revision() {
-        let execution = ExecutionId::new_v7();
-        assert_eq!(key(EVENT, execution, 3), key(EVENT, execution, 3));
-        assert_ne!(key(EVENT, execution, 3), key(EVENT, execution, 4));
-        assert_ne!(key(EVENT, execution, 3), key(CANCELLED_EVENT, execution, 3));
-        assert_ne!(
-            key(EVENT, execution, 3),
-            key(EVENT, ExecutionId::new_v7(), 3)
-        );
-    }
 }

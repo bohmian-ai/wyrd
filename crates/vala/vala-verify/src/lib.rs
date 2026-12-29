@@ -25,9 +25,8 @@
 //! - [`RunState`] - one claim's live state and its background persistence.
 //! - [`Claim`] - one claim's operation over its [`ClaimHost`], ending in one
 //!   [`ClaimSettlement`], and the one classification of its failures.
-//! - [`ClaimRecording`] - how a claim persists and recovers its state: whole
-//!   checkpoints, or [`SelectedProgress`], the incremental history the queue
-//!   selects one revision of at a time.
+//! - [`SelectedProgress`] - how a claim persists and recovers its state: the
+//!   incremental history the queue selects one revision of at a time.
 //! - [`HistoryAccount`] - what such a history holds and has promised, within
 //!   its limits.
 //! - [`Dispatcher`] - one execution's block routing over the host's
@@ -56,10 +55,10 @@ pub use engine::{
     SubmissionReservation, VerificationEngine, VerificationQueue, VerificationRecording,
 };
 pub use progress::{
-    Append, Captured, ClaimRecording, HistoryFrames, HistoryLease, HistoryQueue, HistoryRecording,
-    Observed, Recovered, SelectedProgress, Selection, read_history,
+    Append, HistoryFrames, HistoryLease, HistoryQueue, HistoryRecording, Observed,
+    SelectedProgress, Selection, read_history,
 };
 pub use state::{
-    CheckpointRecord, Decision, PublicationAcceptance, PublicationBudget, PublicationCall,
-    PublicationLimit, RunState, StateError, StateRow, approval_id,
+    Decision, PublicationAcceptance, PublicationBudget, PublicationCall, PublicationLimit,
+    RunState, StateError, approval_id,
 };

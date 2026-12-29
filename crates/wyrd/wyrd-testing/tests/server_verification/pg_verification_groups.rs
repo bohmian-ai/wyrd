@@ -15,8 +15,6 @@ use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use bifrost_oracle::catalog::TableRef;
-use bifrost_oracle::namespaces::BifrostNamespace;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
@@ -32,28 +30,19 @@ use wyrd_client::transport::config::HttpConfig;
 use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_loader::{DeclarationInput, build_declaration_input, load};
 use wyrd_runtime::principal::PrincipalId;
-use wyrd_server_auth::SystemReadAuthority;
-use wyrd_server_bifrost::AuthorizedQueryRunner;
-use wyrd_server_outbox::ResultPayload;
-use wyrd_server_outbox::scribe_outbox::ScribeWrite;
 use wyrd_server_verification::authority::BackgroundAuthority;
 use wyrd_server_verification::drift::DriftEngine;
 use wyrd_server_verification::groups::GroupPoller;
-use wyrd_server_verification::inputs::InputResolver;
-use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
 use wyrd_server_verification::scheduler::{GroupHandoff, VerificationScheduler};
 use wyrd_server_verification::{RuntimeLimits, VerificationRuntime};
-use wyrd_spec::card::verifier::Check;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, GroupId, SlotName};
 use wyrd_spec::registry::DeclarationReceipt;
-use wyrd_spec::verification::execution::{
-    ExecutedOutcome, ExecutedRequirement, InputDeclaration, VerificationResult,
-};
+use wyrd_spec::verification::execution::VerificationResult;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::verifier_executions::{
-    ClaimedExecution, EnqueueOutcome, ExecutionInput, GroupActivity, Prepared, ScheduleOutcome,
-    ScheduleTick, VerifierExecutionQueue,
+    AcknowledgedInput, EnqueueOutcome, GroupActivity, Prepared, ScheduleOutcome, ScheduleTick,
+    VerifierExecutionQueue,
 };
 use wyrd_testing::verification::VerificationFixture;
 use wyrd_testing::{Bootstrap, WyrdTestServer};
@@ -66,9 +55,6 @@ const VISIBLE: Duration = Duration::from_secs(30);
 /// The group window every test runs under: longer than any test, so only
 /// [`Support::make_due`] brings a group due.
 const HELD: &str = "1h";
-
-/// How long a test claim leases an execution; no runner competes for it.
-const LEASE: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
 /// One bound server with the support Service registered and credentialed.
 pub(crate) struct Support {
@@ -288,7 +274,7 @@ impl Support {
         sqlx::query_as(
             "SELECT error ->> 'code',
                     authority IS NULL AND group_snapshot_sha256 IS NULL AND result_id IS NULL
-               FROM wyrd.verifier_executions
+               FROM wyrd.verification_queue
               WHERE origin = 'group' AND group_id = $1 AND status = 'errored'
               ORDER BY created_at",
         )
@@ -370,39 +356,6 @@ impl Support {
             .expect("tenant connection opens")
     }
 
-    /// Claim the earliest claimable execution, committed so it stays leased.
-    ///
-    /// # Panics
-    /// Panics when the claim fails or nothing is claimable.
-    async fn claim(&self) -> ClaimedExecution {
-        let mut conn = self.conn().await;
-        let claimed = VerifierExecutionQueue::default()
-            .claim(&mut conn, LEASE, LEASE, 1)
-            .await
-            .expect("claim runs")
-            .pop()
-            .expect("an execution is claimable");
-        conn.commit().await.expect("the claim commits");
-        claimed
-    }
-
-    /// Claim executions until the group execution `outcome` created is
-    /// leased, leaving the source executions claimed before it leased too.
-    ///
-    /// # Panics
-    /// Panics when `outcome` created nothing or the queue runs out first.
-    async fn claim_group(&self, outcome: &GroupHandoff) -> ClaimedExecution {
-        let GroupHandoff::Enqueued(execution) = outcome else {
-            panic!("the pass did not create a group execution: {outcome:?}");
-        };
-        loop {
-            let claimed = self.claim().await;
-            if claimed.lease.execution_id == *execution {
-                return claimed;
-            }
-        }
-    }
-
     /// Judge one ungrouped turn answering `answer` directly and return its
     /// result.
     ///
@@ -427,57 +380,6 @@ impl Support {
             .await;
         assert_eq!(status, StatusCode::OK, "{result}");
         serde_json::from_value(result).expect("a verification result")
-    }
-
-    /// The value list the claimed group execution `claimed` resolves for
-    /// `slot` from its selector record, read as the runner reads it.
-    ///
-    /// # Panics
-    /// Panics when `claimed` is no group execution, its records are not
-    /// visible, or it lacks the slot.
-    async fn values(&self, claimed: &ClaimedExecution, slot: &str) -> Value {
-        assert!(
-            matches!(claimed.input, ExecutionInput::Grouped),
-            "{:?}",
-            claimed.input
-        );
-        let state = self.server.state();
-        let tenant = self.server.data_tenant_id();
-        let mut conn = self.conn().await;
-        let system = system_principal_id(&mut conn)
-            .await
-            .expect("SYSTEM reads")
-            .map(PrincipalId::new);
-        drop(conn);
-        let tables = ["execution_inputs", "execution_outputs"]
-            .map(|name| TableRef::new(BifrostNamespace::Verification, name));
-        let read =
-            SystemReadAuthority::resolve(&state.bifrost, &state.postgres, tenant, system, &tables)
-                .await
-                .expect("SYSTEM read authority resolves")
-                .serving(&claimed.authority);
-        let query = AuthorizedQueryRunner::new(
-            Arc::clone(&state.bifrost),
-            read.into_context(),
-            CancellationToken::new(),
-        );
-        let records = InputResolver::new(&query, None);
-        let row = records
-            .record(claimed.lease.execution_id)
-            .await
-            .expect("the record reads")
-            .expect("the selector record is visible");
-        let evidence = records
-            .evidence(&row)
-            .await
-            .expect("evidence reads")
-            .expect("every selected record is visible");
-        let Some(InputDeclaration::Json { value }) =
-            evidence.get(&SlotName::new(slot).expect("a valid slot"))
-        else {
-            panic!("no {slot} list: {evidence:?}");
-        };
-        value.clone()
     }
 
     /// Run the real verification runtime until the group execution `outcome`
@@ -522,7 +424,7 @@ impl Support {
             .retained_records(
                 self.server.data_tenant_id(),
                 format!(
-                    "SELECT CAST(result_id AS VARCHAR) FROM bifrost.verification.results \
+                    "SELECT CAST(result_id AS VARCHAR) FROM bifrost.verification.executions \
                       WHERE CAST(execution_id AS VARCHAR) = '{execution}'"
                 ),
             )
@@ -681,296 +583,6 @@ fn client(base_url: &str, jwt: &str) -> WyrdClient {
 /// The execution IDs a snapshot's `slot` lists.
 fn listed(snapshot: &Value, slot: &str) -> Value {
     snapshot["sources"][slot]["execution_ids"].clone()
-}
-
-/// The Scribe write of `payload`, the result rows of the claimed source
-/// execution `source`; staging it leaves `source` unsettled, and staging an
-/// equal `payload` again replays the identical rows.
-fn result(source: &ClaimedExecution, payload: ResultPayload) -> ScribeWrite {
-    ScribeWrite::Result {
-        payload,
-        attribution: source.attribution,
-        acked: std::sync::Mutex::new(None),
-    }
-}
-
-/// The `turn-check` result rows of the claimed source execution `source`
-/// in `group`, judging `outcome`.
-///
-/// # Panics
-/// Panics when the rows do not build.
-fn payload(
-    source: &ClaimedExecution,
-    group: &GroupId,
-    outcome: &VerificationResult,
-) -> ResultPayload {
-    ResultPayloadBuilder::new(
-        ResultRun {
-            execution_id: source.lease.execution_id,
-            run_id: None,
-            verifier_version: &source.verifier_version,
-            card_uid: &source.card_uid,
-            subject: None,
-            owner_card_uid: source.authority.owning_root(),
-            group_id: Some(group),
-            deployment_environment: None,
-            binding_id: None,
-            trigger: None,
-            window: None,
-        },
-        &source.verifier_card_uid,
-        chrono::DateTime::UNIX_EPOCH,
-        chrono::DateTime::UNIX_EPOCH,
-    )
-    .build(&recorded(outcome))
-    .expect("the result builds")
-}
-
-/// The recorded outcome of the compact `turn-check` result `result`: its
-/// judgments beside the fixture's one assertion check.
-///
-/// # Panics
-/// Panics when the fixture check does not decode.
-fn recorded(result: &VerificationResult) -> ExecutedOutcome {
-    let check: Check = serde_json::from_value(json!({
-        "kind": "assert", "path": "inputs.turn.answer", "operator": "not_equals", "expected": ""
-    }))
-    .expect("the fixture check decodes");
-    ExecutedOutcome {
-        verdict: result.outcome.verdict,
-        requirements: result
-            .outcome
-            .requirements
-            .iter()
-            .map(|requirement| ExecutedRequirement {
-                result: requirement.clone(),
-                check: check.clone(),
-                provenance: None,
-                tool_calls: Vec::new(),
-            })
-            .collect(),
-        steps: Vec::new(),
-        evidence: BTreeMap::new(),
-    }
-}
-
-/// Acknowledged evidence, not historical metadata, makes a group due: a
-/// visible but unsettled result and an input-only turn form one snapshot
-/// after expiration, a physically replayed result pins the same snapshot, a
-/// refused read leaves the group pending with no partial snapshot, and the
-/// next acknowledged turn reaches a later snapshot while the earlier one
-/// stays immutable.
-///
-/// # Panics
-/// Panics when setup fails or a pass hands off other snapshots.
-#[tokio::test]
-async fn available_rows_form_expiring_group_snapshots() {
-    let support = Support::start().await;
-    let group = GroupId::new("visible").expect("a valid group");
-    let first = support.turn("visible", "yes", None).await;
-    let source = support.claim().await;
-    assert_eq!(source.lease.execution_id, first);
-    let judged = support.execute("yes").await;
-    let staged = payload(&source, &group, &judged);
-    let state = support.server.state();
-    state.bifrost.scribe_outbox().stage(
-        support.server.data_tenant_id(),
-        result(&source, staged.clone()),
-    );
-    let second = support.turn("visible", "later", None).await;
-    support
-        .server
-        .flush_bifrost()
-        .await
-        .expect("Bifrost flushes");
-    let capacity = Arc::new(Semaphore::new(4));
-    let scheduler = support.scheduler(&capacity);
-    let stop = CancellationToken::new();
-
-    assert!(
-        support.pending("visible").await.is_some(),
-        "ACKs schedule the group"
-    );
-    let early = scheduler.group_pass(&stop).await.expect("the pass runs");
-    assert!(
-        early.is_empty(),
-        "nothing hands off before expiration: {early:?}"
-    );
-
-    support.make_due().await;
-    let handed = scheduler.group_pass(&stop).await.expect("the pass runs");
-    assert_eq!(handed.len(), 1, "{handed:?}");
-    support
-        .server
-        .settle_bifrost_outbox()
-        .await
-        .expect("the staged snapshot is acknowledged and admitted");
-    assert!(
-        support.pending("visible").await.is_none(),
-        "the handoff consumes it"
-    );
-    let snapshot = support.snapshot(&handed[0]).await;
-    assert_eq!(
-        listed(&snapshot, "turns"),
-        json!([first, second]),
-        "{snapshot}"
-    );
-    assert_eq!(
-        listed(&snapshot, "answered"),
-        json!([first, second]),
-        "{snapshot}"
-    );
-    let judging = support.claim_group(&handed[0]).await;
-    support
-        .server
-        .flush_bifrost()
-        .await
-        .expect("Bifrost flushes");
-    assert_eq!(
-        support.values(&judging, "answered").await,
-        json!(["passed", null])
-    );
-    assert_eq!(
-        support.values(&judging, "turns").await,
-        json!([{"answer": "yes"}, {"answer": "later"}])
-    );
-
-    state
-        .bifrost
-        .scribe_outbox()
-        .stage(support.server.data_tenant_id(), result(&source, staged));
-    support
-        .server
-        .flush_bifrost()
-        .await
-        .expect("Bifrost flushes");
-    support.make_due().await;
-    let replayed = scheduler.group_pass(&stop).await.expect("the pass runs");
-    assert!(
-        matches!(replayed.as_slice(), [GroupHandoff::AlreadyEnqueued(execution)]
-            if GroupHandoff::Enqueued(*execution) == handed[0]),
-        "a replayed row pins the same snapshot: {replayed:?}"
-    );
-
-    let third = support.turn("visible", "last", None).await;
-    support
-        .server
-        .flush_bifrost()
-        .await
-        .expect("Bifrost flushes");
-    support.make_due().await;
-    support.server.fail_next_query_after_batch();
-    let refused = scheduler.group_pass(&stop).await.expect("the pass runs");
-    assert!(
-        refused.is_empty(),
-        "a refused read hands off nothing: {refused:?}"
-    );
-    assert!(
-        support.pending("visible").await.is_some(),
-        "the group stays pending"
-    );
-
-    let later = scheduler.group_pass(&stop).await.expect("the pass runs");
-    assert_eq!(later.len(), 1, "{later:?}");
-    let next = support.snapshot(&later[0]).await;
-    assert_eq!(
-        listed(&next, "turns"),
-        json!([first, second, third]),
-        "{next}"
-    );
-    assert_eq!(
-        support.snapshot(&handed[0]).await,
-        snapshot,
-        "snapshots are immutable"
-    );
-}
-
-/// A snapshot whose read shows a source result without that execution's
-/// input caught rows mid-publication: it pins nothing and the group stays
-/// pending, retried on later passes. Still incomplete more than five minutes
-/// past its due time, it records one terminal errored execution with
-/// `WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE` naming the execution whose
-/// input never appeared, and consumes the group.
-///
-/// # Panics
-/// Panics when setup fails or a pass hands off anything but the expected
-/// retry or error.
-#[tokio::test]
-async fn incomplete_snapshots_retry_then_error() {
-    let support = Support::start().await;
-    let group = GroupId::new("partial").expect("a valid group");
-    support.turn("partial", "yes", None).await;
-    let source = support.claim().await;
-    let judged = support.execute("yes").await;
-    let orphan = ExecutionId::new_v7();
-    let payload = ResultPayloadBuilder::new(
-        ResultRun {
-            execution_id: orphan,
-            run_id: None,
-            verifier_version: &source.verifier_version,
-            card_uid: &source.card_uid,
-            subject: None,
-            owner_card_uid: source.authority.owning_root(),
-            group_id: Some(&group),
-            deployment_environment: None,
-            binding_id: None,
-            trigger: None,
-            window: None,
-        },
-        &source.verifier_card_uid,
-        chrono::DateTime::UNIX_EPOCH,
-        chrono::DateTime::UNIX_EPOCH,
-    )
-    .build(&recorded(&judged))
-    .expect("the result builds");
-    let state = support.server.state();
-    state
-        .bifrost
-        .scribe_outbox()
-        .stage(support.server.data_tenant_id(), result(&source, payload));
-    support
-        .server
-        .flush_bifrost()
-        .await
-        .expect("Bifrost flushes");
-    let capacity = Arc::new(Semaphore::new(4));
-    let scheduler = support.scheduler(&capacity);
-    let stop = CancellationToken::new();
-
-    support.make_due().await;
-    let retried = scheduler.group_pass(&stop).await.expect("the pass runs");
-    assert!(
-        retried.is_empty(),
-        "an incomplete read pins nothing: {retried:?}"
-    );
-    assert!(
-        support.pending("partial").await.is_some(),
-        "it stays pending"
-    );
-    assert!(
-        support.errored("partial").await.is_empty(),
-        "nothing errors yet"
-    );
-
-    let expired = support
-        .scheduler(&capacity)
-        .with_overdue_groups()
-        .group_pass(&stop)
-        .await
-        .expect("the pass runs");
-    let [GroupHandoff::Errored(errored)] = expired.as_slice() else {
-        panic!("an expired incomplete group records one error: {expired:?}");
-    };
-    assert!(support.pending("partial").await.is_none(), "it is consumed");
-    assert_eq!(
-        support.errored("partial").await,
-        [("WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE".to_owned(), true)]
-    );
-    let readback = support.execution(*errored).await;
-    assert!(
-        readback["error"].to_string().contains(&orphan.to_string()),
-        "the error names the execution missing its input: {readback}"
-    );
 }
 
 /// Pending groups debounce on acknowledged activity and stop after handoff:
@@ -1138,13 +750,18 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let Prepared::Candidate((admission, _)) = poller
+            let Prepared::Candidate((mut admission, _)) = poller
                 .poll(&mut claimer, &queue, &due, &authority, system)
                 .await
                 .expect("the snapshot pins")
             else {
                 panic!("the snapshot is a new candidate");
             };
+            // The handoff sets this once Scribe acknowledged the input.
+            admission.input = Some(AcknowledgedInput {
+                digest: [7; 32],
+                admission_at: chrono::Utc::now(),
+            });
             let outcome = queue
                 .accept_grouped(&mut claimer, &admission)
                 .await
@@ -1221,7 +838,7 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
     loop {
         let mut conn = support.conn().await;
         let scheduled: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM wyrd.verifier_executions
+            "SELECT count(*) FROM wyrd.verification_queue
               WHERE origin = 'schedule' AND owner_card_uid = $1",
         )
         .bind(
@@ -1283,7 +900,7 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
     for statement in [
         "CREATE OR REPLACE FUNCTION public.fail_group_refusal() RETURNS trigger \
          LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected refusal failure'; END $$",
-        "CREATE TRIGGER fail_group_refusal BEFORE INSERT ON wyrd.verifier_executions \
+        "CREATE TRIGGER fail_group_refusal BEFORE INSERT ON wyrd.verification_queue \
          FOR EACH ROW WHEN (NEW.status = 'errored' AND NEW.authority IS NULL) \
          EXECUTE FUNCTION public.fail_group_refusal()",
     ] {
@@ -1301,7 +918,7 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
         support.errored("lapsed").await.is_empty(),
         "no partial record"
     );
-    sqlx::query("DROP TRIGGER fail_group_refusal ON wyrd.verifier_executions")
+    sqlx::query("DROP TRIGGER fail_group_refusal ON wyrd.verification_queue")
         .execute(&assertion)
         .await
         .expect("the refusal fault uninstalls");
@@ -1423,21 +1040,6 @@ async fn scheduled<const N: usize>(support: &Support, names: [&str; N]) -> [Bind
     bindings.try_into().expect("every binding projects")
 }
 
-/// The queue's relation, `wyrd.verification_queue` on an isolated server that
-/// selects progress.
-///
-/// # Panics
-/// Panics when the catalog cannot be read.
-async fn queue_relation(assertion: &PgPool) -> String {
-    sqlx::query_scalar(
-        "SELECT coalesce(to_regclass('wyrd.verification_queue'),
-                         to_regclass('wyrd.verifier_executions'))::text",
-    )
-    .fetch_one(assertion)
-    .await
-    .expect("the queue relation reads")
-}
-
 /// Hold every queue admission: a superuser transaction locking the queue
 /// against writes until it ends.
 ///
@@ -1446,14 +1048,11 @@ async fn queue_relation(assertion: &PgPool) -> String {
 pub(crate) async fn block_admission(
     assertion: &PgPool,
 ) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let relation = queue_relation(assertion).await;
     let mut blocker = assertion.begin().await.expect("blocker begins");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "LOCK TABLE {relation} IN SHARE MODE"
-    )))
-    .execute(&mut *blocker)
-    .await
-    .expect("table locks");
+    sqlx::query("LOCK TABLE wyrd.verification_queue IN SHARE MODE")
+        .execute(&mut *blocker)
+        .await
+        .expect("table locks");
     blocker
 }
 
@@ -1463,16 +1062,14 @@ pub(crate) async fn block_admission(
 /// # Panics
 /// Panics when no writer blocks within [`VISIBLE`].
 pub(crate) async fn blocked_writer(assertion: &PgPool) -> i32 {
-    let relation = queue_relation(assertion).await;
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
         let pid: Option<i32> = sqlx::query_scalar(
             "SELECT pid FROM pg_locks
-              WHERE relation = $1::regclass
+              WHERE relation = 'wyrd.verification_queue'::regclass
                 AND mode = 'RowExclusiveLock' AND NOT granted
               LIMIT 1",
         )
-        .bind(&relation)
         .fetch_optional(assertion)
         .await
         .expect("lock waiters read");
@@ -1628,7 +1225,7 @@ async fn queued_origins_share_batched_admission() {
         .settle_bifrost_outbox()
         .await
         .expect("the acknowledged runs are admitted");
-    let executions = "wyrd.verifier_executions";
+    let executions = "wyrd.verification_queue";
     let held_commit = writer_xid(&assertion, executions, "execution_id", first.as_uuid()).await;
     let batch = writer_xid(&assertion, executions, "execution_id", second.as_uuid()).await;
     assert_ne!(held_commit, batch, "the held run committed alone");
@@ -1660,7 +1257,7 @@ async fn queued_origins_share_batched_admission() {
 /// # Panics
 /// Panics when the read fails.
 async fn queued(assertion: &PgPool) -> Vec<ExecutionId> {
-    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT execution_id FROM wyrd.verifier_executions")
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT execution_id FROM wyrd.verification_queue")
         .fetch_all(assertion)
         .await
         .expect("executions read");
@@ -1674,13 +1271,11 @@ async fn queued(assertion: &PgPool) -> Vec<ExecutionId> {
 /// # Panics
 /// Panics when the execution cannot be read.
 async fn frozen_trigger(assertion: &PgPool, execution: ExecutionId) -> Option<String> {
-    sqlx::query_scalar(
-        "SELECT trigger_digest FROM wyrd.verifier_executions WHERE execution_id = $1",
-    )
-    .bind(execution.as_uuid())
-    .fetch_one(assertion)
-    .await
-    .expect("the execution reads")
+    sqlx::query_scalar("SELECT trigger_digest FROM wyrd.verification_queue WHERE execution_id = $1")
+        .bind(execution.as_uuid())
+        .fetch_one(assertion)
+        .await
+        .expect("the execution reads")
 }
 
 /// An exhausted ingress `reject` budget refuses a due group's handoff the
@@ -1866,7 +1461,7 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
         .await
         .expect("the retried batch is admitted");
     let admitted: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
-        "SELECT binding_id, execution_id, group_id FROM wyrd.verifier_executions
+        "SELECT binding_id, execution_id, group_id FROM wyrd.verification_queue
           WHERE binding_id IS NOT NULL ORDER BY origin",
     )
     .fetch_all(&assertion)

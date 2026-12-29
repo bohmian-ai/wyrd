@@ -12,8 +12,8 @@ use wyrd_ai::cards::{CardKind, CardSelector, Cards};
 /// by their Card uids, with their UTC times as `HH:MM`.
 const RECENT: &str = "SELECT to_char(window_start, '%H:%M') AS opened, \
     to_char(window_end, '%H:%M') AS closed, verdict \
-    FROM bifrost.verification.results \
-    WHERE verifier_card_uid = $1 AND subject_card_uid = $2 \
+    FROM bifrost.verification.executions \
+    WHERE verifier_card_uid = $1 AND subject_card_uid = $2 AND result_id IS NOT NULL \
     ORDER BY window_start DESC LIMIT 3";
 
 /// One judged window.

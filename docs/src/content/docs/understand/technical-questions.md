@@ -51,7 +51,7 @@ They keep their versions. Every result names the exact Verifier and subject vers
 
 ## Where is the evidence kept?
 
-Each result's summary goes to `bifrost.verification.results`, its requirement outcomes and steps to `bifrost.verification.execution_outputs`, and the pinned inputs to `bifrost.verification.execution_inputs`, all queryable with SQL. The server writes them in the background after it answers. A record is durable once committed to Bifrost's write-ahead log; a server stop or write failure before that can lose it. [What Wyrd retains](/understand/how-verification-works/#what-wyrd-retains-and-how-requirements-change) explains the boundary.
+Each execution's status and verdict go to `bifrost.verification.executions`, and its pinned inputs, requirement outcomes and steps to `bifrost.verification.execution_history`, both queryable with SQL. The server writes them in the background after it answers. A record is durable once committed to Bifrost's write-ahead log; a server stop or write failure before that can lose it. [What Wyrd retains](/understand/how-verification-works/#what-wyrd-retains-and-how-requirements-change) explains the boundary.
 
 ## Which languages are supported?
 

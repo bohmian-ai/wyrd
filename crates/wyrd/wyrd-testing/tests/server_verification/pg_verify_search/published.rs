@@ -1,5 +1,4 @@
-//! Verify and Drift discovery over the published lifecycles of an isolated
-//! store: exact windows across UTC midnight, bounded cost, and plans that open
+//! Verify and Drift discovery over published lifecycles: exact windows across UTC midnight, bounded cost, and plans that open
 //! only the admission days a window needs.
 
 use axum::http::Method;
@@ -9,7 +8,7 @@ use wyrd_client::bifrost::rows::text;
 use wyrd_client::environment::Environment;
 use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_server_analytics::query::executions::ExecutionSelection;
-use wyrd_server_outbox::scribe_outbox::ScribeTable;
+use wyrd_server_outbox::scribe_outbox::ScribeWrite;
 use wyrd_server_verification::control::sql::VerifyPage;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
@@ -26,9 +25,9 @@ use crate::pg_verification_routes::{as_user, bind_at, bind_records, user};
 /// The verdict and score of an execution that ended, after how long.
 type Ended = (Duration, VerificationVerdict, f64);
 
-/// An isolated store and the Cards whose executions a test publishes.
+/// A server and the Cards whose executions a test publishes.
 struct Board {
-    /// The server, whose database selects progress.
+    /// The server.
     server: WyrdTestServer,
     /// The tenant's seeded state.
     fixture: VerificationFixture,
@@ -51,20 +50,9 @@ impl Board {
     /// # Panics
     /// Panics when the server or a fixture does not start.
     async fn start() -> Self {
-        let server = Box::pin(
-            WyrdTestServer::builder()
-                .with_selected_progress_for_test()
-                .start_bound(),
-        )
-        .await
-        .expect("bound test server starts");
-        assert!(server.state().postgres.wyrd().selects_progress());
-        for table in ["execution_history", "executions"] {
-            server
-                .ensure_builtin_table_for_test(server.data_tenant_id(), "verification", table)
-                .await
-                .expect("the isolated table exists");
-        }
+        let server = Box::pin(WyrdTestServer::builder().start_bound())
+            .await
+            .expect("bound test server starts");
         let admin = jwt_for(&server, "published-admin", &["admin"]).await;
         let fixture = VerificationFixture::provision(server.state(), server.data_tenant_id())
             .await
@@ -867,9 +855,8 @@ async fn discovery_opens_only_the_days_its_window_needs() {
         (0, 1, stored[&0]),
         (-1, 1, stored[&-1] + stored[&0]),
     ] {
-        let verify = VerifySql::new(day(from), day(to), &VerifyFilter::default())
-            .expect("a population")
-            .over_lifecycles(true);
+        let verify =
+            VerifySql::new(day(from), day(to), &VerifyFilter::default()).expect("a population");
         let request: VerifySearchRequest =
             serde_json::from_value(board.window((from, to), &json!({"limit": 50})))
                 .expect("a request");
@@ -914,9 +901,7 @@ async fn discovery_opens_only_the_days_its_window_needs() {
     }
 
     // Three of the six that finished on the day were admitted before it.
-    let finished = ExecutionSelection::completed_range("$1", "$2")
-        .over_lifecycles(true)
-        .cte_sql();
+    let finished = ExecutionSelection::completed_range("$1", "$2").cte_sql();
     let sql = format!("{finished} SELECT execution_id FROM selected_results");
     let bounds = [0, 1].map(|days| QueryParam::String(day(days).to_rfc3339()));
     let near = stored[&-1] + stored[&0];
@@ -935,8 +920,8 @@ async fn discovery_opens_only_the_days_its_window_needs() {
     // Drift reads one execution, then its binding's: neither the day another
     // binding's were admitted on, nor the history of an execution not shown.
     let last = executions.last().expect("the last execution").execution();
-    let current = VerifySql::drift_current(last, true);
-    let before = VerifySql::drift_predecessors(&board.binding.to_string(), day(1), last, true);
+    let current = VerifySql::drift_current(last);
+    let before = VerifySql::drift_predecessors(&board.binding.to_string(), day(1), last);
     let mut kept = 0;
     for day in [-1, 0] {
         kept += board.stored("execution_history", day).await.0;
@@ -1187,9 +1172,7 @@ async fn open_in_query_reads_what_verify_shows() {
         assert_eq!(answer.err(), Some(REFUSED), "{}", edited.0);
     }
 
-    let judged = ExecutionSelection::completed_range("$1", "$2")
-        .over_lifecycles(true)
-        .cte_sql();
+    let judged = ExecutionSelection::completed_range("$1", "$2").cte_sql();
     let judged = (
         format!(
             "{judged} SELECT execution_id, verdict, result_id FROM selected_results \

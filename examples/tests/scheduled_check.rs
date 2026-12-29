@@ -124,7 +124,8 @@ async fn clear_of_boundary() -> f64 {
 /// Panics when no such window is judged within [`WAIT`].
 async fn window_verdict(server: &WyrdTestServer, bifrost: &Bifrost, uid: &str, at: f64) -> String {
     let query = "SELECT to_unixtime(window_start) AS opened, to_unixtime(window_end) AS closed, \
-        verdict FROM bifrost.verification.results WHERE verifier_card_uid = $1";
+        verdict FROM bifrost.verification.executions \
+        WHERE verifier_card_uid = $1 AND result_id IS NOT NULL";
     let deadline = Instant::now() + WAIT;
     loop {
         server.flush_bifrost().await.expect("Bifrost flushes");

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound as _, Utc};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use tracing::Instrument as _;
@@ -281,8 +281,7 @@ impl Site {
 /// quickly perhaps not. Every row names the trusted parent, principals,
 /// Verifier and input. Only a winner's row holds a result, whose detail its
 /// history keeps with an explicit `null` apart from an absent value. One that
-/// failed or was refused holds its original error. Nothing is delivered to
-/// the older result tables.
+/// failed or was refused holds its original error.
 ///
 /// # Panics
 /// Panics when a version is invented, misreported or lost, a correlation or
@@ -341,10 +340,13 @@ async fn exactly_the_committed_lifecycle_is_published() {
     let rows = site.published(execution).await;
     let versions: Vec<_> = rows.iter().map(version).collect();
     for published in &versions {
-        assert_eq!(
-            committed[&published.version],
-            <&str>::from(published.status),
-            "{published:?}"
+        // A park leaves its row claimable and is published as `waiting`.
+        let row = committed[&published.version].as_str();
+        assert!(
+            row == <&str>::from(published.status)
+                || (published.status == VerificationExecutionStatus::Waiting
+                    && matches!(row, "pending" | "retrying")),
+            "{row}: {published:?}"
         );
     }
     assert!(rows.len() <= committed.len(), "versions coalesce: {rows:?}");
@@ -359,14 +361,16 @@ async fn exactly_the_committed_lifecycle_is_published() {
             disposition: Disposition::Won(Won {
                 result_id: terminal.result_id,
                 verdict: terminal.outcome.verdict,
-                started_at: terminal.started_at,
-                ended_at: terminal.ended_at,
+                started_at: terminal.started_at.trunc_subsecs(6),
+                ended_at: terminal.ended_at.trunc_subsecs(6),
             }),
         })
     );
-    let (subject, actor): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
-        "SELECT sub_principal_id, act_principal_id FROM wyrd.verification_queue \
-         WHERE execution_id = $1",
+    let (subject, actor, system): (uuid::Uuid, uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "SELECT q.sub_principal_id, q.act_principal_id, s.id FROM wyrd.verification_queue q \
+           JOIN wyrd.auth_service_accounts s ON s.data_tenant_id = q.data_tenant_id \
+            AND s.principal_kind = 'system' \
+         WHERE q.execution_id = $1",
     )
     .bind(execution.as_uuid())
     .fetch_one(&site.pool)
@@ -382,6 +386,12 @@ async fn exactly_the_committed_lifecycle_is_published() {
         .pointer
         .digest;
     for (row, version) in rows.iter().zip(&versions) {
+        // SYSTEM produced the result; the submitter's pair names the rest.
+        let actor = if version.terminal.is_some() {
+            system
+        } else {
+            actor
+        };
         for (column, expected) in [
             ("origin", "submitted".to_owned()),
             ("input_digest", input.to_string()),
@@ -510,14 +520,6 @@ async fn exactly_the_committed_lifecycle_is_published() {
         site.rows_stored("executions").await > 0,
         "the ends are stored"
     );
-    for table in [
-        "execution_inputs",
-        "execution_events",
-        "execution_outputs",
-        "results",
-    ] {
-        assert_eq!(site.rows_stored(table).await, 0, "{table} is written too");
-    }
     assert_eq!(site.queued().await, 5, "settled rows are kept");
     site.server.shutdown().await.expect("the server stops");
 }

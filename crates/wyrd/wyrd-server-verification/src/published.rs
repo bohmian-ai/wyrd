@@ -64,6 +64,8 @@ pub(crate) struct Published {
 pub(crate) struct Summary {
     /// The exact Verifier.
     pub(crate) verifier: Option<CardUid>,
+    /// The Card whose binding or caller admitted it, when there is one.
+    pub(crate) owner: Option<CardUid>,
     /// Its group, when it has one.
     pub(crate) group_id: Option<GroupId>,
     /// Whether a binding admitted it, so its end may have Operator
@@ -247,7 +249,7 @@ pub(crate) fn statement(execution: ExecutionId) -> BifrostQueryRequest {
     let execution = ObservationWindow::text(&execution.to_string());
     let lifecycle = "lifecycle_version, origin, status, accepted_revision, accepted_digest, \
          disposition, error_code, error_message, result_id, verdict, started_at, ended_at, \
-         run_id, verifier_card_uid, group_id, binding_id, \
+         run_id, verifier_card_uid, workload_card_uid, group_id, binding_id, \
          subject_card_uid, subject_kind, subject_name";
     let frame = "kind, format, sequence, digest, predecessor_digest, facts, ordinal, frames";
     BifrostQueryRequest {
@@ -329,9 +331,11 @@ impl Said {
         let origin = InputOrigin::parse(&text("origin")??)?;
         let run_id = text("run_id")?.map(RunId::from_string);
         let verifier = CardUid::new(text("verifier_card_uid")??).ok()?;
+        let owner = text("workload_card_uid")?.map(CardUid::new);
         let group_id = text("group_id")?.map(GroupId::new).transpose().ok()?;
         let summary = Summary {
             verifier: Some(verifier),
+            owner: owner.transpose().ok()?,
             group_id,
             bound: text("binding_id")?.is_some(),
         };
@@ -541,7 +545,7 @@ where
     /// # Errors
     /// Returns a retryable failure when that history does not fit in memory.
     fn answer(&mut self, row: ExecutionStatus) -> Result<(), StateError> {
-        self.wanted = OutcomeKey::queued(self.tenant, self.execution, &row);
+        self.wanted = Some(OutcomeKey::queued(self.tenant, self.execution, &row));
         self.folding = row
             .progress
             .map(|progress| {
@@ -671,6 +675,7 @@ mod tests {
             ("ended_at", epoch()),
             ("run_id", None),
             ("verifier_card_uid", Some(uuid::Uuid::now_v7().to_string())),
+            ("workload_card_uid", None),
             ("group_id", None),
             ("binding_id", None),
             ("subject_card_uid", Some(uuid::Uuid::now_v7().to_string())),

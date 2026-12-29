@@ -20,14 +20,14 @@ use crate::TenantConn;
 const OPEN_SQL: &str = "
     SELECT status IN ('pending', 'retrying', 'running')
            AND created_at + ($2::bigint * INTERVAL '1 millisecond') > statement_timestamp()
-      FROM wyrd.verifier_executions
+      FROM wyrd.verification_queue
      WHERE execution_id = $1
 ";
 
 /// Make queued execution `$1` due now unless it is already due or held back
 /// until activation.
 const WAKE_SQL: &str = "
-    UPDATE wyrd.verifier_executions
+    UPDATE wyrd.verification_queue
        SET next_attempt_at = statement_timestamp(), updated_at = statement_timestamp()
      WHERE execution_id = $1 AND status IN ('pending', 'retrying')
        AND next_attempt_at > statement_timestamp() AND next_attempt_at <> 'infinity'
@@ -48,7 +48,7 @@ impl VerifierExecutionQueue {
         deadline_for: Duration,
     ) -> Result<Option<bool>, SqlxError> {
         timed("approval_open", async {
-            sqlx::query_scalar(conn.queue_sql(OPEN_SQL))
+            sqlx::query_scalar(OPEN_SQL)
                 .bind(execution_id.as_uuid())
                 .bind(deadline_for.num_milliseconds())
                 .fetch_optional(&mut **conn.transaction())
@@ -71,7 +71,7 @@ impl VerifierExecutionQueue {
         execution_id: ExecutionId,
     ) -> Result<bool, SqlxError> {
         timed("approval_wake", async {
-            let woken = sqlx::query(conn.queue_sql(WAKE_SQL))
+            let woken = sqlx::query(WAKE_SQL)
                 .bind(execution_id.as_uuid())
                 .execute(&mut **conn.transaction())
                 .await?;

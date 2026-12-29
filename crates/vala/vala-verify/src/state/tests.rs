@@ -2,104 +2,30 @@
 //! revision until the test releases it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::DateTime;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use vala_verify_agent::SessionState as _;
-use vala_verify_eval::{Checkpoints as _, Retained};
-use wyrd_runtime::resources::ByteLedger;
-use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{Attribution, PrincipalId, Sha256Hex};
-use wyrd_spec::ids::{CardUid, EvidenceId, ExecutionId, SlotName};
+use vala_verify_eval::Checkpoints as _;
+use wyrd_spec::auth::Sha256Hex;
+use wyrd_spec::ids::{EvidenceId, ExecutionId, SlotName};
 use wyrd_spec::storage::StoredObjectRef;
 use wyrd_spec::verification::execution::{
     ExecutedOutcome, InputWait, InvocationSettlement, Producer, Publication, PublicationContent,
     PublicationFile, PublicationKind, PublicationManifest, StepResult, StepStatus,
 };
-use wyrd_spec::verification::state::{
-    ApprovalOccurrence, ControlRecord, ExecutionIdentity, ExecutionState,
-};
+use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord};
 use wyrd_spec::verification::{
     PublicationName, TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 
 use super::{
-    ClaimRecording, Decision, PublicationAcceptance, PublicationBudget, PublicationCall,
-    PublicationLimit, RunState, StateError, StateRow, approval_id,
+    Decision, HistoryRecording, PublicationAcceptance, PublicationBudget, PublicationCall,
+    PublicationLimit, RunState, StateError, approval_id,
 };
-use crate::engine::tests::{MemoryCheckpoints, MemoryRecording, reference};
 use crate::progress::tests::Admitted;
-
-/// The state of an execution no revision was accepted for.
-pub(crate) fn fresh() -> (i64, ExecutionState) {
-    (0, ExecutionState::fresh())
-}
-
-/// A writer resuming `accepted` under the lease-loss token `lost`, and the
-/// storage its revisions are held in.
-///
-/// # Panics
-/// Panics when a fresh UUID is not a Card UID or a static reference is
-/// invalid.
-pub(crate) fn writer(
-    accepted: (i64, ExecutionState),
-    lost: CancellationToken,
-) -> (RunState<MemoryRecording>, Arc<MemoryCheckpoints>) {
-    claim(DataTenantId::new_v7(), row(), accepted, lost)
-}
-
-/// The identities of a new execution.
-///
-/// # Panics
-/// Panics when a fresh UUID is not a Card UID or a static reference is
-/// invalid.
-pub(crate) fn row() -> StateRow {
-    let uid = || CardUid::from_uuid(uuid::Uuid::now_v7()).expect("uid");
-    StateRow {
-        execution_id: ExecutionId::new_v7(),
-        verifier_uid: uid(),
-        card_uid: uid(),
-        owner_card_uid: None,
-        run_id: None,
-        deployment_environment: None,
-        attribution: Attribution::new(
-            PrincipalId::new(uuid::Uuid::now_v7()),
-            PrincipalId::new(uuid::Uuid::now_v7()),
-        ),
-        identity: ExecutionIdentity {
-            verifier: reference("Verifier"),
-            subject: reference("Service"),
-            deployment_environment: None,
-            group_id: None,
-            owner_card_uid: None,
-        },
-    }
-}
-
-/// One claim of `tenant`'s execution `row`, resuming `accepted` under the
-/// lease-loss token `lost`, and the new storage its revisions are held in.
-pub(crate) fn claim(
-    tenant: DataTenantId,
-    row: StateRow,
-    accepted: (i64, ExecutionState),
-    lost: CancellationToken,
-) -> (RunState<MemoryRecording>, Arc<MemoryCheckpoints>) {
-    let recording = MemoryRecording::default();
-    let storage = Arc::clone(&recording.checkpoints);
-    let state = RunState::new(
-        recording,
-        tenant,
-        row,
-        accepted,
-        tokio::time::Instant::now() + Duration::from_secs(30),
-        lost,
-    );
-    (state, storage)
-}
 
 /// A step's task ID.
 ///
@@ -126,14 +52,21 @@ pub(crate) fn succeeded(step: &str, attempt: u32) -> InvocationSettlement {
     }
 }
 
-/// Waits until storage holds a new write.
+/// Waits until `execution`'s storage holds a new write.
 ///
 /// # Panics
 /// Panics when none arrives within ten seconds.
-async fn arrived(storage: &MemoryCheckpoints) {
-    tokio::time::timeout(Duration::from_secs(10), storage.arrived.notified())
+async fn arrived(execution: &Admitted) {
+    let arrived = execution.history().appends.arrived.notified();
+    tokio::time::timeout(Duration::from_secs(10), arrived)
         .await
         .expect("a revision reaches storage");
+}
+
+/// Answer `execution`'s next `count` writes.
+fn release(execution: &Admitted, count: usize) {
+    let appends = &execution.history().appends;
+    appends.release.add_permits(count);
 }
 
 /// Whether polling `future` once leaves it pending.
@@ -148,30 +81,10 @@ async fn pending<F: Future + Unpin>(future: &mut F) -> bool {
 ///
 /// # Panics
 /// Panics when it does not settle within ten seconds.
-async fn settled<W: ClaimRecording>(state: &RunState<W>) -> Result<(), StateError> {
+async fn settled<W: HistoryRecording>(state: &RunState<W>) -> Result<(), StateError> {
     tokio::time::timeout(Duration::from_secs(10), state.persisted())
         .await
         .expect("persistence settles")
-}
-
-/// The steps each of `revisions` records as begun, in commit order.
-///
-/// # Panics
-/// Panics when a revision does not restore.
-fn begun(revisions: &[(i64, Value)]) -> Vec<(i64, Vec<String>)> {
-    revisions
-        .iter()
-        .map(|stored| {
-            let (revision, state) =
-                vala_verify_history::restore(Some(stored.clone())).expect("the revision restores");
-            let steps = state
-                .invocations
-                .iter()
-                .map(|record| record.producer.step_id.as_str().to_owned())
-                .collect();
-            (revision, steps)
-        })
-        .collect()
 }
 
 /// Proves an approval occurrence keeps its id across attempts and that
@@ -228,8 +141,8 @@ fn each_approval_occurrence_has_its_own_stable_id() {
 /// Panics when recovered progress is lost, repeated, reordered, or replaced.
 #[tokio::test]
 async fn a_recovered_claim_extends_the_progress_it_restored() {
-    let (first, storage) = writer(fresh(), CancellationToken::new());
-    storage.release.add_permits(1);
+    let execution = Admitted::new();
+    let (first, _lease) = execution.claim();
     let (extract, review) = (task("extract"), task("review"));
     let items = |values: &[i64]| ControlRecord::Items {
         step: task("each"),
@@ -253,13 +166,13 @@ async fn a_recovered_claim_extends_the_progress_it_restored() {
     first.reached(&approval).expect("the approval is reached");
     settled(&first).await.expect("the first claim persists");
 
-    let last = storage.accepted().pop();
-    let recovered = vala_verify_history::restore(last).expect("the revision restores");
-    let before = recovered.1.clone();
-    assert_eq!(recovered.0, 1);
+    drop(first);
+
+    let before = execution.stored().state;
     assert_eq!(before.invocations[0].tool_calls_spent, 3);
-    let (next, storage) = writer(recovered, CancellationToken::new());
-    storage.release.add_permits(1);
+    execution.queue.expire();
+    let revision = execution.selected().revision;
+    let (next, _lease) = execution.claim();
     next.control(&items(&[1, 2]))
         .expect("the same fanout replays");
     assert!(
@@ -273,11 +186,8 @@ async fn a_recovered_claim_extends_the_progress_it_restored() {
         .expect("review settles");
     settled(&next).await.expect("the next claim persists");
 
-    let stored = storage.accepted();
-    assert_eq!(stored.len(), 1);
-    let (revision, after) =
-        vala_verify_history::restore(stored.into_iter().next()).expect("the revision restores");
-    assert_eq!(revision, 2, "the next revision follows the restored one");
+    assert!(execution.selected().revision > revision);
+    let after = execution.stored().state;
     assert_eq!(
         after.invocations[..2],
         before.invocations[..],
@@ -302,10 +212,11 @@ async fn a_recovered_claim_extends_the_progress_it_restored() {
 /// completes while its revision is held.
 #[tokio::test]
 async fn transitions_complete_while_persistence_is_held() {
-    let (state, storage) = writer(fresh(), CancellationToken::new());
+    let execution = Admitted::held();
+    let (state, _lease) = execution.claim();
     let producer = Producer::plain(&task("factual-check"), 1);
     state.begin(&producer).expect("begin is recorded");
-    arrived(&storage).await;
+    arrived(&execution).await;
     let settled = succeeded("factual-check", 1);
     state
         .settle(&producer, settled.clone().into())
@@ -318,58 +229,37 @@ async fn transitions_complete_while_persistence_is_held() {
     );
 }
 
-/// Proves siblings record progress from memory while a revision is held,
-/// their changes coalesce into the one next revision, and a cancelled
-/// persistence waiter neither retracts a change nor strands another.
+/// Proves a cancelled persistence waiter neither retracts a change nor
+/// strands another waiter, which returns only once the last change made
+/// before it is selected.
 ///
 /// # Panics
-/// Panics when a step waits, the changes take more than two revisions,
-/// or persistence is reported before the last change is accepted.
+/// Panics when a waiter returns early, never returns, or a change is lost.
 #[tokio::test]
-async fn held_changes_coalesce_into_the_next_revision() {
-    let (state, storage) = writer(fresh(), CancellationToken::new());
-    let names = ["factual-check", "sensitive-check", "tone-check"];
-    state
-        .begin(&Producer::plain(&task(names[0]), 1))
-        .expect("recorded");
-    arrived(&storage).await;
+async fn a_cancelled_waiter_strands_no_other() {
+    let execution = Admitted::held();
+    let (state, _lease) = execution.claim();
+    let begin = |name| state.begin(&Producer::plain(&task(name), 1));
+    begin("factual-check").expect("recorded");
+    arrived(&execution).await;
     let mut cancelled = Box::pin(state.persisted());
     assert!(pending(&mut cancelled).await, "revision 1 is held");
     drop(cancelled);
-    for name in &names[1..] {
-        state
-            .begin(&Producer::plain(&task(name), 1))
-            .expect("a sibling records while a revision is held");
-    }
-    assert_eq!(state.snapshot().invocations.len(), 3);
-    tokio::task::yield_now().await;
-    assert_eq!(
-        storage.offered().len(),
-        1,
-        "one revision is outstanding at a time"
-    );
+    begin("sensitive-check").expect("a sibling records while a revision is held");
 
     let mut waiter = Box::pin(state.persisted());
-    storage.release.add_permits(1);
-    arrived(&storage).await;
+    release(&execution, 1);
+    arrived(&execution).await;
     assert!(
         pending(&mut waiter).await,
-        "revision 1 does not hold the siblings"
+        "revision 1 does not hold the sibling"
     );
-    storage.release.add_permits(1);
+    release(&execution, 1);
     tokio::time::timeout(Duration::from_secs(10), waiter)
         .await
         .expect("persistence settles")
         .expect("revision 2 holds every change");
-
-    assert_eq!(
-        begun(&storage.accepted()),
-        [
-            (1, vec![names[0].to_owned()]),
-            (2, names.map(str::to_owned).to_vec())
-        ],
-        "three changes take two revisions, the second holding all of them"
-    );
+    assert_eq!(execution.stored().state, state.snapshot());
 }
 
 /// Proves repeated terminal selections share one result identity,
@@ -379,7 +269,8 @@ async fn held_changes_coalesce_into_the_next_revision() {
 /// Panics when the identities differ or more than one revision is written.
 #[tokio::test]
 async fn duplicate_selections_share_one_result() {
-    let (state, storage) = writer(fresh(), CancellationToken::new());
+    let execution = Admitted::new();
+    let (state, _lease) = execution.claim();
     let outcome = ExecutedOutcome {
         verdict: VerificationVerdict::Passed,
         requirements: Vec::new(),
@@ -392,72 +283,8 @@ async fn duplicate_selections_share_one_result() {
         .expect("selected");
     let second = state.select(outcome.into(), started).expect("selected");
     assert_eq!(first, second, "both share one selected result");
-    storage.release.add_permits(1);
     settled(&state).await.expect("the selection is accepted");
-    assert_eq!(storage.accepted().len(), 1);
-}
-
-/// The live checkpoint, terminal record, held revision and delivery copy each
-/// own their buffers until the corresponding state, write or decision is
-/// dropped.
-///
-/// # Panics
-/// Panics if an accepted output loses its charge or a clone leaks one.
-#[tokio::test]
-async fn queued_outputs_keep_their_charges_through_settlement() {
-    let (state, storage) = writer(fresh(), CancellationToken::new());
-    let ledger = ByteLedger::new(4096);
-    let producer = Producer::plain(&task("extract"), 1);
-    let step = StepResult {
-        id: task("extract"),
-        status: StepStatus::Succeeded,
-        output: Some(Value::String("x".repeat(128))),
-        attempts: 1,
-        duration_ms: 0,
-        reason: None,
-        provenance: None,
-        tool_calls: Vec::new(),
-    };
-    state.begin(&producer).expect("begin");
-    state
-        .settle(
-            &producer,
-            Retained {
-                memory: Some(ledger.try_charge(128).expect("checkpoint")),
-                value: InvocationSettlement::Action {
-                    result: Box::new(step.clone()),
-                    sources: BTreeSet::new(),
-                },
-            },
-        )
-        .expect("settle");
-    let decision = state
-        .select(
-            Retained {
-                memory: Some(ledger.try_charge(128).expect("selection")),
-                value: ExecutedOutcome {
-                    verdict: VerificationVerdict::Passed,
-                    requirements: Vec::new(),
-                    steps: vec![step],
-                    evidence: BTreeMap::new(),
-                },
-            },
-            chrono::Utc::now(),
-        )
-        .expect("selected");
-    arrived(&storage).await;
-    assert_eq!(
-        ledger.used(),
-        640,
-        "the held revision charges its own copy of both"
-    );
-    storage.release.add_permits(1);
-    settled(&state).await.expect("accepted");
-    assert_eq!(ledger.used(), 384);
-    drop(decision);
-    assert_eq!(ledger.used(), 256);
-    drop(state);
-    charged(&ledger, 0).await;
+    assert_eq!(execution.history().appends.accepted().len(), 1);
 }
 
 /// Proves a recorded failure is the execution's one decision: a later
@@ -467,8 +294,8 @@ async fn queued_outputs_keep_their_charges_through_settlement() {
 /// Panics when a later decision supersedes the failure or is recorded.
 #[tokio::test]
 async fn a_recorded_failure_is_never_superseded() {
-    let (state, storage) = writer(fresh(), CancellationToken::new());
-    storage.release.add_permits(1);
+    let execution = Admitted::new();
+    let (state, _lease) = execution.claim();
     let error = |code: &str| VerificationError {
         code: code.to_owned(),
         message: code.to_owned(),
@@ -492,7 +319,7 @@ async fn a_recorded_failure_is_never_superseded() {
     assert_eq!((&selected, &refailed), (&failed, &failed));
     assert!(state.snapshot().terminal.is_none());
     settled(&state).await.expect("the failure is accepted");
-    assert_eq!(storage.accepted().len(), 1);
+    assert_eq!(execution.history().appends.accepted().len(), 1);
 }
 
 /// Proves task input waits are the engine's latest snapshot: the same
@@ -512,20 +339,15 @@ async fn input_waits_follow_the_snapshot_consumption_and_decision() {
             .map(|slot| SlotName::new(*slot).expect("slot"))
             .collect(),
     };
-    let (state, storage) = writer(fresh(), CancellationToken::new());
-    storage
-        .release
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    let execution = Admitted::new();
+    let (state, _lease) = execution.claim();
+    let written = || execution.history().appends.accepted().len();
     let snapshot = vec![wait("green", &["ci"]), wait("read-ci", &["ci", "later"])];
     state.waits(&snapshot).expect("recorded");
     settled(&state).await.expect("the snapshot is accepted");
     state.waits(&snapshot).expect("recorded again");
     settled(&state).await.expect("nothing new to accept");
-    assert_eq!(
-        storage.accepted().len(),
-        1,
-        "the same snapshot stages nothing"
-    );
+    assert_eq!(written(), 1, "the same snapshot stages nothing");
     assert_eq!(state.snapshot().input_waits, snapshot);
 
     state
@@ -536,7 +358,7 @@ async fn input_waits_follow_the_snapshot_consumption_and_decision() {
         vec![wait("read-ci", &["later"])]
     );
     settled(&state).await.expect("the consumption is accepted");
-    assert_eq!(storage.accepted().len(), 2);
+    assert_eq!(written(), 2);
 
     let error = VerificationError {
         code: "cancelled".to_owned(),
@@ -548,34 +370,10 @@ async fn input_waits_follow_the_snapshot_consumption_and_decision() {
     assert!(state.snapshot().input_waits.is_empty());
 
     let lost = CancellationToken::new();
-    let (stale, _storage) = writer(fresh(), lost.clone());
+    let (stale, _lease) = Admitted::new().claim_until(lost.clone());
     lost.cancel();
     assert!(stale.waits(&snapshot).is_err());
     assert!(stale.snapshot().input_waits.is_empty());
-}
-
-/// Proves a refused revision breaks a queued writer: its persistence
-/// waiter fails and its later changes are refused.
-///
-/// # Panics
-/// Panics when the writer keeps accepting changes or reports persistence.
-#[tokio::test]
-async fn a_refused_revision_breaks_a_queued_writer() {
-    let (state, storage) = writer(fresh(), CancellationToken::new());
-    storage.refuse.store(true, Ordering::SeqCst);
-    storage
-        .release
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
-    state
-        .begin(&Producer::plain(&task("factual-check"), 1))
-        .expect("recorded in memory");
-    assert!(matches!(settled(&state).await, Err(StateError::Stale)));
-    assert!(
-        state
-            .begin(&Producer::plain(&task("sensitive-check"), 1))
-            .is_err()
-    );
-    assert!(storage.accepted().is_empty());
 }
 
 /// Proves a lost lease ends a queued writer's held revision, refuses every
@@ -586,11 +384,12 @@ async fn a_refused_revision_breaks_a_queued_writer() {
 #[tokio::test]
 async fn a_lost_lease_stops_a_queued_writer() {
     let lost = CancellationToken::new();
-    let (state, storage) = writer(fresh(), lost.clone());
+    let execution = Admitted::held();
+    let (state, _lease) = execution.claim_until(lost.clone());
     state
         .begin(&Producer::plain(&task("factual-check"), 1))
         .expect("recorded in memory");
-    arrived(&storage).await;
+    arrived(&execution).await;
     lost.cancel();
     assert!(matches!(settled(&state).await, Err(StateError::Stale)));
     assert!(
@@ -611,12 +410,11 @@ async fn a_lost_lease_stops_a_queued_writer() {
         PublicationAcceptance::StaleLease
     );
     assert_eq!(state.snapshot().invocations.len(), 1);
-    storage
-        .release
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    release(&execution, tokio::sync::Semaphore::MAX_PERMITS);
     tokio::task::yield_now().await;
-    assert_eq!(storage.offered().len(), 1, "nothing is written after loss");
-    assert!(storage.accepted().is_empty());
+    let appends = &execution.history().appends;
+    assert_eq!(appends.offered().len(), 1, "nothing is written after loss");
+    assert!(appends.accepted().is_empty());
 }
 
 /// Accept JSON `value` under `name` for provider call `call` of `task`'s
@@ -624,7 +422,7 @@ async fn a_lost_lease_stops_a_queued_writer() {
 ///
 /// # Panics
 /// Panics when `name` is invalid or `value` does not serialize.
-pub(crate) fn publish<W: ClaimRecording>(
+pub(crate) fn publish<W: HistoryRecording>(
     state: &RunState<W>,
     (task_id, attempt): (&str, u32),
     call: &str,
@@ -694,8 +492,8 @@ pub(crate) fn report(producer: Producer, upload: &str) -> (Publication, StoredOb
 }
 
 /// Proves one provider call keeps the one name and arguments it was
-/// accepted with, live and in a state restored from its accepted
-/// revision or from its selected history: its identical replay answers the
+/// accepted with, live and in a state restored from its selected
+/// history: its identical replay answers the
 /// original receipt, the same call under another name or with another value
 /// conflicts, another call cannot take the name, a fresh attempt may, and
 /// nothing else is kept.
@@ -705,10 +503,8 @@ pub(crate) fn report(producer: Producer, upload: &str) -> (Publication, StoredOb
 /// attempt cannot reuse the name.
 #[tokio::test]
 async fn a_call_keeps_its_original_publication() {
-    let (live, storage) = writer(fresh(), CancellationToken::new());
-    storage
-        .release
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    let execution = Admitted::new();
+    let (live, _lease) = execution.claim();
     let draft = ("draft", 1);
     assert_eq!(
         publish(&live, draft, "p1", "a", json!(1)),
@@ -719,35 +515,10 @@ async fn a_call_keeps_its_original_publication() {
         PublicationAcceptance::Conflict,
         "a live call cannot take a second name"
     );
-    settled(&live).await.expect("the publication is accepted");
-    let accepted = vala_verify_history::restore(storage.accepted().pop()).expect("it restores");
-    let (restored, storage) = writer(accepted, CancellationToken::new());
-    storage
-        .release
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
-    keeps_its_publication("a revision", &restored);
-
-    let admitted = Admitted::new();
-    let (live, _lease) = admitted.claim();
-    assert_eq!(
-        publish(&live, draft, "p1", "a", json!(1)),
-        PublicationAcceptance::Accepted
-    );
     settled(&live).await.expect("the publication is selected");
     drop(live);
-    admitted.queue.expire();
-    let (restored, _lease) = admitted.claim();
-    keeps_its_publication("the selected history", &restored);
-}
-
-/// Assert `restored`, which holds only JSON 1 published as `a` by call `p1` of
-/// `draft`'s first attempt, keeps exactly that and lets only a fresh attempt
-/// publish the name again.
-///
-/// # Panics
-/// As [`a_call_keeps_its_original_publication`].
-fn keeps_its_publication<W: ClaimRecording>(from: &str, restored: &RunState<W>) {
-    let draft = ("draft", 1);
+    execution.queue.expire();
+    let (restored, _lease) = execution.claim();
     for (call, name, value, expected) in [
         (
             "p1",
@@ -760,15 +531,15 @@ fn keeps_its_publication<W: ClaimRecording>(from: &str, restored: &RunState<W>) 
         ("p2", "a", 1, PublicationAcceptance::Conflict),
     ] {
         assert_eq!(
-            publish(restored, draft, call, name, json!(value)),
+            publish(&restored, draft, call, name, json!(value)),
             expected,
-            "{from}: {call} {name} {value}"
+            "{call} {name} {value}"
         );
     }
     assert_eq!(
-        publish(restored, ("draft", 2), "p1", "a", json!(3)),
+        publish(&restored, ("draft", 2), "p1", "a", json!(3)),
         PublicationAcceptance::Accepted,
-        "{from}: a fresh attempt may reuse the name and call ID"
+        "a fresh attempt may reuse the name and call ID"
     );
     let kept: Vec<(u32, String, Value)> = restored
         .snapshot()
@@ -787,13 +558,12 @@ fn keeps_its_publication<W: ClaimRecording>(from: &str, restored: &RunState<W>) 
         .collect();
     assert_eq!(
         kept,
-        [(1, "a".to_owned(), json!(1)), (2, "a".to_owned(), json!(3)),],
-        "{from}"
+        [(1, "a".to_owned(), json!(1)), (2, "a".to_owned(), json!(3))]
     );
 }
 
 /// Proves a call accepted with one File keeps exactly that File, live and in
-/// a state restored from its accepted revision or its selected history:
+/// a state restored from its selected history:
 /// another upload of the same bytes, equal in digest, length, and media type,
 /// conflicts and changes no accepted descriptor or revision, while the
 /// original descriptor and a lookup that proposes no File still answer the
@@ -805,35 +575,19 @@ fn keeps_its_publication<W: ClaimRecording>(from: &str, restored: &RunState<W>) 
 #[tokio::test]
 async fn a_call_keeps_its_original_file() {
     let (original, substitute) = ("upload-a", "upload-b");
-    let (live, storage) = writer(fresh(), CancellationToken::new());
-    storage
-        .release
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
-    assert_eq!(
-        publish_report(&live, Producer::plain(&task("draft"), 1), original, 7, 1024),
-        PublicationAcceptance::Accepted
-    );
-    settled(&live).await.expect("the publication is accepted");
-    let accepted = vala_verify_history::restore(storage.accepted().pop()).expect("it restores");
-    let written = || storage.offered().len();
-    keeps_its_file("live", &live, (original, substitute), written).await;
-    let (restored, storage) = writer(accepted, CancellationToken::new());
-    let written = || storage.offered().len();
-    keeps_its_file("a revision", &restored, (original, substitute), written).await;
-
-    let admitted = Admitted::new();
-    let (live, _lease) = admitted.claim();
+    let execution = Admitted::new();
+    let (live, _lease) = execution.claim();
     assert_eq!(
         publish_report(&live, Producer::plain(&task("draft"), 1), original, 7, 1024),
         PublicationAcceptance::Accepted
     );
     settled(&live).await.expect("the publication is selected");
+    let written = || execution.history().appends.offered().len();
+    keeps_its_file("live", &live, (original, substitute), written).await;
     drop(live);
-    admitted.queue.expire();
-    let (restored, _lease) = admitted.claim();
-    let written = || admitted.recording.history.appends.offered().len();
-    let uploads = (original, substitute);
-    keeps_its_file("the selected history", &restored, uploads, written).await;
+    execution.queue.expire();
+    let (restored, _lease) = execution.claim();
+    keeps_its_file("restored", &restored, (original, substitute), written).await;
 }
 
 /// A fresh claim holds the publications the last one accepted, in their order
@@ -893,7 +647,7 @@ async fn a_restored_execution_keeps_its_receipts_and_their_charges() {
 
 /// Accept the [`report`] stored as `upload` for call `file` of `producer` into
 /// `state`, retaining `charge` of at most `max_bytes`.
-pub(crate) fn publish_report<W: ClaimRecording>(
+pub(crate) fn publish_report<W: HistoryRecording>(
     state: &RunState<W>,
     producer: Producer,
     upload: &str,
@@ -922,7 +676,7 @@ pub(crate) fn publish_report<W: ClaimRecording>(
 ///
 /// # Panics
 /// As [`a_call_keeps_its_original_file`].
-async fn keeps_its_file<W: ClaimRecording>(
+async fn keeps_its_file<W: HistoryRecording>(
     label: &str,
     state: &RunState<W>,
     (original, substitute): (&str, &str),
@@ -968,26 +722,6 @@ async fn keeps_its_file<W: ClaimRecording>(
     assert_eq!(written(), revisions, "{label}: a revision was written");
 }
 
-/// Waits until `memory` holds `bytes`.
-///
-/// # Panics
-/// Panics when it does not within ten seconds.
-async fn charged(memory: &ByteLedger, bytes: u64) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let changed = memory.changed();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if memory.used() == bytes {
-                return;
-            }
-            changed.await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("memory holds {} bytes, not {bytes}", memory.used()));
-}
-
 /// Recording hosted Agent session turns updates the live state, prunes
 /// superseded turns on compaction checkpoints, persists through the
 /// background flusher, and refuses writes once the writer's lease is lost.
@@ -998,7 +732,7 @@ async fn charged(memory: &ByteLedger, bytes: u64) {
 #[tokio::test]
 async fn agent_session_turns_persist_prune_and_fence_on_lease_loss() {
     let lost = CancellationToken::new();
-    let (state, storage) = writer(fresh(), lost.clone());
+    let (state, _lease) = Admitted::new().claim_until(lost.clone());
     let session_id = "tenant:exec:step:inspect:-:-";
 
     state
@@ -1030,9 +764,6 @@ async fn agent_session_turns_persist_prune_and_fence_on_lease_loss() {
     assert_eq!(trailing[0]["content"], "after");
     assert!(state.agent_session_turns(session_id, 0).is_empty());
 
-    storage
-        .release
-        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
     settled(&state)
         .await
         .expect("compacted session revision persists");

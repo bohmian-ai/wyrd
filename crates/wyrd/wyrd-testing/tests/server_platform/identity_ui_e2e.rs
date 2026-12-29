@@ -118,8 +118,7 @@ const ACCOUNT_PROVIDER_CASES: &[&str] = &[
     SECRETS_CASE,
 ];
 
-/// Opens each member's admitting review; it reads the reviews of a queue that
-/// selects progress.
+/// Opens each member's admitting review.
 const REVIEW_LINKS_CASE: &str = "Reviews open from Verify and an execution at the admitting set";
 
 /// Denies those same reviews to a reader outside their Repository.
@@ -3165,20 +3164,16 @@ async fn board_ui_journey() {
             board_fixture["ingress"] = record_board_ingress(&srv, board_a_id).await;
             srv.project_usage().await.expect("usage is recorded");
         }
-        // The cases reading a queue that selects progress have a deployment of
-        // their own; the other review cases share the ordinary one.
-        let mut reviews = Vec::new();
-        for (key, selects) in [("reviews", false), ("selectedReviews", true)] {
-            let wanted = selected_board.iter().any(|case| {
-                case.starts_with("Reviews ")
-                    && [REVIEW_LINKS_CASE, REVIEW_DENIAL_CASE].contains(case) == selects
-            });
-            if wanted {
-                let started = Box::pin(super::board_reviews::BoardReviews::start(selects)).await;
-                board_fixture[key] = started.fixture().clone();
-                reviews.push(started);
-            }
-        }
+        let reviews = if selected_board
+            .iter()
+            .any(|case| case.starts_with("Reviews "))
+        {
+            let reviews = Box::pin(super::board_reviews::BoardReviews::start()).await;
+            board_fixture["reviews"] = reviews.fixture().clone();
+            Some(reviews)
+        } else {
+            None
+        };
         let deliveries = if selected_board
             .iter()
             .any(|case| case.starts_with("Deliveries "))
@@ -3210,7 +3205,7 @@ async fn board_ui_journey() {
         );
         origins.extend(
             reviews
-                .iter()
+                .as_ref()
                 .map(super::board_reviews::BoardReviews::origin),
         );
         origins.extend(
@@ -3228,7 +3223,7 @@ async fn board_ui_journey() {
             required_cases: &selected_board,
         })
         .await;
-        for reviews in reviews {
+        if let Some(reviews) = reviews {
             reviews.shutdown().await;
         }
         if let Some(verify) = verify {

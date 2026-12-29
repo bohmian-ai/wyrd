@@ -1766,7 +1766,7 @@ async fn delegated_tools_keep_the_narrower_authority() {
             .expect("Bifrost connects")
             .sql_as(
                 "SELECT sub_principal_id, act_principal_id \
-                   FROM bifrost.verification.results WHERE execution_id = $1",
+                   FROM bifrost.verification.executions WHERE execution_id = $1",
                 &[QueryParam::String(result.execution_id.to_string())],
             )
             .await
@@ -2478,7 +2478,8 @@ async fn retained(desk: &PolicyDesk, result: &VerificationResult) -> Retained {
             .expect("Bifrost connects")
             .sql_as(
                 "SELECT to_json(output) AS output \
-                   FROM bifrost.verification.execution_outputs WHERE execution_id = $1",
+                   FROM bifrost.verification.execution_history \
+                  WHERE kind = 'output' AND execution_id = $1",
                 &[QueryParam::String(result.execution_id.to_string())],
             )
             .await

@@ -745,10 +745,6 @@ pub struct OraclePlanner {
     /// exclusive guard while it drains, so no operation can queue a strong
     /// reference to a charged entry after the drain.
     retired: Arc<RwLock<bool>>,
-    /// Whether the public verification sources read the published lifecycle,
-    /// which only an isolated store's tables hold. Shared by every clone.
-    #[cfg(feature = "test-support")]
-    pub(super) published_sources: Arc<std::sync::atomic::AtomicBool>,
     /// Whether a restricted reader is shown its operators. Shared by every
     /// clone.
     #[cfg(feature = "test-support")]
@@ -812,22 +808,8 @@ impl OraclePlanner {
             physical_cache,
             retired: Arc::new(RwLock::new(false)),
             #[cfg(feature = "test-support")]
-            published_sources: Arc::default(),
-            #[cfg(feature = "test-support")]
             reveals_operators: Arc::default(),
         }
-    }
-
-    /// Whether the public verification sources are answered from the private
-    /// tables, which makes every managed verification table need its own
-    /// grant.
-    pub(super) fn publishes_sources(&self) -> bool {
-        #[cfg(feature = "test-support")]
-        return self
-            .published_sources
-            .load(std::sync::atomic::Ordering::Acquire);
-        #[cfg(not(feature = "test-support"))]
-        false
     }
 
     /// Whether the operators that read `cuts` for `context` are kept from its
@@ -1759,7 +1741,7 @@ pub(in crate::oracle) mod tests {
         let oracle = crate::resources::OracleResources::for_test();
         let planner =
             OraclePlanner::new(OracleConfig::default()).with_metadata_resources(oracle.metadata());
-        let sql = "SELECT * FROM bifrost.verification.results".to_owned();
+        let sql = "SELECT * FROM bifrost.verification.approvals".to_owned();
         let opt_key = |verification_scope| OptimizedLogicalPlanCacheKey {
             tenant_id: tenant,
             sql: sql.clone(),
@@ -1853,7 +1835,7 @@ pub(in crate::oracle) mod tests {
         };
 
         let verification_cut =
-            make_scope_test_cut(tenant, BifrostNamespace::Verification, "results");
+            make_scope_test_cut(tenant, BifrostNamespace::Verification, "approvals");
         let traces_cut = make_scope_test_cut(tenant, BifrostNamespace::Traces, "spans");
 
         let tenant_wide_ctx = make_ctx(&[Permission::executions_read_any()]);

@@ -1197,8 +1197,8 @@ pub struct ExecutionInvocation {
     pub speculation: Speculation,
 }
 
-/// How far one execution's history has been projected into
-/// `bifrost.verification.execution_events`.
+/// How far one execution's progress has been recorded in
+/// `bifrost.verification.execution_history`.
 ///
 /// Projection lag delays history only: invocation progress and publications
 /// read from the execution's records whatever this reports.

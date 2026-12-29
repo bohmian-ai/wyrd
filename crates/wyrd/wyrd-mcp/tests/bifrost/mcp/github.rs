@@ -596,6 +596,9 @@ mod pg_tests {
         Ok(())
     }
 
+    /// Refuses a read whose execution advanced past it, which is read again.
+    const UNAVAILABLE: &str = "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE";
+
     /// The head commit every waiting pull request opens at.
     const HEAD: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 
@@ -737,7 +740,8 @@ mod pg_tests {
                 .await?)
         }
 
-        /// Read the execution until `done` holds, within one minute.
+        /// Read the execution until `done` holds, within one minute. A read
+        /// the execution advanced past is refused as unavailable and repeated.
         ///
         /// # Errors
         ///
@@ -749,15 +753,24 @@ mod pg_tests {
         ) -> Result<serde_json::Value, McpJourneyError> {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
             loop {
-                let state = structured(
-                    self.agent
-                        .call_tool(call_with(
-                            "verification.get_execution",
-                            &json!({ "execution_id": self.execution }),
-                        )?)
-                        .await?,
-                )?;
-                if done(&state) {
+                let read = self
+                    .agent
+                    .call_tool(call_with(
+                        "verification.get_execution",
+                        &json!({ "execution_id": self.execution }),
+                    )?)
+                    .await;
+                let state = match read {
+                    Ok(result) if result.is_error != Some(true) => structured(result)?,
+                    other => {
+                        let refusal = refused(other)?;
+                        if !refusal.contains(UNAVAILABLE) {
+                            return Err(refusal.into());
+                        }
+                        json!(refusal)
+                    }
+                };
+                if !state.is_string() && done(&state) {
                     return Ok(state);
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -972,7 +985,15 @@ mod pg_tests {
                 .await?,
         )?;
         assert_eq!(replayed, receipt);
-        let conflict = refused(approver.call_tool(decide(None)?).await)?;
+        // The run its approval resumed may advance under this read.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+        let conflict = loop {
+            let refusal = refused(approver.call_tool(decide(None)?).await)?;
+            if !refusal.contains(UNAVAILABLE) || tokio::time::Instant::now() >= deadline {
+                break refusal;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
         assert!(
             conflict.contains("WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING"),
             "{conflict}"

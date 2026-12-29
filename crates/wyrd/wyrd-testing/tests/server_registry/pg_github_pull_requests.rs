@@ -23,7 +23,7 @@ use wyrd_spec::ids::{RepositoryId, VerificationResultId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_sql::queries::verifier_executions::{
-    Completion, Settlement, TerminalStatus, VerifierExecutionQueue,
+    AcknowledgedInput, Completion, Settlement, TerminalStatus, VerifierExecutionQueue,
 };
 use wyrd_testing::github::{GithubAppMock, GithubBrowser, PullRequest};
 use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
@@ -251,19 +251,14 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let queue = if self.server.state().postgres.wyrd().selects_progress() {
-            "wyrd.verification_queue"
-        } else {
-            "wyrd.verifier_executions"
-        };
-        let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+        let rows = sqlx::query_as::<_, Row>(
             "SELECT execution_id, status, error->>'code' AS code,
                     pull_request->'head'->>'sha' AS head,
                     next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
-               FROM {queue}
+               FROM wyrd.verification_queue
               WHERE origin = 'pull_request' AND (pull_request->>'number')::bigint = $1
-              ORDER BY pr_observed_at, binding_id"
-        )))
+              ORDER BY pr_observed_at, binding_id",
+        )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
         .await
@@ -272,11 +267,28 @@ impl Deployment {
         rows
     }
 
-    /// Wait until the newest recorded status of every one of `executions`,
-    /// read through the editor's SDK Bifrost query, is `expected`.
+    /// Run the production verification runtime, which publishes what the queue
+    /// holds and runs whatever is due, until the returned run is stopped.
     ///
     /// # Panics
-    /// Panics when the query fails or any newest status still differs after
+    /// Panics when the server composes no runtime.
+    fn publishing(&self) -> Publishing {
+        let runtime = wyrd_server_verification::VerificationRuntime::builder(
+            self.server.state().verification_state(),
+        )
+        .build()
+        .expect("the runtime composes");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(runtime.run(stop.clone()));
+        Publishing { stop, task }
+    }
+
+    /// Run the production verification runtime until the published status of
+    /// every one of `executions`, read through the editor's SDK Bifrost query,
+    /// is `expected`. The runtime also runs whatever is due.
+    ///
+    /// # Panics
+    /// Panics when the query fails or any status still differs after
     /// ten seconds.
     pub(crate) async fn await_newest(&self, executions: &[Uuid], expected: &str) {
         self.await_newest_as(&self.jwt, executions, expected).await;
@@ -293,13 +305,10 @@ impl Deployment {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT e.execution_id, e.status FROM bifrost.verification.execution_events e \
-             JOIN (SELECT execution_id, max(occurred_at) AS occurred_at \
-                     FROM bifrost.verification.execution_events \
-                    WHERE event = 'status' GROUP BY execution_id) l \
-               ON e.execution_id = l.execution_id AND e.occurred_at = l.occurred_at \
-            WHERE e.event = 'status' AND e.execution_id IN ({ids})"
+            "SELECT execution_id, status FROM bifrost.verification.executions \
+              WHERE execution_id IN ({ids})"
         );
+        let publishing = self.publishing();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let newest: std::collections::BTreeMap<String, String> = self
@@ -311,14 +320,15 @@ impl Deployment {
             if executions.iter().all(|execution| {
                 newest.get(&execution.to_string()).map(String::as_str) == Some(expected)
             }) {
-                return;
+                break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "newest statuses never all became {expected}: {newest:?}"
+                "published statuses never all became {expected}: {newest:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        publishing.stop().await;
     }
 
     /// Every row of Bifrost `sql` read as `jwt`, each column cast to text.
@@ -431,7 +441,7 @@ impl Deployment {
         let mut conn = self.conn().await;
         let rows = sqlx::query_as(
             "SELECT v.name, v.version, o.version
-               FROM wyrd.verifier_executions e
+               FROM wyrd.verification_queue e
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                JOIN wyrd.cards o ON o.card_uid = e.owner_card_uid
               WHERE e.origin = 'pull_request' AND (e.pull_request->>'number')::bigint = $1
@@ -445,27 +455,99 @@ impl Deployment {
         rows
     }
 
-    /// The served status of `execution`.
+    /// The input a handoff of the reserved `execution` selects: every handoff
+    /// builds it from the same frozen generation, so it is known before one
+    /// is acknowledged.
     ///
     /// # Panics
-    /// Panics when the read fails.
+    /// Panics when the reservation does not read or its input does not encode.
+    async fn frozen_input(&self, execution: Uuid) -> AcknowledgedInput {
+        use vala_verify_history::{Admission, Candidate, HistoryKey, Source};
+
+        let mut conn = self.conn().await;
+        let (observed_at, pins, owner, verifier, subject): (_, Value, Uuid, Value, Value) =
+            sqlx::query_as(
+                "SELECT e.pr_observed_at, e.pull_request, e.owner_card_uid,
+                        jsonb_build_object('kind', v.kind, 'name', v.name,
+                                           'version', v.version, 'uid', v.card_uid),
+                        jsonb_build_object('kind', s.kind, 'name', s.name,
+                                           'version', s.version, 'uid', s.card_uid)
+                   FROM wyrd.verification_queue e
+                   JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
+                   JOIN wyrd.cards s ON s.card_uid = e.card_uid
+                  WHERE e.execution_id = $1",
+            )
+            .bind(execution)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("the reservation reads");
+        conn.commit().await.expect("read commits");
+        // The row keeps what the review recorded beside the source it pins.
+        let pins: serde_json::Map<_, _> = pins
+            .as_object()
+            .expect("frozen pins")
+            .iter()
+            .filter(|(field, _)| {
+                [
+                    "host",
+                    "repository_id",
+                    "number",
+                    "base",
+                    "head",
+                    "head_repository_id",
+                ]
+                .contains(&field.as_str())
+            })
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect();
+        let decoded = |value: Value| serde_json::from_value(value).expect("a Card reference");
+        let key = HistoryKey {
+            tenant: self.server.data_tenant_id(),
+            execution: wyrd_spec::ids::ExecutionId::new(execution).expect("a v7 id"),
+            admission_at: observed_at,
+        };
+        let input = Admission {
+            identity: wyrd_spec::verification::state::ExecutionIdentity {
+                verifier: decoded(verifier),
+                subject: decoded(subject),
+                deployment_environment: None,
+                group_id: None,
+                owner_card_uid: Some(wyrd_spec::ids::CardUid::from_uuid(owner).expect("card uid")),
+            },
+            inputs: std::collections::BTreeMap::new(),
+            routes: std::collections::BTreeMap::new(),
+            source: Some(Source::PullRequest(
+                serde_json::from_value(Value::Object(pins)).expect("the frozen pins decode"),
+            )),
+        };
+        let ledger = wyrd_runtime::resources::ByteLedger::new(u64::MAX);
+        let input = Candidate::input(key, &input, &ledger).expect("the input encodes");
+        AcknowledgedInput {
+            digest: *input.pointer().digest.as_bytes(),
+            admission_at: observed_at,
+        }
+    }
+
+    /// The served status of `execution`, once its selected history is visible.
+    ///
+    /// # Panics
+    /// Panics when the read fails, or stays unavailable for twenty seconds.
     pub(crate) async fn status(&self, execution: Uuid) -> Value {
-        let request = Request::builder()
-            .uri(format!(
-                "/v1/tenants/test-tenant-1/verification/executions/{execution}"
-            ))
-            .body(Body::empty())
-            .expect("request builds");
-        let response = self
-            .server
-            .oneshot_authenticated(&self.jwt, request)
-            .await
-            .expect("status responds");
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), 1 << 20)
-            .await
-            .expect("body reads");
-        serde_json::from_slice(&bytes).expect("status is JSON")
+        let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (status, body) = read_as(self, &self.jwt, &uri).await;
+            if status == StatusCode::OK {
+                return body;
+            }
+            // A row that advances while its history is read is retryable.
+            assert_eq!(
+                body["code"], "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE",
+                "{body}"
+            );
+            assert!(tokio::time::Instant::now() < deadline, "{body}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -715,7 +797,7 @@ async fn pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook()
     );
     let mut conn = deployment.conn().await;
     let unaccountable: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM wyrd.verifier_executions e
+        "SELECT count(*) FROM wyrd.verification_queue e
            JOIN wyrd.cards c ON c.card_uid = e.owner_card_uid
            JOIN wyrd.card_declaration_operations o
              ON o.operation_id = c.selection_occurrence
@@ -981,7 +1063,7 @@ async fn pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook()
         .expect("fixture exposes a superuser pool");
     for execution in cancelled {
         let before = deployment.status(execution).await;
-        let deleted = sqlx::query("DELETE FROM wyrd.verifier_executions WHERE execution_id = $1")
+        let deleted = sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
             .bind(execution)
             .execute(&pool)
             .await
@@ -1066,7 +1148,7 @@ async fn interrupted(number: u64) -> (Deployment, Vec<Row>) {
     );
     server.flush_bifrost().await.expect("setup settles");
     let held = server
-        .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
+        .stall_next_bifrost_write_into("bifrost.verification.execution_history")
         .expect("Scribe stalls");
     let payload = mock.pull_request_event(INSTALLATION, REPOSITORY, number, "opened");
     let delivery = {
@@ -1086,11 +1168,15 @@ async fn interrupted(number: u64) -> (Deployment, Vec<Row>) {
         2,
         "the generation is frozen before the handoff"
     );
+    let input = deployment.frozen_input(reserved[0].execution_id).await;
     let mut conn = deployment.conn().await;
     let partial = VerifierExecutionQueue::default()
         .activate_pull_requests(
             &mut conn,
-            &[wyrd_spec::ids::ExecutionId::new(reserved[0].execution_id).expect("a v7 id")],
+            &[(
+                wyrd_spec::ids::ExecutionId::new(reserved[0].execution_id).expect("a v7 id"),
+                input,
+            )],
         )
         .await
         .expect("activation runs");
@@ -1355,7 +1441,7 @@ impl Deployment {
         loop {
             let mut conn = self.conn().await;
             let completed: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM wyrd.verifier_executions
+                "SELECT count(*) FROM wyrd.verification_queue
                   WHERE execution_id = ANY($1) AND status = 'completed'",
             )
             .bind(&executions)
@@ -1567,7 +1653,9 @@ async fn a_new_head_supersedes_work_when_the_policy_binds_nothing() {
     deployment
         .declare(POLICY_EMPTY, "pull-request-policy-empty")
         .await;
-    let before = deployment.rows(29).await;
+    let mut before = deployment.rows(29).await;
+    // Which of A's two was claimed first is not part of the contract.
+    before[2..].sort_by_key(|row| row.status == "pending");
     assert_eq!(
         summary(&before),
         [
@@ -1982,7 +2070,7 @@ async fn deliveries_admit_only_into_the_connected_tenant() {
         .await
         .expect("tenant connection opens");
     let foreign: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM wyrd.verifier_executions WHERE origin = 'pull_request'",
+        "SELECT count(*) FROM wyrd.verification_queue WHERE origin = 'pull_request'",
     )
     .fetch_one(&mut **conn.transaction())
     .await
@@ -2358,7 +2446,7 @@ async fn pull_request_inspection_requires_repository_read() {
     let verifier = {
         let mut conn = deployment.conn().await;
         let (uid,): (Uuid,) = sqlx::query_as(
-            "SELECT verifier_card_uid FROM wyrd.verifier_executions WHERE execution_id = $1",
+            "SELECT verifier_card_uid FROM wyrd.verification_queue WHERE execution_id = $1",
         )
         .bind(execution)
         .fetch_one(&mut **conn.transaction())
@@ -2401,8 +2489,7 @@ async fn pull_request_inspection_requires_repository_read() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
     loop {
         let (code, body) = read_as(&deployment, &both, &status).await;
-        assert_eq!(code, StatusCode::OK, "{body}");
-        if !body["result"].is_null() {
+        if code == StatusCode::OK && !body["result"].is_null() {
             break;
         }
         assert!(
@@ -2423,8 +2510,13 @@ async fn pull_request_inspection_requires_repository_read() {
         );
     }
 
+    // Cleanup removes a row only once its last version is published.
+    server
+        .flush_bifrost()
+        .await
+        .expect("the execution publishes");
     let mut conn = deployment.conn().await;
-    let deleted = sqlx::query("DELETE FROM wyrd.verifier_executions WHERE execution_id = $1")
+    let deleted = sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
         .bind(execution)
         .execute(&mut **conn.transaction())
         .await
@@ -2524,6 +2616,26 @@ async fn pull_request_inspection_requires_repository_read() {
     assert_eq!(body["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
 }
 
+/// A verification runtime a journey runs only while it waits for what the
+/// runtime publishes.
+struct Publishing {
+    /// Stops it.
+    stop: tokio_util::sync::CancellationToken,
+    /// Its task.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Publishing {
+    /// Stop the runtime and wait until its claims have ended.
+    ///
+    /// # Panics
+    /// Panics when the runtime panicked.
+    async fn stop(self) {
+        self.stop.cancel();
+        self.task.await.expect("the runtime stops");
+    }
+}
+
 /// One recorded review generation of a PR, as an authorized SDK Bifrost
 /// query returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2554,12 +2666,14 @@ pub(crate) struct Retained {
 impl Deployment {
     /// Every retained `pull_request` input record of PR `number`, read as
     /// `jwt` through the SDK's Bifrost query once at least `count` are
-    /// visible.
+    /// visible. An input is published with its execution, so the runtime runs
+    /// until then.
     ///
     /// # Panics
     /// Panics when the query fails or fewer than `count` are visible after
     /// ten seconds.
     pub(crate) async fn retained_as(&self, jwt: &str, number: u64, count: usize) -> Vec<Retained> {
+        let publishing = self.publishing();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let rows = self
@@ -2567,6 +2681,7 @@ impl Deployment {
                 .await
                 .expect("retained inputs query");
             if rows.len() >= count {
+                publishing.stop().await;
                 return rows;
             }
             assert!(
@@ -2594,9 +2709,9 @@ impl Deployment {
             .sql_as(
                 &format!(
                     "SELECT execution_id, workload_card_uid, inputs, \
-                            CAST(recorded_at AS VARCHAR) AS recorded_at \
-                       FROM bifrost.verification.execution_inputs \
-                      WHERE origin = 'pull_request' AND ({predicate}) ORDER BY execution_id"
+                            CAST(admission_at AS VARCHAR) AS recorded_at \
+                       FROM bifrost.verification.execution_history \
+                      WHERE kind = 'input' AND origin = 'pull_request' AND ({predicate}) ORDER BY execution_id"
                 ),
                 &[],
             )
@@ -2626,12 +2741,13 @@ impl Deployment {
     }
 }
 
-/// Assert `retained` holds exactly `rows`' executions, each under the
-/// selected `policy`, and that PR `number`'s newest recorded generation
-/// froze exactly those members.
+/// Assert `retained` holds one input for each of `rows`' executions that was
+/// not refused, each under the selected `policy`, and that PR `number`'s
+/// newest recorded generation froze every member, refused ones included.
 ///
 /// # Panics
-/// Panics when a member is missing, duplicated or names other membership.
+/// Panics when an input is missing, duplicated or a refused member's, or the
+/// generation names other membership.
 async fn assert_complete(
     deployment: &Deployment,
     number: u64,
@@ -2643,7 +2759,12 @@ async fn assert_complete(
     ids.sort_unstable();
     let mut expected: Vec<Uuid> = rows.iter().map(|row| row.execution_id).collect();
     expected.sort_unstable();
-    assert_eq!(ids, expected, "every member is retained once");
+    let runnable = rows.iter().filter(|row| row.status != "errored");
+    assert_eq!(
+        ids,
+        sorted(runnable.map(|row| row.execution_id).collect()),
+        "every runnable member's input is retained once"
+    );
     for row in retained {
         assert_eq!(row.workload_card_uid.as_deref(), Some(policy), "{row:?}");
     }
@@ -2652,11 +2773,12 @@ async fn assert_complete(
     assert_eq!(members, &expected, "the generation froze every member");
 }
 
-/// Every member of an admitted generation is retained with its generation,
+/// Every member of an admitted generation is recorded with its generation,
 /// selected policy and complete membership, refused members included: a
 /// mixed generation keeps its runnable and its refused member, and an
-/// all-refused generation keeps both refusals. Refused members record their
-/// `errored` status and never become runnable.
+/// all-refused generation keeps both refusals. A refused member's decision is
+/// read from its frozen row; it has no input, so execution SQL never shows
+/// it, and it never becomes runnable.
 ///
 /// # Panics
 /// Panics when a member is not retained, membership is incomplete, a refusal
@@ -2693,10 +2815,24 @@ async fn every_admitted_member_is_retained_with_its_status() {
     let mut statuses: Vec<&str> = mixed.iter().map(|row| row.status.as_str()).collect();
     statuses.sort_unstable();
     assert_eq!(statuses, ["errored", "pending"], "{mixed:?}");
+    // Its lease keeps the runtime that publishes both from running it.
+    let claimed = deployment.claim(10).await;
+    assert_eq!(
+        claimed
+            .iter()
+            .map(|claim| claim.lease.execution_id.as_uuid())
+            .collect::<Vec<_>>(),
+        mixed
+            .iter()
+            .filter(|row| row.status == "pending")
+            .map(|row| row.execution_id)
+            .collect::<Vec<_>>(),
+        "only the runnable member is claimable"
+    );
     assert_complete(
         &deployment,
         21,
-        &deployment.retained_as(&reader, 21, 2).await,
+        &deployment.retained_as(&reader, 21, 1).await,
         &mixed,
         &policy,
     )
@@ -2756,27 +2892,6 @@ async fn every_admitted_member_is_retained_with_its_status() {
             assert_eq!(row[4..7], ["reserved", "-", "-"], "{row:?}");
         }
     }
-    let refused: Vec<Uuid> = mixed
-        .iter()
-        .filter(|row| row.status == "errored")
-        .map(|row| row.execution_id)
-        .collect();
-    deployment
-        .await_newest_as(&reader, &refused, "errored")
-        .await;
-    let claimed = deployment.claim(10).await;
-    assert_eq!(
-        claimed
-            .iter()
-            .map(|claim| claim.lease.execution_id.as_uuid())
-            .collect::<Vec<_>>(),
-        mixed
-            .iter()
-            .filter(|row| row.status == "pending")
-            .map(|row| row.execution_id)
-            .collect::<Vec<_>>(),
-        "only the runnable member is claimable"
-    );
     // Running and completing the member rewrites none of its metadata row.
     let mut conn = deployment.conn().await;
     for claim in claimed {
@@ -2830,21 +2945,51 @@ async fn every_admitted_member_is_retained_with_its_status() {
     assert_complete(
         &deployment,
         22,
-        &deployment.retained_as(&reader, 22, 2).await,
+        &deployment.retained_as(&reader, 22, 0).await,
         &refusals,
         &policy,
     )
     .await;
-    deployment
-        .await_newest_as(
+    assert_eq!(
+        deployment
+            .texts(
+                &deployment.jwt,
+                &format!(
+                    "SELECT DISTINCT admission_disposition, refusal_code \
+                       FROM {REVIEWS} WHERE pr_number = 22"
+                ),
+            )
+            .await,
+        [[
+            "refused".to_owned(),
+            refusals[0].code.clone().expect("a refusal has a code")
+        ]],
+        "each refused member keeps its decision"
+    );
+    let ids_sql = |rows: &[Row]| {
+        let ids = rows.iter().map(|row| format!("'{}'", row.execution_id));
+        ids.collect::<Vec<_>>().join(", ")
+    };
+    let shown = deployment
+        .texts(
             &reader,
-            &refusals
-                .iter()
-                .map(|row| row.execution_id)
-                .collect::<Vec<_>>(),
-            "errored",
+            &format!(
+                "SELECT execution_id FROM bifrost.verification.executions \
+                  WHERE execution_id IN ({}, {})",
+                ids_sql(&mixed),
+                ids_sql(&refusals)
+            ),
         )
         .await;
+    let runnable = mixed.iter().find(|row| row.status == "pending");
+    assert_eq!(
+        shown,
+        [[runnable
+            .expect("one runnable member")
+            .execution_id
+            .to_string()]],
+        "execution SQL shows only the runnable member"
+    );
     assert!(
         deployment.claim(10).await.is_empty(),
         "a refusal is never runnable"
@@ -3306,7 +3451,7 @@ async fn retained_reads_resolve_current_and_history_membership() {
         .expect("setup settles");
     let held = deployment
         .server
-        .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
+        .stall_next_bifrost_write_into("bifrost.verification.execution_history")
         .expect("Scribe stalls");
     let delayed = {
         let github = deployment.github(&deployment.jwt).await;
@@ -3537,7 +3682,7 @@ async fn retained_reads_resolve_current_and_history_membership() {
         .history_as(
             &reader,
             51,
-            &format!("recorded_at < CAST('{cutoff}' AS TIMESTAMP)"),
+            &format!("admission_at < CAST('{cutoff}' AS TIMESTAMP)"),
         )
         .await
         .expect("bounded history reads");
@@ -3572,7 +3717,7 @@ async fn retained_reads_resolve_current_and_history_membership() {
         async move {
             Bifrost::query_only(&client(&base, &jwt))
                 .sql_as::<Value>(
-                    "SELECT count(*) AS members FROM bifrost.verification.execution_inputs",
+                    "SELECT count(*) AS members FROM bifrost.verification.execution_history WHERE kind = 'input'",
                     &[],
                 )
                 .await
@@ -3609,7 +3754,7 @@ async fn retained_reads_resolve_current_and_history_membership() {
     // A reader of another Repository family's Cards alone holds no execution
     // read and is refused history, generations, and counts; a reader holding
     // `executions:read` on that sibling family sees no membership and counts
-    // none.
+    // none. Reading execution SQL also takes a grant of each record kind.
     let other_family =
         wyrd_runtime::PermissionScope::Card(wyrd_runtime::CardPermissionScope::family(
             wyrd_spec::envelope::CardKind::Repository,
@@ -3646,9 +3791,20 @@ async fn retained_reads_resolve_current_and_history_membership() {
         ),
         "WYRD_PERMISSION_403_DENIED_RBAC"
     );
+    // Execution SQL shows a parent's records only beside a grant of each kind.
+    let tenant = deployment.server.data_tenant_id();
+    let with_records = |parent: wyrd_runtime::Permission| {
+        use vala_sql::queries::olap_catalog::ExecutionGrant;
+        let mut grants = vec![parent];
+        grants.extend(
+            [ExecutionGrant::Summary, ExecutionGrant::Input]
+                .map(|kind| wyrd_testing::verification::execution_read(tenant, kind)),
+        );
+        grants
+    };
     let elsewhere = reader_of(
         "pull_request_elsewhere",
-        vec![wyrd_runtime::Permission::executions_read_any().at(other_family)],
+        with_records(wyrd_runtime::Permission::executions_read_any().at(other_family)),
     )
     .await;
     assert!(
@@ -3672,12 +3828,12 @@ async fn retained_reads_resolve_current_and_history_membership() {
     // from an absent execution.
     let policy = reader_of(
         "pull_request_policy",
-        vec![wyrd_runtime::Permission::executions_read(
+        with_records(wyrd_runtime::Permission::executions_read(
             wyrd_runtime::CardPermissionScope::family(
                 wyrd_spec::envelope::CardKind::Repository,
                 wyrd_spec::ids::CardName::new("policy").expect("name"),
             ),
-        )],
+        )),
     )
     .await;
     let scoped = deployment
@@ -3750,7 +3906,7 @@ async fn retained_reads_resolve_current_and_history_membership() {
     assert!(generations_of(foreign.clone()).await.is_empty());
     let counted: Vec<Value> = Bifrost::query_only(&client(deployment.base(), &foreign))
         .sql_as(
-            "SELECT count(*) AS members FROM bifrost.verification.execution_inputs",
+            "SELECT count(*) AS members FROM bifrost.verification.execution_history WHERE kind = 'input'",
             &[],
         )
         .await
@@ -3973,12 +4129,12 @@ async fn retained_review_warm_query_and_delayed_recording() {
     );
     assert_eq!(warm_submitted, 1, "warm query submits exactly once");
 
-    // Delayed recording: stall the next write into execution_inputs and prove
+    // Delayed recording: stall the next write into execution_history and prove
     // the reader still completes with the exact accepted prior result and
     // identical auth-only SQL before recording resumes.
     let held = deployment
         .server
-        .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
+        .stall_next_bifrost_write_into("bifrost.verification.execution_history")
         .expect("Scribe stalls");
     let delayed_task = {
         let github = deployment.github(&deployment.jwt).await;
@@ -4005,19 +4161,22 @@ async fn retained_review_warm_query_and_delayed_recording() {
 }
 
 /// A review set whose handoff was lost to a restart, then superseded by a
-/// newer request before it was retried, is still retained with its complete
-/// membership when its key is retried, while the newer set stays current.
+/// newer request before it was retried, is still recorded with its complete
+/// membership when its key is retried, while the newer set stays current. A
+/// superseded member whose input was lost is never activated, so only the
+/// recorded generation names it.
 ///
 /// # Panics
 /// Panics when the interrupted request is acknowledged, the retry does not
-/// replay its generation, or its members are not retained.
+/// replay its generation or activates a lost member, or the generation does
+/// not name them all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_review_set_superseded_before_its_retry_is_still_retained() {
     let Deployment { mock, server, jwt } = Deployment::start().await;
     mock.set_pull_request(REPOSITORY, 61, PullRequest::open(REPOSITORY, "b1", "l1"));
     server.flush_bifrost().await.expect("setup settles");
     let held = server
-        .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
+        .stall_next_bifrost_write_into("bifrost.verification.execution_history")
         .expect("Scribe stalls");
     let lost = {
         let url = format!(
@@ -4081,7 +4240,25 @@ async fn a_lost_review_set_superseded_before_its_retry_is_still_retained() {
         .await
         .expect("the lost key replays");
     assert_eq!(accepted(&retried), ids(&lost_rows));
-    let retained = deployment.retained_as(&deployment.jwt, 61, 4).await;
+    let current_members = sorted(accepted(&newer));
+    let publishing = deployment.publishing();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let retained = loop {
+        let retained = deployment
+            .history_as(&deployment.jwt, 61, "TRUE")
+            .await
+            .expect("history reads");
+        let shown = |member: &Uuid| retained.iter().any(|row| row.execution_id == *member);
+        if current_members.iter().all(shown) {
+            break retained;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the newer set is not retained: {retained:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    publishing.stop().await;
     deployment
         .server
         .settle_bifrost_outbox()
@@ -4095,7 +4272,28 @@ async fn a_lost_review_set_superseded_before_its_retry_is_still_retained() {
         .iter()
         .find(|generation| generation.id == retried.generation.to_string())
         .expect("the lost generation is recorded");
-    assert_eq!(of(&retained, lost_generation).len(), 2, "{retained:?}");
+    assert_eq!(
+        lost_generation.members,
+        sorted(ids(&lost_rows)),
+        "the lost generation names its whole set"
+    );
+    let selected: Vec<Uuid> = {
+        let mut conn = deployment.conn().await;
+        let selected = sqlx::query_scalar(
+            "SELECT execution_id FROM wyrd.verification_queue
+              WHERE execution_id = ANY($1) AND accepted_revision IS NOT NULL",
+        )
+        .bind(ids(&lost_rows))
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("selections read");
+        conn.commit().await.expect("read commits");
+        selected
+    };
+    assert!(
+        selected.len() < lost_rows.len(),
+        "the lost input is never activated: {selected:?}"
+    );
     assert_eq!(
         current(&generations, &retained),
         Some((newer.generation.to_string(), true)),
@@ -4563,9 +4761,17 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
         ("typed_review_tables", Permission::bifrost_query_read()),
         ("typed_review_cards", Permission::card_read()),
     ] {
+        let mut permissions = vec![permission];
+        // A member's execution is shown only beside a grant of summaries.
+        if role == "typed_review_family" {
+            permissions.push(wyrd_testing::verification::execution_read(
+                deployment.server.data_tenant_id(),
+                vala_sql::queries::olap_catalog::ExecutionGrant::Summary,
+            ));
+        }
         deployment
             .server
-            .seed_role(role, &[permission])
+            .seed_role(role, &permissions)
             .await
             .expect("role seeds");
         let Bootstrap::User { jwt, .. } = deployment

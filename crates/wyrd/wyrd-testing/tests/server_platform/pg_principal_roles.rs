@@ -2126,7 +2126,7 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
                     .uri(format!("/v1/tenants/{tenant}/query"))
                     .header(axum::http::header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" })
+                        json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.executions" })
                             .to_string(),
                     ))
                     .expect("oracle probe request"),
@@ -2585,6 +2585,7 @@ async fn console_card_execution_split_and_revocation() {
     let tenant = server.pg_fixture().tenant_slug().to_owned();
 
     // Create custom roles for cards-only, executions-only, and an unrelated read.
+    // Execution SQL takes the query grant beside `executions:read`.
     for (name, ops) in [
         (
             "split_cards_only",
@@ -2592,7 +2593,10 @@ async fn console_card_execution_split_and_revocation() {
         ),
         (
             "split_executions_only",
-            json!([{ "resource": "executions", "action": "read" }]),
+            json!([
+                { "resource": "executions", "action": "read" },
+                { "resource": "bifrost_query", "action": "read" },
+            ]),
         ),
         (
             "split_unrelated",
@@ -2731,6 +2735,31 @@ async fn console_card_execution_split_and_revocation() {
         .await
         .expect("execution publishes")
         .to_string();
+    // The claim keeps the runtime from running it, so it only publishes it.
+    let runtime =
+        wyrd_server_verification::VerificationRuntime::builder(server.state().verification_state())
+            .build()
+            .expect("the runtime composes");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let publishing = tokio::spawn(runtime.run(stop.clone()));
+    let pool = server.pg_fixture().superuser_pool().expect("fixture pool");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while sqlx::query_scalar::<_, bool>(
+        "SELECT publication_pending FROM wyrd.verification_queue WHERE execution_id = $1::uuid",
+    )
+    .bind(&exec_id_str)
+    .fetch_one(&pool)
+    .await
+    .expect("the queue row reads")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the claimed execution is never published"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    stop.cancel();
+    publishing.await.expect("the runtime stops");
     server.flush_bifrost().await.expect("bifrost flushes");
 
     // Helper: decode Arrow IPC stream from POST /v1/tenants/{tenant}/query.
@@ -2758,8 +2787,10 @@ async fn console_card_execution_split_and_revocation() {
         format!("/v1/tenants/{tenant}/verification/executions/{exec_id_str}/publications");
     let dl_path = format!("{pub_path}/draft/report/download?attempt=1");
     let exec_path = format!("/v1/tenants/{tenant}/verification/executions/{exec_id_str}");
-    let sql_ids = "SELECT execution_id FROM bifrost.verification.execution_inputs";
-    let sql_count = "SELECT count(*) AS n FROM bifrost.verification.execution_inputs";
+    let sql_ids =
+        "SELECT execution_id FROM bifrost.verification.execution_history WHERE kind = 'input'";
+    let sql_count =
+        "SELECT count(*) AS n FROM bifrost.verification.execution_history WHERE kind = 'input'";
 
     let mut issued_download_url: Option<String> = None;
     for (label, jwt, allow_cards, allow_execs) in [
@@ -2839,13 +2870,13 @@ async fn console_card_execution_split_and_revocation() {
         let ids_result = bifrost.sql_as::<Value>(sql_ids, &[]).await;
         let count_result = bifrost.sql_as::<Value>(sql_count, &[]).await;
         if allow_execs {
-            let rows = ids_result.expect("allowed execution_inputs ids query");
+            let rows = ids_result.expect("allowed recorded inputs ids query");
             let ids: Vec<&str> = rows
                 .iter()
                 .map(|row| row["execution_id"].as_str().expect("execution_id"))
                 .collect();
             assert_eq!(ids, vec![exec_id_str.as_str()], "{label} ids");
-            let counted = count_result.expect("allowed execution_inputs count query");
+            let counted = count_result.expect("allowed recorded inputs count query");
             assert_eq!(counted.len(), 1, "{label} count rows: {counted:?}");
             assert_eq!(counted[0]["n"], json!(1), "{label} count: {counted:?}");
         } else {
@@ -4013,7 +4044,7 @@ async fn console_transport_controls() {
     .expect("client");
     let reader = Bifrost::query_only(&client);
     let request = BifrostQueryRequest {
-        sql: "SELECT COUNT(*) AS n FROM bifrost.verification.results".to_owned(),
+        sql: "SELECT COUNT(*) AS n FROM bifrost.verification.executions".to_owned(),
         params: Vec::new(),
         deadline_ms: Some(30000),
         profile: false,

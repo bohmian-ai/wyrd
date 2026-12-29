@@ -1903,7 +1903,7 @@ mod tests {
         );
         assert!(
             validate_query_sql(
-                "SELECT variant_array_length(inputs) FROM \"bifrost.verification.execution_inputs\""
+                "SELECT variant_array_length(inputs) FROM \"bifrost.verification.execution_history\""
             )
             .is_ok()
         );

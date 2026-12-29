@@ -23,6 +23,35 @@ fn assert_free(engine: &MemoryEngine, queue: usize, recording: usize, case: &str
     );
 }
 
+/// The input `answer` holding `value` for the Cards of `target`.
+///
+/// # Panics
+/// Panics when the static input does not decode.
+fn input(target: &MemoryTarget, value: &Value) -> Admission {
+    Admission {
+        identity: ExecutionIdentity {
+            verifier: target.verifier.clone(),
+            subject: target.subject.clone(),
+            deployment_environment: None,
+            group_id: None,
+            owner_card_uid: None,
+        },
+        inputs: serde_json::from_value(json!({ "answer": { "kind": "json", "value": value } }))
+            .expect("the input decodes"),
+        routes: BTreeMap::new(),
+        source: None,
+    }
+}
+
+/// A new execution's key.
+fn key() -> HistoryKey {
+    HistoryKey {
+        tenant: DataTenantId::new_v7(),
+        execution: ExecutionId::new_v7(),
+        admission_at: DateTime::UNIX_EPOCH,
+    }
+}
+
 /// Queued work becomes runnable only through the acknowledgement of its own
 /// input: a later input's acknowledgement admits that execution alone, a lost
 /// input admits nothing, and each releases exactly the capacity it held.
@@ -33,21 +62,27 @@ fn assert_free(engine: &MemoryEngine, queue: usize, recording: usize, case: &str
 #[test]
 fn only_its_own_durable_input_makes_work_runnable() {
     let engine = hosted(MemoryResources::new(answer_is_one()));
+    let target = engine.resources.target.clone().expect("a target");
     let runnable = || engine.queue.runnable();
-    let (first, second) = (DataTenantId::new_v7(), DataTenantId::new_v7());
-    for (tenant, work) in [(first, "held"), (second, "acknowledged")] {
+    let (first, second) = (key(), key());
+    for (key, work) in [(first, "held"), (second, "acknowledged")] {
         let capacity = engine.reserve_submission().expect("capacity is free");
-        engine.submit(capacity, tenant, work, work);
+        let input = input(&target, &json!(1));
+        engine
+            .submit_history(|| Ok(capacity), key, &(), &target.spec, &input, work)
+            .expect("the input is staged");
     }
     assert_free(&engine, 0, 0, "staged inputs hold their capacity");
     assert_eq!(runnable(), [], "nothing runs before its input is durable");
 
-    engine.recording.acknowledge("acknowledged");
-    assert_eq!(runnable(), [(second, "acknowledged")]);
+    let staged = || engine.recording.history.staged.lock().expect("staged");
+    let held = staged().remove(0);
+    engine.recording.history.acknowledge();
+    assert_eq!(runnable(), [(second.tenant, "acknowledged")]);
     assert_free(&engine, 1, 1, "the held input keeps its capacity");
 
-    drop(engine.recording.take("held"));
-    assert_eq!(runnable(), [(second, "acknowledged")], "lost input");
+    drop(held);
+    assert_eq!(runnable(), [(second.tenant, "acknowledged")], "lost input");
     assert_free(&engine, 2, 2, "a lost input releases its capacity");
 }
 
@@ -63,30 +98,12 @@ fn only_its_own_durable_input_makes_work_runnable() {
 fn only_a_wholly_durable_input_is_selected() {
     let engine = hosted(MemoryResources::new(answer_is_one()));
     let target = engine.resources.target.clone().expect("a target");
-    let input = Admission {
-        identity: ExecutionIdentity {
-            verifier: target.verifier,
-            subject: target.subject,
-            deployment_environment: None,
-            group_id: None,
-            owner_card_uid: None,
-        },
-        inputs: serde_json::from_value(json!({
-            "answer": { "kind": "json", "value": "x".repeat(600_000) },
-        }))
-        .expect("the input decodes"),
-        routes: BTreeMap::new(),
-        source: None,
-    };
+    let input = input(&target, &json!("x".repeat(600_000)));
     for lost in [true, false] {
-        let key = HistoryKey {
-            tenant: DataTenantId::new_v7(),
-            execution: ExecutionId::new_v7(),
-            admission_at: DateTime::UNIX_EPOCH,
-        };
+        let key = key();
         let capacity = engine.reserve_submission().expect("capacity is free");
         engine
-            .submit_history(capacity, key, &(), &target.spec, &input, "history")
+            .submit_history(|| Ok(capacity), key, &(), &target.spec, &input, "history")
             .expect("the input is staged");
         let history = &engine.recording.history;
         let mut staged = history.staged.lock().expect("staged").remove(0);
@@ -128,21 +145,7 @@ fn only_a_wholly_durable_input_is_selected() {
 fn work_that_can_never_fit_is_refused() {
     let engine = hosted(MemoryResources::new(answer_is_one()));
     let target = engine.resources.target.clone().expect("a target");
-    let input = |answer: Value| Admission {
-        identity: ExecutionIdentity {
-            verifier: target.verifier.clone(),
-            subject: target.subject.clone(),
-            deployment_environment: None,
-            group_id: None,
-            owner_card_uid: None,
-        },
-        inputs: serde_json::from_value(json!({
-            "answer": { "kind": "json", "value": answer },
-        }))
-        .expect("the input decodes"),
-        routes: BTreeMap::new(),
-        source: None,
-    };
+    let input = |answer: Value| input(&target, &answer);
     let fanout = |count: u32, more: Value| {
         let mut step = json!({
             "id": "each", "foreach": { "count": count },
@@ -908,7 +911,8 @@ fn work_that_can_never_fit_is_refused() {
             admission_at: DateTime::UNIX_EPOCH,
         };
         let capacity = engine.reserve_submission().expect("capacity is free");
-        let submitted = engine.submit_history(capacity, key, &(), spec, &input(answer), "history");
+        let submitted =
+            engine.submit_history(|| Ok(capacity), key, &(), spec, &input(answer), "history");
         let staged = || engine.recording.history.staged.lock().expect("staged");
         assert_eq!(submitted.is_ok(), fits, "{case}: {submitted:?}");
         assert_eq!(staged().len(), usize::from(fits), "{case}");
@@ -950,5 +954,13 @@ fn a_refused_submission_holds_nothing() {
     assert_free(&engine, 1, 1, "reserved");
     drop(unused);
     assert_free(&engine, 2, 2, "unused");
-    assert!(engine.recording.staged.lock().expect("staged").is_empty());
+    assert!(
+        engine
+            .recording
+            .history
+            .staged
+            .lock()
+            .expect("staged")
+            .is_empty()
+    );
 }

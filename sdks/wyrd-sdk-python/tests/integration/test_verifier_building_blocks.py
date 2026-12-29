@@ -990,7 +990,7 @@ def test_delegated_tools_keep_the_narrower_authority(
     wyrd_server.flush_bifrost()
     attributed = Bifrost(client=client_of(wyrd_server)).sql(
         "SELECT sub_principal_id, act_principal_id "
-        "FROM bifrost.verification.results WHERE execution_id = $1",
+        "FROM bifrost.verification.executions WHERE execution_id = $1",
         [result.execution_id],
         model=Attribution,
     )
@@ -1156,7 +1156,8 @@ def retained(wyrd_server: WyrdTestServer, execution_id: str) -> dict[str, Any]:
     """The retained output of ``execution_id``, read back from Bifrost after publishing."""
     wyrd_server.flush_bifrost()
     [row] = Bifrost(client=client_of(wyrd_server)).sql(
-        "SELECT to_json(output) AS output FROM bifrost.verification.execution_outputs WHERE execution_id = $1",
+        "SELECT to_json(output) AS output FROM bifrost.verification.execution_history "
+        "WHERE kind = 'output' AND execution_id = $1",
         [execution_id],
         model=RetainedOutput,
     )
@@ -1767,8 +1768,8 @@ def test_agent_file_search_supports_regex_across_files(
 
     wyrd_server.flush_bifrost()
     query: dict[str, object] = {
-        "sql": "SELECT count(*) AS judged FROM bifrost.verification.results "
-        "WHERE service_name = 'search-desk'",
+        "sql": "SELECT count(*) AS judged FROM bifrost.verification.executions "
+        "WHERE service_name = 'search-desk' AND result_id IS NOT NULL",
         "max_rows": 1,
     }
     [found, read, queried], record = probe.play(

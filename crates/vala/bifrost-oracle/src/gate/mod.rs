@@ -42,9 +42,9 @@ use crate::oracle::{
 pub use crate::otlp_contract::{IngestOutcome, LogsOutcome, MetricsOutcome};
 use crate::tables::identity::logical_data_identity;
 use crate::tables::{
-    ApprovalsTable, CallsTable, DeliveriesTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionHistoryTable, ExecutionInputsTable, ExecutionOutputsTable, ExecutionsTable,
-    ObjectsTable, PullRequestReviewsTable, ResultsTable, RumEventsTable, SeriesTable, TableError,
+    ApprovalsTable, CallsTable, DeliveriesTable, DomainTable, EvidenceTable, ExecutionHistoryTable,
+    ExecutionsTable, ObjectsTable, PullRequestReviewsTable, RumEventsTable, SeriesTable,
+    TableError,
 };
 use wyrd_runtime::principal::CardAttribution;
 use wyrd_spec::auth::Attribution;
@@ -1325,12 +1325,11 @@ where
 }
 
 /// Whether `table` is one of the verification tables only the server's internal
-/// writer writes: the execution lifecycle and its history, the result, input,
-/// output and event tables ordinary servers still serve from, and evidence,
-/// approvals and deliveries.
+/// writer writes: the execution lifecycle and its history, evidence, approvals
+/// and deliveries.
 ///
 /// The set is closed and owned by the table definitions themselves, so a
-/// renamed result table cannot silently fall out of the reservation.
+/// renamed table cannot silently fall out of the reservation.
 fn is_verification_result_table(table: &TableRef) -> bool {
     [
         (ExecutionsTable::NAMESPACE, ExecutionsTable::NAME),
@@ -1338,13 +1337,6 @@ fn is_verification_result_table(table: &TableRef) -> bool {
             ExecutionHistoryTable::NAMESPACE,
             ExecutionHistoryTable::NAME,
         ),
-        (ResultsTable::NAMESPACE, ResultsTable::NAME),
-        (ExecutionInputsTable::NAMESPACE, ExecutionInputsTable::NAME),
-        (
-            ExecutionOutputsTable::NAMESPACE,
-            ExecutionOutputsTable::NAME,
-        ),
-        (ExecutionEventsTable::NAMESPACE, ExecutionEventsTable::NAME),
         (EvidenceTable::NAMESPACE, EvidenceTable::NAME),
         (ApprovalsTable::NAMESPACE, ApprovalsTable::NAME),
         (DeliveriesTable::NAMESPACE, DeliveriesTable::NAME),

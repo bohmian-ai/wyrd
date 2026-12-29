@@ -660,7 +660,7 @@ async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution
     // One owner's fifty occurrences cost what one does: 49 windows nothing was
     // published for, and the one that was.
     let mine = scheduled.occurrence(&site, selected.window).await;
-    let mut asked = vec![mine.clone(); 50];
+    let mut asked = vec![mine.clone(); 1_100];
     for (day, absent) in (1..).zip(&mut asked[1..]) {
         absent.window.end += chrono::Duration::days(day);
     }
@@ -672,6 +672,20 @@ async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution
         assert_eq!(named, [execution]);
         assert_eq!(capture.take_submissions(), 1);
     }
+
+    // A backlog is worked off one bounded read at a time, and what passes the
+    // most that may wait is dropped rather than held.
+    let mut named = originals(&producer, tenant, &asked).await;
+    let mut reported = named.len();
+    while !named.is_empty() {
+        assert_eq!(capture.take_submissions(), 1);
+        if reported == named.len() {
+            assert!(named.contains(&Some(execution)), "a full read is answered");
+        }
+        named = originals(&producer, tenant, &[]).await;
+        reported += named.len();
+    }
+    assert_eq!(reported, 1_024);
 
     // Occurrences of two owners handed back together are looked up one owner
     // at a time, so no pass costs more than one read.

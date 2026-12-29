@@ -92,6 +92,13 @@ const TENANTS_PER_PASS: i64 = 64;
 /// next tenant runs.
 const TICKS_PER_TENANT: usize = 32;
 
+/// Most replayed candidates awaiting their report at once.
+const REPLAYS_WAITING: usize = 1_024;
+
+/// Most replayed candidates one pass reports, which keeps the statement naming
+/// their occurrences well within Oracle's SQL size limit.
+const REPLAYS_PER_PASS: usize = 64;
+
 /// One handoff of an expired pending group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupHandoff {
@@ -124,7 +131,8 @@ enum Source {
 struct InFlightSet {
     /// The claimed sources.
     sources: Mutex<HashSet<Source>>,
-    /// Replayed candidates no pass has reported yet.
+    /// Replayed candidates no pass has reported yet, at most
+    /// [`REPLAYS_WAITING`].
     replayed: Mutex<Vec<Replay>>,
 }
 
@@ -154,25 +162,35 @@ impl InFlightSet {
             .collect()
     }
 
-    /// Hand `replay` to the next replay pass.
+    /// Hand `replay` to a later replay pass. Beyond [`REPLAYS_WAITING`] it is
+    /// logged and counted as it stands instead, so the writer never waits; only
+    /// its report is lost, since its occurrence was decided before.
     fn hand_back(&self, replay: Replay) {
-        self.replayed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(replay);
+        let mut waiting = self.replayed.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.len() < REPLAYS_WAITING {
+            waiting.push(replay);
+            return;
+        }
+        drop(waiting);
+        count_tick(&replay.report());
     }
 
-    /// Take the oldest candidate handed back and every other one that shares its
-    /// report; empty when none waits.
+    /// Take the oldest candidate handed back and the others that share its
+    /// report, at most [`REPLAYS_PER_PASS`]; empty when none waits.
     fn take_replayed(&self) -> Vec<Replay> {
         let mut waiting = self.replayed.lock().unwrap_or_else(PoisonError::into_inner);
         if waiting.is_empty() {
             return Vec::new();
         }
         let oldest = waiting.remove(0);
+        let mut room = REPLAYS_PER_PASS - 1;
         let (mut taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *waiting)
             .into_iter()
-            .partition(|other| oldest.shares_report(other));
+            .partition(|other| {
+                let shares = room > 0 && oldest.shares_report(other);
+                room -= usize::from(shares);
+                shares
+            });
         *waiting = rest;
         taken.push(oldest);
         taken
@@ -615,7 +633,7 @@ impl VerificationScheduler {
 
     /// Report the oldest candidate the queue writer handed back to this
     /// scheduler, naming the execution its occurrence first had, together with
-    /// the others of the same owner.
+    /// others of the same owner.
     ///
     /// The queue already named the live ones. The rest are looked up in what
     /// was published, in one statement under the one authority they were

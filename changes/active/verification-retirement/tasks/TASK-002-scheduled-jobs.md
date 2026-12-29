@@ -96,8 +96,8 @@ Fresh admission needs no Bifrost lookup.
    fallback at one PostgreSQL and one Bifrost statement. Reuse existing
    skipped-occurrence and 001 delivery proof.
 
-   **Evidence** at `e08e1b93f`. This run also covers entry 3: 17 selected,
-   17 passed.
+   **Evidence** at `a9bd33407`. This run also covers entry 3: 19 selected,
+   19 passed.
 
    ```bash
    mise run dev:journey -- server_verification 'test(a_replayed_occurrence_opens) or test(selected_progress::admission) or test(schedul) or test(binding_status)'
@@ -118,15 +118,33 @@ Fresh admission needs no Bifrost lookup.
      its positive control.
    - A replay issues one Bifrost statement and three statements that touch the
      queue. One is the prior-window lookup. The others are the candidate check
-     and reservation fence, which every write already issued. Fifty occurrences
-     of one owner also cost one Bifrost statement.
-   - Occurrences of two owners handed back together take two passes of one
-     Bifrost statement each. Each read decision is audited with that owner as
-     subject and SYSTEM as actor.
-   - Of 1,100 occurrences handed back at once, 1,024 are reported, by passes of
-     one Bifrost statement each. The rest are logged and counted when dropped.
-     An earlier run of this case failed: one statement naming 1,024 occurrences
-     exceeded Oracle's SQL size limit, so a pass now names at most 64.
+     and reservation fence, which every write already issued.
+
+   `replays_are_read_once_for_each_accountable_authority`:
+   - One occurrence of an owner costs one Bifrost statement and so do fifty of
+     50 bindings. Each reports its own original ID. The matching PostgreSQL
+     bound, one statement for 1 or 50, is entry 1's
+     `decided_occurrences_are_answered_in_one_read_after_retirement`.
+   - Four occurrences under three authorities (one owner directly, twice, the
+     same owner through a delegate, and another owner) cost three statements in
+     all, counted once after the last pass. Each reports its own original. The
+     audit holds two reads for the first owner and one for the other, all with
+     SYSTEM as actor, and one of the first owner's names the delegate.
+   - While a lookup is stalled inside Oracle, a manual submission on the same
+     server is accepted and queued. Stopping then reports the stalled
+     occurrence unresolved instead of losing it.
+
+   `a_full_scheduler_leaves_occurrences_due_and_loses_no_replay`, a scheduler
+   with three places and four due schedules that another replica admits first:
+   - It stages three. The fourth is not selected or staged and stays due.
+   - Publication is held, two of the three original jobs are removed and the
+     three candidates come back replayed. With every outbox empty, they still
+     hold their places: the fourth schedule, due again, is neither selected nor
+     moved.
+   - Once publication is released, each of the three is reported once with its
+     first execution ID. The two removed ones cost one statement each, since
+     their owners differ. The one still queued costs none.
+   - The next pass stages three again, so every place was returned.
 
    `a_replayed_occurrence_opens_only_files_that_may_hold_it` publishes 8,000
    executions in at least eight files over five days. The lookup scans the table
@@ -135,11 +153,18 @@ Fresh admission needs no Bifrost lookup.
 
    The skipped-occurrence cases and 001's delivery proof passed in the same run.
 
-   **Read ceiling.** A lookup is one replay pass, for one accepted authority. It
-   costs one Bifrost statement for 1 or 50 occurrences, after the writer's one
-   PostgreSQL read: two waves. Oracle records one served subject per statement,
-   so owners never share one. Replays of N owners are therefore N lookups, run
-   one after another, as population selection already runs per occurrence.
+   **Read ceiling** (specification revision 2). The bound applies to each
+   accepted authority: one Bifrost statement for 1 or 50 occurrences of one
+   subject and delegation chain, after the writer's one PostgreSQL read. A pass
+   makes one lookup and names at most 64 occurrences, because one statement
+   naming 1,024 exceeded Oracle's SQL size limit.
+
+   **Capacity.** A scheduler takes one of 1,024 places before it reads or stages
+   a scheduled candidate, apart from the queue and Scribe slots. The candidate's
+   in-flight claim holds the place until its admission is written, its input is
+   lost or its replay is reported. With no place free, later occurrences stay
+   due. No replay is discarded. The writer moves the outcome to the scheduler
+   without waiting and releases its own slots as before.
 
    **Wait accounting.** The queue writer holds no Bifrost reader, so no lookup can
    occupy one of its four shared slots or delay a submission lane. The scheduler
@@ -148,19 +173,20 @@ Fresh admission needs no Bifrost lookup.
    | Path | Added wait |
    |---|---|
    | Manual, group and pull-request admission | None on Bifrost. One that shares lane 0 with a replayed admission waits for that admission's PostgreSQL read. |
-   | Fresh scheduled admission | None. |
+   | Fresh scheduled admission | None while a place is free. Otherwise the occurrence stays due until a later pass finds one. |
    | Replayed admission | One PostgreSQL read in the writer's transaction, shared by its batch. |
-   | Cron and group passes | None. |
+   | Cron and group passes | None. A full scheduler ends the tenant's cron pass without waiting. |
    | Replay pass | SYSTEM authority resolution, then one Bifrost statement with a 5-second query deadline, only when the queue no longer holds the original. Later replays in the same process wait behind it. |
    | Direct verification and other hot paths | None. |
 
    Limits:
-   - A replay whose proof is not yet published is reported unresolved. It is
+   - Each replay is looked up once. If its proof is not yet published or cannot
+     be read by then, it is reported unresolved and its place is released. It is
      never admitted again.
-   - Replayed candidates wait in memory for a replay pass. A process that stops
-     first loses the report, not the execution.
-   - At most 1,024 replayed candidates wait. One beyond that is logged and
-     counted without a lookup.
+   - A scheduler that stops counts and logs its unreported replays as they stand.
+     A killed process loses those reports, not the executions.
+   - While lookups are slow and every place holds a replay, this process
+     schedules nothing new. Other replicas still can.
    - If one lookup asks for the same binding and window twice, `prior.rs` names
      only the first position. A scheduler holds one candidate per occurrence.
 3. **REQ-005, REQ-012.** **Binding API journey.** Extend [scope checks](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_routes.rs#L1926)
@@ -184,7 +210,7 @@ Fresh admission needs no Bifrost lookup.
 
 ## Repository checks
 
-At `e08e1b93f` these passed: `mise run check:tenant-isolation`,
+At `a9bd33407` these passed: `mise run check:tenant-isolation`,
 `mise run check:deps`, `mise run fmt:check`, `git diff --check` and focused
 Clippy:
 
@@ -194,5 +220,7 @@ mise exec -- cargo clippy --locked -p wyrd-server-verification -p wyrd-server \
 ```
 
 Clippy for `wyrd-sql` and its integration tests passed at `28dfdb022`.
+
+Clippy for `wyrd-server-verification` alone, without test support, also passed.
 
 No broad `server_verification` sweep or benchmark ran.

@@ -537,7 +537,7 @@ fn two_bindings_share_one_residual() {
         row(json!([]), json!("[]")),
         row(Value::Null, Value::Null),
         json!({"note": "unrelated"}),
-        row(json!([{"out": step}]), json!("[{\"unfinished\": tru")),
+        row(json!([{"out": step}]), json!("[1,{\"unfinished\": tru")),
         row(json!({"not": "an array"}), json!(7)),
         row(json!("[1,2]"), json!(text)),
         Value::Null,
@@ -555,6 +555,8 @@ fn two_bindings_share_one_residual() {
     assert!(alive.upgrade().is_none());
     assert_eq!(segment.retained_bytes(), retained(&segment));
 
+    // Three steps and four JSON elements. The start of the unfinished text leaves nothing behind.
+    assert_eq!(shared(&segment).nodes.len(), 7);
     assert_eq!(stored(&segment, &step), 1);
     assert_eq!(stored(&segment, &message), 1);
     assert_eq!(stored(&segment, "unrelated"), 8);
@@ -1090,10 +1092,12 @@ fn damaged_branches_fail_without_partial_rows() {
         };
         apply(region);
         for rows in [&[2][..], &[1, 2]] {
-            assert!(matches!(
-                replay(&branches.segment, rows),
-                Err(HistoryError::Corrupt)
-            ));
+            // Little more than the rows need, so an endless walk runs out of room at once.
+            let grant = grant(&new_pool(), 512 * 1024);
+            let read = branches
+                .segment
+                .replay(rows, grant, &CancellationToken::new());
+            assert!(matches!(read, Err(HistoryError::Corrupt)));
         }
         replay(&branches.segment, &[1, 5]).expect("the undamaged rows replay");
     };

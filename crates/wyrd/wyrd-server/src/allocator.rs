@@ -413,6 +413,7 @@ mod tests {
     /// Panics when any budget, exact-allocation, or sampler invariant drifts.
     #[test]
     fn server_allocator_preserves_state_on_failures_and_updates_on_success() {
+        /// Serializes allocator accounting tests sharing [`TEST_OPS`] counters.
         static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = TEST_LOCK.lock().expect("test lock");
         let layout = Layout::from_size_align(128, 8).expect("layout");

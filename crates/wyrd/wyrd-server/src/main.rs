@@ -48,6 +48,10 @@ mod tests {
     /// Process entry enables continuous tracking before serving only for exact
     /// `TRACKING_ENV=1` (never missing/`""`/`"0"`/`"true"` even with snapshot
     /// enabled), keeping pre-window frees valid (`underflow_calls == 0`).
+    ///
+    /// # Panics
+    /// Panics when tracking activation, window opening/closing, live-byte
+    /// accounting, or balance invariants fail.
     #[cfg(feature = "bench")]
     #[test]
     fn startup_allocation_tracking_activates_before_first_window() {

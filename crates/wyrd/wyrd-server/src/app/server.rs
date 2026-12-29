@@ -303,8 +303,9 @@ impl WyrdServer {
     /// [`BoundServer::run`].
     ///
     /// # Errors
-    /// Returns [`BootExit::Other`] on listener bind failure or a terminal task
-    /// error.
+    /// Returns [`BootExit::Config`] when [`bind`](Self::bind) refuses an
+    /// invalid public-dispatch/TLS configuration, or [`BootExit::Other`] on
+    /// listener bind failure or a terminal task error.
     pub async fn serve(self, mode: ServeMode) -> Result<(), BootExit> {
         // The drain report is a result of *running* the server, which the
         // process entry point has no use for; absorbing it here keeps

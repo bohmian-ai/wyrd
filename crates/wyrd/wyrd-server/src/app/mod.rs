@@ -324,8 +324,11 @@ mod tests {
         use crate::config::WyrdServerConfig;
         use wyrd_server_foundation::{ServeMode, ServerTarget};
 
+        /// Invocation counter observed by `record_setup` and `refuse_setup`.
         static CALLS: AtomicUsize = AtomicUsize::new(0);
+        /// Most recent [`ServeMode`] passed into `record_setup`.
         static SEEN_MODE: Mutex<Option<ServeMode>> = Mutex::new(None);
+        /// Serializes test assertions sharing `CALLS` and `SEEN_MODE`.
         static TEST_LOCK: Mutex<()> = Mutex::new(());
         let _guard = TEST_LOCK.lock().expect("test lock");
 

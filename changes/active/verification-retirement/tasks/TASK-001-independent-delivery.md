@@ -114,8 +114,8 @@ and nonblocking audit. Never send while settling the job.
    completion reply and retry. Distinguish new winners, replays and stale
    leases. A stale item must not suppress a healthy neighbor.
 
-   **Evidence** at `0fa00c5ad1a14689ab1e44e50cf2f73a6b9a6f21`. This run
-   also covers entry 2: 15 selected, 15 passed.
+   **Evidence** at `8688d69dade73ffb90769808c88a433b2c2ebd18`. This run
+   also covers entry 2: 17 selected, 17 passed.
 
    ```bash
    scripts/postgres/with-test-postgres.sh -- mise exec -- \
@@ -128,7 +128,11 @@ and nonblocking audit. Never send while settling the job.
    - `a_batch_completes_many_executions_like_complete`: a repeat after a lost
      reply answers `Replayed`, a new winner `Applied` and a lost lease or
      another result `StaleLease`. Single and batch answers match. Stale items
-     hold back no neighbor, even one for the same execution.
+     hold back no neighbor, even one for the same execution. Of competing
+     results for one live lease the first is `Applied`, another result
+     `StaleLease` and an identical one `Replayed`. The same batch sent while
+     the winner is uncommitted waits, then wins nothing. The stored result and
+     both dispatches belong to the winner.
    - `batched_and_single_completion_record_extracted_source_alike`: single and
      batch completions record the pull request source alike.
    - `group_snapshots_are_idempotent_and_react_in_settlement_order`: a replay
@@ -141,9 +145,41 @@ and nonblocking audit. Never send while settling the job.
    `a_dispatch_outlives_its_removed_execution` checks that the old function
    signature is gone and its replacement has the same grants.
 
-   Limit: on the installed schema, a repeat racing the first completion before
-   it commits can answer `Applied`. The dispatch key still prevents a second
-   dispatch. The prospective function has no such gap.
+   Before the repair, the installed schema answered `Applied` for all three
+   positions of the contested batch. With the repair but without its row lock,
+   the concurrent repeat still answered `Applied`. The prospective function
+   passed unchanged.
+
+   **Cost** (REQ-012), same run, both schemas:
+   `a_completion_batch_costs_the_same_statements_at_any_size` completes 1 and
+   50 executions in a tenant seeded with 20,000 more and 5,000 bindings. Every
+   completion answers `Applied`, so each measurement has a known hit.
+
+   | Batch | Statements at 1 | Statements at 50 |
+   |---|---:|---:|
+   | Individual executions | 2 | 2 |
+   | The same plus one group execution | 6 | 6 |
+
+   PostgreSQL counts no sequential scan of the queue or bindings during the
+   batch, including inside the completion function, and counts index scans.
+   `EXPLAIN (ANALYZE)` of the context read, batch lock and completion shows no
+   sequential scan. No table read or sort handles more rows than the batch.
+   The sorts are intended: they fix lock order and pick the winner.
+
+   Waits, from source against the base revision:
+   - Statements run in sequence. The context read adds one round trip per
+     batch. A batch of two or more that includes a group adds one more for the
+     lock.
+   - The context read waits only for a group's binding row, which the base
+     also locked. The batch lock and the installed completion's row locks wait
+     on the same queue rows the completion updates, in the renewal order.
+   - The only callers are the runner's group commit and its single-settlement
+     fallback, both background settlement of queued executions. Direct verify
+     never reaches them.
+
+   Limit: each group execution still costs three statements of its own, as on
+   the base, because verdicts compare in settlement order. Failed verdicts also
+   insert one row per reaction. Neither write cost is constant per batch.
 2. **REQ-002, REQ-008, REQ-009.** **Same SQL fixture.** Extend
    [dispatch uniqueness](../../../../crates/wyrd/wyrd-sql/tests/integration/pg_verifier_executions.rs#L2095).
    Roll back a failed verdict, then commit and replay. Expect zero then
@@ -177,7 +213,9 @@ and nonblocking audit. Never send while settling the job.
    This proves independence, not production cleanup.
 
    **Evidence** at `0fa00c5ad1a14689ab1e44e50cf2f73a6b9a6f21`: 4 selected,
-   4 passed.
+   4 passed. The two installed-schema cases passed again at
+   `8688d69dade73ffb90769808c88a433b2c2ebd18`, which changes only the installed
+   completion statement. The removed-job cases never run that statement.
 
    ```bash
    mise run dev:journey -- server_verification 'test(=pg_operator_delivery::removed_job::a_scheduled_failure_is_delivered_after_its_job_is_removed) or test(=pg_operator_delivery::removed_job::a_removed_job_still_bounds_its_dispatch_authority) or test(=pg_operator_delivery::revoked_owner_stops_the_retry_before_the_provider) or test(=pg_operator_delivery::retry_delivers_the_frozen_destination_after_an_edit)'
@@ -199,25 +237,34 @@ and nonblocking audit. Never send while settling the job.
    prospective completion function. Transient retry was not repeated with the
    job removed.
 
-   **Other checks** at the same revision, all passing:
+   **Other checks** at `8688d69dade73ffb90769808c88a433b2c2ebd18`, all passing:
+
+   ```bash
+   mise run check:tenant-isolation
+   mise run check:deps
+   mise exec -- cargo clippy --locked -p wyrd-sql --lib --test integration -- -D warnings
+   mise run fmt:check
+   mise exec -- git diff --check 67e17bdf2..HEAD
+   ```
+
+   At `0fa00c5ad`, for crates unchanged since:
 
    ```bash
    mise exec -- cargo nextest run --locked -p wyrd-testing --lib --no-tests=fail -E 'test(/cell_tests::/)'  # 1 passed
    mise exec -- cargo clippy --locked -p wyrd-sql --lib --test integration -p wyrd-dev-fixtures -p wyrd-server-verification -p wyrd-testing --test server_verification -- -D warnings
-   mise run fmt:check
-   mise exec -- git diff --check 67e17bdf2..HEAD
    ```
 
    `cell_tests.rs` is an unchanged test moved out of `server.rs`, which is over
    the line ceiling and cannot grow to hold the fixture option.
 
    **Changed completion journeys** at
-   `2afafd0e2158c251d286e54a781b91936f59e051`, whose code is identical to
-   `0fa00c5ad`: 3 selected, 3 passed. Their assertions changed because replays
-   no longer write and both paths call one function.
+   `8688d69dade73ffb90769808c88a433b2c2ebd18`, in one run with the two
+   installed-schema delivery cases above: 5 selected, 5 passed. Their
+   assertions changed because replays no longer write and both paths call one
+   function.
 
    ```bash
-   mise run dev:journey -- server_verification 'test(/::a_completion_whose_reply_is_lost_settles_once$/) or test(/(^|::)failed_group_commits_retry_as_groups$/) or test(/(^|::)a_completion_without_its_flush_task_settles_alone_and_records_completed$/)'
+   mise run dev:journey -- server_verification 'test(/::a_completion_whose_reply_is_lost_settles_once$/) or test(=pg_verification_runtime::failed_group_commits_retry_as_groups) or test(=pg_verification_runtime::a_completion_without_its_flush_task_settles_alone_and_records_completed) or test(=pg_operator_delivery::revoked_owner_stops_the_retry_before_the_provider) or test(=pg_operator_delivery::retry_delivers_the_frozen_destination_after_an_edit)'
    ```
 
    - `pg_durable_verifier_work::selected_progress::settlement::a_completion_whose_reply_is_lost_settles_once`:
@@ -228,7 +275,7 @@ and nonblocking audit. Never send while settling the job.
    - `pg_verification_runtime::a_completion_without_its_flush_task_settles_alone_and_records_completed`:
      the claim settles its run alone, once, on the same attempt.
 
-   Limit: all three run on the installed schema.
+   Limit: these three run on the installed schema.
 
    **Left out of scope:** unrelated timing fixes were reverted. In
    `pg_verification_runtime.rs`, `published()` still panics if polled before

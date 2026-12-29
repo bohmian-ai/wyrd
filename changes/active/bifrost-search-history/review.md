@@ -112,3 +112,6 @@ tests, Clippy, format, dependency, tenant-isolation, file-lines and diff
 hygiene checks; 16-row fixture retains 51,278 bytes flat shared vs 295,756
 bytes for the 64 KiB ordinary control). Ready for PR publication and
 maintainer merge.
+
+Landed on `main` via PR #335 (`47e4696b6`, verified byte-identical to reviewed
+`0c35520aa`). TASK-001 is `complete`; TASK-002 is `ready`.

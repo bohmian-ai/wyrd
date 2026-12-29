@@ -176,21 +176,85 @@ bounded buffering and existing SDK retry policy.
    unkeyed IDs and the exact conflict code and `details.execution_id` over HTTP
    and MCP. Entry 2 checks the 503 on both.
 
-   Contract text for 007 is in the HTTP `Idempotency-Key`, 409 and 503
-   descriptions and in the MCP `idempotency_key` and `verification.enqueue`
-   descriptions. They describe the prospective schema: until 007 registers it,
-   an installed server keeps a key for as long as its job row exists. The served
-   OpenAPI and MCP suites passed on `server_transport`: 30 of 30.
+   The served HTTP and MCP text describes the installed schema: the same key and
+   request return the original ID, a different request is a 409, and no expiry is
+   promised. When 007 registers the schema it replaces the `Idempotency-Key` and
+   MCP `idempotency_key` descriptions with: "Optional opaque retry key, scoped to
+   the caller. Until five minutes after the execution ends, the same key and body
+   return its execution_id, and a different body is refused with 409. After that
+   the key starts a new execution. Without a key every request starts one."
 
    **Checks.** Clippy with `-D warnings` on the five changed crates, `fmt:check`,
    `check:deps`, `check:tenant-isolation` and `codegen:check` passed.
 
-   **Wait accounting.** The writer adds one PostgreSQL read to a batch only when
-   it holds a grouped keyed submission or an unresolved one. A grouped keyed
-   request reserves one more Scribe slot before it stages, and is refused as
-   before when none is free. Direct verification is unchanged.
+   **Wait accounting.** PostgreSQL statements per writer batch, whatever its
+   size, all in the background writer:
+   - Any keyed submission: one lock and one holder lookup.
+   - Any newly admitted keyed submission: one key assignment after the insert.
+     It replaces the key columns the insert used to carry, so a fresh keyed
+     batch costs one statement more than before.
+   - Any grouped keyed submission, or one with a lost commit reply: one lifecycle
+     read.
+   - Any refused target: one read of which of its Cards the tenant holds.
+
+   A caller waits for these through its admission reply. An unkeyed, ungrouped
+   submission with a valid target adds none. A grouped keyed request also
+   reserves one more Scribe slot before it stages, and is refused as before when
+   none is free. Direct verification is unchanged.
 
    **Limit.** If the server stops after a keyed grouped submission commits and
    before Scribe acknowledges its confirmation, that input schedules no activity
    itself. It still counts once published, when other activity makes the group
    due.
+
+## Round 1 repair
+
+Evidence at `4ea0ff84b`, which holds the repair.
+
+1. **Missing Cards.** A submission whose Verifier or subject Card the tenant does
+   not hold is refused with 404 `WYRD_VERIFICATION_404_TARGET_NOT_FOUND`. It
+   queues nothing and takes no key. A key that is already held still replays or
+   conflicts. An inactive Card still gets a recorded refusal and a 202.
+   - `enqueue_refusals_fail_before_staging`: a missing Verifier and a missing
+     subject, each repeated under one key over HTTP and then MCP. Nothing is
+     queued, and a valid request can then use that key.
+   - `keys_replay_conflict_and_scope`, on both schemas: the same decisions in one
+     batch.
+2. **Lost reply.** The writer keeps the lifecycle version it admitted until the
+   commit is known, and confirms with that version, not the current one. A
+   repeat has the same batch identity, so Scribe keeps one.
+   `a_lost_reply_schedules_an_input_whose_execution_moved_on` holds the lost
+   reply while a real worker runs the execution to an approval and publishes it.
+   Nothing is scheduled until the writer looks again, then the group is scheduled
+   once. With the old confirmation put back, the test fails.
+3. **Served text.** See entry 5.
+4. **Read costs.**
+   - `current_lifecycles_cost_one_statement_at_any_size`: one statement for 1 and
+     50 executions, which returns exactly those the queue holds.
+   - `keyed_batches_cost_the_same_statements_at_any_size` compares the exact
+     execution each key answers with, and adds batches of 1 and 50 missing Cards.
+   - `writer_lookups_probe_by_identity_however_large_the_tenant`: over 100,000
+     seeded rows with stale statistics, the lifecycle and Card reads probe by
+     identity, without a scan or sort.
+   - Wait accounting is under entry 5.
+
+The MCP conflict's exact code is asserted, and lifecycle rows are indexed once per
+batch.
+
+`a_keyed_input_schedules_its_group_once_its_execution_is_published` could hang when
+its group execution hashed to the Scribe lane its held write blocks, one chance in
+four per round. It failed once here. It now checks what that group read selected
+after the held write is released, so the lanes no longer matter, and passed 12
+runs in a row in that form. While the write is held, it still asserts that the
+unacknowledged input schedules nothing.
+
+```bash
+scripts/postgres/with-test-postgres.sh -- mise exec -- \
+  cargo nextest run --locked --no-fail-fast -p wyrd-sql --lib --test integration --no-tests=fail \
+  -E 'test(verifier_executions) and test(/key|submission|submitted|lifecycles|writer_lookups|refus|publication/)'
+mise run dev:journey -- server_verification 'test(a_lost_reply_schedules) or test(a_keyed_input_schedules) or test(enqueue_refusals_fail) or test(enqueued_executions_replay) or test(pg_queued_admission) or test(selected_progress::admission)'
+mise run dev:journey -- server_transport 'test(/openapi/) or test(/mcp/)'
+```
+
+Results: 20 of 20, 13 of 13 and 30 of 30. Clippy with `-D warnings` on the four changed
+crates, `fmt:check`, `check:tenant-isolation` and `codegen:check` passed.

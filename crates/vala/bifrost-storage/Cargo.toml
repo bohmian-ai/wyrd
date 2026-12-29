@@ -70,6 +70,7 @@ uuid = { workspace = true, features = ["v4"] }
 vortex = { workspace = true }
 vortex-datafusion = { workspace = true }
 vortex-onpair = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 workspace-hack.workspace = true

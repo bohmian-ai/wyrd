@@ -35,3 +35,8 @@ pub mod stream_identity;
 pub mod tables;
 pub mod usage;
 pub mod vortex;
+
+pub use vortex::variant::history::{
+    HistoryBinding, HistoryBuilder, HistoryClass, HistoryColumn, HistoryEncoding, HistoryError,
+    HistoryPart, HistoryRows, HistoryScope, HistorySegment,
+};

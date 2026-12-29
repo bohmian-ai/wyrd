@@ -41,3 +41,11 @@ findings. The rebase preserved the approved patch. The design, specification,
 eight tasks, roadmap and architecture agree on retry expiry and deletion
 safeguards. Relative links and `git diff --check` passed. This verdict
 covers publication only.
+
+## TASK-001 — Deliver a scheduled failure after removing its job
+
+- **Round 1 (`67e17bdf2..2750d66ae`):** `FIX_REQUIRED` (Astra 6.3 medium, read-only).
+  1. **Installed-schema completion can report multiple winners** (REQ-002, Acceptance 1): submitting two completions for the same running execution and lease in one batch with different result IDs can classify both as `Applied` (`completion.rs:110–143`, `completion.rs:313–343`), and concurrent identical replay during commit can also classify as `Applied`. Preserve winner identity through installed-schema settlement and extend the parity test for competing results on one live lease and concurrent identical replay.
+  2. **Changed completion reads lack required cost evidence** (REQ-012, Acceptance 1, `AGENTS.md`): add focused `StatementCapture` measurements at 1 and 50 items with positive controls, large seeded `EXPLAIN` plans, and wait accounting for the added completion context reads / group locking query (`completion.rs:37–60`, `completion.rs:290–309`).
+  3. **Applicable isolation and dependency gates missing from record** (TASK-001 shared proof, `TESTING.md`): run and record `mise run check:tenant-isolation` and `mise run check:deps`.
+  - Advisory (non-blocking): track removal of producer-specific orchestration inside `VerifierExecutionQueue::complete_many` and fixture-selected statement sets in TASK-002..TASK-007.

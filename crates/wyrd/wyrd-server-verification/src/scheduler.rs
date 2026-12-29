@@ -111,13 +111,21 @@ enum Source {
 /// The sources this process has staged candidates for that are not yet
 /// admitted or lost. Each entry is held by a candidate holding a reserved
 /// queue slot, so the set is bounded by the queue outbox's capacity.
+///
+/// The queue writer answers a replayed candidate through the claim it holds;
+/// the next pass takes and reports those answers, so nobody waits for them.
 #[derive(Debug, Default)]
-struct InFlightSet(Mutex<HashSet<Source>>);
+struct InFlightSet {
+    /// The claimed sources.
+    sources: Mutex<HashSet<Source>>,
+    /// Replay outcomes no pass has reported yet, at most one per candidate.
+    replayed: Mutex<Vec<ScheduleTick>>,
+}
 
 impl InFlightSet {
     /// Claim `source`, or `None` when a candidate of it is outstanding.
     fn claim(self: &Arc<Self>, source: Source) -> Option<Arc<InFlight>> {
-        self.0
+        self.sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(source.clone())
@@ -132,12 +140,17 @@ impl InFlightSet {
     /// The claimed sources of `tenant` matching `pick`, which the next claim
     /// passes over.
     fn claimed<T>(&self, pick: impl Fn(&Source) -> Option<T>) -> Vec<T> {
-        self.0
+        self.sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(pick)
             .collect()
+    }
+
+    /// Take the replay outcomes answered since the last call.
+    fn take_replayed(&self) -> Vec<ScheduleTick> {
+        std::mem::take(&mut *self.replayed.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -153,13 +166,25 @@ pub struct InFlight {
     set: Arc<InFlightSet>,
 }
 
+impl InFlight {
+    /// Tell the producer its candidate replayed an occurrence decided
+    /// earlier, for its next pass to report; never waits.
+    pub(crate) fn replayed(&self, tick: ScheduleTick) {
+        self.set
+            .replayed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(tick);
+    }
+}
+
 impl Drop for InFlight {
     /// Releases the claim when its last holder drops: removes the source from
     /// the shared in-flight set so a later poll may claim it again. A poisoned
     /// set is recovered, since removing one entry cannot leave it torn.
     fn drop(&mut self) {
         self.set
-            .0
+            .sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.source);
@@ -459,7 +484,9 @@ impl VerificationScheduler {
     /// Schedule every due occurrence PostgreSQL considers due until `stop` is
     /// cancelled.
     ///
-    /// Returns the ticks committed. Each tenant gets at most
+    /// Returns the ticks committed, then the outcome of every candidate of
+    /// this scheduler the queue writer found to replay an occurrence since
+    /// the last pass. Each tenant gets at most
     /// [`TICKS_PER_TENANT`] occurrences per pass, so one tenant's backlog
     /// cannot starve another's schedule; a tenant whose transaction fails is
     /// logged and skipped without stopping the pass. No tenant or occurrence
@@ -491,6 +518,10 @@ impl VerificationScheduler {
             if let Err(error) = self.schedule_tenant(tenant, stop, &mut ticks).await {
                 tracing::warn!(%tenant, %error, "tenant verification schedule failed");
             }
+        }
+        for tick in self.in_flight.take_replayed() {
+            count_tick(&tick);
+            ticks.push(tick);
         }
         record_pass("cron", started, Ok(ticks))
     }
@@ -670,11 +701,7 @@ impl VerificationScheduler {
                     }
                 }
             };
-            metrics::counter!(
-                wyrd_server_foundation::metrics::VERIFICATION_SCHEDULE_TICKS_TOTAL,
-                "outcome" => tick_label(tick.outcome)
-            )
-            .increment(1);
+            count_tick(&tick);
             ticks.push(tick);
             if stop.is_cancelled() {
                 return Ok(());
@@ -1109,10 +1136,23 @@ const fn group_label(handoff: GroupHandoff) -> &'static str {
     }
 }
 
+/// Count one reported tick by its outcome.
+fn count_tick(tick: &ScheduleTick) {
+    metrics::counter!(
+        wyrd_server_foundation::metrics::VERIFICATION_SCHEDULE_TICKS_TOTAL,
+        "outcome" => tick_label(tick.outcome)
+    )
+    .increment(1);
+}
+
 /// Stable telemetry label of one schedule outcome.
 const fn tick_label(outcome: ScheduleOutcome) -> &'static str {
     match outcome {
         ScheduleOutcome::Enqueued(_) => "enqueued",
+        ScheduleOutcome::Replayed {
+            original: Some(_), ..
+        } => "replayed",
+        ScheduleOutcome::Replayed { original: None, .. } => "unresolved",
         ScheduleOutcome::Skipped(ScheduleSkip::Missed) => "missed",
         ScheduleOutcome::Skipped(ScheduleSkip::Inactive) => "inactive",
         ScheduleOutcome::Skipped(ScheduleSkip::AuthorityUnavailable) => "authority_unavailable",

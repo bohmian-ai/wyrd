@@ -26,14 +26,14 @@ use wyrd_server_verification::fault::PublicationFault;
 use wyrd_server_verification::scheduler::VerificationScheduler;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId};
 use wyrd_spec::vala::managed_columns::SUBJECT_CARD_UID;
-use wyrd_spec::verification::VerificationVerdict;
+use wyrd_spec::verification::{DriftWindow, VerificationVerdict};
 use wyrd_sql::queries::verifier_executions::{
-    ScheduleOutcome, ScheduleSkip, ScheduleTick, VerifierExecutionQueue,
+    ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission, VerifierExecutionQueue,
 };
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
 use super::publication::EXECUTIONS;
-use super::{HISTORY, PrincipalId, Site, WAIT, agent_turn, system_principal_id};
+use super::{HISTORY, PrincipalId, Site, WAIT, agent_turn};
 use crate::pg_verification_groups::{block_admission, blocked_writer};
 use crate::pg_verification_routes::{enqueue, execution_id};
 use crate::pg_verification_runtime::Harness;
@@ -156,31 +156,57 @@ impl Site {
     /// # Panics
     /// Panics when the pass fails.
     pub(super) async fn pass(&self) -> Vec<ScheduleTick> {
-        Self::pass_on(&self.server).await
-    }
-
-    /// As [`Self::pass`], on `server`, which may be another replica.
-    ///
-    /// # Panics
-    /// Panics when the pass fails.
-    async fn pass_on(server: &WyrdTestServer) -> Vec<ScheduleTick> {
-        let state = server.state();
-        VerificationScheduler::new(
-            state.postgres.wyrd().clone(),
-            server.operator_pool(),
-            VerifierExecutionQueue::default(),
-            BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
-            DriftEngine::new(state.verification_state().clone(), Duration::from_secs(30)),
-            Arc::clone(&state.tenant_policies),
-            Duration::from_secs(1),
-        )
-        .pass(&CancellationToken::new())
-        .await
-        .expect("the pass runs")
+        let scheduler = scheduler(&self.server);
+        let ticks = scheduler.pass(&CancellationToken::new()).await;
+        ticks.expect("the pass runs")
     }
 }
 
+/// The scheduler of `server`, which may be a replica, run one pass at a time.
+fn scheduler(server: &WyrdTestServer) -> VerificationScheduler {
+    let state = server.state();
+    VerificationScheduler::new(
+        state.postgres.wyrd().clone(),
+        server.operator_pool(),
+        VerifierExecutionQueue::default(),
+        BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
+        DriftEngine::new(state.verification_state().clone(), Duration::from_secs(30)),
+        Arc::clone(&state.tenant_policies),
+        Duration::from_secs(1),
+    )
+}
+
 impl Scheduled {
+    /// Its occurrence over `window`, prepared under its owner's authority as a
+    /// scheduler prepares one, without being queued.
+    ///
+    /// # Panics
+    /// Panics when the authority or the occurrence is refused.
+    async fn occurrence(&self, site: &Site, window: DriftWindow) -> ScheduledAdmission {
+        let state = site.server.state();
+        let conn = site.server.tenant_conn_for(site.server.data_tenant_id());
+        let mut conn = conn.await.expect("a tenant");
+        let authority =
+            BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox()))
+                .resolve(&mut conn, self.principal, &self.service)
+                .await
+                .expect("the authority reads")
+                .expect("the owner is active");
+        let next = window.end + chrono::Duration::days(1);
+        VerifierExecutionQueue::default()
+            .prepare_scheduled(
+                &mut conn,
+                self.binding,
+                window,
+                &authority,
+                window.end,
+                next,
+            )
+            .await
+            .expect("the occurrence prepares")
+            .expect("the binding is ready")
+    }
+
     /// Record one observation `record` of the Service, a minute old, whose
     /// `score` is `score`, and make it readable.
     ///
@@ -418,25 +444,53 @@ fn prepared(ticks: &[ScheduleTick]) -> ExecutionId {
     *execution
 }
 
-/// The one occurrence `replica` replayed without a live job: its candidate
-/// and the published original it found.
+/// The one occurrence later passes of `scheduler` report as replayed: its
+/// candidate and the original execution it was answered with.
 ///
 /// # Panics
-/// Panics when it does not replay one within [`WAIT`].
-async fn replayed(replica: &WyrdTestServer) -> (ExecutionId, Option<ExecutionId>) {
+/// Panics when a pass fails or reports anything else, or none reports one
+/// within [`WAIT`].
+async fn replayed(scheduler: &VerificationScheduler) -> (ExecutionId, Option<ExecutionId>) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        let submissions = replica.state().verification.submissions();
-        let replayed = submissions.sink().replayed_occurrences();
-        if let [one] = replayed[..] {
-            return one;
+        let ticks = scheduler.pass(&CancellationToken::new()).await;
+        match ticks.expect("the pass runs")[..] {
+            [] => {}
+            [
+                ScheduleTick {
+                    outcome:
+                        ScheduleOutcome::Replayed {
+                            candidate,
+                            original,
+                        },
+                    ..
+                },
+            ] => return (candidate, original),
+            ref other => panic!("one occurrence is replayed: {other:?}"),
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "one occurrence is replayed: {replayed:?}"
+            "no occurrence is reported replayed"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The actor of every Bifrost read decision recorded for `subject`.
+///
+/// # Panics
+/// Panics when the audit is not retained or cannot be read.
+async fn read_actors(server: &WyrdTestServer, subject: PrincipalId) -> Vec<Option<String>> {
+    server
+        .await_audit_retained()
+        .await
+        .expect("audit is retained");
+    let theirs =
+        format!("operation = 'bifrost.query.read_decision' AND sub_principal_id = '{subject}'");
+    let decisions =
+        server.retained_audit_records(server.data_tenant_id(), "act_principal_id", &theirs);
+    let decisions = decisions.await.expect("retained audit reads");
+    decisions.into_iter().flatten().collect()
 }
 
 /// Two replicas prepare the same due window under different identities, and
@@ -446,15 +500,20 @@ async fn replayed(replica: &WyrdTestServer) -> (ExecutionId, Option<ExecutionId>
 /// window and the first job has ended and been removed. While what was
 /// published is delayed, the retry learns nothing and changes nothing; once
 /// it is readable, the other replica's candidate recovers the first
-/// execution's identity and still changes nothing. Each replay costs one
-/// queue read and one Bifrost read, which fifty occurrences share.
+/// execution's identity and still changes nothing. Each scheduler learns its
+/// candidate's outcome from a later pass. Admission reads nothing from
+/// Bifrost, whereas each replay costs one queue read and one Bifrost read,
+/// which fifty occurrences of one owner share. Occurrences of two owners are
+/// read at once, each for the owner accountable for it with SYSTEM as actor.
 ///
 /// # Panics
 /// Panics when a window is admitted twice, a replay queues work, moves the
-/// schedule or replaces the later execution, or a wrong identity is found.
+/// schedule or replaces the later execution, a wrong identity is found or
+/// reported, or a read costs more or names another subject or actor.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution() {
-    let capture = StatementCapture::installed(&["verification.schedule.prior"]);
+    let capture =
+        StatementCapture::installed(&["verification.submissions", "verification.schedule"]);
     let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
     let site = Box::pin(Site::start_from(builder, agent_turn)).await;
     let tenant = site.server.data_tenant_id();
@@ -483,12 +542,19 @@ async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution
         let unacknowledged = replica
             .stall_bifrost_writes_into(HISTORY)
             .expect("the replica has a Scribe");
-        let candidate = prepared(&Site::pass_on(&replica).await);
+        let scheduler = scheduler(&replica);
+        let ticks = scheduler.pass(&CancellationToken::new()).await;
+        let candidate = prepared(&ticks.expect("the pass runs"));
         unacknowledged.wait_entered().await;
-        replicas.push((replica, unacknowledged, candidate));
+        replicas.push((replica, scheduler, unacknowledged, candidate));
     }
-    let (late, late_ack, late_candidate) = replicas.pop().expect("two replicas");
-    let (first, first_ack, execution) = replicas.pop().expect("two replicas");
+    assert_eq!(
+        capture.take_submissions(),
+        2,
+        "the capture sees each pass select its population"
+    );
+    let (late, late_scheduler, late_ack, late_candidate) = replicas.pop().expect("two replicas");
+    let (first, first_scheduler, first_ack, execution) = replicas.pop().expect("two replicas");
     assert_ne!(execution, late_candidate);
     assert_eq!(
         site.holds(binding).await,
@@ -533,56 +599,79 @@ async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution
     assert_eq!(removed.rows_affected(), 1);
     let held = site.holds(binding).await;
     assert_eq!((&held.0, held.2), (&vec![later], Some(later)));
-    assert_eq!(capture.take_submissions(), 0, "admission needs no Bifrost");
-    assert_eq!(capture.take(), [], "admission replays nothing");
+    assert_eq!(
+        capture.take_submissions(),
+        1,
+        "the later pass selects its population; neither admission reads Bifrost"
+    );
+    let admitting = capture.take_touching(&["verification_queue"]);
+    assert!(!admitting.is_empty(), "the capture sees admission");
+    let lookups = admitting
+        .iter()
+        .filter(|(span, _)| span == "verification.schedule.prior.live");
+    assert_eq!(lookups.count(), 0, "admission replays nothing");
 
     committed.release();
     assert_eq!(
-        replayed(&first).await,
+        replayed(&first_scheduler).await,
         (execution, None),
         "a delayed proof leaves the occurrence unresolved"
     );
+    // Every queue statement the writer and the reporting passes issue: one
+    // lookup, and the candidate check and reservation fence of any write.
     let cost = || {
-        let queue = capture.take_touching(&["verification_queue"]).len();
-        (queue, capture.take_submissions())
+        let queue = capture.take_touching(&["verification_queue"]);
+        (queue.len(), capture.take_submissions())
     };
-    assert_eq!(cost(), (1, 1));
+    assert_eq!(cost(), (3, 1));
     assert_eq!(site.holds(binding).await, held);
 
     assert!(site.restore(&unpublished, 0).await > 0);
     site.server.flush_bifrost().await.expect("it publishes");
     late_ack.release();
     assert_eq!(
-        replayed(&late).await,
+        replayed(&late_scheduler).await,
         (late_candidate, Some(execution)),
         "the published occurrence names its first execution"
     );
-    assert_eq!(cost(), (1, 1));
+    assert_eq!(cost(), (3, 1));
     assert_eq!(site.holds(binding).await, held);
 
     // Fifty occurrences cost what one does: 49 windows nothing was published
     // for, then the one that was.
+    let mine = scheduled.occurrence(&site, selected.window).await;
     let mut asked: Vec<_> = (1..50)
         .map(|day| {
-            let mut absent = selected.window;
-            absent.end += chrono::Duration::days(day);
-            (binding, absent)
+            let mut absent = mine.clone();
+            absent.window.end += chrono::Duration::days(day);
+            absent
         })
         .collect();
-    asked.push((binding, selected.window));
-    let submissions = late.state().verification.submissions();
-    let mut conn = site.server.tenant_conn_for(tenant).await.expect("a tenant");
-    let system = system_principal_id(&mut conn).await;
-    let system = PrincipalId::new(system.expect("SYSTEM reads").expect("SYSTEM exists"));
-    drop(conn);
+    asked.push(mine.clone());
+    let asked: Vec<_> = asked.iter().collect();
+    let tenant_submissions = site.server.state().verification.submissions();
+    let sink = tenant_submissions.sink();
     for (asked, position) in [(&asked[49..], 0), (&asked[..], 49)] {
-        let named = submissions
-            .sink()
-            .published_occurrences(tenant, system, asked)
-            .await
-            .expect("the published occurrences read");
+        let named = sink.published_occurrences(tenant, asked).await;
         assert_eq!(named, BTreeMap::from([(position, execution)]));
         assert_eq!(capture.take_submissions(), 1);
+    }
+
+    // Another owner's occurrence in the same batch is read for that owner.
+    let other = site.schedule("replayed-other", &verifier, Vec::new()).await;
+    let theirs = other.occurrence(&site, selected.window).await;
+    let system = mine.job.authority().attribution().act_principal_id;
+    let owners = [scheduled.principal, other.principal];
+    let mut before = Vec::new();
+    for owner in owners {
+        before.push(read_actors(&site.server, owner).await.len());
+    }
+    let named = sink.published_occurrences(tenant, &[&theirs, &mine]).await;
+    assert_eq!(named, BTreeMap::from([(1, execution)]));
+    assert_eq!(capture.take_submissions(), 2, "one read for each owner");
+    for (owner, before) in owners.into_iter().zip(before) {
+        let actors = read_actors(&site.server, owner).await;
+        assert_eq!(actors[before..], [Some(system.to_string())], "{owner}");
     }
     for server in [first, late, site.server] {
         server.shutdown().await.expect("the server stops");

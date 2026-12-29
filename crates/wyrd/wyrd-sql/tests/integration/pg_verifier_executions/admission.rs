@@ -360,15 +360,25 @@ async fn decided_occurrences_are_answered_in_one_read_after_retirement() {
     }
     assert_eq!(execution_count(&mut conn).await, 25);
 
-    let named = latest(&queue, &mut conn, binding)
-        .instrument(tracing::info_span!("measured"))
-        .await;
-    assert_eq!(named, live.last().copied());
-    let statements = capture.take();
-    let naming = |name: &str| {
-        let named = statements.iter().filter(|(_, sql)| sql.contains(name));
-        named.count()
-    };
-    assert_eq!(naming("last_execution_id"), 1, "{statements:?}");
-    assert_eq!(naming("verification_queue"), 0, "{statements:?}");
+    // Naming the latest is one read of the binding after one execution or 50.
+    let other = register_verifier(&mut conn, &actor, "other", custom_drift()).await;
+    let single = bind(&mut conn, &owner, &other, Vec::new()).await;
+    let one = scheduled(&queue, &mut conn, single).await;
+    while live.len() < 50 {
+        live.push(scheduled(&queue, &mut conn, binding).await);
+    }
+    for (binding, last) in [(single, one), (binding, live[49])] {
+        let _ = capture.take();
+        let named = latest(&queue, &mut conn, binding)
+            .instrument(tracing::info_span!("measured"))
+            .await;
+        assert_eq!(named, Some(last));
+        let statements = capture.take();
+        let naming = |name: &str| {
+            let named = statements.iter().filter(|(_, sql)| sql.contains(name));
+            named.count()
+        };
+        assert_eq!(naming("last_execution_id"), 1, "{statements:?}");
+        assert_eq!(naming("verification_queue"), 0, "{statements:?}");
+    }
 }

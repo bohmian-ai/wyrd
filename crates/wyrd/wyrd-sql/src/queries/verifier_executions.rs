@@ -22,8 +22,8 @@ use std::error::Error as StdError;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::types::{Json, Uuid};
 use sqlx::Error as SqlxError;
+use sqlx::types::{Json, Uuid};
 use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
@@ -1379,6 +1379,15 @@ impl DueBinding {
 pub enum ScheduleOutcome {
     /// An execution was created for the occurrence's window.
     Enqueued(ExecutionId),
+    /// The occurrence was already decided, so a candidate reported
+    /// [`Self::Enqueued`] earlier was not admitted by this attempt.
+    Replayed {
+        /// The candidate offered again.
+        candidate: ExecutionId,
+        /// The occurrence's original execution, or `None` while neither the
+        /// queue nor what was published names it.
+        original: Option<ExecutionId>,
+    },
     /// No execution was created.
     Skipped(ScheduleSkip),
 }
@@ -1392,7 +1401,8 @@ pub struct ScheduleTick {
     pub due_at: DateTime<Utc>,
     /// What the claim did.
     pub outcome: ScheduleOutcome,
-    /// The cursor after this tick; `None` only for a disarmed invalid schedule.
+    /// The due time after this occurrence, which a replay leaves unmoved;
+    /// `None` only for a disarmed invalid schedule.
     pub next_run_at: Option<DateTime<Utc>>,
 }
 

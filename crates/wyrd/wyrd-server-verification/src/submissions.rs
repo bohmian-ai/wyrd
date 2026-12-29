@@ -56,14 +56,10 @@ use wyrd_server_foundation::postgres::ServerPostgres;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 #[cfg(any(test, feature = "test-support"))]
-use wyrd_spec::{
-    auth::PrincipalId,
-    ids::{BindingId, ExecutionId},
-    verification::DriftWindow,
-};
+use wyrd_spec::ids::ExecutionId;
 use wyrd_sql::SqlError;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Completion, EnqueueOutcome, ScheduledAdmission, SubmissionOutcome,
+    Admission, Completion, EnqueueOutcome, ScheduleOutcome, ScheduledAdmission, SubmissionOutcome,
     VerifierExecutionQueue,
 };
 
@@ -198,7 +194,8 @@ pub type SubmissionOutbox = Outbox<SubmissionSink>;
 pub struct Queued {
     /// The execution to admit.
     pub admission: Admission,
-    /// The producer's claim on the candidate's due occurrence or group;
+    /// The producer's claim on the candidate's due occurrence or group, which
+    /// also carries a replayed occurrence's original execution back to it;
     /// `None` for a submission.
     pub claim: Option<Arc<InFlight>>,
     /// Where a caller's submission, or the pull-request delivery awaiting
@@ -260,10 +257,6 @@ pub struct SubmissionSink {
     /// Test-only loss of the reply of the next committed candidate batch.
     #[cfg(any(test, feature = "test-support"))]
     lose_reply: AtomicBool,
-    /// Test-only record of each replayed occurrence without a live execution:
-    /// the candidate and the published original it was resolved to.
-    #[cfg(any(test, feature = "test-support"))]
-    replayed: Mutex<Vec<(ExecutionId, Option<ExecutionId>)>>,
 }
 
 impl SubmissionSink {
@@ -286,8 +279,6 @@ impl SubmissionSink {
                 answers: Mutex::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 lose_reply: AtomicBool::default(),
-                #[cfg(any(test, feature = "test-support"))]
-                replayed: Mutex::default(),
             },
             SUBMISSION_WRITER_CONNECTIONS,
             OutboxLimits {
@@ -326,79 +317,78 @@ impl SubmissionSink {
         self.lose_reply.load(Ordering::SeqCst)
     }
 
-    /// Every replayed occurrence without a live execution so far, in order:
-    /// the candidate, and the published original it was resolved to, if any.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn replayed_occurrences(&self) -> Vec<(ExecutionId, Option<ExecutionId>)> {
-        self.replayed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// The published execution of each of `occurrences`, a binding and its
-    /// exact window, by position, read as `tenant`'s SYSTEM principal
-    /// `system` exactly as a replayed batch reads them.
-    ///
-    /// # Errors
-    /// Returns why the read failed.
+    /// The published execution of each of `replayed`, by position, read
+    /// exactly as a replayed batch reads them.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn published_occurrences(
         &self,
         tenant: DataTenantId,
-        system: PrincipalId,
-        occurrences: &[(BindingId, DriftWindow)],
-    ) -> Result<BTreeMap<usize, ExecutionId>, String> {
-        self.prior.published(tenant, system, occurrences).await
+        replayed: &[&ScheduledAdmission],
+    ) -> BTreeMap<usize, ExecutionId> {
+        self.prior.published(tenant, replayed).await
     }
 
-    /// Name the original execution of each of `replayed`, occurrences of
-    /// `tenant` decided earlier whose execution is no longer queued, from
-    /// what was published.
+    /// The plan of the statement [`Self::published_occurrences`] reads
+    /// `replayed` with, all of one owner, run to its end.
     ///
-    /// Reads once for all of them and changes nothing. One that nothing
-    /// published names, because it lags, failed to read, or disagrees, stays
-    /// unresolved: absence never proves the occurrence was not admitted.
-    async fn resolve_replayed(&self, tenant: DataTenantId, replayed: &[&ScheduledAdmission]) {
-        let Some(first) = replayed.first() else {
-            return;
-        };
-        let system = first.job.authority().attribution().act_principal_id;
-        let occurrences: Vec<_> = replayed
+    /// # Errors
+    /// Returns why the read failed.
+    ///
+    /// # Panics
+    /// Panics when `replayed` is empty or the tenant has no lifecycle table.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn plan_occurrences(
+        &self,
+        tenant: DataTenantId,
+        replayed: &[&ScheduledAdmission],
+    ) -> Result<String, String> {
+        self.prior.plan(tenant, replayed).await
+    }
+
+    /// Tell each producer whose scheduled candidate in `scheduled` replayed an
+    /// occurrence of `tenant` decided earlier, as its `outcomes` entry says,
+    /// which execution that occurrence first had.
+    ///
+    /// The queue already named the live ones. The rest are looked up in what
+    /// was published, and nothing is changed: one that nothing published
+    /// names, because it lags, failed to read, or disagrees, is answered
+    /// unresolved, since absence never proves it was not admitted.
+    async fn answer_replayed(
+        &self,
+        tenant: DataTenantId,
+        scheduled: &[(&ScheduledAdmission, Option<&InFlight>)],
+        outcomes: &[EnqueueOutcome],
+    ) {
+        let unresolved: Vec<_> = scheduled
             .iter()
-            .map(|admission| (admission.binding_id, admission.window))
+            .zip(outcomes)
+            .filter(|(_, outcome)| matches!(outcome, EnqueueOutcome::Unresolved))
+            .map(|((admission, _), _)| *admission)
             .collect();
-        let originals = self
-            .prior
-            .published(tenant, system, &occurrences)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%tenant, %error, "published schedule occurrences could not be read");
-                BTreeMap::new()
-            });
-        for (position, admission) in replayed.iter().enumerate() {
-            let (candidate, original) = (admission.job.execution_id, originals.get(&position));
-            #[cfg(any(test, feature = "test-support"))]
-            self.replayed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((candidate, original.copied()));
-            if let Some(original) = original {
-                tracing::info!(
-                    %tenant,
-                    binding_id = %admission.binding_id,
-                    execution_id = %candidate,
-                    %original,
-                    "scheduled occurrence was already admitted"
-                );
-            } else {
+        let published = self.prior.published(tenant, &unresolved).await;
+        let mut looked_up = 0..;
+        for ((admission, claim), outcome) in scheduled.iter().zip(outcomes) {
+            let original = match outcome {
+                EnqueueOutcome::AlreadyEnqueued(live) => Some(*live),
+                EnqueueOutcome::Unresolved => looked_up
+                    .next()
+                    .and_then(|position| published.get(&position).copied()),
+                EnqueueOutcome::Enqueued(_) | EnqueueOutcome::Refused(_) => continue,
+            };
+            let candidate = admission.job.execution_id;
+            if original.is_none() {
                 tracing::warn!(
                     %tenant,
                     binding_id = %admission.binding_id,
                     execution_id = %candidate,
                     "scheduled occurrence was already decided and its execution is not visible"
                 );
+            }
+            if let Some(claim) = claim {
+                claim.replayed(admission.tick(ScheduleOutcome::Replayed {
+                    candidate,
+                    original,
+                }));
             }
         }
     }
@@ -484,7 +474,9 @@ impl OutboxSink for SubmissionSink {
     /// frozen identities, moving the expected cursor or consuming the
     /// selected pending activity; reserved
     /// pull-request executions are activated, and each awaiting delivery is
-    /// answered accepted after the commit, a replay included. A refused or
+    /// answered accepted after the commit, a replay included. A replayed
+    /// scheduled candidate is answered last, through its producer's claim, by
+    /// [`Self::answer_replayed`]. A refused or
     /// conflicting item is logged; a refused or conflicting submission
     /// settled `errored` in the same transaction, so its status says why.
     /// When any execution was newly admitted, [`SubmissionSink::accepted`] is
@@ -519,7 +511,9 @@ impl OutboxSink for SubmissionSink {
                     submissions.push(submission.clone());
                     replies.push(item.queued().reply.as_ref());
                 }
-                Admission::Scheduled(admission) => scheduled.push(admission),
+                Admission::Scheduled(admission) => {
+                    scheduled.push((admission, item.queued().claim.as_deref()));
+                }
                 Admission::Grouped(admission) => grouped.push(admission),
                 Admission::PullRequest(admission) => {
                     pull_requests
@@ -528,7 +522,7 @@ impl OutboxSink for SubmissionSink {
                 }
             }
         }
-        scheduled.sort_by_key(|admission| admission.binding_id);
+        scheduled.sort_by_key(|(admission, _)| admission.binding_id);
         grouped.sort_by_key(|admission| admission.binding_id);
         let mut conn = self.postgres.wyrd().tenant_conn(tenant).await?;
         let mut refusals = HashMap::new();
@@ -560,9 +554,10 @@ impl OutboxSink for SubmissionSink {
             .await
             .map_err(SqlError::Query)?
             .outcome;
+        let occurrences: Vec<_> = scheduled.iter().map(|(admission, _)| *admission).collect();
         let mut admitted = self
             .queue
-            .accept_scheduled(&mut conn, &scheduled)
+            .accept_scheduled(&mut conn, &occurrences)
             .await
             .map_err(SqlError::Query)?
             .outcome;
@@ -618,7 +613,7 @@ impl OutboxSink for SubmissionSink {
         }
         let candidates = scheduled
             .iter()
-            .map(|admission| admission.job.execution_id)
+            .map(|(admission, _)| admission.job.execution_id)
             .chain(grouped.iter().map(|admission| admission.execution_id));
         for (execution_id, outcome) in candidates.zip(&admitted) {
             if let EnqueueOutcome::Refused(refusal) = outcome {
@@ -630,13 +625,7 @@ impl OutboxSink for SubmissionSink {
                 );
             }
         }
-        let replayed: Vec<_> = scheduled
-            .iter()
-            .zip(&admitted)
-            .filter(|(_, outcome)| matches!(outcome, EnqueueOutcome::Unresolved))
-            .map(|(admission, _)| *admission)
-            .collect();
-        self.resolve_replayed(tenant, &replayed).await;
+        self.answer_replayed(tenant, &scheduled, &admitted).await;
         Ok(())
     }
 }

@@ -9,11 +9,13 @@ use wyrd_client::environment::Environment;
 use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_server_analytics::query::executions::ExecutionSelection;
 use wyrd_server_outbox::scribe_outbox::ScribeWrite;
+use wyrd_server_verification::authority::BackgroundAuthority;
 use wyrd_server_verification::control::sql::VerifyPage;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::query_profile::QueryExecutionProfile;
-use wyrd_spec::verification::VerificationExecutionStatus;
+use wyrd_spec::verification::{DriftWindow, VerificationExecutionStatus};
+use wyrd_sql::queries::verifier_executions::VerifierExecutionQueue;
 use wyrd_testing::lock_waits::forget_read_cuts;
 use wyrd_testing::principal::within_propagation;
 use wyrd_testing::verification::{LOSING_SCORE, PublishedLifecycle};
@@ -964,6 +966,107 @@ async fn discovery_opens_only_the_days_its_window_needs() {
     for reader in [&reader, &both] {
         let rows = board.discovered(reader, &before.sql, &before.params).await;
         assert_eq!(rows, everyones);
+    }
+    board.server.shutdown().await.expect("the server stops");
+}
+
+/// Finding what was published of a decided occurrence scans the lifecycle table
+/// once, from the occurrence's own window on. Among thousands of executions of
+/// other bindings it opens the one file that may hold it: neither one admitted
+/// on an earlier day, nor one of its own day without its binding.
+///
+/// # Panics
+/// Panics when another execution or none is named, or the read scans the table
+/// twice, sorts it, or opens a file it could rule out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_occurrence_opens_only_files_that_may_hold_it() {
+    const PER_FILE: i32 = 1_000;
+    let board = Board::start().await;
+    let state = board.server.state();
+    let (owner, account) = board.fixture.service("replayed").await.expect("service");
+    let binding = board
+        .fixture
+        .bind_schedule(&owner, &owner, &board.verifier, "0 2 * * *", Vec::new())
+        .await
+        .expect("the binding projects");
+    let active = board.fixture.activate(account, &owner).await;
+    active.expect("the owner activates");
+    let window = DriftWindow {
+        start: board.midnight - Duration::hours(1),
+        end: board.midnight,
+    };
+    let conn = board.server.tenant_conn_for(board.server.data_tenant_id());
+    let mut conn = conn.await.expect("a tenant");
+    let issuer = state.auth.tenant_issuer(state.bifrost.scribe_outbox());
+    let authority = BackgroundAuthority::new(issuer)
+        .resolve(&mut conn, account, &owner)
+        .await
+        .expect("the authority reads")
+        .expect("the owner is active");
+    let next = window.end + Duration::days(1);
+    let replayed = VerifierExecutionQueue::default()
+        .prepare_scheduled(&mut conn, binding, window, &authority, window.end, next)
+        .await
+        .expect("the occurrence prepares")
+        .expect("the binding is ready");
+    drop(conn);
+
+    // One file a day before the window, and four on the day it was admitted.
+    let mut original = None;
+    let mut bases = Vec::new();
+    for day in [-5, -4, -3, -2, 0, 0, 0, 0] {
+        let base = BindingId::new_v7();
+        bases.push(base);
+        for nth in 0..PER_FILE {
+            let after = Duration::days(day) + Duration::seconds(1) * nth;
+            let mut execution = board.execution(&board.card, after, None);
+            execution.binding = Some(base);
+            execution.window = Some(window);
+            if day == 0 && original.is_none() {
+                execution.binding = Some(binding);
+                original = Some(execution.execution());
+            }
+            execution.publish(PublishedLifecycle::ENDED);
+        }
+        board.server.flush_bifrost().await.expect("Scribe flushes");
+    }
+    let admitted = board.stored("executions", 0).await;
+    let mut earlier = 0;
+    for day in [-5, -4, -3, -2] {
+        earlier += board.stored("executions", day).await.0;
+    }
+    assert!(earlier >= 4 && admitted.0 >= 4, "{earlier}, {admitted:?}");
+    assert_eq!(admitted.1, 8_000, "every version is stored");
+
+    let tenant = board.server.data_tenant_id();
+    let submissions = state.verification.submissions();
+    let sink = submissions.sink();
+    let named = sink.published_occurrences(tenant, &[&replayed]).await;
+    assert_eq!(
+        named,
+        BTreeMap::from([(0, original.expect("one is the original"))])
+    );
+    // Asking for a binding of every file, earlier days included, opens those of
+    // the window's own days alone; asking for one binding opens its file.
+    let everywhere: Vec<_> = bases
+        .into_iter()
+        .map(|binding_id| {
+            let mut asked = replayed.clone();
+            asked.binding_id = binding_id;
+            asked
+        })
+        .collect();
+    let everywhere: Vec<_> = everywhere.iter().collect();
+    for (asked, files) in [(&[&replayed][..], 1), (&everywhere[..], admitted.0)] {
+        board
+            .server
+            .reveal_restricted_operators(true)
+            .expect("an Oracle");
+        let plan = sink.plan_occurrences(tenant, asked).await;
+        let plan = plan.expect("the read plans");
+        assert_eq!(plan.matches("files_opened=").count(), 1, "one scan: {plan}");
+        assert_eq!(opened(&plan), files, "{} asked: {plan}", asked.len());
+        assert!(!plan.contains("SortExec"), "{plan}");
     }
     board.server.shutdown().await.expect("the server stops");
 }

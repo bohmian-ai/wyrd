@@ -58,13 +58,7 @@ async fn answers_follow_scopes(server: WyrdTestServer, removed: bool) {
         .expect("owner activates");
     let execution = scheduled_run(&server, binding).await;
     if removed {
-        let superuser = server.pg_fixture().superuser_pool();
-        let gone = sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
-            .bind(execution.as_uuid())
-            .execute(&superuser.expect("superuser pool opens"))
-            .await
-            .expect("the last job is removed");
-        assert_eq!(gone.rows_affected(), 1);
+        remove_job(&server, execution).await;
     }
 
     for (role, resource) in [("vr_defs", "cards"), ("vr_runs", "executions")] {
@@ -188,6 +182,20 @@ async fn answers_follow_scopes(server: WyrdTestServer, removed: bool) {
     server.shutdown().await.expect("test server shuts down");
 }
 
+/// Remove the queued job of `execution`, as retirement does.
+///
+/// # Panics
+/// Panics when the delete fails or it has none.
+async fn remove_job(server: &WyrdTestServer, execution: ExecutionId) {
+    let superuser = server.pg_fixture().superuser_pool();
+    let gone = sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
+        .bind(execution.as_uuid())
+        .execute(&superuser.expect("superuser pool opens"))
+        .await
+        .expect("the last job is removed");
+    assert_eq!(gone.rows_affected(), 1);
+}
+
 /// Bring the active `binding` due and run one real scheduler pass; returns
 /// the execution it created once the queue accepted it.
 ///
@@ -230,11 +238,28 @@ async fn scheduled_run(server: &WyrdTestServer, binding: BindingId) -> Execution
     else {
         panic!("one due binding creates one execution: {ticks:?}");
     };
-    server
-        .settle_bifrost_outbox()
+    // An acknowledged input is offered for admission just after it leaves the
+    // outbox, so the row itself is what says the execution was admitted.
+    let pool = server.pg_fixture().superuser_pool();
+    let pool = pool.expect("superuser pool opens");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM wyrd.verification_queue WHERE execution_id = $1)",
+        )
+        .bind(execution.as_uuid())
+        .fetch_one(&pool)
         .await
-        .expect("the queue accepts the execution");
-    execution
+        .expect("the queue reads");
+        if admitted {
+            return execution;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the queue never accepts {execution}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// One binding read, authentication included, issues the same statements
@@ -302,5 +327,70 @@ async fn binding_read_costs_the_same_however_many_bindings_exist() {
         "one activity read, one status read and the commit: {small:#?}"
     );
     assert_eq!(read().await, small, "the read does not grow with bindings");
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// Naming a binding's last execution once its job is gone takes one read of
+/// the binding and none of the queue, whether the tenant holds one binding
+/// with such an execution or fifty.
+///
+/// # Panics
+/// Panics when the server or fixture fails, a read is refused or names another
+/// execution, or its statements differ in number or table at either size.
+#[tokio::test(flavor = "current_thread")]
+async fn naming_a_removed_last_execution_costs_one_read() {
+    use tracing::Instrument as _;
+
+    let capture = wyrd_testing::StatementCapture::installed(&["binding.request", "get_binding"]);
+    let server = WyrdTestServer::builder()
+        .with_verification_retirement_for_test()
+        .start_in_process()
+        .await
+        .expect("test server starts");
+    let fixture = Fixture::seed(&server).await;
+    let seed = &fixture.seed;
+    let (_, reader) = user(&server, "vr-identity-reader", &["viewer"]).await;
+    let mut named = Vec::new();
+    let mut costs = Vec::new();
+    for size in [1, 50] {
+        for n in named.len()..size {
+            let service = seed.service(&format!("vr-named-{n}")).await;
+            let (owner, account) = service.expect("owner registers");
+            let binding = seed
+                .bind_schedule(&owner, &owner, &fixture.drift, "0 2 * * *", Vec::new())
+                .await
+                .expect("binding projects");
+            seed.activate(account, &owner)
+                .await
+                .expect("owner activates");
+            let execution = scheduled_run(&server, binding).await;
+            remove_job(&server, execution).await;
+            named.push((binding, execution));
+        }
+        let (binding, execution) = named[size - 1];
+        let uri = format!("/v1/tenants/test-tenant-1/verification/bindings/{binding}");
+        // Authentication reads are cached after the first request.
+        for _ in 0..2 {
+            capture.take();
+            let (status, body) = get(&server, &reader, &uri)
+                .instrument(tracing::info_span!("binding.request"))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["last_execution_id"], json!(execution), "{body}");
+        }
+        let statements = capture.take();
+        let naming = |name: &str| {
+            let named = statements.iter().filter(|(_, sql)| sql.contains(name));
+            named.count()
+        };
+        assert_eq!(naming("last_execution_id"), 1, "{statements:#?}");
+        assert_eq!(naming("verification_queue"), 0, "{statements:#?}");
+        costs.push(statements.len());
+    }
+    assert_eq!(
+        costs,
+        [3, 3],
+        "the activity read, the status read, the commit"
+    );
     server.shutdown().await.expect("test server shuts down");
 }

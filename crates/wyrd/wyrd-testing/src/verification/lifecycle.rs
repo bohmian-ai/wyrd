@@ -25,7 +25,7 @@ use wyrd_spec::auth::Attribution;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, VerificationResultId};
 use wyrd_spec::verification::state::TerminalSelection;
 use wyrd_spec::verification::{
-    VerificationError, VerificationExecutionStatus, VerificationVerdict,
+    DriftWindow, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 
 use super::recorded::execution_at;
@@ -124,6 +124,8 @@ pub struct PublishedLifecycle<'a> {
     verifier: &'a CardUid,
     /// The binding that activated it, if any.
     pub binding: Option<BindingId>,
+    /// The scheduled window it analyzes, if any.
+    pub window: Option<DriftWindow>,
     /// How its [running](Self::RUNNING) version stands.
     pub unended: VerificationExecutionStatus,
     /// Whether its input was activated; one refused first never is.
@@ -179,6 +181,7 @@ impl<'a> PublishedLifecycle<'a> {
             card,
             verifier,
             binding,
+            window: None,
             unended: VerificationExecutionStatus::Running,
             activated: true,
             key,
@@ -287,7 +290,7 @@ impl<'a> PublishedLifecycle<'a> {
             deployment_environment: None,
             binding_id: self.binding,
             trigger: None,
-            window: None,
+            window: self.window.as_ref(),
         }
         .lifecycle(&lifecycle, origin, at, at)
         .expect("the lifecycle row builds");

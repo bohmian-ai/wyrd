@@ -444,15 +444,15 @@ impl Selecting {
             self.generation(group).await.is_none()
         })
         .await;
+        let grouped = self.grouped(group).await;
+        let newest = grouped.last().expect("the handoff created one");
+        let newest = ExecutionId::new(newest.execution_id).expect("a stored execution ID");
         match handed[..] {
-            [GroupHandoff::Enqueued(execution)] => execution,
-            [] => {
-                let grouped = self.grouped(group).await;
-                let newest = grouped.last().expect("the worker created one");
-                ExecutionId::new(newest.execution_id).expect("a stored execution ID")
-            }
+            [GroupHandoff::Enqueued(execution)] => assert_eq!(execution, newest),
+            [] => {}
             _ => panic!("no new execution: {handed:?}"),
         }
+        newest
     }
 
     /// The generation of `group`'s pending row, if it is pending.

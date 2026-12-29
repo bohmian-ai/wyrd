@@ -211,12 +211,24 @@ and nonblocking audit. Never send while settling the job.
    `cell_tests.rs` is an unchanged test moved out of `server.rs`, which is over
    the line ceiling and cannot grow to hold the fixture option.
 
-   **Not run at this revision:** three `server_verification` journeys whose
-   assertions changed because replays no longer write and both paths call one
-   function. They compile under Clippy and need the selected CI run:
-   `a_completion_whose_reply_is_lost_settles_once`,
-   `failed_group_commits_retry_as_groups` and
-   `a_completion_without_its_flush_task_settles_alone_and_records_completed`.
+   **Changed completion journeys** at
+   `2afafd0e2158c251d286e54a781b91936f59e051`, whose code is identical to
+   `0fa00c5ad`: 3 selected, 3 passed. Their assertions changed because replays
+   no longer write and both paths call one function.
+
+   ```bash
+   mise run dev:journey -- server_verification 'test(/::a_completion_whose_reply_is_lost_settles_once$/) or test(/(^|::)failed_group_commits_retry_as_groups$/) or test(/(^|::)a_completion_without_its_flush_task_settles_alone_and_records_completed$/)'
+   ```
+
+   - `pg_durable_verifier_work::selected_progress::settlement::a_completion_whose_reply_is_lost_settles_once`:
+     the repeat after a lost reply runs and writes nothing, leaving one
+     version, one result and one dispatch per reaction.
+   - `pg_verification_runtime::failed_group_commits_retry_as_groups`: after the
+     first batch fails, every run commits once and no claim settles alone.
+   - `pg_verification_runtime::a_completion_without_its_flush_task_settles_alone_and_records_completed`:
+     the claim settles its run alone, once, on the same attempt.
+
+   Limit: all three run on the installed schema.
 
    **Left out of scope:** unrelated timing fixes were reverted. In
    `pg_verification_runtime.rs`, `published()` still panics if polled before

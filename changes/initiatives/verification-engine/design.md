@@ -144,12 +144,17 @@ writes, compatibility reader, historical import or implicit reset.
   Keep GitHub delivery identity, cancellation and generation checks independent
   of graph replay. Resume only missing deliveries.
 
-**Retirement** follows publication. Keep settled rows until deletion can
-preserve keyed retries and conflicts, schedule, group, binding, approval,
-dispatch and PR identities. Verify publication and recheck dependencies
-under lock. Missing proof pins the row. Demonstrate two cohorts draining,
-including held and released dependencies and WAL handoff. Account for pins
-by reason and age, receipts, reclaimable WAL and unused history bytes.
+**[Retirement](../../active/verification-retirement/design/notes.md)** separates
+producer decisions from queue operations. Each producer submits the same
+typed job. Save decisions that must survive the job with their owners in
+the same transaction as the corresponding queue change. Preserve manual
+retries and conflicts within the [retry window](../../../architecture/wyrd-design.md#verifier).
+Enable deletion only when scheduling, bindings, groups, approvals, dispatch
+and PR reviews can operate without completed rows. Verify publication and
+recheck job identity, age, state and lease under lock. Missing proof keeps
+the row. Demonstrate two cohorts draining, including delayed publication
+and WAL handoff. Account for retained rows by reason and age, receipts,
+reclaimable WAL and unused history bytes.
 
 **Rebuild acceptance** combines the merged evidence with a fresh installation,
 unchanged migration rerun, direct execution, queued restart after selection,
@@ -200,7 +205,7 @@ surface. No new API or UI is planned.
   settlement and publication. Pause publication separately from execution
   to expose premature reads. Compare exact identities, effects and outcomes.
 - **Retirement** exercises retained consumers after deletion, including
-  denied reads and old retries that must never reactivate work. Reuse
+  denied reads and retries that must never reactivate a retired execution. Reuse
   storage evidence for unchanged paths.
 - **Throughput** starts with the measured hosted bottleneck. Choose the
   smallest improvement that preserves all work and evidence. A skipped
@@ -262,5 +267,5 @@ The archived IDs locate detailed decisions and failure cases.
 | All changes | Preserve direct behavior and engine boundaries (VE-01, VE-27–29), affected surfaces and read budgets (VE-15, VE-20), and observable proof (VE-25). |
 | Replay | Selected identity, reconstruction, terminal values and bounded recovery (VE-04–08, VE-12, VE-21–22). |
 | Storage | Hosted admission through publication (VE-02–10), physical layout, exact queue schema and winner selection (VE-11–14), consumers and budgets (VE-15–16, VE-18–20), [managed SQL access](#integration-activation-and-release), recovery and fresh installation (VE-21–22, VE-24). |
-| Retirement | Retained access, dependencies, retry identity and cleanup (VE-16, VE-18–19, VE-23). |
+| Retirement | Retained access, dependencies, retry identity and cleanup (VE-16, VE-18–19, VE-23). The [bounded manual retry window](../../../architecture/wyrd-design.md#verifier) supersedes VE-23’s manual keyed replay lifetime. |
 | Performance | Preserve runtime and build thresholds (VE-26, VE-30) under the measurement policy above. |

@@ -2357,11 +2357,14 @@ identities; tenant, owner, subject and Verifier identity scope every read.
 A `group_end` activation declares one positive duration, `after`, at most 365 fixed
 days. Binding writes reject larger durations before
 declaration persists them; accepted durations are used exactly, with no silent
-SQL shortening. After Scribe acknowledges a matching supplied input,
-direct summary or winning queued summary, the existing background writer
-upserts one PostgreSQL pending scheduling row per tenant, binding and group ID,
-with due time computed as PostgreSQL statement time plus `after`. New activity
-updates that due time; evidence stays in Bifrost. Request handlers add no SQL,
+SQL shortening. For a keyed submission, Scribe schedules input activity
+when it acknowledges publication of the acceptance or explicit refusal.
+Staging the input alone cannot schedule the group. For other submissions,
+the matching supplied input acknowledgement still schedules activity.
+Direct summaries and winning queued summaries also trigger scheduling.
+The existing background writer upserts one PostgreSQL pending scheduling
+row per tenant, binding and group ID. Each trigger sets the due time to
+PostgreSQL statement time plus `after`. Evidence stays in Bifrost. Request handlers add no SQL,
 source lookup or explicit start/close operation. Continuous activity can postpone
 execution indefinitely. No max-age override or permanent finality exists.
 
@@ -2387,9 +2390,9 @@ writes nothing and rolls back, releasing the row lock, and the selection
 itself — range, per-slot authored references, ordered source execution IDs
 and selected result IDs — is staged as the execution's `group` input record
 in Bifrost on capacity reserved before the claim. Only after Scribe
-acknowledges that record does the batched queue writer, in one tenant
-transaction, insert the ordinary execution holding only the selection's
-content digest and delete the pending row while it still holds the
+acknowledges that record does the batched writer, in one tenant
+transaction, enqueue the job, record the selection digest and execution ID
+with the group and delete the pending row while it still holds the
 generation the candidate was selected from. The digest covers binding,
 group, membership, selected results and order, never the cutoff; a
 selection whose digest the binding and group already hold is settled during
@@ -2429,14 +2432,18 @@ qualifies at ingest of its winning summary after settlement. A private
 decision cannot qualify or schedule activity. An ingest at or after the
 exclusive cutoff waits for a later group. Earlier visible ingest qualifies
 even if the scheduling acknowledgement comes later. Among multiple eligible results select the
-latest by ingest time, then result ID. Grouping does not consult PostgreSQL submission acceptance or
-settlement to decide which Bifrost rows participate. Consequently a staged
-input later refused by the queue can participate. Ordinary source authorization
-and pre-staging pressure refusal still apply.
+latest by ingest time, then result ID. Group selection uses Bifrost alone.
+For a keyed submission, count the supplied input once, at its original
+ingest time, only when the published execution identifies that attempt
+as accepted or explicitly refused. Confirmation can delay inclusion.
+Conflicts, abandoned attempts and duplicate retries contribute nothing.
+Other supplied inputs remain eligible on ingest, including those later
+refused. Ordinary source authorization and pre-staging pressure refusal
+still apply.
 
 The pending table contains scheduling metadata only, never source evidence,
-readiness inventories or revision state. The execution row holds the
-selection digest; the Bifrost input record holds the selection, which every
+readiness inventories or revision state. The group retains the selection
+digest and execution ID after the job is gone. Bifrost holds the selection, which every
 attempt and read resolves to the same values: source declarations from
 the input projection, requirement outcomes from selected history,
 and a group source's own values by resolving its
@@ -2565,14 +2572,19 @@ Scheduled and group executions follow the same
 pipeline: the scheduler prepares the execution and its input without writing
 the queue, stages the input, and on its acknowledgement the same batched
 writer admits the execution, moving the expected schedule cursor or
-consuming the selected pending group generation in that transaction. The batched writer
-decides `Idempotency-Key` replay and conflict per tenant, subject, actor, and
-key: a matching retry returns the same execution ID; a conflicting one settles
-`errored` with `WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT`, never runs, leaves
-the original unchanged, and is refused to its caller with that code.
-`submit` answers only after the batched writer commits the queued row, so
-`202` confirms recoverable admission: a response lost after that commit is
-recovered by retrying under the same key, which returns the same execution.
+consuming the selected pending group generation in that transaction.
+
+Manual submissions scope `Idempotency-Key` to tenant, subject and actor.
+Protection lasts while the execution is active and for five minutes after
+settlement. During that window a matching retry returns the original
+execution ID. Different content returns HTTP 409 with
+`WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT` and the original execution ID.
+It leaves that execution unchanged and creates no second execution.
+Neither response extends the window. After expiry, reuse starts a new
+execution with a fresh ID even if cleanup has yet to remove the old job.
+`submit` returns `202` only for a confirmed, committed admission.
+If the reply is lost, retry with the same key within the retry window
+to recover the execution ID.
 Work lost before the commit, on abrupt process death or an unacknowledged
 input, is never acknowledged; the caller receives
 `WYRD_SERVER_503_SERVICE_UNAVAILABLE` or no answer and retries under its key.
@@ -3419,15 +3431,19 @@ Queued-execution creation follows Scribe's acknowledgement and never delays
 it. After the ack, the server puts one request per submission into an
 in-process outbox. One writer drains it in multi-row inserts, several per
 tenant at once, each deciding idempotent replay and conflict in its
-transaction. Requests sharing an idempotency key are written in arrival
-order, so a repeated request inserts nothing. The outbox is bounded, but each submission reserves
-its slot before its inputs are staged, so the hand-off is never refused; a
-`submit` that finds no room is refused with
+transaction. Requests sharing a scoped idempotency key are written in arrival
+order under the [manual retry rules](#verifier). Each submission reserves
+its slot in the bounded outbox before staging inputs. A `submit` that
+finds no room is refused with
 `WYRD_VERIFICATION_429_STAGING_FULL` before anything is staged. The outbox
-never drops a request because PostgreSQL is slow or down: a failed write
-keeps its batch and retries with backoff. Verification owns this outbox; graceful shutdown keeps it
-open through Bifrost's final Scribe flush, so a late acknowledgement still creates its row, and then
-flushes it before its dependencies close. A hard kill loses
+retains its batch and retries with backoff after a known rollback or a
+failure before commit. A lost commit reply alone never authorizes another
+insert. Resolve each request against its producer's decision. If manual
+admission remains uncertain, return `WYRD_SERVER_503_SERVICE_UNAVAILABLE`
+when possible and leave retry to the caller. Verification owns this outbox.
+Graceful shutdown keeps it open through Bifrost's final Scribe flush to
+process late acknowledgements, then flushes it before its dependencies
+close. A hard kill loses
 only unwritten requests, and every loss the process observes is counted and
 logged.
 

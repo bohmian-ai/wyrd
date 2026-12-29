@@ -617,7 +617,6 @@ impl OutboxSink for SubmissionSink {
             }
         }
         scheduled.sort_by_key(|(admission, _)| admission.binding_id);
-        grouped.sort_by_key(|admission| admission.binding_id);
         let mut conn = self.postgres.tenant_conn(tenant).await?;
         let mut refusals = HashMap::new();
         for submission in &submissions {
@@ -655,10 +654,8 @@ impl OutboxSink for SubmissionSink {
             .await
             .map_err(SqlError::Query)?
             .outcome;
-        for admission in &grouped {
-            let accepted = self.queue.accept_grouped(&mut conn, admission).await;
-            admitted.push(accepted.map_err(SqlError::Query)?.outcome);
-        }
+        let selections = self.queue.accept_grouped(&mut conn, &grouped).await;
+        admitted.extend(selections.map_err(SqlError::Query)?.outcome);
         let activated = self
             .queue
             .activate_pull_requests(&mut conn, &pull_requests)
@@ -775,7 +772,7 @@ impl OutboxSink for SubmissionSink {
         let candidates = scheduled
             .iter()
             .map(|(admission, _)| admission.job.execution_id)
-            .chain(grouped.iter().map(|admission| admission.execution_id));
+            .chain(grouped.iter().map(|admission| admission.job.execution_id));
         for (execution_id, outcome) in candidates.zip(&admitted) {
             if let EnqueueOutcome::Refused(refusal) = outcome {
                 tracing::info!(

@@ -297,6 +297,21 @@ impl Support {
             .expect("the pending row reads")
     }
 
+    /// Wait until the staged handoff of `group` is admitted, which consumes its
+    /// pending row. An acknowledged input is offered for admission just after
+    /// it leaves the outbox, so a settled outbox alone does not mean that.
+    ///
+    /// # Panics
+    /// Panics when the outbox does not settle or the group stays pending.
+    async fn consumed(&self, group: &str) {
+        let settled = self.server.settle_bifrost_outbox().await;
+        settled.expect("staged writes settle");
+        until("the handoff never consumes its group", async || {
+            self.pending(group).await.is_none()
+        })
+        .await;
+    }
+
     /// Every pending row of `group`: its binding, activity generation and due
     /// time.
     ///
@@ -580,6 +595,18 @@ fn client(base_url: &str, jwt: &str) -> WyrdClient {
     WyrdClient::from_parts(auth, transport, config.grpc)
 }
 
+/// Wait until `done` answers true.
+///
+/// # Panics
+/// Panics with `what` when it does not within [`VISIBLE`].
+async fn until(what: &str, done: impl AsyncFn() -> bool) {
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    while !done().await {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The execution IDs a snapshot's `slot` lists.
 fn listed(snapshot: &Value, slot: &str) -> Value {
     snapshot["sources"][slot]["execution_ids"].clone()
@@ -653,15 +680,7 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
     );
     let handed = scheduler.group_pass(&stop).await.expect("the pass runs");
     assert_eq!(handed.len(), 1, "{handed:?}");
-    support
-        .server
-        .settle_bifrost_outbox()
-        .await
-        .expect("the staged snapshot is acknowledged and admitted");
-    assert!(
-        support.pending("debounce").await.is_none(),
-        "the handoff consumes it"
-    );
+    support.consumed("debounce").await;
     support.retains_one_result(&handed[0]).await;
     support.turn("debounce", "three", None).await;
     support
@@ -735,7 +754,8 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
             loop {
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_stat_activity
-                      WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+                      WHERE datname = current_database()
+                        AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'
                         AND query LIKE '%INSERT INTO wyrd.verification_group_pending%'",
                 )
                 .fetch_one(&assertion)
@@ -758,17 +778,17 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
                 panic!("the snapshot is a new candidate");
             };
             // The handoff sets this once Scribe acknowledged the input.
-            admission.input = Some(AcknowledgedInput {
+            admission.job.input = Some(AcknowledgedInput {
                 digest: [7; 32],
                 admission_at: chrono::Utc::now(),
             });
             let outcome = queue
-                .accept_grouped(&mut claimer, &admission)
+                .accept_grouped(&mut claimer, &[&admission])
                 .await
                 .expect("admits")
                 .outcome;
             assert!(
-                matches!(outcome, EnqueueOutcome::Enqueued(_)),
+                matches!(outcome[..], [EnqueueOutcome::Enqueued(_)]),
                 "{outcome:?}"
             );
             claimer.commit().await.expect("the handoff commits");
@@ -999,12 +1019,7 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
         matches!(handed.as_slice(), [GroupHandoff::Enqueued(_)]),
         "an owner without roles is still verified: {handed:?}"
     );
-    support
-        .server
-        .settle_bifrost_outbox()
-        .await
-        .expect("the staged snapshot is acknowledged and admitted");
-    assert!(support.pending("unroled").await.is_none(), "it is consumed");
+    support.consumed("unroled").await;
     assert!(
         support.errored("unroled").await.is_empty(),
         "nothing is refused"
@@ -1220,11 +1235,7 @@ async fn queued_origins_share_batched_admission() {
     );
 
     blocker.rollback().await.expect("the writer is released");
-    support
-        .server
-        .settle_bifrost_outbox()
-        .await
-        .expect("the acknowledged runs are admitted");
+    support.consumed("batched").await;
     let executions = "wyrd.verification_queue";
     let held_commit = writer_xid(&assertion, executions, "execution_id", first.as_uuid()).await;
     let batch = writer_xid(&assertion, executions, "execution_id", second.as_uuid()).await;
@@ -1462,11 +1473,7 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
         "the original generation stays pending"
     );
     blocker.rollback().await.expect("the writer is released");
-    support
-        .server
-        .settle_bifrost_outbox()
-        .await
-        .expect("the retried batch is admitted");
+    support.consumed("retried").await;
     let admitted: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
         "SELECT binding_id, execution_id, group_id FROM wyrd.verification_queue
           WHERE binding_id IS NOT NULL ORDER BY origin",

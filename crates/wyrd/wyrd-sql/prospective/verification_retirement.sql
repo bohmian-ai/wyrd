@@ -77,6 +77,62 @@ ALTER TABLE wyrd.verification_queue
     DROP COLUMN request_sha256;
 
 -- ---------------------------------------------------------------------------
+-- Group selections
+-- ---------------------------------------------------------------------------
+-- The execution each distinct selection of a binding's group was admitted as.
+-- The selection its group settled last also keeps that verdict and result, the
+-- baseline the group's next verdict is compared with; no other selection does.
+-- No foreign key to the queue: both outlive the execution's job.
+CREATE TABLE wyrd.verification_group_selections (
+    data_tenant_id     UUID  NOT NULL REFERENCES platform.tenants(data_tenant_id),
+    binding_id         UUID  NOT NULL,
+    group_id           TEXT  NOT NULL CHECK (octet_length(group_id) BETWEEN 1 AND 256),
+    selection_sha256   BYTEA NOT NULL CHECK (octet_length(selection_sha256) = 32),
+    execution_id       UUID  NOT NULL,
+    baseline_verdict   TEXT  CHECK (baseline_verdict IN ('passed', 'failed', 'inconclusive')),
+    baseline_result_id UUID,
+    PRIMARY KEY (data_tenant_id, binding_id, group_id, selection_sha256),
+    CHECK (num_nulls(baseline_verdict, baseline_result_id) IN (0, 2)),
+    FOREIGN KEY (data_tenant_id, binding_id)
+        REFERENCES wyrd.verification_bindings(data_tenant_id, binding_id)
+        ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX verification_group_selections_execution
+    ON wyrd.verification_group_selections (data_tenant_id, execution_id);
+
+CREATE UNIQUE INDEX verification_group_selections_baseline
+    ON wyrd.verification_group_selections (data_tenant_id, binding_id, group_id)
+    WHERE baseline_verdict IS NOT NULL;
+
+ALTER TABLE wyrd.verification_group_selections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wyrd.verification_group_selections FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON wyrd.verification_group_selections
+    USING (data_tenant_id = wyrd.current_tenant())
+    WITH CHECK (data_tenant_id = wyrd.current_tenant());
+CREATE POLICY operator_access ON wyrd.verification_group_selections TO CURRENT_USER
+    USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
+
+DROP INDEX wyrd.verifier_executions_group_snapshot;
+
+ALTER TABLE wyrd.verification_queue
+    DROP CONSTRAINT verifier_executions_group_shape,
+    DROP CONSTRAINT verifier_executions_refused_shape,
+    DROP COLUMN group_snapshot_sha256,
+    DROP COLUMN group_verdict,
+    ADD CONSTRAINT verifier_executions_group_shape CHECK (
+        origin <> 'group' OR group_id IS NOT NULL
+    ),
+    ADD CONSTRAINT verifier_executions_refused_shape CHECK (
+        authority IS NOT NULL
+        OR (origin IN ('group', 'pull_request') AND status = 'errored' AND attempts = 0
+            AND result_id IS NULL
+            AND lease_token IS NULL AND settled_at IS NOT NULL
+            AND window_start IS NULL AND window_end IS NULL
+            AND input_record_id IS NULL AND input_event_time IS NULL)
+    );
+
+-- ---------------------------------------------------------------------------
 -- Fenced completion
 -- ---------------------------------------------------------------------------
 -- Completes each execution its token still leases and tells the caller, by the

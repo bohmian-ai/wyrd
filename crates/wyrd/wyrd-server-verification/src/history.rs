@@ -435,7 +435,7 @@ impl HistoryQueue for SubmissionQueue {
             }
             Admission::Scheduled(admission) => admission.job.input = Some(input),
             Admission::PullRequest(admission) => admission.input = Some(input),
-            Admission::Grouped(admission) => admission.input = Some(input),
+            Admission::Grouped(admission) => admission.job.input = Some(input),
         }
         <Self as VerificationQueue>::admit(reservation, key.tenant, queued);
     }

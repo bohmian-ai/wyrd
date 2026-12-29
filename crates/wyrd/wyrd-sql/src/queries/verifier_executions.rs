@@ -50,12 +50,14 @@ use crate::{OperatorPool, TenantConn};
 
 mod approvals;
 pub(crate) mod completion;
+pub(crate) mod grouped;
 pub(crate) mod jobs;
 mod progress;
 mod publication;
 mod pull_requests;
 mod scheduled;
 
+pub use grouped::GroupedAdmission;
 pub use jobs::Job;
 use jobs::Refusal;
 pub use progress::{
@@ -287,73 +289,6 @@ const GROUP_BINDING_SQL: &str = concat!(
 const CONSUME_GROUP_SQL: &str = r"
     DELETE FROM wyrd.verification_group_pending
      WHERE binding_id = $1 AND group_id = $2
-";
-
-/// Consume a pending group only while it still holds generation `$3`, the
-/// activity an admitted candidate was selected from; newer activity keeps it.
-const CONSUME_GROUP_GENERATION_SQL: &str = r"
-    DELETE FROM wyrd.verification_group_pending
-     WHERE binding_id = $1 AND group_id = $2 AND generation = $3
-";
-
-/// Insert one acknowledged group execution judging a pinned snapshot under its
-/// prepared ID, due at PostgreSQL's statement time; a snapshot with the same
-/// content digest (`$11`) for the binding and group conflicts on its unique
-/// index and a binding deleted since preparation joins no row, so either
-/// inserts nothing.
-///
-/// The row selects its acknowledged input, `$16`, as revision zero and keeps
-/// its admission instant, `$17`.
-const INSERT_GROUP_SQL: &str = r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
-        group_id, group_snapshot_sha256,
-        sub_principal_id, act_principal_id, authority,
-        max_attempts, next_attempt_at, created_at, updated_at,
-        accepted_revision, accepted_digest, admission_at
-    )
-    SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'group', $5, $6, $7, $8, $9,
-           $10, $11, $12, $13, $14, $15,
-           statement_timestamp(), statement_timestamp(), statement_timestamp(),
-           0, $16, $17
-     WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
-    ON CONFLICT DO NOTHING
-    RETURNING execution_id
-";
-
-/// Record one pending group refused before admission as a terminal errored
-/// group execution of binding `$2` and group `$3`, frozen from the binding
-/// like a runnable one but with no accepted authority, inputs, or snapshot:
-/// `$4` is the stored owner principal it would have served, `$5` the SYSTEM
-/// principal recording the refusal, `$6` the structured error. A missing
-/// binding or Verifier Card inserts nothing.
-///
-/// The refused row was admitted when it was recorded and selects no input.
-const INSERT_GROUP_ERROR_SQL: &str = r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
-        group_id, sub_principal_id, act_principal_id, status, error, max_attempts,
-        created_at, updated_at, settled_at, admission_at
-    )
-    SELECT $1, wyrd.current_tenant(), b.verifier_card_uid, v.version, b.card_uid,
-           'group', b.owner_card_uid, b.binding_id, b.trigger_uid, b.trigger_digest,
-           b.operators, $3, $4, $5, 'errored', $6, $7,
-           statement_timestamp(), statement_timestamp(), statement_timestamp(),
-           statement_timestamp()
-      FROM wyrd.verification_bindings b
-      JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
-     WHERE b.binding_id = $2
-    RETURNING execution_id
-";
-
-/// Find the group execution of one binding and group holding a snapshot digest.
-const EXISTING_SNAPSHOT_SQL: &str = r"
-    SELECT execution_id
-      FROM wyrd.verification_queue
-     WHERE binding_id = $1 AND group_id = $2 AND origin = 'group'
-       AND group_snapshot_sha256 = $3
 ";
 
 /// Move a claimed binding's cursor; NULL disarms an unparseable schedule.
@@ -1017,13 +952,6 @@ impl<T> Admitted<T> {
     }
 }
 
-impl Admitted<EnqueueOutcome> {
-    /// An admission refused with `refusal`, which wrote and fenced nothing.
-    const fn refused(refusal: EnqueueRefusal) -> Self {
-        Self::settled(EnqueueOutcome::Refused(refusal))
-    }
-}
-
 /// Result of admitting one scheduled occurrence or group snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnqueueOutcome {
@@ -1049,48 +977,6 @@ pub enum Prepared<T> {
     Existing(ExecutionId),
     /// The target refused the work.
     Refused(EnqueueRefusal),
-}
-
-/// One prepared group snapshot: its execution ID and everything frozen at
-/// preparation, admitted by [`VerifierExecutionQueue::accept_grouped`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct GroupedAdmission {
-    /// The execution ID the input record and the queue row share.
-    pub execution_id: ExecutionId,
-    /// The `group_end` binding.
-    pub binding_id: BindingId,
-    /// The judged group.
-    pub group_id: GroupId,
-    /// SHA-256 of the snapshot's canonical content.
-    digest: [u8; 32],
-    /// The binding's frozen identities, Trigger, and Operators.
-    target: ResolvedTarget,
-    /// The owner's accepted authority with the SYSTEM actor.
-    authority: ExecutionAuthority,
-    /// The pending activity generation admission consumes; `None` consumes
-    /// none.
-    generation: Option<Uuid>,
-    /// The attempt budget frozen at preparation.
-    max_attempts: i32,
-    /// Its acknowledged input, which admission requires; `None` until Scribe
-    /// acknowledges it.
-    pub input: Option<AcknowledgedInput>,
-}
-
-impl GroupedAdmission {
-    /// The owner's accepted authority with the SYSTEM actor the run serves.
-    #[must_use]
-    pub const fn authority(&self) -> &ExecutionAuthority {
-        &self.authority
-    }
-
-    /// The binding owner's root Card the execution serves.
-    #[must_use]
-    pub fn owner_card_uid(&self) -> Option<CardUid> {
-        self.target
-            .owner_card_uid
-            .and_then(|uid| CardUid::from_uuid(uid).ok())
-    }
 }
 
 /// One queued execution a Scribe-acknowledged input record admits: a
@@ -1128,7 +1014,7 @@ impl Admission {
         match self {
             Self::Submitted(submission) => submission.execution_id,
             Self::Scheduled(admission) => admission.job.execution_id,
-            Self::Grouped(admission) => admission.execution_id,
+            Self::Grouped(admission) => admission.job.execution_id,
             Self::PullRequest(admission) => admission.execution_id,
         }
     }
@@ -1140,7 +1026,7 @@ impl Admission {
         match self {
             Self::Submitted(submission) => submission.authority.attribution(),
             Self::Scheduled(admission) => admission.job.authority.attribution(),
-            Self::Grouped(admission) => admission.authority.attribution(),
+            Self::Grouped(admission) => admission.job.authority.attribution(),
             Self::PullRequest(admission) => admission.attribution,
         }
     }
@@ -2424,270 +2310,6 @@ impl VerifierExecutionQueue {
         .await
     }
 
-    /// Record the claimed pending group `due` as refused before admission:
-    /// one terminal errored group execution carrying `error`, serving the
-    /// owner's stored principal `owner` and recorded by the tenant SYSTEM
-    /// principal `system`.
-    ///
-    /// For an owner that is inactive or whose authority was rejected. The
-    /// execution asserts no accepted authority, pins no inputs or snapshot,
-    /// has no result, and is never claimed, so no Verifier runs and no
-    /// Operator is dispatched. The caller consumes the pending row in the
-    /// same transaction and commits; rolling back records nothing and leaves
-    /// the group pending.
-    ///
-    /// # Errors
-    /// Returns the database error when the insert fails, including when the
-    /// binding or its Verifier Card no longer exists, or a decode error when
-    /// the returned identity is malformed.
-    #[tracing::instrument(skip(self, conn, due, error), fields(operation = "verification.group.refuse", binding_id = %due.binding_id, group_id = %due.group_id, code = %error.code))]
-    pub async fn refuse_group(
-        &self,
-        conn: &mut TenantConn<'_>,
-        due: &DueGroup,
-        owner: PrincipalId,
-        system: PrincipalId,
-        error: &VerificationError,
-    ) -> Result<ExecutionId, SqlxError> {
-        timed("group_refuse", async {
-            self.record_refusal(conn, due.binding_id, &due.group_id, owner, system, error)
-                .await
-        })
-        .await
-    }
-
-    /// Record the prepared `admission` as refused, as [`Self::refuse_group`]
-    /// does, and consume the pending activity it was selected from, both only
-    /// while that activity's generation is still pending.
-    ///
-    /// For a selection found unadmittable after its preparation released the
-    /// pending row. Newer activity keeps the row, and records nothing, so its
-    /// own selection is judged instead. Returns the refused execution, `None`
-    /// when nothing was consumed. The caller commits.
-    ///
-    /// # Errors
-    /// The errors of [`Self::refuse_group`], and the database error when the
-    /// delete fails.
-    #[tracing::instrument(skip_all, fields(operation = "verification.group.refuse", binding_id = %admission.binding_id, group_id = %admission.group_id, code = %error.code))]
-    pub async fn refuse_grouped(
-        &self,
-        conn: &mut TenantConn<'_>,
-        admission: &GroupedAdmission,
-        error: &VerificationError,
-    ) -> Result<Option<ExecutionId>, SqlxError> {
-        timed("group_refuse", async {
-            let consumed = sqlx::query(CONSUME_GROUP_GENERATION_SQL)
-                .bind(admission.binding_id.as_uuid())
-                .bind(admission.group_id.as_str())
-                .bind(admission.generation)
-                .execute(&mut **conn.transaction())
-                .await?;
-            if consumed.rows_affected() == 0 {
-                return Ok(None);
-            }
-            let Attribution {
-                sub_principal_id,
-                act_principal_id,
-                ..
-            } = admission.authority.attribution();
-            self.record_refusal(
-                conn,
-                admission.binding_id,
-                &admission.group_id,
-                sub_principal_id,
-                act_principal_id,
-                error,
-            )
-            .await
-            .map(Some)
-        })
-        .await
-    }
-
-    /// Insert the terminal errored group execution of `binding_id` and
-    /// `group_id`, serving `owner` and recorded by `system`.
-    ///
-    /// # Errors
-    /// Returns the database error when the insert fails, including when the
-    /// binding or its Verifier Card no longer exists, or a decode error when
-    /// the returned identity is malformed.
-    async fn record_refusal(
-        &self,
-        conn: &mut TenantConn<'_>,
-        binding_id: BindingId,
-        group_id: &GroupId,
-        owner: PrincipalId,
-        system: PrincipalId,
-        error: &VerificationError,
-    ) -> Result<ExecutionId, SqlxError> {
-        let insert = INSERT_GROUP_ERROR_SQL;
-        let execution_id: Uuid = sqlx::query_scalar(insert)
-            .bind(ExecutionId::new_v7().as_uuid())
-            .bind(binding_id.as_uuid())
-            .bind(group_id.as_str())
-            .bind(owner.as_uuid())
-            .bind(system.as_uuid())
-            .bind(Json(error))
-            .bind(self.retry.max_attempts)
-            .fetch_one(&mut **conn.transaction())
-            .await?;
-        stored(ExecutionId::new(execution_id))
-    }
-
-    /// Prepare one group execution of `binding_id` judging `pinned` for
-    /// acknowledged admission, writing nothing.
-    ///
-    /// Verifier readiness and subject availability are enforced as for a
-    /// scheduled occurrence. The candidate serves the binding owner under
-    /// `authority`, freezes the binding's Trigger and Operators and the
-    /// snapshot's digest under a new execution ID, and consumes the pending
-    /// row at `generation` when admitted, or none when `None`. A snapshot
-    /// whose digest the binding and group already hold, whatever that
-    /// execution's status, is [`Prepared::Existing`]; distinct snapshots may
-    /// be outstanding together.
-    ///
-    /// # Errors
-    /// Returns the database error when a read fails, or a decode error when
-    /// a stored identity is malformed.
-    pub async fn prepare_group(
-        &self,
-        conn: &mut TenantConn<'_>,
-        binding_id: BindingId,
-        pinned: &PinnedGroup,
-        authority: &ExecutionAuthority,
-        generation: Option<Uuid>,
-    ) -> Result<Prepared<GroupedAdmission>, SqlxError> {
-        let target = match resolve_binding(conn, binding_id).await? {
-            Ok(target) => target,
-            Err(refusal) => return Ok(Prepared::Refused(refusal)),
-        };
-        if let Some(existing) =
-            Self::existing_snapshot(conn, binding_id, &pinned.group_id, &pinned.digest).await?
-        {
-            return Ok(Prepared::Existing(existing));
-        }
-        Ok(Prepared::Candidate(GroupedAdmission {
-            execution_id: ExecutionId::new_v7(),
-            binding_id,
-            group_id: pinned.group_id.clone(),
-            digest: pinned.digest,
-            target,
-            authority: authority.clone(),
-            generation,
-            max_attempts: self.retry.max_attempts,
-            input: None,
-        }))
-    }
-
-    /// Admit one acknowledged group execution on the caller's transaction
-    /// and consume the pending activity it was selected from.
-    ///
-    /// Inserts a `pending` execution under the prepared ID and frozen
-    /// identities, due at PostgreSQL's statement time, then fenced against
-    /// revocation by [`Self::fence_principals`]. A snapshot the binding
-    /// and group already hold, including an earlier admission of this
-    /// candidate, returns that execution as
-    /// [`EnqueueOutcome::AlreadyEnqueued`]; a binding deleted since
-    /// preparation is [`EnqueueRefusal::BindingNotFound`]. The pending row is
-    /// deleted only while it still holds the candidate's generation, so
-    /// newer activity, or a row recreated since, stays pending. The caller
-    /// commits.
-    ///
-    /// # Errors
-    /// Returns the database error when a statement fails, or a decode error
-    /// when a stored identity is malformed.
-    ///
-    /// # Panics
-    /// Never in practice: a ready Verifier's Card row exists, so its version
-    /// is present.
-    #[tracing::instrument(skip_all, fields(operation = "verification.group.accept", binding_id = %admission.binding_id, group_id = %admission.group_id))]
-    pub async fn accept_grouped(
-        &self,
-        conn: &mut TenantConn<'_>,
-        admission: &GroupedAdmission,
-    ) -> Result<Admitted<EnqueueOutcome>, SqlxError> {
-        timed("accept_grouped", async {
-            let target = &admission.target;
-            let attribution = admission.authority.attribution();
-            let inserted = sqlx::query_scalar::<_, Uuid>(INSERT_GROUP_SQL)
-                .bind(admission.execution_id.as_uuid())
-                .bind(target.verifier_card_uid)
-                .bind(
-                    target
-                        .verifier_version
-                        .as_deref()
-                        .expect("invariant: a ready Verifier has a Card version"),
-                )
-                .bind(target.card_uid)
-                .bind(target.owner_card_uid)
-                .bind(target.binding_id)
-                .bind(target.trigger_uid)
-                .bind(target.trigger_digest.as_deref())
-                .bind(&target.operators)
-                .bind(admission.group_id.as_str())
-                .bind(admission.digest.as_slice())
-                .bind(attribution.sub_principal_id.as_uuid())
-                .bind(attribution.act_principal_id.as_uuid())
-                .bind(Json(admission.authority.authority()))
-                .bind(admission.max_attempts)
-                .bind(admission.input.map(|input| input.digest.to_vec()))
-                .bind(admission.input.map(|input| input.admission_at))
-                .fetch_optional(&mut **conn.transaction())
-                .await?;
-            let mut cancelled = Vec::new();
-            let outcome = match inserted {
-                Some(execution_id) => {
-                    cancelled = self.fence_principals(conn, [attribution]).await?;
-                    EnqueueOutcome::Enqueued(stored(ExecutionId::new(execution_id))?)
-                }
-                None => match Self::existing_snapshot(
-                    conn,
-                    admission.binding_id,
-                    &admission.group_id,
-                    &admission.digest,
-                )
-                .await?
-                {
-                    Some(existing) => EnqueueOutcome::AlreadyEnqueued(existing),
-                    None => return Ok(Admitted::refused(EnqueueRefusal::BindingNotFound)),
-                },
-            };
-            if let Some(generation) = admission.generation {
-                sqlx::query(CONSUME_GROUP_GENERATION_SQL)
-                    .bind(admission.binding_id.as_uuid())
-                    .bind(admission.group_id.as_str())
-                    .bind(generation)
-                    .execute(&mut **conn.transaction())
-                    .await?;
-            }
-            Ok(Admitted { outcome, cancelled })
-        })
-        .await
-    }
-
-    /// The group execution of `binding_id` and `group_id` that already holds
-    /// snapshot `digest`, if any.
-    ///
-    /// # Errors
-    /// Returns the database error when the read fails, or a decode error when
-    /// the stored ID is malformed.
-    async fn existing_snapshot(
-        conn: &mut TenantConn<'_>,
-        binding_id: BindingId,
-        group_id: &GroupId,
-        digest: &[u8; 32],
-    ) -> Result<Option<ExecutionId>, SqlxError> {
-        let existing: Option<Uuid> = sqlx::query_scalar(EXISTING_SNAPSHOT_SQL)
-            .bind(binding_id.as_uuid())
-            .bind(group_id.as_str())
-            .bind(digest.as_slice())
-            .fetch_optional(&mut **conn.transaction())
-            .await?;
-        existing
-            .map(|existing| stored(ExecutionId::new(existing)))
-            .transpose()
-    }
-
     /// Claim up to `limit` runnable executions of the caller's tenant, each
     /// under its own fresh lease, in one statement.
     ///
@@ -3792,6 +3414,8 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
+    use super::completion::{PREVIOUS_GROUP_SQL, RECORD_GROUP_VERDICT_SQL};
+    use super::grouped::{HOLDERS_INSTALLED_SQL, HOLDERS_SQL};
     use super::publication::CURRENT_SQL;
     use super::scheduled::LIVE_OCCURRENCES_SQL;
     use super::{
@@ -3844,6 +3468,154 @@ mod pg_tests {
         }
         assert!(!reads.is_empty(), "the plan reads no executions: {plan}");
         reads
+    }
+
+    /// The index each scan of `plan` reads through, sorted.
+    ///
+    /// # Panics
+    /// Panics when the plan sorts, or reads a table other than by an index
+    /// condition.
+    fn index_probes(plan: &Value) -> Vec<&str> {
+        let mut probes = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            let kind = node["Node Type"].as_str().expect("a node type");
+            assert!(kind != "Sort" && kind != "Seq Scan", "{plan}");
+            if let Some(index) = node["Index Name"].as_str() {
+                assert!(node["Index Cond"].is_string(), "{plan}");
+                probes.push(index);
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        probes.sort_unstable();
+        probes
+    }
+
+    /// Plan the lookup `sql` of 1,000 selections of group `group`.
+    ///
+    /// # Panics
+    /// Panics when `EXPLAIN` fails.
+    async fn plan_holders(fixture: &PgFixture, sql: &str) -> Value {
+        let digests = vec![vec![7_u8; 32]; 1_000];
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let explain = AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}"));
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(explain)
+            .bind(vec![Uuid::now_v7(); digests.len()])
+            .bind(vec!["group"; digests.len()])
+            .bind(digests)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("lookup explains");
+        plan
+    }
+
+    /// On the installed schema a selection is found through its unique index
+    /// alone, however many executions its group and tenant have.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan sorts or reads the queue any other way.
+    #[tokio::test]
+    async fn selections_probe_the_snapshot_index_however_large_the_tenant() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        seed_stale(
+            &fixture,
+            Uuid::now_v7(),
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, owner_card_uid, binding_id, trigger_digest, group_id,
+                 group_snapshot_sha256, sub_principal_id, act_principal_id, authority, status,
+                 error, max_attempts, created_at, updated_at, settled_at, admission_at)
+             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                    'group', $2, $2, 'sha256:trigger', 'group',
+                    sha256(g::text::bytea), $2, $2, '{}', 'errored',
+                    '{}', 3, now(), now(), now(), now()
+               FROM generate_series(1, $3) AS g",
+        )
+        .await;
+        let plan = plan_holders(&fixture, HOLDERS_INSTALLED_SQL).await;
+        assert_eq!(
+            index_probes(&plan),
+            ["verifier_executions_group_snapshot"],
+            "{plan}"
+        );
+    }
+
+    /// On the retirement schema a selection is found by its primary key alone.
+    /// A verdict finds its own selection by execution and its group's baseline
+    /// by the one-baseline index, not through the group's other selections.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan sorts or reads a table any other way.
+    #[tokio::test]
+    async fn selections_and_baselines_probe_by_index_however_large_the_group() {
+        let fixture = PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.verification_group_selections")
+            .execute(&superuser)
+            .await
+            .expect("empty mapping analyzes");
+        seed_stale(
+            &fixture,
+            Uuid::now_v7(),
+            "WITH jobs AS (
+                 INSERT INTO wyrd.verification_queue (
+                     execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                     origin, owner_card_uid, binding_id, trigger_digest, group_id,
+                     sub_principal_id, act_principal_id, authority, status, error,
+                     max_attempts, created_at, updated_at, settled_at, admission_at)
+                 SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                        'group', $2, $2, 'sha256:trigger', 'group', $2, $2, '{}', 'errored',
+                        '{}', 3, now(), now(), now(), now()
+                   FROM generate_series(1, $3)
+                 RETURNING execution_id)
+             INSERT INTO wyrd.verification_group_selections (
+                 data_tenant_id, binding_id, group_id, selection_sha256, execution_id,
+                 baseline_verdict, baseline_result_id)
+             SELECT $1, $2, 'group', sha256(n::text::bytea), execution_id,
+                    CASE WHEN n = 1 THEN 'passed' END, CASE WHEN n = 1 THEN $2 END
+               FROM (SELECT execution_id, row_number() OVER () AS n FROM jobs) numbered",
+        )
+        .await;
+        let plan = plan_holders(&fixture, HOLDERS_SQL).await;
+        assert_eq!(
+            index_probes(&plan),
+            ["verification_group_selections_pkey"],
+            "{plan}"
+        );
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let by_execution = "verification_group_selections_execution";
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {PREVIOUS_GROUP_SQL}"
+        )))
+        .bind(Uuid::now_v7())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("comparison explains");
+        assert_eq!(
+            index_probes(&plan),
+            [
+                "verification_group_selections_baseline",
+                by_execution,
+                by_execution
+            ],
+            "{plan}"
+        );
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {RECORD_GROUP_VERDICT_SQL}"
+        )))
+        .bind(Uuid::now_v7())
+        .bind("passed")
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("record explains");
+        let probes = index_probes(&plan);
+        assert_eq!(probes.len(), 2, "{plan}");
+        assert!(probes.contains(&by_execution), "{plan}");
     }
 
     /// The idempotency lookup probes `verifier_runs_manual_idempotency` once

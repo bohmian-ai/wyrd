@@ -143,7 +143,7 @@ async fn admission_moves_only_the_state_it_was_prepared_from(fixture: PgFixture)
     conn.commit().await.expect("replay commits");
 
     let mut conn = fixture.tenant_conn().await.expect("groups open");
-    let (group_binding, activity) = group_end(&mut conn, &actor, &owner).await;
+    let (group_binding, activity) = group_end(&mut conn, &actor, &owner, &[]).await;
     let authority = background(&mut conn, principal).await;
     conn.commit().await.expect("group setup commits");
     let activity = [activity];
@@ -175,7 +175,7 @@ async fn admission_moves_only_the_state_it_was_prepared_from(fixture: PgFixture)
         .expect("group prepares")
     {
         Prepared::Candidate(mut admission) => {
-            admission.input = Some(acknowledged());
+            admission.job.input = Some(acknowledged());
             admission
         }
         other => panic!("expected a group candidate, got {other:?}"),
@@ -191,21 +191,15 @@ async fn admission_moves_only_the_state_it_was_prepared_from(fixture: PgFixture)
     let updated = prepare(&mut conn, &snapshot(1), due.generation).await;
     conn.commit().await.expect("poller commits");
     let mut conn = fixture.tenant_conn().await.expect("writer opens");
-    queue
-        .accept_grouped(&mut conn, &updated)
-        .await
-        .expect("admission answers");
+    admit_group(&queue, &mut conn, &updated).await;
     conn.rollback().await.expect("writer rolls back");
     let mut conn = fixture.tenant_conn().await.expect("writer opens");
+    assert_eq!(latest(&queue, &mut conn, group_binding).await, None);
     assert_eq!(pending_groups(&mut conn, group_binding).await, 1);
     record(&mut conn).await;
     assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &updated)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(updated.execution_id)
+        admit_group(&queue, &mut conn, &updated).await,
+        EnqueueOutcome::Enqueued(updated.job.execution_id)
     );
     assert_eq!(
         pending_groups(&mut conn, group_binding).await,
@@ -221,12 +215,8 @@ async fn admission_moves_only_the_state_it_was_prepared_from(fixture: PgFixture)
         .expect("row consumed");
     record(&mut conn).await;
     assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &recreated)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(recreated.execution_id)
+        admit_group(&queue, &mut conn, &recreated).await,
+        EnqueueOutcome::Enqueued(recreated.job.execution_id)
     );
     assert_eq!(
         pending_groups(&mut conn, group_binding).await,
@@ -239,12 +229,8 @@ async fn admission_moves_only_the_state_it_was_prepared_from(fixture: PgFixture)
     let winner = prepare(&mut conn, &current, due.generation).await;
     let loser = prepare(&mut conn, &current, due.generation).await;
     assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &winner)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(winner.execution_id)
+        admit_group(&queue, &mut conn, &winner).await,
+        EnqueueOutcome::Enqueued(winner.job.execution_id)
     );
     assert_eq!(
         pending_groups(&mut conn, group_binding).await,
@@ -252,12 +238,8 @@ async fn admission_moves_only_the_state_it_was_prepared_from(fixture: PgFixture)
         "the current generation is consumed"
     );
     assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &loser)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::AlreadyEnqueued(winner.execution_id),
+        admit_group(&queue, &mut conn, &loser).await,
+        EnqueueOutcome::AlreadyEnqueued(winner.job.execution_id),
         "same content accepts once"
     );
     conn.commit().await.expect("groups commit");
@@ -381,4 +363,118 @@ async fn decided_occurrences_are_answered_in_one_read_after_retirement() {
         assert_eq!(naming("last_execution_id"), 1, "{statements:?}");
         assert_eq!(naming("verification_queue"), 0, "{statements:?}");
     }
+}
+
+/// A selection stays recognized once its published job is removed. One and
+/// fifty are each found in one read of the group's own mapping, naming exactly
+/// the executions they were admitted as; preparing or admitting one again
+/// queues nothing, keeps newer activity pending and leaves the binding's
+/// latest execution alone. Changed content is admitted, once of two equal
+/// candidates in a batch. Admitting costs the same statements at either size.
+///
+/// # Panics
+/// Panics when a selection is admitted twice, answered with another
+/// execution, consumes newer activity or moves the binding, or a statement
+/// count grows with the batch.
+#[tokio::test]
+async fn a_selection_is_recognized_after_its_job_is_removed() {
+    let capture = StatementCapture::installed(&["measured", "verification.group.holders"]);
+    let fixture = PgFixture::start_with_verification_retirement()
+        .await
+        .expect("fixture starts");
+    let actor = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (owner, principal) = declare_service(&mut conn, &actor, "svc").await;
+    let (binding, activity) = group_end(&mut conn, &actor, &owner, &[]).await;
+    let authority = background(&mut conn, principal).await;
+    let prepare = async |conn: &mut TenantConn<'_>, snapshot: &PinnedGroup| {
+        let prepared = queue.prepare_group(conn, binding, snapshot, &authority, None);
+        prepared.await.expect("group prepares")
+    };
+    let candidate = async |conn: &mut TenantConn<'_>, snapshot: &PinnedGroup| {
+        let Prepared::Candidate(mut admission) = prepare(conn, snapshot).await else {
+            panic!("a new selection is a candidate");
+        };
+        admission.job.input = Some(acknowledged());
+        admission
+    };
+
+    let mut admissions = Vec::new();
+    let mut snapshots = Vec::new();
+    for _ in 0..51 {
+        let snapshot = pinned(binding, "order-1", &[(ExecutionId::new_v7(), None)]);
+        admissions.push(candidate(&mut conn, &snapshot).await);
+        snapshots.push(snapshot);
+    }
+    let offered: Vec<_> = admissions.iter().collect();
+    let mut costs = Vec::new();
+    for batch in [&offered[..1], &offered[1..]] {
+        capture.take();
+        let admitted = queue
+            .accept_grouped(&mut conn, batch)
+            .instrument(tracing::info_span!("measured"))
+            .await
+            .expect("selections admit");
+        costs.push(capture.take().len());
+        let expected: Vec<_> = batch
+            .iter()
+            .map(|a| EnqueueOutcome::Enqueued(a.job.execution_id))
+            .collect();
+        assert_eq!(admitted.outcome, expected);
+    }
+    assert_eq!(costs[0], costs[1], "one selection costs what fifty do");
+    let last = latest(&queue, &mut conn, binding).await;
+    assert!(offered.iter().any(|a| Some(a.job.execution_id) == last));
+
+    sqlx::query("DELETE FROM wyrd.verification_queue")
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the jobs are removed");
+    queue
+        .record_group_activity(&mut conn, &[activity])
+        .await
+        .expect("newer activity records");
+
+    capture.take();
+    assert_eq!(
+        prepare(&mut conn, &snapshots[7]).await,
+        Prepared::Existing(admissions[7].job.execution_id)
+    );
+    let statements = capture.take();
+    assert_eq!(statements.len(), 1, "one lookup: {statements:?}");
+    assert!(!statements[0].1.contains("verification_queue"));
+    let mut costs = Vec::new();
+    for batch in [&offered[..1], &offered[1..]] {
+        capture.take();
+        let repeated = queue
+            .accept_grouped(&mut conn, batch)
+            .instrument(tracing::info_span!("measured"))
+            .await
+            .expect("repeats answer");
+        costs.push(capture.take().len());
+        let expected: Vec<_> = batch
+            .iter()
+            .map(|a| EnqueueOutcome::AlreadyEnqueued(a.job.execution_id))
+            .collect();
+        assert_eq!(repeated.outcome, expected);
+    }
+    assert_eq!(costs[0], costs[1], "one repeat costs what fifty do");
+    assert_eq!(execution_count(&mut conn).await, 0);
+    assert_eq!(pending_groups(&mut conn, binding).await, 1);
+    assert_eq!(latest(&queue, &mut conn, binding).await, last);
+
+    let changed = pinned(binding, "order-1", &[(ExecutionId::new_v7(), None)]);
+    let first = candidate(&mut conn, &changed).await;
+    let second = candidate(&mut conn, &changed).await;
+    let admitted = queue.accept_grouped(&mut conn, &[&first, &second]).await;
+    let execution = first.job.execution_id;
+    assert_eq!(
+        admitted.expect("changed content admits").outcome,
+        [
+            EnqueueOutcome::Enqueued(execution),
+            EnqueueOutcome::AlreadyEnqueued(execution)
+        ]
+    );
+    assert_eq!(latest(&queue, &mut conn, binding).await, Some(execution));
 }

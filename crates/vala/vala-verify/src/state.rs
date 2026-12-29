@@ -970,6 +970,8 @@ fn receipt(
 }
 
 impl<W: HistoryRecording> Checkpoints for RunState<W> {
+    /// A queued execution's history has a fixed maximum, so the engine must
+    /// hold room from [`Checkpoints::admit`] before it starts work it records.
     const LIMITED: bool = true;
 
     type Room = KeptRoom<W>;
@@ -1260,6 +1262,8 @@ impl<W: HistoryRecording> Checkpoints for RunState<W> {
 }
 
 impl<W: HistoryRecording> SessionState for RunState<W> {
+    /// Turns share the execution's bounded history, so a session must call
+    /// [`SessionState::admits_turn`] before each model call.
     const LIMITED: bool = true;
 
     /// The live state's checkpoint, which may not be accepted yet.

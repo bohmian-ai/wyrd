@@ -3062,6 +3062,11 @@ mod unit_tests {
         );
     }
 
+    /// A redelivered intake keeps its batch key, so its rows are stored once,
+    /// and another intake never takes that key.
+    ///
+    /// # Panics
+    /// Panics when one id yields two keys or two ids share one.
     #[test]
     fn intake_batch_key_is_deterministic_and_distinct() {
         let a = intake_batch_key("intake-1");

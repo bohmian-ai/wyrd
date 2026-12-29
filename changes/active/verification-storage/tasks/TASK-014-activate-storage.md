@@ -45,9 +45,9 @@ stand for everything but that. CI repeats them on the committed tree.
 | `bifrost-storage` and `bifrost-oracle` with Postgres, including the `integration` binary | 929 passed, with an earlier form of change 8 |
 | Library tests of 17 affected crates | 2,853 of 2,854 passed; see the unrelated failure below |
 | Rust SDK, selected cases | 25 journeys and 6 `deferred_evidence` and `verification_capacity` cases passed |
-| Python SDK, selected cases | 24 journeys passed, and the cancellation and capacity cases. `test_deferred_evidence.py`: 2 passed and `test_a_person_approves_the_pending_signoff` failed on the test helper described below. **Not rerun** |
+| Python SDK, selected cases | 24 journeys passed, and the cancellation and capacity cases. `test_deferred_evidence.py`: 2 passed and `test_a_person_approves_the_pending_signoff` failed on the test helper described below. It passed in the [round 1 repair](#round-1-repair) |
 | TypeScript SDK, selected cases | 17 journeys passed. Deferred evidence, capacity and durable work were **not run** |
-| MCP `discovery`, `query`, `verification` | 46 cases passed. `github`: 3 passed and `an_agent_approves_a_pending_signoff` failed on a retryable 503. The test now retries it. It compiles and was **not rerun** |
+| MCP `discovery`, `query`, `verification` | 46 cases passed. `github`: 3 passed and `an_agent_approves_a_pending_signoff` failed on a retryable 503. The test now retries it, and passed in the [round 1 repair](#round-1-repair) |
 | CLI `query_server_journey`, `github_journey`, `operator_journey` | 8 passed |
 | `wyrd-rust-examples` | 10 passed |
 | `mise exec -- cargo clippy --locked` over every changed package, `--all-targets --keep-going -- -D warnings` | exit 0, no warnings (after) |
@@ -121,8 +121,8 @@ role changed.
 - CI is **pending**. This change is mixed, so CI selects every `gate:*`
   shard. Full journey families, browser journeys and the workspace `lints`
   were not run locally, by maintainer instruction. CI must supply the
-  first pass of the MCP and Python approval cases and of the TypeScript
-  deferred evidence, capacity and durable work cases.
+  first pass of the TypeScript deferred evidence, capacity and durable work
+  cases.
 - `experiments::tests::resume_run_seeds_parameter_and_upload_caches_from_readback`
   in `wyrd-client` fails on a missing `run_sequence`. This change touches
   neither that file nor its contract. It was not run on the base.
@@ -141,6 +141,26 @@ role changed.
 - Hosted performance is unmeasured.
 - Inactive packets and past records still name removed tests, such as
   `platform-console/acceptance.md` and TASK-005 and TASK-007 here.
+
+### Round 1 repair
+
+Tested on the diff over `ad11e871c2` that this commit holds. It adds only
+rustdoc, so Clippy was not repeated.
+
+- **F1.** Both repaired approval cases were rerun alone, each on a rebuilt
+  extension or binary, and passed without further changes. The MCP case
+  fails if an agent's approval stops resuming the waiting execution, or if a
+  read fails with anything but the documented visibility 503. The Python
+  case fails if the approved execution does not pass, or if its status, pull
+  request, result or delivery changes once its queue row is gone.
+- **F2.** Both `LIMITED` constants in `vala-verify/src/state.rs` and
+  `intake_batch_key_is_deterministic_and_distinct` now have rustdoc.
+
+| Command | Result |
+|---|---|
+| `cargo nextest run --locked --profile journey --run-ignored=all --no-tests=fail -p wyrd-mcp --test mcp -E 'test(=github::pg_tests::an_agent_approves_a_pending_signoff)'`, through `mise exec` and `with-test-postgres.sh` after `db:migrate:all:inner` | 1 passed |
+| After `py:setup` and `build:server`, the same wrapper around `uv run python -m pytest -v -m "integration and not identity and not local_dev" tests/integration/test_deferred_evidence.py::test_a_person_approves_the_pending_signoff` | 1 passed |
+| `mise run fmt:check`, `mise exec -- git diff --check` | passed |
 
 ## Acceptance
 
@@ -252,7 +272,7 @@ role changed.
    |---|---|---|---|
    | HTTP | `enqueued_executions_replay_conflict_and_read_back` | `direct_execution_refusals_are_stable`, `verification_state_is_tenant_isolated` | `direct_execution_waits_end_at_the_arrival_deadline`, `cancelling_a_waiting_execution_ends_its_input_waits` |
    | CLI | `query_command_reads_seeded_table`, `ci_publishes_deferred_evidence_through_the_cli` | `query_command_denial_preserves_problem_without_read_decision` | `a_person_approves_a_pending_signoff_through_the_cli` reads the waiting execution. No local case ran `execution cancel` |
-   | MCP | `an_agent_enqueues_a_verifier_and_reads_its_result` | `direct_execution_is_authorized_by_rbac_alone`, `retired_verification_contracts_are_refused` | `execution_waits_and_refusals_follow_hosted_capacity`, `an_agent_approves_a_pending_signoff` (**pending CI**) |
+   | MCP | `an_agent_enqueues_a_verifier_and_reads_its_result` | `direct_execution_is_authorized_by_rbac_alone`, `retired_verification_contracts_are_refused` | `execution_waits_and_refusals_follow_hosted_capacity`, `an_agent_approves_a_pending_signoff` |
    | Rust | `grouped_refund_changes_verdict` | `predicates_are_typed_bounded_and_tenant_scoped` | `refinement_progresses_while_persistence_is_held`, `verify_waits_for_hosted_memory_then_passes`, `a_person_approves_the_pending_signoff` |
    | Python | `test_grouped_refund_changes_verdict`, `test_docsite_scheduled_verification_example` | `test_predicates_are_typed_bounded_and_tenant_scoped` | `test_held_execution_reads_and_downloads_its_publications_and_cancels`, `test_verify_waits_for_hosted_memory_then_passes` |
    | TypeScript | `grouped refund changes verdict`, `judges each scheduled window` | `predicates are typed bounded and tenant scoped` | `verify_waits_for_hosted_memory_then_passes` and `published evidence resumes the waiting execution` (both **pending CI**) |

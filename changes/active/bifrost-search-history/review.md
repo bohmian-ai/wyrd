@@ -73,3 +73,19 @@ remain:
 
 Returned to the writer for focused repair of B1 and B2 and independent
 re-review.
+
+## TASK-001 · Round 3
+
+**FIX_REQUIRED.** Independent review of `38d5252c4..c89a9212d` (tested code
+`607e811cb`) closed B2 and all four prior B1 sites. Two sibling REQ-006
+interruption paths remain:
+
+1. **B1a (`json.rs:87–93, 245–266`):** Reporting threshold drift on multi-byte
+   escapes (`\u0061`) lets an escaped string cross 64 KiB without checking
+   cancellation.
+2. **B1b (`frames.rs:308–317`):** `FrameDecoder::decode` meters `raw_len` once
+   before both zero-initializing via `resize` and decompressing, allowing two
+   64 KiB passes between cancellation checks.
+
+Returned to the writer for focused repair of B1a and B1b and independent
+re-review.

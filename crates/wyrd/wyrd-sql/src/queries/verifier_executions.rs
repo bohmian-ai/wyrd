@@ -23,7 +23,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::types::{Json, Uuid};
-use sqlx::{Error as SqlxError, Row as _};
+use sqlx::Error as SqlxError;
 use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
@@ -54,6 +54,7 @@ pub(crate) mod jobs;
 mod progress;
 mod publication;
 mod pull_requests;
+mod scheduled;
 
 pub use jobs::Job;
 pub use progress::{
@@ -66,6 +67,7 @@ pub use pull_requests::{
     PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
     PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
+pub use scheduled::ScheduledAdmission;
 
 /// Resolve a binding target's frozen identities and readiness.
 const RESOLVE_BINDING_SQL: &str = r"
@@ -79,26 +81,6 @@ const RESOLVE_BINDING_SQL: &str = r"
       FROM wyrd.verification_bindings b
       LEFT JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
      WHERE b.binding_id = $1
-";
-
-/// Find the live execution of each scheduled occurrence `($1, $2, $3)`, by
-/// binding and exact window. A binding the tenant does not hold returns no
-/// row, and an occurrence without a live execution a NULL one. An occurrence
-/// is admitted only after its window ends, so `verifier_executions_by_binding`
-/// is read from that instant on rather than over the binding's whole history.
-const LIVE_OCCURRENCES_SQL: &str = r"
-    SELECT o.ordinal, q.execution_id
-      FROM unnest($1::uuid[], $2::timestamptz[], $3::timestamptz[]) WITH ORDINALITY
-           AS o(binding_id, window_start, window_end, ordinal)
-      JOIN wyrd.verification_bindings b ON b.binding_id = o.binding_id
-      LEFT JOIN LATERAL (
-           SELECT e.execution_id FROM wyrd.verification_queue e
-            WHERE e.binding_id = o.binding_id
-              AND e.created_at >= o.window_end
-              AND e.origin = 'schedule'
-              AND e.window_start = o.window_start
-              AND e.window_end = o.window_end
-            LIMIT 1) q ON TRUE
 ";
 
 /// Insert a batch of submitted executions, column by column: each row is
@@ -357,16 +339,6 @@ const ADVANCE_CURSOR_SQL: &str = r"
     UPDATE wyrd.verification_bindings
        SET next_run_at = $2
      WHERE binding_id = $1
-";
-
-/// Move a binding's cursor to `$2` only while it still holds `$3`, the due
-/// time an occurrence was prepared from. Whoever moves it decides the
-/// occurrence; a replayed admission, or one whose schedule was edited, moves
-/// nothing.
-const ADVANCE_EXPECTED_CURSOR_SQL: &str = r"
-    UPDATE wyrd.verification_bindings
-       SET next_run_at = $2
-     WHERE binding_id = $1 AND next_run_at = $3
 ";
 
 /// Claim up to `$2` of the oldest due, retry-due, or lease-expired executions,
@@ -1046,35 +1018,6 @@ pub enum Prepared<T> {
     Existing(ExecutionId),
     /// The target refused the work.
     Refused(EnqueueRefusal),
-}
-
-/// One prepared scheduled occurrence, admitted by
-/// [`VerifierExecutionQueue::accept_scheduled`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScheduledAdmission {
-    /// The execution that verifies it.
-    pub job: Job,
-    /// The scheduled binding.
-    pub binding_id: BindingId,
-    /// The occurrence's fixed window.
-    pub window: DriftWindow,
-    /// The due time the binding must still hold when this is admitted.
-    due_at: DateTime<Utc>,
-    /// The due time admission moves the binding to, always after `due_at`.
-    next_run_at: DateTime<Utc>,
-}
-
-impl ScheduledAdmission {
-    /// The tick reporting `outcome` for this occurrence.
-    #[must_use]
-    pub fn tick(&self, outcome: ScheduleOutcome) -> ScheduleTick {
-        ScheduleTick {
-            binding_id: self.binding_id,
-            due_at: self.due_at,
-            outcome,
-            next_run_at: Some(self.next_run_at),
-        }
-    }
 }
 
 /// One prepared group snapshot: its execution ID and everything frozen at
@@ -2210,183 +2153,6 @@ impl VerifierExecutionQueue {
             );
         }
         Ok(cancelled)
-    }
-
-    /// Prepare the occurrence of a scheduled binding due at `due_at` for
-    /// acknowledged admission, writing nothing.
-    ///
-    /// Resolves the binding in the caller's tenant and freezes its owner,
-    /// subject, Verifier, Trigger, and Operators with `authority` under a new
-    /// execution ID. It refuses a missing binding, an unavailable or unready
-    /// Verifier, or an unavailable subject. Admission moves the binding from
-    /// `due_at` to `next_run_at`, and that move is what decides the
-    /// occurrence, so nothing is prepared without a later `next_run_at`.
-    ///
-    /// # Errors
-    /// Returns [`SqlxError::InvalidArgument`] when `next_run_at` is not later
-    /// than `due_at`, the database error when a read fails, or a decode error
-    /// when stored identities are malformed.
-    pub async fn prepare_scheduled(
-        &self,
-        conn: &mut TenantConn<'_>,
-        binding_id: BindingId,
-        window: DriftWindow,
-        authority: &ExecutionAuthority,
-        due_at: DateTime<Utc>,
-        next_run_at: DateTime<Utc>,
-    ) -> Result<Result<ScheduledAdmission, EnqueueRefusal>, SqlxError> {
-        if next_run_at <= due_at {
-            return Err(SqlxError::InvalidArgument(format!(
-                "the next due time {next_run_at} is not after {due_at}"
-            )));
-        }
-        Ok(resolve_binding(conn, binding_id)
-            .await?
-            .map(|target| ScheduledAdmission {
-                job: Job {
-                    execution_id: ExecutionId::new_v7(),
-                    target,
-                    authority: authority.clone(),
-                    max_attempts: self.retry.max_attempts,
-                    input: None,
-                },
-                binding_id,
-                window,
-                due_at,
-                next_run_at,
-            }))
-    }
-
-    /// Admit acknowledged scheduled occurrences on the caller's transaction,
-    /// answering each in order.
-    ///
-    /// An occurrence is admitted by moving its binding from the due time it
-    /// was prepared from, so of competing candidates exactly one is: its job
-    /// is queued `pending` under the prepared ID and frozen identities, due
-    /// at PostgreSQL's statement time, then fenced against revocation by
-    /// [`Self::fence_principals`]. The caller commits both or neither. A
-    /// caller holding several bindings passes them in binding order, which is
-    /// the order they lock in.
-    ///
-    /// Every other occurrence was already decided, by an earlier admission of
-    /// the same candidate or by another one, and changes nothing. One read
-    /// answers them all: [`EnqueueOutcome::AlreadyEnqueued`] with the live
-    /// execution of exactly that window, [`EnqueueRefusal::BindingNotFound`]
-    /// when the binding is gone, and otherwise
-    /// [`EnqueueOutcome::Unresolved`].
-    ///
-    /// # Errors
-    /// Returns the database error when a statement fails, or a decode error
-    /// when a stored identity is malformed.
-    ///
-    /// # Panics
-    /// As [`Self::enqueue`].
-    #[tracing::instrument(skip_all, fields(operation = "verification.executions.accept_scheduled", occurrences = admissions.len()))]
-    pub async fn accept_scheduled(
-        &self,
-        conn: &mut TenantConn<'_>,
-        admissions: &[&ScheduledAdmission],
-    ) -> Result<Admitted<Vec<EnqueueOutcome>>, SqlxError> {
-        timed("accept_scheduled", async {
-            let mut outcomes = Vec::with_capacity(admissions.len());
-            let mut enqueued = Vec::new();
-            let mut decided = Vec::new();
-            for (position, admission) in admissions.iter().enumerate() {
-                if Self::advance_expected(conn, admission).await? {
-                    let (job, window) = (&admission.job, Some(&admission.window));
-                    Self::enqueue(conn, job, ExecutionOrigin::Schedule, window).await?;
-                    enqueued.push(job.authority.attribution());
-                    outcomes.push(EnqueueOutcome::Enqueued(job.execution_id));
-                } else {
-                    decided.push(position);
-                    outcomes.push(EnqueueOutcome::Refused(EnqueueRefusal::BindingNotFound));
-                }
-            }
-            let mut cancelled = Vec::new();
-            if !enqueued.is_empty() {
-                cancelled = self.fence_principals(conn, enqueued).await?;
-            }
-            if !decided.is_empty() {
-                let occurrences: Vec<_> = decided.iter().map(|at| admissions[*at]).collect();
-                for (nth, live) in Self::live_occurrences(conn, &occurrences).await? {
-                    outcomes[decided[nth]] =
-                        live.map_or(EnqueueOutcome::Unresolved, EnqueueOutcome::AlreadyEnqueued);
-                }
-            }
-            Ok(Admitted {
-                outcome: outcomes,
-                cancelled,
-            })
-        })
-        .await
-    }
-
-    /// Settle the occurrence `admission` prepared as skipped for `skip`,
-    /// moving its cursor only while that still holds the value it was
-    /// prepared from. The caller commits.
-    ///
-    /// # Errors
-    /// Returns the database error when the update fails.
-    pub async fn skip_scheduled(
-        &self,
-        conn: &mut TenantConn<'_>,
-        admission: &ScheduledAdmission,
-        skip: ScheduleSkip,
-    ) -> Result<ScheduleTick, SqlxError> {
-        Self::advance_expected(conn, admission).await?;
-        Ok(admission.tick(ScheduleOutcome::Skipped(skip)))
-    }
-
-    /// Move the binding `admission` was prepared for to its next due time and
-    /// answer whether it still held the one it was prepared from.
-    ///
-    /// # Errors
-    /// Returns the database error when the update fails.
-    async fn advance_expected(
-        conn: &mut TenantConn<'_>,
-        admission: &ScheduledAdmission,
-    ) -> Result<bool, SqlxError> {
-        let moved = sqlx::query(ADVANCE_EXPECTED_CURSOR_SQL)
-            .bind(admission.binding_id.as_uuid())
-            .bind(admission.next_run_at)
-            .bind(admission.due_at)
-            .execute(&mut **conn.transaction())
-            .await?;
-        Ok(moved.rows_affected() == 1)
-    }
-
-    /// The live execution of each of `occurrences`, by position; one whose
-    /// binding the tenant does not hold is left out.
-    ///
-    /// # Errors
-    /// Returns the database error when the read fails, or a decode error when
-    /// a stored ID is malformed.
-    #[tracing::instrument(
-        name = "verification.schedule.prior.live",
-        skip_all,
-        fields(occurrences = occurrences.len())
-    )]
-    async fn live_occurrences(
-        conn: &mut TenantConn<'_>,
-        occurrences: &[&ScheduledAdmission],
-    ) -> Result<Vec<(usize, Option<ExecutionId>)>, SqlxError> {
-        let each = || occurrences.iter();
-        let rows = sqlx::query(LIVE_OCCURRENCES_SQL)
-            .bind(each().map(|o| o.binding_id.as_uuid()).collect::<Vec<_>>())
-            .bind(each().map(|o| o.window.start).collect::<Vec<_>>())
-            .bind(each().map(|o| o.window.end).collect::<Vec<_>>())
-            .fetch_all(&mut **conn.transaction())
-            .await?;
-        rows.into_iter()
-            .map(|row| {
-                let ordinal: i64 = row.try_get("ordinal")?;
-                let live = row
-                    .try_get::<Option<Uuid>, _>("execution_id")?
-                    .map(|id| stored(ExecutionId::new(id)))
-                    .transpose()?;
-                Ok((stored(usize::try_from(ordinal - 1))?, live))
-            })
-            .collect()
     }
 
     /// Lock and decide the earliest due scheduled binding of the caller's
@@ -4111,5 +3877,290 @@ mod tests {
     }
 }
 
+/// Postgres-backed plan checks of the accept statements, skipped by the fast
+/// lanes.
 #[cfg(test)]
-mod pg_tests;
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::scheduled::LIVE_OCCURRENCES_SQL;
+    use super::{
+        BINDING_TARGETS_INSTALLED_SQL, BINDING_TARGETS_SQL, KEYED_EXECUTIONS_SQL,
+        RUNNABLE_TENANTS_SQL,
+    };
+
+    /// Executions seeded before a plan is read; enough that reading the whole
+    /// tenant is the plan a row-estimate join picks.
+    const SEEDED: i32 = 100_000;
+
+    /// Analyze `verification_queue` while empty, then insert [`SEEDED`] rows
+    /// for the fixture's tenant through `insert`, which binds the tenant as
+    /// `$1`, `principal` as `$2`, and the row count as `$3`. Statistics are
+    /// left stale, as on a table that filled after its last analyze.
+    ///
+    /// # Panics
+    /// Panics when analyzing, seeding, or committing fails.
+    async fn seed_stale(fixture: &PgFixture, principal: Uuid, insert: &'static str) {
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.verification_queue")
+            .execute(&superuser)
+            .await
+            .expect("empty table analyzes");
+        let mut seed = superuser.begin().await.expect("seed transaction");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        sqlx::query(insert)
+            .bind(fixture.data_tenant_id().as_uuid())
+            .bind(principal)
+            .bind(SEEDED)
+            .execute(&mut *seed)
+            .await
+            .expect("executions seed");
+        seed.commit().await.expect("seed commits");
+    }
+
+    /// Every node of `plan` that reads `verification_queue`, as its node
+    /// type and index name.
+    fn execution_reads(plan: &Value) -> Vec<(Value, Value)> {
+        let mut reads = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            if node["Relation Name"] == "verification_queue" {
+                reads.push((node["Node Type"].clone(), node["Index Name"].clone()));
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        assert!(!reads.is_empty(), "the plan reads no executions: {plan}");
+        reads
+    }
+
+    /// The idempotency lookup probes `verifier_runs_manual_idempotency` once
+    /// per key and reads `verification_queue` through nothing else, even
+    /// when the table was analyzed empty and then filled, so a batch's cost
+    /// never follows the tenant's execution count.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan reads `verification_queue` other than through that index.
+    #[tokio::test]
+    async fn keyed_lookup_probes_the_idempotency_index_however_large_the_tenant() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let principal = Uuid::now_v7();
+        seed_stale(
+            &fixture,
+            principal,
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, status, error,
+                 max_attempts, created_at, updated_at, settled_at, idempotency_key,
+                 request_sha256, admission_at)
+             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                    'manual', $2, $2, '{}', 'errored', '{}', 3, now(), now(), now(),
+                    'key-' || g, '\\x00', now()
+               FROM generate_series(1, $3) AS g",
+        )
+        .await;
+
+        let keys: Vec<String> = (1..=1_000).map(|key| format!("key-{}", key * 50)).collect();
+        let principals = vec![principal; keys.len()];
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {KEYED_EXECUTIONS_SQL}"
+        )))
+        .bind(&principals)
+        .bind(&principals)
+        .bind(&keys)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("lookup explains");
+
+        for (node, index) in execution_reads(&plan) {
+            assert!(
+                node == "Index Scan" && index == "verifier_runs_manual_idempotency",
+                "{node} via {index} in {plan}"
+            );
+        }
+    }
+
+    /// The runnable-tenant scan reads `verification_queue` only through its
+    /// claim indexes, never the table or a bitmap of the backlog, so each
+    /// claim round costs the tenants with work and not the rows queued.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan reads `verification_queue` other than through
+    /// `verifier_runs_due` or `verifier_runs_leased`.
+    #[tokio::test]
+    async fn runnable_scan_walks_the_claim_indexes_however_large_the_backlog() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        seed_stale(
+            &fixture,
+            Uuid::now_v7(),
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, status,
+                 max_attempts, next_attempt_at, created_at, updated_at,
+                 accepted_revision, accepted_digest, admission_at)
+             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
+                    'manual', $2, $2, '{}', 'pending', 3, now() - g * INTERVAL '1 ms',
+                    now(), now(), 0, sha256('input'), now()
+               FROM generate_series(1, $3) AS g",
+        )
+        .await;
+
+        let operator = fixture.superuser_pool().expect("superuser pool");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {RUNNABLE_TENANTS_SQL}"
+        )))
+        .fetch_one(&operator)
+        .await
+        .expect("scan explains");
+
+        for (node, index) in execution_reads(&plan) {
+            assert!(
+                (node == "Index Only Scan" || node == "Index Scan")
+                    && matches!(
+                        index.as_str(),
+                        Some("verifier_runs_due" | "verifier_runs_leased")
+                    ),
+                "{node} via {index} in {plan}"
+            );
+        }
+    }
+
+    /// Seed 5,000 scheduled bindings sharing [`SEEDED`] executions, half of
+    /// them one binding's, and return that busiest binding.
+    ///
+    /// # Panics
+    /// As [`seed_stale`], or when the busiest binding cannot be read.
+    async fn seed_bindings(fixture: &PgFixture) -> Uuid {
+        seed_stale(
+            fixture,
+            Uuid::now_v7(),
+            "WITH bindings AS (
+                 INSERT INTO wyrd.verification_bindings (
+                     binding_id, data_tenant_id, owner_card_uid, owner_card_kind,
+                     subject_occurrence_key, card_uid, verifier_card_uid, trigger_digest,
+                     activation, schedule_cron)
+                 SELECT wyrd.uuid_v7(), $1, wyrd.uuid_v7(), 'Agent', '$owner', wyrd.uuid_v7(),
+                        wyrd.uuid_v7(), 'sha256:a', 'schedule', '0 2 * * *'
+                   FROM generate_series(1, 5000)
+                 RETURNING binding_id, owner_card_uid, verifier_card_uid, card_uid
+             ), numbered AS (SELECT *, row_number() OVER () AS n FROM bindings)
+             INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, owner_card_uid, binding_id, trigger_digest, window_start, window_end,
+                 sub_principal_id, act_principal_id, authority, status, error, max_attempts,
+                 settled_at, created_at, updated_at, admission_at)
+             SELECT wyrd.uuid_v7(), $1, b.verifier_card_uid, '1.0.0', b.card_uid, 'schedule',
+                    b.owner_card_uid, b.binding_id, 'sha256:a',
+                    now() + g * INTERVAL '1 minute', now() + (g + 1) * INTERVAL '1 minute',
+                    $2, $2, '{}', 'errored', '{}', 3, now(), now(), now(), now()
+               FROM generate_series(1, $3) AS g
+               JOIN numbered b ON b.n = CASE WHEN g % 2 = 0 THEN 1 ELSE 1 + g % 5000 END",
+        )
+        .await;
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        sqlx::query_scalar(
+            "SELECT binding_id FROM wyrd.verification_queue
+              GROUP BY binding_id ORDER BY count(*) DESC LIMIT 1",
+        )
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("busiest binding reads")
+    }
+
+    /// The binding read seeks its binding and its newest execution by index,
+    /// without a sort or a scan of the binding's history, however many
+    /// bindings and executions the tenant holds. Once the binding names its
+    /// latest execution itself, no execution is read at all.
+    ///
+    /// # Panics
+    /// Panics when a fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan sorts or reads either table other than through its index.
+    #[tokio::test]
+    async fn binding_status_seeks_its_binding_and_newest_execution() {
+        for retirement in [false, true] {
+            let (fixture, statement) = if retirement {
+                let fixture = PgFixture::start_with_verification_retirement().await;
+                (fixture, BINDING_TARGETS_SQL)
+            } else {
+                (PgFixture::start().await, BINDING_TARGETS_INSTALLED_SQL)
+            };
+            let fixture = fixture.expect("fixture starts");
+            let binding = seed_bindings(&fixture).await;
+            let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+            let (Json(plan),): (Json<Value>,) =
+                sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {statement}")))
+                    .bind(binding)
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("binding read explains");
+
+            assert!(!plan.to_string().contains("Sort"), "no sort: {plan}");
+            assert!(
+                plan.to_string().contains("verification_bindings_pkey"),
+                "the binding is read by key: {plan}"
+            );
+            if retirement {
+                assert!(
+                    !plan.to_string().contains("verification_queue"),
+                    "no execution is read: {plan}"
+                );
+                continue;
+            }
+            for (node, index) in execution_reads(&plan) {
+                assert!(
+                    index == "verifier_executions_by_binding",
+                    "{node} via {index} in {plan}"
+                );
+            }
+        }
+    }
+
+    /// Finding the live executions of already decided occurrences seeks each
+    /// one's binding from the instant its window ended, however long the
+    /// binding's history, without the unique occurrence index.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan sorts or reads a table other than through its index.
+    #[tokio::test]
+    async fn decided_occurrences_seek_their_binding_from_the_window_end() {
+        let fixture = PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts");
+        let binding = seed_bindings(&fixture).await;
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let now = chrono::Utc::now();
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {LIVE_OCCURRENCES_SQL}"
+        )))
+        .bind(vec![binding; 50])
+        .bind(vec![now - chrono::Duration::days(1); 50])
+        .bind(vec![now; 50])
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("lookup explains");
+
+        let text = plan.to_string();
+        assert!(!text.contains("Sort"), "no sort: {plan}");
+        assert!(!text.contains("Seq Scan"), "no scan: {plan}");
+        assert!(
+            text.contains("created_at >= o.window_end"),
+            "the seek starts at the window end: {plan}"
+        );
+        for (node, index) in execution_reads(&plan) {
+            assert!(
+                index == "verifier_executions_by_binding",
+                "{node} via {index} in {plan}"
+            );
+        }
+    }
+}

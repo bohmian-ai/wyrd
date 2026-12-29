@@ -268,6 +268,9 @@ pub(super) struct Meter<'a> {
     bytes: usize,
     /// Fixed-width entries since the last check.
     entries: usize,
+    /// Checks made so far, so a test can locate them.
+    #[cfg(test)]
+    pub(super) checks: usize,
 }
 
 impl<'a> Meter<'a> {
@@ -277,6 +280,8 @@ impl<'a> Meter<'a> {
             cancel,
             bytes: 0,
             entries: 0,
+            #[cfg(test)]
+            checks: 0,
         }
     }
 
@@ -288,6 +293,10 @@ impl<'a> Meter<'a> {
     pub(super) fn check(&mut self) -> Result<(), HistoryError> {
         self.bytes = 0;
         self.entries = 0;
+        #[cfg(test)]
+        {
+            self.checks += 1;
+        }
         if self.cancel.is_cancelled() {
             return Err(HistoryError::Cancelled);
         }

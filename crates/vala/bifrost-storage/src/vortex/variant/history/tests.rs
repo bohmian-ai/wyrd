@@ -1311,15 +1311,14 @@ fn charges_follow_the_last_owner() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Cancellation is seen inside one long string, escaped or not, between the two passes over
-/// one frame, between the frames of one replay, while skipping declarations that match nothing
-/// and after the last step of either operation, not only at the start of one.
+/// A JSON scan checks for cancellation within every 64 KiB it consumes, also around escapes and
+/// after other work on the same meter.
 ///
 /// # Panics
 ///
-/// Panics when cancelled work completes or keeps a charge.
+/// Panics when a cancelled scan returns an element or two checks are further apart.
 #[test]
-fn cancellation_interrupts_long_work() {
+fn cancellation_interrupts_a_json_scan() {
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     // The escapes are the fewest that take more bytes than one interval.
@@ -1332,8 +1331,48 @@ fn cancellation_interrupts_long_work() {
         ));
     }
 
-    // One full frame is cleared and then decompressed, which is two intervals of work.
+    // An escape next to the second check does not delay it. The shortest prefix of the text that
+    // reaches a check shows where the check is.
     let live = CancellationToken::new();
+    let text = format!("[\"{}\\u0061{}\"]", "a".repeat(131_063), "a".repeat(20));
+    let reached = |count: usize| {
+        let lengths: Vec<usize> = (0..=text.len()).collect();
+        lengths.partition_point(|len| {
+            let mut meter = Meter::new(&live);
+            let step = JsonArray::new(&text.as_bytes()[..*len]).next(&mut meter);
+            step.expect("nothing is cancelled");
+            meter.checks < count
+        })
+    };
+    assert!(reached(1) <= 65_536 + 1);
+    assert!(reached(2) <= text.len());
+    assert!(reached(2) - reached(1) <= 65_536);
+
+    // A scan resumed after a full interval of other work checks before its next byte.
+    let mut scan = JsonArray::new(b"[1,2]");
+    scan.next(&mut Meter::new(&live)).expect("it is an array");
+    let mut meter = Meter::new(&cancelled);
+    meter.bytes(65_536).expect("one interval needs no check");
+    assert!(matches!(
+        scan.next(&mut meter),
+        Err(HistoryError::Cancelled)
+    ));
+}
+
+/// Cancellation is seen between the two passes over one frame, between the frames of one
+/// replay, while skipping declarations that match nothing and after the last step of either
+/// operation, not only at the start of one.
+///
+/// # Panics
+///
+/// Panics when cancelled work completes or keeps a charge.
+#[test]
+fn cancellation_interrupts_long_work() {
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let live = CancellationToken::new();
+
+    // One full frame is cleared and then decompressed, which is two intervals of work.
     let mut meter = Meter::new(&live);
     let mut budget = Budget::new(AMPLE);
     let mut encoder = FrameEncoder::new().expect("Zstd starts");

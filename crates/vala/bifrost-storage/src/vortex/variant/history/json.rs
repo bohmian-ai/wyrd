@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::HistoryError;
-use super::budget::{BYTE_INTERVAL, Meter};
+use super::budget::Meter;
 
 /// Deepest nesting the scanner follows.
 ///
@@ -11,9 +11,6 @@ use super::budget::{BYTE_INTERVAL, Meter};
 /// kept in a fixed bitmap, so a deeper array is reported as [`Step::Ineligible`] and its whole
 /// string stays ordinary, still byte for byte.
 const MAX_NESTING: usize = 1_024;
-
-/// Bytes of the longest token read without looking for cancellation, an escape like `\u0061`.
-const LONGEST_TOKEN: usize = 6;
 
 /// One step of an array scan.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,8 +57,6 @@ pub(super) struct JsonArray<'a> {
     text: &'a [u8],
     /// Next unread byte.
     at: usize,
-    /// End of the text already reported as work, which may lie past the text.
-    reported: usize,
     /// Elements returned so far.
     elements: usize,
 }
@@ -72,26 +67,27 @@ impl<'a> JsonArray<'a> {
         Self {
             text,
             at: 0,
-            reported: 0,
             elements: 0,
         }
     }
 
     /// The next unread byte.
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.at).copied()
+    }
+
+    /// Move past `count` bytes, reporting exactly those first.
     ///
-    /// Work is reported here, before the byte is read, together with the rest of the longest
-    /// token that may follow it. No caller reads further than that without another call.
+    /// Nothing is reported early or late, so the scan shares the meter with other work without
+    /// stretching the distance between two checks.
     ///
     /// # Errors
     ///
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
-    fn peek(&mut self, meter: &mut Meter<'_>) -> Result<Option<u8>, HistoryError> {
-        const STRETCH: usize = BYTE_INTERVAL / 16;
-        if self.at + LONGEST_TOKEN > self.reported {
-            meter.bytes(STRETCH)?;
-            self.reported += STRETCH;
-        }
-        Ok(self.text.get(self.at).copied())
+    fn advance(&mut self, count: usize, meter: &mut Meter<'_>) -> Result<(), HistoryError> {
+        meter.bytes(count)?;
+        self.at += count;
+        Ok(())
     }
 
     /// Skip whitespace.
@@ -100,8 +96,8 @@ impl<'a> JsonArray<'a> {
     ///
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
     fn space(&mut self, meter: &mut Meter<'_>) -> Result<(), HistoryError> {
-        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek(meter)? {
-            self.at += 1;
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
+            self.advance(1, meter)?;
         }
         Ok(())
     }
@@ -113,8 +109,8 @@ impl<'a> JsonArray<'a> {
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
     fn take(&mut self, byte: u8, meter: &mut Meter<'_>) -> Result<bool, HistoryError> {
         self.space(meter)?;
-        let found = self.peek(meter)? == Some(byte);
-        self.at += usize::from(found);
+        let found = self.peek() == Some(byte);
+        self.advance(usize::from(found), meter)?;
         Ok(found)
     }
 
@@ -171,10 +167,10 @@ impl<'a> JsonArray<'a> {
         let mut open = Nesting::default();
         loop {
             self.space(meter)?;
-            let container = self.peek(meter)?.filter(|byte| matches!(byte, b'{' | b'['));
+            let container = self.peek().filter(|byte| matches!(byte, b'{' | b'['));
             if let Some(byte) = container {
                 let object = byte == b'{';
-                self.at += 1;
+                self.advance(1, meter)?;
                 if open.push(object).is_none() {
                     return Ok(false);
                 }
@@ -215,7 +211,7 @@ impl<'a> JsonArray<'a> {
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
     fn key(&mut self, meter: &mut Meter<'_>) -> Result<bool, HistoryError> {
         self.space(meter)?;
-        Ok(self.peek(meter)? == Some(b'"') && self.string(meter)? && self.take(b':', meter)?)
+        Ok(self.peek() == Some(b'"') && self.string(meter)? && self.take(b':', meter)?)
     }
 
     /// Consume a string, number or literal, returning whether it was valid.
@@ -224,16 +220,16 @@ impl<'a> JsonArray<'a> {
     ///
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
     fn scalar(&mut self, meter: &mut Meter<'_>) -> Result<bool, HistoryError> {
-        let literal: &[u8] = match self.peek(meter)? {
+        let literal: &[u8] = match self.peek() {
             Some(b'"') => return self.string(meter),
             Some(b't') => b"true",
             Some(b'f') => b"false",
             Some(b'n') => b"null",
             _ => return self.number(meter),
         };
-        let found = self.text[self.at..].starts_with(literal);
-        self.at += literal.len();
-        Ok(found)
+        let start = self.at;
+        self.advance(literal.len(), meter)?;
+        Ok(self.text.get(start..self.at) == Some(literal))
     }
 
     /// Consume a string from its opening quote, returning whether it was valid.
@@ -242,25 +238,26 @@ impl<'a> JsonArray<'a> {
     ///
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
     fn string(&mut self, meter: &mut Meter<'_>) -> Result<bool, HistoryError> {
-        self.at += 1;
+        self.advance(1, meter)?;
         loop {
-            let Some(byte) = self.peek(meter)? else {
+            let Some(byte) = self.peek() else {
                 return Ok(false);
             };
-            self.at += 1;
+            self.advance(1, meter)?;
             match byte {
                 b'"' => return Ok(true),
                 b'\\' => {
-                    let escape = self.peek(meter)?;
-                    self.at += 1;
+                    let escape = self.peek();
+                    self.advance(1, meter)?;
                     match escape {
                         Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {}
                         Some(b'u') => {
-                            let digits = self.text.get(self.at..self.at + 4);
+                            let start = self.at;
+                            self.advance(4, meter)?;
+                            let digits = self.text.get(start..self.at);
                             if !digits.is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) {
                                 return Ok(false);
                             }
-                            self.at += 4;
                         }
                         _ => return Ok(false),
                     }
@@ -278,8 +275,8 @@ impl<'a> JsonArray<'a> {
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
     fn digits(&mut self, meter: &mut Meter<'_>) -> Result<bool, HistoryError> {
         let start = self.at;
-        while self.peek(meter)?.is_some_and(|byte| byte.is_ascii_digit()) {
-            self.at += 1;
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.advance(1, meter)?;
         }
         Ok(self.at > start)
     }
@@ -290,24 +287,24 @@ impl<'a> JsonArray<'a> {
     ///
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
     fn number(&mut self, meter: &mut Meter<'_>) -> Result<bool, HistoryError> {
-        if self.peek(meter)? == Some(b'-') {
-            self.at += 1;
+        if self.peek() == Some(b'-') {
+            self.advance(1, meter)?;
         }
-        if self.peek(meter)? == Some(b'0') {
-            self.at += 1;
+        if self.peek() == Some(b'0') {
+            self.advance(1, meter)?;
         } else if !self.digits(meter)? {
             return Ok(false);
         }
-        if self.peek(meter)? == Some(b'.') {
-            self.at += 1;
+        if self.peek() == Some(b'.') {
+            self.advance(1, meter)?;
             if !self.digits(meter)? {
                 return Ok(false);
             }
         }
-        if let Some(b'e' | b'E') = self.peek(meter)? {
-            self.at += 1;
-            if let Some(b'+' | b'-') = self.peek(meter)? {
-                self.at += 1;
+        if let Some(b'e' | b'E') = self.peek() {
+            self.advance(1, meter)?;
+            if let Some(b'+' | b'-') = self.peek() {
+                self.advance(1, meter)?;
             }
             return self.digits(meter);
         }

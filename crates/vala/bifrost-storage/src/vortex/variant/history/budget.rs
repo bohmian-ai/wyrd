@@ -178,9 +178,11 @@ impl Budget {
             self.release(bytes);
             return Err(Stop::Full);
         }
-        // The allocator may round up; the difference is charged as soon as it is known.
-        self.used += vec.capacity() * size_of::<T>() - bytes;
-        self.peak = self.peak.max(self.used);
+        // The allocator may round up, and the difference must fit the limit too.
+        if let Err(stop) = self.charge(vec.capacity() * size_of::<T>() - bytes) {
+            self.release(bytes);
+            return Err(stop);
+        }
         Ok(vec)
     }
 

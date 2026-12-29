@@ -22,6 +22,7 @@ use wyrd_client::Bifrost;
 use wyrd_client::bifrost::{BifrostOptions, client_from_options};
 use wyrd_runtime::DelegationStep;
 use wyrd_runtime::principal::{PrincipalKind, PrincipalRef};
+use wyrd_server_verification::RuntimeLimits;
 use wyrd_server_verification::authority::BackgroundAuthority;
 use wyrd_server_verification::drift::DriftEngine;
 use wyrd_server_verification::fault::PublicationFault;
@@ -153,6 +154,46 @@ impl Site {
         .fetch_one(&self.pool)
         .await
         .expect("the cursor reads")
+    }
+
+    /// Race two matching requests and a different one under one key through
+    /// this server and `other` each, and return the one execution every
+    /// answer names.
+    ///
+    /// # Panics
+    /// Panics when nothing is accepted or an answer names another execution.
+    async fn race(&self, other: &WyrdTestServer) -> ExecutionId {
+        let requests = [&self.server, other]
+            .into_iter()
+            .flat_map(|server| [(server, 1), (server, 2), (server, 1)])
+            .map(|(server, answer)| {
+                let request = json!({
+                    "verifier_card_uid": self.release,
+                    "card_uid": self.service,
+                    "inputs": {"answer": {"kind": "json", "value": answer}},
+                });
+                async move {
+                    let key = Some("selected/window:0001?");
+                    enqueue(server, &self.editor, &request, key).await
+                }
+            });
+        let (mut accepted, mut conflicted) = (Vec::new(), Vec::new());
+        for (status, answer) in futures_util::future::join_all(requests).await {
+            match status {
+                StatusCode::ACCEPTED => accepted.push(execution_id(&answer)),
+                StatusCode::CONFLICT => conflicted.push(execution_id(&answer["details"])),
+                _ => panic!("{status}: {answer}"),
+            }
+        }
+        // Whichever content won, both servers asked for it and for the other.
+        assert!(accepted.len() >= 2 && conflicted.len() >= 2);
+        let first = accepted[0];
+        let named = accepted.iter().chain(&conflicted);
+        assert!(
+            named.clone().all(|id| *id == first),
+            "{accepted:?} {conflicted:?}"
+        );
+        first
     }
 
     /// One pass of the server's scheduler, with no worker beside it.
@@ -355,6 +396,78 @@ async fn a_retry_the_next_day_keeps_the_accepted_execution() {
     let history = site.folded(execution, done.selected()).await;
     site.resumed_on(execution, &history, &receipt).await;
     site.server.shutdown().await.expect("the server stops");
+}
+
+/// Matching and conflicting requests under one key race through two servers
+/// over one database. Every accepted one names one execution and every
+/// conflict names it too, through an approval wait of more than five minutes,
+/// a restarted server, and its end. Five minutes after that, with its job
+/// still there, another race admits one replacement. Both results stay
+/// readable by their own IDs.
+///
+/// # Panics
+/// Panics when a window admits any other number of executions, an answer names
+/// another one, or either result cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_names_one_execution_per_window_across_servers() {
+    // An approval waits no longer than its execution may take.
+    let builder = WyrdTestServer::builder()
+        .with_verification_retirement_for_test()
+        .with_verification_runtime_limits_for_test(RuntimeLimits {
+            execution_timeout: Duration::from_hours(1),
+            ..RuntimeLimits::default()
+        });
+    let site = Box::pin(Site::start_from(builder, agent_turn)).await;
+    let replica = async || {
+        let replica = site.server.start_replica(WyrdTestServer::builder()).await;
+        replica.expect("a replica starts")
+    };
+    let mut second = replica().await;
+    let mut finished = Vec::new();
+    for window in 1..=2 {
+        let execution = site.race(&second).await;
+        assert_eq!(site.queued().await, window, "one execution per window");
+        assert!(!finished.contains(&execution), "a replacement is new");
+
+        let worker = site.worker();
+        site.parked(execution, 0).await;
+        worker.stop().await;
+        site.change(
+            execution,
+            "created_at = created_at - INTERVAL '6 minutes', \
+             next_attempt_at = next_attempt_at - INTERVAL '6 minutes', \
+             updated_at = updated_at - INTERVAL '6 minutes'",
+        )
+        .await;
+        second.shutdown().await.expect("the replica stops");
+        second = replica().await;
+        assert_eq!(site.race(&second).await, execution, "while it waits");
+
+        site.approve(execution).await;
+        let worker = site.worker();
+        site.until(execution, |row| row.status == "completed").await;
+        site.cleared(execution).await;
+        worker.stop().await;
+        assert_eq!(site.race(&second).await, execution, "after it ends");
+        assert_eq!(site.queued().await, window);
+        site.change(
+            execution,
+            "settled_at = statement_timestamp() - INTERVAL '5 minutes'",
+        )
+        .await;
+        finished.push(execution);
+    }
+    let mut results = Vec::new();
+    for execution in finished {
+        let (status, served) = site.inspect(execution).await;
+        assert_eq!(status, StatusCode::OK, "{served}");
+        assert_eq!(served["result"]["outcome"]["verdict"], "passed", "{served}");
+        results.push(served["result_id"].clone());
+    }
+    assert_ne!(results[0], results[1], "each has its own result");
+    for server in [second, site.server] {
+        server.shutdown().await.expect("the server stops");
+    }
 }
 
 /// A due schedule becomes one execution over the observations its window held

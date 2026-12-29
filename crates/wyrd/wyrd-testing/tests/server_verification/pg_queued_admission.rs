@@ -12,7 +12,7 @@ use wyrd_testing::WyrdTestServer;
 use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 
 use crate::pg_verification_groups::{block_admission, blocked_writer};
-use crate::pg_verification_routes::{Fixture, VISIBLE, enqueue, execution_id, user};
+use crate::pg_verification_routes::{Fixture, VISIBLE, enqueue, execution_id, mcp_call, user};
 
 /// Send `body` to `server` as `jwt` over a connection of its own, keyed with
 /// `key`. Aborting the task disconnects the caller.
@@ -56,15 +56,14 @@ struct Activated {
     accepted_digest: Option<Vec<u8>>,
 }
 
-/// Every queued execution, oldest first, without the errored record a conflicting request leaves of itself.
+/// Every queued execution, oldest first.
 ///
 /// # Panics
 /// Panics when the queue cannot be read.
 async fn activated(assertion: &sqlx::PgPool) -> Vec<Activated> {
     sqlx::query_as(
         "SELECT execution_id, admission_at, authority, accepted_revision, accepted_digest
-           FROM wyrd.verification_queue
-          WHERE status <> 'errored' ORDER BY created_at, execution_id",
+           FROM wyrd.verification_queue ORDER BY created_at, execution_id",
     )
     .fetch_all(assertion)
     .await
@@ -201,5 +200,128 @@ async fn an_enqueue_interrupted_anywhere_activates_one_selected_execution() {
         committed,
         "retries add and change nothing"
     );
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// Run `statements` as the superuser.
+///
+/// # Panics
+/// Panics when one fails.
+async fn run(assertion: &sqlx::PgPool, statements: &[&'static str]) {
+    for statement in statements {
+        sqlx::query(*statement)
+            .execute(assertion)
+            .await
+            .expect("the statement runs");
+    }
+}
+
+/// A submission whose commit PostgreSQL refused is written again and accepted.
+/// One whose commit reply was lost never is: found in the queue it is accepted
+/// as the one execution it became; not found, because it may have run and been
+/// removed, HTTP and MCP both answer that its admission is unconfirmed, and
+/// nothing is queued until the caller asks again under its key.
+///
+/// # Panics
+/// Panics when a submission is queued twice, is answered accepted without an
+/// execution, or an unconfirmed one is called anything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_refused_commit_is_written_again() {
+    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
+    let server = Box::pin(builder.start_bound())
+        .await
+        .expect("test server starts");
+    let fixture = Fixture::seed(&server).await;
+    let (_, jwt) = user(&server, "vr-uncertain", &["editor"]).await;
+    let assertion = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let body = fixture.request(&fixture.assertion, json!(1));
+    let submissions = server.state().verification.submissions();
+
+    // The check runs inside the commit, and refuses the first one only: a
+    // sequence keeps its count through the rollback.
+    run(
+        &assertion,
+        &[
+            "CREATE SEQUENCE public.refused_commits",
+            "CREATE FUNCTION public.refuse_commit() RETURNS trigger LANGUAGE plpgsql \
+             SECURITY DEFINER AS $$ BEGIN \
+             IF nextval('public.refused_commits') = 1 THEN \
+             RAISE EXCEPTION 'injected commit refusal'; END IF; RETURN NULL; END $$",
+            "CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON wyrd.verification_queue \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.refuse_commit()",
+        ],
+    )
+    .await;
+    let (status, accepted) = enqueue(&server, &jwt, &body, Some("vr-refused-0001")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let commits: i64 = sqlx::query_scalar("SELECT last_value FROM public.refused_commits")
+        .fetch_one(&assertion)
+        .await
+        .expect("the sequence reads");
+    assert_eq!(commits, 2, "the refused commit was written again");
+    let first = activated(&assertion).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(execution_id(&accepted).as_uuid(), first[0].execution_id);
+    run(
+        &assertion,
+        &["DROP TRIGGER refuse_commit ON wyrd.verification_queue"],
+    )
+    .await;
+
+    submissions.sink().lose_next_submission_reply();
+    let (status, found) = enqueue(&server, &jwt, &body, Some("vr-lost-0001")).await;
+    assert!(!submissions.sink().loses_submission_reply());
+    assert_eq!(status, StatusCode::ACCEPTED, "{found}");
+    let second = activated(&assertion).await;
+    assert_eq!(second.len(), 2, "one execution for the lost reply");
+    assert_eq!(execution_id(&found).as_uuid(), second[1].execution_id);
+
+    // The job is gone by the time its commit's reply is lost.
+    run(
+        &assertion,
+        &[
+            "CREATE FUNCTION public.remove_job() RETURNS trigger LANGUAGE plpgsql \
+             SECURITY DEFINER AS $$ BEGIN \
+             DELETE FROM wyrd.verification_queue WHERE execution_id = NEW.execution_id; \
+             RETURN NULL; END $$",
+            "CREATE CONSTRAINT TRIGGER remove_job AFTER INSERT ON wyrd.verification_queue \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.remove_job()",
+        ],
+    )
+    .await;
+    submissions.sink().lose_next_submission_reply();
+    let (status, unknown) = enqueue(&server, &jwt, &body, Some("vr-unknown-0001")).await;
+    submissions.sink().lose_next_submission_reply();
+    let mut keyed = body.clone();
+    keyed["idempotency_key"] = json!("vr-unknown-0002");
+    let answer = mcp_call(&server, &jwt, "verification.enqueue", &keyed).await;
+    let problem = &answer["error"]["data"];
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{unknown}");
+    for problem in [&unknown, problem] {
+        assert_eq!(
+            problem["code"], "WYRD_SERVER_503_SERVICE_UNAVAILABLE",
+            "{answer}"
+        );
+        let said = problem.to_string();
+        assert!(said.contains("may or may not have been accepted"), "{said}");
+        assert_eq!(problem["details"]["retry_after_seconds"], json!(1));
+    }
+    assert_eq!(
+        activated(&assertion).await,
+        second,
+        "an unconfirmed submission is not written again"
+    );
+
+    run(
+        &assertion,
+        &["DROP TRIGGER remove_job ON wyrd.verification_queue"],
+    )
+    .await;
+    let (status, retried) = enqueue(&server, &jwt, &body, Some("vr-unknown-0001")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retried}");
+    assert_eq!(activated(&assertion).await.len(), 3);
     server.shutdown().await.expect("test server shuts down");
 }

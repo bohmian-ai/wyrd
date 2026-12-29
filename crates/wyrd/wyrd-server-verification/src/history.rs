@@ -180,9 +180,8 @@ fn stage<'f>(
 }
 
 /// The batch identity `frame` is stored under: its own identity and its
-/// admission instant. A keyed submission retried before anything was
-/// admitted offers the same input under a later instant, which is a
-/// different row and so must not meet the first one's fence.
+/// admission instant, so the same input offered under a later instant, a
+/// different row, never meets the first one's fence.
 pub(crate) fn batch(frame: &Frame<'_>) -> Uuid {
     let digest = Sha256::new()
         .chain_update(frame.id().as_bytes())

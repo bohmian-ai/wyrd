@@ -890,7 +890,6 @@ impl VerificationFixture {
         };
         let authority = AcceptedAuthority::new(&self.actor, &[]).map_err(|e| refused(&e))?;
         let mut submission = Submission::new(
-            self.tenant,
             authority.clone(),
             VerificationRequest {
                 verifier_card_uid: verifier.clone(),

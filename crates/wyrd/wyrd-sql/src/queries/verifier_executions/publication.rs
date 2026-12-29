@@ -45,10 +45,11 @@ const PENDING_TENANTS_SQL: &str = r"
     SELECT tenant FROM pending WHERE tenant IS NOT NULL
 ";
 
-/// Read the tenant's next `$2` unpublished executions after `$1`, each with
-/// everything its row records and the tenant's SYSTEM principal, which reads
-/// the selected histories. No row is locked: publishing one twice repeats it.
-const PENDING_SQL: &str = r"
+/// A selection of queue rows as the lifecycle versions they hold.
+macro_rules! lifecycles_sql {
+    ($which:literal) => {
+        concat!(
+            r"
     SELECT q.execution_id, q.admission_at, q.lifecycle_version, q.origin, q.status,
            q.updated_at, q.verifier_card_uid, q.verifier_version, q.card_uid,
            q.owner_card_uid, q.authority, q.binding_id, q.group_id,
@@ -58,10 +59,28 @@ const PENDING_SQL: &str = r"
            (SELECT a.id FROM wyrd.auth_service_accounts a
              WHERE a.principal_kind = 'system' AND a.status = 'active') AS system_id
       FROM wyrd.verification_queue q
-     WHERE q.publication_pending AND q.execution_id > $1
+",
+            $which
+        )
+    };
+}
+
+/// Read the tenant's next `$2` unpublished executions after `$1`, each with
+/// everything its row records and the tenant's SYSTEM principal, which reads
+/// the selected histories. No row is locked: publishing one twice repeats it.
+const PENDING_SQL: &str = lifecycles_sql!(
+    "     WHERE q.publication_pending AND q.execution_id > $1
      ORDER BY q.execution_id
      LIMIT $2
-";
+"
+);
+
+/// The current lifecycle version of each listed execution `$1` still queued,
+/// published or not.
+const CURRENT_SQL: &str = lifecycles_sql!(
+    "     WHERE q.execution_id = ANY($1::uuid[])
+"
+);
 
 /// Clear the pending mark of each listed execution `$1` whose current version
 /// is still the acknowledged one `$2`. Rows are locked in `execution_id`
@@ -197,16 +216,29 @@ impl VerifierExecutionQueue {
                 .bind(i64::from(limit))
                 .fetch_all(&mut **conn.transaction())
                 .await?;
-            Ok(PendingPage {
-                system: rows
-                    .first()
-                    .and_then(|row| row.system_id)
-                    .map(PrincipalId::new),
-                rows: rows
-                    .into_iter()
-                    .map(PendingRow::decode)
-                    .collect::<Result<_, _>>()?,
-            })
+            PendingRow::page(rows)
+        })
+        .await
+    }
+
+    /// Read, in one statement, the current version of each of `executions`
+    /// the queue holds; one it does not hold returns none.
+    ///
+    /// # Errors
+    /// Returns the database error when the read fails, or a decode error when
+    /// a stored value is malformed.
+    pub async fn current_lifecycles(
+        &self,
+        conn: &mut TenantConn<'_>,
+        executions: &[ExecutionId],
+    ) -> Result<PendingPage, SqlxError> {
+        timed("current_lifecycles", async {
+            let ids: Vec<Uuid> = executions.iter().map(ExecutionId::as_uuid).collect();
+            let rows: Vec<PendingRow> = sqlx::query_as(CURRENT_SQL)
+                .bind(ids)
+                .fetch_all(&mut **conn.transaction())
+                .await?;
+            PendingRow::page(rows)
         })
         .await
     }
@@ -311,6 +343,23 @@ struct PendingRow {
 }
 
 impl PendingRow {
+    /// The page `rows` make.
+    ///
+    /// # Errors
+    /// As [`Self::decode`].
+    fn page(rows: Vec<Self>) -> Result<PendingPage, SqlxError> {
+        Ok(PendingPage {
+            system: rows
+                .first()
+                .and_then(|row| row.system_id)
+                .map(PrincipalId::new),
+            rows: rows
+                .into_iter()
+                .map(Self::decode)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
     /// The typed version the row holds.
     ///
     /// # Errors

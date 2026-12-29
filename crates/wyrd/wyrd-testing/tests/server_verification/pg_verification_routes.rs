@@ -45,7 +45,8 @@ use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
-use wrong_target::{assert_wrong_target_http, assert_wrong_target_mcp, mcp_call, mcp_tool};
+pub(crate) use wrong_target::mcp_call;
+use wrong_target::{assert_wrong_target_http, assert_wrong_target_mcp, mcp_tool};
 
 mod binding_status;
 mod wrong_target;
@@ -564,6 +565,25 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
         conflicting["code"], "WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT",
         "{conflicting}"
     );
+    assert_eq!(
+        conflicting["details"]["execution_id"],
+        keyed.to_string(),
+        "{conflicting}"
+    );
+    for (request, original) in [(&body, "structuredContent"), (&other, "details")] {
+        let mut request = request.clone();
+        request["idempotency_key"] = json!("vr-retry-0001");
+        let answer = mcp_call(&server, &jwt, "verification.enqueue", &request).await;
+        let named = match original {
+            "details" => &answer["error"]["data"],
+            _ => &answer["result"],
+        };
+        assert_eq!(
+            named[original]["execution_id"],
+            keyed.to_string(),
+            "{answer}"
+        );
+    }
     let (_, first) = enqueue(&server, &jwt, &body, None).await;
     let (_, second) = enqueue(&server, &jwt, &body, None).await;
     assert_ne!(
@@ -584,7 +604,11 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
     for accepted in [&first, &second] {
         visible_execution(&server, &jwt, execution_id(accepted)).await;
     }
-    assert_eq!(fixture.queued().await, 4, "the replay added no execution");
+    assert_eq!(
+        fixture.queued().await,
+        3,
+        "neither a replay nor a conflict added one"
+    );
 
     let (status, binding) = get(
         &server,
@@ -616,7 +640,7 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
     let decisions = decisions(&server, "verification.enqueue", requester).await;
     assert_eq!(
         decisions,
-        vec![run_decision("allowed"); 5],
+        vec![run_decision("allowed"); 7],
         "one per request"
     );
     server.shutdown().await.expect("test server shuts down");

@@ -11,7 +11,7 @@ use wyrd_testing::WyrdTestServer;
 /// # Panics
 /// Panics when the request cannot be built, the transport does not answer
 /// `200 OK`, or the answer is not JSON.
-pub(super) async fn mcp_call(
+pub(crate) async fn mcp_call(
     server: &WyrdTestServer,
     jwt: &str,
     operation: &str,

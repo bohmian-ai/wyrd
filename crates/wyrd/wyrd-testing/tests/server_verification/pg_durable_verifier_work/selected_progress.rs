@@ -403,7 +403,7 @@ impl Site {
         let crash = CapabilityCrash::default();
         let runtime = VerificationRuntime::builder(self.server.state().verification_state())
             .limits(RuntimeLimits {
-                execution_timeout: Duration::from_mins(5),
+                execution_timeout: self.server.state().verification.execution_timeout(),
                 ..limits
             })
             .publication_fault(fault.clone())

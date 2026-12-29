@@ -23,12 +23,7 @@ async fn dispatches_each_distinct_operator_once(fixture: PgFixture) {
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
     let (pager, inline) = ("sha256:pager", "sha256:operator");
     let binding = bind(&mut conn, &owner, &verifier, vec![pager, inline, pager]).await;
-    let direct = submission(
-        fixture.data_tenant_id(),
-        authority(&actor),
-        request(&verifier, &owner),
-        None,
-    );
+    let direct = submission(authority(&actor), request(&verifier, &owner), None);
 
     let mut settled = Vec::new();
     for (bound, verdict) in [
@@ -196,14 +191,14 @@ async fn batch_completes_like_complete(fixture: PgFixture) {
     let passed = submitted(
         &queue,
         &mut conn,
-        &submission(tenant, authority(&actor), request(&verifier, &owner), None),
+        &submission(authority(&actor), request(&verifier, &owner), None),
     )
     .await;
     let passed_claim = claim(&queue, &mut conn).await;
     let held = submitted(
         &queue,
         &mut conn,
-        &submission(tenant, authority(&actor), request(&verifier, &owner), None),
+        &submission(authority(&actor), request(&verifier, &owner), None),
     )
     .await;
     let held_claim = claim(&queue, &mut conn).await;

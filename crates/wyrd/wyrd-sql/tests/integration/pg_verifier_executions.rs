@@ -545,12 +545,11 @@ pub(super) fn request(verifier: &CardUid, subject: &CardUid) -> VerificationRequ
 /// # Panics
 /// Panics when the request cannot be canonicalized.
 pub(super) fn submission(
-    tenant: DataTenantId,
     authority: AcceptedAuthority,
     request: VerificationRequest,
     key: Option<&str>,
 ) -> Submission {
-    let mut submission = Submission::new(tenant, authority, request, None, key.map(str::to_owned))
+    let mut submission = Submission::new(authority, request, None, key.map(str::to_owned))
         .expect("request canonicalizes");
     submission.input = Some(SubmittedInput::Acknowledged(acknowledged()));
     submission
@@ -758,7 +757,7 @@ async fn scheduled_and_submitted_executions_freeze_their_inputs() {
     let bound = scheduled(&queue, &mut conn, binding).await;
     let mut direct_request = request(&verifier, &owner);
     direct_request.run_id = Some(RunId::from_string("app-run-1".to_owned()));
-    let direct_submission = submission(tenant, authority(&actor), direct_request.clone(), None);
+    let direct_submission = submission(authority(&actor), direct_request.clone(), None);
     let direct = submitted(&queue, &mut conn, &direct_submission).await;
     assert_ne!(bound, direct);
 
@@ -879,7 +878,7 @@ async fn unrunnable_targets_are_refused() {
         ),
     ];
     for (verifier, subject, refusal, code) in cases {
-        let refused = submission(tenant, authority(&actor), request(verifier, subject), None);
+        let refused = submission(authority(&actor), request(verifier, subject), None);
         assert_eq!(
             accept(&queue, &mut conn, &refused).await,
             SubmissionOutcome::Refused(refusal)
@@ -897,7 +896,7 @@ async fn unrunnable_targets_are_refused() {
         "a refused submission never runs"
     );
 
-    let unknown = submission(tenant, authority(&actor), request(&uid(), &owner), None);
+    let unknown = submission(authority(&actor), request(&uid(), &owner), None);
     assert_eq!(
         accept(&queue, &mut conn, &unknown).await,
         SubmissionOutcome::Refused(EnqueueRefusal::NotReady(
@@ -914,17 +913,15 @@ async fn unrunnable_targets_are_refused() {
     );
 }
 
-/// A keyed submission replays its execution for the same request, settles a
-/// different request under the same key `errored` with the idempotency
-/// conflict under its own ID while the original stays pending, and scopes
-/// keys to the subject and actor together. A retried batch changes nothing,
-/// and a refused keyed request replays its refusal.
+/// A keyed submission replays its execution for the same request, which
+/// arrives under an ID of its own, and answers a different request under the
+/// same key with the original, writing nothing for either. Keys are scoped to
+/// the subject and actor together. A retried batch changes nothing, and a
+/// refused keyed request replays its refusal.
 ///
 /// # Panics
-/// Panics when any keyed outcome, stored key, row count, or state differs.
-#[tokio::test]
-async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+/// Panics when any keyed outcome, row count, or state differs.
+async fn keys_replay_conflict_and_scope(fixture: PgFixture) {
     let tenant = fixture.data_tenant_id();
     let (alice, bob, carol) = (actor(tenant), actor(tenant), actor(tenant));
     let queue = VerifierExecutionQueue::default();
@@ -947,22 +944,12 @@ async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
     let mut changed_request = original_request.clone();
     changed_request.run_id = Some(RunId::from_string("app-run-2".to_owned()));
 
-    let original = submission(
-        tenant,
-        authority(&alice),
-        original_request.clone(),
-        Some("retry-1"),
-    );
+    let original = submission(authority(&alice), original_request.clone(), Some("retry-1"));
     let execution = submitted(&queue, &mut conn, &original).await;
-    let retry = submission(
-        tenant,
-        authority(&alice),
-        original_request.clone(),
-        Some("retry-1"),
-    );
-    assert_eq!(
+    let retry = submission(authority(&alice), original_request.clone(), Some("retry-1"));
+    assert_ne!(
         retry.execution_id, execution,
-        "an identical keyed retry is assigned the same execution before acceptance"
+        "no execution ID is derived from its key"
     );
     assert_eq!(
         queue
@@ -976,58 +963,26 @@ async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
         ]
     );
 
-    let conflicting = submission(
-        tenant,
-        authority(&alice),
-        changed_request.clone(),
-        Some("retry-1"),
-    );
-    assert_ne!(conflicting.execution_id, execution);
-    assert_eq!(
-        accept(&queue, &mut conn, &conflicting).await,
-        SubmissionOutcome::Conflict {
-            original: execution
-        }
-    );
-    let conflict = status(&queue, &mut conn, conflicting.execution_id)
-        .await
-        .state;
-    assert_eq!(conflict.status, VerificationExecutionStatus::Errored);
-    assert_eq!(
-        conflict.error.map(|error| error.code),
-        Some("WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT".to_owned())
-    );
+    let conflicting = submission(authority(&alice), changed_request.clone(), Some("retry-1"));
+    for _ in 0..2 {
+        assert_eq!(
+            accept(&queue, &mut conn, &conflicting).await,
+            SubmissionOutcome::Conflict {
+                original: execution
+            }
+        );
+    }
     assert_eq!(
         status(&queue, &mut conn, execution).await.state.status,
         VerificationExecutionStatus::Pending,
         "a conflict never changes the original execution"
-    );
-    assert_eq!(
-        accept(&queue, &mut conn, &conflicting).await,
-        SubmissionOutcome::Replayed(conflicting.execution_id),
-        "a retried conflict replays its own errored row"
-    );
-    let stored: (Option<String>, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT idempotency_key, request_sha256 FROM wyrd.verification_queue \
-          WHERE execution_id = $1",
-    )
-    .bind(execution.as_uuid())
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("stored key reads");
-    assert_eq!(
-        stored,
-        (
-            Some("retry-1".to_owned()),
-            original.key.as_ref().map(|key| key.request_sha256.to_vec())
-        )
     );
 
     let mut pairs = Vec::new();
     for accepted in [through(&alice, &bob), through(&carol, &bob)] {
         let accepted = accepted.expect("representable");
         let pair = accepted.attribution();
-        let keyed = submission(tenant, accepted, original_request.clone(), Some("retry-1"));
+        let keyed = submission(accepted, original_request.clone(), Some("retry-1"));
         let execution_id = submitted(&queue, &mut conn, &keyed).await;
         let stored: (Uuid, Uuid) = sqlx::query_as(
             "SELECT sub_principal_id, act_principal_id FROM wyrd.verification_queue \
@@ -1049,12 +1004,7 @@ async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
     assert_ne!(pairs[0], pairs[1]);
     assert!(!pairs.contains(&execution));
 
-    let unready = submission(
-        tenant,
-        authority(&alice),
-        request(&psi, &owner),
-        Some("refused"),
-    );
+    let unready = submission(authority(&alice), request(&psi, &owner), Some("refused"));
     assert_eq!(
         accept(&queue, &mut conn, &unready).await,
         SubmissionOutcome::Refused(EnqueueRefusal::NotReady(
@@ -1066,7 +1016,34 @@ async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
         SubmissionOutcome::Replayed(unready.execution_id),
         "a retried refusal replays the refused execution"
     );
-    assert_eq!(execution_count(&mut conn).await, 5);
+    assert_eq!(
+        execution_count(&mut conn).await,
+        4,
+        "a replay or conflict has no execution"
+    );
+}
+
+/// [`keys_replay_conflict_and_scope`] on the installed schema.
+///
+/// # Panics
+/// As [`keys_replay_conflict_and_scope`].
+#[tokio::test]
+async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
+    keys_replay_conflict_and_scope(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`keys_replay_conflict_and_scope`] on the retirement schema.
+///
+/// # Panics
+/// As [`keys_replay_conflict_and_scope`].
+#[tokio::test]
+async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor_after_retirement() {
+    keys_replay_conflict_and_scope(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts"),
+    )
+    .await;
 }
 
 /// Another tenant's keyed submission, or one that names another tenant's
@@ -1091,7 +1068,6 @@ async fn keyed_submissions_are_tenant_scoped() {
     let (owner, _) = declare_service(&mut conn, &alice, "svc").await;
     let custom = register_verifier(&mut conn, &alice, "custom", custom_drift()).await;
     let local = submission(
-        tenant,
         authority(&alice),
         request(&custom, &owner),
         Some("shared-key"),
@@ -1119,14 +1095,12 @@ async fn keyed_submissions_are_tenant_scoped() {
 
 /// Concurrent writers accepting the same subject, actor, and key serialize:
 /// the later writer waits for the uncommitted earlier one, then replays an
-/// identical request or records a conflict for a different one.
+/// identical request and refuses a different one, leaving one execution.
 ///
 /// # Panics
-/// Panics when the later writer does not wait or decides without seeing the
-/// committed original.
-#[tokio::test]
-async fn concurrent_keyed_writers_serialize_on_the_key() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+/// Panics when the later writer does not wait, decides without seeing the
+/// committed original, or queues an execution.
+async fn keyed_writers_serialize(fixture: PgFixture) {
     let tenant = fixture.data_tenant_id();
     let alice = actor(tenant);
     let queue = VerifierExecutionQueue::default();
@@ -1137,15 +1111,11 @@ async fn concurrent_keyed_writers_serialize_on_the_key() {
     let (owner, _) = declare_service(&mut setup, &alice, "svc").await;
     let custom = register_verifier(&mut setup, &alice, "custom", custom_drift()).await;
     setup.commit().await.expect("setup commits");
-    let original = submission(
-        tenant,
-        authority(&alice),
-        request(&custom, &owner),
-        Some("race"),
-    );
+    let original = submission(authority(&alice), request(&custom, &owner), Some("race"));
+    let repeated = submission(authority(&alice), request(&custom, &owner), Some("race"));
     let mut changed = request(&custom, &owner);
     changed.run_id = Some(RunId::from_string("app-run-3".to_owned()));
-    let conflicting = submission(tenant, authority(&alice), changed, Some("race"));
+    let conflicting = submission(authority(&alice), changed, Some("race"));
 
     let mut earlier = fixture.tenant_conn().await.expect("earlier opens");
     submitted(&queue, &mut earlier, &original).await;
@@ -1155,7 +1125,7 @@ async fn concurrent_keyed_writers_serialize_on_the_key() {
         let outcome = queue
             .accept_submissions(
                 &mut later,
-                &[original.clone(), conflicting.clone()],
+                &[repeated.clone(), conflicting.clone()],
                 &HashMap::new(),
             )
             .await
@@ -1183,6 +1153,187 @@ async fn concurrent_keyed_writers_serialize_on_the_key() {
             }
         ]
     );
+    assert_eq!(execution_count(&mut probe).await, 1);
+}
+
+/// [`keyed_writers_serialize`] on the installed schema.
+///
+/// # Panics
+/// As [`keyed_writers_serialize`].
+#[tokio::test]
+async fn concurrent_keyed_writers_serialize_on_the_key() {
+    keyed_writers_serialize(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`keyed_writers_serialize`] on the retirement schema.
+///
+/// # Panics
+/// As [`keyed_writers_serialize`].
+#[tokio::test]
+async fn concurrent_keyed_writers_serialize_on_the_key_after_retirement() {
+    keyed_writers_serialize(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts"),
+    )
+    .await;
+}
+
+/// Settle `execution` as having ended `ago` before PostgreSQL's time now, and
+/// return the stored instant.
+///
+/// # Panics
+/// Panics when it cannot be cancelled or its settlement cannot be moved.
+async fn settled_ago(
+    queue: &VerifierExecutionQueue,
+    conn: &mut TenantConn<'_>,
+    execution: ExecutionId,
+    ago: Duration,
+) -> DateTime<Utc> {
+    queue.cancel(conn, execution).await.expect("cancel runs");
+    sqlx::query_scalar(
+        "UPDATE wyrd.verification_queue \
+            SET settled_at = statement_timestamp() - $2 * INTERVAL '1 second' \
+          WHERE execution_id = $1 RETURNING settled_at",
+    )
+    .bind(execution.as_uuid())
+    .bind(ago.num_seconds())
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("the settlement moves")
+}
+
+/// A key names its execution however long that runs and for five minutes after
+/// it settles, which neither a replay nor a conflict extends. Then its next
+/// request, matching or not, gets a new execution though the old job is still
+/// there. Removing the old job leaves the key with the new one, and removing
+/// that one frees it.
+///
+/// # Panics
+/// Panics when a key is held or freed at any other time.
+#[tokio::test]
+async fn a_key_is_held_until_five_minutes_after_settlement() {
+    let fixture = PgFixture::start_with_verification_retirement()
+        .await
+        .expect("fixture starts");
+    let alice = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (owner, _) = declare_service(&mut conn, &alice, "svc").await;
+    let custom = register_verifier(&mut conn, &alice, "custom", custom_drift()).await;
+    let matching = || submission(authority(&alice), request(&custom, &owner), Some("k"));
+    let different = || {
+        let mut changed = request(&custom, &owner);
+        changed.run_id = Some(RunId::from_string("app-run-4".to_owned()));
+        submission(authority(&alice), changed, Some("k"))
+    };
+
+    let first = submitted(&queue, &mut conn, &matching()).await;
+    sqlx::query(
+        "UPDATE wyrd.verification_queue SET created_at = created_at - INTERVAL '1 day' \
+          WHERE execution_id = $1",
+    )
+    .bind(first.as_uuid())
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("the job ages");
+    assert_eq!(
+        accept(&queue, &mut conn, &matching()).await,
+        SubmissionOutcome::Replayed(first),
+        "an unsettled execution keeps its key"
+    );
+
+    let ended = settled_ago(&queue, &mut conn, first, Duration::seconds(240)).await;
+    for (submission, outcome) in [
+        (matching(), SubmissionOutcome::Replayed(first)),
+        (different(), SubmissionOutcome::Conflict { original: first }),
+    ] {
+        assert_eq!(accept(&queue, &mut conn, &submission).await, outcome);
+    }
+    let kept: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT settled_at FROM wyrd.verification_queue WHERE execution_id = $1",
+    )
+    .bind(first.as_uuid())
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("the settlement reads");
+    assert_eq!(kept, ended, "an answer extends nothing");
+
+    settled_ago(&queue, &mut conn, first, Duration::seconds(300)).await;
+    let second = submitted(&queue, &mut conn, &different()).await;
+    assert_ne!(second, first);
+    assert_eq!(
+        accept(&queue, &mut conn, &matching()).await,
+        SubmissionOutcome::Conflict { original: second },
+        "the new window answers with its own execution"
+    );
+    conn.commit().await.expect("both windows commit");
+
+    let superuser = fixture.superuser_pool().expect("superuser pool");
+    for (removed, held) in [(first, true), (second, false)] {
+        sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
+            .bind(removed.as_uuid())
+            .execute(&superuser)
+            .await
+            .expect("the job is removed");
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let outcome = accept(&queue, &mut conn, &different()).await;
+        let expected = if held {
+            SubmissionOutcome::Replayed(second)
+        } else {
+            SubmissionOutcome::Accepted
+        };
+        assert_eq!(outcome, expected, "after {removed} is removed");
+    }
+}
+
+/// One keyed submission and fifty cost the same statements, whether they are
+/// all new or all replays, and the keys are looked up in one.
+///
+/// # Panics
+/// Panics when a statement count depends on the batch.
+#[tokio::test]
+async fn keyed_batches_cost_the_same_statements_at_any_size() {
+    let capture = StatementCapture::installed(&["measured"]);
+    let fixture = PgFixture::start_with_verification_retirement()
+        .await
+        .expect("fixture starts");
+    let alice = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (owner, _) = declare_service(&mut conn, &alice, "svc").await;
+    let custom = register_verifier(&mut conn, &alice, "custom", custom_drift()).await;
+    let mut costs = Vec::new();
+    for (count, replayed) in [(1, false), (50, false), (1, true), (50, true)] {
+        let batch: Vec<_> = (0..count)
+            .map(|n| {
+                let key = format!("{count}-{n}");
+                submission(authority(&alice), request(&custom, &owner), Some(&key))
+            })
+            .collect();
+        capture.take();
+        let outcomes = queue
+            .accept_submissions(&mut conn, &batch, &HashMap::new())
+            .instrument(tracing::info_span!("measured"))
+            .await
+            .expect("the batch accepts")
+            .outcome;
+        let statements = capture.take();
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| replayed == matches!(outcome, SubmissionOutcome::Replayed(_))),
+            "{outcomes:?}"
+        );
+        let lookups = statements
+            .iter()
+            .filter(|(_, sql)| sql.contains("FROM wyrd.verification_submission_keys"))
+            .count();
+        assert_eq!(lookups, 1, "{count} keys: {statements:?}");
+        costs.push(statements.len());
+    }
+    assert_eq!(costs[0], costs[1], "new submissions");
+    assert_eq!(costs[2], costs[3], "replays");
 }
 
 /// Revoke `principal` the way its revocation does: suspend the account, then
@@ -1252,7 +1403,6 @@ async fn revocation_and_admission_order_on_the_principal() {
     let mut revoker = fixture.tenant_conn().await.expect("revoker opens");
     assert_eq!(revoke(&queue, &mut revoker, first).await, []);
     let late = submission(
-        tenant,
         owner_authority(tenant, first),
         request(&custom, &first_card),
         None,
@@ -1295,7 +1445,6 @@ async fn revocation_and_admission_order_on_the_principal() {
     reader.rollback().await.expect("reader rolls back");
 
     let early = submission(
-        tenant,
         owner_authority(tenant, second),
         request(&custom, &second_card),
         None,
@@ -1947,12 +2096,7 @@ async fn every_attempt_claims_the_submissions_cause() {
     };
     let caused = Submission {
         cause: Some(cause),
-        ..submission(
-            tenant,
-            authority(&actor),
-            request(&verifier, &subject),
-            None,
-        )
+        ..submission(authority(&actor), request(&verifier, &subject), None)
     };
     let execution = submitted(&queue, &mut conn, &caused).await;
 
@@ -2982,7 +3126,7 @@ async fn a_claim_takes_up_to_its_limit_in_one_statement() {
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
     let mut submitted_ids = BTreeSet::new();
     for _ in 0..3 {
-        let sub = submission(tenant, authority(&actor), request(&verifier, &owner), None);
+        let sub = submission(authority(&actor), request(&verifier, &owner), None);
         submitted_ids.insert(submitted(&queue, &mut conn, &sub).await);
     }
 
@@ -3023,7 +3167,7 @@ async fn a_claim_takes_up_to_its_limit_in_one_statement() {
 /// replays, though neither earlier row was written when they were decided.
 ///
 /// # Panics
-/// Panics when an outcome, or a stored status or error code, differs.
+/// Panics when an outcome, stored status, or row count differs.
 #[tokio::test]
 async fn a_batch_decides_its_submissions_against_each_other() {
     let fixture = PgFixture::start().await.expect("fixture starts");
@@ -3038,14 +3182,9 @@ async fn a_batch_decides_its_submissions_against_each_other() {
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
     let mut changed = request(&verifier, &owner);
     changed.run_id = Some(RunId::from_string("app-run-batch".to_owned()));
-    let keyed = submission(
-        tenant,
-        authority(&actor),
-        request(&verifier, &owner),
-        Some("k"),
-    );
-    let conflicting = submission(tenant, authority(&actor), changed, Some("k"));
-    let unkeyed = submission(tenant, authority(&actor), request(&verifier, &owner), None);
+    let keyed = submission(authority(&actor), request(&verifier, &owner), Some("k"));
+    let conflicting = submission(authority(&actor), changed, Some("k"));
+    let unkeyed = submission(authority(&actor), request(&verifier, &owner), None);
 
     let outcomes = queue
         .accept_submissions(
@@ -3079,12 +3218,10 @@ async fn a_batch_decides_its_submissions_against_each_other() {
             VerificationExecutionStatus::Pending
         );
     }
-    let conflict = status(&queue, &mut conn, conflicting.execution_id)
-        .await
-        .state;
     assert_eq!(
-        conflict.error.map(|error| error.code),
-        Some("WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT".to_owned())
+        execution_count(&mut conn).await,
+        2,
+        "a conflict has no execution"
     );
 }
 
@@ -4210,7 +4347,7 @@ async fn only_pull_request_executions_record_extracted_source() {
     submitted(
         &queue,
         &mut conn,
-        &submission(tenant, authority(&actor), request(&verifier, &owner), None),
+        &submission(authority(&actor), request(&verifier, &owner), None),
     )
     .await;
     let claimed = claim(&queue, &mut conn).await;

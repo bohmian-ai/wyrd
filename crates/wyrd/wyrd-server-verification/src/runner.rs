@@ -90,6 +90,7 @@ mod claim;
 mod publication;
 
 use claim::HostedClaim;
+pub(crate) use publication::lifecycle_write;
 
 /// Stable error code when the exact Verifier Card cannot be loaded or is not
 /// a Verifier.

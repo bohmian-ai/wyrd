@@ -23,6 +23,7 @@
 //! Vortex file's statistics cannot hold for a Variant. A file without them reads them as zero.
 
 pub mod get;
+pub(crate) mod history;
 mod plan;
 mod reader;
 pub mod writer;

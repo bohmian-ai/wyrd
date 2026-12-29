@@ -1281,6 +1281,7 @@ dependencies = [
  "wyrd-storage",
  "wyrd-tonic",
  "wyrd-types",
+ "zstd 0.13.3",
 ]
 
 [[package]]

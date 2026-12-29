@@ -18,3 +18,35 @@ SHA-256 prefixes were `0458483e5cac` for the spec, `f7eaedbbebdb` for
 the design, `a56b8c303ce7` for revised TASK-001 and `7feba787fc30` for
 TASK-002. This review covered the plan only. Implementation, test results
 and production storage acceptance remain open.
+
+## TASK-001 · Round 1
+
+**FIX_REQUIRED.** Independent review of `c93611c65..b663d9d79` (tested code
+`89d578513`) returned seven blocking findings against approved revision 2:
+
+1. **REQ-002 (`native.rs`):** Native validation accepts out-of-domain numerics
+   (Decimal4, Decimal8, out-of-domain Decimal16, non-finite floats) and
+   overlapping object field ranges that fit the aggregate room counter.
+2. **REQ-006 (`mod.rs`, `replay.rs`):** Replay reconciles its reservation to
+   retained output before dropping `decoder` and `scratch` and before Arrow
+   output construction.
+3. **REQ-006 (`build.rs`, `region.rs`, `native.rs`, `mod.rs`, `budget.rs`):**
+   Caller-sized traversals (absent/null binding admission loops, residual hole
+   and class linear lookups, oversized `meter.entries(...)`, and post-check
+   scope cloning / Arrow output construction) bypass the 64 KiB / 8,192 entry
+   interruption bound.
+4. **REQ-005 (`frames.rs`, `replay.rs`):** `DecodedFrames::want` does not verify
+   that a span's starting offset lies within its starting frame before reading
+   across consecutive frames.
+5. **REQ-007, REQ-008 (`build.rs`, `tests.rs`):** The savings comparison omits
+   retained segment scope allocations (`table` and `access_boundary`) that are
+   included in the retained-cost definition.
+6. **REQ-002–005, REQ-007 (`tests.rs`):** Existing assertions leave five
+   required seams unproved (sliced Arrow input retention, non-frame retained
+   input allocations on the two-path row, class frame separation + native-vs-JSON
+   identical bytes, unselected sibling assembly inside a shared frame, and
+   decoding/comparing the 64 KiB ordinary control on the 16-row fixture).
+7. **Repository merge rule (`tests.rs`):** Missing rustdoc (`# Errors`,
+   `# Panics`) on new test helpers and tests.
+
+Returned to the writer for focused repair and independent re-review.

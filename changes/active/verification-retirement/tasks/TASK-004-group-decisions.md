@@ -76,9 +76,11 @@ Preserve existing cutoff rules and newer pending activity.
 
    `a_group_verdict_is_compared_after_its_baselines_job_is_removed` settles six
    overlapping snapshots, with two Operators:
-   - The third settles before the first in one batch, at one instant. The later in
-     batch order becomes the baseline and is compared with the earlier. The first
-     verdict and an unchanged one send nothing.
+   - The third settles before the first in one batch, and the first is compared with
+     it and becomes the baseline. The test then makes their stored settlement times
+     equal, and the next verdict is still compared with the first, so the baseline
+     follows batch order and not timestamps. The first verdict and an unchanged one
+     send nothing.
    - After every settled job is removed, `inconclusive` is compared with the removed
      winner, and then `failed` with `inconclusive`.
    - Each dispatch names its exact execution, previous result and previous verdict,
@@ -149,3 +151,28 @@ and 50 and the single lookup, not the other totals.
 - The installed schema still keeps the selection and verdict on the job until 007
   registers the prospective one, so general deletion stays disabled.
 - A mapping row lives until its binding is deleted.
+
+## Round 1 repair
+
+Evidence at `fb1652045`, which holds the repair. It changes `wyrd-sql` only.
+
+1. **Tenant filtering.** Neither group lookup names the tenant any more; row-level
+   security supplies it. `selections_probe_the_snapshot_index_however_large_the_tenant`
+   and `selections_and_baselines_probe_by_index_however_large_the_group` show each
+   still probes the same single index, without a scan or sort.
+2. **Stable dispatch IDs.**
+   `a_group_verdict_is_compared_after_its_baselines_job_is_removed` keeps the
+   dispatch rows of each change, IDs included. Replaying the winner alone leaves
+   them identical. Replaying it beside a new winner and a stale attempt leaves them
+   identical and adds only the new winner's.
+3. **One lookup at each size.** `a_selection_is_recognized_after_its_job_is_removed`
+   counts the statements in the lookup's own span: exactly one when admitting 1 and
+   50 selections, and one when repeating 1 and 50 after removal, each with its exact
+   original ID. Before, only the totals at the two sizes were compared.
+4. **Wording.** The completion rustdoc now says which preceding verdict each schema
+   compares with. Entry 2 now describes the settlement-time case as the test runs it.
+
+The command under entry 1 selected 78 and passed 78. Clippy with `-D warnings` on
+`wyrd-sql`, `fmt:check`, `check:tenant-isolation` and `git diff --check` passed. The
+group journeys were not rerun: their evidence stays at `231edbb95`, before the
+tenant predicates were removed.

@@ -1,6 +1,10 @@
 //! Fenced completion and the dispatches it creates, on the installed schema
 //! and on the prospective retirement schema.
 
+use sqlx::types::Json;
+use tracing::Instrument as _;
+use wyrd_dev_fixtures::statements::StatementCapture;
+
 use super::*;
 
 /// A failed binding execution creates one pending dispatch per distinct frozen
@@ -166,10 +170,12 @@ async fn failed_binding_runs_dispatch_each_distinct_operator_once_after_retireme
 /// whose lease no longer holds is stale, changes nothing and holds back no
 /// other, not even one of the same execution. After the reply is lost, a
 /// repeat answers which completions are replays and which is new, and
-/// dispatches nothing again.
+/// dispatches nothing again. Of several results for one live lease the first
+/// wins, only it has effects, and the same batch sent again while the first is
+/// still uncommitted waits for it and wins nothing.
 ///
 /// # Panics
-/// Panics when a settlement, status, or dispatch count differs.
+/// Panics when a settlement, status, stored result, or dispatch differs.
 async fn batch_completes_like_complete(fixture: PgFixture) {
     let tenant = fixture.data_tenant_id();
     let actor = actor(tenant);
@@ -310,6 +316,58 @@ async fn batch_completes_like_complete(fixture: PgFixture) {
     assert_eq!(
         dispatches, 2,
         "only the failed binding run dispatches, once"
+    );
+
+    let contested = scheduled(&queue, &mut conn, binding).await;
+    let lease = claim(&queue, &mut conn).await.lease;
+    assert_eq!(lease.execution_id, contested);
+    conn.commit().await.expect("the claim commits");
+    let winner = completion(lease, VerificationVerdict::Failed);
+    let competing = completion(lease, VerificationVerdict::Failed);
+    let batch = [winner.clone(), competing, winner.clone()];
+    let mut first = fixture.tenant_conn().await.expect("tenant connection");
+    let mut second = fixture.tenant_conn().await.expect("tenant connection");
+    let mut probe = fixture.tenant_conn().await.expect("tenant connection");
+    assert_eq!(
+        queue
+            .complete_many(&mut first, &batch)
+            .await
+            .expect("the contested batch completes"),
+        [
+            Settlement::Applied,
+            Settlement::StaleLease,
+            Settlement::Replayed
+        ],
+        "one lease has one winner"
+    );
+    let (repeated, ()) = tokio::join!(queue.complete_many(&mut second, &batch), async {
+        await_blocked_backend(&mut probe).await;
+        first.commit().await.expect("the winner commits");
+    });
+    assert_eq!(
+        repeated.expect("the concurrent repeat answers"),
+        [
+            Settlement::Replayed,
+            Settlement::StaleLease,
+            Settlement::Replayed
+        ],
+        "a concurrent repeat wins nothing"
+    );
+    second.commit().await.expect("the repeat commits");
+    let effects: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT q.result_id, d.failure_context -> 'result_id'
+           FROM wyrd.verification_queue q JOIN wyrd.operator_dispatches d USING (execution_id)
+          WHERE execution_id = $1",
+    )
+    .bind(contested.as_uuid())
+    .fetch_all(&mut **probe.transaction())
+    .await
+    .expect("the contested effects read");
+    let won = winner.result_id.as_uuid();
+    assert_eq!(
+        effects,
+        [(won, json!(won)), (won, json!(won))],
+        "each reaction is dispatched once, for the winner"
     );
 }
 
@@ -1314,4 +1372,221 @@ async fn a_dispatch_outlives_its_removed_execution() {
             .await
             .expect("statuses read");
     assert_eq!(statuses, ["delivered", "failed"]);
+}
+
+/// Seed 5,000 bindings shaped like `binding` and executions shaped like its
+/// `claimed` one: 20,000 completed, and 50 running plus one running group
+/// execution that all hold the claim's lease token.
+///
+/// # Panics
+/// Panics when seeding fails.
+async fn seed_leased(fixture: &PgFixture, binding: BindingId, claimed: ExecutionId) -> Seeded {
+    let pool = fixture.superuser_pool().expect("superuser pool");
+    let mut seed = pool.begin().await.expect("seed transaction");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *seed)
+        .await
+        .expect("seeding skips foreign keys and triggers");
+    sqlx::query(
+        "INSERT INTO wyrd.verification_bindings
+         SELECT seeded.* FROM wyrd.verification_bindings b, generate_series(1, 5000) n
+          CROSS JOIN LATERAL jsonb_populate_record(b, jsonb_build_object(
+                    'binding_id', md5('binding' || n)::uuid,
+                    'verifier_card_uid', md5('verifier' || n)::uuid)) seeded
+          WHERE b.binding_id = $1",
+    )
+    .bind(binding.as_uuid())
+    .execute(&mut *seed)
+    .await
+    .expect("bindings seed");
+    let leased: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "WITH seeded AS (
+             INSERT INTO wyrd.verification_queue
+             SELECT seeded.* FROM wyrd.verification_queue q, generate_series(1, 20051) n
+              CROSS JOIN LATERAL jsonb_populate_record(q, jsonb_build_object(
+                        'execution_id', wyrd.uuid_v7(),
+                        'window_start', q.window_start - n * INTERVAL '1 day',
+                        'window_end', q.window_end - n * INTERVAL '1 day')
+                    || CASE WHEN n = 51 THEN jsonb_build_object(
+                            'origin', 'group', 'group_id', 'seeded',
+                            'group_snapshot_sha256', '\\x' || repeat('00', 32),
+                            'window_start', NULL, 'window_end', NULL)
+                        WHEN n > 51 THEN jsonb_build_object(
+                            'status', 'completed', 'result_id', gen_random_uuid(),
+                            'lease_token', gen_random_uuid(), 'lease_expires_at', NULL,
+                            'settled_at', now())
+                        ELSE '{}' END) seeded
+              WHERE q.execution_id = $1
+             RETURNING execution_id, lease_token, origin, status)
+         SELECT execution_id, lease_token, origin = 'group' FROM seeded
+          WHERE status = 'running' ORDER BY 3",
+    )
+    .bind(claimed.as_uuid())
+    .fetch_all(&mut *seed)
+    .await
+    .expect("executions seed");
+    seed.commit().await.expect("seed commits");
+    sqlx::query("ANALYZE wyrd.verification_bindings, wyrd.verification_queue")
+        .execute(&pool)
+        .await
+        .expect("the tables are analyzed");
+    assert_eq!(leased.len(), 51);
+    Seeded {
+        token: leased[0].1,
+        executions: leased.iter().map(|row| row.0).collect(),
+    }
+}
+
+/// What [`seed_leased`] left running.
+struct Seeded {
+    /// The one lease token every running execution holds.
+    token: Uuid,
+    /// Fifty scheduled executions, then one group execution.
+    executions: Vec<Uuid>,
+}
+
+/// Every node of `plan`, outermost first.
+fn plan_nodes(plan: &Value) -> Vec<&Value> {
+    let mut nodes = vec![&plan[0]["Plan"]];
+    let mut next = 0;
+    while next < nodes.len() {
+        let node = nodes[next];
+        nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        next += 1;
+    }
+    nodes
+}
+
+/// Completing one or fifty executions of a tenant holding twenty thousand
+/// costs one read of what they froze and one completion, and a group execution
+/// in the batch adds one lock of the batch and its own three statements. Each
+/// statement reaches the queue and the bindings by index only, functions
+/// included, and reads and sorts no more rows than the batch holds.
+///
+/// # Panics
+/// Panics when a completion is not applied, the statement count depends on the
+/// batch size, or a statement scans a table or handles rows beyond its batch.
+async fn batch_costs_the_same_at_any_size(fixture: PgFixture) {
+    let capture = StatementCapture::installed(&["measured"]);
+    let actor = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
+    let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
+    let binding = bind(&mut conn, &owner, &verifier, vec!["sha256:pager"]).await;
+    scheduled(&queue, &mut conn, binding).await;
+    let lease = claim(&queue, &mut conn).await.lease;
+    conn.commit().await.expect("the claim commits");
+    let seeded = seed_leased(&fixture, binding, lease.execution_id).await;
+    let (group, plain) = seeded.executions.split_last().expect("a group is seeded");
+
+    for (count, grouped) in [(1_usize, false), (50, false), (1, true), (50, true)] {
+        let case = format!("{count} executions, with a group: {grouped}");
+        let mut executions = plain[..count].to_vec();
+        // The group execution adds its three statements after the batch's own.
+        let (shared, total) = if grouped { (3, 6) } else { (2, 2) };
+        if grouped {
+            executions.push(*group);
+        }
+        let batch: Vec<_> = executions
+            .iter()
+            .map(|execution| Completion {
+                lease: ExecutionLease {
+                    execution_id: ExecutionId::new(*execution).expect("an execution ID"),
+                    token: lease.token,
+                },
+                result_id: VerificationResultId::new_v7(),
+                verdict: VerificationVerdict::Passed,
+                summary: String::new(),
+                drift: None,
+                pr_source_extracted: false,
+            })
+            .collect();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        capture.take();
+        let settled = queue
+            .complete_many(&mut conn, &batch)
+            .instrument(tracing::info_span!("measured"))
+            .await
+            .expect("the batch completes");
+        let statements = capture.take();
+        assert_eq!(settled, vec![Settlement::Applied; batch.len()], "{case}");
+        assert_eq!(statements.len(), total, "{case}: {statements:?}");
+        let scans: Vec<(String, i64, bool)> = sqlx::query_as(
+            "SELECT relname::text, seq_scan, idx_scan > 0 FROM pg_stat_xact_user_tables
+              WHERE schemaname = 'wyrd'
+                AND relname IN ('verification_queue', 'verification_bindings')
+              ORDER BY relname",
+        )
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("the transaction's scans read");
+        assert_eq!(
+            scans,
+            [
+                ("verification_bindings".to_owned(), 0, grouped),
+                ("verification_queue".to_owned(), 0, true)
+            ],
+            "{case}"
+        );
+        conn.rollback().await.expect("the batch rolls back");
+
+        // The same statements, planned and run over the still leased batch.
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let results: Vec<Uuid> = batch.iter().map(|c| c.result_id.as_uuid()).collect();
+        let bound = f64::from(u32::try_from(batch.len()).expect("a small batch"));
+        for (_, sql) in &statements[..shared] {
+            let mut explain = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) {sql}"
+            )))
+            .bind(&executions);
+            if sql.contains("$2") {
+                explain = explain.bind(vec![seeded.token; batch.len()]);
+            }
+            if sql.contains("$3") {
+                explain = explain.bind(&results);
+            }
+            let (Json(plan),): (Json<Value>,) = explain
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("the plan reads");
+            for node in plan_nodes(&plan) {
+                let kind = node["Node Type"].as_str().expect("a node type");
+                assert_ne!(kind, "Seq Scan", "{case}: {plan}");
+                if node.get("Relation Name").is_some() || kind == "Sort" {
+                    let rows = |key: &str| node[key].as_f64().unwrap_or(0.0);
+                    assert!(
+                        rows("Actual Rows") + rows("Rows Removed by Filter") <= bound,
+                        "{case}: {plan}"
+                    );
+                }
+            }
+        }
+        conn.rollback()
+            .await
+            .expect("the explained batch rolls back");
+    }
+}
+
+/// [`batch_costs_the_same_at_any_size`] on the installed schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn a_completion_batch_costs_the_same_statements_at_any_size() {
+    batch_costs_the_same_at_any_size(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`batch_costs_the_same_at_any_size`] on the prospective retirement schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn a_completion_batch_costs_the_same_statements_at_any_size_after_retirement() {
+    batch_costs_the_same_at_any_size(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("retirement fixture starts"),
+    )
+    .await;
 }

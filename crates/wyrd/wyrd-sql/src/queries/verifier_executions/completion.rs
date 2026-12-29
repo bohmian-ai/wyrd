@@ -103,29 +103,41 @@ pub(crate) const COMPLETE_SQL: &str = r"
 ///
 /// The installed function completes no group execution, so one is completed
 /// here, and only as the batch's sole item. It also overwrites the extracted
-/// source and does not tell a replay from a new completion, so a replay is
-/// recognized first, one primary-key read per item, and never passed to it.
-/// A repeat racing the first, still uncommitted completion is not recognized:
-/// it answers as new, and the dispatch key keeps it from adding any.
+/// source, does not tell a replay from a new completion, and answers by
+/// execution rather than position. So `item` first locks each row, in
+/// `execution_id` order, and reads its status as of that lock, which a
+/// concurrent completion can no longer change. `decided` then gives each
+/// running execution one winner, its first position: only winners reach the
+/// function, a position repeating the winner's result is a replay, and one
+/// with another result returns nothing.
 pub(crate) const COMPLETE_INSTALLED_SQL: &str = r"
     WITH item AS MATERIALIZED (
         SELECT u.ordinal, u.execution_id, u.lease_token, u.result_id, held.replayed
-          FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) WITH ORDINALITY
-               AS u(execution_id, lease_token, result_id, ordinal)
+          FROM (SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) WITH ORDINALITY
+                       AS i(execution_id, lease_token, result_id, ordinal)
+                 ORDER BY execution_id, ordinal) u
          CROSS JOIN LATERAL (
                SELECT e.status = 'completed' AS replayed
                  FROM wyrd.verification_queue e
                 WHERE e.execution_id = u.execution_id AND e.lease_token = u.lease_token
                   AND (e.status = 'running'
                        OR (e.status = 'completed' AND e.result_id = u.result_id))
-                LIMIT 1) held
+                  FOR NO KEY UPDATE) held
+    ), decided AS MATERIALIZED (
+        SELECT item.*,
+               first_value(ordinal) OVER first AS winner,
+               first_value(result_id) OVER first AS won_result
+          FROM item
+        WINDOW first AS (PARTITION BY execution_id ORDER BY ordinal)
+    ), winner AS MATERIALIZED (
+        SELECT * FROM decided WHERE NOT replayed AND ordinal = winner
     ), won AS (
         SELECT execution_id
           FROM wyrd.complete_verifier_executions(
-               ARRAY(SELECT execution_id FROM item WHERE NOT replayed ORDER BY ordinal),
-               ARRAY(SELECT lease_token FROM item WHERE NOT replayed ORDER BY ordinal),
-               ARRAY(SELECT result_id FROM item WHERE NOT replayed ORDER BY ordinal),
-               ARRAY(SELECT false FROM item WHERE NOT replayed))
+               ARRAY(SELECT execution_id FROM winner ORDER BY ordinal),
+               ARRAY(SELECT lease_token FROM winner ORDER BY ordinal),
+               ARRAY(SELECT result_id FROM winner ORDER BY ordinal),
+               ARRAY(SELECT false FROM winner))
     ), won_group AS (
         UPDATE wyrd.verification_queue
            SET status = 'completed', result_id = ($3::uuid[])[1], error = NULL,
@@ -135,11 +147,12 @@ pub(crate) const COMPLETE_INSTALLED_SQL: &str = r"
            AND origin = 'group' AND status = 'running'
         RETURNING execution_id
     )
-    SELECT ordinal, replayed
-      FROM item
+    SELECT ordinal, replayed OR ordinal <> winner AS replayed
+      FROM decided
      WHERE replayed
-        OR execution_id IN (SELECT execution_id FROM won
-                            UNION ALL SELECT execution_id FROM won_group)
+        OR (result_id = won_result
+            AND execution_id IN (SELECT execution_id FROM won
+                                 UNION ALL SELECT execution_id FROM won_group))
 ";
 
 /// Insert one reaction dispatch; the (tenant, execution, reaction) key absorbs retries.
@@ -247,7 +260,8 @@ impl VerifierExecutionQueue {
     /// Only the current lease holder can complete. The queue decides each
     /// completion on its own: [`Settlement::Applied`] when this call won,
     /// [`Settlement::Replayed`] when the same token and result had already
-    /// completed it, and [`Settlement::StaleLease`] otherwise. Only a win has
+    /// completed it, and [`Settlement::StaleLease`] otherwise. Of several
+    /// results for one lease the first given wins. Only a win has
     /// effects, all in the caller's transaction, so a replay or a stale lease
     /// adds nothing and holds back none of the others. The returned
     /// settlements align with `completions`.

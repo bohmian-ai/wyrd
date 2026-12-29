@@ -68,7 +68,8 @@ beside each entry during delivery and link shared runs once.
      the retained allocations matches the charge. Thirteen raw values, including
      out-of-domain numbers and overlapping fields, are accepted or refused exactly as
      the ingest validator does. The only exports are the ten `History*` types. The only
-     manifest change is workspace `zstd`. No production caller exists.
+     manifest change is workspace `zstd`. No production caller exists. Declarations are
+     checked by `build`, so a path declared twice fails there and not in the constructor.
 2. **Tool evidence and identity · REQ-002–004.** Reuse the request loop
    with parallel calls, a changed envelope, retry and nested large result.
    Check exact IDs, order, redactions and media references. Verify reuse
@@ -100,7 +101,9 @@ beside each entry during delivery and link shared runs once.
      pass. Expected frames come from the fixture text, not the decoder trace. Reading A
      decodes the frame it shares with B but follows only A's element and part. A span
      starting past its own frame, or running on from a frame closed early, is refused
-     even when the next frame could supply the bytes.
+     even when the next frame could supply the bytes. A selected frame recorded as one
+     byte over the 64 KiB frame limit is corrupt in shared and ordinary regions alike,
+     before anything is sized from it.
 4. **Bounded operation · REQ-006.** Use the existing [reservation test
    pattern](../../../../crates/vala/bifrost-storage/src/resources/memory_tests.rs#L296)
    to observe charges across exact fit, rollover, oversize, competing
@@ -114,16 +117,18 @@ beside each entry during delivery and link shared runs once.
 
    - **Evidence.** `every_grant_conserves_rows`,
      `the_first_declared_binding_wins_a_tight_grant`, `charges_follow_the_last_owner`,
-     `cancellation_interrupts_long_work` and `codec_contexts_stay_within_their_charges`
-     pass. The grant sweep reaches all-ordinary, rollover, refused-close and
+     `cancellation_interrupts_long_work`, `cancellation_interrupts_many_small_entries`
+     and `codec_contexts_stay_within_their_charges` pass. The grant sweep reaches all-ordinary, rollover, refused-close and
      single-region outcomes. Replay keeps its whole grant until scratch is gone and the
      arrays exist, checked by a pool that looks for live scratch whenever bytes come
      back. The same pool cancels at that last step, and both operations then return
      `Cancelled`. Four mid-operation checks call the JSON scanner, region replay, row
      admission and residual writer directly with a cancelled token, because the public
-     operations refuse it on entry. One step stays uninterruptible: Arrow checks the
-     offsets of each output array in a single pass over the selected rows. Its
-     unchecked constructor is `unsafe`, which the workspace denies.
+     operations refuse it on entry. Arrow checks all
+     offsets of an array in one pass, so replay returns each column as consecutive arrays
+     of at most 4,096 rows over shared buffers and checks for cancellation before each.
+     A 9,000-row selection replays exactly that way, and a cancelled one stops early and
+     releases its charge. A 9,000-part JSON string stops inside its envelope loop.
 5. **Flat costs and fallback · REQ-007, REQ-008.** Freeze the 16-row
    growing input once. Compare the real flat path with the specified
    equal-granularity ordinary frames. Independently sum compressed lengths
@@ -163,18 +168,20 @@ packet.
 
 ### Handoff run
 
-Tested revision `67bdbbc0b97b` on macOS arm64. All commands passed.
+Tested revision `607e811cb171` on macOS arm64. All commands passed.
 
-- `mise run dev:test -- bifrost-storage 'test(/^vortex::variant::/)'`: 35 passed,
-  19 of them new
+- `mise run dev:test -- bifrost-storage 'test(/^vortex::variant::/)'`: 36 passed,
+  20 of them new
 - `mise exec -- cargo clippy --locked -p bifrost-storage --lib --tests -- -D warnings`
 - `mise run fmt:check`, `mise run check:deps`, `mise run check:tenant-isolation`,
   `mise run lint:bifrost:file-lines` and `git diff --check`
 
-Temporary faults were tried against the tests in two rounds. Eight on the first
+Temporary faults were tried against the tests in three rounds. Eight on the first
 candidate exposed two weak assertions, a missing binding comparison and a skipped
 undo on rollover, which were tightened. The second round removed the numeric and
 overlap checks, span checks, class frame breaks, encoding separation, scope cost,
 strict saving, late cancellation checks, two loop checks and the late release.
-Each fault failed the test meant to catch it. Metering of the class lookup and of
-vector growth has no test of its own. The Bifrost gate and CI have not run.
+The third removed the array split, its cancellation check, the envelope check, the
+frame length check, the duplicate path check and the spare scope capacity.
+Each fault failed the test meant to catch it. Metering of the class lookup, vector
+growth, the compressed frame copy and the duplicate path check has no test of its own. The Bifrost gate and CI have not run.

@@ -22,6 +22,7 @@ pub(super) enum Stop {
 }
 
 impl From<HistoryError> for Stop {
+    /// An error always ends the operation; only a budget reports [`Stop::Full`].
     fn from(error: HistoryError) -> Self {
         Self::Fail(error)
     }
@@ -134,11 +135,20 @@ impl Budget {
         meter: &mut Meter<'_>,
     ) -> Result<(), Stop> {
         let size = size_of::<T>();
-        let step = BYTE_INTERVAL / size.max(1);
+        // Single bytes are variable-width content; anything wider is an entry as well.
+        let step = if size > 1 {
+            ENTRY_INTERVAL.min(BYTE_INTERVAL / size)
+        } else {
+            BYTE_INTERVAL
+        };
         let old = vec.capacity() * size;
         let mut rest = std::mem::take(vec).into_iter();
         while rest.len() > 0 {
-            meter.bytes(rest.len().min(step) * size)?;
+            let count = rest.len().min(step);
+            meter.bytes(count * size)?;
+            if size > 1 {
+                meter.entries(count)?;
+            }
             room.extend(rest.by_ref().take(step));
         }
         drop(rest);
@@ -289,7 +299,12 @@ impl<'a> Meter<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds when a caller has not split longer work.
     pub(super) fn bytes(&mut self, count: usize) -> Result<(), HistoryError> {
+        debug_assert!(count <= BYTE_INTERVAL, "{count} bytes in one step");
         if self.bytes + count > BYTE_INTERVAL {
             self.check()?;
         }
@@ -302,7 +317,12 @@ impl<'a> Meter<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds when a caller has not split longer work.
     pub(super) fn entries(&mut self, count: usize) -> Result<(), HistoryError> {
+        debug_assert!(count <= ENTRY_INTERVAL, "{count} entries in one step");
         if self.entries + count > ENTRY_INTERVAL {
             self.check()?;
         }

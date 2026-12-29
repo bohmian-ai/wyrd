@@ -1,5 +1,7 @@
 //! Grouping rows into regions and choosing how each is stored.
 
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
 use wyrd_spec::vala::api::VARIANT_MAX_ENCODED_BYTES;
 
@@ -33,7 +35,7 @@ impl HistoryBuilder {
             }
         }
         Ok(Self {
-            scope,
+            scope: Arc::new(scope),
             bindings,
             hash_mask: u64::MAX,
         })
@@ -69,26 +71,23 @@ impl HistoryBuilder {
             .values
             .len();
         self.check_parts(parts, rows, &mut meter)?;
-        let (regions, peak_scratch) = self
+        let (regions, peak_scratch, retained) = self
             .regions(columns, rows, parts, granted, &mut meter)
             .map_err(|stop| stop.mandatory(granted))?;
-        meter.check()?;
-        let scope = self.scope.clone();
-        let retained = scope_bytes(&scope)
-            + size_of_val(&*regions)
-            + regions.iter().map(Region::heap_bytes).sum::<usize>();
         grant
             .sync(retained)
             .map_err(|_| HistoryError::Capacity { granted })?;
-        Ok(HistorySegment {
-            scope,
+        let segment = HistorySegment {
+            scope: Arc::clone(&self.scope),
             columns: columns.len(),
             bindings: self.bindings.len(),
             rows,
             regions,
             peak_scratch,
             grant,
-        })
+        };
+        meter.check()?;
+        Ok(segment)
     }
 
     /// Check that `parts` are ordered, disjoint, non-empty and within the declared input.
@@ -122,7 +121,8 @@ impl HistoryBuilder {
         Ok(())
     }
 
-    /// Store every row and return the regions with the peak scratch they took.
+    /// Store every row and return the regions, the peak scratch they took and the bytes the
+    /// segment retains.
     ///
     /// # Errors
     ///
@@ -135,31 +135,20 @@ impl HistoryBuilder {
         parts: &[HistoryPart],
         granted: usize,
         meter: &mut Meter<'_>,
-    ) -> Result<(Box<[Region]>, usize), Stop> {
+    ) -> Result<(Box<[Region]>, usize, usize), Stop> {
         let mut fixed = Budget::new(granted);
-        let mut views = fixed.exact(columns.len())?;
-        for column in columns {
-            if column.values.len() != rows {
-                return Err(HistoryError::InvalidInput("columns differ in length").into());
-            }
-            views.push(Column::new(column.field_id, column.values)?);
-        }
-        let mut binding_columns = fixed.exact(self.bindings.len())?;
-        for binding in &self.bindings {
-            let mut named = (0..views.len()).filter(|at| views[*at].field_id == binding.field_id);
-            let (Some(column), None) = (named.next(), named.next()) else {
-                return Err(HistoryError::InvalidInput("binding needs exactly one column").into());
-            };
-            binding_columns.push(column);
-        }
+        let views = view_columns(columns, rows, &mut fixed, meter)?;
+        let binding_columns = self.binding_columns(&views, &mut fixed, meter)?;
         let mut sources = fixed.exact(views.len())?;
+        let rebuildable = validate_rows(&views, rows, &mut fixed, meter)?;
+        let validation = fixed.peak();
         fixed.charge(FrameEncoder::charge())?;
 
         // Room to keep every row unshared comes first, whatever sharing then achieves.
-        let mut output = scope_bytes(&self.scope) + (3 * rows + 4) * size_of::<Region>();
+        let scope = scope_bytes(&self.scope);
+        let mut output = scope + (3 * rows + 4) * size_of::<Region>();
         for row in 0..rows {
-            meter.entries(views.len())?;
-            output += OrdinaryRegion::row_bound(&views, row);
+            output += OrdinaryRegion::row_bound(&views, row, meter)?;
         }
         let scratch = fixed.used();
         fixed.charge(output)?;
@@ -173,23 +162,27 @@ impl HistoryBuilder {
             output: Budget::new(output),
             working: Budget::new(granted - fixed.used()),
             regions: Vec::new(),
+            unshared_scope: scope,
         };
-        build.output.charge(scope_bytes(&self.scope))?;
+        build.output.charge(scope)?;
 
         let mut open = OpenRegion::new(self.hash_mask);
         let mut rest = parts;
-        for row in 0..rows {
+        for (row, rebuildable) in rebuildable.iter().enumerate() {
             sources.clear();
-            let rebuildable = read_row(&views, row, &mut sources, meter)?;
+            for view in &views {
+                meter.entries(1)?;
+                sources.push(view.cell(row).map(Source::new).transpose()?);
+            }
             let split = rest.partition_point(|part| part.row <= row);
             let (own, later) = rest.split_at(split);
             rest = later;
-            if rebuildable && build.admit(&mut open, &sources, own, meter)? {
+            if *rebuildable && build.admit(&mut open, &sources, own, meter)? {
                 continue;
             }
             if open.rows > 0 {
                 build.close(&mut open, row, meter)?;
-                if rebuildable && build.admit(&mut open, &sources, own, meter)? {
+                if *rebuildable && build.admit(&mut open, &sources, own, meter)? {
                     continue;
                 }
             }
@@ -203,56 +196,112 @@ impl HistoryBuilder {
         }
         let regions = build.output.fit(build.regions, meter)?;
         // Unshared copies that lost to sharing were temporary too.
-        let discarded = build.output.peak() - build.output.used();
-        Ok((regions, scratch + build.working.peak() + discarded))
+        let retained = build.output.used();
+        let discarded = build.output.peak() - retained;
+        let peak = validation.max(scratch + build.working.peak() + discarded);
+        Ok((regions, peak, retained))
+    }
+
+    /// Position in `views` of each binding's column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Full`] when the positions do not fit and [`Stop::Fail`] for a binding
+    /// without exactly one column or on cancellation.
+    fn binding_columns(
+        &self,
+        views: &[Column<'_>],
+        budget: &mut Budget,
+        meter: &mut Meter<'_>,
+    ) -> Result<Vec<usize>, Stop> {
+        let mut positions = budget.exact(self.bindings.len())?;
+        for binding in &self.bindings {
+            let mut named = None;
+            for (at, view) in views.iter().enumerate() {
+                meter.entries(1)?;
+                if view.field_id == binding.field_id && named.replace(at).is_some() {
+                    return Err(HistoryError::InvalidInput("binding names two columns").into());
+                }
+            }
+            positions.push(named.ok_or(HistoryError::InvalidInput("binding has no column"))?);
+        }
+        Ok(positions)
     }
 }
 
-/// Validate every cell of `row` and collect them in `sources`.
-///
-/// Returns whether each value stays within the encoded size limit once replay has given it a
-/// dictionary of its own, which can widen its field ids.
+/// View every input column as canonical Variant storage.
 ///
 /// # Errors
 ///
-/// Returns [`HistoryError::InvalidVariant`] for a malformed or oversized value and
-/// [`HistoryError::Cancelled`] on cancellation.
-fn read_row<'a>(
-    views: &'a [Column<'a>],
-    row: usize,
-    sources: &mut Vec<Option<Source<'a>>>,
+/// Returns [`Stop::Full`] when the views do not fit and [`Stop::Fail`] for a column of another
+/// type or length or on cancellation.
+fn view_columns<'a>(
+    columns: &[HistoryColumn<'a>],
+    rows: usize,
+    budget: &mut Budget,
     meter: &mut Meter<'_>,
-) -> Result<bool, HistoryError> {
-    let mut rebuildable = true;
-    for column in views {
+) -> Result<Vec<Column<'a>>, Stop> {
+    let mut views = budget.exact(columns.len())?;
+    for column in columns {
         meter.entries(1)?;
-        let Some(cell) = column.cell(row) else {
-            sources.push(None);
-            continue;
-        };
-        let source = Source::new(cell)?;
-        let encoded = cell.metadata.len() + cell.value.len();
-        if encoded as u64 > VARIANT_MAX_ENCODED_BYTES {
-            return Err(HistoryError::InvalidVariant {
-                field_id: cell.field_id,
-                row,
-            });
+        if column.values.len() != rows {
+            return Err(HistoryError::InvalidInput("columns differ in length").into());
         }
-        let widened = encoded + 3 * source.validate(meter)?;
-        rebuildable &= widened as u64 <= VARIANT_MAX_ENCODED_BYTES;
-        sources.push(Some(source));
+        views.push(Column::new(column.field_id, column.values)?);
     }
+    Ok(views)
+}
+
+/// Validate every cell before anything is stored.
+///
+/// Returns, for each row, whether its values stay within the encoded size limit once replay has
+/// given them dictionaries of their own, which can widen their field ids.
+///
+/// # Errors
+///
+/// Returns [`Stop::Full`] when the validation scratch does not fit and [`Stop::Fail`] with
+/// [`HistoryError::InvalidVariant`] for a malformed or oversized value and
+/// [`HistoryError::Cancelled`] on cancellation.
+fn validate_rows(
+    views: &[Column<'_>],
+    rows: usize,
+    budget: &mut Budget,
+    meter: &mut Meter<'_>,
+) -> Result<Vec<bool>, Stop> {
+    let mut rebuildable = budget.exact(rows)?;
+    let kept = budget.used();
+    let mut starts = Vec::new();
+    for row in 0..rows {
+        let mut fits = true;
+        for view in views {
+            meter.entries(1)?;
+            let Some(cell) = view.cell(row) else {
+                continue;
+            };
+            let encoded = cell.metadata.len() + cell.value.len();
+            if encoded as u64 > VARIANT_MAX_ENCODED_BYTES {
+                return Err(HistoryError::InvalidVariant {
+                    field_id: cell.field_id,
+                    row,
+                }
+                .into());
+            }
+            let fields = Source::new(cell)?.validate(&mut starts, budget, meter)?;
+            fits &= (encoded + 3 * fields) as u64 <= VARIANT_MAX_ENCODED_BYTES;
+        }
+        rebuildable.push(fits);
+    }
+    drop(starts);
+    budget.release_to(kept);
     Ok(rebuildable)
 }
 
-/// Heap bytes of a scope cloned without spare capacity.
+/// Heap bytes of a shared scope: its two reference counts, itself and its strings.
 fn scope_bytes(scope: &HistoryScope) -> usize {
-    scope.access.len() + scope.table.name.len()
-}
-
-/// Whether a shared region costing `shared` retained bytes replaces `ordinary` compressed bytes.
-pub(super) fn saves(shared: usize, ordinary: usize) -> bool {
-    shared < ordinary
+    2 * size_of::<usize>()
+        + size_of::<HistoryScope>()
+        + scope.access.capacity()
+        + scope.table.name.capacity()
 }
 
 /// The state of one build.
@@ -267,6 +316,8 @@ struct Build<'a> {
     working: Budget,
     /// Closed regions.
     regions: Vec<Region>,
+    /// Scope bytes that no shared region has paid for yet.
+    unshared_scope: usize,
 }
 
 impl Build<'_> {
@@ -292,7 +343,8 @@ impl Build<'_> {
     /// Store the rows of `open`, which end before input row `end`, and empty it.
     ///
     /// The unshared form is always built first, so running out of working space while sharing
-    /// loses nothing.
+    /// loses nothing. Sharing must save bytes after everything a shared segment retains, so its
+    /// first shared region also pays for the scope.
     ///
     /// # Errors
     ///
@@ -306,6 +358,7 @@ impl Build<'_> {
     ) -> Result<(), Stop> {
         let rows = open.rows;
         let first = end - rows;
+        let before = self.output.used();
         let ordinary = OrdinaryRegion::encode(
             self.input.columns,
             first..end,
@@ -323,10 +376,12 @@ impl Build<'_> {
                 meter,
             ) {
                 Ok(shared) => {
-                    let bytes = shared.heap_bytes();
-                    if saves(size_of::<Region>() + bytes, ordinary.compressed_bytes()) {
-                        self.output.release(ordinary.heap_bytes());
+                    let bytes = shared.heap_bytes(meter)?;
+                    let cost = self.unshared_scope + size_of::<Region>() + bytes;
+                    if cost < ordinary.compressed_bytes(meter)? {
+                        self.output.release_to(before);
                         self.output.charge(bytes)?;
+                        self.unshared_scope = 0;
                         stored = Some(Stored::Shared(shared));
                     }
                 }

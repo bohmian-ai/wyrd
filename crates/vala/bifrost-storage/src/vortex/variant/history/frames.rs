@@ -200,14 +200,57 @@ impl FrameWriter<'_> {
     }
 }
 
-/// Bytes a boxed slice of frames holds, headers included.
-pub(super) fn frames_bytes(frames: &[Frame]) -> usize {
-    size_of_val(frames) + compressed_bytes(frames)
+/// Compressed payload bytes of `frames`, without their headers.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
+pub(super) fn compressed_bytes(
+    frames: &[Frame],
+    meter: &mut Meter<'_>,
+) -> Result<usize, HistoryError> {
+    let mut bytes = 0;
+    for frame in frames {
+        meter.entries(1)?;
+        bytes += frame.bytes.len();
+    }
+    Ok(bytes)
 }
 
-/// Compressed payload bytes of `frames` alone.
-pub(super) fn compressed_bytes(frames: &[Frame]) -> usize {
-    frames.iter().map(|frame| frame.bytes.len()).sum()
+/// Counts the replay scratch alive on this thread, so a test can see a charge returned too soon.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct Live(());
+
+#[cfg(test)]
+thread_local! {
+    /// [`Live`] markers created and not dropped on this thread.
+    static LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Live {
+    /// Markers alive on this thread.
+    pub(super) fn count() -> usize {
+        LIVE.get()
+    }
+}
+
+#[cfg(test)]
+impl Default for Live {
+    /// Count one more owner of replay scratch.
+    fn default() -> Self {
+        LIVE.set(LIVE.get() + 1);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Live {
+    /// Count one owner of replay scratch less.
+    fn drop(&mut self) {
+        LIVE.set(LIVE.get() - 1);
+    }
 }
 
 /// The decompression context one replay allocates up front.
@@ -219,6 +262,9 @@ pub(super) struct FrameDecoder {
     /// Compressed frames decoded so far, by address, in call order.
     #[cfg(test)]
     pub(super) calls: Vec<*const u8>,
+    /// Marks the context as allocated.
+    #[cfg(test)]
+    _live: Live,
 }
 
 impl FrameDecoder {
@@ -233,6 +279,8 @@ impl FrameDecoder {
             decoded_bytes: 0,
             #[cfg(test)]
             calls: Vec::new(),
+            #[cfg(test)]
+            _live: Live::default(),
         })
     }
 
@@ -321,10 +369,15 @@ impl<'a> DecodedFrames<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when the span leaves the region and
-    /// [`HistoryError::Cancelled`] on cancellation.
+    /// Returns [`HistoryError::Corrupt`] when the span starts outside its first frame, continues
+    /// past a frame that was closed early or leaves the region, and [`HistoryError::Cancelled`]
+    /// on cancellation.
     pub(super) fn want(&mut self, span: Span, meter: &mut Meter<'_>) -> Result<(), HistoryError> {
         let mut index = span.frame as usize;
+        let first = self.frames.get(index).ok_or(HistoryError::Corrupt)?;
+        if span.offset >= first.raw_len {
+            return Err(HistoryError::Corrupt);
+        }
         let mut end = span.offset as usize + span.len as usize;
         loop {
             meter.entries(1)?;
@@ -335,6 +388,10 @@ impl<'a> DecodedFrames<'a> {
             let held = frame.raw_len as usize;
             if end <= held {
                 return Ok(());
+            }
+            // Only a full frame is continued. A shorter one ends a class or a placed string.
+            if held != FRAME_BYTES {
+                return Err(HistoryError::Corrupt);
             }
             end -= held;
             index += 1;
@@ -394,25 +451,26 @@ impl<'a> DecodedFrames<'a> {
         Ok(())
     }
 
-    /// Where the content of loaded frame `index` starts.
+    /// Where the content of loaded frame `index` starts, for a read of its first `end` bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] for a frame that was never loaded.
-    fn loaded(&self, index: usize) -> Result<usize, HistoryError> {
-        match self.slots.get(index) {
-            Some(Slot::At(start)) => Ok(*start),
+    /// Returns [`HistoryError::Corrupt`] for a frame that was never loaded or is shorter, whose
+    /// neighbor in the buffer must not be read in its place.
+    fn loaded(&self, index: usize, end: usize) -> Result<usize, HistoryError> {
+        match (self.slots.get(index), self.frames.get(index)) {
+            (Some(Slot::At(start)), Some(frame)) if end <= frame.raw_len as usize => Ok(*start),
             _ => Err(HistoryError::Corrupt),
         }
     }
 
-    /// The range of [`Self::content`] holding a loaded `span`.
+    /// The range of [`Self::content`] holding a loaded `span`, which [`Self::want`] accepted.
     ///
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when the span was not loaded or leaves the content.
     pub(super) fn locate(&self, span: Span) -> Result<Range<usize>, HistoryError> {
-        let start = self.loaded(span.frame as usize)? + span.offset as usize;
+        let start = self.loaded(span.frame as usize, span.offset as usize)? + span.offset as usize;
         let end = start + span.len as usize;
         if end > self.bytes.len() {
             return Err(HistoryError::Corrupt);
@@ -438,7 +496,7 @@ impl<'a> DecodedFrames<'a> {
     pub(super) fn read<const N: usize>(&self, at: usize) -> Result<[u8; N], HistoryError> {
         let mut bytes = [0; N];
         for (at, byte) in (at..).zip(&mut bytes) {
-            let loaded = self.loaded(at / FRAME_BYTES)? + at % FRAME_BYTES;
+            let loaded = self.loaded(at / FRAME_BYTES, at % FRAME_BYTES + 1)? + at % FRAME_BYTES;
             *byte = *self.bytes.get(loaded).ok_or(HistoryError::Corrupt)?;
         }
         Ok(bytes)
@@ -462,7 +520,7 @@ impl<'a> DecodedFrames<'a> {
             let index = at / FRAME_BYTES;
             let offset = at % FRAME_BYTES;
             let step = (FRAME_BYTES - offset).min(range.end - at);
-            let start = self.loaded(index)? + offset;
+            let start = self.loaded(index, offset + step)? + offset;
             let chunk = self
                 .bytes
                 .get(start..start + step)

@@ -11,6 +11,8 @@ use wyrd_types::variant::variant_storage_fields;
 
 use super::HistoryError;
 use super::budget::{BYTE_INTERVAL, Budget, Meter, Stop};
+#[cfg(test)]
+use super::frames::Live;
 use super::frames::{DecodedFrames, FrameDecoder, Span};
 use super::index::{HashIndex, NONE, hash, to_u32};
 use super::native::{
@@ -21,6 +23,11 @@ use crate::resources::memory::TrackedReservation;
 
 /// Header bytes of a long string.
 const LONG_HEADER: usize = 5;
+/// Charge for the Arrow objects around one output column, besides its buffers.
+///
+/// They are three arrays, their field list and an owner with its reference counts for each of
+/// five buffers, which take about 1.7 KB.
+const ARRAY_BYTES: usize = 2 * 1024;
 
 /// One output column under construction.
 pub(super) struct ColumnOut {
@@ -39,12 +46,13 @@ pub(super) struct ColumnOut {
 }
 
 impl ColumnOut {
-    /// An empty column with offsets and validity reserved for `rows`.
+    /// An empty column with offsets, validity and its later Arrow objects charged for `rows`.
     ///
     /// # Errors
     ///
     /// Returns [`Stop::Full`] when they do not fit.
     pub(super) fn new(rows: usize, budget: &mut Budget) -> Result<Self, Stop> {
+        budget.charge(ARRAY_BYTES)?;
         let mut column = Self {
             metadata: Vec::new(),
             metadata_ends: budget.exact(rows + 1)?,
@@ -79,9 +87,10 @@ impl ColumnOut {
         Ok(())
     }
 
-    /// Bytes this column keeps allocated.
+    /// Bytes this column keeps allocated once finished.
     pub(super) fn heap_bytes(&self) -> usize {
-        self.metadata.capacity()
+        ARRAY_BYTES
+            + self.metadata.capacity()
             + self.value.capacity()
             + self.validity.capacity()
             + (self.metadata_ends.capacity() + self.value_ends.capacity()) * size_of::<i32>()
@@ -89,6 +98,8 @@ impl ColumnOut {
 
     /// Hand the column out as canonical Variant storage that holds `charge` while any of its
     /// buffers is alive.
+    ///
+    /// Arrow checks the offsets once more in a single pass, which the caller cannot interrupt.
     pub(super) fn finish(self, charge: &Arc<TrackedReservation>) -> ArrayRef {
         let rows = self.value_ends.len() - 1;
         let child = |ends: Vec<i32>, bytes: Vec<u8>| -> ArrayRef {
@@ -124,6 +135,7 @@ impl<T> AsRef<[u8]> for Charged<T>
 where
     [T]: ToByteSlice,
 {
+    /// The values as Arrow reads them.
     fn as_ref(&self) -> &[u8] {
         self.values.as_slice().to_byte_slice()
     }
@@ -155,6 +167,9 @@ pub(super) struct ReplayScratch {
     index: HashIndex,
     /// References followed so far.
     pub(super) references: usize,
+    /// Marks the buffers as allocated.
+    #[cfg(test)]
+    _live: Live,
 }
 
 /// What one replay uses for every region it reads.
@@ -197,6 +212,7 @@ impl SharedRegion {
         let columns = out.len();
         for row in selected {
             for (column, out) in out.iter_mut().enumerate() {
+                meter.entries(1)?;
                 let span = self.cells[row * columns + column];
                 if span.len == 0 {
                     out.end_row(false)?;
@@ -242,10 +258,14 @@ impl SharedRegion {
             .cells
             .get(row * columns..(row + 1) * columns)
             .ok_or(HistoryError::Corrupt)?;
-        for span in cells.iter().filter(|span| span.len > 0) {
-            decoded.want(*span, meter)?;
+        for span in cells {
+            meter.entries(1)?;
+            if span.len > 0 {
+                decoded.want(*span, meter)?;
+            }
         }
         for slot in row * bindings..(row + 1) * bindings {
+            meter.entries(1)?;
             for reference in self.uses(slot)? {
                 meter.entries(1)?;
                 if reference & GAP != 0 {
@@ -253,6 +273,7 @@ impl SharedRegion {
                     continue;
                 }
                 for piece in self.element(*reference)? {
+                    meter.entries(1)?;
                     if *piece != NONE {
                         decoded.want(self.blob(*piece)?, meter)?;
                     }
@@ -508,6 +529,7 @@ impl<'a> Assembler<'a, '_> {
         self.budget
             .fill(&mut self.out.value, LONG_HEADER, 0, self.meter)?;
         for reference in self.uses(binding)? {
+            self.meter.entries(1)?;
             if reference & GAP != 0 {
                 let gap = self.blob(reference & !GAP)?;
                 self.append(gap)?;
@@ -524,6 +546,7 @@ impl<'a> Assembler<'a, '_> {
                 names: 0,
             };
             for part in &pieces[1..] {
+                self.meter.entries(1)?;
                 if pieces[0] != NONE {
                     let before = envelope.number()?;
                     self.append(envelope.take(before)?)?;

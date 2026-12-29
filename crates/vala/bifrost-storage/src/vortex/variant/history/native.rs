@@ -38,6 +38,8 @@ pub(super) const LONG_STRING: u8 = 16 << 2;
 const BINARY: u8 = 15 << 2;
 /// Longest string a short-string header can describe.
 pub(super) const SHORT_STRING_MAX: usize = 63;
+/// Bits in one word of the scratch that marks where fields start.
+const WORD_BITS: usize = 64;
 /// Encoded bytes of each fixed-width primitive type, header included, by type id. Zero marks
 /// the variable-width types.
 const PRIMITIVE_BYTES: [usize; 21] = [
@@ -70,6 +72,22 @@ pub(super) fn leaf(value: &[u8], at: usize) -> Option<(usize, Kind)> {
         0 => Some((at + PRIMITIVE_BYTES.get(bits)?, Kind::Scalar)),
         1 => Some((at + 1 + bits, Kind::Text(at + 1))),
         _ => None,
+    }
+}
+
+/// Whether Wyrd stores `scalar`: floats are finite, and the only decimals are the integers above
+/// `i64::MAX` that fit a `u64`.
+fn storable(scalar: &Variant<'_, '_>) -> bool {
+    match scalar {
+        Variant::Decimal4(_) | Variant::Decimal8(_) => false,
+        Variant::Decimal16(decimal) => {
+            decimal.scale() == 0
+                && u64::try_from(decimal.integer())
+                    .is_ok_and(|integer| i64::try_from(integer).is_err())
+        }
+        Variant::Float(float) => float.is_finite(),
+        Variant::Double(double) => double.is_finite(),
+        _ => true,
     }
 }
 
@@ -294,14 +312,23 @@ impl<'a> Source<'a> {
     /// Check the whole cell and return how many object fields it has.
     ///
     /// Everything a later walk relies on is established here: names are UTF-8 and in order,
-    /// strings are UTF-8, scalars are ones the Variant library accepts, children stay inside
-    /// their parents without overlapping reuse, and nesting is within [`VARIANT_MAX_DEPTH`].
+    /// strings are UTF-8, scalars are ones the Variant library accepts and numbers ones Wyrd
+    /// stores, children stay inside their parents without overlapping, and nesting is within
+    /// [`VARIANT_MAX_DEPTH`].
+    ///
+    /// `starts` is scratch with one bit per value byte, charged to `budget`.
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::InvalidVariant`] for any violation and
-    /// [`HistoryError::Cancelled`] on cancellation.
-    pub(super) fn validate(&self, meter: &mut Meter<'_>) -> Result<usize, HistoryError> {
+    /// Returns [`Stop::Full`] when the scratch does not fit, and [`Stop::Fail`] with
+    /// [`HistoryError::InvalidVariant`] for any violation and [`HistoryError::Cancelled`] on
+    /// cancellation.
+    pub(super) fn validate(
+        &self,
+        starts: &mut Vec<u64>,
+        budget: &mut Budget,
+        meter: &mut Meter<'_>,
+    ) -> Result<usize, Stop> {
         let text = &self.cell.metadata[self.text_start()..];
         let end = self.name_offset(self.names)?;
         let text = text.get(..end).ok_or_else(|| self.cell.invalid())?;
@@ -314,15 +341,70 @@ impl<'a> Source<'a> {
             if name.first().is_some_and(|byte| byte & 0xc0 == 0x80)
                 || (sorted && id > 0 && meter.compare(self.name(id - 1)?, name)? != Ordering::Less)
             {
-                return Err(self.cell.invalid());
+                return Err(self.cell.invalid().into());
             }
         }
+        starts.clear();
+        budget.fill(starts, self.cell.value.len().div_ceil(WORD_BITS), 0, meter)?;
         let mut fields = 0;
-        self.validate_node(&self.root()?, 0, &mut fields, meter)?;
+        self.validate_node(&self.root()?, 0, &mut fields, starts, meter)?;
         Ok(fields)
     }
 
+    /// Check that no two fields of the object at `parent` claim the same bytes.
+    ///
+    /// Field values may be stored in any order, so every start is marked in `starts` and no
+    /// field may then hold the start of another. This also keeps a hostile value from describing
+    /// a tree larger than itself. `starts` is all zero before and after.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::InvalidVariant`] when two fields overlap and
+    /// [`HistoryError::Cancelled`] on cancellation.
+    fn disjoint(
+        &self,
+        parent: &Node,
+        container: &Container,
+        starts: &mut [u64],
+        meter: &mut Meter<'_>,
+    ) -> Result<(), HistoryError> {
+        for index in 0..container.count {
+            meter.entries(1)?;
+            let at = self.child(parent, container, index)?.at;
+            let bit = 1 << (at % WORD_BITS);
+            if starts[at / WORD_BITS] & bit != 0 {
+                return Err(self.cell.invalid());
+            }
+            starts[at / WORD_BITS] |= bit;
+        }
+        for index in 0..container.count {
+            let child = self.child(parent, container, index)?;
+            let after = child.at + 1;
+            let words = after / WORD_BITS..child.end.div_ceil(WORD_BITS);
+            for (word, marks) in words.clone().zip(&starts[words]) {
+                meter.entries(1)?;
+                let mut inside = *marks;
+                if word == after / WORD_BITS {
+                    inside &= u64::MAX << (after % WORD_BITS);
+                }
+                if word == child.end / WORD_BITS {
+                    inside &= !(u64::MAX << (child.end % WORD_BITS));
+                }
+                if inside != 0 {
+                    return Err(self.cell.invalid());
+                }
+            }
+        }
+        for index in 0..container.count {
+            meter.entries(1)?;
+            starts[self.child(parent, container, index)?.at / WORD_BITS] = 0;
+        }
+        Ok(())
+    }
+
     /// Check `node` and everything below it, adding its object fields to `fields`.
+    ///
+    /// `starts` is the zeroed scratch of [`Self::disjoint`].
     ///
     /// # Errors
     ///
@@ -332,6 +414,7 @@ impl<'a> Source<'a> {
         node: &Node,
         depth: u32,
         fields: &mut usize,
+        starts: &mut [u64],
         meter: &mut Meter<'_>,
     ) -> Result<(), HistoryError> {
         meter.entries(1)?;
@@ -342,8 +425,10 @@ impl<'a> Source<'a> {
             Kind::Scalar if bytes[0] == BINARY => return Ok(()),
             Kind::Scalar => {
                 return Variant::try_new(EMPTY_VARIANT_METADATA_BYTES, bytes)
+                    .ok()
+                    .filter(storable)
                     .map(drop)
-                    .map_err(|_| self.cell.invalid());
+                    .ok_or_else(|| self.cell.invalid());
             }
             Kind::List(container) => (container, false),
             Kind::Object(container) => (container, true),
@@ -351,15 +436,12 @@ impl<'a> Source<'a> {
         if depth >= VARIANT_MAX_DEPTH {
             return Err(self.cell.invalid());
         }
-        let mut room = node.end - container.values;
+        if object {
+            self.disjoint(node, container, starts, meter)?;
+        }
         let mut previous: Option<Node> = None;
         for index in 0..container.count {
             let child = self.child(node, container, index)?;
-            // Children may not claim more bytes together than their parent has, which keeps a
-            // hostile value from describing a tree larger than itself.
-            room = room
-                .checked_sub(child.end - child.at)
-                .ok_or_else(|| self.cell.invalid())?;
             if object {
                 *fields += 1;
                 let name = self.name(self.field(container, index)?)?;
@@ -372,7 +454,7 @@ impl<'a> Source<'a> {
             } else if previous.is_some_and(|previous| child.at < previous.end) {
                 return Err(self.cell.invalid());
             }
-            self.validate_node(&child, depth + 1, fields, meter)?;
+            self.validate_node(&child, depth + 1, fields, starts, meter)?;
             previous = Some(child);
         }
         Ok(())
@@ -453,6 +535,11 @@ pub(super) trait Sink {
 }
 
 impl Sink for FrameWriter<'_> {
+    /// Append `bytes` to the frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`FrameWriter::put`].
     fn put(&mut self, bytes: &[u8], meter: &mut Meter<'_>) -> Result<(), Stop> {
         FrameWriter::put(self, bytes, meter)
     }
@@ -467,6 +554,11 @@ pub(super) struct Growing<'a> {
 }
 
 impl Sink for Growing<'_> {
+    /// Append `bytes` to the buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Budget::append`].
     fn put(&mut self, bytes: &[u8], meter: &mut Meter<'_>) -> Result<(), Stop> {
         self.budget.append(self.out, bytes, meter)
     }
@@ -589,7 +681,7 @@ impl<'a, 's> Canonical<'a, 's> {
         meter: &mut Meter<'_>,
     ) -> Result<(), Stop> {
         meter.entries(1)?;
-        if let Some((token, reference)) = self.cut(node, cuts)? {
+        if let Some((token, reference)) = self.cut(node, cuts, meter)? {
             sink.put(&[token], meter)?;
             return put_number(sink, reference, meter);
         }
@@ -616,8 +708,14 @@ impl<'a, 's> Canonical<'a, 's> {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::InvalidParts`] when a part starts here but is not this value.
-    fn cut(&mut self, node: &Node, cuts: Cuts<'_>) -> Result<Option<(u8, usize)>, HistoryError> {
+    /// Returns [`HistoryError::InvalidParts`] when a part starts here but is not this value and
+    /// [`HistoryError::Cancelled`] on cancellation.
+    fn cut(
+        &mut self,
+        node: &Node,
+        cuts: Cuts<'_>,
+        meter: &mut Meter<'_>,
+    ) -> Result<Option<(u8, usize)>, HistoryError> {
         match cuts {
             Cuts::Parts(parts) => {
                 let index = parts.partition_point(|part| part.range.start < node.at);
@@ -637,8 +735,13 @@ impl<'a, 's> Canonical<'a, 's> {
                     Kind::Text(_) => JSON_HOLE,
                     _ => NATIVE_HOLE,
                 };
-                let hole = holes.iter().find(|hole| hole.at == node.at);
-                Ok(hole.map(|hole| (token, hole.binding)))
+                for hole in holes {
+                    meter.entries(1)?;
+                    if hole.at == node.at {
+                        return Ok(Some((token, hole.binding)));
+                    }
+                }
+                Ok(None)
             }
         }
     }

@@ -3,11 +3,17 @@
 //! Expected frames, sharing and sizes are worked out here from the fixture text and plain Zstd,
 //! never from what the builder reports about itself.
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, StructArray};
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use parquet_variant::{Variant, VariantBuilder};
+use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::datatypes::ToByteSlice;
+use bytes::Bytes;
+use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
+use parquet_variant::{EMPTY_VARIANT_METADATA_BYTES, Variant, VariantBuilder};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -17,10 +23,11 @@ use wyrd_spec::vala::api::VARIANT_MAX_ENCODED_BYTES;
 use wyrd_types::variant::variant_storage_fields;
 
 use super::budget::{Budget, Meter, Stop};
-use super::build::saves;
-use super::frames::{COMPRESSOR_BYTES, DECOMPRESSOR_BYTES, FrameDecoder, FrameEncoder};
+use super::frames::{COMPRESSOR_BYTES, DECOMPRESSOR_BYTES, FrameDecoder, FrameEncoder, Live};
 use super::json::JsonArray;
-use super::region::SharedRegion;
+use super::native::{Canonical, Cell, Cuts, Growing, Hole, Source};
+use super::ordinary::Column;
+use super::region::{OpenRegion, RowInput, SharedRegion};
 use super::replay::{ColumnOut, ReplayScratch, Replayer};
 use super::{
     HistoryBinding, HistoryBuilder, HistoryClass, HistoryColumn, HistoryEncoding, HistoryError,
@@ -37,16 +44,89 @@ const FIELD: i32 = 7;
 /// A class the source assigns to tool results.
 const TOOL: HistoryClass = HistoryClass(9);
 
+/// A pool with room for one [`AMPLE`] grant.
 fn new_pool() -> Arc<dyn MemoryPool> {
     Arc::new(GreedyMemoryPool::new(AMPLE))
 }
 
+/// A reservation holding `bytes` of `pool`, as a caller hands to a build or replay.
+///
+/// # Panics
+///
+/// Panics when `pool` has less than `bytes` left.
 fn grant(pool: &Arc<dyn MemoryPool>, bytes: usize) -> TrackedReservation {
     let mut grant = TrackedReservation::new("history", pool);
     grant.try_grow(bytes).expect("the pool holds the grant");
     grant
 }
 
+/// A pool that watches what is still going on whenever an operation gives bytes back.
+#[derive(Debug)]
+struct Watched {
+    /// The pool that does the accounting.
+    pool: GreedyMemoryPool,
+    /// Set once bytes came back while replay scratch was still allocated.
+    early: AtomicBool,
+    /// Cancelled when bytes come back, which is after an operation's last unit of work.
+    cancel: CancellationToken,
+}
+
+impl Watched {
+    /// A pool like [`new_pool`] that cancels `cancel` on its first shrink.
+    fn new(cancel: &CancellationToken) -> Arc<Self> {
+        Arc::new(Self {
+            pool: GreedyMemoryPool::new(AMPLE),
+            early: AtomicBool::new(false),
+            cancel: cancel.clone(),
+        })
+    }
+}
+
+impl fmt::Display for Watched {
+    /// Name the pool in reservation errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the formatter's error.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl MemoryPool for Watched {
+    /// Name of this pool.
+    fn name(&self) -> &'static str {
+        "watched"
+    }
+
+    /// Grow the inner pool unconditionally.
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.pool.grow(reservation, additional);
+    }
+
+    /// Record whether scratch is still alive, signal the cancellation and shrink the inner pool.
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.early.fetch_or(Live::count() > 0, Ordering::Relaxed);
+        self.cancel.cancel();
+        self.pool.shrink(reservation, shrink);
+    }
+
+    /// Grow the inner pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns the inner pool's error when it is full.
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
+        self.pool.try_grow(reservation, additional)
+    }
+
+    /// Bytes reserved in the inner pool.
+    fn reserved(&self) -> usize {
+        self.pool.reserved()
+    }
+}
+
+/// A native binding at `path` of the first column.
 fn native(path: &[&str]) -> HistoryBinding {
     HistoryBinding {
         field_id: FIELD,
@@ -55,6 +135,7 @@ fn native(path: &[&str]) -> HistoryBinding {
     }
 }
 
+/// A binding to JSON array text at `path` of the first column.
 fn json_text(path: &[&str]) -> HistoryBinding {
     HistoryBinding {
         encoding: HistoryEncoding::JsonText,
@@ -62,22 +143,85 @@ fn json_text(path: &[&str]) -> HistoryBinding {
     }
 }
 
-fn builder(bindings: &[HistoryBinding]) -> HistoryBuilder {
-    let scope = HistoryScope {
+/// The scope of every fixture, with a chosen access boundary.
+fn scope(access: String) -> Arc<HistoryScope> {
+    Arc::new(HistoryScope {
         tenant: DataTenantId::SYSTEM_OWNER,
         table: TableRef::new(BifrostNamespace::Gateway, "calls"),
         output: Uuid::nil(),
-        access: "deployment-1".to_owned(),
-    };
-    HistoryBuilder::new(scope, bindings.to_vec()).expect("bindings are distinct")
+        access,
+    })
 }
 
+/// A builder for `bindings` in one fixed scope.
+///
+/// # Panics
+///
+/// Panics when a path is declared twice.
+fn builder(bindings: &[HistoryBinding]) -> HistoryBuilder {
+    let scope = scope("deployment-1".to_owned());
+    HistoryBuilder::new((*scope).clone(), bindings.to_vec()).expect("bindings are distinct")
+}
+
+/// One Variant column holding `rows`.
+///
+/// # Panics
+///
+/// Panics when a row is not a valid Variant.
 fn column(rows: &[Value]) -> ArrayRef {
     let mut column = VariantColumnBuilder::with_capacity(rows.len());
     for row in rows {
         column.append(&EncodedVariant::from_json(row).expect("fixture is a Variant"));
     }
     column.finish()
+}
+
+/// Bytes of an input buffer that show whether anything still holds them.
+struct Owned<T> {
+    /// The buffer's content.
+    values: Vec<T>,
+    /// Dropped with the last reference to the buffer or to any slice of it.
+    _alive: Arc<()>,
+}
+
+impl<T> AsRef<[u8]> for Owned<T>
+where
+    [T]: ToByteSlice,
+{
+    /// The content as Arrow reads it.
+    fn as_ref(&self) -> &[u8] {
+        self.values.as_slice().to_byte_slice()
+    }
+}
+
+/// A copy of `values` sharing no buffer with it, and a handle that outlives the copy only while
+/// something retains one of its buffers.
+fn tracked(values: &ArrayRef) -> (ArrayRef, Weak<()>) {
+    /// Copy `values` into a buffer that holds `alive`.
+    fn copy<T>(values: &[T], alive: &Arc<()>) -> Buffer
+    where
+        T: Copy + Send + Sync + 'static,
+        [T]: ToByteSlice,
+    {
+        Buffer::from(Bytes::from_owner(Owned {
+            values: values.to_vec(),
+            _alive: Arc::clone(alive),
+        }))
+    }
+    let alive = Arc::new(());
+    let storage = values.as_struct();
+    let children = storage.columns().iter().map(|child| -> ArrayRef {
+        let child = child.as_binary::<i32>();
+        let ends = ScalarBuffer::from(copy::<i32>(child.offsets(), &alive));
+        let bytes = copy(child.value_data(), &alive);
+        Arc::new(BinaryArray::new(OffsetBuffer::new(ends), bytes, None))
+    });
+    let nulls = storage.nulls().map(|nulls| {
+        let bits = copy(nulls.buffer().as_slice(), &alive);
+        NullBuffer::new(BooleanBuffer::new(bits, nulls.offset(), nulls.len()))
+    });
+    let copy = StructArray::new(variant_storage_fields(), children.collect(), nulls);
+    (Arc::new(copy), Arc::downgrade(&alive))
 }
 
 /// One row of bytes that no validating builder has seen.
@@ -91,6 +235,14 @@ fn raw_row(metadata: &[u8], value: &[u8]) -> ArrayRef {
 }
 
 /// Build one column with `granted` bytes.
+///
+/// # Errors
+///
+/// Returns the errors of [`HistoryBuilder::build`].
+///
+/// # Panics
+///
+/// Panics when `granted` exceeds [`AMPLE`].
 fn build_with(
     builder: &HistoryBuilder,
     values: &ArrayRef,
@@ -105,15 +257,29 @@ fn build_with(
     builder.build(&columns, parts, grant, &CancellationToken::new())
 }
 
+/// Build one column in the fixed scope with an ample grant.
+///
+/// # Panics
+///
+/// Panics when the build fails.
 fn build(bindings: &[HistoryBinding], values: &ArrayRef, parts: &[HistoryPart]) -> HistorySegment {
     build_with(&builder(bindings), values, parts, AMPLE).expect("the build is ample")
 }
 
+/// Replay `rows` with an ample grant.
+///
+/// # Errors
+///
+/// Returns the errors of [`HistorySegment::replay`].
 fn replay(segment: &HistorySegment, rows: &[usize]) -> Result<HistoryRows, HistoryError> {
     segment.replay(rows, grant(&new_pool(), AMPLE), &CancellationToken::new())
 }
 
 /// The value of one row, or `None` for a null row.
+///
+/// # Panics
+///
+/// Panics when the row does not hold a valid Variant.
 fn cell(column: &ArrayRef, row: usize) -> Option<Variant<'_, '_>> {
     let storage = column.as_struct();
     storage.is_valid(row).then(|| {
@@ -126,6 +292,10 @@ fn cell(column: &ArrayRef, row: usize) -> Option<Variant<'_, '_>> {
 }
 
 /// Replay every row together and each alone, comparing native values with `expected`.
+///
+/// # Panics
+///
+/// Panics when a row does not replay or differs.
 fn assert_replays(segment: &HistorySegment, expected: &ArrayRef) {
     let all: Vec<usize> = (0..expected.len()).collect();
     let rows = replay(segment, &all).expect("every row replays");
@@ -145,6 +315,10 @@ fn assert_replays(segment: &HistorySegment, expected: &ArrayRef) {
 }
 
 /// Reproducible text that Zstd cannot reduce much and that no other `seed` repeats.
+///
+/// # Panics
+///
+/// Never panics: six bits always index the alphabet.
 fn varied(seed: u64, len: usize) -> String {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .";
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -159,6 +333,10 @@ fn varied(seed: u64, len: usize) -> String {
 }
 
 /// Every frame's address and content, decoded with plain Zstd.
+///
+/// # Panics
+///
+/// Panics when a frame does not decode.
 fn frames(segment: &HistorySegment) -> Vec<(*const u8, Vec<u8>)> {
     segment
         .regions
@@ -174,6 +352,7 @@ fn frames(segment: &HistorySegment) -> Vec<(*const u8, Vec<u8>)> {
         .collect()
 }
 
+/// Times `needle` occurs in `haystack`.
 fn count(haystack: &[u8], needle: &str) -> usize {
     haystack
         .windows(needle.len())
@@ -181,14 +360,55 @@ fn count(haystack: &[u8], needle: &str) -> usize {
         .count()
 }
 
-/// Times `text` occurs in everything the segment retains.
+/// Times `text` occurs in the segment's frames, also where it runs from one into the next.
+///
+/// # Panics
+///
+/// Panics when a frame does not decode.
 fn stored(segment: &HistorySegment, text: &str) -> usize {
-    frames(segment)
-        .iter()
-        .map(|(_, content)| count(content, text))
-        .sum()
+    let contents: Vec<Vec<u8>> = frames(segment)
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect();
+    count(&contents.concat(), text)
 }
 
+/// Every byte a segment of one shared region allocates, summed without its own accounting.
+///
+/// The region is taken apart field by field, so a new allocation cannot go unnoticed.
+///
+/// # Panics
+///
+/// Panics when the segment is not one shared region.
+fn retained(segment: &HistorySegment) -> usize {
+    let SharedRegion {
+        frames,
+        blobs,
+        pieces,
+        element_ends,
+        uses,
+        use_ends,
+        cells,
+    } = shared(segment);
+    let scope = &segment.scope;
+    // The scope is shared with its builder behind two reference counts.
+    let scope = 16 + size_of::<HistoryScope>() + scope.access.len() + scope.table.name.len();
+    // Frame headers are 24 bytes, positions 12 and references 4.
+    scope
+        + size_of::<Region>()
+        + frames
+            .iter()
+            .map(|frame| 24 + frame.bytes.len())
+            .sum::<usize>()
+        + 12 * (blobs.len() + cells.len())
+        + 4 * (pieces.len() + element_ends.len() + uses.len() + use_ends.len())
+}
+
+/// The only region of `segment`, which must be shared.
+///
+/// # Panics
+///
+/// Panics when the segment has another shape.
 fn shared(segment: &HistorySegment) -> &SharedRegion {
     match &*segment.regions {
         [
@@ -214,6 +434,10 @@ fn growing(wrap: impl Fn(Vec<Value>) -> Value) -> ArrayRef {
 
 /// Every declared source shape reuses its elements and reopens after the input is gone, while
 /// the same values under an undeclared path stay ordinary.
+///
+/// # Panics
+///
+/// Panics when a shape is not shared, does not replay, or keeps an input buffer alive.
 #[test]
 fn declared_shapes_share_and_replay() {
     let shapes: [(HistoryBinding, ArrayRef); 6] = [
@@ -240,8 +464,8 @@ fn declared_shapes_share_and_replay() {
         (native(&[]), growing(Value::from)),
     ];
     for (binding, values) in shapes {
-        let expected = values.slice(0, values.len());
-        let segment = build(std::slice::from_ref(&binding), &values, &[]);
+        let (input, alive) = tracked(&values);
+        let segment = build(std::slice::from_ref(&binding), &input, &[]);
         assert_eq!(segment.shared_rows(), 4, "{:?}", binding.path);
         assert_eq!(
             stored(&segment, &varied(0, 20_000)),
@@ -249,16 +473,21 @@ fn declared_shapes_share_and_replay() {
             "{:?}",
             binding.path
         );
-        drop(values);
-        assert_replays(&segment, &expected);
+        drop(input);
+        assert!(alive.upgrade().is_none(), "{:?}", binding.path);
+        assert_replays(&segment, &values);
 
-        let undeclared = build(&[native(&["elsewhere"])], &expected, &[]);
+        let undeclared = build(&[native(&["elsewhere"])], &values, &[]);
         assert_eq!(undeclared.shared_rows(), 0, "{:?}", binding.path);
-        assert_replays(&undeclared, &expected);
+        assert_replays(&undeclared, &values);
     }
 }
 
 /// A gateway's scalar input is not parsed for a native binding, however much it looks like JSON.
+///
+/// # Panics
+///
+/// Panics when the text is shared or changed.
 #[test]
 fn json_looking_text_stays_ordinary_under_a_native_binding() {
     let values = growing(|list| json!({"input": Value::from(list).to_string()}));
@@ -269,6 +498,11 @@ fn json_looking_text_stays_ordinary_under_a_native_binding() {
 
 /// One column with two bindings keeps every kind of absence apart, restores JSON text byte for
 /// byte and stores shared values once beside one residual per row.
+///
+/// # Panics
+///
+/// Panics when a row changes, a shared value is kept twice, or anything beyond the counted
+/// allocations or the input itself stays alive.
 #[test]
 fn two_bindings_share_one_residual() {
     let step = varied(1, 40_000);
@@ -295,7 +529,12 @@ fn two_bindings_share_one_residual() {
     }
     values.append_null();
     let values = values.finish();
-    let segment = build(&[native(&["steps"]), json_text(&["k.v"])], &values, &[]);
+    let (input, alive) = tracked(&values);
+    let segment = build(&[native(&["steps"]), json_text(&["k.v"])], &input, &[]);
+    drop(input);
+    // With no input buffer alive, every copy is in the frames or in an allocation counted here.
+    assert!(alive.upgrade().is_none());
+    assert_eq!(segment.retained_bytes(), retained(&segment));
 
     let region = shared(&segment);
     assert_eq!(stored(&segment, &step), 1);
@@ -318,25 +557,72 @@ fn two_bindings_share_one_residual() {
     assert_eq!(restored.as_string(), Some(text.as_str()));
 }
 
-/// A malformed value fails the build even when no binding looks at it.
+/// A malformed value, a number Wyrd does not store or fields claiming the same bytes fail the
+/// build even when no binding looks at them, exactly where the ingest validator refuses them.
+///
+/// # Panics
+///
+/// Panics when the build or the ingest validator judges a value differently than expected.
 #[test]
 fn invalid_variant_fails_the_build() {
     let valid = EncodedVariant::from_json(&json!({"a": ["b"]})).expect("fixture is a Variant");
     let mut value = valid.value().to_vec();
     value.truncate(value.len() - 1);
-    let values = raw_row(valid.metadata(), &value);
-    let failed = build_with(&builder(&[]), &values, &[], AMPLE);
-    assert!(matches!(
-        failed,
-        Err(HistoryError::InvalidVariant {
-            field_id: FIELD,
-            row: 0
-        })
-    ));
+    // A numeric primitive is its type id, a scale for decimals, then little-endian bytes.
+    let number = |id: u8, scale: Option<u8>, bytes: &[u8]| {
+        let mut value = vec![id << 2];
+        value.extend(scale);
+        value.extend_from_slice(bytes);
+        value
+    };
+    let decimal = |scale, integer: i128| number(10, Some(scale), &integer.to_le_bytes());
+    let above = i128::from(u64::MAX);
+    // Objects with the fields `a` and `b` at the given offsets into `fields`.
+    let names = [0x11, 2, 0, 1, 2, b'a', b'b'];
+    let object = |a: u8, b: u8, fields: &[u8]| {
+        let end = u8::try_from(fields.len()).expect("the fields are short");
+        [&[2, 2, 0, 1, a, b, end], fields].concat()
+    };
+    // A long string of NUL text, any byte of which also reads as a null value.
+    let string = [&[16 << 2, 100, 0, 0, 0][..], &[0; 101]].concat();
+    let empty = EMPTY_VARIANT_METADATA_BYTES;
+    let cases: [(&[u8], Vec<u8>, bool); 13] = [
+        (valid.metadata(), value, false),
+        (empty, number(8, Some(0), &1_i32.to_le_bytes()), false),
+        (empty, number(9, Some(0), &1_i64.to_le_bytes()), false),
+        (empty, decimal(0, i128::from(i64::MAX)), false),
+        (empty, decimal(0, above + 1), false),
+        (empty, decimal(1, above), false),
+        (empty, decimal(0, above), true),
+        (empty, number(7, None, &f64::NAN.to_le_bytes()), false),
+        (empty, number(14, None, &f32::INFINITY.to_le_bytes()), false),
+        (empty, number(7, None, &1.5_f64.to_le_bytes()), true),
+        // Both fields name one null, one field lies inside the other, and neither.
+        (&names, object(0, 0, &[0, 0]), false),
+        (&names, object(0, 90, &string), false),
+        (&names, object(1, 0, &[0, 0]), true),
+    ];
+    for (metadata, value, accepted) in cases {
+        let ingest = EncodedVariant::from_bytes(metadata, &value);
+        assert_eq!(ingest.is_ok(), accepted, "{value:?}");
+        let built = build_with(&builder(&[]), &raw_row(metadata, &value), &[], AMPLE);
+        match built {
+            Ok(_) => assert!(accepted, "{value:?}"),
+            Err(HistoryError::InvalidVariant {
+                field_id: FIELD,
+                row: 0,
+            }) => assert!(!accepted, "{value:?}"),
+            Err(error) => panic!("unexpected failure: {error}"),
+        }
+    }
 }
 
 /// A value that replay could push past the format's size limit is not shared, and one already
 /// past it is refused.
+///
+/// # Panics
+///
+/// Panics when either side of the limit is treated like the other or a value changes.
 #[test]
 fn values_at_the_size_limit_are_never_rebuilt_larger() {
     let limit = usize::try_from(VARIANT_MAX_ENCODED_BYTES).expect("the limit fits memory");
@@ -368,7 +654,11 @@ fn values_at_the_size_limit_are_never_rebuilt_larger() {
     assert!(matches!(failed, Err(HistoryError::InvalidVariant { .. })));
 }
 
-/// Where the long string `text` is encoded in `row`, header included, for its `nth` occurrence.
+/// Where the `nth` occurrence of `text` is in the value bytes of `row`.
+///
+/// # Panics
+///
+/// Panics when the row holds fewer occurrences.
 fn text_range(values: &ArrayRef, row: usize, text: &str, nth: usize) -> std::ops::Range<usize> {
     let value = values.as_struct().column(1).as_binary::<i32>().value(row);
     let at = value
@@ -378,20 +668,32 @@ fn text_range(values: &ArrayRef, row: usize, text: &str, nth: usize) -> std::ops
         .nth(nth)
         .expect("the row holds the text")
         .0;
-    at - 5..at + text.len()
+    at..at + text.len()
 }
 
+/// The long native string `text` of `row`, five-byte header included, as a part of the first
+/// binding.
+///
+/// # Panics
+///
+/// Panics when the row does not hold the text.
 fn part(values: &ArrayRef, row: usize, text: &str, class: HistoryClass) -> HistoryPart {
+    let text = text_range(values, row, text, 0);
     HistoryPart {
         row,
         binding: 0,
-        range: text_range(values, row, text, 0),
+        range: text.start - 5..text.end,
         class,
     }
 }
 
 /// A tool result supplied as a part is stored once across a retry under a new id and a user
 /// envelope, in frames of its own, and every call keeps its identity and order.
+///
+/// # Panics
+///
+/// Panics when the result is stored again, shares a frame, is split without parts, or parts
+/// that match no value are accepted.
 #[test]
 fn tool_result_is_shared_across_envelopes_and_kept_out_of_other_frames() {
     let result = varied(3, 50_000);
@@ -445,6 +747,10 @@ fn tool_result_is_shared_across_envelopes_and_kept_out_of_other_frames() {
 }
 
 /// Identical bytes are stored again for every path, column, class and part split.
+///
+/// # Panics
+///
+/// Panics when bytes are shared across one of these boundaries.
 #[test]
 fn identical_bytes_stay_apart_across_boundaries() {
     let text = varied(5, 40_000);
@@ -485,14 +791,11 @@ fn identical_bytes_stay_apart_across_boundaries() {
     // Two rows each: no parts, one ordinary-text class, the tool class, and two half parts.
     let source = Value::from(vec![element]).to_string();
     let values = column(&vec![json!({"x": source}); 8]);
-    let whole = |row, class| {
-        let text = text_range(&values, row, &text, 0);
-        HistoryPart {
-            row,
-            binding: 0,
-            range: text.start + 5..text.end,
-            class,
-        }
+    let whole = |row, class| HistoryPart {
+        row,
+        binding: 0,
+        range: text_range(&values, row, &text, 0),
+        class,
     };
     let mut parts: Vec<HistoryPart> = Vec::new();
     for (row, class) in [
@@ -518,8 +821,69 @@ fn identical_bytes_stay_apart_across_boundaries() {
     assert_replays(&classes, &values);
 }
 
+/// Bytes of two classes never share a frame, and bytes that are the same in a native and a JSON
+/// array are stored for each.
+///
+/// # Panics
+///
+/// Panics when classes are framed together, encodings share bytes or a row changes.
+#[test]
+fn classes_and_encodings_stay_apart() {
+    let text = varied(5, 40_000);
+    // Texts far smaller than a frame, which only their classes keep apart.
+    let secrets = [("first-secret", HistoryClass(1)), ("second-secret", TOOL)];
+    let source = json!([{"a": secrets[0].0, "b": secrets[1].0, "content": text}]).to_string();
+    let values = column(&vec![json!({"x": source}); 3]);
+    let parts: Vec<HistoryPart> = (0..3)
+        .flat_map(|row| secrets.map(|(secret, class)| (row, secret, class)))
+        .map(|(row, secret, class)| HistoryPart {
+            row,
+            binding: 0,
+            range: text_range(&values, row, secret, 0),
+            class,
+        })
+        .collect();
+    let separated = build(&[json_text(&["x"])], &values, &parts);
+    assert_eq!(separated.shared_rows(), 3);
+    for (secret, _) in secrets {
+        let holding: Vec<Vec<u8>> = frames(&separated)
+            .into_iter()
+            .map(|(_, content)| content)
+            .filter(|content| count(content, secret) > 0)
+            .collect();
+        assert_eq!(holding, [secret.as_bytes()]);
+    }
+    assert_replays(&separated, &values);
+
+    // A native string of twelve bytes starts with the header `1`, so this JSON text has the same
+    // bytes as the native element.
+    let both = "1abcdefghijkl";
+    let values = column(&vec![
+        json!({"n": [text, both[1..]], "t": json!([text, both]).to_string()});
+        6
+    ]);
+    let parts: Vec<HistoryPart> = (0..6)
+        .map(|row| HistoryPart {
+            row,
+            binding: 1,
+            range: text_range(&values, row, both, 1),
+            class: HistoryClass::RESTRICTED,
+        })
+        .collect();
+    let mut colliding = builder(&[native(&["n"]), json_text(&["t"])]);
+    colliding.hash_mask = 0;
+    let encodings = build_with(&colliding, &values, &parts, AMPLE).expect("the build is ample");
+    assert_eq!(encodings.shared_rows(), 6);
+    assert_eq!(stored(&encodings, both), 2);
+    assert_replays(&encodings, &values);
+}
+
 /// Equal native values share under different dictionaries, and unequal names, types and
 /// spellings stay apart when every hash collides.
+///
+/// # Panics
+///
+/// Panics when equal values are stored twice, unequal ones are merged or a value changes.
 #[test]
 fn sharing_compares_resolved_values_not_hashes() {
     let text = varied(6, 40_000);
@@ -582,6 +946,11 @@ struct Branches {
 }
 
 impl Branches {
+    /// Build the rows into one shared region.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture does not build.
     fn new() -> Self {
         let letters = [4_000, 4_000, 20_000, 100_000]
             .into_iter()
@@ -608,6 +977,10 @@ impl Branches {
     }
 
     /// Frames that hold any of `texts`, in stored order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a frame does not decode.
     fn holding(&self, texts: &[&str]) -> Vec<*const u8> {
         frames(&self.segment)
             .into_iter()
@@ -626,7 +999,12 @@ impl Branches {
     }
 }
 
-/// Reading rows decodes exactly the frames their own values are in, once each.
+/// Reading rows decodes exactly the frames their own values are in, once each, and assembles no
+/// other value from them.
+///
+/// # Panics
+///
+/// Panics when a frame is decoded needlessly or twice, or a sibling is followed.
 #[test]
 fn replay_decodes_only_the_selected_branches() {
     let branches = Branches::new();
@@ -660,10 +1038,26 @@ fn replay_decodes_only_the_selected_branches() {
     );
     assert_eq!(read(&[2]), branches.holding(&[a, b, c, "row-2"]));
     assert_eq!(read(&[3]), branches.holding(&[a, b, d, "row-3"]));
+
+    // A and B share a frame, so reading A alone decodes B too, but only A's element and part are
+    // followed. The rows AB together follow two of each.
+    let (with_a, with_b) = (branches.holding(&[a]), branches.holding(&[b]));
+    assert_eq!((with_a.len(), &with_a), (1, &with_b));
+    let references = |rows: &[usize]| {
+        let rows = replay(&branches.segment, rows).expect("the rows replay");
+        rows.references_visited()
+    };
+    assert!(read(&[0]).contains(&with_b[0]));
+    assert_eq!((references(&[0]), references(&[1, 5])), (2, 8));
 }
 
 /// A selection or stored reference that is out of range fails the whole read, and damage to one
-/// branch leaves the others readable.
+/// branch leaves the others readable. A position past its own frame is refused even when the
+/// next frame could supply the bytes.
+///
+/// # Panics
+///
+/// Panics when damage goes unnoticed or an undamaged row does not replay.
 #[test]
 fn damaged_branches_fail_without_partial_rows() {
     let damage = |apply: fn(&mut SharedRegion)| {
@@ -697,10 +1091,34 @@ fn damaged_branches_fail_without_partial_rows() {
             Err(HistoryError::InvalidSelection)
         ));
     }
+
+    // Two JSON elements in neighboring frames; any bytes would do for the first one.
+    let [a, b] = [22, 23].map(|seed| format!("\"{}\"", varied(seed, 40_000)));
+    let values = column(&vec![Value::from(format!("[{a},{b}]")); 3]);
+    for before_end in [0, 1] {
+        let mut segment = build(&[json_text(&[])], &values, &[]);
+        replay(&segment, &[0]).expect("the undamaged row replays");
+        let Stored::Shared(region) = &mut segment.regions[0].stored else {
+            panic!("the elements are shared");
+        };
+        let blob = region
+            .blobs
+            .iter_mut()
+            .find(|blob| blob.len as usize == a.len())
+            .expect("the first element is stored");
+        let frame = blob.frame as usize;
+        blob.offset = region.frames[frame].raw_len - before_end;
+        assert!(region.frames[frame + 1].raw_len >= blob.len);
+        assert!(matches!(replay(&segment, &[0]), Err(HistoryError::Corrupt)));
+    }
 }
 
 /// A repeat within one row keeps both positions, and a different separator keeps its own bytes
 /// without storing the elements again.
+///
+/// # Panics
+///
+/// Panics when a repeat or separator is lost or an element is stored twice.
 #[test]
 fn repeats_and_separators_survive() {
     let [a, b] = [20, 21].map(|seed| format!("{{\"content\":\"{}\"}}", varied(seed, 30_000)));
@@ -717,6 +1135,10 @@ fn repeats_and_separators_survive() {
 }
 
 /// The smallest grant that holds `values`, below which the build must refuse.
+///
+/// # Panics
+///
+/// Panics when a build fails for any reason but its grant.
 fn smallest_grant(builder: &HistoryBuilder, values: &ArrayRef) -> usize {
     let (mut refused, mut smallest) = (0, AMPLE);
     while smallest - refused > 1 {
@@ -735,6 +1157,10 @@ fn smallest_grant(builder: &HistoryBuilder, values: &ArrayRef) -> usize {
 
 /// Every grant, from the smallest that holds the rows unshared to one that holds them in a
 /// single shared region, keeps each row exactly once and gives the same regions again.
+///
+/// # Panics
+///
+/// Panics when a row or element is lost or repeated, or an expected outcome is never reached.
 #[test]
 fn every_grant_conserves_rows() {
     let values = growing(|list| json!({"messages": list, "note": "unrelated"}));
@@ -782,6 +1208,10 @@ fn every_grant_conserves_rows() {
 }
 
 /// When either of two arrays fits but not both, the one declared first is shared.
+///
+/// # Panics
+///
+/// Panics when declaration order does not decide, or no grant is contested.
 #[test]
 fn the_first_declared_binding_wins_a_tight_grant() {
     // Long elements that compress well, so room to intern them runs out before room to seal.
@@ -813,10 +1243,16 @@ fn the_first_declared_binding_wins_a_tight_grant() {
     assert!(contested > 0);
 }
 
-/// Charges equal what is held, and last until the last buffer of the last owner is gone.
+/// Charges cover everything alive until an operation's scratch is gone, then equal what is held,
+/// and last until the last buffer of the last owner is gone.
+///
+/// # Panics
+///
+/// Panics when a charge is returned early, late or not at all.
 #[test]
 fn charges_follow_the_last_owner() {
-    let pool = new_pool();
+    let watched = Watched::new(&CancellationToken::new());
+    let pool: Arc<dyn MemoryPool> = Arc::<Watched>::clone(&watched);
     let cancel = CancellationToken::new();
     let values = growing(|list| json!({"messages": list}));
     let columns = [HistoryColumn {
@@ -831,9 +1267,10 @@ fn charges_follow_the_last_owner() {
     let rows = segment
         .replay(&[1, 3], grant(&pool, AMPLE / 4), &cancel)
         .expect("the rows replay");
+    assert!(watched.cancel.is_cancelled(), "the pool saw the release");
+    assert!(!watched.early.load(Ordering::Relaxed));
     drop(segment);
-    let array_bytes = rows.columns()[0].get_buffer_memory_size();
-    assert!(pool.reserved() >= array_bytes);
+    assert!(pool.reserved() >= rows.columns()[0].get_array_memory_size());
     let kept = rows.columns()[0].as_struct().column(1).slice(1, 1);
     let charged = pool.reserved();
     drop(rows);
@@ -852,8 +1289,13 @@ fn charges_follow_the_last_owner() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Cancellation is seen inside one long string and between the frames of one replay, not only
-/// at the start of an operation.
+/// Cancellation is seen inside one long string, between the frames of one replay, while
+/// skipping declarations that match nothing and after the last step of either operation, not
+/// only at the start of one.
+///
+/// # Panics
+///
+/// Panics when cancelled work completes or keeps a charge.
 #[test]
 fn cancellation_interrupts_long_work() {
     let cancelled = CancellationToken::new();
@@ -875,6 +1317,65 @@ fn cancellation_interrupts_long_work() {
     let mut out = [ColumnOut::new(1, &mut replayer.budget).expect("the budget is ample")];
     let stopped = shared(&branches.segment).replay(1, std::iter::once(3), &mut out, &mut replayer);
     assert!(matches!(stopped, Err(Stop::Fail(HistoryError::Cancelled))));
+
+    // One absent row against more declared arrays than fit between two checks.
+    let absent: ArrayRef = {
+        let mut absent = VariantColumnBuilder::with_capacity(1);
+        absent.append_null();
+        absent.finish()
+    };
+    let bindings: Vec<HistoryBinding> = (0..9_000)
+        .map(|index| native(&[&index.to_string()]))
+        .collect();
+    let input = RowInput {
+        columns: &[Column::new(FIELD, &absent).expect("the column is Variant storage")],
+        bindings: &bindings,
+        binding_columns: &vec![0; bindings.len()],
+    };
+    let mut budget = Budget::new(AMPLE);
+    let mut meter = Meter::new(&cancelled);
+    let admitted = OpenRegion::new(0).admit(&input, &[None], &[], &mut budget, &mut meter);
+    assert!(matches!(admitted, Err(Stop::Fail(HistoryError::Cancelled))));
+
+    // One null value against as many shared arrays elsewhere in its row.
+    let source = Source::new(Cell {
+        metadata: EMPTY_VARIANT_METADATA_BYTES,
+        value: &[0],
+        field_id: FIELD,
+        row: 0,
+    })
+    .expect("the dictionary is empty");
+    let holes: Vec<Hole> = (0..9_000).map(|binding| Hole { at: 1, binding }).collect();
+    let mut seen = Vec::new();
+    let mut meter = Meter::new(&cancelled);
+    let mut canonical = Canonical::new(source, &mut seen, &mut budget, &mut meter)
+        .expect("an empty dictionary needs no work");
+    let mut sink = Growing {
+        out: &mut Vec::new(),
+        budget: &mut budget,
+    };
+    let root = source.root().expect("the value is a null");
+    let written = canonical.write(&root, Cuts::Holes(&holes), &mut sink, &mut meter);
+    assert!(matches!(written, Err(Stop::Fail(HistoryError::Cancelled))));
+
+    // The pool cancels when an operation returns its spare grant, which is its last step.
+    let late = CancellationToken::new();
+    let watched = Watched::new(&late);
+    let pool: Arc<dyn MemoryPool> = watched;
+    let columns = [HistoryColumn {
+        field_id: FIELD,
+        values: &branches.values,
+    }];
+    let built = builder(&[]).build(&columns, &[], grant(&pool, AMPLE), &late);
+    assert!(matches!(built, Err(HistoryError::Cancelled)));
+    let late = CancellationToken::new();
+    let watched = Watched::new(&late);
+    let replay_pool: Arc<dyn MemoryPool> = watched;
+    let read = branches
+        .segment
+        .replay(&[0], grant(&replay_pool, AMPLE), &late);
+    assert!(matches!(read, Err(HistoryError::Cancelled)));
+    assert_eq!((pool.reserved(), replay_pool.reserved()), (0, 0));
 }
 
 /// The canonical buffers of one column without null rows, in the order the control packs them.
@@ -894,6 +1395,10 @@ fn canonical_stream(values: &ArrayRef) -> Vec<u8> {
 }
 
 /// Compressed bytes of [`canonical_stream`] at 64 KiB read granularity.
+///
+/// # Panics
+///
+/// Panics when Zstd fails.
 fn ordinary_cost(values: &ArrayRef) -> usize {
     canonical_stream(values)
         .chunks(64 * 1024)
@@ -905,10 +1410,12 @@ fn ordinary_cost(values: &ArrayRef) -> usize {
         .sum()
 }
 
-/// Sixteen calls that each append one distinct message of about 4 KiB cost less shared than
-/// compressed as they are, with every retained byte accounted for.
-#[test]
-fn sixteen_growing_calls_cost_less_shared() {
+/// Sixteen calls that each append one distinct message of about 4 KiB.
+///
+/// # Panics
+///
+/// Panics when a call is not a valid Variant.
+fn sixteen_calls() -> ArrayRef {
     let messages: Vec<Value> = (0..16)
         .map(|call| json!({"role": "user", "content": varied(100 + call, 4_096)}))
         .collect();
@@ -922,7 +1429,18 @@ fn sixteen_growing_calls_cost_less_shared() {
             })
         })
         .collect();
-    let values = column(&rows);
+    column(&rows)
+}
+
+/// Sixteen growing calls cost less shared than compressed as they are, with every retained byte
+/// accounted for and the compressed control holding the same rows.
+///
+/// # Panics
+///
+/// Panics when either form loses a row, a message is stored twice or sharing costs more.
+#[test]
+fn sixteen_growing_calls_cost_less_shared() {
+    let values = sixteen_calls();
     let segment = build(&[native(&["messages"])], &values, &[]);
     let region = shared(&segment);
     assert_eq!(region.uses.len(), 136);
@@ -931,24 +1449,28 @@ fn sixteen_growing_calls_cost_less_shared() {
         assert_eq!(stored(&segment, &varied(100 + call, 4_096)), 1);
     }
 
-    let payload: usize = region.frames.iter().map(|frame| frame.bytes.len()).sum();
-    // Frame headers, payload positions, two pieces per element, element ends, references,
-    // reference ends and residual positions.
-    let retained = "calls".len()
-        + "deployment-1".len()
-        + size_of::<Region>()
-        + payload
-        + 24 * region.frames.len()
-        + 12 * 16
-        + 4 * 2 * 16
-        + 4 * 16
-        + 4 * 136
-        + 4 * 16
-        + 12 * 16;
-    assert_eq!(segment.retained_bytes(), retained);
+    // One element of one part and one message per call, and one residual per row.
+    assert_eq!((region.blobs.len(), region.pieces.len()), (16, 2 * 16));
+    assert_eq!((region.element_ends.len(), region.cells.len()), (16, 16));
+    assert_eq!(segment.retained_bytes(), retained(&segment));
     let ordinary = ordinary_cost(&values);
     assert!(segment.retained_bytes() < ordinary);
     assert_replays(&segment, &values);
+
+    // The control is the same canonical bytes in 64 KiB frames, and those give the rows back.
+    let control = build(&[], &values, &[]);
+    let contents: Vec<Vec<u8>> = frames(&control)
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect();
+    assert!(
+        contents[..contents.len() - 1]
+            .iter()
+            .all(|content| content.len() == 64 * 1024)
+    );
+    assert_eq!(contents.concat(), canonical_stream(&values));
+    assert_eq!(ordinary_bytes(&control), ordinary);
+    assert_replays(&control, &values);
 
     let each: Vec<HistoryRows> = (0..16)
         .map(|row| replay(&segment, &[row]).expect("the row replays"))
@@ -971,12 +1493,48 @@ fn sixteen_growing_calls_cost_less_shared() {
     assert_eq!(all.references_visited(), 2 * 136);
 }
 
-/// Sharing needs a strict saving, and neither unique values nor a repeat smaller than its own
+/// Compressed bytes of a segment that must be one unshared region.
+///
+/// # Panics
+///
+/// Panics when the segment has another shape.
+fn ordinary_bytes(segment: &HistorySegment) -> usize {
+    let [
+        Region {
+            stored: Stored::Ordinary(region),
+            ..
+        },
+    ] = &*segment.regions
+    else {
+        panic!("expected one ordinary region");
+    };
+    region.frames.iter().map(|frame| frame.bytes.len()).sum()
+}
+
+/// Sharing needs a strict saving over everything it retains, and neither unique values nor a repeat smaller than its own
 /// overhead has one.
+///
+/// # Panics
+///
+/// Panics when a tie or a loss is shared, or a saving of one byte is not.
 #[test]
 fn sharing_without_a_saving_is_declined() {
-    assert!(saves(99, 100));
-    assert!(!saves(100, 100));
+    // Each byte of the access boundary costs one retained byte, which places the decision
+    // exactly at a tie and one byte below it.
+    let values = sixteen_calls();
+    let ordinary = ordinary_cost(&values);
+    let with_access = |len: usize| {
+        let mut builder = builder(&[native(&["messages"])]);
+        builder.scope = scope("x".repeat(len));
+        build_with(&builder, &values, &[], AMPLE).expect("the build is ample")
+    };
+    let tie = ordinary - retained(&with_access(0));
+    let saving = with_access(tie - 1);
+    assert_eq!(
+        (saving.shared_rows(), retained(&saving)),
+        (16, ordinary - 1)
+    );
+    assert_eq!(with_access(tie).shared_rows(), 0);
 
     let rows = |repeat: Option<Value>| -> Vec<Value> {
         (0..4)
@@ -991,21 +1549,16 @@ fn sharing_without_a_saving_is_declined() {
         let values = column(&rows(repeat));
         let segment = build(&[native(&["messages"])], &values, &[]);
         assert_eq!(segment.shared_rows(), 0);
-        let [
-            Region {
-                stored: Stored::Ordinary(region),
-                ..
-            },
-        ] = &*segment.regions
-        else {
-            panic!("expected one ordinary region");
-        };
-        assert_eq!(region.compressed_bytes(), ordinary_cost(&values));
+        assert_eq!(ordinary_bytes(&segment), ordinary_cost(&values));
         assert_replays(&segment, &values);
     }
 }
 
 /// The fixed charges for Zstd contexts cover what the library really allocates.
+///
+/// # Panics
+///
+/// Panics when a context outgrows its charge.
 #[test]
 fn codec_contexts_stay_within_their_charges() {
     let cancel = CancellationToken::new();

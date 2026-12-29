@@ -5,7 +5,11 @@ use std::ops::Range;
 use super::HistoryError;
 use super::budget::{BYTE_INTERVAL, Meter};
 
-/// Deepest nesting the scanner follows; a deeper value stays ordinary.
+/// Deepest nesting the scanner follows.
+///
+/// JSON text has no nesting limit of its own, unlike a native Variant. The open containers are
+/// kept in a fixed bitmap, so a deeper array is reported as [`Step::Ineligible`] and its whole
+/// string stays ordinary, still byte for byte.
 const MAX_NESTING: usize = 1_024;
 
 /// One step of an array scan.

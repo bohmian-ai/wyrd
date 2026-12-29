@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use super::budget::{Budget, Meter, Stop};
-use super::frames::{FRAME_BYTES, Frame, FrameEncoder, Span, frames_bytes};
+use super::frames::{FRAME_BYTES, Frame, FrameEncoder, Span, compressed_bytes};
 use super::index::{HashIndex, NONE, hash, to_u32};
 use super::json::{JsonArray, Step};
 use super::native::{
@@ -198,6 +198,7 @@ impl OpenRegion {
         budget.reserve(&mut self.arrays, bindings, meter)?;
         let row = self.mark();
         for (binding, declared) in input.bindings.iter().enumerate() {
+            meter.entries(1)?;
             let split = parts.partition_point(|part| part.binding <= binding);
             let (own, rest) = parts.split_at(split);
             parts = rest;
@@ -485,7 +486,14 @@ impl OpenRegion {
             at = id;
         }
         // ponytail: classes are few per table, so a linear search; index them if that changes.
-        let known = self.staged.iter().position(|staged| staged.class == class);
+        let mut known = None;
+        for (index, staged) in self.staged.iter().enumerate() {
+            meter.entries(1)?;
+            if staged.class == class {
+                known = Some(index);
+                break;
+            }
+        }
         let staged = if let Some(index) = known {
             index
         } else {
@@ -623,6 +631,7 @@ impl OpenRegion {
                 };
                 holes.clear();
                 for (binding, owner) in input.binding_columns.iter().enumerate() {
+                    meter.entries(1)?;
                     let at = self.arrays[row * input.bindings.len() + binding];
                     if *owner == index && at != NONE {
                         holes.push(Hole {
@@ -709,13 +718,18 @@ pub(super) struct SharedRegion {
 
 impl SharedRegion {
     /// Bytes this region keeps allocated.
-    pub(super) fn heap_bytes(&self) -> usize {
-        frames_bytes(&self.frames)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
+    pub(super) fn heap_bytes(&self, meter: &mut Meter<'_>) -> Result<usize, HistoryError> {
+        Ok(compressed_bytes(&self.frames, meter)?
+            + size_of_val(&*self.frames)
             + size_of_val(&*self.blobs)
             + size_of_val(&*self.pieces)
             + size_of_val(&*self.element_ends)
             + size_of_val(&*self.uses)
             + size_of_val(&*self.use_ends)
-            + size_of_val(&*self.cells)
+            + size_of_val(&*self.cells))
     }
 }

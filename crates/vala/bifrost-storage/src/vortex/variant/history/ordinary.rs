@@ -13,8 +13,7 @@ use arrow::datatypes::DataType;
 use super::HistoryError;
 use super::budget::{Budget, Meter, Stop};
 use super::frames::{
-    DecodedFrames, FRAME_BYTES, Frame, FrameDecoder, FrameEncoder, compressed_bytes,
-    frame_overhead, frames_bytes,
+    DecodedFrames, FRAME_BYTES, Frame, FrameDecoder, FrameEncoder, compressed_bytes, frame_overhead,
 };
 use super::native::Cell;
 use super::replay::ColumnOut;
@@ -110,12 +109,22 @@ pub(super) struct OrdinaryRegion {
 
 impl OrdinaryRegion {
     /// Most bytes `row` can take, however the rows around it are grouped into regions.
-    pub(super) fn row_bound(columns: &[Column<'_>], row: usize) -> usize {
-        let raw: usize = columns
-            .iter()
-            .map(|column| column_bytes(1, buffers(column, row).map(<[u8]>::len)))
-            .sum();
-        raw + frame_overhead(raw.div_ceil(FRAME_BYTES)) + size_of::<Lengths>() * columns.len()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
+    pub(super) fn row_bound(
+        columns: &[Column<'_>],
+        row: usize,
+        meter: &mut Meter<'_>,
+    ) -> Result<usize, HistoryError> {
+        let mut raw = 0;
+        for column in columns {
+            meter.entries(1)?;
+            raw += column_bytes(1, buffers(column, row).map(<[u8]>::len));
+        }
+        let overhead = frame_overhead(raw.div_ceil(FRAME_BYTES));
+        Ok(raw + overhead + size_of::<Lengths>() * columns.len())
     }
 
     /// Encode `rows` of `columns`.
@@ -132,6 +141,7 @@ impl OrdinaryRegion {
         meter: &mut Meter<'_>,
     ) -> Result<Self, Stop> {
         let mut lengths: Vec<Lengths> = budget.exact(columns.len())?;
+        let mut total = 0;
         for column in columns {
             let mut length = [0, 0];
             for row in rows.clone() {
@@ -139,12 +149,9 @@ impl OrdinaryRegion {
                 let [metadata, value] = buffers(column, row);
                 length = [length[0] + metadata.len(), length[1] + value.len()];
             }
+            total += column_bytes(rows.len(), length);
             lengths.push(length);
         }
-        let total: usize = lengths
-            .iter()
-            .map(|length| column_bytes(rows.len(), *length))
-            .sum();
         let mut frames = encoder.frames(budget);
         frames.expect(total.div_ceil(FRAME_BYTES))?;
         for column in columns {
@@ -178,13 +185,12 @@ impl OrdinaryRegion {
     }
 
     /// Compressed bytes of the canonical buffers, the cost a shared region must beat.
-    pub(super) fn compressed_bytes(&self) -> usize {
-        compressed_bytes(&self.frames)
-    }
-
-    /// Bytes this region keeps allocated.
-    pub(super) fn heap_bytes(&self) -> usize {
-        frames_bytes(&self.frames) + size_of_val(&*self.columns)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] once the caller has cancelled.
+    pub(super) fn compressed_bytes(&self, meter: &mut Meter<'_>) -> Result<usize, HistoryError> {
+        compressed_bytes(&self.frames, meter)
     }
 
     /// Append `selected`, each relative to the region's `rows`, to `out`.

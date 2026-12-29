@@ -178,8 +178,8 @@ impl HistoryPart {
 /// Builds segments for one scope and one set of declared arrays.
 #[derive(Clone, Debug)]
 pub struct HistoryBuilder {
-    /// Isolation boundary of every segment built.
-    scope: HistoryScope,
+    /// Isolation boundary of every segment built, which each of them keeps alive and pays for.
+    scope: Arc<HistoryScope>,
     /// Declared arrays, in priority order.
     bindings: Vec<HistoryBinding>,
     /// Applied to every hash; tests clear it to force collisions.
@@ -206,23 +206,13 @@ struct Region {
     stored: Stored,
 }
 
-impl Region {
-    /// Bytes this region keeps allocated besides its own header.
-    fn heap_bytes(&self) -> usize {
-        match &self.stored {
-            Stored::Ordinary(region) => region.heap_bytes(),
-            Stored::Shared(region) => region.heap_bytes(),
-        }
-    }
-}
-
 /// Immutable rows of one scope, reopened by position.
 ///
 /// It owns every byte it needs and keeps [`Self::retained_bytes`] of the build grant reserved
 /// until it is dropped.
 pub struct HistorySegment {
     /// Isolation boundary.
-    scope: HistoryScope,
+    scope: Arc<HistoryScope>,
     /// Columns per row.
     columns: usize,
     /// Declared arrays per row.
@@ -314,25 +304,41 @@ impl HistorySegment {
         let out = self
             .replay_regions(rows, &mut replayer)
             .map_err(|stop| stop.mandatory(granted))?;
-        replayer.meter.check()?;
-        let retained = out.capacity() * size_of::<ArrayRef>()
-            + out.iter().map(ColumnOut::heap_bytes).sum::<usize>();
         let Replayer {
-            decoder, scratch, ..
+            decoder,
+            scratch,
+            mut budget,
+            mut meter,
         } = replayer;
-        grant
-            .sync(retained)
-            .map_err(|_| HistoryError::Capacity { granted })?;
-        let charge = Arc::new(grant);
+        let decoded_bytes = decoder.decoded_bytes;
+        let references = scratch.references;
+        #[cfg(test)]
+        let decoder_calls = decoder.calls.clone();
+        drop((decoder, scratch));
+
+        let mut columns: Vec<ArrayRef> = budget
+            .exact(out.len())
+            .map_err(|stop| stop.mandatory(granted))?;
+        let mut retained = columns.capacity() * size_of::<ArrayRef>();
+        for column in &out {
+            meter.entries(1)?;
+            retained += column.heap_bytes();
+        }
+        // The result's share moves to its own owner, so the grant covers everything alive until
+        // the arrays exist and nothing temporary is left.
+        let charge = Arc::new(grant.split(retained));
+        for column in out {
+            meter.entries(1)?;
+            columns.push(column.finish(&charge));
+        }
+        drop(grant);
+        meter.check()?;
         Ok(HistoryRows {
-            columns: out
-                .into_iter()
-                .map(|column| column.finish(&charge))
-                .collect(),
-            decoded_bytes: decoder.decoded_bytes,
-            references: scratch.references,
+            columns,
+            decoded_bytes,
+            references,
             #[cfg(test)]
-            decoder_calls: decoder.calls,
+            decoder_calls,
         })
     }
 
@@ -349,6 +355,7 @@ impl HistorySegment {
     ) -> Result<Vec<ColumnOut>, budget::Stop> {
         let mut out = replayer.budget.exact(self.columns)?;
         for _ in 0..self.columns {
+            replayer.meter.entries(1)?;
             out.push(ColumnOut::new(rows.len(), &mut replayer.budget)?);
         }
         let mut rest = rows;

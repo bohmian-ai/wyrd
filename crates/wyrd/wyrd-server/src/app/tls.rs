@@ -11,6 +11,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{HeaderMap, Request, Response, Version, header};
+use axum::http::{HeaderMap, Method, Request, Response, Uri, Version, header};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
@@ -121,6 +122,20 @@ fn grpc_timeout(headers: &HeaderMap) -> Option<Duration> {
     })
 }
 
+/// Synchronous per-request decision executed on the native TLS listener
+/// before Wyrd splits HTTP and gRPC.
+///
+/// Returning [`ControlFlow::Break`] completes the request without entering
+/// Wyrd's HTTP router or gRPC routes. Returning [`ControlFlow::Continue`]
+/// delegates the unchanged request and socket context to Wyrd.
+pub type PublicDispatch = fn(&Method, &Uri, &HeaderMap) -> ControlFlow<Response<Body>>;
+
+/// Span name emitted around [`PublicDispatch`] in test and `test-support`
+/// builds so in-process `StatementCapture` checks can observe the interval from
+/// dispatch to response or delegation without attributing delegated app work.
+#[cfg(any(test, feature = "test-support"))]
+pub const PUBLIC_DISPATCH_SPAN: &str = "wyrd.public_dispatch";
+
 /// The services one native TLS listener dispatches between.
 #[derive(Clone)]
 pub struct PublicServices {
@@ -196,6 +211,25 @@ pub async fn serve_tls(
     tls: Arc<rustls::ServerConfig>,
     shutdown: CancellationToken,
 ) -> std::io::Result<()> {
+    serve_tls_with_dispatch(services, None, listener, tls, shutdown).await
+}
+
+/// Serve `services` over TLS on `listener` with an optional synchronous
+/// [`PublicDispatch`] hook evaluated before HTTP and gRPC dispatch.
+///
+/// When `dispatch` is `Some`, each request borrows only its method, URI, and
+/// headers before either returning a complete response or delegating the
+/// original request and socket context to [`PublicServices::call`].
+///
+/// # Errors
+/// Returns the listener's IO error when its local address cannot be read.
+pub(crate) async fn serve_tls_with_dispatch(
+    services: PublicServices,
+    dispatch: Option<PublicDispatch>,
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
     let local = listener.local_addr()?;
     let acceptor = TlsAcceptor::from(tls);
     let mut builder = Builder::new(TokioExecutor::new());
@@ -243,8 +277,21 @@ pub async fn serve_tls(
                     }
                 },
             };
-            let service = hyper::service::service_fn(move |request| {
-                services.clone().call(request, local, remote)
+            let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                let services = services.clone();
+                async move {
+                    if let Some(decide) = dispatch {
+                        let outcome = {
+                            #[cfg(any(test, feature = "test-support"))]
+                            let _span = tracing::info_span!(PUBLIC_DISPATCH_SPAN).entered();
+                            decide(request.method(), request.uri(), request.headers())
+                        };
+                        if let ControlFlow::Break(response) = outcome {
+                            return Ok(response);
+                        }
+                    }
+                    services.call(request, local, remote).await
+                }
             });
             let connection = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
             tokio::pin!(connection);
@@ -294,18 +341,22 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use wyrd_tonic::tonic::service::Routes;
 
-    use super::{PublicServices, grpc_timeout, is_grpc, load_public_tls, serve_tls};
+    use super::{
+        PUBLIC_DISPATCH_SPAN, PublicDispatch, PublicServices, grpc_timeout, is_grpc,
+        load_public_tls, serve_tls, serve_tls_with_dispatch,
+    };
 
-    /// A native TLS listener on loopback serving `services` from a fresh
-    /// self-signed `localhost` identity.
+    /// A native TLS listener on loopback serving `services` (with an optional
+    /// [`PublicDispatch`] hook) from a fresh self-signed `localhost` identity.
     ///
     /// Returns the serving future, its shutdown token, a client that trusts
     /// only that identity, and the listener's base URL.
     ///
     /// # Panics
     /// Panics when the identity, listener or client cannot be built.
-    async fn tls_listener(
+    async fn tls_listener_with_dispatch(
         services: PublicServices,
+        dispatch: Option<PublicDispatch>,
     ) -> (
         impl Future<Output = std::io::Result<()>>,
         CancellationToken,
@@ -333,13 +384,34 @@ mod tests {
             .build()
             .expect("client");
         let shutdown = CancellationToken::new();
-        let serve = serve_tls(services, listener, tls, shutdown.clone());
+        let serve_shutdown = shutdown.clone();
+        let serve = async move {
+            match dispatch {
+                Some(dispatch) => {
+                    serve_tls_with_dispatch(services, Some(dispatch), listener, tls, serve_shutdown)
+                        .await
+                }
+                None => serve_tls(services, listener, tls, serve_shutdown).await,
+            }
+        };
         (
             serve,
             shutdown,
             client,
             format!("https://localhost:{}", addr.port()),
         )
+    }
+
+    /// A native TLS listener on loopback serving `services` with default dispatch.
+    async fn tls_listener(
+        services: PublicServices,
+    ) -> (
+        impl Future<Output = std::io::Result<()>>,
+        CancellationToken,
+        reqwest::Client,
+        String,
+    ) {
+        tls_listener_with_dispatch(services, None).await
     }
 
     /// A route whose handler cancels `entered` once running, then never
@@ -495,5 +567,317 @@ mod tests {
         ] {
             assert!(!is_grpc(&request(Version::HTTP_2, other)), "{other:?}");
         }
+    }
+
+    /// A `ControlFlow::Break` response from [`PublicDispatch`] completes the
+    /// request before entering either the HTTP router or the gRPC routes,
+    /// including for HTTP/2 `application/grpc` requests.
+    ///
+    /// # Panics
+    /// Panics when either backend stack is entered or the response mismatches.
+    #[tokio::test]
+    async fn public_dispatch_break_bypasses_http_and_grpc_stacks() {
+        use std::ops::ControlFlow;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::body::Body;
+        use axum::http::{Response, StatusCode};
+
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let grpc_hits = Arc::new(AtomicUsize::new(0));
+        let http_router = {
+            let hits = Arc::clone(&http_hits);
+            Router::new().fallback(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::OK
+                }
+            })
+        };
+        let grpc_router = {
+            let hits = Arc::clone(&grpc_hits);
+            Router::new().fallback(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::OK
+                }
+            })
+        };
+
+        let dispatch: PublicDispatch = |method, uri, _headers| {
+            if uri.path().starts_with("/intercept") {
+                let response = Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-intercepted-method", method.as_str())
+                    .body(Body::from("handled-early"))
+                    .expect("response builds");
+                return ControlFlow::Break(response);
+            }
+            ControlFlow::Continue(())
+        };
+
+        let (serve, shutdown, client, base) = tls_listener_with_dispatch(
+            PublicServices {
+                http: http_router,
+                grpc: Some(Routes::from(grpc_router)),
+                tenant_spans: None,
+            },
+            Some(dispatch),
+        )
+        .await;
+        let serving = tokio::spawn(serve);
+
+        // Intercepted HTTP request never enters HTTP or gRPC.
+        let http_resp = client
+            .get(format!("{base}/intercept/page"))
+            .send()
+            .await
+            .expect("HTTP request completes");
+        assert_eq!(http_resp.status(), StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            http_resp
+                .headers()
+                .get("x-intercepted-method")
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(b"GET".as_slice())
+        );
+        assert_eq!(http_resp.text().await.expect("body"), "handled-early");
+
+        // Intercepted HTTP/2 gRPC request never enters gRPC or HTTP.
+        let grpc_resp = client
+            .post(format!("{base}/intercept.Service/Call"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(vec![0_u8; 5])
+            .send()
+            .await
+            .expect("gRPC request completes");
+        assert_eq!(grpc_resp.version(), reqwest::Version::HTTP_2);
+        assert_eq!(grpc_resp.status(), StatusCode::IM_A_TEAPOT);
+        assert_eq!(grpc_resp.text().await.expect("body"), "handled-early");
+
+        assert_eq!(http_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(grpc_hits.load(Ordering::Relaxed), 0);
+
+        shutdown.cancel();
+        serving.await.expect("listener task").expect("listener");
+    }
+
+    /// `ControlFlow::Continue(())` delegates unchanged to HTTP and gRPC,
+    /// preserving request body, socket context (`ConnectInfo` / `TcpConnectInfo`),
+    /// status code, and streamed responses.
+    ///
+    /// # Panics
+    /// Panics when body, socket context, status, or streaming degrades.
+    #[tokio::test]
+    async fn public_dispatch_continue_preserves_body_socket_context_status_and_streams() {
+        use std::net::SocketAddr;
+        use std::ops::ControlFlow;
+
+        use axum::body::Body;
+        use axum::extract::{ConnectInfo, Extension};
+        use axum::http::{Response, StatusCode};
+        use bytes::Bytes;
+        use futures_util::stream;
+        use wyrd_tonic::tonic::transport::server::TcpConnectInfo;
+
+        let http_router = Router::new()
+            .route(
+                "/echo",
+                post(
+                    |ConnectInfo(peer): ConnectInfo<SocketAddr>, body: Bytes| async move {
+                        Response::builder()
+                            .status(StatusCode::CREATED)
+                            .header("x-peer-ip", peer.ip().to_string())
+                            .body(Body::from(body))
+                            .expect("echo response")
+                    },
+                ),
+            )
+            .route(
+                "/stream",
+                get(|| async {
+                    let chunks = stream::iter([
+                        Ok::<_, std::io::Error>(Bytes::from_static(b"chunk-1:")),
+                        Ok::<_, std::io::Error>(Bytes::from_static(b"chunk-2")),
+                    ]);
+                    Response::builder()
+                        .status(StatusCode::ACCEPTED)
+                        .body(Body::from_stream(chunks))
+                        .expect("stream response")
+                }),
+            );
+
+        let grpc_router = Router::new().route(
+            "/test.Echo/Call",
+            post(
+                |Extension(info): Extension<TcpConnectInfo>, body: Bytes| async move {
+                    let has_peer = info.remote_addr.is_some() && info.local_addr.is_some();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .header("x-tcp-info", if has_peer { "present" } else { "missing" })
+                        .body(Body::from(body))
+                        .expect("grpc echo response")
+                },
+            ),
+        );
+
+        let dispatch: PublicDispatch = |_, _, _| ControlFlow::Continue(());
+
+        let (serve, shutdown, client, base) = tls_listener_with_dispatch(
+            PublicServices {
+                http: http_router,
+                grpc: Some(Routes::from(grpc_router)),
+                tenant_spans: None,
+            },
+            Some(dispatch),
+        )
+        .await;
+        let serving = tokio::spawn(serve);
+
+        // HTTP POST body, status, and ConnectInfo peer address preserved.
+        let echo = client
+            .post(format!("{base}/echo"))
+            .body("payload-bytes-123")
+            .send()
+            .await
+            .expect("echo request");
+        assert_eq!(echo.status(), StatusCode::CREATED);
+        assert_eq!(
+            echo.headers()
+                .get("x-peer-ip")
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(b"127.0.0.1".as_slice())
+        );
+        assert_eq!(echo.text().await.expect("echo body"), "payload-bytes-123");
+
+        // HTTP streamed body and status preserved.
+        let streamed = client
+            .get(format!("{base}/stream"))
+            .send()
+            .await
+            .expect("stream request");
+        assert_eq!(streamed.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            streamed.text().await.expect("stream body"),
+            "chunk-1:chunk-2"
+        );
+
+        // Native gRPC over HTTP/2 preserves TcpConnectInfo and body.
+        let grpc_payload = vec![0_u8, 0, 0, 0, 3, b'a', b'b', b'c'];
+        let grpc = client
+            .post(format!("{base}/test.Echo/Call"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(grpc_payload.clone())
+            .send()
+            .await
+            .expect("grpc request");
+        assert_eq!(grpc.version(), reqwest::Version::HTTP_2);
+        assert_eq!(
+            grpc.headers()
+                .get("x-tcp-info")
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(b"present".as_slice())
+        );
+        assert_eq!(grpc.bytes().await.expect("grpc body"), grpc_payload);
+
+        shutdown.cancel();
+        serving.await.expect("listener task").expect("listener");
+    }
+
+    /// `PUBLIC_DISPATCH_SPAN` wraps [`PublicDispatch`] from entry to response
+    /// or delegation and ends strictly before delegated app work executes,
+    /// allowing `StatementCapture` to observe dispatch-phase work without
+    /// attributing app-handler work.
+    ///
+    /// # Panics
+    /// Panics when dispatch-phase events are missed or app-handler events leak
+    /// into `PUBLIC_DISPATCH_SPAN`.
+    #[tokio::test]
+    async fn public_dispatch_span_scopes_only_dispatch_before_app_work() {
+        use std::ops::ControlFlow;
+
+        use axum::body::Body;
+        use axum::http::{Response, StatusCode};
+        use wyrd_dev_fixtures::statements::StatementCapture;
+
+        let capture = StatementCapture::installed(&[PUBLIC_DISPATCH_SPAN]);
+
+        let http_router = Router::new().route(
+            "/app",
+            get(|| async {
+                tracing::event!(
+                    target: "sqlx::query",
+                    tracing::Level::INFO,
+                    summary = "SELECT 'app_handler_work'",
+                    db.statement = "SELECT 'app_handler_work'"
+                );
+                StatusCode::OK
+            }),
+        );
+
+        let dispatch: PublicDispatch = |_method, uri, _headers| {
+            if uri.path() == "/early-probe" {
+                tracing::event!(
+                    target: "sqlx::query",
+                    tracing::Level::INFO,
+                    summary = "SELECT 'dispatch_break_work'",
+                    db.statement = "SELECT 'dispatch_break_work'"
+                );
+                return ControlFlow::Break(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from("early"))
+                        .expect("response"),
+                );
+            }
+            ControlFlow::Continue(())
+        };
+
+        let (serve, shutdown, client, base) = tls_listener_with_dispatch(
+            PublicServices {
+                http: http_router,
+                grpc: None,
+                tenant_spans: None,
+            },
+            Some(dispatch),
+        )
+        .await;
+        let serving = tokio::spawn(serve);
+
+        // 1. Work inside `Break` dispatch is observed under PUBLIC_DISPATCH_SPAN.
+        capture.take();
+        let early = client
+            .get(format!("{base}/early-probe"))
+            .send()
+            .await
+            .expect("early request");
+        assert_eq!(early.status(), StatusCode::OK);
+        let early_sql = capture.take();
+        assert_eq!(early_sql.len(), 1, "dispatch-phase work must be captured");
+        assert_eq!(early_sql[0].0, PUBLIC_DISPATCH_SPAN);
+        assert!(early_sql[0].1.contains("dispatch_break_work"));
+
+        // 2. Work inside delegated app handler runs AFTER PUBLIC_DISPATCH_SPAN ends.
+        let app = client
+            .get(format!("{base}/app"))
+            .send()
+            .await
+            .expect("app request");
+        assert_eq!(app.status(), StatusCode::OK);
+        let app_sql = capture.take();
+        assert!(
+            app_sql.is_empty(),
+            "delegated app work must not be attributed to PUBLIC_DISPATCH_SPAN: {app_sql:?}"
+        );
+
+        shutdown.cancel();
+        serving.await.expect("listener task").expect("listener");
     }
 }

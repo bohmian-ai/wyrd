@@ -21,7 +21,7 @@ use crate::app::supervise::{
     TaskExit, TaskId, classify_first_exit_with_shutdown, drain_with_shutdown_hooks, fallible_task,
     restarting_worker, worker_task,
 };
-use crate::app::tls::{PublicServices, load_public_tls, serve_tls};
+use crate::app::tls::{PublicDispatch, PublicServices, load_public_tls, serve_tls_with_dispatch};
 use crate::boot::{
     ServerBootError, check_card_recovery_pool, spawn_maintenance_scheduler, spawn_storage_sweeper,
 };
@@ -107,6 +107,9 @@ pub struct WyrdServer {
     /// metrics listener starts.
     metrics: Option<MetricsBackend>,
     extra_workers: Vec<(&'static str, BoxWorker)>,
+    /// Optional synchronous decision evaluated on the native TLS listener
+    /// before HTTP and gRPC dispatch.
+    public_dispatch: Option<PublicDispatch>,
     #[cfg(any(test, feature = "test-support"))]
     shutdown_probe: Option<ShutdownTestProbe>,
 }
@@ -173,6 +176,7 @@ impl WyrdServer {
             reporter,
             metrics,
             extra_workers: Vec::new(),
+            public_dispatch: None,
             #[cfg(any(test, feature = "test-support"))]
             shutdown_probe: None,
         })
@@ -199,6 +203,22 @@ impl WyrdServer {
     pub fn wrap_http_for_test(mut self, wrap: impl FnOnce(Router) -> Router) -> Self {
         self.http_router = wrap(self.http_router);
         self
+    }
+
+    /// Install an optional synchronous [`PublicDispatch`] hook on the native
+    /// TLS listener before HTTP and gRPC dispatch.
+    pub(crate) fn with_public_dispatch(mut self, dispatch: Option<PublicDispatch>) -> Self {
+        self.public_dispatch = dispatch;
+        self
+    }
+
+    /// Install a test-only synchronous [`PublicDispatch`] hook on the native
+    /// TLS listener so in-process tests can exercise the real TLS dispatch
+    /// boundary without exposing the production builder publicly.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_public_dispatch_for_test(self, dispatch: PublicDispatch) -> Self {
+        self.with_public_dispatch(Some(dispatch))
     }
 
     /// Merge extension routes wrapped in the **core protective edge stack**
@@ -325,6 +345,12 @@ impl WyrdServer {
             }
             _ => None,
         };
+        if self.public_dispatch.is_some() && serves_api && public_tls.is_none() {
+            return Err(BootExit::Config(
+                "configured public request dispatch requires native TLS (WYRD_SERVER_TLS_DIR)"
+                    .into(),
+            ));
+        }
         let (http_listener, http_addr) =
             if serves_api && (mode.serves_http() || (public_tls.is_some() && mode.serves_grpc())) {
                 let bind = self.config.http.bind;
@@ -406,6 +432,7 @@ impl WyrdServer {
             reporter: self.reporter,
             metrics: self.metrics,
             extra_workers: self.extra_workers,
+            public_dispatch: self.public_dispatch,
             #[cfg(any(test, feature = "test-support"))]
             shutdown_probe: self.shutdown_probe,
             http_listener,
@@ -450,6 +477,9 @@ pub struct BoundServer {
     /// with no metrics listener no backend is installed.
     metrics: Option<MetricsBackend>,
     extra_workers: Vec<(&'static str, BoxWorker)>,
+    /// Optional synchronous decision evaluated on the native TLS listener
+    /// before HTTP and gRPC dispatch.
+    public_dispatch: Option<PublicDispatch>,
     http_listener: Option<TcpListener>,
     grpc_listener: Option<TcpListener>,
     metrics_listener: Option<TcpListener>,
@@ -787,7 +817,13 @@ impl BoundServer {
             };
             set.spawn(fallible_task(
                 TaskId::Http,
-                serve_tls(services, listener, tls, shutdown.clone()),
+                serve_tls_with_dispatch(
+                    services,
+                    self.public_dispatch,
+                    listener,
+                    tls,
+                    shutdown.clone(),
+                ),
             ));
         }
         if let Some(listener) = self.http_listener.take() {
@@ -1193,6 +1229,49 @@ mod pg_tests {
         // Drop both without calling serve() to confirm no recorder was installed.
         drop(server1);
         drop(server2);
+    }
+
+    /// A configured [`PublicDispatch`] refuses plaintext loopback binding on an
+    /// API-serving target with [`BootExit::Config`] before opening a socket.
+    #[tokio::test]
+    async fn public_dispatch_refuses_loopback_plaintext_bind() {
+        let mut config = WyrdServerConfig::default();
+        config.http.bind = "127.0.0.1:0".parse().expect("static bind is valid");
+        config.http.tls_dir = None;
+        config.metrics.enabled = false;
+        config.role = wyrd_server_foundation::ServerTarget::Combined;
+
+        let server = WyrdServer::new(config, test_state_with_auth())
+            .expect("test server builds")
+            .with_public_dispatch_for_test(|_, _, _| std::ops::ControlFlow::Continue(()));
+        let Err(err) = server.bind(ServeMode::Both).await else {
+            panic!("plaintext bind must fail when public dispatch is installed");
+        };
+        assert!(
+            matches!(err, BootExit::Config(_)),
+            "missing TLS with public dispatch must return BootExit::Config, got {err:?}"
+        );
+    }
+
+    /// The maintenance target opens no public listener, so a configured
+    /// [`PublicDispatch`] does not require public TLS there.
+    #[tokio::test]
+    async fn public_dispatch_allows_maintenance_target_without_tls() {
+        let mut config = WyrdServerConfig::default();
+        config.http.bind = "127.0.0.1:0".parse().expect("static bind is valid");
+        config.http.tls_dir = None;
+        config.metrics.enabled = false;
+        config.role = wyrd_server_foundation::ServerTarget::BifrostMaintenance;
+
+        let server = WyrdServer::new(config, test_state_with_auth())
+            .expect("test server builds")
+            .with_public_dispatch_for_test(|_, _, _| std::ops::ControlFlow::Continue(()));
+        let bound = server
+            .bind(ServeMode::Both)
+            .await
+            .expect("maintenance binds without public TLS");
+        assert!(bound.http_addr().is_none());
+        assert!(bound.grpc_addr().is_none());
     }
 
     /// Preserves an observable Bifrost lifecycle failure after the required

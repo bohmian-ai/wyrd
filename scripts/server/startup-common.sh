@@ -18,6 +18,7 @@ readonly owner_pw=owner_pw_startup
 # shares only the user's home into the VM, so /tmp bind mounts arrive empty.
 mkdir -p "$root/target"
 readonly work="$(mktemp -d "$root/target/$run_id.XXXXXX")"
+readonly ca_cert="$work/ca.crt"
 passed=()
 
 # Exits with the status it is given, else the status the EXIT trap fired with.
@@ -216,91 +217,124 @@ server_stop_and_restart() {
   ui_sign_in "$key"
 }
 
-if [[ "${WYRD_STARTUP_IMAGE_ID+x}" == x ]]; then
-  echo "== image: using supplied WYRD_STARTUP_IMAGE_ID"
-  [[ "$WYRD_STARTUP_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] \
-    || fail "WYRD_STARTUP_IMAGE_ID must be a complete immutable local sha256 image ID, got: ${WYRD_STARTUP_IMAGE_ID:-<empty>}"
-  inspected_id="$(docker image inspect -f '{{.Id}}' "$WYRD_STARTUP_IMAGE_ID" 2>/dev/null || true)"
-  [[ "$inspected_id" == "$WYRD_STARTUP_IMAGE_ID" ]] \
-    || fail "supplied WYRD_STARTUP_IMAGE_ID not found locally: $WYRD_STARTUP_IMAGE_ID"
-  image="$inspected_id"
-  lane_owned_image=0
-else
-  echo "== build: server binary and the official image"
-  image="$("$root/scripts/build.sh" image debian "$tag")"
-  [[ $image == sha256:* ]] || fail "the official build reported no immutable image ID: $image"
-  lane_owned_image=1
-fi
-
-# Verify no Node, NGINX, retired UI directory, or native .node addon exists
-# anywhere in the delivered image root filesystem or declared /var/lib/wyrd
-# data volume (unlimited depth, fail-closed on scanner errors).
-docker run --rm -u root --entrypoint /bin/sh "$image" -c '
-  set -eu
-  for cmd in node npm pnpm nginx; do
-    if command -v "$cmd" >/dev/null 2>&1; then
-      echo "unexpected runtime binary on PATH: $cmd" >&2
-      exit 1
-    fi
-  done
-  for retired in /app/ui /usr/local/lib/wyrd-ui /etc/nginx; do
-    if [ -e "$retired" ]; then
-      echo "unexpected retired directory: $retired" >&2
-      exit 1
-    fi
-  done
-  found_artifacts="$(find / /var/lib/wyrd -xdev \( \( -type f -o -type l \) \( -name "node" -o -name "npm" -o -name "pnpm" -o -name "nginx" -o -name "*.node" \) -o -name "wyrd-ai-ui" \))"
-  if [ -n "$found_artifacts" ]; then
-    echo "unexpected Node/NGINX/UI artifact in image: $found_artifacts" >&2
-    exit 1
+# Resolve an immutable local image ID from WYRD_STARTUP_IMAGE_ID or build one
+# with scripts/build.sh.
+startup_resolve_image() {
+  local distro="${1:-debian}" inspected_id
+  if [[ "${WYRD_STARTUP_IMAGE_ID+x}" == x ]]; then
+    echo "== image: using supplied WYRD_STARTUP_IMAGE_ID"
+    [[ "$WYRD_STARTUP_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] \
+      || fail "WYRD_STARTUP_IMAGE_ID must be a complete immutable local sha256 image ID, got: ${WYRD_STARTUP_IMAGE_ID:-<empty>}"
+    inspected_id="$(docker image inspect -f '{{.Id}}' "$WYRD_STARTUP_IMAGE_ID" 2>/dev/null || true)"
+    [[ "$inspected_id" == "$WYRD_STARTUP_IMAGE_ID" ]] \
+      || fail "supplied WYRD_STARTUP_IMAGE_ID not found locally: $WYRD_STARTUP_IMAGE_ID"
+    image="$inspected_id"
+    lane_owned_image=0
+  else
+    echo "== build: server binary and the official image"
+    image="$("$root/scripts/build.sh" image "$distro" "$tag")"
+    [[ $image == sha256:* ]] || fail "the official build reported no immutable image ID: $image"
+    lane_owned_image=1
   fi
-' || fail "product image failed retired-runtime filesystem inventory check"
-docker run --rm --entrypoint /usr/local/bin/wyrd-server "$image" check-spa >/dev/null \
-  || fail "product image failed embedded SPA verification (wyrd-server check-spa)"
+}
 
-# Verify the single-process image fails closed on wildcard plaintext without WYRD_SERVER_TLS_DIR.
-plaintext_refusal="$(docker run --rm -e WYRD_DATABASE_URL=postgres://wyrd:pw@127.0.0.1:5432/wyrd "$image" wyrd-server 2>&1 || true)"
-grep -q 'would serve plaintext beyond this host' <<<"$plaintext_refusal" \
-  || fail "official image did not fail closed on plaintext 0.0.0.0 bind without WYRD_SERVER_TLS_DIR: $plaintext_refusal"
+# Verify no retired Node, NGINX, or UI artifacts exist in $image, check the
+# embedded SPA, confirm wildcard plaintext refusal, and record provenance.
+startup_verify_image() {
+  local plaintext_refusal source_commit
+  docker run --rm -u root --entrypoint /bin/sh "$image" -c '
+    set -eu
+    for cmd in node npm pnpm nginx; do
+      if command -v "$cmd" >/dev/null 2>&1; then
+        echo "unexpected runtime binary on PATH: $cmd" >&2
+        exit 1
+      fi
+    done
+    for retired in /app/ui /usr/local/lib/wyrd-ui /etc/nginx; do
+      if [ -e "$retired" ]; then
+        echo "unexpected retired directory: $retired" >&2
+        exit 1
+      fi
+    done
+    found_artifacts="$(find / /var/lib/wyrd -xdev \( \( -type f -o -type l \) \( -name "node" -o -name "npm" -o -name "pnpm" -o -name "nginx" -o -name "*.node" \) -o -name "wyrd-ai-ui" \))"
+    if [ -n "$found_artifacts" ]; then
+      echo "unexpected Node/NGINX/UI artifact in image: $found_artifacts" >&2
+      exit 1
+    fi
+  ' || fail "product image failed retired-runtime filesystem inventory check"
+  docker run --rm --entrypoint /usr/local/bin/wyrd-server "$image" check-spa >/dev/null \
+    || fail "product image failed embedded SPA verification (wyrd-server check-spa)"
 
-source_commit="$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
-echo "image: $image source: $source_commit" | tee "$root/target/startup-$startup_journey-image-provenance.txt"
+  # Verify the single-process image fails closed on wildcard plaintext without WYRD_SERVER_TLS_DIR.
+  plaintext_refusal="$(docker run --rm -e WYRD_DATABASE_URL=postgres://wyrd:pw@127.0.0.1:5432/wyrd "$image" wyrd-server 2>&1 || true)"
+  grep -q 'would serve plaintext beyond this host' <<<"$plaintext_refusal" \
+    || fail "official image did not fail closed on plaintext 0.0.0.0 bind without WYRD_SERVER_TLS_DIR: $plaintext_refusal"
 
-# The server reads only owner-only key files, so the signing key, file-backed
-# [kms] key, and native Rust TLS certificate/key are written into a volume as
-# the image's serving user, the way mounted secrets are delivered.
-docker volume create "$keys" >/dev/null
+  source_commit="$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
+  echo "image: $image source: $source_commit" | tee "$root/target/startup-$startup_journey-image-provenance.txt"
+}
+
+# Write stdin to /run/wyrd/<rel_path> in the $keys volume with owner-only
+# permissions for the image's serving user.
 put_key() {
   docker run --rm -i -u root -v "$keys:/run/wyrd" "$image" sh -c \
     "mkdir -p /run/wyrd/kms /run/wyrd/tls && cat >/run/wyrd/$1 && chown -R wyrd:wyrd /run/wyrd && chmod 0600 /run/wyrd/$1"
 }
-openssl genpkey -algorithm ed25519 2>/dev/null | put_key signing.pem
-openssl rand -base64 32 | tr -d '\n' | put_key kms/v1
 
-readonly ca_cert="$work/ca.crt"
-openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/ca.key" -out "$ca_cert" \
-  -days 1 -subj "/CN=wyrd-startup-ca" >/dev/null 2>&1
-cat >"$work/leaf.ext" <<'EOF'
+# Create the $keys volume and install an Ed25519 signing key and file-backed
+# KMS key readable only by the image's serving user.
+startup_prepare_signing_and_kms_keys() {
+  docker volume create "$keys" >/dev/null
+  openssl genpkey -algorithm ed25519 2>/dev/null | put_key signing.pem
+  openssl rand -base64 32 | tr -d '\n' | put_key kms/v1
+}
+
+# Generate a self-signed loopback CA and leaf certificate (localhost /
+# 127.0.0.1), install them into $keys, and export SSL_CERT_FILE.
+startup_prepare_loopback_tls() {
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/ca.key" -out "$ca_cert" \
+    -days 1 -subj "/CN=wyrd-startup-ca" >/dev/null 2>&1
+  cat >"$work/leaf.ext" <<'EOF'
 basicConstraints=CA:FALSE
 keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
 subjectAltName=DNS:localhost,IP:127.0.0.1
 EOF
-openssl req -newkey rsa:2048 -nodes -keyout "$work/tls.key" -out "$work/tls.csr" \
-  -subj "/CN=localhost" >/dev/null 2>&1
-openssl x509 -req -in "$work/tls.csr" -CA "$ca_cert" -CAkey "$work/ca.key" -CAcreateserial \
-  -out "$work/tls.crt" -days 1 -extfile "$work/leaf.ext" >/dev/null 2>&1
-put_key tls/ca.crt <"$ca_cert"
-put_key tls/tls.crt <"$work/tls.crt"
-put_key tls/tls.key <"$work/tls.key"
-export SSL_CERT_FILE="$ca_cert"
+  openssl req -newkey rsa:2048 -nodes -keyout "$work/tls.key" -out "$work/tls.csr" \
+    -subj "/CN=localhost" >/dev/null 2>&1
+  openssl x509 -req -in "$work/tls.csr" -CA "$ca_cert" -CAkey "$work/ca.key" -CAcreateserial \
+    -out "$work/tls.crt" -days 1 -extfile "$work/leaf.ext" >/dev/null 2>&1
+  put_key tls/ca.crt <"$ca_cert"
+  put_key tls/tls.crt <"$work/tls.crt"
+  put_key tls/tls.key <"$work/tls.key"
+  export SSL_CERT_FILE="$ca_cert"
+}
 
-echo "== fresh external Postgres"
-docker network create "$net" >/dev/null
-docker volume create "$volume" >/dev/null
-docker run -d --name "$pg" --network "$net" -e POSTGRES_DB=wyrd -e POSTGRES_USER=wyrd_owner \
-  -e "POSTGRES_PASSWORD=$owner_pw" --tmpfs /var/lib/postgresql/data postgres:16 >/dev/null
-for _ in $(seq 1 60); do
-  docker exec "$pg" pg_isready -h 127.0.0.1 -U wyrd_owner -d wyrd >/dev/null 2>&1 && break
-  sleep 1
-done
+# Create the lane's Docker network, data volume, and fresh external Postgres
+# container, waiting until Postgres accepts connections.
+startup_start_postgres() {
+  echo "== fresh external Postgres"
+  docker network create "$net" >/dev/null
+  docker volume create "$volume" >/dev/null
+  docker run -d --name "$pg" --network "$net" -e POSTGRES_DB=wyrd -e POSTGRES_USER=wyrd_owner \
+    -e "POSTGRES_PASSWORD=$owner_pw" --tmpfs /var/lib/postgresql/data postgres:16 >/dev/null
+  for _ in $(seq 1 60); do
+    docker exec "$pg" pg_isready -h 127.0.0.1 -U wyrd_owner -d wyrd >/dev/null 2>&1 && break
+    sleep 1
+  done
+}
+
+# Run the complete default startup-journey fixture setup. Callers that only
+# want reusable functions may set WYRD_STARTUP_LIBRARY_ONLY=1 before sourcing
+# this file and invoke individual helpers directly.
+startup_prepare_default_fixture() {
+  startup_resolve_image debian
+  startup_verify_image
+  startup_prepare_signing_and_kms_keys
+  startup_prepare_loopback_tls
+  startup_start_postgres
+}
+
+if [[ "${WYRD_STARTUP_LIBRARY_ONLY:-0}" != 1 ]]; then
+  startup_prepare_default_fixture
+fi

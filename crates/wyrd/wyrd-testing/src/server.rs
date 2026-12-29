@@ -223,6 +223,8 @@ pub struct WyrdTestServer {
     /// Public native TLS identity and the trust root its readiness probe
     /// verifies it against.
     server_tls: Option<TestBifrostPeerTls>,
+    /// Optional synchronous dispatch hook installed on the native TLS listener.
+    public_dispatch: Option<wyrd_server::PublicDispatch>,
     /// Retains generated peer PEM files for as long as this server exists.
     _peer_tls_root: Option<Arc<TempDir>>,
     /// Exact private peer address this server binds and advertises.
@@ -565,6 +567,8 @@ pub struct WyrdTestServerBuilder {
     public_url: Option<String>,
     /// Directory holding the native TLS `tls.crt` and `tls.key`.
     server_tls: Option<TestBifrostPeerTls>,
+    /// Optional synchronous dispatch hook installed on the native TLS listener.
+    public_dispatch: Option<wyrd_server::PublicDispatch>,
     /// Whether the server self-collects its safe platform diagnostics.
     self_collect_server_traces: bool,
     /// The platform metrics backend the server reads fleet history from,
@@ -751,6 +755,7 @@ impl Default for WyrdTestServerBuilder {
             request_gate: None,
             public_url: None,
             server_tls: None,
+            public_dispatch: None,
             self_collect_server_traces: false,
             platform_metrics: None,
             peer_tls: None,
@@ -5305,6 +5310,11 @@ impl WyrdTestServer {
         } else {
             server
         };
+        let server = if let Some(dispatch) = self.public_dispatch {
+            server.with_public_dispatch_for_test(dispatch)
+        } else {
+            server
+        };
         let bound = server
             .bind(ServeMode::Both)
             .await
@@ -5652,6 +5662,14 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_server_tls_for_test(mut self, tls: &TestBifrostPeerTls) -> Self {
         self.server_tls = Some(tls.clone());
+        self
+    }
+
+    /// Install a synchronous [`wyrd_server::PublicDispatch`] hook on this test
+    /// server's native TLS listener before HTTP and gRPC dispatch.
+    #[must_use]
+    pub fn with_public_dispatch_for_test(mut self, dispatch: wyrd_server::PublicDispatch) -> Self {
+        self.public_dispatch = Some(dispatch);
         self
     }
 
@@ -6682,6 +6700,7 @@ impl WyrdTestServerBuilder {
             requested_bind: self.bind_addrs,
             peer_tls: self.peer_tls,
             server_tls: self.server_tls,
+            public_dispatch: self.public_dispatch,
             _peer_tls_root: self.peer_tls_root,
             peer_bind: self.peer_bind,
             readiness_failure: self.readiness_failure,

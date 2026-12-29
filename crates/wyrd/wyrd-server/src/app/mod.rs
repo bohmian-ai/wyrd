@@ -7,7 +7,7 @@ use wyrd_telemetry::TelemetryGuard;
 
 use crate::app::metrics::WyrdTelemetryRuntime;
 use crate::boot::{BootedServer, StartInputs, production_guards};
-use crate::config::WyrdServerConfig;
+use crate::config::{HttpConfig, WyrdServerConfig};
 use crate::state::AppState;
 use wyrd_server_foundation::ServeMode;
 
@@ -22,6 +22,16 @@ pub mod tls;
 
 pub use serve::serve;
 pub use server::{BoundServer, WyrdServer};
+#[cfg(any(test, feature = "test-support"))]
+pub use tls::PUBLIC_DISPATCH_SPAN;
+pub use tls::PublicDispatch;
+
+/// Fallible startup hook invoked once for API-serving targets after transport
+/// mode resolution and before production inputs are initialized.
+///
+/// Returning [`BootExit::Config`] refuses startup with exit code `78` before
+/// binding any socket or opening production dependencies.
+pub type PublicSetup = fn(&HttpConfig, ServeMode) -> Result<PublicDispatch, BootExit>;
 
 /// Error wrapper used by the server binary's top-level CLI dispatcher.
 #[derive(Debug)]
@@ -32,15 +42,69 @@ pub enum BootExit {
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// Resolve an optional [`PublicSetup`] hook for the loaded configuration and
+/// resolved transport `mode`.
+///
+/// Targets that do not serve the public API (such as maintenance) skip setup
+/// and return `Ok(None)`. When a setup hook is supplied for an API-serving
+/// target, it is invoked once with the resolved `mode`, and missing native TLS
+/// configuration (`WYRD_SERVER_TLS_DIR`) is refused with [`BootExit::Config`]
+/// before production inputs are initialized.
+///
+/// # Errors
+/// Returns [`BootExit::Config`] when `public_setup` rejects the configuration
+/// or when a configured public dispatcher lacks native TLS.
+fn resolve_public_dispatch(
+    config: &WyrdServerConfig,
+    mode: ServeMode,
+    public_setup: Option<PublicSetup>,
+) -> Result<Option<PublicDispatch>, BootExit> {
+    if !config.role.serves_api() {
+        return Ok(None);
+    }
+    let Some(setup) = public_setup else {
+        return Ok(None);
+    };
+    let dispatch = setup(&config.http, mode)?;
+    if config.http.tls_dir.is_none() {
+        return Err(BootExit::Config(
+            "configured public request dispatch requires native TLS (WYRD_SERVER_TLS_DIR)".into(),
+        ));
+    }
+    Ok(Some(dispatch))
+}
+
 /// Build and run the Wyrd server process for the given transport `mode`.
 ///
 /// `mode` is `None` to use the configured default (`config.serve.mode`), or
 /// `Some(_)` to override it (the binary passes the `--mode` flag through here).
 /// `parent_committed` reads this process's allocator commitment for the
 /// pressure sampler.
+///
+/// # Errors
+/// Returns [`BootExit::Config`] on configuration or guard failures, and
+/// [`BootExit::Other`] on runtime boot or serving failures.
 pub async fn run(mode: Option<ServeMode>, parent_committed: fn() -> u64) -> Result<(), BootExit> {
+    Box::pin(run_with_public_setup(mode, parent_committed, None)).await
+}
+
+/// Build and run the Wyrd server process with an optional [`PublicSetup`] hook
+/// evaluated once after mode resolution and before production inputs start.
+///
+/// # Errors
+/// Returns [`BootExit::Config`] when configuration loading, `public_setup`, or
+/// native TLS validation fails, and [`BootExit::Other`] on runtime boot or
+/// serving failures.
+pub(crate) async fn run_with_public_setup(
+    mode: Option<ServeMode>,
+    parent_committed: fn() -> u64,
+    public_setup: Option<PublicSetup>,
+) -> Result<(), BootExit> {
     let config = WyrdServerConfig::load().map_err(|e| BootExit::Config(Box::new(e)))?;
     production_guards(&config);
+
+    let mode = mode.unwrap_or(config.serve.mode);
+    let public_dispatch = resolve_public_dispatch(&config, mode, public_setup)?;
 
     let telemetry_runtime =
         WyrdTelemetryRuntime::install(config.telemetry.clone(), config.metrics.benchmark_snapshot)
@@ -55,8 +119,6 @@ pub async fn run(mode: Option<ServeMode>, parent_committed: fn() -> u64) -> Resu
             .unwrap_or("wyrd-server"),
         "wyrd-server starting"
     );
-
-    let mode = mode.unwrap_or(config.serve.mode);
 
     // `coordination_runtime` and `compaction_runtime` are the sole owners of
     // the dedicated Scribe and Forge executors. They are bound here, outside
@@ -90,6 +152,7 @@ pub async fn run(mode: Option<ServeMode>, parent_committed: fn() -> u64) -> Resu
                 .map_err(|e| BootExit::Other(Box::new(e)))?,
             |server, (name, worker)| server.spawn_worker(name, worker),
         )
+        .with_public_dispatch(public_dispatch)
         .serve(mode)
         .await;
 
@@ -240,5 +303,91 @@ mod tests {
                 && !server.contains("TaskId::Worker(\"maintenance_scheduler\")"),
             "a Forge loop must not be supervised as a process-terminal task"
         );
+    }
+
+    /// `resolve_public_dispatch` invokes `PublicSetup` once with the resolved
+    /// mode on API-serving targets (including `worker`), skips setup on
+    /// maintenance, propagates setup refusal as `BootExit::Config`, and
+    /// refuses missing native TLS even on loopback.
+    #[test]
+    fn resolve_public_dispatch_enforces_target_mode_refusal_and_tls() {
+        use std::ops::ControlFlow;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{BootExit, resolve_public_dispatch};
+        use crate::config::WyrdServerConfig;
+        use wyrd_server_foundation::{ServeMode, ServerTarget};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SEEN_MODE: Mutex<Option<ServeMode>> = Mutex::new(None);
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = TEST_LOCK.lock().expect("test lock");
+
+        let record_setup: super::PublicSetup = |_http, mode| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            *SEEN_MODE.lock().expect("mode lock") = Some(mode);
+            Ok(|_, _, _| ControlFlow::Continue(()))
+        };
+        let refuse_setup: super::PublicSetup = |_http, _mode| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            Err(BootExit::Config("origin mismatch".into()))
+        };
+
+        // 1. Default (None) setup allows loopback without TLS.
+        let mut config = WyrdServerConfig::default();
+        config.http.tls_dir = None;
+        assert!(
+            resolve_public_dispatch(&config, ServeMode::Both, None)
+                .expect("default dispatch allows loopback")
+                .is_none()
+        );
+
+        // 2. Maintenance target skips setup completely, even without TLS.
+        CALLS.store(0, Ordering::Relaxed);
+        config.role = ServerTarget::BifrostMaintenance;
+        assert!(
+            resolve_public_dispatch(&config, ServeMode::Both, Some(refuse_setup))
+                .expect("maintenance skips public setup")
+                .is_none()
+        );
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+        // 3. API-serving targets (combined and worker) invoke setup once with
+        //    the resolved mode and require native TLS.
+        for (role, mode) in [
+            (ServerTarget::Combined, ServeMode::Http),
+            (ServerTarget::Worker, ServeMode::Grpc),
+        ] {
+            CALLS.store(0, Ordering::Relaxed);
+            *SEEN_MODE.lock().expect("mode lock") = None;
+            config.role = role;
+            config.http.tls_dir = Some(PathBuf::from("/run/wyrd/tls"));
+            assert!(
+                resolve_public_dispatch(&config, mode, Some(record_setup))
+                    .expect("configured API target with TLS succeeds")
+                    .is_some()
+            );
+            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(*SEEN_MODE.lock().expect("mode lock"), Some(mode));
+        }
+
+        // 4. Setup refusal propagates BootExit::Config.
+        CALLS.store(0, Ordering::Relaxed);
+        config.role = ServerTarget::Combined;
+        config.http.tls_dir = Some(PathBuf::from("/run/wyrd/tls"));
+        let err = resolve_public_dispatch(&config, ServeMode::Both, Some(refuse_setup))
+            .expect_err("setup refusal prevents startup");
+        assert!(matches!(err, BootExit::Config(_)));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
+        // 5. Missing native TLS on loopback fails with BootExit::Config.
+        CALLS.store(0, Ordering::Relaxed);
+        config.http.tls_dir = None;
+        let err = resolve_public_dispatch(&config, ServeMode::Both, Some(record_setup))
+            .expect_err("missing TLS must fail when public dispatch is configured");
+        assert!(matches!(err, BootExit::Config(_)));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 }

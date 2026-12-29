@@ -115,3 +115,21 @@ maintainer merge.
 
 Landed on `main` via PR #335 (`47e4696b6`, verified byte-identical to reviewed
 `0c35520aa`). TASK-001 is `complete`; TASK-002 is `ready`.
+
+## TASK-002 · Round 1
+
+**FIX_REQUIRED.** Independent review of `47e4696b6..3f49970e6` (tested code
+`d6a5d98e4`, flat measurement `ee3d76a69`) passed all prefix identity,
+isolation, rollback, iterative traversal, corruption rejection, interruption
+bound, rustdoc, and selection-rule checks. Two REQ-007 measurement defects
+remain:
+
+1. **B1 (`tests.rs:1683,1702–1709,1726–1730`):** The 16-row comparison builds
+   directly from `&values` without releasing a `tracked` input copy and
+   proving its backing is dropped before accounting and cold replay.
+2. **B2 (`replay.rs:240–246,318–336,563–576,605–611,624–650`, `tests.rs:1745–1748`):**
+   `references_visited()` counts only reconstruction visits and omits
+   frame-discovery visits (including the first parent-chain walk).
+
+Returned to the writer for focused repair of B1 and B2 and independent
+re-review.

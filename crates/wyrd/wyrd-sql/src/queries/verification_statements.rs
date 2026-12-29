@@ -6,13 +6,17 @@
 //! whichever statements its connection carries.
 
 use crate::queries::operator_dispatches;
-use crate::queries::verifier_executions::completion;
+use crate::queries::verifier_executions::{self, completion, jobs};
 
 /// One schema's statements.
 ///
 /// The two instances of a statement take the same parameters and return the
 /// same columns.
 pub(crate) struct VerificationStatements {
+    /// Insert of one admitted job.
+    pub(crate) insert_job: &'static str,
+    /// Read of one binding with the latest execution it admitted.
+    pub(crate) binding_targets: &'static str,
     /// Fenced completion of a batch of leased executions.
     pub(crate) complete: &'static str,
     /// Insert of one reaction dispatch of a settled execution.
@@ -26,6 +30,8 @@ pub(crate) struct VerificationStatements {
 impl VerificationStatements {
     /// Statements of the registered migrations.
     pub(crate) const INSTALLED: Self = Self {
+        insert_job: jobs::INSERT_JOB_INSTALLED_SQL,
+        binding_targets: verifier_executions::BINDING_TARGETS_INSTALLED_SQL,
         complete: completion::COMPLETE_INSTALLED_SQL,
         insert_dispatch: completion::INSERT_DISPATCH_INSTALLED_SQL,
         exhaust_dispatches: operator_dispatches::EXHAUST_INSTALLED_SQL,
@@ -35,6 +41,8 @@ impl VerificationStatements {
     /// Statements of the prospective `verification_retirement` migration.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) const RETIREMENT: Self = Self {
+        insert_job: jobs::INSERT_JOB_SQL,
+        binding_targets: verifier_executions::BINDING_TARGETS_SQL,
         complete: completion::COMPLETE_SQL,
         insert_dispatch: completion::INSERT_DISPATCH_SQL,
         exhaust_dispatches: operator_dispatches::EXHAUST_SQL,

@@ -20,6 +20,23 @@ ALTER TABLE wyrd.operator_dispatches
     ADD COLUMN authority        JSONB NOT NULL;
 
 -- ---------------------------------------------------------------------------
+-- Binding-owned schedule and latest execution
+-- ---------------------------------------------------------------------------
+-- A binding's due time decides each occurrence once, so a job no longer keeps
+-- its occurrence unique. The binding also names the execution it admitted
+-- last, when, and the exact Card that execution judges, which authorizes
+-- naming it. No foreign key: the job's queue row can be removed first.
+DROP INDEX wyrd.verifier_runs_scheduled_occurrence;
+
+ALTER TABLE wyrd.verification_bindings
+    ADD COLUMN last_execution_id       UUID,
+    ADD COLUMN last_execution_at       TIMESTAMPTZ,
+    ADD COLUMN last_execution_card_uid UUID,
+    ADD CONSTRAINT verification_bindings_last_execution CHECK (
+        num_nulls(last_execution_id, last_execution_at, last_execution_card_uid) IN (0, 3)
+    );
+
+-- ---------------------------------------------------------------------------
 -- Fenced completion
 -- ---------------------------------------------------------------------------
 -- Completes each execution its token still leases and tells the caller, by the

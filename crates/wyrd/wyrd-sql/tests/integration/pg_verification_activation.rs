@@ -20,8 +20,8 @@ use wyrd_sql::queries::verifier_executions::{
 };
 
 use super::pg_verifier_executions::{
-    DRIFT_COUNTS, SCHEDULE_CLAIM_DELAY, actor, bind, cursor, custom_drift, database_now,
-    declare_service, pins, pr_key, pr_targets, psi_drift, register_verifier,
+    DRIFT_COUNTS, SCHEDULE_CLAIM_DELAY, actor, admit, bind, cursor, custom_drift, database_now,
+    declare_service, latest, pins, pr_key, pr_targets, psi_drift, register_verifier,
     repository_with_bindings, retired, scheduled_candidate, set_cursor,
 };
 
@@ -94,31 +94,27 @@ async fn a_scheduled_occurrence_selects_its_input_once() {
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
         let mut candidate = scheduled_candidate(&queue, &mut conn, principal).await;
         conn.rollback().await.expect("preparation writes nothing");
-        candidate.input = Some(input(n));
+        candidate.job.input = Some(input(n));
         candidates.push(candidate);
     }
     let [first, second] = &candidates[..] else {
         panic!("two candidates");
     };
     let next = first
-        .tick(ScheduleOutcome::Enqueued(first.execution_id))
+        .tick(ScheduleOutcome::Enqueued(first.job.execution_id))
         .next_run_at;
 
     for commits in [false, true] {
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-        let outcome = queue
-            .accept_scheduled(&mut conn, first)
-            .await
-            .expect("admission answers")
-            .outcome;
-        assert_eq!(outcome, EnqueueOutcome::Enqueued(first.execution_id));
+        let outcome = admit(&queue, &mut conn, first).await;
+        assert_eq!(outcome, EnqueueOutcome::Enqueued(first.job.execution_id));
         if commits {
             conn.commit().await.expect("admission commits");
         } else {
             conn.rollback().await.expect("admission rolls back");
         }
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-        let row = held(&mut conn, first.execution_id).await;
+        let row = held(&mut conn, first.job.execution_id).await;
         let selected = commits.then(|| {
             let AcknowledgedInput {
                 digest,
@@ -133,13 +129,12 @@ async fn a_scheduled_occurrence_selects_its_input_once() {
     }
 
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-    let outcome = queue
-        .accept_scheduled(&mut conn, second)
-        .await
-        .expect("the second candidate answers")
-        .outcome;
-    assert_eq!(outcome, EnqueueOutcome::AlreadyEnqueued(first.execution_id));
-    assert_eq!(held(&mut conn, second.execution_id).await, None);
+    let outcome = admit(&queue, &mut conn, second).await;
+    assert_eq!(
+        outcome,
+        EnqueueOutcome::AlreadyEnqueued(first.job.execution_id)
+    );
+    assert_eq!(held(&mut conn, second.job.execution_id).await, None);
     let claimed = queue
         .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
         .await
@@ -199,13 +194,12 @@ async fn a_repeated_completion_keeps_its_dispatches_and_version() {
         let at = due - Duration::seconds(i64::from(n));
         set_cursor(&mut conn, binding, Some(at)).await;
         let mut candidate = scheduled_candidate(&queue, &mut conn, principal).await;
-        candidate.input = Some(input(n));
-        let outcome = queue
-            .accept_scheduled(&mut conn, &candidate)
-            .await
-            .expect("admission answers")
-            .outcome;
-        assert_eq!(outcome, EnqueueOutcome::Enqueued(candidate.execution_id));
+        candidate.job.input = Some(input(n));
+        let outcome = admit(&queue, &mut conn, &candidate).await;
+        assert_eq!(
+            outcome,
+            EnqueueOutcome::Enqueued(candidate.job.execution_id)
+        );
     }
     let claimed = queue
         .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
@@ -257,15 +251,24 @@ async fn a_repeated_completion_keeps_its_dispatches_and_version() {
 /// A binding names the execution it admitted last, across midnight, whichever
 /// ends or is published first. A server whose clock lags mints a lower
 /// identity for a later admission, so the lower one is admitted later here:
-/// neither identity, nor completion, nor publication decides.
+/// database time decides, identity only between admissions at one instant, and
+/// neither completion nor publication ever does.
 ///
 /// # Panics
-/// Panics when the binding names the execution admitted before midnight.
-#[tokio::test]
-async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+/// Panics when the binding names any other execution at any step.
+async fn a_binding_names_its_last_admission(fixture: PgFixture) {
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
+    let superuser = fixture.superuser_pool().expect("superuser pool");
+    sqlx::raw_sql(
+        "CREATE SCHEMA frozen;
+         CREATE FUNCTION frozen.statement_timestamp() RETURNS timestamptz LANGUAGE sql STABLE
+             AS $$ SELECT current_setting('frozen.at')::timestamptz $$;
+         GRANT USAGE ON SCHEMA frozen TO PUBLIC;",
+    )
+    .execute(&superuser)
+    .await
+    .expect("the frozen clock installs");
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
     let (owner, principal) = declare_service(&mut conn, &actor, "svc").await;
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
@@ -274,46 +277,46 @@ async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
         .await
         .expect("the owner activates");
     let due = database_now(&mut conn).await - SCHEDULE_CLAIM_DELAY;
-    let mut admitted = Vec::new();
-    for n in [1, 2] {
+    let midnight = due.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
+    let mut ids: Vec<_> = (0..4).map(|_| ExecutionId::new_v7()).collect();
+    ids.sort_by_key(ExecutionId::as_uuid);
+    for (n, (id, second, named)) in [(3, -1, 3), (0, 1, 0), (2, 1, 2), (1, 1, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let n = u8::try_from(n).expect("a small count");
         let at = due - Duration::seconds(i64::from(n));
         set_cursor(&mut conn, binding, Some(at)).await;
         let mut candidate = scheduled_candidate(&queue, &mut conn, principal).await;
-        candidate.input = Some(input(n));
-        let accepted = queue.accept_scheduled(&mut conn, &candidate).await;
-        let outcome = accepted.expect("admission answers").outcome;
-        assert_eq!(outcome, EnqueueOutcome::Enqueued(candidate.execution_id));
-        admitted.push(candidate.execution_id);
-    }
-    admitted.sort_by_key(ExecutionId::as_uuid);
-    let [latest, earlier] = admitted[..] else {
-        panic!("two executions");
-    };
-    let midnight = due.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
-    for (execution, at) in [
-        (latest, midnight + Duration::seconds(1)),
-        (earlier, midnight - Duration::seconds(1)),
-    ] {
-        sqlx::query("UPDATE wyrd.verification_queue SET created_at = $2 WHERE execution_id = $1")
-            .bind(execution.as_uuid())
-            .bind(at)
+        candidate.job.input = Some(input(n));
+        candidate.job.execution_id = ids[id];
+        sqlx::query(
+            "SELECT set_config('frozen.at', $1, true),
+                    set_config('search_path', 'frozen, pg_catalog', true)",
+        )
+        .bind((midnight + Duration::seconds(second)).to_rfc3339())
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the clock freezes");
+        let outcome = admit(&queue, &mut conn, &candidate).await;
+        assert_eq!(outcome, EnqueueOutcome::Enqueued(ids[id]));
+        sqlx::query("SET LOCAL search_path TO DEFAULT")
             .execute(&mut **conn.transaction())
             .await
-            .expect("the admission is arranged");
+            .expect("the clock runs again");
+        assert_eq!(
+            latest(&queue, &mut conn, binding).await,
+            Some(ids[named]),
+            "admission {n}"
+        );
     }
 
     let claimed = queue
         .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
         .await
         .expect("claim runs");
-    assert_eq!(claimed.len(), 2);
-    let named = async |conn: &mut TenantConn<'_>, when: &str| {
-        let status = queue.binding_status(conn, binding).await;
-        let status = status.expect("status reads").expect("the binding exists");
-        assert_eq!(status.status.last_execution_id, Some(latest), "{when}");
-    };
-    named(&mut conn, "both running").await;
-    for execution in [latest, earlier] {
+    assert_eq!(claimed.len(), ids.len());
+    for execution in [ids[2], ids[0], ids[3], ids[1]] {
         let claimed = claimed
             .iter()
             .find(|claimed| claimed.lease.execution_id == execution)
@@ -328,7 +331,7 @@ async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
         };
         let settled = queue.complete(&mut conn, &completion).await;
         assert_eq!(settled.expect("it settles"), Settlement::Applied);
-        named(&mut conn, "one more ended").await;
+        assert_eq!(latest(&queue, &mut conn, binding).await, Some(ids[2]));
         let page = queue.pending_publications(&mut conn, None, 10).await;
         let page = page.expect("what is unpublished reads").rows;
         let published: Vec<_> = page
@@ -341,8 +344,31 @@ async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
             .collect();
         let cleared = queue.clear_publications(&mut conn, &published).await;
         assert_eq!(cleared.expect("it is published"), [true]);
-        named(&mut conn, "one more published").await;
+        assert_eq!(latest(&queue, &mut conn, binding).await, Some(ids[2]));
     }
+}
+
+/// [`a_binding_names_its_last_admission`] on the installed schema.
+///
+/// # Panics
+/// As [`a_binding_names_its_last_admission`].
+#[tokio::test]
+async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
+    a_binding_names_its_last_admission(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`a_binding_names_its_last_admission`] on the retirement schema.
+///
+/// # Panics
+/// As [`a_binding_names_its_last_admission`].
+#[tokio::test]
+async fn a_binding_names_what_it_admitted_last_whatever_ends_last_after_retirement() {
+    a_binding_names_its_last_admission(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts"),
+    )
+    .await;
 }
 
 /// An input acknowledged for a reserved execution is selected once, and only

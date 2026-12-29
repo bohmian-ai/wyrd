@@ -1,6 +1,7 @@
 //! What one accepted execution keeps when it is asked for again, and how a
 //! due schedule becomes exactly one.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,26 +16,34 @@ use secrecy::ExposeSecret as _;
 use serde_json::json;
 use sqlx::AssertSqlSafe;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use vala_verify_history::{Disposition, Source, Terminal};
 use wyrd_client::Bifrost;
 use wyrd_client::bifrost::{BifrostOptions, client_from_options};
 use wyrd_server_verification::authority::BackgroundAuthority;
 use wyrd_server_verification::drift::DriftEngine;
+use wyrd_server_verification::fault::PublicationFault;
 use wyrd_server_verification::scheduler::VerificationScheduler;
-use wyrd_spec::ids::{BindingId, CardUid};
+use wyrd_spec::ids::{BindingId, CardUid, ExecutionId};
 use wyrd_spec::vala::managed_columns::SUBJECT_CARD_UID;
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_sql::queries::verifier_executions::{
     ScheduleOutcome, ScheduleSkip, ScheduleTick, VerifierExecutionQueue,
 };
-use wyrd_testing::Bootstrap;
+use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
-use super::{PrincipalId, Site, agent_turn};
+use super::publication::EXECUTIONS;
+use super::{HISTORY, PrincipalId, Site, WAIT, agent_turn, system_principal_id};
 use crate::pg_verification_groups::{block_admission, blocked_writer};
 use crate::pg_verification_routes::{enqueue, execution_id};
+use crate::pg_verification_runtime::Harness;
 
 /// A schedule due once a year, so its window holds the last minutes.
 const YEARLY: &str = "0 0 1 1 *";
+
+/// A binding's queued executions, oldest first, when it next runs, and the
+/// execution it admitted last.
+type Held = (Vec<ExecutionId>, Option<DateTime<Utc>>, Option<ExecutionId>);
 
 /// A Service with one schedule, able to write its own observations.
 pub(super) struct Scheduled {
@@ -84,6 +93,20 @@ impl Site {
         seed.activate(id, &service)
             .await
             .expect("the Service activates");
+        self.bring_due(binding).await;
+        Scheduled {
+            service,
+            principal: id,
+            binding,
+            key: api_key.expose_secret().to_owned(),
+        }
+    }
+
+    /// Make `binding` due now.
+    ///
+    /// # Panics
+    /// Panics when the update fails.
+    async fn bring_due(&self, binding: BindingId) {
         sqlx::query(
             "UPDATE wyrd.verification_bindings \
              SET next_run_at = statement_timestamp() - INTERVAL '30 seconds' WHERE binding_id = $1",
@@ -92,12 +115,26 @@ impl Site {
         .execute(&self.pool)
         .await
         .expect("the schedule comes due");
-        Scheduled {
-            service,
-            principal: id,
-            binding,
-            key: api_key.expose_secret().to_owned(),
-        }
+    }
+
+    /// What `binding` holds: its queued executions, when it next runs, and
+    /// the execution it admitted last.
+    ///
+    /// # Panics
+    /// Panics when the read fails or an identity is malformed.
+    async fn holds(&self, binding: BindingId) -> Held {
+        let (queued, next, last): (Vec<Uuid>, _, Option<Uuid>) = sqlx::query_as(
+            "SELECT ARRAY(SELECT q.execution_id FROM wyrd.verification_queue q \
+                           WHERE q.binding_id = b.binding_id ORDER BY q.created_at), \
+                    b.next_run_at, b.last_execution_id \
+             FROM wyrd.verification_bindings b WHERE b.binding_id = $1",
+        )
+        .bind(binding.as_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .expect("the binding reads");
+        let id = |id| ExecutionId::new(id).expect("a stored identity");
+        (queued.into_iter().map(id).collect(), next, last.map(id))
     }
 
     /// When `binding` next runs.
@@ -119,10 +156,18 @@ impl Site {
     /// # Panics
     /// Panics when the pass fails.
     pub(super) async fn pass(&self) -> Vec<ScheduleTick> {
-        let state = self.server.state();
+        Self::pass_on(&self.server).await
+    }
+
+    /// As [`Self::pass`], on `server`, which may be another replica.
+    ///
+    /// # Panics
+    /// Panics when the pass fails.
+    async fn pass_on(server: &WyrdTestServer) -> Vec<ScheduleTick> {
+        let state = server.state();
         VerificationScheduler::new(
             state.postgres.wyrd().clone(),
-            self.server.operator_pool(),
+            server.operator_pool(),
             VerifierExecutionQueue::default(),
             BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
             DriftEngine::new(state.verification_state().clone(), Duration::from_secs(30)),
@@ -354,6 +399,194 @@ async fn a_scheduled_window_is_consumed_once_with_its_pinned_population() {
     };
     assert_eq!(won.verdict, VerificationVerdict::Passed);
     site.server.shutdown().await.expect("the server stops");
+}
+
+/// The execution one scheduler pass prepared, from its `ticks`.
+///
+/// # Panics
+/// Panics when the pass prepared anything but one.
+fn prepared(ticks: &[ScheduleTick]) -> ExecutionId {
+    let [
+        ScheduleTick {
+            outcome: ScheduleOutcome::Enqueued(execution),
+            ..
+        },
+    ] = ticks
+    else {
+        panic!("the schedule calls for one execution: {ticks:?}");
+    };
+    *execution
+}
+
+/// The one occurrence `replica` replayed without a live job: its candidate
+/// and the published original it found.
+///
+/// # Panics
+/// Panics when it does not replay one within [`WAIT`].
+async fn replayed(replica: &WyrdTestServer) -> (ExecutionId, Option<ExecutionId>) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let submissions = replica.state().verification.submissions();
+        let replayed = submissions.sink().replayed_occurrences();
+        if let [one] = replayed[..] {
+            return one;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "one occurrence is replayed: {replayed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Two replicas prepare the same due window under different identities, and
+/// neither queues anything before Scribe holds its input. One commit queues
+/// one job over the exact population and moves the schedule once, but its
+/// reply is lost. By the time it is retried the schedule has admitted a later
+/// window and the first job has ended and been removed. While what was
+/// published is delayed, the retry learns nothing and changes nothing; once
+/// it is readable, the other replica's candidate recovers the first
+/// execution's identity and still changes nothing. Each replay costs one
+/// queue read and one Bifrost read, which fifty occurrences share.
+///
+/// # Panics
+/// Panics when a window is admitted twice, a replay queues work, moves the
+/// schedule or replaces the later execution, or a wrong identity is found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution() {
+    let capture = StatementCapture::installed(&["verification.schedule.prior"]);
+    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
+    let site = Box::pin(Site::start_from(builder, agent_turn)).await;
+    let tenant = site.server.data_tenant_id();
+    for (namespace, table) in [("drift", "observations"), ("verification", "executions")] {
+        site.server
+            .ensure_builtin_table_for_test(tenant, namespace, table)
+            .await
+            .expect("the table exists");
+    }
+    let seed = site.server.verification_fixture().await.expect("a fixture");
+    let verifier = seed
+        .custom_drift_verifier("replayed-score", "score", 1.0, 0.5)
+        .await
+        .expect("the Verifier registers");
+    let scheduled = site
+        .schedule("replayed-subject", &verifier, Vec::new())
+        .await;
+    let binding = scheduled.binding;
+    scheduled.observe(&site, "in-time", 1.0).await;
+    let due = site.cursor(binding).await;
+
+    let mut replicas = Vec::new();
+    for _ in 0..2 {
+        let replica = site.server.start_replica(WyrdTestServer::builder()).await;
+        let replica = replica.expect("a replica starts");
+        let unacknowledged = replica
+            .stall_bifrost_writes_into(HISTORY)
+            .expect("the replica has a Scribe");
+        let candidate = prepared(&Site::pass_on(&replica).await);
+        unacknowledged.wait_entered().await;
+        replicas.push((replica, unacknowledged, candidate));
+    }
+    let (late, late_ack, late_candidate) = replicas.pop().expect("two replicas");
+    let (first, first_ack, execution) = replicas.pop().expect("two replicas");
+    assert_ne!(execution, late_candidate);
+    assert_eq!(
+        site.holds(binding).await,
+        (vec![], due, None),
+        "nothing is queued before its input is acknowledged"
+    );
+
+    let submissions = first.state().verification.submissions();
+    let committed = submissions.sink().hold_next_answers();
+    submissions.sink().lose_next_candidate_reply();
+    first_ack.release();
+    committed.arrived().await;
+    let row = site.row(execution).await;
+    assert_eq!((row.status.as_str(), row.accepted_revision), ("pending", 0));
+    let (queued, next, last) = site.holds(binding).await;
+    assert_eq!((queued, last), (vec![execution], Some(execution)));
+    assert!(next > due, "the schedule moved on");
+    let flushed = first.state().flush_scribe_for_test().await;
+    flushed.expect("the acknowledged input publishes");
+    let input = site.folded(execution, row.selected()).await.admission;
+    let Some(Source::Schedule(selected)) = input.source else {
+        panic!("a scheduled execution pins its window: {input:?}");
+    };
+    assert_eq!(selected.record_ids, ["in-time"]);
+    assert_eq!(Some(selected.window.end), due);
+
+    let unpublished = PublicationFault::default();
+    unpublished.withhold_after(EXECUTIONS, 0);
+    let worker = site.worker_through(unpublished.clone(), Harness::limits());
+    site.until(execution, |row| row.status == "completed").await;
+    site.cleared(execution).await;
+    // The worker schedules too, so it ends before the later window is due.
+    worker.stop().await;
+    site.bring_due(binding).await;
+    let later = prepared(&site.pass().await);
+    site.until(later, |_| true).await;
+    let removed = sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
+        .bind(execution.as_uuid())
+        .execute(&site.pool)
+        .await
+        .expect("the first job is removed");
+    assert_eq!(removed.rows_affected(), 1);
+    let held = site.holds(binding).await;
+    assert_eq!((&held.0, held.2), (&vec![later], Some(later)));
+    assert_eq!(capture.take_submissions(), 0, "admission needs no Bifrost");
+    assert_eq!(capture.take(), [], "admission replays nothing");
+
+    committed.release();
+    assert_eq!(
+        replayed(&first).await,
+        (execution, None),
+        "a delayed proof leaves the occurrence unresolved"
+    );
+    let cost = || {
+        let queue = capture.take_touching(&["verification_queue"]).len();
+        (queue, capture.take_submissions())
+    };
+    assert_eq!(cost(), (1, 1));
+    assert_eq!(site.holds(binding).await, held);
+
+    assert!(site.restore(&unpublished, 0).await > 0);
+    site.server.flush_bifrost().await.expect("it publishes");
+    late_ack.release();
+    assert_eq!(
+        replayed(&late).await,
+        (late_candidate, Some(execution)),
+        "the published occurrence names its first execution"
+    );
+    assert_eq!(cost(), (1, 1));
+    assert_eq!(site.holds(binding).await, held);
+
+    // Fifty occurrences cost what one does: 49 windows nothing was published
+    // for, then the one that was.
+    let mut asked: Vec<_> = (1..50)
+        .map(|day| {
+            let mut absent = selected.window;
+            absent.end += chrono::Duration::days(day);
+            (binding, absent)
+        })
+        .collect();
+    asked.push((binding, selected.window));
+    let submissions = late.state().verification.submissions();
+    let mut conn = site.server.tenant_conn_for(tenant).await.expect("a tenant");
+    let system = system_principal_id(&mut conn).await;
+    let system = PrincipalId::new(system.expect("SYSTEM reads").expect("SYSTEM exists"));
+    drop(conn);
+    for (asked, position) in [(&asked[49..], 0), (&asked[..], 49)] {
+        let named = submissions
+            .sink()
+            .published_occurrences(tenant, system, asked)
+            .await
+            .expect("the published occurrences read");
+        assert_eq!(named, BTreeMap::from([(position, execution)]));
+        assert_eq!(capture.take_submissions(), 1);
+    }
+    for server in [first, late, site.server] {
+        server.shutdown().await.expect("the server stops");
+    }
 }
 
 /// A schedule whose Verifier could never record its run is skipped and moves

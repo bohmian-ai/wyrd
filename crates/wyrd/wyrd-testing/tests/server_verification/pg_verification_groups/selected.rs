@@ -431,22 +431,28 @@ impl Selecting {
         self.consume(group).await
     }
 
-    /// Hand the due `group` off and return the new execution.
+    /// Hand the due `group` off and return the new execution, which a running
+    /// worker's own scheduler may have created first.
     ///
     /// # Panics
     /// As [`Self::hand_off`].
     async fn consume(&self, group: &str) -> ExecutionId {
         let handed = self.pass().await;
-        let [GroupHandoff::Enqueued(execution)] = handed[..] else {
-            panic!("no new execution: {handed:?}");
-        };
         // An acknowledged input is offered for admission just after it leaves
         // the outbox, so a settled outbox does not mean it was admitted.
         until("the group is never consumed", async || {
             self.generation(group).await.is_none()
         })
         .await;
-        execution
+        match handed[..] {
+            [GroupHandoff::Enqueued(execution)] => execution,
+            [] => {
+                let grouped = self.grouped(group).await;
+                let newest = grouped.last().expect("the worker created one");
+                ExecutionId::new(newest.execution_id).expect("a stored execution ID")
+            }
+            _ => panic!("no new execution: {handed:?}"),
+        }
     }
 
     /// The generation of `group`'s pending row, if it is pending.

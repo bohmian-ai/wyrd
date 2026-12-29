@@ -1,11 +1,8 @@
 //! Fenced completion and the dispatches it creates, on the installed schema
 //! and on the prospective retirement schema.
 
-use sqlx::types::Json;
-use tracing::Instrument as _;
-use wyrd_dev_fixtures::statements::StatementCapture;
-
 use super::*;
+use sqlx::types::Json;
 
 /// A failed binding execution creates one pending dispatch per distinct frozen
 /// reaction, exactly once across settlement retries; passed binding executions and

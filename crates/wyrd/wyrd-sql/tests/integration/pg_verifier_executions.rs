@@ -11,8 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::{Value, json};
+use tracing::Instrument as _;
 use uuid::Uuid;
 use wyrd_dev_fixtures::pg::PgFixture;
+use wyrd_dev_fixtures::statements::StatementCapture;
 use wyrd_runtime::principal::{Principal, PrincipalId, PrincipalKind, PrincipalRef};
 use wyrd_runtime::{AcceptedAuthority, DelegationStep, PermissionSet};
 use wyrd_spec::DataTenantId;
@@ -57,6 +59,7 @@ use wyrd_sql::queries::verifier_executions::{
 };
 use wyrd_sql::row_types::cards::CardStatus;
 
+mod admission;
 mod completion;
 
 /// Counts every test completion freezes, matching a one-of-three drift report.
@@ -455,7 +458,8 @@ async fn background(conn: &mut TenantConn<'_>, owner: PrincipalId) -> ExecutionA
 /// Enqueue the next scheduled occurrence of `binding` and return its execution.
 ///
 /// The n-th execution of a binding analyzes the n-th consecutive day starting
-/// at [`window`], so repeated calls create distinct occurrences.
+/// at [`window`], so repeated calls create distinct occurrences. The
+/// binding's own cursor is left as it was.
 ///
 /// # Panics
 /// Panics when the enqueue fails or does not create a new execution.
@@ -476,7 +480,11 @@ async fn scheduled(
         end: window().end + offset,
     };
     let authority = background(conn, PrincipalId::new(Uuid::now_v7())).await;
-    match enqueue_scheduled(queue, conn, binding, occurrence, &authority).await {
+    let armed = cursor(conn, binding).await;
+    set_cursor(conn, binding, Some(occurrence.end)).await;
+    let outcome = enqueue_scheduled(queue, conn, binding, occurrence, &authority).await;
+    set_cursor(conn, binding, armed).await;
+    match outcome {
         EnqueueOutcome::Enqueued(execution_id) => execution_id,
         other => panic!("expected a new execution, got {other:?}"),
     }
@@ -507,13 +515,8 @@ async fn schedule_next_due(
         DueSettlement::Settled(tick) => return Some(tick),
         DueSettlement::Candidate(admission) => admission,
     };
-    admission.input = Some(acknowledged());
-    match queue
-        .accept_scheduled(conn, &admission)
-        .await
-        .expect("occurrence admits")
-        .outcome
-    {
+    admission.job.input = Some(acknowledged());
+    match admit(queue, conn, &admission).await {
         EnqueueOutcome::Enqueued(id) => Some(admission.tick(ScheduleOutcome::Enqueued(id))),
         other => panic!("expected a new execution, got {other:?}"),
     }
@@ -569,8 +572,24 @@ fn handoff(executions: &[ExecutionId]) -> Vec<(ExecutionId, AcknowledgedInput)> 
     executions.iter().map(|id| (*id, acknowledged())).collect()
 }
 
-/// Prepare one occurrence of `binding` and admit it with an acknowledged
-/// input, moving no cursor.
+/// Admit one scheduled candidate as its own batch.
+///
+/// # Panics
+/// Panics when a statement fails or more than one outcome answers.
+pub(super) async fn admit(
+    queue: &VerifierExecutionQueue,
+    conn: &mut TenantConn<'_>,
+    admission: &ScheduledAdmission,
+) -> EnqueueOutcome {
+    let admitted = queue.accept_scheduled(conn, &[admission]).await;
+    let [outcome] = admitted.expect("admission answers").outcome[..] else {
+        panic!("one candidate has one outcome");
+    };
+    outcome
+}
+
+/// Prepare the occurrence of `binding` due when `window` ends and admit it
+/// with an acknowledged input, moving the cursor a day on.
 ///
 /// # Panics
 /// Panics when a statement fails.
@@ -581,22 +600,32 @@ async fn enqueue_scheduled(
     window: DriftWindow,
     authority: &ExecutionAuthority,
 ) -> EnqueueOutcome {
+    let next = window.end + Duration::days(1);
     match queue
-        .prepare_scheduled(conn, binding, window, authority, None)
+        .prepare_scheduled(conn, binding, window, authority, window.end, next)
         .await
         .expect("occurrence prepares")
     {
-        Prepared::Candidate(mut admission) => {
-            admission.input = Some(acknowledged());
-            queue
-                .accept_scheduled(conn, &admission)
-                .await
-                .expect("occurrence admits")
-                .outcome
+        Ok(mut admission) => {
+            admission.job.input = Some(acknowledged());
+            admit(queue, conn, &admission).await
         }
-        Prepared::Existing(existing) => EnqueueOutcome::AlreadyEnqueued(existing),
-        Prepared::Refused(refusal) => EnqueueOutcome::Refused(refusal),
+        Err(refusal) => EnqueueOutcome::Refused(refusal),
     }
+}
+
+/// The execution `binding`'s status says it admitted last.
+///
+/// # Panics
+/// Panics when the binding cannot be read.
+pub(super) async fn latest(
+    queue: &VerifierExecutionQueue,
+    conn: &mut TenantConn<'_>,
+    binding: BindingId,
+) -> Option<ExecutionId> {
+    let status = queue.binding_status(conn, binding).await;
+    let status = status.expect("status reads").expect("the binding exists");
+    status.status.last_execution_id
 }
 
 /// Accept one submission as its own batch and return the writer's decision.
@@ -1369,17 +1398,17 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
 
     assert_eq!(revoke(&queue, &mut conn, principal).await, []);
     let scheduled = queue
-        .accept_scheduled(&mut conn, &occurrence)
+        .accept_scheduled(&mut conn, &[&occurrence])
         .await
         .expect("occurrence admits");
     assert_eq!(
         scheduled.outcome,
-        EnqueueOutcome::Enqueued(occurrence.execution_id)
+        [EnqueueOutcome::Enqueued(occurrence.job.execution_id)]
     );
     assert_eq!(
         scheduled.cancelled,
         [CancelledExecution {
-            execution_id: occurrence.execution_id,
+            execution_id: occurrence.job.execution_id,
             verifier_card_uid: verifier,
             card_uid: owner,
             attribution: authority.attribution(),
@@ -1403,7 +1432,7 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
             .collect::<Vec<_>>(),
         [(group.execution_id, authority.attribution())]
     );
-    assert_revoked(&queue, &mut conn, occurrence.execution_id).await;
+    assert_revoked(&queue, &mut conn, occurrence.job.execution_id).await;
     assert_revoked(&queue, &mut conn, group.execution_id).await;
 }
 
@@ -1455,14 +1484,14 @@ async fn await_blocked_backends(conn: &mut TenantConn<'_>, count: i64) {
 /// next future boundary, a restarted scheduler on fresh handles finds nothing
 /// due, and re-enqueueing the same occurrence returns the existing execution. The
 /// cursor sits one claim delay behind the database clock, and the claimed
-/// window still ends at the cursor.
+/// window still ends at the cursor. Another due binding is decided by the
+/// second scheduler meanwhile: each has one execution, which it names, and its
+/// own cursor.
 ///
 /// # Panics
 /// Panics when an occurrence produces zero or two executions, the window or cursor
 /// is wrong, or a restarted scheduler executes the occurrence again.
-#[tokio::test]
-async fn concurrent_schedulers_create_one_run_per_occurrence() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+async fn schedulers_create_one_run_per_occurrence(fixture: PgFixture) {
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut setup = fixture
@@ -1481,8 +1510,15 @@ async fn concurrent_schedulers_create_one_run_per_occurrence() {
         .expect("owner activates");
     assert_next_daily_boundary(cursor(&mut setup, binding).await, armed_after);
     let now = database_now(&mut setup).await;
-    let due = now - SCHEDULE_CLAIM_DELAY;
+    let due = now - SCHEDULE_CLAIM_DELAY - Duration::minutes(1);
     set_cursor(&mut setup, binding, Some(due)).await;
+    let (peer, peer_principal) = declare_service(&mut setup, &actor, "peer").await;
+    let independent = bind(&mut setup, &peer, &verifier, Vec::new()).await;
+    record_machine_authentication(&mut setup, peer_principal, &peer)
+        .await
+        .expect("the other owner activates");
+    let peer_due = due + Duration::minutes(1);
+    set_cursor(&mut setup, independent, Some(peer_due)).await;
     setup.commit().await.expect("setup commits");
 
     let mut first = fixture.tenant_conn().await.expect("first scheduler opens");
@@ -1490,9 +1526,17 @@ async fn concurrent_schedulers_create_one_run_per_occurrence() {
     let tick = schedule_next_due(&queue, &mut first)
         .await
         .expect("the binding is due");
+    let other = schedule_next_due(&queue, &mut second)
+        .await
+        .expect("the other binding is due");
+    assert_eq!(
+        (other.binding_id, other.due_at),
+        (independent, peer_due),
+        "a locked due binding is skipped and another is not held up by it"
+    );
     assert!(
         schedule_next_due(&queue, &mut second).await.is_none(),
-        "a locked due binding is skipped"
+        "nothing else is due"
     );
     assert_eq!(tick.binding_id, binding);
     assert_eq!(tick.due_at, due);
@@ -1505,7 +1549,7 @@ async fn concurrent_schedulers_create_one_run_per_occurrence() {
         schedule_next_due(&queue, &mut second).await.is_none(),
         "the committed cursor is no longer due"
     );
-    drop(second);
+    second.commit().await.expect("second scheduler commits");
 
     let (restarted, _) = fixture
         .fresh_runtime_handles()
@@ -1544,7 +1588,42 @@ async fn concurrent_schedulers_create_one_run_per_occurrence() {
         enqueue_scheduled(&queue, &mut conn, binding, occurrence, &replay).await,
         EnqueueOutcome::AlreadyEnqueued(execution)
     );
-    assert_eq!(execution_count(&mut conn).await, 1);
+    let ScheduleOutcome::Enqueued(peer_execution) = other.outcome else {
+        panic!("expected a scheduled execution, got {:?}", other.outcome);
+    };
+    assert_ne!(execution, peer_execution);
+    assert_eq!(execution_count(&mut conn).await, 2);
+    for (binding, execution, due) in [
+        (binding, execution, due),
+        (independent, peer_execution, peer_due),
+    ] {
+        assert_eq!(latest(&queue, &mut conn, binding).await, Some(execution));
+        assert_next_daily_boundary(cursor(&mut conn, binding).await, due);
+    }
+}
+
+/// [`schedulers_create_one_run_per_occurrence`] on the installed schema.
+///
+/// # Panics
+/// As [`schedulers_create_one_run_per_occurrence`].
+#[tokio::test]
+async fn concurrent_schedulers_create_one_run_per_occurrence() {
+    schedulers_create_one_run_per_occurrence(PgFixture::start().await.expect("fixture starts"))
+        .await;
+}
+
+/// [`schedulers_create_one_run_per_occurrence`] on the retirement schema.
+///
+/// # Panics
+/// As [`schedulers_create_one_run_per_occurrence`].
+#[tokio::test]
+async fn concurrent_schedulers_create_one_run_per_occurrence_after_retirement() {
+    schedulers_create_one_run_per_occurrence(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts"),
+    )
+    .await;
 }
 
 /// Inactive owners, unready PSI Verifiers, and missed occurrences create no
@@ -3031,7 +3110,7 @@ pub(super) async fn scheduled_candidate(
         .expect("due binding settles")
     {
         DueSettlement::Candidate(mut admission) => {
-            admission.input = Some(acknowledged());
+            admission.job.input = Some(acknowledged());
             *admission
         }
         DueSettlement::Settled(tick) => panic!("expected a candidate, got {tick:?}"),
@@ -3098,255 +3177,6 @@ async fn group_end(
         group_id: GroupId::new("order-1").expect("valid group id"),
     };
     (bindings[0], activity)
-}
-
-/// Acknowledged admission moves source state only in its own transaction and
-/// only from the state its candidate was prepared from. Preparing writes
-/// nothing, so the same occurrence yields two candidates; a rolled-back
-/// admission leaves the occurrence due; two concurrent admissions accept one
-/// execution and advance the cursor once; a replay after the cursor was edited
-/// answers the accepted execution and leaves the edit. A group candidate
-/// consumes its pending row only while that row holds the candidate's
-/// generation, so newer activity on the row, or a row consumed and recreated
-/// since, stays pending; same-content candidates accept one execution.
-///
-/// # Panics
-/// Panics when preparation writes, a rollback or replay moves source state,
-/// contenders accept twice, or a stale generation consumes a pending row.
-#[tokio::test]
-async fn acknowledged_admission_preserves_scheduling_state() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
-    let actor = actor(fixture.data_tenant_id());
-    let queue = VerifierExecutionQueue::default();
-    let mut setup = fixture
-        .tenant_conn()
-        .await
-        .expect("tenant connection opens");
-    provision_system_principal(&mut setup, Attribution::unresolved())
-        .await
-        .expect("the tenant SYSTEM principal provisions");
-    let (owner, principal) = declare_service(&mut setup, &actor, "svc").await;
-    let verifier = register_verifier(&mut setup, &actor, "drift", custom_drift()).await;
-    let binding = bind(&mut setup, &owner, &verifier, Vec::new()).await;
-    record_machine_authentication(&mut setup, principal, &owner)
-        .await
-        .expect("owner activates");
-    let due = database_now(&mut setup).await - SCHEDULE_CLAIM_DELAY;
-    set_cursor(&mut setup, binding, Some(due)).await;
-    setup.commit().await.expect("setup commits");
-
-    let mut conn = fixture.tenant_conn().await.expect("scheduler opens");
-    let first = scheduled_candidate(&queue, &mut conn, principal).await;
-    conn.rollback().await.expect("scheduler rolls back");
-    let mut conn = fixture.tenant_conn().await.expect("scheduler opens");
-    let second = scheduled_candidate(&queue, &mut conn, principal).await;
-    conn.rollback().await.expect("scheduler rolls back");
-    assert_ne!(first.execution_id, second.execution_id);
-    assert_eq!(first.window, second.window, "both prepare one occurrence");
-    let next = first
-        .tick(ScheduleOutcome::Enqueued(first.execution_id))
-        .next_run_at;
-
-    let mut conn = fixture.tenant_conn().await.expect("writer opens");
-    assert_eq!(
-        queue
-            .accept_scheduled(&mut conn, &first)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(first.execution_id)
-    );
-    conn.rollback().await.expect("writer rolls back");
-    let mut conn = fixture.tenant_conn().await.expect("reader opens");
-    assert_eq!(
-        execution_count(&mut conn).await,
-        0,
-        "rollback admits nothing"
-    );
-    assert_eq!(
-        cursor(&mut conn, binding).await,
-        Some(due),
-        "the cursor stays due"
-    );
-    drop(conn);
-
-    let mut earlier = fixture.tenant_conn().await.expect("earlier writer opens");
-    let mut later = fixture.tenant_conn().await.expect("later writer opens");
-    let mut probe = fixture.tenant_conn().await.expect("probe opens");
-    assert_eq!(
-        queue
-            .accept_scheduled(&mut earlier, &first)
-            .await
-            .expect("earlier admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(first.execution_id)
-    );
-    let later_accept = async {
-        let outcome = queue
-            .accept_scheduled(&mut later, &second)
-            .await
-            .expect("later admission answers")
-            .outcome;
-        later.commit().await.expect("later commits");
-        outcome
-    };
-    tokio::pin!(later_accept);
-    let raced = tokio::select! {
-        outcome = &mut later_accept => Some(outcome),
-        () = await_blocked_backend(&mut probe) => None,
-    };
-    assert_eq!(raced, None, "the later contender waits for the earlier one");
-    earlier.commit().await.expect("earlier commits");
-    assert_eq!(
-        later_accept.await,
-        EnqueueOutcome::AlreadyEnqueued(first.execution_id),
-        "the later contender answers the accepted execution"
-    );
-    drop(probe);
-    let mut conn = fixture.tenant_conn().await.expect("reader opens");
-    assert_eq!(execution_count(&mut conn).await, 1);
-    assert_eq!(
-        cursor(&mut conn, binding).await,
-        next,
-        "the cursor moved once"
-    );
-
-    let edited = database_now(&mut conn).await + Duration::hours(1);
-    set_cursor(&mut conn, binding, Some(edited)).await;
-    assert_eq!(
-        queue
-            .accept_scheduled(&mut conn, &second)
-            .await
-            .expect("replay answers")
-            .outcome,
-        EnqueueOutcome::AlreadyEnqueued(first.execution_id)
-    );
-    assert_eq!(
-        cursor(&mut conn, binding).await,
-        Some(edited),
-        "a replay leaves an edited cursor"
-    );
-    conn.commit().await.expect("replay commits");
-
-    let mut conn = fixture.tenant_conn().await.expect("groups open");
-    let (group_binding, activity) = group_end(&mut conn, &actor, &owner).await;
-    let authority = background(&mut conn, principal).await;
-    conn.commit().await.expect("group setup commits");
-    let activity = [activity];
-    let record = async |conn: &mut TenantConn<'_>| {
-        queue
-            .record_group_activity(conn, &activity)
-            .await
-            .expect("activity records");
-    };
-    let claim = async |conn: &mut TenantConn<'_>| {
-        sqlx::query(
-            "UPDATE wyrd.verification_group_pending
-                SET due_at = statement_timestamp() - INTERVAL '1 second'
-              WHERE binding_id = $1",
-        )
-        .bind(group_binding.as_uuid())
-        .execute(&mut **conn.transaction())
-        .await
-        .expect("row expires");
-        queue
-            .claim_due_group(conn, &[])
-            .await
-            .expect("claim")
-            .expect("an expired group is due")
-    };
-    let prepare = async |conn: &mut TenantConn<'_>, snapshot: &PinnedGroup, generation| match queue
-        .prepare_group(conn, group_binding, snapshot, &authority, Some(generation))
-        .await
-        .expect("group prepares")
-    {
-        Prepared::Candidate(mut admission) => {
-            admission.input = Some(acknowledged());
-            admission
-        }
-        other => panic!("expected a group candidate, got {other:?}"),
-    };
-    let snapshot = |n: usize| {
-        let executions: Vec<_> = (0..n).map(|_| (ExecutionId::new_v7(), None)).collect();
-        pinned(group_binding, "order-1", &executions)
-    };
-
-    let mut conn = fixture.tenant_conn().await.expect("poller opens");
-    record(&mut conn).await;
-    let due = claim(&mut conn).await;
-    let updated = prepare(&mut conn, &snapshot(1), due.generation).await;
-    conn.commit().await.expect("poller commits");
-    let mut conn = fixture.tenant_conn().await.expect("writer opens");
-    queue
-        .accept_grouped(&mut conn, &updated)
-        .await
-        .expect("admission answers");
-    conn.rollback().await.expect("writer rolls back");
-    let mut conn = fixture.tenant_conn().await.expect("writer opens");
-    assert_eq!(pending_groups(&mut conn, group_binding).await, 1);
-    record(&mut conn).await;
-    assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &updated)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(updated.execution_id)
-    );
-    assert_eq!(
-        pending_groups(&mut conn, group_binding).await,
-        1,
-        "newer activity on the row stays pending"
-    );
-
-    let due = claim(&mut conn).await;
-    let recreated = prepare(&mut conn, &snapshot(2), due.generation).await;
-    queue
-        .consume_group(&mut conn, &due)
-        .await
-        .expect("row consumed");
-    record(&mut conn).await;
-    assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &recreated)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(recreated.execution_id)
-    );
-    assert_eq!(
-        pending_groups(&mut conn, group_binding).await,
-        1,
-        "a recreated row stays pending"
-    );
-
-    let due = claim(&mut conn).await;
-    let current = snapshot(3);
-    let winner = prepare(&mut conn, &current, due.generation).await;
-    let loser = prepare(&mut conn, &current, due.generation).await;
-    assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &winner)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(winner.execution_id)
-    );
-    assert_eq!(
-        pending_groups(&mut conn, group_binding).await,
-        0,
-        "the current generation is consumed"
-    );
-    assert_eq!(
-        queue
-            .accept_grouped(&mut conn, &loser)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::AlreadyEnqueued(winner.execution_id),
-        "same content accepts once"
-    );
-    conn.commit().await.expect("groups commit");
 }
 
 /// Admission is confined to the candidate's own tenant and identity. Another
@@ -3453,11 +3283,7 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
         .await
         .expect("tenant B opens");
     assert_eq!(
-        queue
-            .accept_scheduled(&mut foreign, &scheduled)
-            .await
-            .expect("admission answers")
-            .outcome,
+        admit(&queue, &mut foreign, &scheduled).await,
         EnqueueOutcome::Refused(EnqueueRefusal::BindingNotFound)
     );
     assert_eq!(
@@ -3484,12 +3310,8 @@ async fn queued_admission_preserves_tenant_and_input_identity() {
         "another tenant consumes no pending group"
     );
     assert_eq!(
-        queue
-            .accept_scheduled(&mut conn, &scheduled)
-            .await
-            .expect("admission answers")
-            .outcome,
-        EnqueueOutcome::Enqueued(scheduled.execution_id)
+        admit(&queue, &mut conn, &scheduled).await,
+        EnqueueOutcome::Enqueued(scheduled.job.execution_id)
     );
     assert_eq!(
         queue

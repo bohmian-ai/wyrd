@@ -166,8 +166,8 @@ pub fn shell_owners(
         u64::MAX,
     );
     let verification = Arc::new(Verification::new(
-        postgres.wyrd().clone(),
-        Arc::clone(bifrost.scribe_outbox()),
+        Arc::clone(&postgres),
+        &bifrost,
         resources.workloads().clone(),
         None,
         wyrd_server_verification::RuntimeLimits::default().execution_timeout,

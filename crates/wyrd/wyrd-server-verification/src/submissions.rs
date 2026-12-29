@@ -19,7 +19,10 @@
 //! with their frozen identities through
 //! [`VerifierExecutionQueue::accept_scheduled`] and
 //! [`VerifierExecutionQueue::accept_grouped`], which move the expected
-//! cursor or consume the selected pending activity in the same transaction;
+//! cursor or consume the selected pending activity in the same transaction.
+//! A scheduled occurrence that was already decided and whose execution has
+//! left the queue is looked up in what was published, after the commit and in
+//! one read, and is never admitted again;
 //! pull-request executions, reserved before their inputs were staged, are
 //! made due with their acknowledged input selected through
 //! [`VerifierExecutionQueue::activate_pull_requests`].
@@ -34,7 +37,7 @@
 //! acknowledgement follows recoverable admission; a submission lost before
 //! it commits drops its reply unanswered.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -48,18 +51,28 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_verify::{ClaimSettlement, Settled, VerificationQueue};
 use wyrd_runtime::outbox::{Outbox, OutboxLimits, OutboxSink, Reservation};
+use wyrd_server_bifrost::Bifrost;
+use wyrd_server_foundation::postgres::ServerPostgres;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
-use wyrd_sql::queries::verifier_executions::{
-    Admission, Completion, EnqueueOutcome, SubmissionOutcome, VerifierExecutionQueue,
+#[cfg(any(test, feature = "test-support"))]
+use wyrd_spec::{
+    auth::PrincipalId,
+    ids::{BindingId, ExecutionId},
+    verification::DriftWindow,
 };
-use wyrd_sql::{SqlError, WyrdPostgres};
+use wyrd_sql::SqlError;
+use wyrd_sql::queries::verifier_executions::{
+    Admission, Completion, EnqueueOutcome, ScheduledAdmission, SubmissionOutcome,
+    VerifierExecutionQueue,
+};
 
 use super::cache::{Db, VerifierCardCache};
 use super::control::service::staging_full;
 #[cfg(any(test, feature = "test-support"))]
 use super::fault::Hold;
 use super::group_commit::CommitError;
+use super::prior::PriorOccurrences;
 use super::runner::{HostedLease, LateRelease, VerifierRunner};
 use super::scheduler::InFlight;
 
@@ -229,8 +242,10 @@ impl AdmissionReply {
 /// Queue destination of the outbox: one tenant's submissions, one
 /// transaction.
 pub struct SubmissionSink {
-    /// Wyrd Postgres owner each tenant write opens its transaction through.
-    postgres: WyrdPostgres,
+    /// Postgres owner each tenant write opens its transaction through.
+    postgres: Arc<ServerPostgres>,
+    /// What was published of occurrences whose execution left the queue.
+    prior: PriorOccurrences,
     /// The durable execution queue the submissions are accepted into.
     queue: VerifierExecutionQueue,
     /// The process's verification target resolution, shared with direct
@@ -245,18 +260,24 @@ pub struct SubmissionSink {
     /// Test-only loss of the reply of the next committed candidate batch.
     #[cfg(any(test, feature = "test-support"))]
     lose_reply: AtomicBool,
+    /// Test-only record of each replayed occurrence without a live execution:
+    /// the candidate and the published original it was resolved to.
+    #[cfg(any(test, feature = "test-support"))]
+    replayed: Mutex<Vec<(ExecutionId, Option<ExecutionId>)>>,
 }
 
 impl SubmissionSink {
-    /// Start the process submission outbox over `postgres`.
+    /// Start the process submission outbox over `postgres`, reading what was
+    /// published from `bifrost`.
     ///
     /// # Panics
     /// Panics when called outside a Tokio runtime, because the writer task is
     /// spawned immediately.
     #[must_use]
-    pub fn outbox(postgres: WyrdPostgres) -> Arc<SubmissionOutbox> {
+    pub fn outbox(postgres: Arc<ServerPostgres>, bifrost: Arc<Bifrost>) -> Arc<SubmissionOutbox> {
         Outbox::new(
             Self {
+                prior: PriorOccurrences::new(Arc::clone(&postgres), bifrost),
                 postgres,
                 queue: VerifierExecutionQueue::default(),
                 verifier_cards: Arc::default(),
@@ -265,6 +286,8 @@ impl SubmissionSink {
                 answers: Mutex::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 lose_reply: AtomicBool::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                replayed: Mutex::default(),
             },
             SUBMISSION_WRITER_CONNECTIONS,
             OutboxLimits {
@@ -301,6 +324,83 @@ impl SubmissionSink {
     #[must_use]
     pub fn loses_candidate_reply(&self) -> bool {
         self.lose_reply.load(Ordering::SeqCst)
+    }
+
+    /// Every replayed occurrence without a live execution so far, in order:
+    /// the candidate, and the published original it was resolved to, if any.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn replayed_occurrences(&self) -> Vec<(ExecutionId, Option<ExecutionId>)> {
+        self.replayed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The published execution of each of `occurrences`, a binding and its
+    /// exact window, by position, read as `tenant`'s SYSTEM principal
+    /// `system` exactly as a replayed batch reads them.
+    ///
+    /// # Errors
+    /// Returns why the read failed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn published_occurrences(
+        &self,
+        tenant: DataTenantId,
+        system: PrincipalId,
+        occurrences: &[(BindingId, DriftWindow)],
+    ) -> Result<BTreeMap<usize, ExecutionId>, String> {
+        self.prior.published(tenant, system, occurrences).await
+    }
+
+    /// Name the original execution of each of `replayed`, occurrences of
+    /// `tenant` decided earlier whose execution is no longer queued, from
+    /// what was published.
+    ///
+    /// Reads once for all of them and changes nothing. One that nothing
+    /// published names, because it lags, failed to read, or disagrees, stays
+    /// unresolved: absence never proves the occurrence was not admitted.
+    async fn resolve_replayed(&self, tenant: DataTenantId, replayed: &[&ScheduledAdmission]) {
+        let Some(first) = replayed.first() else {
+            return;
+        };
+        let system = first.job.authority().attribution().act_principal_id;
+        let occurrences: Vec<_> = replayed
+            .iter()
+            .map(|admission| (admission.binding_id, admission.window))
+            .collect();
+        let originals = self
+            .prior
+            .published(tenant, system, &occurrences)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%tenant, %error, "published schedule occurrences could not be read");
+                BTreeMap::new()
+            });
+        for (position, admission) in replayed.iter().enumerate() {
+            let (candidate, original) = (admission.job.execution_id, originals.get(&position));
+            #[cfg(any(test, feature = "test-support"))]
+            self.replayed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((candidate, original.copied()));
+            if let Some(original) = original {
+                tracing::info!(
+                    %tenant,
+                    binding_id = %admission.binding_id,
+                    execution_id = %candidate,
+                    %original,
+                    "scheduled occurrence was already admitted"
+                );
+            } else {
+                tracing::warn!(
+                    %tenant,
+                    binding_id = %admission.binding_id,
+                    execution_id = %candidate,
+                    "scheduled occurrence was already decided and its execution is not visible"
+                );
+            }
+        }
     }
 
     /// Wait at a [`Hold`] armed by [`Self::hold_next_answers`], disarming it.
@@ -380,9 +480,9 @@ impl OutboxSink for SubmissionSink {
     /// it.
     ///
     /// Submissions are accepted after their targets resolve; scheduled and
-    /// group candidates are admitted in binding order, the one lock order
-    /// every writer uses, with their frozen identities, moving the expected
-    /// cursor or consuming the selected pending activity; reserved
+    /// then group candidates are admitted, each in binding order, with their
+    /// frozen identities, moving the expected cursor or consuming the
+    /// selected pending activity; reserved
     /// pull-request executions are activated, and each awaiting delivery is
     /// answered accepted after the commit, a replay included. A refused or
     /// conflicting item is logged; a refused or conflicting submission
@@ -409,7 +509,8 @@ impl OutboxSink for SubmissionSink {
     ) -> Result<(), SqlError> {
         let mut submissions = Vec::new();
         let mut replies = Vec::new();
-        let mut candidates = Vec::new();
+        let mut scheduled = Vec::new();
+        let mut grouped = Vec::new();
         let mut pull_requests = Vec::new();
         let mut pull_request_replies = Vec::new();
         for item in items {
@@ -418,12 +519,8 @@ impl OutboxSink for SubmissionSink {
                     submissions.push(submission.clone());
                     replies.push(item.queued().reply.as_ref());
                 }
-                candidate @ Admission::Scheduled(admission) => {
-                    candidates.push((admission.binding_id, candidate));
-                }
-                candidate @ Admission::Grouped(admission) => {
-                    candidates.push((admission.binding_id, candidate));
-                }
+                Admission::Scheduled(admission) => scheduled.push(admission),
+                Admission::Grouped(admission) => grouped.push(admission),
                 Admission::PullRequest(admission) => {
                     pull_requests
                         .extend(admission.input.map(|input| (admission.execution_id, input)));
@@ -431,8 +528,9 @@ impl OutboxSink for SubmissionSink {
                 }
             }
         }
-        candidates.sort_by_key(|(binding_id, _)| *binding_id);
-        let mut conn = self.postgres.tenant_conn(tenant).await?;
+        scheduled.sort_by_key(|admission| admission.binding_id);
+        grouped.sort_by_key(|admission| admission.binding_id);
+        let mut conn = self.postgres.wyrd().tenant_conn(tenant).await?;
         let mut refusals = HashMap::new();
         for submission in &submissions {
             let request = &submission.request;
@@ -462,18 +560,15 @@ impl OutboxSink for SubmissionSink {
             .await
             .map_err(SqlError::Query)?
             .outcome;
-        let mut admitted = Vec::with_capacity(candidates.len());
-        for (_, candidate) in &candidates {
-            let outcome = match candidate {
-                Admission::Scheduled(admission) => {
-                    self.queue.accept_scheduled(&mut conn, admission).await
-                }
-                Admission::Grouped(admission) => {
-                    self.queue.accept_grouped(&mut conn, admission).await
-                }
-                Admission::Submitted(_) | Admission::PullRequest(_) => continue,
-            };
-            admitted.push(outcome.map_err(SqlError::Query)?.outcome);
+        let mut admitted = self
+            .queue
+            .accept_scheduled(&mut conn, &scheduled)
+            .await
+            .map_err(SqlError::Query)?
+            .outcome;
+        for admission in &grouped {
+            let accepted = self.queue.accept_grouped(&mut conn, admission).await;
+            admitted.push(accepted.map_err(SqlError::Query)?.outcome);
         }
         let activated = self
             .queue
@@ -484,7 +579,7 @@ impl OutboxSink for SubmissionSink {
         #[cfg(any(test, feature = "test-support"))]
         self.wait_answers().await;
         #[cfg(any(test, feature = "test-support"))]
-        if !candidates.is_empty() && self.lose_reply.swap(false, Ordering::SeqCst) {
+        if !admitted.is_empty() && self.lose_reply.swap(false, Ordering::SeqCst) {
             let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
             return Err(SqlError::Query(lost.into()));
         }
@@ -521,16 +616,27 @@ impl OutboxSink for SubmissionSink {
         for reply in pull_request_replies.into_iter().flatten() {
             reply.send(SubmissionOutcome::Accepted);
         }
-        for ((_, candidate), outcome) in candidates.iter().zip(admitted) {
+        let candidates = scheduled
+            .iter()
+            .map(|admission| admission.job.execution_id)
+            .chain(grouped.iter().map(|admission| admission.execution_id));
+        for (execution_id, outcome) in candidates.zip(&admitted) {
             if let EnqueueOutcome::Refused(refusal) = outcome {
                 tracing::info!(
                     %tenant,
-                    execution_id = %candidate.execution_id(),
+                    %execution_id,
                     code = %refusal.error().code,
                     "scheduled or group candidate refused at admission"
                 );
             }
         }
+        let replayed: Vec<_> = scheduled
+            .iter()
+            .zip(&admitted)
+            .filter(|(_, outcome)| matches!(outcome, EnqueueOutcome::Unresolved))
+            .map(|(admission, _)| *admission)
+            .collect();
+        self.resolve_replayed(tenant, &replayed).await;
         Ok(())
     }
 }

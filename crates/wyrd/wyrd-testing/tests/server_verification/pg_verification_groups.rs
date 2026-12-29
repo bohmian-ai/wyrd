@@ -1405,6 +1405,12 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
         "the original generation stays pending"
     );
 
+    // The bindings change while the inputs wait for Scribe: an admission under
+    // way holds its binding, so an edit would wait for it.
+    let unacknowledged = support
+        .server
+        .stall_bifrost_writes_into("bifrost.verification.execution_history")
+        .expect("the server runs Scribe");
     let blocker = block_admission(&assertion).await;
     let ticks = scheduler.pass(&stop).await.expect("the pass runs");
     let [
@@ -1425,7 +1431,6 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
         run != refused_run && grouped != refused_group,
         "re-prepared work has new identities"
     );
-    let writer = blocked_writer(&assertion).await;
     let frozen: Option<String> = sqlx::query_scalar(
         "SELECT trigger_digest FROM wyrd.verification_bindings WHERE binding_id = $1",
     )
@@ -1442,6 +1447,8 @@ async fn failed_handoffs_retry_without_consuming_source_work() {
     .await
     .expect("the live bindings change");
     conn.commit().await.expect("the edit commits");
+    unacknowledged.release();
+    let writer = blocked_writer(&assertion).await;
     let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
         .bind(writer)
         .fetch_one(&assertion)

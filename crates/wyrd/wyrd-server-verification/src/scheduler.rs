@@ -38,8 +38,8 @@
 //! while its staged candidate is outstanding: each claim is held by the
 //! candidate's Scribe write and queued admission and released when the
 //! admission is written or its input record is lost. Another process may
-//! still prepare the same source; the queue's occurrence and snapshot
-//! dedupe and the expected cursor admit at most one run, and the loser's
+//! still prepare the same source; moving the expected cursor, and the queue's
+//! snapshot dedupe, admit at most one run, and the loser's
 //! input record stays an unreferenced row. A crash before admission loses
 //! nothing durable: the source stays due and is prepared again.
 
@@ -241,7 +241,7 @@ impl SelectedHistory {
             tenant,
             &due.card_uid,
             target,
-            (None, admission.owner_card_uid()),
+            (None, admission.job.owner_card_uid()),
             vala_verify_history::Source::Schedule(selector),
             Admission::Scheduled(admission),
             claim,
@@ -637,7 +637,7 @@ impl VerificationScheduler {
                     return Ok(None);
                 };
                 drop(conn);
-                let tick = admission.tick(ScheduleOutcome::Enqueued(admission.execution_id));
+                let tick = admission.tick(ScheduleOutcome::Enqueued(admission.job.execution_id));
                 match self.selector(tenant, &prepared, &admission).await {
                     Ok(selector) => Ok(Some(Step::Candidate(
                         tick,
@@ -757,7 +757,7 @@ impl VerificationScheduler {
         let window = admission.window;
         let record_ids = self
             .drift
-            .select(tenant, admission.authority(), &due.card_uid, &window)
+            .select(tenant, admission.job.authority(), &due.card_uid, &window)
             .await?;
         Ok(ScheduleSelector { window, record_ids })
     }
@@ -1113,7 +1113,6 @@ const fn group_label(handoff: GroupHandoff) -> &'static str {
 const fn tick_label(outcome: ScheduleOutcome) -> &'static str {
     match outcome {
         ScheduleOutcome::Enqueued(_) => "enqueued",
-        ScheduleOutcome::AlreadyEnqueued(_) => "already_enqueued",
         ScheduleOutcome::Skipped(ScheduleSkip::Missed) => "missed",
         ScheduleOutcome::Skipped(ScheduleSkip::Inactive) => "inactive",
         ScheduleOutcome::Skipped(ScheduleSkip::AuthorityUnavailable) => "authority_unavailable",

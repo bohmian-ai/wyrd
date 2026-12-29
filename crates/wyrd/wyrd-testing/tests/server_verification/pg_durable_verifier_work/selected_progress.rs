@@ -30,8 +30,8 @@ use wyrd_server_verification::{
 use wyrd_spec::auth::{Attribution, Sha256Hex};
 use wyrd_spec::ids::{CardUid, ExecutionId, SlotName};
 use wyrd_spec::verification::execution::{ApprovalReceipt, ApprovalStatus};
-use wyrd_testing::WyrdTestServer;
 use wyrd_testing::logs::LogCapture;
+use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder};
 
 use crate::pg_citation_index::{completion, tool_call, tool_results};
 use crate::pg_verification_routes::{Fixture, enqueue, execution_id, user};
@@ -203,19 +203,23 @@ impl Worker {
 /// Hold every later park and settlement in the queue of `pool` before it
 /// touches a row, until the returned transaction ends.
 ///
+/// A settlement locks its rows before it updates them, so a trigger would hold
+/// it too late; a row policy is checked before the lock.
+///
 /// # Panics
 /// Panics when the hold cannot be installed.
 pub(crate) async fn hold(pool: &PgPool) -> Transaction<'static, Postgres> {
     for statement in [
         format!(
-            "CREATE OR REPLACE FUNCTION public.hold_release() RETURNS trigger \
+            "CREATE OR REPLACE FUNCTION public.hold_release() RETURNS boolean \
              LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
              IF current_query() LIKE '%attempts = attempts - 1%' \
                 OR current_query() LIKE '%complete_verifier_executions%' THEN \
-             PERFORM pg_advisory_xact_lock({GATE}); END IF; RETURN NULL; END $$"
+             PERFORM pg_advisory_xact_lock({GATE}); END IF; RETURN true; END $$"
         ),
-        "CREATE OR REPLACE TRIGGER hold_release BEFORE UPDATE ON wyrd.verification_queue \
-         FOR EACH STATEMENT EXECUTE FUNCTION public.hold_release()"
+        "DROP POLICY IF EXISTS hold_release ON wyrd.verification_queue".to_owned(),
+        "CREATE POLICY hold_release ON wyrd.verification_queue AS RESTRICTIVE \
+         FOR UPDATE USING (public.hold_release())"
             .to_owned(),
     ] {
         sqlx::query(AssertSqlSafe(statement))
@@ -311,6 +315,17 @@ impl Site {
     async fn start(
         respond: impl Fn(&ModelRequest) -> ResponseTemplate + Send + Sync + 'static,
     ) -> Self {
+        Box::pin(Self::start_from(WyrdTestServer::builder(), respond)).await
+    }
+
+    /// As [`Self::start`], from `builder`.
+    ///
+    /// # Panics
+    /// As [`Self::start`].
+    async fn start_from(
+        builder: WyrdTestServerBuilder,
+        respond: impl Fn(&ModelRequest) -> ResponseTemplate + Send + Sync + 'static,
+    ) -> Self {
         let model = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
@@ -318,7 +333,7 @@ impl Site {
             .mount(&model)
             .await;
         let server = Box::pin(
-            WyrdTestServer::builder()
+            builder
                 .with_gateway_provider_root_for_test(model.uri().parse().expect("model URL"))
                 .start_bound(),
         )

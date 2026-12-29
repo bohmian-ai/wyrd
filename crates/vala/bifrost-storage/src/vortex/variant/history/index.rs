@@ -103,7 +103,7 @@ impl HashIndex {
     }
 
     /// Remove the newest entry.
-    pub(super) fn pop(&mut self) {
+    fn pop(&mut self) {
         if let Some(link) = self.links.pop() {
             let bucket = self.bucket(link.hash);
             self.heads[bucket] = link.next;

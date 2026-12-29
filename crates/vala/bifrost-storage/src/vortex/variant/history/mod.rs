@@ -2,9 +2,9 @@
 //!
 //! A gateway request repeats its whole conversation on every model call, and a workflow repeats
 //! its earlier steps in every row. [`HistoryBuilder`] stores each distinct element of the arrays
-//! a table declares once and gives every row its own ordered references, but only where that is
-//! smaller than compressing the rows as they are. [`HistorySegment::replay`] returns selected
-//! rows exactly, decoding only the frames they need.
+//! a table declares once, lets rows that start alike share that prefix and marks where every row
+//! ends, but only where that is smaller than compressing the rows as they are.
+//! [`HistorySegment::replay`] returns selected rows exactly, decoding only the frames they need.
 //!
 //! Rows are grouped into regions as large as the caller's grant allows:
 //!
@@ -191,7 +191,7 @@ pub struct HistoryBuilder {
 enum Stored {
     /// Canonical buffers.
     Ordinary(OrdinaryRegion),
-    /// Interned arrays and row references.
+    /// Interned arrays and the end of each row in them.
     Shared(SharedRegion),
 }
 
@@ -419,7 +419,8 @@ impl HistoryRows {
         self.decoded_bytes
     }
 
-    /// References to shared elements, parts and separators followed to produce the rows.
+    /// References to shared prefix nodes, elements, parts and separators followed to produce the
+    /// rows.
     #[must_use]
     pub fn references_visited(&self) -> usize {
         self.references

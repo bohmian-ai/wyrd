@@ -18,7 +18,7 @@ use super::index::{HashIndex, NONE, hash, to_u32};
 use super::native::{
     ARRAY, JSON_HOLE, LONG_STRING, NATIVE_HOLE, OBJECT, PART, SHORT_STRING_MAX, leaf,
 };
-use super::region::{GAP, SharedRegion, element_pieces};
+use super::region::{PrefixNode, SharedRegion, Terminal, element_pieces};
 use crate::resources::memory::TrackedReservation;
 
 /// Header bytes of a long string.
@@ -195,6 +195,8 @@ pub(super) struct ReplayScratch {
     text_ends: Vec<u32>,
     /// Finds dictionary entries by text.
     index: HashIndex,
+    /// Nodes of the array being read that are still to come, the next one last.
+    chain: Vec<PrefixNode>,
     /// References followed so far.
     pub(super) references: usize,
     /// Marks the buffers as allocated.
@@ -236,7 +238,10 @@ impl SharedRegion {
         } = replayer;
         let mut decoded = DecodedFrames::new(&self.frames, budget, meter)?;
         for row in selected.clone() {
-            self.want_row(row, bindings, out.len(), &mut decoded, meter)?;
+            self.want_cells(row, out.len(), &mut decoded, meter)?;
+            for slot in row * bindings..(row + 1) * bindings {
+                self.want_array(slot, &mut decoded, &mut scratch.chain, budget, meter)?;
+            }
         }
         decoded.load(decoder, budget, meter)?;
         let columns = out.len();
@@ -251,7 +256,7 @@ impl SharedRegion {
                 Assembler {
                     region: self,
                     decoded: &decoded,
-                    first_use: row * bindings,
+                    first_slot: row * bindings,
                     bindings,
                     start: out.value.len(),
                     scratch,
@@ -270,16 +275,15 @@ impl SharedRegion {
         Ok(())
     }
 
-    /// Ask for every frame `row` needs, and no others.
+    /// Ask for the frames holding the residuals of `row`.
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when a reference leaves the region and
+    /// Returns [`HistoryError::Corrupt`] when a residual leaves the region and
     /// [`HistoryError::Cancelled`] on cancellation.
-    fn want_row(
+    fn want_cells(
         &self,
         row: usize,
-        bindings: usize,
         columns: usize,
         decoded: &mut DecodedFrames<'_>,
         meter: &mut Meter<'_>,
@@ -294,34 +298,83 @@ impl SharedRegion {
                 decoded.want(*span, meter)?;
             }
         }
-        for slot in row * bindings..(row + 1) * bindings {
+        Ok(())
+    }
+
+    /// Ask for every frame the shared array of one row and binding needs, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Full`] when the grant is too small and [`Stop::Fail`] when a reference
+    /// leaves the region, a chain of nodes does not end or on cancellation.
+    fn want_array(
+        &self,
+        slot: usize,
+        decoded: &mut DecodedFrames<'_>,
+        chain: &mut Vec<PrefixNode>,
+        budget: &mut Budget,
+        meter: &mut Meter<'_>,
+    ) -> Result<(), Stop> {
+        meter.entries(1)?;
+        let terminal = self.terminal(slot)?;
+        self.chain(terminal.node, chain, budget, meter)?;
+        if terminal.tail != NONE {
+            decoded.want(self.blob(terminal.tail)?, meter)?;
+        }
+        for node in chain {
             meter.entries(1)?;
-            for reference in self.uses(slot)? {
+            if node.gap != NONE {
+                decoded.want(self.blob(node.gap)?, meter)?;
+            }
+            for piece in self.element(node.element)? {
                 meter.entries(1)?;
-                if reference & GAP != 0 {
-                    decoded.want(self.blob(reference & !GAP)?, meter)?;
-                    continue;
-                }
-                for piece in self.element(*reference)? {
-                    meter.entries(1)?;
-                    if *piece != NONE {
-                        decoded.want(self.blob(*piece)?, meter)?;
-                    }
+                if *piece != NONE {
+                    decoded.want(self.blob(*piece)?, meter)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// References of one row and binding.
+    /// Replace `chain` with the nodes from `last` back to the first element of its array.
+    ///
+    /// The walk is a loop over charged scratch, so the length of an array costs no call stack.
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when they leave the region.
-    fn uses(&self, slot: usize) -> Result<&[u32], HistoryError> {
-        // A slot's uses run from the previous slot's end, like an element's pieces.
-        element_pieces(&self.use_ends, slot)
-            .and_then(|range| self.uses.get(range))
+    /// Returns [`Stop::Full`] when the chain does not fit and [`Stop::Fail`] on cancellation or
+    /// when a node is missing or does not come after its parent. Every cycle has such a node.
+    pub(super) fn chain(
+        &self,
+        last: u32,
+        chain: &mut Vec<PrefixNode>,
+        budget: &mut Budget,
+        meter: &mut Meter<'_>,
+    ) -> Result<(), Stop> {
+        chain.clear();
+        let mut at = last;
+        while at != NONE {
+            meter.entries(1)?;
+            let node = *self.nodes.get(at as usize).ok_or(HistoryError::Corrupt)?;
+            if node.parent != NONE && node.parent >= at {
+                return Err(HistoryError::Corrupt.into());
+            }
+            budget.reserve(chain, 1, meter)?;
+            chain.push(node);
+            at = node.parent;
+        }
+        Ok(())
+    }
+
+    /// End of the array of one row and binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when there is no such slot.
+    fn terminal(&self, slot: usize) -> Result<Terminal, HistoryError> {
+        self.terminals
+            .get(slot)
+            .copied()
             .ok_or(HistoryError::Corrupt)
     }
 
@@ -410,7 +463,7 @@ struct Assembler<'a, 'm> {
     /// Its decoded frames.
     decoded: &'a DecodedFrames<'a>,
     /// Slot of the row's first binding.
-    first_use: usize,
+    first_slot: usize,
     /// Declared bindings.
     bindings: usize,
     /// Where the cell starts in the output value buffer.
@@ -466,11 +519,11 @@ impl<'a> Assembler<'a, '_> {
                 self.stream(part, Scope::Part, depth)
             }
             (NATIVE_HOLE, Scope::Row) => {
-                let uses = self.uses(number)?;
+                self.array(number)?;
                 let base = self.open(depth)?;
-                for element in uses {
+                while let Some(node) = self.scratch.chain.pop() {
                     self.child(0)?;
-                    self.element(*element, depth + 1)?;
+                    self.element(node.element, depth + 1)?;
                 }
                 self.close(base, false)
             }
@@ -492,16 +545,26 @@ impl<'a> Assembler<'a, '_> {
         }
     }
 
-    /// References of the row under `binding`.
+    /// Line up the nodes of the row's array under `binding` in [`ReplayScratch::chain`] and
+    /// return its end.
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when there is no such binding.
-    fn uses(&mut self, binding: usize) -> Result<&'a [u32], HistoryError> {
+    /// Returns [`Stop::Full`] when the nodes do not fit and [`Stop::Fail`] on cancellation or
+    /// when there is no such binding, array or node.
+    fn array(&mut self, binding: usize) -> Result<Terminal, Stop> {
         if binding >= self.bindings {
-            return Err(HistoryError::Corrupt);
+            return Err(HistoryError::Corrupt.into());
         }
-        self.region.uses(self.first_use + binding)
+        let terminal = self.region.terminal(self.first_slot + binding)?;
+        if terminal.node == NONE {
+            return Err(HistoryError::Corrupt.into());
+        }
+        let chain = &mut self.scratch.chain;
+        self.region
+            .chain(terminal.node, chain, self.budget, self.meter)?;
+        self.scratch.references += chain.len();
+        Ok(terminal)
     }
 
     /// Bytes of interned string `id`.
@@ -558,15 +621,13 @@ impl<'a> Assembler<'a, '_> {
         let start = self.out.value.len();
         self.budget
             .fill(&mut self.out.value, LONG_HEADER, 0, self.meter)?;
-        for reference in self.uses(binding)? {
+        let terminal = self.array(binding)?;
+        while let Some(node) = self.scratch.chain.pop() {
             self.meter.entries(1)?;
-            if reference & GAP != 0 {
-                let gap = self.blob(reference & !GAP)?;
-                self.append(gap)?;
-                continue;
-            }
+            let gap = self.blob(node.gap)?;
+            self.append(gap)?;
             self.scratch.references += 1;
-            let pieces = self.region.element(*reference)?;
+            let pieces = self.region.element(node.element)?;
             let mut envelope = Reader {
                 bytes: if pieces[0] == NONE {
                     &[]
@@ -586,6 +647,8 @@ impl<'a> Assembler<'a, '_> {
             }
             self.append(envelope.bytes)?;
         }
+        let tail = self.blob(terminal.tail)?;
+        self.append(tail)?;
         let text = start + LONG_HEADER;
         let len = self.out.value.len() - text;
         if len > SHORT_STRING_MAX {

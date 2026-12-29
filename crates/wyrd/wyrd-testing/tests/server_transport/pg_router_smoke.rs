@@ -3415,3 +3415,108 @@ async fn console_private_responses() {
     }
     server.shutdown().await.expect("shutdown");
 }
+
+/// An in-process `WyrdTestServer` with native TLS and a configured
+/// `PublicDispatch` serves `Break` responses directly, delegates `Continue`
+/// requests to Wyrd's real Postgres-backed stack, and scopes
+/// `PUBLIC_DISPATCH_SPAN` strictly to dispatch so delegated app SQL and tenant
+/// bindings stay outside the dispatch measurement window.
+///
+/// # Panics
+/// Panics when TLS or server bootstrap fails, intercepted or delegated
+/// responses fail assertions, or delegated app SQL leaks into
+/// `PUBLIC_DISPATCH_SPAN`.
+#[tokio::test]
+async fn public_dispatch_test_support_and_statement_capture_on_tls_listener() {
+    use std::ops::ControlFlow;
+
+    use axum::body::Body;
+    use axum::http::Response;
+    use wyrd_testing::StatementCapture;
+    use wyrd_testing::bifrost::peer_ca::{BifrostPeerCa, materialize_peer_tls};
+
+    let capture = StatementCapture::installed(&[wyrd_server::PUBLIC_DISPATCH_SPAN]);
+
+    let ca = BifrostPeerCa::generate("localhost").expect("test CA generates");
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let tls = materialize_peer_tls(&ca, scratch.path(), "public").expect("TLS materializes");
+
+    let dispatch: wyrd_server::PublicDispatch = |_method, uri, _headers| {
+        if uri.path() == "/early" {
+            return ControlFlow::Break(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from("early-response"))
+                    .expect("early response"),
+            );
+        }
+        ControlFlow::Continue(())
+    };
+
+    let server = WyrdTestServer::builder()
+        .with_server_tls_for_test(&tls)
+        .with_public_dispatch_for_test(dispatch)
+        .start_bound()
+        .await
+        .expect("bound TLS server with public dispatch starts");
+    let addr = server.bound_addr().expect("bound addr");
+    let base = format!("https://localhost:{}", addr.port());
+    let ca_cert = reqwest::Certificate::from_pem(ca.ca_certificate_pem().as_bytes())
+        .expect("CA certificate parses");
+    let http = reqwest::Client::builder()
+        .tls_certs_only([ca_cert])
+        .resolve("localhost", addr)
+        .build()
+        .expect("HTTPS client builds");
+
+    // 1. Intercepted path completes early with zero SQL, tenant bindings, or Bifrost submissions.
+    let _ = capture.take();
+    let _ = capture.take_tenant_bindings();
+    let _ = capture.take_submissions();
+    let early = http
+        .get(format!("{base}/early"))
+        .send()
+        .await
+        .expect("early request");
+    assert_eq!(early.status(), StatusCode::OK);
+    assert_eq!(early.text().await.expect("early body"), "early-response");
+    assert!(capture.take().is_empty());
+    assert_eq!(capture.take_tenant_bindings(), 0);
+    assert_eq!(capture.take_submissions(), 0);
+
+    // 2. Delegated path reaches Wyrd's real Postgres-backed Cards endpoint,
+    //    while PUBLIC_DISPATCH_SPAN ends before app SQL and tenant binding run.
+    let subject = server
+        .bootstrap_service("dispatch-reader", &["viewer"])
+        .await
+        .expect("service bootstraps");
+    let token = server
+        .exchange_api_key(subject.api_key().expect("service carries a key"))
+        .await
+        .expect("admin token");
+    let _ = capture.take();
+    let _ = capture.take_tenant_bindings();
+    let _ = capture.take_submissions();
+    let cards = http
+        .get(format!(
+            "{base}/v1/tenants/{}/cards",
+            server.pg_fixture().tenant_slug()
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("delegated cards request");
+    assert_eq!(cards.status(), StatusCode::OK);
+    assert!(
+        capture.take().is_empty(),
+        "delegated app SQL must run after PUBLIC_DISPATCH_SPAN ends"
+    );
+    assert_eq!(
+        capture.take_tenant_bindings(),
+        0,
+        "delegated tenant binding must run after PUBLIC_DISPATCH_SPAN ends"
+    );
+    assert_eq!(capture.take_submissions(), 0);
+
+    server.shutdown().await.expect("shutdown");
+}

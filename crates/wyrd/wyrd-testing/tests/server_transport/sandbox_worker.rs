@@ -1530,3 +1530,318 @@ async fn mounted_reply_memory_follows_resume_and_cancellation() {
         assert_eq!(non_worker_bytes(),0);
     }).await.expect("mount service, cancellation and retry settle");
 }
+
+/// A real launched `wyrd-server` process (without any overridden worker path)
+/// self-spawns itself via `current_exe()` for hosted Python verification,
+/// stops incremental small allocations with `MemoryError` when the live worker
+/// budget is exceeded, and succeeds on a subsequent hosted verification.
+///
+/// # Panics
+/// Panics when the server process fails to migrate, start, bootstrap, declare
+/// Cards, enforce `MemoryError` on small allocations, or serve the follow-up
+/// verification.
+#[tokio::test]
+async fn pg_launched_server_self_spawns_monty_worker_and_enforces_live_memory_budget() {
+    use std::io::Write as _;
+    use std::net::SocketAddr;
+
+    use secrecy::{ExposeSecret as _, SecretString};
+    use wyrd_client::WyrdClient;
+    use wyrd_client::cards::Cards;
+    use wyrd_client::config::ClientConfig;
+    use wyrd_client::transport::HttpConfig;
+    use wyrd_loader::{build_declaration_input, load};
+    use wyrd_testing::{UnmigratedDatabase, built_wyrd_server_bin, reserve_loopback_addr};
+
+    /// Kill and reap the launched `wyrd-server` process on scope exit.
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let database = UnmigratedDatabase::create()
+        .await
+        .expect("ephemeral database creates");
+    let home = tempfile::tempdir().expect("server scratch dir");
+    std::fs::create_dir(home.path().join("store")).expect("object store dir");
+    let [http_addr, grpc_addr, peer_addr]: [SocketAddr; 3] =
+        std::array::from_fn(|_| reserve_loopback_addr().expect("free loopback port"));
+    let base_url = format!("http://{http_addr}");
+    let server_bin = built_wyrd_server_bin();
+
+    let build_cmd = || {
+        let mut cmd = Command::new(&server_bin);
+        cmd.current_dir(home.path())
+            .stdin(Stdio::null())
+            .env(
+                "WYRD_DATABASE_URL",
+                database.url().expect("database URL").expose_secret(),
+            )
+            .env_remove("WYRD_PLATFORM_DATABASE_URL")
+            .env_remove("WYRD_CONFIG_PATH")
+            .env("APP_ENV", "development")
+            .env("WYRD_KMS_BACKEND", "memory")
+            .env("WYRD_KMS_ACTIVE_KEY", "dev")
+            .env("WYRD_PUBLIC_URL", &base_url)
+            .env("WYRD_SERVER_BIND", http_addr.to_string())
+            .env("WYRD_GRPC_BIND", grpc_addr.to_string())
+            .env("WYRD_BIFROST_PEER_BIND_ADDR", peer_addr.to_string())
+            .env("WYRD_METRICS_BIND", "127.0.0.1:0")
+            .env("WYRD_VERIFICATION_MONTY_MEMORY_MIB", "16")
+            .env(
+                "WYRD_STORAGE_URL",
+                format!("file://{}", home.path().join("store").display()),
+            )
+            .env("WYRD_BIFROST_DATA_DIR", home.path().join("bifrost"));
+        cmd
+    };
+
+    let migrated = build_cmd()
+        .arg("migrate")
+        .output()
+        .expect("wyrd-server migrate runs");
+    assert!(
+        migrated.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+
+    let log_file = std::fs::File::create(home.path().join("server.log")).expect("server log");
+    let log_err = log_file.try_clone().expect("clone server log");
+    let child = build_cmd()
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .expect("wyrd-server spawns");
+    let _guard = ChildGuard(child);
+
+    let http = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(resp) = http.get(format!("{base_url}/readyz")).send().await
+            && resp.status().is_success()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "wyrd-server never became ready: {}",
+            std::fs::read_to_string(home.path().join("server.log")).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let mut setup_child = build_cmd()
+        .args([
+            "setup",
+            "--server",
+            &base_url,
+            "--tenant",
+            "acme",
+            "--admin-username",
+            "acme-admin",
+            "--admin-password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("wyrd-server setup spawns");
+    setup_child
+        .stdin
+        .take()
+        .expect("setup stdin")
+        .write_all(b"acme-admin-local\n")
+        .expect("write admin password");
+    let setup_out = setup_child.wait_with_output().expect("setup waits");
+    assert!(
+        setup_out.status.success(),
+        "setup failed: {}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    let setup_stdout = String::from_utf8_lossy(&setup_out.stdout);
+    let api_key = setup_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("admin_credential: "))
+        .expect("setup printed admin_credential")
+        .trim()
+        .to_owned();
+
+    let token_resp: Value = http
+        .post(format!("{base_url}/auth/token"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", api_key.as_str()),
+            ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+        ])
+        .send()
+        .await
+        .expect("token exchange request")
+        .error_for_status()
+        .expect("token exchange ok")
+        .json()
+        .await
+        .expect("token exchange json");
+    let jwt = token_resp["access_token"]
+        .as_str()
+        .expect("access_token present")
+        .to_owned();
+
+    let client = WyrdClient::with_config(ClientConfig {
+        http: HttpConfig {
+            base_url: base_url.clone(),
+            ..HttpConfig::default()
+        },
+        credential: Some(SecretString::from(api_key.clone())),
+        ..ClientConfig::default()
+    })
+    .expect("SDK client builds");
+    let cards = Cards::connect_with(&client).await.expect("cards connect");
+
+    let card_dir = tempfile::tempdir().expect("card yaml dir");
+    let declare_yaml = |filename: &str, yaml: &str| {
+        let path = card_dir.path().join(filename);
+        std::fs::write(&path, yaml).expect("write card yaml");
+        build_declaration_input(load(&path).expect("load card yaml")).expect("declaration input")
+    };
+
+    let service_uid = cards
+        .declare(&declare_yaml(
+            "service.yaml",
+            "apiVersion: wyrd/v1\nkind: Service\nmetadata:\n  name: self-spawn-svc\n  version: 1.0.0\nspec:\n  description: self-spawn test subject\n",
+        ))
+        .await
+        .expect("Service declares")
+        .root
+        .uid
+        .expect("Service uid");
+
+    let oom_uid = cards
+        .declare(&declare_yaml(
+            "oom-verifier.yaml",
+            r"apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: self-spawn-oom
+  version: 1.0.0
+spec:
+  inputs: {}
+  steps:
+    - id: grow
+      action:
+        kind: code
+        entrypoint: f
+        source:
+          inline: |
+            def f():
+                xs = []
+                while True:
+                    xs.append('x' * 4096)
+        inputs: {}
+      requirements:
+        - id: grow-ok
+          statement: The code returns 1.
+          check:
+            kind: assert
+            path: steps.grow.output
+            operator: equals
+            expected: 1
+",
+        ))
+        .await
+        .expect("OOM Verifier declares")
+        .root
+        .uid
+        .expect("OOM Verifier uid");
+
+    let ok_uid = cards
+        .declare(&declare_yaml(
+            "ok-verifier.yaml",
+            r"apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: self-spawn-ok
+  version: 1.0.0
+spec:
+  inputs: {}
+  steps:
+    - id: answer
+      action:
+        kind: code
+        entrypoint: f
+        source:
+          inline: |
+            def f():
+                return 1
+        inputs: {}
+      requirements:
+        - id: answer-ok
+          statement: The code returns 1.
+          check:
+            kind: assert
+            path: steps.answer.output
+            operator: equals
+            expected: 1
+",
+        ))
+        .await
+        .expect("OK Verifier declares")
+        .root
+        .uid
+        .expect("OK Verifier uid");
+
+    // 1. Small allocations must trip the live worker allocator budget with MemoryError.
+    let oom_exec: Value = http
+        .post(format!("{base_url}/v1/tenants/acme/verification/execute"))
+        .header("x-wyrd-access-token", format!("Bearer {jwt}"))
+        .json(&json!({
+            "verifier_card_uid": oom_uid,
+            "card_uid": service_uid,
+            "inputs": {}
+        }))
+        .send()
+        .await
+        .expect("oom execute request")
+        .json()
+        .await
+        .expect("oom execute json");
+    let oom_rendered = oom_exec.to_string();
+    assert!(
+        oom_rendered.contains("MemoryError"),
+        "expected small allocations to fail with MemoryError on self-spawned worker, got: {oom_rendered}"
+    );
+
+    // 2. Subsequent hosted verification must still succeed on the same server.
+    let ok_exec: Value = http
+        .post(format!("{base_url}/v1/tenants/acme/verification/execute"))
+        .header("x-wyrd-access-token", format!("Bearer {jwt}"))
+        .json(&json!({
+            "verifier_card_uid": ok_uid,
+            "card_uid": service_uid,
+            "inputs": {}
+        }))
+        .send()
+        .await
+        .expect("ok execute request")
+        .error_for_status()
+        .expect("ok execute HTTP status")
+        .json()
+        .await
+        .expect("ok execute json");
+    assert_eq!(
+        ok_exec["outcome"]["verdict"],
+        json!("passed"),
+        "subsequent hosted verification must pass after worker OOM: {ok_exec}"
+    );
+    assert_eq!(
+        ok_exec["outcome"]["requirements"][0]["actual"],
+        json!(1),
+        "subsequent hosted verification must return 1: {ok_exec}"
+    );
+}

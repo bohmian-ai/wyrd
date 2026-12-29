@@ -197,7 +197,7 @@ pub(super) struct ReplayScratch {
     index: HashIndex,
     /// Nodes of the array being read that are still to come, the next one last.
     chain: Vec<PrefixNode>,
-    /// References followed so far.
+    /// References followed so far, to find frames and to rebuild rows.
     pub(super) references: usize,
     /// Marks the buffers as allocated.
     #[cfg(test)]
@@ -240,7 +240,7 @@ impl SharedRegion {
         for row in selected.clone() {
             self.want_cells(row, out.len(), &mut decoded, meter)?;
             for slot in row * bindings..(row + 1) * bindings {
-                self.want_array(slot, &mut decoded, &mut scratch.chain, budget, meter)?;
+                self.want_array(slot, &mut decoded, scratch, budget, meter)?;
             }
         }
         decoded.load(decoder, budget, meter)?;
@@ -311,24 +311,29 @@ impl SharedRegion {
         &self,
         slot: usize,
         decoded: &mut DecodedFrames<'_>,
-        chain: &mut Vec<PrefixNode>,
+        scratch: &mut ReplayScratch,
         budget: &mut Budget,
         meter: &mut Meter<'_>,
     ) -> Result<(), Stop> {
         meter.entries(1)?;
         let terminal = self.terminal(slot)?;
-        self.chain(terminal.node, chain, budget, meter)?;
+        self.chain(terminal.node, &mut scratch.chain, budget, meter)?;
         if terminal.tail != NONE {
+            scratch.references += 1;
             decoded.want(self.blob(terminal.tail)?, meter)?;
         }
-        for node in chain {
+        for node in &scratch.chain {
             meter.entries(1)?;
+            // The node and its element.
+            scratch.references += 2;
             if node.gap != NONE {
+                scratch.references += 1;
                 decoded.want(self.blob(node.gap)?, meter)?;
             }
             for piece in self.element(node.element)? {
                 meter.entries(1)?;
                 if *piece != NONE {
+                    scratch.references += 1;
                     decoded.want(self.blob(*piece)?, meter)?;
                 }
             }

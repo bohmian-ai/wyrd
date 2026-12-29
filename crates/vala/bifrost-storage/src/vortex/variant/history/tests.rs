@@ -1069,7 +1069,8 @@ fn replay_decodes_only_the_selected_branches() {
     assert_eq!(read(&[3]), branches.holding(&[a, b, d, "row-3"]));
 
     // A and B share a frame, so reading A alone decodes B too, but only A's node, element and
-    // part are followed. The rows AB together follow four of each.
+    // part are followed, once to find the frames and once to rebuild the row. The rows AB
+    // together follow four of each twice.
     let (with_a, with_b) = (branches.holding(&[a]), branches.holding(&[b]));
     assert_eq!((with_a.len(), &with_a), (1, &with_b));
     let references = |rows: &[usize]| {
@@ -1077,7 +1078,7 @@ fn replay_decodes_only_the_selected_branches() {
         rows.references_visited()
     };
     assert!(read(&[0]).contains(&with_b[0]));
-    assert_eq!((references(&[0]), references(&[1, 5])), (3, 12));
+    assert_eq!((references(&[0]), references(&[1, 5])), (6, 24));
 }
 
 /// A selection or stored reference that is out of range fails the whole read, and damage to one
@@ -1680,7 +1681,11 @@ fn sixteen_growing_calls_cost_less_shared() {
         (native(&["messages"]), native_calls, 0, 0),
         (json_text(&["messages"]), json_calls, 3, 15),
     ] {
-        let segment = build(std::slice::from_ref(&binding), &values, &[]);
+        // `build` drops its builder, so afterwards only the segment can hold what it needs.
+        let (input, alive) = tracked(&values);
+        let segment = build(std::slice::from_ref(&binding), &input, &[]);
+        drop(input);
+        assert!(alive.upgrade().is_none(), "{:?}", binding.encoding);
         let region = shared(&segment);
         // The 136 uses of 16 rows take one node per call.
         assert!(lengths(region).into_iter().eq(1..=16));
@@ -1726,6 +1731,7 @@ fn sixteen_growing_calls_cost_less_shared() {
         let each: Vec<HistoryRows> = (0..16)
             .map(|row| replay(&segment, &[row]).expect("the row replays"))
             .collect();
+        let each_visited: usize = each.iter().map(HistoryRows::references_visited).sum();
         let all: Vec<usize> = (0..16).collect();
         let all = replay(&segment, &all).expect("the rows replay");
         println!(
@@ -1736,16 +1742,16 @@ fn sixteen_growing_calls_cost_less_shared() {
             segment.retained_bytes(),
             segment.peak_scratch_bytes(),
             each.iter().map(HistoryRows::decoded_bytes).sum::<usize>(),
-            each.iter()
-                .map(HistoryRows::references_visited)
-                .sum::<usize>(),
+            each_visited,
             all.decoded_bytes(),
             all.references_visited(),
         );
         // Every use follows a node, its element and the one part of that. JSON text adds the gap
-        // before each use and the ending of each row.
+        // before each use and the ending of each row. Finding the frames and rebuilding the rows
+        // follow all of them once each, however the rows are selected.
         let text = if joined > 0 { 136 + 16 } else { 0 };
-        assert_eq!(all.references_visited(), 3 * 136 + text);
+        let visited = 2 * (3 * 136 + text);
+        assert_eq!((each_visited, all.references_visited()), (visited, visited));
     }
 }
 

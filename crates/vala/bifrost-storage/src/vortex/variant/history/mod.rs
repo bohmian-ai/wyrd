@@ -420,7 +420,7 @@ impl HistoryRows {
     }
 
     /// References to shared prefix nodes, elements, parts and separators followed to produce the
-    /// rows.
+    /// rows, counted both when finding their frames and when rebuilding them.
     #[must_use]
     pub fn references_visited(&self) -> usize {
         self.references

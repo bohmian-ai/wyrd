@@ -79,14 +79,14 @@ struct Publisher<'a> {
     clears: JoinSet<(ExecutionId, i64)>,
 }
 
-/// One tenant's place in a sweep of the queue.
-pub(super) struct Turn {
+/// One tenant's place in a sweep.
+struct Turn {
     /// The tenant.
-    pub(super) tenant: DataTenantId,
+    tenant: DataTenantId,
     /// The last execution read.
-    pub(super) after: Option<ExecutionId>,
-    /// Most executions its next page reads.
-    pub(super) limit: u32,
+    after: Option<ExecutionId>,
+    /// Most versions its next page reads.
+    limit: u32,
 }
 
 impl Publisher<'_> {

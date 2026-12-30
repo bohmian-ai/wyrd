@@ -2,7 +2,7 @@
 //! transaction decides it again.
 
 use wyrd_sql::queries::verifier_executions::{
-    PublishedLifecycle, SettledHold, SettledJob, SettledPage,
+    PublishedLifecycle, Removal, SettledHold, SettledJob, SettledPage, SettledTenant,
 };
 
 use super::*;
@@ -13,7 +13,9 @@ use super::*;
 /// Panics when the page does not read.
 async fn settled(conn: &mut TenantConn<'_>) -> Vec<SettledJob> {
     let queue = VerifierExecutionQueue::default();
-    let page = queue.settled_jobs(conn, None, 100).await;
+    let page = queue
+        .settled_jobs(conn, None, ExecutionId::new_v7(), 100)
+        .await;
     page.expect("the page reads").jobs
 }
 
@@ -35,11 +37,12 @@ async fn acknowledge(conn: &mut TenantConn<'_>, jobs: &[PublishedLifecycle]) -> 
     cleared.expect("the clear runs")
 }
 
-/// Remove `jobs` in a transaction of their own and return what went.
+/// Remove `jobs` in a transaction of their own and return what went and what
+/// was left.
 ///
 /// # Panics
 /// Panics when the removal fails.
-async fn remove(fixture: &PgFixture, jobs: &[PublishedLifecycle]) -> Vec<ExecutionId> {
+async fn remove(fixture: &PgFixture, jobs: &[PublishedLifecycle]) -> Removal {
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
     let removed = queue.remove_settled(&mut conn, jobs).await;
@@ -138,9 +141,14 @@ async fn only_an_old_published_unleased_end_is_removed() {
     .execute(&fixture.superuser_pool().expect("superuser pool"))
     .await
     .expect("the live jobs age");
-    assert_eq!(remove(&fixture, &claimed).await, [free]);
+    let mut kept: Vec<_> = claimed.iter().map(|job| job.execution_id).collect();
+    kept.retain(|job| *job != free);
+    kept.sort_unstable_by_key(ExecutionId::as_uuid);
+    let mut first = remove(&fixture, &claimed).await;
+    first.deferred.sort_unstable_by_key(ExecutionId::as_uuid);
+    assert_eq!((first.removed, first.deferred), (vec![free], kept));
     assert_eq!(
-        remove(&fixture, &claimed).await,
+        remove(&fixture, &claimed).await.removed,
         [],
         "a repeat after a lost reply removes nothing else"
     );
@@ -177,10 +185,18 @@ async fn a_job_changed_since_its_page_is_kept() {
         .await
         .expect("the job changes");
     let passed = tokio::time::timeout(std::time::Duration::from_secs(10), remove(&fixture, &old));
-    assert_eq!(passed.await.expect("nothing waits for the writer"), []);
+    let left = Removal {
+        removed: Vec::new(),
+        deferred: vec![job],
+    };
+    assert_eq!(passed.await.expect("nothing waits for the writer"), left);
     writer.commit().await.expect("the change commits");
 
-    assert_eq!(remove(&fixture, &old).await, [], "another version is held");
+    assert_eq!(
+        remove(&fixture, &old).await,
+        left,
+        "another version is held"
+    );
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
     assert_eq!(acknowledge(&mut conn, &old).await, [false]);
     let changed = settled(&mut conn).await;
@@ -188,13 +204,18 @@ async fn a_job_changed_since_its_page_is_kept() {
     let new = [proven(&changed[0])];
     assert_eq!(new[0].version, old[0].version + 1);
     conn.commit().await.expect("the reads commit");
-    assert_eq!(remove(&fixture, &new).await, [], "it is not acknowledged");
+    assert_eq!(remove(&fixture, &new).await, left, "it is not acknowledged");
 
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
     assert_eq!(acknowledge(&mut conn, &new).await, [true]);
     conn.commit().await.expect("the acknowledgement commits");
-    assert_eq!(remove(&fixture, &old).await, []);
-    assert_eq!(remove(&fixture, &new).await, [job]);
+    assert_eq!(remove(&fixture, &old).await, left);
+    assert_eq!(remove(&fixture, &new).await.removed, [job]);
+    assert_eq!(
+        remove(&fixture, &new).await,
+        Removal::default(),
+        "it is gone"
+    );
 }
 
 /// Discovery, a page and a removal each cost one statement for one tenant or
@@ -252,33 +273,42 @@ async fn retirement_costs_one_statement_a_step_at_any_size() {
     }
     let measured = || tracing::info_span!("measured");
 
-    let mut found = Vec::new();
+    let mut found: Vec<SettledTenant> = Vec::new();
     for limit in [1, 50] {
         capture.take();
         let page = queue
-            .queued_tenants(&operator, found.last().copied(), limit)
+            .settled_tenants(&operator, found.last().map(|last| last.tenant), limit)
             .instrument(measured())
             .await
             .expect("discovery runs");
         assert_eq!(capture.take().len(), 1, "up to {limit} tenants");
         found.extend(page);
     }
-    assert_eq!(found, tenants, "every quiet tenant, once and in order");
+    let listed: Vec<_> = found.iter().rev().map(|found| found.tenant).collect();
+    assert_eq!(listed, tenants, "every quiet tenant, once and in order");
 
     let mut foreign = Vec::new();
-    for (tenant, jobs) in tenants.iter().zip([50, 1]) {
+    for (SettledTenant { tenant, through }, jobs) in found.iter().rev().zip([50, 1]) {
         let postgres = fixture.wyrd_postgres();
         let mut conn = postgres.tenant_conn(*tenant).await.expect("a connection");
         capture.take();
         let page: SettledPage = queue
-            .settled_jobs(&mut conn, None, 50)
+            .settled_jobs(&mut conn, None, *through, 50)
             .instrument(measured())
             .await
             .expect("the page reads");
         assert_eq!((page.jobs.len(), capture.take().len()), (jobs, 1));
         let own: Vec<_> = page.jobs.iter().map(proven).collect();
+        let first = own[0].execution_id;
+        let bounded = queue.settled_jobs(&mut conn, None, first, 50).await;
+        let bounded = bounded.expect("the page reads").jobs;
+        assert_eq!(bounded.len(), 1, "nothing after the bound is listed");
+        capture.take();
         let listed: Vec<_> = foreign.iter().chain(&own).copied().collect();
-        let mut removed = queue
+        let Removal {
+            mut removed,
+            deferred,
+        } = queue
             .remove_settled(&mut conn, &listed)
             .instrument(measured())
             .await
@@ -287,6 +317,7 @@ async fn retirement_costs_one_statement_a_step_at_any_size() {
         removed.sort_unstable_by_key(ExecutionId::as_uuid);
         let expected: Vec<_> = own.iter().map(|job| job.execution_id).collect();
         assert_eq!(removed, expected, "its own jobs alone");
+        assert_eq!(deferred, [], "nor does it see another's");
         // Rolled back, so the next tenant could reach them.
         drop(conn);
         foreign = own;

@@ -29,7 +29,6 @@ use wyrd_sql::queries::verifier_executions::{
 };
 
 use super::VerifierRunner;
-use super::publication::Turn;
 use crate::history::HISTORY_TABLE;
 use crate::hosted::blocks::as_admitted_operation;
 use crate::published::{EXECUTIONS_TABLE, PublishedReader};
@@ -62,15 +61,18 @@ enum Reason {
     Unproven,
     /// Bifrost could not be asked about it.
     Unavailable,
+    /// It is proven, but another writer held or changed its row.
+    Deferred,
 }
 
 impl Reason {
     /// Every reason, in the order of [`Retained::held`].
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Recent,
         Self::Unpublished,
         Self::Unproven,
         Self::Unavailable,
+        Self::Deferred,
     ];
 
     /// The metric label.
@@ -80,6 +82,7 @@ impl Reason {
             Self::Unpublished => "unpublished",
             Self::Unproven => "unproven",
             Self::Unavailable => "unavailable",
+            Self::Deferred => "deferred",
         }
     }
 }
@@ -110,6 +113,18 @@ impl Retained {
     }
 }
 
+/// One tenant's place in a sweep.
+struct Turn {
+    /// The tenant.
+    tenant: DataTenantId,
+    /// The last execution the sweep looks at.
+    through: ExecutionId,
+    /// The last execution read.
+    after: Option<ExecutionId>,
+    /// Most executions its next page reads.
+    limit: u32,
+}
+
 /// One process's sweep of settled jobs.
 ///
 /// ponytail: every replica sweeps every tenant and a removal finds nothing
@@ -135,8 +150,12 @@ impl Retirement<'_> {
         }
     }
 
-    /// Look at every settled job once, a page of each listed tenant in turn,
-    /// so one tenant's backlog delays another's by one page.
+    /// Look once at every job that had settled when its tenant was listed.
+    ///
+    /// Tenants are listed a page at a time between rounds of one page each, so
+    /// a backlog delays any other tenant by one page a round. What settles
+    /// after a tenant is listed waits for the next sweep, so arrivals cannot
+    /// keep this one from ending.
     ///
     /// A tenant whose jobs cannot be read is left for the next sweep, which
     /// the rest of this one does not wait for.
@@ -148,23 +167,28 @@ impl Retirement<'_> {
         let runner = self.runner;
         let mut retained = Retained::default();
         let mut missed = None;
-        let mut after = None;
+        let mut before = None;
+        let mut listed = false;
+        let mut turns = VecDeque::new();
         loop {
-            let tenants = runner
-                .queue
-                .queued_tenants(&runner.operator, after, TENANTS)
-                .await?;
-            let last = tenants.last().copied();
-            let full = tenants.len() == TENANTS as usize;
-            let mut turns: VecDeque<_> = tenants
-                .into_iter()
-                .map(|tenant| Turn {
-                    tenant,
+            if !listed {
+                let tenants = runner
+                    .queue
+                    .settled_tenants(&runner.operator, before, TENANTS)
+                    .await?;
+                listed = tenants.len() < TENANTS as usize;
+                before = tenants.last().map(|last| last.tenant);
+                turns.extend(tenants.into_iter().map(|found| Turn {
+                    tenant: found.tenant,
+                    through: found.through,
                     after: None,
                     limit: PAGE,
-                })
-                .collect();
-            while let Some(turn) = turns.pop_front() {
+                }));
+            }
+            if turns.is_empty() {
+                return missed.map_or(Ok(retained), Err);
+            }
+            for turn in std::mem::take(&mut turns) {
                 let tenant = turn.tenant;
                 match self.page(turn, &mut retained).await {
                     Ok(next) => turns.extend(next),
@@ -174,10 +198,6 @@ impl Retirement<'_> {
                     }
                 }
             }
-            if !full {
-                return missed.map_or(Ok(retained), Err);
-            }
-            after = last;
         }
     }
 
@@ -194,10 +214,11 @@ impl Retirement<'_> {
     async fn page(&self, turn: Turn, retained: &mut Retained) -> Result<Option<Turn>, SqlError> {
         let Turn {
             tenant,
-            after,
+            through,
             limit,
+            ..
         } = turn;
-        let SettledPage { system, jobs } = self.settled(tenant, after, limit).await?;
+        let SettledPage { system, jobs } = self.settled(&turn).await?;
         let free: Vec<_> = jobs
             .iter()
             .filter(|job| job.hold.is_none())
@@ -207,9 +228,8 @@ impl Retirement<'_> {
             Ok(proven) => (proven, Reason::Unproven),
             Err(StateError::Busy) if limit > 1 => {
                 return Ok(Some(Turn {
-                    tenant,
-                    after,
                     limit: limit / 2,
+                    ..turn
                 }));
             }
             Err(error) => {
@@ -218,6 +238,11 @@ impl Retirement<'_> {
             }
         };
         let told: HashSet<_> = proven.iter().map(|job| job.execution_id).collect();
+        let deferred = if proven.is_empty() {
+            Vec::new()
+        } else {
+            self.remove(tenant, &proven).await?
+        };
         for SettledJob {
             lifecycle,
             age,
@@ -227,36 +252,33 @@ impl Retirement<'_> {
             let reason = match hold {
                 Some(SettledHold::Recent) => Reason::Recent,
                 Some(SettledHold::Unpublished) => Reason::Unpublished,
-                None if told.contains(&lifecycle.execution_id) => continue,
-                None => refused,
+                None if !told.contains(&lifecycle.execution_id) => refused,
+                None if deferred.contains(&lifecycle.execution_id) => Reason::Deferred,
+                None => continue,
             };
             retained.count(reason, *age);
-        }
-        if !proven.is_empty() {
-            self.remove(tenant, &proven).await?;
         }
         let next = jobs.last().filter(|_| jobs.len() == limit as usize);
         Ok(next.map(|last| Turn {
             tenant,
+            through,
             after: Some(last.lifecycle.execution_id),
             limit: PAGE,
         }))
     }
 
-    /// One page of `tenant`'s settled jobs, in one statement whose connection
+    /// The page `turn` is due, in one statement whose connection
     /// is returned before anything else is read.
     ///
     /// # Errors
     /// Returns [`SqlError`] when the read fails.
-    async fn settled(
-        &self,
-        tenant: DataTenantId,
-        after: Option<ExecutionId>,
-        limit: u32,
-    ) -> Result<SettledPage, SqlError> {
+    async fn settled(&self, turn: &Turn) -> Result<SettledPage, SqlError> {
         let runner = self.runner;
-        let mut conn = runner.postgres.tenant_conn(tenant).await?;
-        let page = runner.queue.settled_jobs(&mut conn, after, limit).await?;
+        let mut conn = runner.postgres.tenant_conn(turn.tenant).await?;
+        let page = runner
+            .queue
+            .settled_jobs(&mut conn, turn.after, turn.through, turn.limit)
+            .await?;
         conn.commit().await?;
         Ok(page)
     }
@@ -295,7 +317,8 @@ impl Retirement<'_> {
         .map_err(|_paused| StateError::Busy)?
     }
 
-    /// Remove each of `proven` its row still allows, in one transaction.
+    /// Remove each of `proven` its row still allows, in one transaction, and
+    /// return those still queued that it left.
     ///
     /// # Errors
     /// Returns [`SqlError`] when it may not have been applied. The next sweep
@@ -304,12 +327,12 @@ impl Retirement<'_> {
         &self,
         tenant: DataTenantId,
         proven: &[PublishedLifecycle],
-    ) -> Result<(), SqlError> {
+    ) -> Result<Vec<ExecutionId>, SqlError> {
         let runner = self.runner;
         let mut conn = runner.postgres.tenant_conn(tenant).await?;
-        let removed = runner.queue.remove_settled(&mut conn, proven).await?;
+        let removal = runner.queue.remove_settled(&mut conn, proven).await?;
         conn.commit().await?;
-        tracing::debug!(tenant_id = %tenant, proven = proven.len(), removed = removed.len(), "removed settled jobs");
-        Ok(())
+        tracing::debug!(tenant_id = %tenant, proven = proven.len(), removed = removal.removed.len(), "removed settled jobs");
+        Ok(removal.deferred)
     }
 }

@@ -70,7 +70,7 @@ pub use pull_requests::{
     PullRequestEnd, PullRequestExecution, PullRequestGeneration, PullRequestHistory,
     PullRequestKey, PullRequestMember, PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
-pub use retirement::{SettledHold, SettledJob, SettledPage};
+pub use retirement::{Removal, SettledHold, SettledJob, SettledPage, SettledTenant};
 pub use scheduled::ScheduledAdmission;
 
 /// Resolve each binding target's frozen identities and readiness.

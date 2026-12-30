@@ -1,6 +1,7 @@
 //! Removal of settled jobs by the real worker, and everything that outlives
 //! them.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +25,7 @@ use wyrd_testing::verification::{VerificationFixture, failing_script};
 use wyrd_testing::{StatementCapture, WyrdTestServer, WyrdTestServerBuilder};
 
 use super::publication::EXECUTIONS;
-use super::{GATE, Site, WAIT, agent_turn, held};
+use super::{GATE, HISTORY, Site, WAIT, agent_turn, held, successor};
 use crate::pg_operator_delivery::{Delivery, attempts, endpoints, slack};
 use crate::pg_verification_groups::Support;
 use crate::pg_verification_routes::{
@@ -116,6 +117,16 @@ struct Aged {
     guarding: usize,
 }
 
+/// Bytes of one execution's stored history frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct HistoryBytes {
+    /// In the revisions its newest published version selects, which readers
+    /// serve.
+    protected: u64,
+    /// In every other revision and repeated frame, which nothing reads.
+    unused: u64,
+}
+
 /// The highest segment the shard directory `shard` records as handed off.
 ///
 /// # Panics
@@ -189,6 +200,87 @@ impl Site {
                 })
             })
             .collect()
+    }
+
+    /// What each execution of the tenant's stored history holds, by whether
+    /// its newest published version selects it.
+    ///
+    /// # Panics
+    /// Panics when either table cannot be read.
+    async fn history_bytes(&self) -> BTreeMap<String, HistoryBytes> {
+        self.server.flush_bifrost().await.expect("Scribe flushes");
+        let read = async |sql: String| {
+            let tenant = self.server.data_tenant_id();
+            let rows = self.server.retained_system_records(tenant, sql).await;
+            rows.expect("the table reads")
+        };
+        let ends = read(format!(
+            "SELECT execution_id, accepted_digest FROM {EXECUTIONS} ORDER BY lifecycle_version"
+        ))
+        .await;
+        let frames = read(format!(
+            "SELECT execution_id, digest, predecessor_digest, CAST(ordinal AS VARCHAR) AS ordinal, \
+             CAST(octet_length(data) AS VARCHAR) AS bytes \
+             FROM {HISTORY} WHERE kind IN ('input', 'progress')"
+        ))
+        .await;
+        // The newest version comes last.
+        let selected: HashMap<_, _> = ends.iter().map(|end| (&end[0], &end[1])).collect();
+        let parents: HashMap<_, _> = frames
+            .iter()
+            .map(|frame| ((&frame[0], &frame[1]), &frame[2]))
+            .collect();
+        let mut served = HashSet::new();
+        for (execution, mut digest) in selected {
+            while let Some(parent) = parents.get(&(execution, digest)) {
+                served.insert((execution, digest));
+                digest = parent;
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut held = BTreeMap::<_, HistoryBytes>::new();
+        for frame in &frames {
+            let [execution, digest, _, ordinal, bytes] = &frame[..] else {
+                panic!("five columns: {frame:?}");
+            };
+            let bytes = bytes.as_deref().map(str::parse::<u64>);
+            let bytes = bytes.expect("a size").expect("a number");
+            let name = execution.clone().expect("an execution");
+            let held = held.entry(name).or_default();
+            if served.contains(&(execution, digest)) && seen.insert((execution, digest, ordinal)) {
+                held.protected += bytes;
+            } else {
+                held.unused += bytes;
+            }
+        }
+        held
+    }
+
+    /// Provision `tenant` and queue the one job it has.
+    ///
+    /// # Panics
+    /// Panics when it cannot be provisioned or its job is refused.
+    async fn job_of(&self, tenant: DataTenantId) -> ExecutionId {
+        self.server
+            .pg_fixture()
+            .seed_additional_tenant_with_uuid(tenant, "retired-quiet")
+            .await
+            .expect("another tenant seeds");
+        let tables = self.server.ensure_builtin_tables_for_test(tenant).await;
+        tables.expect("its tables exist");
+        let seed = VerificationFixture::provision(self.server.state(), tenant)
+            .await
+            .expect("it provisions");
+        let (subject, _) = seed.service("quiet-subject").await.expect("a Service");
+        let check = seed.verifier("quiet-check", &answer_is_one()).await;
+        let answer = serde_json::from_value(json!({"answer": {"kind": "json", "value": 1}}));
+        seed.submit(
+            &check.expect("a Verifier"),
+            &subject,
+            answer.expect("an input"),
+        )
+        .await
+        .expect("its job is accepted")
     }
 
     /// Everything producers and delivery hold about their work, which removing
@@ -279,7 +371,7 @@ impl Site {
     async fn retained(
         &self,
         metrics: &metrics_exporter_prometheus::PrometheusHandle,
-        expected: [(&str, &[ExecutionId]); 4],
+        expected: [(&str, &[ExecutionId]); 5],
     ) {
         let deadline = tokio::time::Instant::now() + WAIT;
         let counted = |rendered: &str| {
@@ -435,28 +527,7 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
     site.cleared(grouped).await;
 
     // A quiet tenant's one job.
-    let quiet = DataTenantId::new_v7();
-    let fixture = site.server.pg_fixture();
-    fixture
-        .seed_additional_tenant_with_uuid(quiet, "retired-quiet")
-        .await
-        .expect("another tenant seeds");
-    let tables = site.server.ensure_builtin_tables_for_test(quiet).await;
-    tables.expect("its tables exist");
-    let seed = VerificationFixture::provision(site.server.state(), quiet)
-        .await
-        .expect("it provisions");
-    let (subject, _) = seed.service("quiet-subject").await.expect("a Service");
-    let check = seed.verifier("quiet-check", &answer_is_one()).await;
-    let answer = serde_json::from_value(json!({"answer": {"kind": "json", "value": 1}}));
-    let quiet = seed
-        .submit(
-            &check.expect("a Verifier"),
-            &subject,
-            answer.expect("an input"),
-        )
-        .await
-        .expect("its job is accepted");
+    let quiet = site.job_of(DataTenantId::new_v7()).await;
 
     // Direct and queued work, one release approved and one waiting.
     let seed = site.server.verification_fixture().await.expect("a fixture");
@@ -471,7 +542,12 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
     let direct = direct["execution_id"].as_str().expect("an ID").to_owned();
     let direct_details = visible_details(&site.server, &site.editor, &direct).await;
     let (approved, waiting) = (site.submit().await, site.submit().await);
-    site.parked(approved, 0).await;
+    // A writer that lost its place left a revision nothing selected.
+    let selected = site.parked(approved, 0).await.selected();
+    let sibling = successor(&site.folded(approved, selected).await.chain);
+    let sibling: Vec<_> = sibling.frames().collect();
+    site.store(&sibling).await;
+    let unused: usize = sibling.iter().map(|frame| frame.bytes.len()).sum();
     let parked = site.parked(waiting, 0).await;
     let receipt = site.approve(approved).await;
     let released = [approved, quiet, site.submit_to(&site.assertion).await];
@@ -537,6 +613,8 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
     assert_eq!(site.decided().await, decided);
     assert_eq!(site.jobs().await, settled);
 
+    let stored = site.history_bytes().await;
+
     // Each cohort settled long enough ago, but for the last job.
     for (jobs, minutes) in [
         (&gone[..], 6),
@@ -555,23 +633,34 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
         .await
         .expect("the jobs age");
     }
+    // Another writer holds one that may go.
+    let mut writer = site.pool.begin().await.expect("a writer begins");
+    sqlx::query("SELECT 1 FROM wyrd.verification_queue WHERE execution_id = $1 FOR UPDATE")
+        .bind(source.as_uuid())
+        .execute(&mut *writer)
+        .await
+        .expect("the row locks");
     let fault = PublicationFault::default();
     let hold = fault.hold_next(EXECUTIONS);
     let sweeper = site.worker_through(fault, sweep);
-    for execution in gone {
+    for execution in gone.into_iter().filter(|gone| *gone != source) {
         site.removed(execution).await;
     }
     hold.arrived().await;
-    site.retained(
-        &metrics,
+    let (kept, locked) = ([recent, tally], [source]);
+    let retained = |deferred| {
         [
-            ("recent", &[recent]),
-            ("unpublished", &[tally]),
-            ("unproven", &lost),
+            ("recent", &kept[..1]),
+            ("unpublished", &kept[1..]),
+            ("unproven", &lost[..]),
             ("unavailable", &[]),
-        ],
-    )
-    .await;
+            ("deferred", deferred),
+        ]
+    };
+    site.retained(&metrics, retained(&locked)).await;
+    writer.rollback().await.expect("the writer ends");
+    site.removed(source).await;
+    site.retained(&metrics, retained(&[])).await;
     settled.retain(|job| !gone.iter().any(|gone| gone.as_uuid() == *job));
     assert_eq!(site.jobs().await, settled, "exactly the held jobs stay");
     assert_eq!(site.active().await, active);
@@ -740,7 +829,6 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
 
     // A new process holds everything it accepts in its WAL while the last jobs
     // are released.
-    let kept_rows = site.rows_stored("execution_history").await;
     let root = site.model.uri().parse().expect("model URL");
     let builder = installation(&github, &delivery.mock).with_gateway_provider_root_for_test(root);
     let server = Box::pin(site.server.restart_bound(builder)).await;
@@ -768,7 +856,13 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let none: &[ExecutionId] = &[];
-    let reasons = ["recent", "unpublished", "unproven", "unavailable"];
+    let reasons = [
+        "recent",
+        "unpublished",
+        "unproven",
+        "unavailable",
+        "deferred",
+    ];
     site.retained(&metrics, reasons.map(|reason| (reason, none)))
         .await;
 
@@ -815,9 +909,22 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
             "{producer} keeps its own rows"
         );
     }
-    assert!(
-        site.rows_stored("execution_history").await >= kept_rows,
-        "no history goes with a job"
+    // What served each removed job still does, and the one unselected revision
+    // is all that nothing reads.
+    let left = site.history_bytes().await;
+    for execution in gone.into_iter().filter(|gone| *gone != quiet) {
+        let execution = execution.to_string();
+        assert!(left[&execution].protected > 0, "{execution}: {left:?}");
+        assert_eq!(left[&execution], stored[&execution], "{execution}");
+    }
+    let wasted: Vec<_> = left.iter().filter(|(_, held)| held.unused > 0).collect();
+    let [(owner, held)] = wasted[..] else {
+        panic!("one history has unused bytes: {wasted:?}");
+    };
+    assert_eq!(
+        (owner, held.unused),
+        (&approved.to_string(), unused as u64),
+        "{left:?}"
     );
     assert_eq!(
         visible_details(&site.server, &site.editor, &id).await,
@@ -846,7 +953,7 @@ async fn a_retired_page_costs_three_statements_at_any_size() {
             .iter()
             .any(|framing| sql.contains(framing))
     }
-    let capture = StatementCapture::installed(&["verification.retirement", "queued_tenants"]);
+    let capture = StatementCapture::installed(&["verification.retirement", "settled_tenants"]);
     let site = Site::start(agent_turn).await;
     let _ = capture.take();
     async {
@@ -916,7 +1023,7 @@ async fn a_retired_page_costs_three_statements_at_any_size() {
         let kinds: Vec<_> = statements
             .iter()
             .map(|(_, sql)| {
-                if sql.contains("WITH RECURSIVE queued") {
+                if sql.contains("WITH RECURSIVE listed") {
                     "tenants"
                 } else if sql.contains("DELETE") {
                     "remove"
@@ -929,5 +1036,103 @@ async fn a_retired_page_costs_three_statements_at_any_size() {
         assert_eq!(capture.take_submissions(), 1, "{count} jobs");
         assert_eq!(capture.take_tenant_bindings(), 2, "{count} jobs");
     }
+    site.server.shutdown().await.expect("the server stops");
+}
+
+/// A tenant whose jobs keep ending faster than a sweep can look at them keeps
+/// it neither from a quiet tenant listed after a whole page of others, nor
+/// from ending and reporting what it kept.
+///
+/// # Panics
+/// Panics when the tenants do not sort as placed, the quiet tenant's job
+/// stays, or no sweep ends while jobs arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_tenant_never_holds_up_a_sweep() {
+    /// Jobs that arrive at once: several pages, committed sooner than a sweep
+    /// asks Bifrost about one.
+    const ARRIVALS: usize = 16 * PAGE;
+
+    let metrics = wyrd_server::app::metrics::install_recorder().expect("the recorder installs");
+    let site = Site::start(agent_turn).await;
+    // Tenants are listed last first, 64 at a time: the busy one ends the first
+    // page and the quiet one is alone on the second.
+    let busy = site.server.data_tenant_id().as_uuid();
+    let earlier = Uuid::from_u128(busy.as_u128() - (1 << 80));
+    let quiet = DataTenantId::new(earlier).expect("a tenant one millisecond older");
+    let mut others: Vec<_> = (1..64).map(|_| DataTenantId::new_v7().as_uuid()).collect();
+    assert!(others.iter().all(|other| *other > busy));
+
+    let model = site.submit_to(&site.assertion).await;
+    let quiet = site.job_of(quiet).await;
+    let worker = site.worker_within(sweeping(Duration::from_hours(1)));
+    for execution in [model, quiet] {
+        site.until(execution, |row| row.status == "completed").await;
+        site.cleared(execution).await;
+        site.change(
+            execution,
+            "settled_at = statement_timestamp() - INTERVAL '5 minutes'",
+        )
+        .await;
+    }
+    worker.stop().await;
+
+    // Copies of an ended job, of which nothing is published, so a sweep asks
+    // about each and keeps it. Returns one, to copy once the original is gone.
+    let arrive = async |source: Uuid, tenants: &[Uuid]| {
+        let copies: Vec<_> = tenants.iter().map(|_| Uuid::now_v7()).collect();
+        let mut seed = site.pool.begin().await.expect("a seed begins");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys and triggers");
+        let seeded = sqlx::query(
+            "INSERT INTO wyrd.verification_queue \
+             SELECT copy.* \
+               FROM wyrd.verification_queue q, \
+                    unnest($2::uuid[], $3::uuid[]) AS new(execution, tenant), \
+                    jsonb_populate_record(NULL::wyrd.verification_queue, to_jsonb(q) || \
+                        jsonb_build_object('execution_id', new.execution, \
+                                           'data_tenant_id', new.tenant)) AS copy \
+              WHERE q.execution_id = $1",
+        )
+        .bind(source)
+        .bind(&copies)
+        .bind(tenants)
+        .execute(&mut *seed)
+        .await
+        .expect("the jobs seed");
+        assert_eq!(seeded.rows_affected(), tenants.len() as u64);
+        seed.commit().await.expect("the seed commits");
+        copies[0]
+    };
+    others.resize(others.len() + ARRIVALS, busy);
+    let copy = arrive(model.as_uuid(), &others).await;
+    let arriving = [busy; ARRIVALS];
+
+    let worker = site.worker_within(sweeping(Duration::from_millis(200)));
+    let swept = async {
+        site.removed(quiet).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while gauge(
+            &metrics.render(),
+            "wyrd_verification_retained_jobs",
+            "unproven",
+        )
+        .is_none_or(|jobs| jobs < 1.0)
+        {
+            assert!(tokio::time::Instant::now() < deadline, "no sweep ends");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let arrivals = async {
+        loop {
+            arrive(copy, &arriving).await;
+        }
+    };
+    tokio::select! {
+        () = swept => {}
+        () = arrivals => {}
+    }
+    worker.stop().await;
     site.server.shutdown().await.expect("the server stops");
 }

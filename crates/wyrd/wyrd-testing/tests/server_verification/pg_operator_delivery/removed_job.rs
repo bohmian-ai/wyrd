@@ -198,11 +198,13 @@ impl Delivery {
 /// A scheduled failure is delivered after its completed job is removed and
 /// the server restarts: each pending dispatch keeps its identity, is
 /// authorized for its owner, and sends its one request, and the retained
-/// history serves the delivery although the job no longer exists.
+/// history serves the delivery although the job no longer exists. Cancelling
+/// the execution then answers how it ended and leaves both dispatches as they
+/// were.
 ///
 /// # Panics
-/// Panics when a dispatch is stranded, replaced or sent twice, or its status
-/// is not served.
+/// Panics when a dispatch is stranded, replaced or sent twice, its status is
+/// not served, or cancellation changes anything.
 #[tokio::test]
 async fn a_scheduled_failure_is_delivered_after_its_job_is_removed() {
     let delivery = Delivery::start_retired().await;
@@ -231,6 +233,19 @@ async fn a_scheduled_failure_is_delivered_after_its_job_is_removed() {
     }
     let detail = delivery.delivery(rows[&posted.digest].dispatch_id).await;
     assert_eq!(attempts(&detail), [(1, "delivered", None, false)]);
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{run}");
+    let (_, before) = delivery.call(Method::GET, &uri, None).await;
+    let served = before["dispatches"].as_array().map(Vec::len);
+    assert_eq!(served, Some(2), "{before}");
+    let cancel = format!("{uri}/cancel");
+    let (status, body) = delivery.call(Method::POST, &cancel, None).await;
+    assert_eq!(
+        (status, &body["status"]),
+        (StatusCode::OK, &json!("completed")),
+        "{body}"
+    );
+    assert_eq!(delivery.call(Method::GET, &uri, None).await.1, before);
+    assert_eq!(delivery.dispatches(run).await, rows);
     running.stop().await;
 
     let posts = delivery.requests("/slack").await;

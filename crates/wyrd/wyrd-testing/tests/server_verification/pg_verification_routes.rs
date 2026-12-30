@@ -3369,12 +3369,17 @@ pub(crate) async fn visible_details(server: &WyrdTestServer, jwt: &str, executio
 /// details agree with the result on identity and every judgment, and a
 /// repeated read returns the same details without judging again.
 ///
+/// Once the queued execution's job is removed and the server restarts, both
+/// still read the same, and [only the queued one settles a
+/// cancellation](cancels_only_settled_queued_work).
+///
 /// # Panics
 /// Panics when the server fails to start, a fixture write fails, a route
 /// fails to respond, or any compact, detailed, or repeated field differs.
 #[tokio::test(flavor = "current_thread")]
 async fn details_preserve_retained_execution_evidence() {
     let server = WyrdTestServer::builder()
+        .with_verification_retirement_for_test()
         .with_verification_runtime_for_test()
         .start_bound()
         .await
@@ -3449,7 +3454,126 @@ async fn details_preserve_retained_execution_evidence() {
         direct,
         "the direct answer is the compact form of its details"
     );
+
+    let kept = [
+        visible_details(&server, &jwt, &direct_id).await,
+        visible_details(&server, &jwt, &queued).await,
+    ];
+    server.flush_bifrost().await.expect("Scribe flushes");
+    let settled = execution_id(&accepted);
+    server
+        .remove_settled_execution_row(settled)
+        .await
+        .expect("the settled job is removed");
+    let builder = WyrdTestServer::builder().with_verification_runtime_for_test();
+    let server = Box::pin(server.restart_bound(builder))
+        .await
+        .expect("the server restarts");
+    cancels_only_settled_queued_work(&server, [&direct_id, &queued], &verifier).await;
+    let (_, jwt) = user(&server, "vr-details-reader", &["viewer"]).await;
+    for (execution, details) in [&direct_id, &queued].into_iter().zip(&kept) {
+        assert_eq!(&visible_details(&server, &jwt, execution).await, details);
+    }
+    let seed = VerificationFixture::provision(server.state(), server.data_tenant_id())
+        .await
+        .expect("the fixture provisions");
+    let jobs = seed.executions().await.expect("executions read");
+    assert_eq!(jobs, [], "nothing is queued again");
     server.shutdown().await.expect("test server shuts down");
+}
+
+/// With no job left for either of `direct` and `queued`, which both ran
+/// `verifier`, a caller granted `verifier:run` on exactly that Verifier is
+/// answered `completed` each time it cancels the queued one, over HTTP and
+/// MCP, under an audited decision. The direct one is not found, as an unknown
+/// execution is. A reader, a caller granted another Verifier, and another
+/// tenant's administrator are refused.
+///
+/// # Panics
+/// Panics when a cancellation is answered or audited otherwise.
+async fn cancels_only_settled_queued_work(
+    server: &WyrdTestServer,
+    [direct, queued]: [&str; 2],
+    verifier: &CardUid,
+) {
+    const CANCEL: &str = "verification.execution.cancel";
+    const NOT_FOUND: &str = "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND";
+    const DENIED: &str = "WYRD_PERMISSION_403_DENIED_RBAC";
+    let uri = |execution: &str| {
+        format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/cancel")
+    };
+    let cancel = async |jwt: &str, uri: String| {
+        let (status, body) = post(server, jwt, &uri, "{}".to_owned(), None).await;
+        let code = body["code"].as_str().map(str::to_owned);
+        (status, code, body)
+    };
+    let role = "vr_cancel_only";
+    server
+        .seed_role(role, &[Permission::verifier_run_any()])
+        .await
+        .expect("the role seeds");
+    let other = VerificationFixture::provision(server.state(), server.data_tenant_id())
+        .await
+        .expect("the fixture provisions")
+        .verifier("vr-other-verifier", &answer_is_one())
+        .await
+        .expect("another Verifier registers");
+    let (runner, runner_jwt) = user(server, "vr-cancel-runner", &[]).await;
+    bind_at(server, &as_user(runner, &runner_jwt), role, verifier).await;
+    let (elsewhere, elsewhere_jwt) = user(server, "vr-cancel-elsewhere", &[]).await;
+    bind_at(server, &as_user(elsewhere, &elsewhere_jwt), role, &other).await;
+    let (reader, reader_jwt) = user(server, "vr-cancel-reader", &["viewer"]).await;
+
+    let settled = json!({"execution_id": queued, "status": "completed"});
+    let (status, _, body) = cancel(&runner_jwt, uri(queued)).await;
+    assert_eq!((status, &body), (StatusCode::OK, &settled));
+    let request = json!({"execution_id": queued});
+    let answer = mcp_call(server, &runner_jwt, "verification.cancel", &request).await;
+    assert_eq!(
+        answer["result"]["structuredContent"], settled,
+        "a repeat is answered the same: {answer}"
+    );
+    for hidden in [direct, &ExecutionId::new_v7().to_string()] {
+        let (status, code, body) = cancel(&runner_jwt, uri(hidden)).await;
+        assert_eq!(
+            (status, code.as_deref()),
+            (StatusCode::NOT_FOUND, Some(NOT_FOUND)),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        decisions(server, CANCEL, runner).await,
+        vec![run_decision("allowed"); 2]
+    );
+    for (principal, jwt) in [(elsewhere, &elsewhere_jwt), (reader, &reader_jwt)] {
+        let (status, code, body) = cancel(jwt, uri(queued)).await;
+        assert_eq!(
+            (status, code.as_deref()),
+            (StatusCode::FORBIDDEN, Some(DENIED)),
+            "{body}"
+        );
+        assert_eq!(
+            decisions(server, CANCEL, principal).await,
+            [run_decision("denied")]
+        );
+    }
+
+    let tenant = server.seed_tenant("vr-cancel-other").await;
+    let foreign = server
+        .bootstrap_service_in_tenant(tenant.expect("a tenant"), "vr-cancel-admin", &["admin"])
+        .await
+        .expect("the foreign administrator bootstraps");
+    let foreign = server
+        .exchange_api_key(foreign.api_key().expect("an API key"))
+        .await
+        .expect("the key exchanges");
+    let elsewhere = uri(queued).replacen("/test-tenant-1/", "/vr-cancel-other/", 1);
+    let (status, code, body) = cancel(&foreign, elsewhere).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::NOT_FOUND, Some(NOT_FOUND)),
+        "{body}"
+    );
 }
 
 /// Details report absence rather than empty evidence when what they read was

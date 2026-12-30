@@ -195,6 +195,24 @@ impl Site {
         rows
     }
 
+    /// The first page of what `execution` invoked and of what it published, as
+    /// `jwt` reads them.
+    ///
+    /// # Panics
+    /// Panics when either is refused or empty.
+    async fn pages(&self, jwt: &str, execution: ExecutionId) -> [Value; 2] {
+        let mut pages = [Value::Null, Value::Null];
+        for (page, listed) in pages.iter_mut().zip(["invocations", "publications"]) {
+            let request = (Method::GET, format!("{}/{listed}", uri(execution)));
+            let (status, body) = self.send(jwt, request, &Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{listed}: {body}");
+            let items = body["items"].as_array();
+            assert!(items.is_some_and(|items| !items.is_empty()), "{body}");
+            *page = body;
+        }
+        pages
+    }
+
     /// The report `execution` published, as `jwt` downloads it.
     ///
     /// # Panics
@@ -218,8 +236,8 @@ impl Site {
 /// alone counts them without naming their kind, gains nothing by naming
 /// another, and is refused the summary, alone or joined. Nothing answers to
 /// a table executions were once split into. A reader cannot decide the
-/// approval. Once the queue row is retired, the same detail is
-/// served from what was published.
+/// approval. Once the queue row is retired, the same detail, invocations and
+/// publications are served from what was published.
 ///
 /// A published report is the exact File its execution stored. With that
 /// object gone it is refused, although another execution's report holds the
@@ -341,7 +359,9 @@ async fn inspection_follows_the_queue_and_sql_the_publication() {
     assert_eq!(stored[0].sha256, stored[1].sha256, "the same bytes");
     assert_ne!(stored[0].storage_path, stored[1].storage_path);
 
+    let pages = site.pages(&reader, execution).await;
     site.retire(execution).await;
+    assert_eq!(site.pages(&reader, execution).await, pages);
     assert_eq!(site.inspect(execution).await.1, live);
     assert_eq!(site.detail(&reader, execution).await, detail);
     let served = (StatusCode::OK, REPORT.as_bytes().to_vec());

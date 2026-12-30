@@ -28,6 +28,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardUid, ExecutionId, GroupId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::ids::RunId;
+use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_spec::verification::execution::GithubDelivery;
 use wyrd_sql::queries::verifier_executions::ExecutionStatus;
 
@@ -60,6 +61,15 @@ pub(crate) struct Published {
     /// The identity that outcome is still to be recorded under; `None` once
     /// one is visible, or before it ended.
     pub(crate) undelivered: Option<OutcomeKey>,
+}
+
+impl Published {
+    /// The status queued work ended with; `None` for a direct execution,
+    /// which was never queued, and for a version that records no end.
+    pub(crate) fn settled(&self) -> Option<VerificationExecutionStatus> {
+        let ended = self.origin != InputOrigin::Direct && self.lifecycle.terminal.is_some();
+        ended.then_some(self.lifecycle.status)
+    }
 }
 
 /// What a published execution's lifecycle rows name beside their versions.
@@ -311,7 +321,13 @@ impl Said {
             Ok(None) => self.unproven = Some("a version names no parent".to_owned()),
             Err(error) => self.unproven = Some(error.to_string()),
         }
-        self.about = self.about.take().or_else(|| Self::about(batch, row));
+        let about = Self::about(batch, row);
+        if let (Some((said, ..)), Some((origin, ..))) = (&self.about, &about)
+            && said != origin
+        {
+            self.contradicted = Some("published versions name different origins");
+        }
+        self.about = self.about.take().or(about);
         if self.about.is_none() {
             self.contradicted = Some("a published version has no valid summary");
         }
@@ -802,5 +818,67 @@ mod tests {
             read.err().expect("two ends are refused").code(),
             "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
         );
+    }
+
+    /// Only the published end of queued work settles a cancellation whose
+    /// queue row is gone: not a direct call's, however it ended, and not a
+    /// queued version that records no end. Versions that disagree on the
+    /// origin are unavailable, whichever is read first, so a direct call can
+    /// never pass for queued work.
+    ///
+    /// # Panics
+    /// Panics when another record settles, a queued end does not, or
+    /// conflicting origins are served.
+    #[tokio::test]
+    async fn only_a_queued_end_settles_without_its_queue_row() {
+        let execution = ExecutionId::new_v7();
+        // Cancelled before its input was activated.
+        let mut ended = winner(execution);
+        for (column, value) in [
+            ("origin", Some("submitted")),
+            ("status", Some("cancelled")),
+            ("input_digest", None),
+            ("accepted_revision", None),
+            ("accepted_digest", None),
+            ("disposition", Some("error")),
+            ("error_code", Some("cancelled")),
+            ("error_message", Some("the execution was cancelled")),
+            ("result_id", None),
+            ("verdict", None),
+            ("started_at", None),
+        ] {
+            ended = with(ended, column, value);
+        }
+        let direct = with(ended.clone(), "origin", Some("direct"));
+        let mut open = with(ended.clone(), "status", Some("running"));
+        for column in ["disposition", "error_code", "error_message", "ended_at"] {
+            open = with(open, column, None);
+        }
+        for (row, settled) in [
+            (&ended, Some(VerificationExecutionStatus::Cancelled)),
+            (&direct, None),
+            (&open, None),
+        ] {
+            let (read, _) = found(execution, std::slice::from_ref(row)).await;
+            let Ok(Some(Found::Published(published))) = read else {
+                panic!("not served as published: {row:?}");
+            };
+            assert_eq!(published.settled(), settled, "{row:?}");
+        }
+
+        let later = with(ended, "lifecycle_version", Some("2"));
+        let (read, _) = found(execution, &[open.clone(), later.clone()]).await;
+        assert!(
+            matches!(read, Ok(Some(Found::Published(ended))) if ended.settled().is_some()),
+            "an earlier version of the same origin changes nothing"
+        );
+        let direct = with(open, "origin", Some("direct"));
+        for rows in [[direct.clone(), later.clone()], [later, direct]] {
+            let (read, _) = found(execution, &rows).await;
+            assert_eq!(
+                read.err().expect("two origins are refused").code(),
+                "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
+            );
+        }
     }
 }

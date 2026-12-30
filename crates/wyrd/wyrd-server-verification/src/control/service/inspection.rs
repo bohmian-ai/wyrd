@@ -8,8 +8,9 @@
 //! inspects only its executions, and deleting a Card never hides the
 //! history retained under it. Invocation and publication history is queued-only: a
 //! direct execution has none and those reads answer not found. Cancellation
-//! needs the queue row and authorizes `verifier:run` on its Verifier. An
-//! absent or other-tenant execution is the same not-found.
+//! authorizes `verifier:run` on the execution's Verifier; it changes work only
+//! through the queue row, and without one answers the published end of queued
+//! work. An absent or other-tenant execution is the same not-found.
 //! Invocation and publication pages read the execution's accepted state at a
 //! cut their first page fixes, so a listing neither skips nor repeats entries
 //! while the execution progresses, and never returns publication content. A
@@ -44,7 +45,7 @@ use wyrd_spec::verification::state::{
 use wyrd_spec::verification::{
     PublicationName, TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
-use wyrd_sql::TenantConn;
+use wyrd_sql::queries::cards::card_scopes;
 use wyrd_sql::queries::verifier_executions::{ExecutionStatus, PullRequestMember};
 use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path::ValidatedPath;
@@ -334,7 +335,8 @@ struct Inspecting<'c> {
     operation: &'c str,
     /// The audited resource.
     resource: String,
-    /// `read`, or `approve` for an approval decision.
+    /// `read`, `approve` for an approval decision, or `run` for a
+    /// cancellation.
     action: Action,
 }
 
@@ -604,6 +606,12 @@ impl Retained {
         Ok(())
     }
 
+    /// The exact Verifier its input was admitted for; `None` without one.
+    fn verifier(&self) -> Option<CardPermissionScope> {
+        let verifier = &self.admission.as_ref()?.identity.verifier;
+        Some(CardPermissionScope::exact(verifier, verifier.uid.clone()?))
+    }
+
     /// The execution's exact identity, from its state or direct result.
     pub(super) fn identity(&self) -> Option<&ExecutionIdentity> {
         self.state
@@ -652,7 +660,7 @@ pub(super) fn execution_not_found(execution_id: ExecutionId) -> WyrdError {
     }
 }
 
-impl<'a> VerificationControl<'a> {
+impl VerificationControl<'_> {
     /// Refuse, and audit the refusal, when `caller` holds no `resource`
     /// grant for `action` at any scope, before anything is read.
     ///
@@ -689,58 +697,6 @@ impl<'a> VerificationControl<'a> {
             operation,
             resource,
         )
-    }
-
-    /// Open the caller's tenant transaction, read queued `execution_id`, and
-    /// authorize Verifier `action` on its Verifier for `operation`.
-    ///
-    /// # Errors
-    /// Returns [`WyrdError::PermissionDeniedRbac`] without the grant,
-    /// [`WyrdError::VerificationExecutionNotFound`] when the tenant has no
-    /// such queued execution, and a registry error when a read fails.
-    async fn authorized(
-        &self,
-        caller: &Caller,
-        execution_id: ExecutionId,
-        action: Action,
-        operation: &str,
-    ) -> Result<(TenantConn<'a>, ExecutionStatus), WyrdError> {
-        let resource = format!("verification.execution:{execution_id}");
-        self.require_operation(
-            caller,
-            Resource::Verifier,
-            action.clone(),
-            operation,
-            &resource,
-        )?;
-        let mut conn = self
-            .state
-            .registry_tenant_conn(caller.data_tenant_id)
-            .await?;
-        let status = self
-            .queue
-            .execution_status(&mut conn, execution_id)
-            .await
-            .map_err(registry_db_error)?
-            .ok_or_else(|| execution_not_found(execution_id))?;
-        let verifier = status
-            .verifier_scope
-            .clone()
-            .ok_or_else(|| execution_not_found(execution_id))?;
-        let required = Permission {
-            resource: Resource::Verifier,
-            action,
-            scope: PermissionScope::Card(verifier),
-        };
-        audit::authorize(
-            &self.state.auth,
-            self.state.bifrost.scribe_outbox(),
-            caller,
-            &required,
-            operation,
-            &resource,
-        )?;
-        Ok((conn, status))
     }
 
     /// Read `execution_id` as the tenant's SYSTEM principal serving `caller`,
@@ -995,14 +951,7 @@ impl<'a> VerificationControl<'a> {
         query: AuthorizedQueryRunner,
     ) -> Result<Retained, WyrdError> {
         let mut retained = Retained::of_published(found, query);
-        let identity = retained.admission.as_ref().map(|input| &input.identity);
-        self.authorize_action(
-            read,
-            identity.and_then(|identity| {
-                let uid = identity.verifier.uid.clone()?;
-                Some(CardPermissionScope::exact(&identity.verifier, uid))
-            }),
-        )?;
+        self.authorize_action(read, retained.verifier())?;
         if read.operation == GET_EXECUTION || !read.reading() {
             retained.query = self.beside(read, retained.query, &retained.state).await?;
             retained.decisions = self.decided(read, &retained.query, &retained.state).await?;
@@ -1512,40 +1461,132 @@ impl<'a> VerificationControl<'a> {
     /// The queue publishes the change, and a `pull_request` execution's GitHub
     /// delivery of the cancellation starts in the background. Settled work
     /// keeps its status, result, and publications, so a repeat answers the
-    /// current status.
+    /// current status, from its published end once its queue row is gone.
     ///
     /// # Errors
     /// [`WyrdError::VerificationWrongTarget`] on a target that does not run
-    /// queued work, the errors of [`Self::retained`] for `verifier:run`, and
-    /// a registry error when the update or commit fails.
+    /// queued work, [`WyrdError::PermissionDeniedRbac`] without `verifier:run`
+    /// on the execution's exact Verifier,
+    /// [`WyrdError::VerificationExecutionNotFound`] when the tenant has
+    /// neither its queue row nor a proven published end of it as queued work,
+    /// a registry error when a read, the update or the commit fails, and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when its published end
+    /// cannot be read now.
     pub async fn cancel(
         &self,
         caller: &Caller,
         execution_id: ExecutionId,
     ) -> Result<CancelExecutionResponse, WyrdError> {
         self.state.settings.role.require_queued(CANCEL)?;
-        let (mut conn, _) = self
-            .authorized(caller, execution_id, Action::Run, CANCEL)
-            .await?;
-        let cancelled = self
-            .queue
-            .cancel(&mut conn, execution_id)
-            .await
-            .map_err(registry_db_error)?;
-        let status = self
-            .queue
-            .execution_status(&mut conn, execution_id)
-            .await
-            .map_err(registry_db_error)?
-            .ok_or_else(|| execution_not_found(execution_id))?;
-        conn.commit().await.map_err(registry_db_error)?;
-        if cancelled && status.state.pull_request.is_some() {
-            GithubDeliveries::spawn(self.state.clone(), caller.data_tenant_id, execution_id);
-        }
+        let read = Inspecting {
+            caller,
+            execution_id,
+            operation: CANCEL,
+            resource: format!("verification.execution:{execution_id}"),
+            action: Action::Run,
+        };
+        self.require_operation(
+            caller,
+            Resource::Verifier,
+            Action::Run,
+            CANCEL,
+            &read.resource,
+        )?;
+        let status = match self.cancel_queued(&read).await? {
+            Some(status) => status,
+            // Boxed: only work the queue forgot awaits this read.
+            None => Box::pin(self.settled(&read)).await?,
+        };
         Ok(CancelExecutionResponse {
             execution_id,
-            status: status.state.status,
+            status,
         })
+    }
+
+    /// Cancel `read`'s execution through its queue row, whose Verifier is
+    /// authorized, and return the status that commits; `None` when the queue
+    /// holds no row, or lost it to retirement before the status was read.
+    ///
+    /// # Errors
+    /// The errors of [`Self::cancel`].
+    async fn cancel_queued(
+        &self,
+        read: &Inspecting<'_>,
+    ) -> Result<Option<VerificationExecutionStatus>, WyrdError> {
+        let tenant = read.caller.data_tenant_id;
+        let mut conn = self.state.registry_tenant_conn(tenant).await?;
+        let queued = self
+            .queue
+            .execution_row(&mut conn, read.execution_id)
+            .await
+            .map_err(registry_db_error)?;
+        let Some(queued) = queued else {
+            conn.commit().await.map_err(registry_db_error)?;
+            return Ok(None);
+        };
+        self.authorize_action(read, queued.verifier_scope)?;
+        let cancelled = self
+            .queue
+            .cancel(&mut conn, read.execution_id)
+            .await
+            .map_err(registry_db_error)?;
+        let current = self
+            .queue
+            .execution_row(&mut conn, read.execution_id)
+            .await
+            .map_err(registry_db_error)?;
+        conn.commit().await.map_err(registry_db_error)?;
+        if cancelled && queued.state.pull_request.is_some() {
+            GithubDeliveries::spawn(self.state.clone(), tenant, read.execution_id);
+        }
+        Ok(current.map(|current| current.state.status))
+    }
+
+    /// The status queued work ended with, as published, for a cancellation
+    /// that found no queue row. Nothing is written.
+    ///
+    /// The exact Verifier authorized is the one its input admitted. Work that
+    /// ended before its input was activated names only the Verifier's UID, so
+    /// its registered Card, deleted or not, supplies the rest.
+    ///
+    /// # Errors
+    /// The errors of [`Self::cancel`].
+    async fn settled(
+        &self,
+        read: &Inspecting<'_>,
+    ) -> Result<VerificationExecutionStatus, WyrdError> {
+        let tenant = read.caller.data_tenant_id;
+        let query = self
+            .records(tenant, Some(read.caller), &HISTORY_TABLES)
+            .await?;
+        // The parent need only be proven: cancelling never required reading it.
+        let found = PublishedReader::new(&query, tenant, self.state.resources.memory())
+            .read(
+                read.execution_id,
+                |_| Ok(()),
+                || std::future::ready(Ok(None)),
+            )
+            .await?;
+        let Some(Found::Published(published)) = found else {
+            return Err(execution_not_found(read.execution_id));
+        };
+        let status = published
+            .settled()
+            .ok_or_else(|| execution_not_found(read.execution_id))?;
+        let verifier = published.summary.verifier.clone();
+        let retained = Retained::of_published(*published, query);
+        let verifier = match (retained.verifier(), verifier) {
+            (Some(verifier), _) => Some(verifier),
+            (None, Some(uid)) => {
+                let mut conn = self.state.registry_tenant_conn(tenant).await?;
+                let mut scopes = card_scopes(&mut conn, std::slice::from_ref(&uid)).await?;
+                conn.commit().await.map_err(registry_db_error)?;
+                scopes.remove(&uid)
+            }
+            (None, None) => None,
+        };
+        self.authorize_action(read, verifier)?;
+        Ok(status)
     }
 }
 

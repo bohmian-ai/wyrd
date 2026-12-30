@@ -31,7 +31,8 @@ impl VerificationControl<'_> {
     /// must be one its accepted state recorded. A decision
     /// already accepted for the occurrence replays its receipt when the same
     /// actor sends the same decision and reason, and refuses otherwise; a
-    /// replay makes the execution due again, as a decision does. An
+    /// replay makes an execution the queue still holds due again, as a decision
+    /// does, and needs no queue row once the execution's end is published. An
     /// undecided occurrence whose step a speculative guard discarded or
     /// blocked is refused as expired, since no decision of it is used. A new
     /// decision is accepted only while the execution is unfinished and before
@@ -111,7 +112,9 @@ impl VerificationControl<'_> {
         let custody = ApprovalDecisions::new(self.state, tenant);
         if let Some(held) = retained.decisions.get(&approval_id) {
             let receipt = replay(held, caller, &request)?;
-            self.wake_decided(tenant, execution_id).await;
+            if retained.queued.is_some() {
+                self.wake_decided(tenant, execution_id).await;
+            }
             return Ok(receipt);
         }
         if retained.withdrawn(recorded) {

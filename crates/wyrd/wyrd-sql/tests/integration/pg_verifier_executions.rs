@@ -4505,6 +4505,10 @@ async fn lost_completions_extract_nothing(fixture: PgFixture) {
             .expect("stale completion answers"),
         Settlement::StaleLease
     );
+    assert!(
+        !source_extracted(&mut conn, current.lease.execution_id).await,
+        "a lost lease marks nothing"
+    );
     assert_eq!(
         queue
             .complete(
@@ -4529,6 +4533,10 @@ async fn lost_completions_extract_nothing(fixture: PgFixture) {
             .await
             .expect("stale batched completion answers"),
         [Settlement::StaleLease]
+    );
+    assert!(
+        !source_extracted(&mut conn, current.lease.execution_id).await,
+        "a lost lease marks nothing, batched"
     );
     assert_eq!(
         queue

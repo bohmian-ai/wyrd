@@ -327,13 +327,20 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
         assert_eq!(replayed.pins, requested);
         assert!(replayed.deactivated, "a newer source superseded it");
 
+        let limit = u32::try_from(count).expect("small");
         let due = queue
-            .current_pull_request_executions(&mut conn)
+            .current_pull_request_executions(&mut conn, None, limit)
             .instrument(span())
             .await
             .expect("the due reviews read");
         assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
-        assert_eq!(&due, second, "only the current generation is delivered");
+        let mut current = second.clone();
+        current.sort_unstable();
+        assert_eq!(
+            due.iter().map(|due| due.execution_id).collect::<Vec<_>>(),
+            current,
+            "only the current generation is delivered"
+        );
 
         let member = queue
             .pull_request_member(&mut conn, first[0])
@@ -367,7 +374,7 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
         );
         conn.commit().await.expect("the reviews commit");
 
-        let tenants = queue.tenants_with_pull_requests(fixture.operator_pool());
+        let tenants = queue.tenants_with_pull_requests(fixture.operator_pool(), None, 64);
         assert_eq!(
             tenants.await.expect("the tenants read"),
             [fixture.data_tenant_id()]
@@ -400,7 +407,9 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
             .expect("the pull request closes");
         assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
         assert!(cancelled.is_empty(), "nothing unfinished is left to cancel");
-        let due = queue.current_pull_request_executions(&mut conn).await;
+        let due = queue
+            .current_pull_request_executions(&mut conn, None, limit)
+            .await;
         assert_eq!(due.expect("the due reviews read"), []);
         let baseline = queue.pull_request_baseline(&mut conn, second[0]).await;
         assert!(
@@ -412,4 +421,296 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
         writes.iter().all(|statements| *statements == writes[0]),
         "a generation is admitted in the same statements at any size: {writes:?}"
     );
+}
+
+/// Recovery walks the executions due for delivery a page at a time: the oldest
+/// generation first, each execution once, however the pages cut a generation,
+/// and nothing after the last. A superseded generation is never listed.
+///
+/// # Panics
+/// Panics when a page repeats, misses or reorders an execution.
+#[tokio::test]
+async fn reviews_due_for_delivery_are_walked_in_pages() {
+    for fixture in [
+        PgFixture::start().await.expect("fixture starts"),
+        retirement().await,
+    ] {
+        let actor = actor(fixture.data_tenant_id());
+        let queue = VerifierExecutionQueue::default();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let (_, bindings) = repository_with_bindings(&mut conn, &actor, 3).await;
+        let targets = pr_targets(&mut conn, actor.id, &bindings).await;
+        let mut expected = Vec::new();
+        for (number, head) in [(9, "a"), (8, "a"), (7, "a"), (7, "c")] {
+            let observed = database_now(&mut conn).await;
+            let mut pins = pins(head);
+            pins.source.number = number;
+            let (mut reserved, superseded) = queue
+                .reserve_pull_request(&mut conn, &pins, observed, &targets)
+                .await
+                .expect("the generation reserves")
+                .outcome;
+            let replaced: Vec<_> = superseded.iter().map(|ended| ended.execution_id).collect();
+            expected.retain(|execution| !replaced.contains(execution));
+            reserved.sort_unstable();
+            expected.extend(reserved);
+        }
+        assert_eq!(expected.len(), 9);
+
+        for limit in [1, 2, 9] {
+            let (mut walked, mut last) = (Vec::new(), None);
+            loop {
+                let page = queue
+                    .current_pull_request_executions(&mut conn, last, limit)
+                    .await
+                    .expect("a page reads");
+                assert!(page.len() <= limit as usize, "{page:?}");
+                let Some(end) = page.last() else { break };
+                last = Some(*end);
+                walked.extend(page.iter().map(|due| due.execution_id));
+            }
+            assert_eq!(walked, expected, "{limit}");
+        }
+    }
+}
+
+/// Recovery walks the tenants holding a current review a page at a time, each
+/// once in key order and each page in one statement, whether one tenant holds
+/// reviews or fifty. A workspace being deleted, and a tenant whose every
+/// review ended, are passed over without ending the walk.
+///
+/// # Panics
+/// Panics when a page repeats, misses or reorders a tenant, or its statement
+/// count grows.
+#[tokio::test]
+async fn tenants_due_for_delivery_are_walked_in_pages() {
+    const TABLES: [&str; 1] = ["verification_pr_members"];
+    let capture = StatementCapture::installed(&["measured"]);
+    for count in [1_usize, 50] {
+        let fixture = retirement().await;
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut tenants = Vec::new();
+        for index in 0..count + 2 {
+            let slug = format!("reviewed-{index}");
+            tenants.push(fixture.seed_additional_tenant(&slug).await.expect("seeds"));
+        }
+        tenants.sort_unstable();
+        let (deleted, ended) = (tenants.remove(0), tenants.remove(count / 2));
+        let held: Vec<_> = tenants.iter().map(DataTenantId::as_uuid).collect();
+        sqlx::query(
+            "INSERT INTO wyrd.verification_pr_members (
+                 data_tenant_id, execution_id, binding_id, observed_at, deactivated_at, card_uid,
+                 sub_principal_id, act_principal_id, review)
+             SELECT tenant, gen_random_uuid(), gen_random_uuid(), now(),
+                    CASE WHEN tenant = $2 THEN now() END, tenant, tenant, tenant,
+                    jsonb_build_object(
+                        'host', 'github.com', 'repository_id', '42', 'number', g,
+                        'generation', gen_random_uuid(),
+                        'verifier', jsonb_build_object('name', 'review', 'uid', gen_random_uuid()))
+               FROM unnest($1 || $2 || $3) AS tenant, generate_series(1, 2) AS g",
+        )
+        .bind(&held)
+        .bind(ended.as_uuid())
+        .bind(deleted.as_uuid())
+        .execute(&superuser)
+        .await
+        .expect("members seed");
+        sqlx::query(
+            "INSERT INTO platform.workspace_deletions (
+                 data_tenant_id, revision, origin, state, requested_by, requested_at)
+             VALUES ($1, 1, 'operator_approval', 'pending', $1, now())",
+        )
+        .bind(deleted.as_uuid())
+        .execute(&superuser)
+        .await
+        .expect("the deletion seeds");
+
+        let queue = VerifierExecutionQueue::default();
+        let operator = fixture.operator_pool();
+        for limit in [u32::try_from(count).expect("small"), 1] {
+            let (mut walked, mut last) = (Vec::new(), None);
+            loop {
+                capture.take();
+                let page = queue
+                    .tenants_with_pull_requests(operator, last, limit)
+                    .instrument(tracing::info_span!("measured"))
+                    .await
+                    .expect("a page reads");
+                assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
+                assert!(page.len() <= limit as usize, "{page:?}");
+                let Some(end) = page.last() else { break };
+                last = Some(*end);
+                walked.extend(page);
+            }
+            assert_eq!(walked, tenants, "{limit} of {count}");
+        }
+    }
+}
+
+/// Evidence published for a commit subscribes the bindings the selected policy
+/// owns and every unfinished review member of that commit, although the policy
+/// no longer binds what the member runs, and wakes exactly the parked members
+/// of the Verifiers that accepted it. A review of another commit, an ended
+/// review and another tenant's are neither subscribed nor woken. Each costs one
+/// statement whether one member is parked or fifty.
+///
+/// # Panics
+/// Panics when a subscriber or a woken execution differs, or a statement count
+/// grows.
+#[tokio::test]
+async fn evidence_reaches_the_members_of_its_commit_in_one_statement_at_any_size() {
+    const TABLES: [&str; 1] = ["verification_pr_members"];
+    let capture = StatementCapture::installed(&["measured"]);
+    let span = || tracing::info_span!("measured");
+    let repository = RepositoryId::new("42").expect("valid repository id");
+    let head = "a".repeat(40);
+    let commit = ("github.com", &repository, head.as_str());
+    for count in [1_usize, 50] {
+        let fixture = retirement().await;
+        let other = fixture
+            .seed_additional_tenant("evidence-members-other")
+            .await
+            .expect("second tenant seeds");
+        let actor = actor(fixture.data_tenant_id());
+        let queue = VerifierExecutionQueue::default();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        // The members keep the first policy's bindings; the selected policy
+        // binds one Verifier none of them runs.
+        let (_, bindings) = repository_with_bindings(&mut conn, &actor, count).await;
+        let targets = pr_targets(&mut conn, actor.id, &bindings).await;
+        let selected = insert_card(&mut conn, &actor, &service_card("acme-selected")).await;
+        let verifier = register_verifier(&mut conn, &actor, "selected", custom_drift()).await;
+        project_bindings(
+            &mut conn,
+            &selected,
+            &CardKind::Repository,
+            &[NewBinding {
+                subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
+                card_uid: selected.clone(),
+                verifier_card_uid: verifier.clone(),
+                trigger_digest: "sha256:pull-request".to_owned(),
+                reactions: Vec::new(),
+                activation: BindingActivation::PullRequest,
+            }],
+        )
+        .await
+        .expect("the selected binding projects");
+
+        // Pull request 7 waits at the commit, 8 waits at another, and 9
+        // closed at the commit.
+        let mut waiting = Vec::new();
+        for (number, head) in [(7, "a"), (8, "c"), (9, "a")] {
+            let observed = database_now(&mut conn).await;
+            let mut pins = pins(head);
+            pins.source.number = number;
+            let (reserved, _) = queue
+                .reserve_pull_request(&mut conn, &pins, observed, &targets)
+                .await
+                .expect("the generation reserves")
+                .outcome;
+            queue
+                .activate_pull_requests(&mut conn, &handoff(&reserved))
+                .await
+                .expect("the generation activates");
+            waiting.push(reserved);
+        }
+        let closed = PullRequestKey {
+            number: 9,
+            ..pr_key(&repository)
+        };
+        let now = database_now(&mut conn).await;
+        let cancelled = queue
+            .deactivate_pull_request(&mut conn, closed, now, PullRequestEnd::Closed)
+            .await
+            .expect("the pull request closes");
+        assert_eq!(cancelled.len(), count);
+        sqlx::query(
+            "UPDATE wyrd.verification_queue SET next_attempt_at = now() + INTERVAL '1 hour'
+              WHERE status = 'pending'",
+        )
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the consumers park");
+
+        let mut admitted = BTreeSet::new();
+        for execution in &waiting[0] {
+            let stored = status(&queue, &mut conn, *execution).await;
+            admitted.insert((stored.verifier_card_uid, stored.card_uid));
+        }
+        assert_eq!(admitted.len(), count);
+        let chosen = BTreeSet::from([(verifier.clone(), selected.clone())]);
+        assert!(admitted.is_disjoint(&chosen));
+
+        for (policy, expected) in [
+            (Some(&selected), &admitted | &chosen),
+            (None, admitted.clone()),
+        ] {
+            capture.take();
+            let subscribers = queue
+                .evidence_subscribers(&mut conn, policy, commit)
+                .instrument(span())
+                .await
+                .expect("the subscribers read");
+            assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
+            assert_eq!(subscribers, expected, "{count}");
+        }
+
+        // Another Verifier's acceptance wakes nothing.
+        let woken = queue
+            .wake_evidence_consumers(&mut conn, commit, &[verifier])
+            .await;
+        assert_eq!(woken.expect("the wake runs"), []);
+        let accepted: Vec<_> = admitted.iter().map(|(ran, _)| ran.clone()).collect();
+        capture.take();
+        let mut woken = queue
+            .wake_evidence_consumers(&mut conn, commit, &accepted)
+            .instrument(span())
+            .await
+            .expect("the wake runs");
+        assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
+        woken.sort_unstable();
+        let mut parked = waiting[0].clone();
+        parked.sort_unstable();
+        assert_eq!(woken, parked, "exactly the commit's parked members");
+        let claimed = queue
+            .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 200)
+            .await
+            .expect("claim runs");
+        let mut claimed: Vec<_> = claimed.iter().map(|due| due.lease.execution_id).collect();
+        claimed.sort_unstable();
+        assert_eq!(
+            claimed, parked,
+            "every woken member is due, and nothing else"
+        );
+
+        conn.commit().await.expect("the reviews commit");
+        let mut foreign = fixture
+            .tenant_conn_for(other)
+            .await
+            .expect("another tenant connects");
+        let subscribers = queue.evidence_subscribers(&mut foreign, None, commit).await;
+        assert_eq!(
+            subscribers.expect("its own subscribers read"),
+            BTreeSet::new(),
+            "another tenant sees none of the unfinished members"
+        );
+        foreign
+            .commit()
+            .await
+            .expect("the other tenant's read ends");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        for execution in &parked {
+            queue
+                .cancel(&mut conn, *execution)
+                .await
+                .expect("cancel applies");
+        }
+        let subscribers = queue.evidence_subscribers(&mut conn, None, commit).await;
+        assert_eq!(
+            subscribers.expect("the subscribers read"),
+            BTreeSet::new(),
+            "a settled member no longer subscribes"
+        );
+    }
 }

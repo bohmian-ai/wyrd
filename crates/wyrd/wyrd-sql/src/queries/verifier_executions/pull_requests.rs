@@ -25,6 +25,8 @@
 //! parked work alike, while settled history keeps its pins.
 // raw-query grep allowlist: verifier execution tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use sqlx::types::{Json, Uuid};
 use sqlx::{Error as SqlxError, Row as _};
@@ -163,41 +165,70 @@ pub(crate) const HOLD_MEMBERS_SQL: &str = concat!(
       WHERE e.execution_id = ANY($1)"
 );
 
-/// Every tenant holding an execution of a PR generation not deactivated.
-pub(crate) const PULL_REQUEST_TENANTS_INSTALLED_SQL: &str =
-    "SELECT DISTINCT data_tenant_id FROM wyrd.verification_queue
-      WHERE origin = 'pull_request' AND pr_deactivated_at IS NULL
-        AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
-                                    WHERE state <> 'restored')";
+/// The next `$2` tenants after `$1`, in key order, for which `$held`
+/// finds a row, leaving out a workspace being deleted. Each tenant is probed
+/// once, so a page never costs the reviews its tenants hold.
+macro_rules! review_tenants_sql {
+    ($held:literal) => {
+        concat!(
+            "SELECT t.data_tenant_id
+       FROM platform.tenants t
+      CROSS JOIN LATERAL (",
+            $held,
+            " LIMIT 1) held
+      WHERE t.data_tenant_id
+            > COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+        AND COALESCE((SELECT d.state FROM platform.workspace_deletions d
+                       WHERE d.data_tenant_id = t.data_tenant_id), 'restored') = 'restored'
+      ORDER BY t.data_tenant_id
+      LIMIT $2"
+        )
+    };
+}
+
+/// One page of the tenants holding an execution of a PR generation not
+/// deactivated.
+pub(crate) const PULL_REQUEST_TENANTS_INSTALLED_SQL: &str = review_tenants_sql!(
+    "SELECT 1 FROM wyrd.verification_queue e
+         WHERE e.data_tenant_id = t.data_tenant_id
+           AND e.origin = 'pull_request' AND e.pr_deactivated_at IS NULL"
+);
 
 /// The same tenants, by the review members they hold.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) const PULL_REQUEST_TENANTS_SQL: &str =
-    "SELECT DISTINCT data_tenant_id FROM wyrd.verification_pr_members
-      WHERE deactivated_at IS NULL
-        AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
-                                    WHERE state <> 'restored')";
+pub(crate) const PULL_REQUEST_TENANTS_SQL: &str = review_tenants_sql!(
+    "SELECT 1 FROM wyrd.verification_pr_members m
+         WHERE m.data_tenant_id = t.data_tenant_id AND m.deactivated_at IS NULL"
+);
 
-/// Every execution of each PR's newest generation that is not deactivated,
-/// oldest observation first.
+/// The next `$3` executions, after execution `$2` observed at `$1`, of each
+/// PR's newest generation that is not deactivated, oldest observation first.
 pub(crate) const CURRENT_EXECUTIONS_INSTALLED_SQL: &str =
-    "SELECT e.execution_id FROM wyrd.verification_queue e
+    "SELECT e.execution_id, e.pr_observed_at AS observed_at FROM wyrd.verification_queue e
       WHERE e.origin = 'pull_request' AND e.pr_deactivated_at IS NULL
+        AND (e.pr_observed_at, e.execution_id)
+            > (COALESCE($1::timestamptz, '-infinity'),
+               COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid))
         AND e.pr_observed_at = (
             SELECT max(c.pr_observed_at) FROM wyrd.verification_queue c
              WHERE c.origin = 'pull_request'
                AND c.pull_request->>'host' = e.pull_request->>'host'
                AND c.pull_request->>'repository_id' = e.pull_request->>'repository_id'
                AND (c.pull_request->>'number')::bigint = (e.pull_request->>'number')::bigint)
-      ORDER BY e.pr_observed_at, e.execution_id";
+      ORDER BY e.pr_observed_at, e.execution_id
+      LIMIT $3";
 
 /// The same executions, whether or not their jobs still exist. A newer
 /// generation deactivates every older one, so no other member is active.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) const CURRENT_EXECUTIONS_SQL: &str =
-    "SELECT execution_id FROM wyrd.verification_pr_members
+    "SELECT execution_id, observed_at FROM wyrd.verification_pr_members
       WHERE deactivated_at IS NULL
-      ORDER BY observed_at, execution_id";
+        AND (observed_at, execution_id)
+            > (COALESCE($1::timestamptz, '-infinity'),
+               COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid))
+      ORDER BY observed_at, execution_id
+      LIMIT $3";
 
 /// Cancel the PR's unfinished executions with error `$4`, fencing their
 /// workers as [`super::CANCEL_SQL`] does, and mark every generation not yet
@@ -341,20 +372,23 @@ pub(crate) const SUBSCRIBERS_INSTALLED_SQL: &str = "
 ";
 
 /// The same subscribers, whose admitted executions are the review members of
-/// that head commit.
+/// that head commit, each as often as it subscribes and in no order. Each
+/// member's job is probed by its own key, never joined from the queue.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) const SUBSCRIBERS_SQL: &str = "
     SELECT verifier_card_uid, card_uid
       FROM wyrd.verification_bindings
      WHERE owner_card_uid = $1 AND activation = 'pull_request'
-    UNION
+    UNION ALL
     SELECT m.verifier_card_uid, m.card_uid
       FROM wyrd.verification_pr_members m
-      JOIN wyrd.verification_queue e ON e.execution_id = m.execution_id
+     CROSS JOIN LATERAL (
+           SELECT 1 FROM wyrd.verification_queue e
+            WHERE e.execution_id = m.execution_id
+              AND e.status IN ('pending', 'retrying', 'running')
+            LIMIT 1) unfinished
      WHERE m.host = $2 AND m.repository_id = $3 AND m.deactivated_at IS NULL
        AND m.review->'head'->>'sha' = $4
-       AND e.status IN ('pending', 'retrying', 'running')
-     ORDER BY verifier_card_uid, card_uid
 ";
 
 /// Make the queued executions of Verifiers `$4` admitted for commit `$3` of
@@ -721,6 +755,16 @@ pub struct PullRequestTarget {
     pub authority: Result<ExecutionAuthority, (Attribution, VerificationError)>,
 }
 
+/// An execution of a pull request's current generation, and its place in the
+/// order delivery recovery visits them: the cursor of the page after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentExecution {
+    /// When its generation was observed.
+    pub observed_at: DateTime<Utc>,
+    /// The execution.
+    pub execution_id: ExecutionId,
+}
+
 /// What a review member keeps of its execution once its job is gone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PullRequestMember {
@@ -982,7 +1026,8 @@ impl VerifierExecutionQueue {
     /// evidence for `commit` of `repository_id` on `host`: the
     /// `pull_request` bindings of `selected`, the Repository Card version
     /// selected for the repository when there is one, and every unfinished
-    /// execution admitted for that head commit.
+    /// execution admitted for that head commit. Each pair is returned once,
+    /// in Verifier and then subject order.
     ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
@@ -992,7 +1037,7 @@ impl VerifierExecutionQueue {
         conn: &mut TenantConn<'_>,
         selected: Option<&CardUid>,
         (host, repository_id, commit): (&str, &RepositoryId, &str),
-    ) -> Result<Vec<(CardUid, CardUid)>, SqlxError> {
+    ) -> Result<BTreeSet<(CardUid, CardUid)>, SqlxError> {
         timed("evidence_subscribers", async {
             let rows = sqlx::query(conn.verification().evidence_subscribers)
                 .bind(selected.map(CardUid::as_uuid))
@@ -1373,8 +1418,9 @@ impl VerifierExecutionQueue {
         .await
     }
 
-    /// Every tenant holding an execution of a PR generation that is not
-    /// deactivated, for delivery recovery to visit.
+    /// The next `limit` tenants after `after`, in key order, holding an
+    /// execution of a PR generation that is not deactivated, for delivery
+    /// recovery to visit. An empty page ends the walk.
     ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
@@ -1383,9 +1429,13 @@ impl VerifierExecutionQueue {
     pub async fn tenants_with_pull_requests(
         &self,
         operator: &OperatorPool,
+        after: Option<DataTenantId>,
+        limit: u32,
     ) -> Result<Vec<DataTenantId>, SqlxError> {
         timed("pull_request_tenants", async {
             let rows: Vec<Uuid> = sqlx::query_scalar(operator.verification().review_tenants)
+                .bind(after.map(|tenant| tenant.as_uuid()))
+                .bind(i64::from(limit))
                 .fetch_all(operator.pool())
                 .await?;
             rows.into_iter()
@@ -1395,9 +1445,10 @@ impl VerifierExecutionQueue {
         .await
     }
 
-    /// Every execution of each of the tenant's PRs' newest generation that
-    /// is not deactivated: the executions whose GitHub delivery may still
-    /// be outstanding.
+    /// The next `limit` executions after `after` of each of the tenant's PRs'
+    /// newest generation that is not deactivated: the executions whose GitHub
+    /// delivery may still be outstanding, oldest observation first. An empty
+    /// page ends the walk.
     ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
@@ -1405,13 +1456,23 @@ impl VerifierExecutionQueue {
     pub async fn current_pull_request_executions(
         &self,
         conn: &mut TenantConn<'_>,
-    ) -> Result<Vec<ExecutionId>, SqlxError> {
+        after: Option<CurrentExecution>,
+        limit: u32,
+    ) -> Result<Vec<CurrentExecution>, SqlxError> {
         timed("pull_request_current", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(conn.verification().current_reviews)
+            let rows = sqlx::query(conn.verification().current_reviews)
+                .bind(after.map(|last| last.observed_at))
+                .bind(after.map(|last| last.execution_id.as_uuid()))
+                .bind(i64::from(limit))
                 .fetch_all(&mut **conn.transaction())
                 .await?;
-            rows.into_iter()
-                .map(|id| stored(ExecutionId::new(id)))
+            rows.iter()
+                .map(|row| {
+                    Ok(CurrentExecution {
+                        observed_at: row.try_get("observed_at")?,
+                        execution_id: stored(ExecutionId::new(row.try_get("execution_id")?))?,
+                    })
+                })
                 .collect()
         })
         .await

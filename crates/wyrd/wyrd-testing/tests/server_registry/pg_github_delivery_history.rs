@@ -16,6 +16,7 @@ use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -147,13 +148,14 @@ impl Owner {
 }
 
 /// Run the one scan a restarted owner makes, to its end: every execution
-/// without an outcome is delivered when this returns.
+/// without an outcome is delivered when this returns. It reads one tenant and
+/// one execution at a time, so each execution is found on its own page.
 ///
 /// # Panics
 /// Panics when the executions cannot be listed.
 async fn scan(deployment: &Deployment) {
     let state = deployment.server.state().verification_state();
-    GithubDeliveries::deliver_missing(state, &CancellationToken::new())
+    GithubDeliveries::deliver_missing(state, 1, &CancellationToken::new())
         .await
         .expect("the scan ends");
 }
@@ -255,6 +257,29 @@ async fn selected(deployment: &Deployment, execution: Uuid) -> Option<(i64, Stri
     .await
     .expect("the queue row reads");
     revision.zip(digest.map(hex::encode))
+}
+
+/// The digest naming the reservation of `execution`, which never selected an
+/// input: its tenant, execution and admission instant.
+///
+/// # Panics
+/// Panics when the queue holds no such row.
+async fn reservation_digest(deployment: &Deployment, execution: Uuid) -> String {
+    let pool = deployment.server.pg_fixture().superuser_pool();
+    let admitted: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT admission_at FROM wyrd.verification_queue WHERE execution_id = $1",
+    )
+    .bind(execution)
+    .fetch_one(&pool.expect("superuser pool opens"))
+    .await
+    .expect("the queue row reads");
+    let digest = Sha256::new()
+        .chain_update(b"wyrd.verification.github_delivery.reservation.v1")
+        .chain_update(deployment.server.data_tenant_id().as_uuid().as_bytes())
+        .chain_update(execution.as_bytes())
+        .chain_update(admitted.timestamp_micros().to_be_bytes())
+        .finalize();
+    hex::encode(digest)
 }
 
 /// The execution whose Check is named `name`, with that Check's id.
@@ -506,19 +531,28 @@ async fn a_restarted_server_delivers_a_completed_review_whose_job_is_removed() {
 
 /// A review is cancelled before its input is acknowledged, and its job is
 /// removed. Its outcome is recorded once under the reservation's own identity,
-/// selecting nothing, although that input did arrive late.
+/// selecting nothing, although that input did arrive late. An earlier pull
+/// request's review, already delivered, fills the page before it and is sent
+/// nothing more.
 ///
 /// # Panics
-/// Panics when it is sent more than once, is lost, or runs anything.
+/// Panics when it is sent more than once, is lost behind the delivered review,
+/// or runs anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_reservation_whose_job_is_removed_is_delivered_once() {
     let mut deployment = start_retired(&[("review", located())]).await;
+    let earlier = deployment.admit(&sha('a'), "opened").await;
+    let delivered = recorded(&deployment, earlier, "completed").await;
+    assert_eq!(delivered["github_delivery"], json!({"status": "delivered"}));
+    let first = stored(&deployment, earlier).await;
+    let seen = deployment.mock.delivery_requests().len();
+
     let held = deployment
         .server
         .stall_bifrost_writes_into(HISTORY)
         .expect("Scribe stalls");
-    let head = sha('a');
-    let (execution, admin) = tokio::join!(deployment.admit(&head, "opened"), async {
+    let head = sha('b');
+    let (execution, admin) = tokio::join!(deployment.admit_on(PR + 1, &head, "opened"), async {
         held.wait_entered().await;
         let pool = deployment.server.pg_fixture().superuser_pool();
         let cancelled = sqlx::query_scalar::<_, Uuid>(
@@ -534,26 +568,31 @@ async fn a_cancelled_reservation_whose_job_is_removed_is_delivered_once() {
     });
     deployment.jwt = admin;
     assert_eq!(selected(&deployment, execution).await, None);
-    remove_jobs(&deployment, &[execution]).await;
+    let reservation = reservation_digest(&deployment, execution).await;
+    remove_jobs(&deployment, &[earlier, execution]).await;
     let cancelled = inspect(&deployment, execution).await;
     assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
     assert_eq!(cancelled["github_delivery"], json!({"status": "pending"}));
-    assert_eq!(writes(&deployment, 0), Vec::<String>::new());
+    assert_eq!(writes(&deployment, seen), Vec::<String>::new());
     let reads = deployment.mock.repository_reads(REPOSITORY);
 
     scan(&deployment).await;
     let served = recorded(&deployment, execution, "cancelled").await;
     assert_eq!(served["github_delivery"], json!({"status": "delivered"}));
     scan(&deployment).await;
-    assert_eq!(writes(&deployment, 0), ["POST /check-runs"]);
-    let check = &deployment.mock.check_runs(REPOSITORY)[0];
-    assert_eq!(check["conclusion"], "cancelled", "{check}");
+    assert_eq!(writes(&deployment, seen), ["POST /check-runs"]);
+    let checks = deployment.mock.check_runs(REPOSITORY);
+    let check = checks
+        .iter()
+        .find(|check| check["external_id"] == execution.to_string());
+    assert_eq!(check.expect("its Check")["conclusion"], "cancelled");
+    assert_eq!(stored(&deployment, earlier).await, first);
     let outcomes = stored(&deployment, execution).await;
     let [(kind, revision, digest, content)] = &outcomes[..] else {
         panic!("one outcome: {outcomes:?}");
     };
     assert_eq!((kind.as_str(), *revision), ("github_delivery_cancelled", 0));
-    assert_eq!(digest.len(), 64, "the reservation's digest: {digest}");
+    assert_eq!(digest, &reservation, "the reservation's own digest");
     assert_eq!(content, &json!({"delivery": {"status": "delivered"}}));
     assert_eq!(deployment.mock.repository_reads(REPOSITORY), reads);
     assert_eq!(queued(&deployment).await, 0, "nothing runs");

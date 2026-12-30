@@ -40,9 +40,9 @@ pub(crate) struct VerificationStatements {
     /// Record of queued executions as their review's members; `None` where
     /// a job's own row keeps its review.
     pub(crate) hold_members: Option<&'static str>,
-    /// Read of the tenants holding an active review generation.
+    /// Read of one page of the tenants holding an active review generation.
     pub(crate) review_tenants: &'static str,
-    /// Read of the executions of every active review generation.
+    /// Read of one page of the executions of every active review generation.
     pub(crate) current_reviews: &'static str,
     /// End of one pull request's reviews.
     pub(crate) deactivate_review: &'static str,

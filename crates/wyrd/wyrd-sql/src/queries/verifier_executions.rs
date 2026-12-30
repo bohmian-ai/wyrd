@@ -64,7 +64,7 @@ pub use progress::{
 };
 pub use publication::{PendingLifecycle, PendingPage, PublishedLifecycle};
 pub use pull_requests::{
-    PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
+    CurrentExecution, PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
     PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
     PullRequestMember, PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
@@ -3434,7 +3434,7 @@ mod pg_tests {
     use super::publication::CURRENT_SQL;
     use super::pull_requests::{
         BASELINE_SQL, CURRENT_EXECUTIONS_SQL, CURRENT_SQL as CURRENT_REVIEW_SQL, MEMBER_SQL,
-        REQUESTED_SQL,
+        PULL_REQUEST_TENANTS_SQL, REQUESTED_SQL, SUBSCRIBERS_SQL, WAKE_SQL,
     };
     use super::scheduled::LIVE_OCCURRENCES_SQL;
     use super::{
@@ -4021,7 +4021,8 @@ mod pg_tests {
 
     /// Every review read seeks its own index of the members and an execution's
     /// own key, without a sort or a scan, however many reviews the tenant
-    /// keeps.
+    /// keeps. A commit's evidence subscribers and the wake of its consumers
+    /// read only the active members, and then each one's job by its key.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
@@ -4032,6 +4033,7 @@ mod pg_tests {
             .await
             .expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
+        seed_bindings(&fixture).await;
         // One pull request reviewed two hundred times by fifty bindings, among
         // others; only its newest generation is still active.
         sqlx::query(
@@ -4080,7 +4082,24 @@ mod pg_tests {
                 "(text, text, bigint, text)",
                 "requested",
             ),
-            (CURRENT_EXECUTIONS_SQL, String::new(), "", "current"),
+            (
+                CURRENT_EXECUTIONS_SQL,
+                format!("(now(), '{member}', 64)"),
+                "(timestamptz, uuid, bigint)",
+                "current",
+            ),
+            (
+                SUBSCRIBERS_SQL,
+                format!("('{member}', 'github.com', '42', 'a')"),
+                "(uuid, text, text, text)",
+                "current",
+            ),
+            (
+                WAKE_SQL,
+                format!("('github.com', '42', 'a', ARRAY['{member}']::uuid[])"),
+                "(text, text, text, uuid[])",
+                "current",
+            ),
             (MEMBER_SQL, format!("('{member}')"), "(uuid)", "pkey"),
             (BASELINE_SQL, format!("('{member}')"), "(uuid)", "extracted"),
         ] {
@@ -4105,6 +4124,65 @@ mod pg_tests {
                 "{index}: {plan}"
             );
         }
+    }
+
+    /// A page of the tenants holding reviews walks the tenants' key and probes
+    /// each one's active members and deletion by key, however many reviews
+    /// they hold.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan sorts or reads a table other than by an index condition.
+    #[tokio::test]
+    async fn review_tenants_page_by_key_however_many_reviews_they_hold() {
+        let fixture = PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        for seed in [
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT gen_random_uuid(), 'reviewed-' || g, 'Reviewed', 'active'
+               FROM generate_series(1, 2000) AS g",
+            "INSERT INTO platform.workspace_deletions (
+                 data_tenant_id, revision, origin, state, requested_by, requested_at)
+             SELECT data_tenant_id, 1, 'operator_approval', 'pending', data_tenant_id, now()
+               FROM platform.tenants WHERE slug LIKE 'reviewed-%9'",
+            "INSERT INTO wyrd.verification_pr_members (
+                 data_tenant_id, execution_id, binding_id, observed_at, deactivated_at, card_uid,
+                 sub_principal_id, act_principal_id, review)
+             SELECT t.data_tenant_id, gen_random_uuid(), gen_random_uuid(), now(),
+                    CASE WHEN g > 5 THEN now() END, gen_random_uuid(), t.data_tenant_id,
+                    t.data_tenant_id,
+                    jsonb_build_object(
+                        'host', 'github.com', 'repository_id', '42', 'number', g,
+                        'generation', gen_random_uuid(),
+                        'verifier', jsonb_build_object('name', 'review', 'uid', gen_random_uuid()))
+               FROM platform.tenants t, generate_series(1, 50) AS g",
+            "ANALYZE platform.tenants",
+            "ANALYZE platform.workspace_deletions",
+            "ANALYZE wyrd.verification_pr_members",
+        ] {
+            sqlx::raw_sql(seed)
+                .execute(&superuser)
+                .await
+                .expect("the tenants seed");
+        }
+        let explain = AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {PULL_REQUEST_TENANTS_SQL}"));
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(explain)
+            .bind(Uuid::nil())
+            .bind(64_i64)
+            .fetch_one(fixture.operator_pool().pool())
+            .await
+            .expect("the page explains");
+        assert_eq!(
+            index_probes(&plan),
+            [
+                "tenants_pkey",
+                "verification_pr_members_current",
+                "workspace_deletions_pkey"
+            ],
+            "{plan}"
+        );
     }
 
     /// Finding the live executions of already decided occurrences seeks each

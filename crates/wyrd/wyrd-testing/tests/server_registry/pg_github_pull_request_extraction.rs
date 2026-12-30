@@ -324,27 +324,35 @@ impl Deployment {
         execution
     }
 
-    /// Point PR [`PR`] at `head`, deliver `action`, and return the admitted
+    /// [`Self::admit_on`] PR [`PR`].
+    ///
+    /// # Panics
+    /// Panics as [`Self::admit_on`] does.
+    pub(super) async fn admit(&self, head: &str, action: &str) -> Uuid {
+        self.admit_on(PR, head, action).await
+    }
+
+    /// Point PR `number` at `head`, deliver `action`, and return the admitted
     /// execution.
     ///
     /// # Panics
     /// Panics when the delivery is refused or admits nothing for `head`.
-    pub(super) async fn admit(&self, head: &str, action: &str) -> Uuid {
+    pub(super) async fn admit_on(&self, number: u64, head: &str, action: &str) -> Uuid {
         match action {
             "opened" => {
                 self.mock.set_pull_request(
                     REPOSITORY,
-                    PR,
+                    number,
                     PullRequest::open(REPOSITORY, &sha('c'), head),
                 );
             }
-            _ => self
-                .mock
-                .edit_pull_request(REPOSITORY, PR, |pull| head.clone_into(&mut pull.head_sha)),
+            _ => self.mock.edit_pull_request(REPOSITORY, number, |pull| {
+                head.clone_into(&mut pull.head_sha);
+            }),
         }
         let payload = self
             .mock
-            .pull_request_event(INSTALLATION, REPOSITORY, PR, action);
+            .pull_request_event(INSTALLATION, REPOSITORY, number, action);
         let (status, _) = self
             .mock
             .deliver_new(

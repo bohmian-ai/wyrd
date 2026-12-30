@@ -144,7 +144,7 @@ writes, compatibility reader, historical import or implicit reset.
   Keep GitHub delivery identity, cancellation and generation checks independent
   of graph replay. Resume only missing deliveries.
 
-**[Retirement](../../active/verification-retirement/design/notes.md)** separates
+**[Retirement](../../completed/2026/verification-retirement.md)** separates
 producer decisions from queue operations. Each producer submits the same
 typed job. Save decisions that must survive the job with their owners in
 the same transaction as the corresponding queue change. Preserve manual

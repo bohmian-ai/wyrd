@@ -1,7 +1,7 @@
 ---
 id: TASK-005
 kind: implementation
-status: in_progress
+status: review
 spec: SPEC-verification-retirement
 spec_revision: 2
 requirements: [REQ-001, REQ-002, REQ-004, REQ-005, REQ-007, REQ-009, REQ-012]
@@ -37,6 +37,34 @@ existing provider adapter.
    Race late input with replacement, deactivation, refusal and cancellation.
    Check zero obsolete claims, tenant isolation and ordered current and
    requested membership at one statement each.
+
+   **Evidence** at `bb140818b`: 96 selected, 96 passed. This run also covers
+   entry 2.
+
+   ```bash
+   scripts/postgres/with-test-postgres.sh -- mise exec -- \
+     cargo nextest run --locked -p wyrd-sql --all-features --lib --test integration \
+     --no-tests=fail --no-fail-fast -E 'test(/pg_verifier_executions::/) or
+       test(/queries::verifier_executions::/) or test(/pg_verification_activation::/)'
+   ```
+
+   - `a_generation_is_admitted_whole_or_not_at_all`: a rolled back generation
+     leaves the previous jobs, members, latest bindings and reservations as they
+     were. A committed one moves all of them. A refused member keeps its refusal
+     after its job is removed.
+   - `a_late_input_never_revives_the_reservation_it_races`: replacement, close,
+     refusal and cancellation each race the input in both lock orders. Work that
+     ended is never activated or claimed.
+   - `reviews_are_read_without_their_jobs_in_one_statement_at_any_size`: with
+     every completed job removed, generations of 1 and 50 members return their
+     exact ordered IDs. Current membership, requested membership, reviews due for
+     delivery, one member and the baseline cost exactly one statement each.
+     Another tenant reads none of it.
+   - `review_reads_seek_their_member_indexes_however_large_the_tenant`: over
+     100,000 seeded members, `EXPLAIN` shows each read using its intended index
+     without a sort or full scan.
+   - The existing supersession, ending and late input cases now run on both
+     schemas, the prospective one with the suffix `_after_retirement`.
 2. **REQ-002, REQ-007, REQ-009, REQ-012.** **Same SQL owner.** Extend the
    [baseline](../../../../crates/wyrd/wyrd-sql/tests/integration/pg_verifier_executions.rs#L4968)
    and [extraction parity](../../../../crates/wyrd/wyrd-sql/tests/integration/pg_verifier_executions.rs#L5193)
@@ -45,6 +73,21 @@ existing provider adapter.
    paths. Stale, refused or rolled-back work cannot become the baseline.
    Reuse the existing extraction journey for provider behavior. No GitHub
    calls are needed to prove ordering or SQL atomicity.
+
+   **Evidence** at `bb140818b`: the run under entry 1 covers this case. Each test
+   runs on both schemas. Jobs are removed on the prospective one.
+
+   - `pull_request_baseline_is_the_latest_extracted_review_under_the_same_policy`:
+     the previous job is removed before it is compared with. An older review by
+     the exact Verifier version is preferred to a newer one by another version.
+     With only the other version left, the policy changed.
+   - `pull_request_baseline_follows_extracted_source_not_the_verdict`: a review
+     that could not read its source is skipped, and an inconclusive one that did
+     read it is used, both after their jobs are removed.
+   - `stale_or_rolled_back_completion_records_no_extracted_source`: stale, rolled
+     back and cancelled completions mark no member, single or batched. These two
+     baseline cases mark members one at a time, and the 1 and 50 member case under
+     entry 1 marks them in a batch.
 3. **REQ-004, REQ-007, REQ-012.** **Review journey.** Extend [signed webhook
    and explicit review](../../../../crates/wyrd/wyrd-testing/tests/server_registry/pg_github_pull_requests.rs)
    where a real redelivery can create another generation. Lose the
@@ -54,6 +97,25 @@ existing provider adapter.
    member grant and retry that key with the jobs still absent. Deny access
    without disclosing membership or creating work. Delivery checks cannot
    prove authorization of the caller. Keep the supersession matrix in entry 1.
+
+   **Evidence** at `bb140818b`: 1 selected, 1 passed.
+
+   ```bash
+   mise run dev:journey -- server_registry 'test(a_review_replays_by_delivery)'
+   ```
+
+   `a_review_replays_by_delivery_and_key_after_its_jobs_are_removed` runs on the
+   prospective schema:
+   - Both the policy and the head move on. All five jobs finish, are published and
+     are removed, and the server restarts.
+   - GitHub redelivers the current delivery, whose answer was lost. The original
+     key is repeated and returns its first generation and ordered members. Neither
+     adds a member or a job.
+   - A caller holds grants on both original members, and one is revoked. It is on
+     the Verifier the current policy no longer binds, so the refusal proves the
+     original membership is checked. The answer is
+     `WYRD_PERMISSION_403_DENIED_RBAC`, names no execution or generation, and
+     creates nothing.
 4. **REQ-007, REQ-012.** **Delivery journey.** Extend [missing-outcome recovery](../../../../crates/wyrd/wyrd-testing/tests/server_registry/pg_github_delivery_history.rs#L273)
    with the parent absent. Observe actual sends, unchanged report
    references and cancellation before input. A missing cancellation
@@ -61,3 +123,62 @@ existing provider adapter.
    Reuse current access-loss, generation-change and read-cost cases
    where equivalent. Verify retained inspection has no per-member
    lookups. 006 owns approval receipt replay.
+
+   **Evidence** at `bb140818b`: 88 GitHub journeys selected, 87 passed. The one
+   failure was in a test helper, described below. After its repair that test and the
+   helper's other caller passed. Only test code changed after the run of 88.
+
+   ```bash
+   mise run dev:journey -- server_registry 'test(/pg_(github_|pull_request_)/)'
+   ```
+
+   - `a_restarted_server_delivers_a_completed_review_whose_job_is_removed`: the
+     server stops during the first delivery. The restarted one sends one Check and
+     one review, and records one outcome with the original result and report step.
+     Inspection then costs one Bifrost statement and reads neither the queue nor a
+     member.
+   - `a_restarted_owner_sends_only_the_missing_github_delivery_without_its_jobs`:
+     only the missing cancellation is sent. The normal outcomes are unchanged, no
+     source is read and no job is queued.
+   - `a_cancelled_reservation_whose_job_is_removed_is_delivered_once`: cancelled
+     before its input arrives, it is delivered once under the reservation's own
+     digest at revision 0.
+   - Access loss, generation change and read cost keep their existing cases, on the
+     installed schema.
+
+   `an_agent_consumes_the_live_extraction_while_persistence_is_held` failed in both
+   runs before the repair. Its helper `hold_scribe` flushed while holding the outbox
+   slots that the flush needs to record usage. It now flushes once, before holding
+   any, and the test passed three times in a row.
+
+## Checks
+
+Clippy with `-D warnings` on the three changed crates, a plain build of `wyrd-sql`,
+`fmt:check`, `check:deps`, `check:tenant-isolation` and `git diff --check` passed.
+The unit tests of `wyrd-server-verification` that need no Postgres passed, 145 of 145.
+
+## Wait accounting
+
+PostgreSQL statements on the prospective schema. The tests pin the one-statement
+reads and the equal cost of admission at 1 and 50, not the other totals.
+
+| Work | Statements |
+|---|---|
+| Current or requested membership, any size | 1, after the pull request's advisory lock for current |
+| Reviews due for delivery, any size | 1 for each tenant |
+| Baseline of one execution | 1 |
+| End a pull request's reviews, any size | 1 |
+| Admit a generation, any size | 6: end, lock bindings, resolve, enqueue, hold members, fence. One more when a binding is refused |
+| Find a delivery whose job is gone | 2: queue miss, then member |
+
+- Ending a review locks queue rows before members, in the order a completion does.
+- Webhooks and explicit reviews wait on admission. Direct verification, gateway
+  calls, Bifrost queries and appends are unchanged.
+
+## Limits
+
+- The installed schema still keeps reviews on the job until 007 registers the
+  prospective one, so general deletion stays disabled.
+- Nothing removes members yet. They outlive their job and binding.
+- `KEY_HOLDERS_INSTALLED_SQL` and `KEY_HOLDERS_SQL`, from 003, still name the tenant
+  by hand. This task leaves them alone.

@@ -39,7 +39,7 @@ unchanged.
    already prove. A legitimate inputless end still needs parent proof.
    Missing, conflicting or unreadable history cannot authorize removal.
 
-   **Evidence** at `cee184b57`: 6 selected, 6 passed.
+   **Evidence** at `a1e92488f`: 6 selected, 6 passed.
 
    ```bash
    mise exec -- cargo nextest run --locked -p wyrd-server-verification --lib -E 'test(/^published::/)'
@@ -67,15 +67,13 @@ unchanged.
    reply and repeat safely. Check quiet-tenant discovery at one statement
    and indexed page access. Keep this state matrix out of SDK tests.
 
-   **Evidence** at `cee184b57`: integration 60 selected, 60 passed. `EXPLAIN` 1 selected,
-   1 passed.
+   **Evidence** at `a1e92488f`: 110 selected, 110 passed, including the migration and
+   publication tests the new index touches.
 
    ```bash
    scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner &&
-     mise exec -- cargo nextest run --locked -p wyrd-sql --test integration \
-     -E 'test(verifier_executions)'"
-   scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner &&
-     mise exec -- cargo nextest run --locked -p wyrd-sql --lib -E 'test(retirement)'"
+     mise exec -- cargo nextest run --locked --no-fail-fast -p wyrd-sql --lib --test integration \
+     -E 'test(verifier_executions) | test(pg_migration) | test(verification_progress)'"
    ```
 
    - `only_an_old_published_unleased_end_is_removed`: with every job claimed proven,
@@ -84,12 +82,22 @@ unchanged.
      at a stale version stay. Repeating the removal, as after a lost reply, removes
      nothing.
    - `a_job_changed_since_its_page_is_kept`: a job another writer holds is skipped
-     without waiting. Its old version and a late acknowledgement of it free nothing.
+     without waiting and returned as deferred. Its old version and a late
+     acknowledgement of it free nothing.
    - `retirement_costs_one_statement_a_step_at_any_size`: discovery, page and removal
      cost one statement each for 1 and 50. Discovery finds all 50 quiet tenants, and
      no tenant removes another's job.
-   - `retirement_reads_only_its_page`: over two tenants of 50,000 jobs, each statement
-     uses a unique index with no sort or full scan and reads only its page.
+     A page stops at the execution its tenant was listed with.
+   - `retirement_reads_only_its_page`: one tenant has 50,000 ended jobs. The other has
+     50,000 active jobs ahead of its 60 ended ones. Discovery and pages use the new
+     `verification_queue_settled` index and removal uses unique indexes. No statement
+     sorts, scans fully or reads past its page. It fails if that index loses its
+     `settled_at` predicate.
+   - Migration authority: `20261222100000_verification_queue_settled.sql` adds only that
+     partial index, on `(data_tenant_id, execution_id)` where `settled_at` is set. The
+     applied `20261221100000` is unchanged. REQ-009 asks for suitable queue indexes to be
+     reused and does not name a new one. None of them skips active jobs, so the
+     maintainer's Round 1 repair request authorized this one. The spec text still omits it.
 
 3. **REQ-002–004, REQ-010–013.** **Production cleanup journey.** Share
    the two cohorts in entry 5. Only the real worker may remove jobs here.
@@ -107,12 +115,13 @@ unchanged.
    and conflict in the new window, survival of the new mapping after
    deletion and independent readback of both results.
 
-   **Evidence** at `cee184b57`: `server_verification` 7 selected, 7 passed.
+   **Evidence** at `a1e92488f`: `server_verification` 8 selected, 8 passed.
    Entries 4, 5 and 6 credit this same run.
 
    ```bash
    mise run dev:journey -- server_verification \
      'test(settled_jobs_drain_and_what_was_decided_stays) |
+     test(a_busy_tenant_never_holds_up_a_sweep) |
      test(a_retired_page_costs_three_statements_at_any_size) |
      test(a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key) |
      test(a_key_names_one_execution_per_window_across_servers) |
@@ -142,8 +151,10 @@ unchanged.
      because the second fixture server does not serve peers its unflushed rows.
    - `claim_committed_after_cancellation_is_released_unexecuted` changed. Its last
      assertion required the release to be published already, but the publisher can
-     legitimately read the claim first and still owe it. It failed about 2 runs in 8. It now accepts a
-     release that is published or still owed, and passed 10 of 10 repeats.
+     legitimately read the claim first and still owe it, which failed about 2 runs in 8. It
+     now requires the exact version the released row holds to be published as `pending`, or
+     still owed. The `pending` version published before the cancellation does not count.
+     It fails when the release's pending flag is cleared without publishing it.
 
 4. **REQ-005–008, REQ-010–012.** **Same journey, surviving consumers.**
    Sample schedule, group and PR decisions in those cohorts. Check
@@ -188,17 +199,31 @@ unchanged.
      all nine eligible jobs past it, one of them in a quiet tenant.
    - The survivors are exactly the expected IDs. Reported counts and oldest ages match
      the fixture: `recent` 1, `unpublished` 1, `unproven` 64, `unavailable` 0.
+   - A proven job whose row another transaction holds stays, and is reported as `deferred`
+     with count 1 and its age. Once the row is released the job goes and the gauge reads 0.
+     The journey fails if deferrals are not counted.
+   - `a_busy_tenant_never_holds_up_a_sweep`: 64 tenants fill the first discovery page and
+     one of them keeps receiving 1,024 jobs at a time. The quiet tenant on the second page
+     still loses its eligible job, and the sweep still ends and reports. A sweep gives each
+     tenant one page a round, lists more tenants between rounds and stops at the last job
+     settled when the tenant was listed. The test fails when that stop is
+     removed, and the quiet job stays when each tenant is also exhausted before more are
+     listed, as in the version reviewed in Round 1.
    - A page of 1 and of 50 costs two PostgreSQL statements and one Bifrost statement.
-     Three waves follows from the code, which awaits each before the next. This was measured with warm Bifrost caches, so cold catalog lookups
-     are not counted. Tenant discovery is one further statement per sweep.
+     Three waves follows from the code, which awaits each before the next. This was
+     measured with warm Bifrost caches, so cold catalog lookups are not counted. Tenant
+     discovery is one further statement for every 64 tenants.
    - With both holds released and arrivals stopped, the queue drains to 0 and every
      gauge reads 0.
    - Receipts and WAL segments are derived from receipt times and WAL positions. Both
      eligible and guarding receipts exist first, then all reach 0 with no reclaimable
      segment. The last guarding ones go after an explicit flush.
    - What remains: producer decisions, dispatches and approvals stay by design, as do
-     active jobs and any job without proof. Execution history keeps its row count.
-     Superseded history was counted in rows, not bytes, and nothing here reclaims it.
+     active jobs and any job without proof.
+   - History bytes are counted separately for the cohort whose jobs are gone. Protected
+     bytes are the frames each published end selects, and are the same before and after
+     removal. Unused bytes are every other frame: exactly the 30 bytes of the one
+     unselected revision the fixture stored. Nothing here reclaims them.
    - Each server sweeps every tenant. Concurrent sweeps are safe but repeat reads.
 
 6. **REQ-002, REQ-011–013.** **Rebuild closeout only.** On the [integrated
@@ -216,11 +241,14 @@ unchanged.
      two processes after its selection, settles, is deleted and reads back, are in entry
      3's run. Only the remaining step ran again after the restart.
    - Credited to [007](TASK-007-switch-writers.md): the migration rerun and the CLI, HTTP,
-     MCP and SDK journeys recorded there. This task changes no migration, dependency,
-     route, schema or SDK source. Those journeys, the UI journeys and the Verify, Home
-     and Drift budgets were not run again here.
+     MCP and SDK journeys recorded there. This task adds one index migration, which entry
+     2 runs, and changes no dependency, route, wire schema or SDK source. Those journeys,
+     the UI journeys and the Verify, Home and Drift budgets were not run again here.
 
-   Handoff checks at `cee184b57`, all passed:
+   - `architecture/operations/deployment-and-release.md` still says two forward migrations
+     install the layout. The index is a third. That text was left for its owner.
+
+   Handoff checks at `a1e92488f`, all passed:
 
    ```bash
    mise run fmt:check
@@ -228,12 +256,13 @@ unchanged.
    mise run check:tenant-isolation
    mise run check:deps
    mise run codegen:check
-   mise exec -- cargo clippy --locked -p vala-verify-history -p wyrd-server-foundation \
-     -p wyrd-server-verification --lib --tests -- -D warnings
+   mise exec -- cargo clippy --locked -p wyrd-server-verification --lib --tests -- -D warnings
    mise exec -- cargo clippy --locked -p wyrd-sql --lib --test integration -- -D warnings
-   mise exec -- cargo clippy --locked -p wyrd-testing --lib --test server_verification \
-     --test server_registry -- -D warnings
+   mise exec -- cargo clippy --locked -p wyrd-testing --test server_verification -- -D warnings
    ```
+
+   Clippy for `vala-verify-history`, `wyrd-server-foundation`, the `wyrd-testing` library and
+   `server_registry` passed at `cee184b57`. Their sources have not changed since.
 
    **Open: `mise run -c gate`.** It did not complete and is not credited. CI or the
    rebuild closeout on `main` must run all eight shards.

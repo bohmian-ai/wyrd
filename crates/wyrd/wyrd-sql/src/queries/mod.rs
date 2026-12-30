@@ -37,6 +37,8 @@ pub mod tenant_policies;
 pub mod verification;
 /// Current per-author assessments of code review findings in `wyrd.verification_finding_feedback`.
 pub mod verification_feedback;
+/// Completed executions, settled with what their producers keep.
+pub mod verification_settlement;
 pub mod verification_target;
 pub mod verifier_executions;
 pub mod workspace_deletions;

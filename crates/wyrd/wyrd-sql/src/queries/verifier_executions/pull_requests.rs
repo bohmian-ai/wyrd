@@ -750,6 +750,34 @@ fn generation_of(rows: Vec<GenerationRow>) -> Result<Option<PullRequestGeneratio
     Ok(current)
 }
 
+/// Record that completed executions `$1` extracted their admitted source, on
+/// the review members they ran, where the next review finds it once their
+/// jobs are gone. An execution that is no review's member records nothing.
+const RECORD_SOURCE_EXTRACTED_SQL: &str = r"
+    UPDATE wyrd.verification_pr_members SET source_extracted = true WHERE execution_id = ANY($1)
+";
+
+impl ExecutionOrigin {
+    /// A `pull_request` binding's review of one admitted PR source.
+    pub const PULL_REQUEST: Self = Self::new("pull_request");
+}
+
+/// Record that the just completed `executions` extracted their admitted pull
+/// request source, which lets a later review compare its own with it.
+///
+/// # Errors
+/// Returns the database error when the update fails.
+pub(crate) async fn record_source_extracted(
+    conn: &mut TenantConn<'_>,
+    executions: &[Uuid],
+) -> Result<(), SqlxError> {
+    sqlx::query(RECORD_SOURCE_EXTRACTED_SQL)
+        .bind(executions)
+        .execute(&mut **conn.transaction())
+        .await?;
+    Ok(())
+}
+
 impl VerifierExecutionQueue {
     /// The database time a PR observation is ordered by, read before the
     /// provider's current PR state is: a later observation always reads
@@ -1087,7 +1115,7 @@ impl VerifierExecutionQueue {
                     error,
                 });
             }
-            let origin = ExecutionOrigin::PullRequest;
+            let origin = &ExecutionOrigin::PULL_REQUEST;
             let mut members: Vec<ExecutionId> = jobs.iter().map(|job| job.execution_id).collect();
             if !jobs.is_empty() {
                 let queued: Vec<_> = jobs.iter().map(|job| (job, None)).collect();

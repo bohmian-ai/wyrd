@@ -314,7 +314,7 @@ impl ScribeRecording {
         let summary = run
             .lifecycle(
                 history.lifecycle(),
-                InputOrigin::Direct,
+                InputOrigin::DIRECT,
                 started_at,
                 ended_at,
             )

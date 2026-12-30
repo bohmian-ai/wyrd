@@ -51,7 +51,7 @@ use wyrd_sql::queries::operator_connections::find_connection;
 use wyrd_sql::queries::operator_dispatches::{
     ClaimedDispatch, ExhaustedDispatch, OperatorDispatchQueue,
 };
-use wyrd_sql::queries::verifier_executions::{ExecutionOrigin, RetryOutcome};
+use wyrd_sql::queries::verifier_executions::RetryOutcome;
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -352,7 +352,7 @@ impl OperatorWorker {
     /// audit the decision.
     ///
     /// The subject's current grants are resolved on `conn` as they were at
-    /// acceptance, then restricted by the authority the execution froze: a
+    /// acceptance, under the root the accepted authority holds if any, then restricted by the authority the execution froze: a
     /// revoked grant stops the next attempt and a newer one widens nothing.
     /// A destination needs `destinations:invoke` on itself, an HTTP reaction
     /// `destinations:invoke` for the workspace.
@@ -373,15 +373,9 @@ impl OperatorWorker {
                 "the subject may no longer send this reaction",
             )
         };
-        let resolved = match dispatch.origin {
-            ExecutionOrigin::Schedule | ExecutionOrigin::Group => {
-                self.authority
-                    .resolve(conn, dispatch.subject, &dispatch.owner_card_uid)
-                    .await
-            }
-            ExecutionOrigin::Manual | ExecutionOrigin::PullRequest => {
-                self.authority.accountable(conn, dispatch.subject).await
-            }
+        let resolved = match dispatch.authority.owning_root() {
+            Some(root) => self.authority.resolve(conn, dispatch.subject, root).await,
+            None => self.authority.accountable(conn, dispatch.subject).await,
         };
         let current = match resolved {
             Ok(Ok(current)) => current,

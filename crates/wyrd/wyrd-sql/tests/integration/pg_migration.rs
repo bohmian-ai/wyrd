@@ -1552,6 +1552,79 @@ pub(crate) mod pg_tests {
         }
     }
 
+    /// A store whose queue still holds an earlier release's work is refused,
+    /// though it has no dispatch: a submission's key and digest stay on its
+    /// job, no producer-owned table appears and the ledger does not move, so a
+    /// retry under the earlier release still finds the execution. Emptying the
+    /// queue lets the same store migrate.
+    ///
+    /// # Panics
+    /// Panics when the store migrates, the refusal changes anything or does
+    /// not name the tenant and table, or the emptied store is refused.
+    #[tokio::test]
+    async fn verification_retirement_refuses_a_populated_queue_without_dispatches() {
+        let database = database_at(VERIFICATION_PROGRESS_VERSION).await;
+        let pool = database.migrator_pool();
+        let tenant = DataTenantId::new_v7();
+        insert_tenant(pool, tenant, "populated-queue").await;
+        let card = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                                     status, sub_principal_id, act_principal_id)
+             VALUES ($2, $1, 'Verifier', 'drift', '1.0.0', '{}', 'h', 'active', $2, $2)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(card)
+        .execute(pool)
+        .await
+        .expect("a Card seeds");
+        sqlx::query(
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, idempotency_key,
+                 request_sha256, accepted_revision, accepted_digest, status, max_attempts,
+                 next_attempt_at, admission_at, created_at, updated_at)
+             VALUES (wyrd.uuid_v7(), $1, $2, '1.0.0', $2,
+                     'manual', $1, $1, '{}', 'retry-me', sha256('request'), 0,
+                     sha256('input'), 'pending', 3, now(), now(), now(), now())",
+        )
+        .bind(tenant.as_uuid())
+        .bind(card)
+        .execute(pool)
+        .await
+        .expect("a keyed submission seeds");
+        let stored = async || {
+            sqlx::query_as::<_, (Value, Value)>(
+                "SELECT (SELECT jsonb_agg(to_jsonb(q)) FROM wyrd.verification_queue q),
+                        (SELECT jsonb_agg(to_jsonb(m) ORDER BY version)
+                           FROM wyrd._sqlx_migrations m)",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("the store reads")
+        };
+        let before = stored().await;
+        assert_eq!(before.0[0]["idempotency_key"], "retry-me");
+
+        let message = migrate_under_lease(pool)
+            .await
+            .expect_err("a populated queue refuses the migration")
+            .to_string();
+        for named in [&tenant.to_string(), "wyrd.verification_queue", "Repair:"] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+        assert_eq!(stored().await, before, "a refused store is unchanged");
+        assert_regclass_exists(pool, "wyrd.verification_submission_keys", false).await;
+
+        sqlx::query("DELETE FROM wyrd.verification_queue")
+            .execute(pool)
+            .await
+            .expect("the queue empties");
+        migrate_under_lease(pool)
+            .await
+            .expect("an empty store migrates");
+    }
+
     /// Migrations leave a unique index on refresh-token hashes that includes
     /// the tenant, so one tenant's stored hash never blocks another's.
     ///

@@ -1,8 +1,9 @@
 //! Operator dispatch queue: leased claims, delivery settlement, and deadlines.
 //!
-//! Settlement of a failed binding-created execution inserts `wyrd.operator_dispatches`
-//! rows (see [`crate::queries::verifier_executions`]); this module is the Operator
-//! worker's side. [`OperatorDispatchQueue`] owns the server delivery ceilings —
+//! Settling an execution whose Operators react inserts `wyrd.operator_dispatches`
+//! rows through [`OperatorDispatchQueue::create`] (see
+//! [`crate::queries::verification_settlement`]); the rest of this module is the
+//! Operator worker's side. [`OperatorDispatchQueue`] owns the server delivery ceilings —
 //! attempt budget, dispatch deadline, and lease length — and every statement
 //! evaluates availability, expiry, retry eligibility, and the deadline against
 //! PostgreSQL's `statement_timestamp()`. Rust binds only durations and receives
@@ -13,6 +14,7 @@
 //! token, so a worker whose lease was reclaimed changes nothing.
 // raw-query grep allowlist: operator dispatch delivery post-dates the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
+use std::collections::HashMap;
 use std::str::FromStr as _;
 use std::time::Duration;
 
@@ -24,15 +26,83 @@ use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
-use wyrd_spec::card::operator::NotifyChannel;
+use wyrd_spec::card::operator::{DriftCounts, MAX_SUMMARY_CHARS, NotifyChannel};
 use wyrd_spec::destination::{DeliveryFailureReason, MessageSource};
 use wyrd_spec::ids::{CardUid, DestinationId, ExecutionId, IdError, OperatorDispatchId};
-use wyrd_spec::verification::VerificationError;
+use wyrd_spec::verification::{FrozenTarget, VerificationError, VerificationVerdict};
 
 use crate::queries::verifier_executions::{
-    ExecutionOrigin, LeaseToken, RetryOutcome, Settlement, settlement,
+    ExecutionOrigin, LeaseToken, PrecedingVerdict, RetryOutcome, Settlement, settlement,
 };
 use crate::{OperatorPool, TenantConn};
+
+/// Read the frozen Operators of those of executions `$1` that a binding
+/// created; a submission has none.
+const FROZEN_OPERATORS_SQL: &str = r"
+    SELECT execution_id, operators FROM wyrd.verification_queue
+     WHERE execution_id = ANY($1) AND binding_id IS NOT NULL
+";
+
+/// Insert one reaction dispatch; the (tenant, execution, reaction) key absorbs retries.
+///
+/// A destination reaction freezes the destination's current non-secret channel
+/// with the binding's message override applied, the destination's identity and
+/// revision, and which side supplied the message, all read in this statement,
+/// so no later edit changes this dispatch or its retries.
+///
+/// The failure context is frozen here from the settled execution and its
+/// exact Verifier and subject Cards plus the runner's bounded summary (`$5`),
+/// for a Verifier with one drift check that check's counts (`$6`), the
+/// settled verdict (`$7`) and, for a group verdict change, the preceding
+/// group result and verdict (`$8`, `$9`), so every delivery attempt renders
+/// the same payload.
+///
+/// The dispatch also keeps its execution's owner, origin, principals and
+/// accepted authority, so delivery never needs the job.
+const INSERT_DISPATCH_SQL: &str = r"
+    INSERT INTO wyrd.operator_dispatches (
+        dispatch_id, data_tenant_id, execution_id, operator_uid, operator_digest,
+        channel, destination_id, destination_name, destination_revision, message_source,
+        failure_context, next_attempt_at, created_at, updated_at,
+        owner_card_uid, origin, sub_principal_id, act_principal_id, authority
+    )
+    SELECT $1, e.data_tenant_id, e.execution_id, $3, $4,
+           d.channel || CASE WHEN r.message IS NULL THEN '{}'::jsonb
+                             WHEN d.provider = 'slack' THEN jsonb_build_object('text', r.message)
+                             ELSE jsonb_build_object('summary', r.message) END,
+           d.destination_id, d.name, d.revision,
+           CASE WHEN d.destination_id IS NULL THEN NULL
+                WHEN r.message IS NULL THEN 'destination' ELSE 'binding' END,
+           jsonb_build_object(
+               'dispatch_id', $1::uuid,
+               'execution_id', e.execution_id,
+               'result_id', e.result_id,
+               'binding_id', e.binding_id,
+               'verifier_card_uid', e.verifier_card_uid,
+               'verifier_ref', v.kind || '/' || v.name || '@' || v.version,
+               'subject_uid', e.card_uid,
+               'subject_ref', s.kind || '/' || s.name || '@' || s.version,
+               'verdict', $7::text,
+               'completed_at', e.settled_at,
+               'summary', $5::text
+           ) || CASE WHEN $6::jsonb IS NULL THEN '{}'::jsonb
+                     ELSE jsonb_build_object('drift', $6::jsonb) END
+             || CASE WHEN $9::text IS NULL THEN '{}'::jsonb
+                     ELSE jsonb_build_object('group', jsonb_build_object(
+                              'group_id', e.group_id,
+                              'previous_result_id', $8::uuid,
+                              'previous_verdict', $9::text)) END,
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           e.owner_card_uid, e.origin, e.sub_principal_id, e.act_principal_id, e.authority
+      FROM wyrd.verification_queue e
+      JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
+      JOIN wyrd.cards s ON s.card_uid = e.card_uid
+      LEFT JOIN wyrd.card_destination_references r
+        ON r.owner_card_uid = e.owner_card_uid AND r.reaction_digest = $4
+      LEFT JOIN wyrd.destinations d ON d.destination_id = r.destination_id
+     WHERE e.execution_id = $2
+    ON CONFLICT DO NOTHING
+";
 
 /// Fail every dispatch that can no longer be attempted.
 ///
@@ -202,6 +272,21 @@ pub struct FrozenDestination {
     pub channel: NotifyChannel,
 }
 
+/// A just completed execution whose verdict its Operators react to.
+#[derive(Debug)]
+pub(crate) struct DueReaction<'c> {
+    /// The execution, completed in the caller's transaction.
+    pub(crate) execution_id: Uuid,
+    /// Its verdict.
+    pub(crate) verdict: VerificationVerdict,
+    /// The runner's summary, clipped here to [`MAX_SUMMARY_CHARS`].
+    pub(crate) summary: &'c str,
+    /// The counts of the Verifier's one drift check, when it has exactly one.
+    pub(crate) drift: Option<DriftCounts>,
+    /// The group verdict this one changed; `None` outside a group.
+    pub(crate) preceding: Option<PrecedingVerdict>,
+}
+
 /// A dispatch claimed for one delivery attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimedDispatch {
@@ -211,8 +296,7 @@ pub struct ClaimedDispatch {
     pub execution_id: ExecutionId,
     /// Owner Card whose binding declared the reaction.
     pub owner_card_uid: CardUid,
-    /// What created the execution; decides how its subject's current
-    /// authority is resolved.
+    /// Which producer created the execution; provenance only.
     pub origin: ExecutionOrigin,
     /// The principal the execution served.
     pub subject: PrincipalId,
@@ -253,6 +337,58 @@ pub struct ExhaustedDispatch {
 }
 
 impl OperatorDispatchQueue {
+    /// Insert one `pending` dispatch per distinct frozen Operator of each of
+    /// `reactions`, due at PostgreSQL's statement time, in the transaction
+    /// that completed them.
+    ///
+    /// Each freezes its failure context from the completed execution, its
+    /// exact Cards and the reaction. An execution no binding created has no
+    /// Operators and dispatches nothing. No reactions cost no statement.
+    ///
+    /// # Errors
+    /// Returns the database error when a statement fails, or a decode error
+    /// when the frozen Operators are malformed.
+    pub(crate) async fn create(
+        conn: &mut TenantConn<'_>,
+        reactions: &[DueReaction<'_>],
+    ) -> Result<(), SqlxError> {
+        if reactions.is_empty() {
+            return Ok(());
+        }
+        let executions: Vec<Uuid> = reactions.iter().map(|due| due.execution_id).collect();
+        let frozen: Vec<(Uuid, Json<Vec<FrozenTarget>>)> = sqlx::query_as(FROZEN_OPERATORS_SQL)
+            .bind(executions)
+            .fetch_all(&mut **conn.transaction())
+            .await?;
+        let frozen: HashMap<Uuid, Vec<FrozenTarget>> = frozen
+            .into_iter()
+            .map(|(execution, operators)| (execution, operators.0))
+            .collect();
+        for due in reactions {
+            let verdict: &'static str = due.verdict.into();
+            let summary: String = due.summary.chars().take(MAX_SUMMARY_CHARS).collect();
+            for operator in frozen.get(&due.execution_id).into_iter().flatten() {
+                let (uid, digest) = match operator {
+                    FrozenTarget::Uid(uid) => (Some(uid.as_uuid()), None),
+                    FrozenTarget::Digest(digest) => (None, Some(digest.as_str())),
+                };
+                sqlx::query(INSERT_DISPATCH_SQL)
+                    .bind(OperatorDispatchId::new_v7().as_uuid())
+                    .bind(due.execution_id)
+                    .bind(uid)
+                    .bind(digest)
+                    .bind(&summary)
+                    .bind(due.drift.map(Json))
+                    .bind(verdict)
+                    .bind(due.preceding.as_ref().map(|preceding| preceding.result_id))
+                    .bind(due.preceding.as_ref().map(|preceding| &preceding.verdict))
+                    .execute(&mut **conn.transaction())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build a queue with explicit ceilings.
     ///
     /// # Panics
@@ -549,7 +685,7 @@ impl ClaimRow {
             execution_id: ExecutionId::new(self.execution_id).map_err(decode)?,
             owner_card_uid: CardUid::from_uuid(self.owner_card_uid.ok_or_else(malformed)?)
                 .map_err(decode)?,
-            origin: ExecutionOrigin::parse(&self.origin)?,
+            origin: self.origin.into(),
             subject: PrincipalId::new(self.sub_principal_id),
             actor: PrincipalId::new(self.act_principal_id),
             authority: self.authority.ok_or_else(malformed)?.0,

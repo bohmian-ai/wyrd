@@ -22,8 +22,9 @@ use wyrd_spec::github_connection::{
 use wyrd_spec::ids::{RepositoryId, VerificationResultId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::verification::VerificationVerdict;
+use wyrd_sql::queries::verification_settlement::Completion;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, Completion, Settlement, TerminalStatus, VerifierExecutionQueue,
+    AcknowledgedInput, Settlement, TerminalStatus, VerifierExecutionQueue,
 };
 use wyrd_testing::github::{GithubAppMock, GithubBrowser, PullRequest};
 use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
@@ -1556,23 +1557,19 @@ async fn completed_baseline_survives_when_a_new_head_supersedes_running_work() {
     let mock = &deployment.mock;
     mock.set_pull_request(REPOSITORY, 8, PullRequest::open(REPOSITORY, "b1", "p0"));
     assert_eq!(deployment.send(8, "opened").await.0, StatusCode::ACCEPTED);
-    let queue = VerifierExecutionQueue::default();
     let mut conn = deployment.conn().await;
     for claimed in deployment.claim(2).await {
-        let settled = queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: claimed.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "P passes".into(),
-                    drift: None,
-                    pr_source_extracted: true,
-                },
-            )
-            .await
-            .expect("P completes");
+        let settled = Completion {
+            lease: claimed.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "P passes".into(),
+            drift: None,
+            pr_source_extracted: true,
+        }
+        .settle(&mut conn)
+        .await
+        .expect("P completes");
         assert_eq!(settled, Settlement::Applied);
     }
     conn.commit().await.expect("P commits");
@@ -1603,20 +1600,17 @@ async fn completed_baseline_survives_when_a_new_head_supersedes_running_work() {
     );
     let mut conn = deployment.conn().await;
     for claimed in running {
-        let late = queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: claimed.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "A finished late".into(),
-                    drift: None,
-                    pr_source_extracted: false,
-                },
-            )
-            .await
-            .expect("settlement runs");
+        let late = Completion {
+            lease: claimed.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "A finished late".into(),
+            drift: None,
+            pr_source_extracted: false,
+        }
+        .settle(&mut conn)
+        .await
+        .expect("settlement runs");
         assert_eq!(late, Settlement::StaleLease, "A's worker is fenced");
     }
     conn.commit().await.expect("commits");
@@ -1637,23 +1631,19 @@ async fn a_new_head_supersedes_work_when_the_policy_binds_nothing() {
     let mock = &deployment.mock;
     mock.set_pull_request(REPOSITORY, 29, PullRequest::open(REPOSITORY, "b1", "p0"));
     assert_eq!(deployment.send(29, "opened").await.0, StatusCode::ACCEPTED);
-    let queue = VerifierExecutionQueue::default();
     let mut conn = deployment.conn().await;
     for claimed in deployment.claim(2).await {
-        let settled = queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: claimed.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "P passes".into(),
-                    drift: None,
-                    pr_source_extracted: true,
-                },
-            )
-            .await
-            .expect("P completes");
+        let settled = Completion {
+            lease: claimed.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "P passes".into(),
+            drift: None,
+            pr_source_extracted: true,
+        }
+        .settle(&mut conn)
+        .await
+        .expect("P completes");
         assert_eq!(settled, Settlement::Applied);
     }
     conn.commit().await.expect("P commits");
@@ -1697,20 +1687,17 @@ async fn a_new_head_supersedes_work_when_the_policy_binds_nothing() {
         "the new head cancels A, keeps P and admits nothing"
     );
     let mut conn = deployment.conn().await;
-    let late = queue
-        .complete(
-            &mut conn,
-            &Completion {
-                lease: running.lease,
-                result_id: VerificationResultId::new_v7(),
-                verdict: VerificationVerdict::Passed,
-                summary: "A finished late".into(),
-                drift: None,
-                pr_source_extracted: false,
-            },
-        )
-        .await
-        .expect("settlement runs");
+    let late = Completion {
+        lease: running.lease,
+        result_id: VerificationResultId::new_v7(),
+        verdict: VerificationVerdict::Passed,
+        summary: "A finished late".into(),
+        drift: None,
+        pr_source_extracted: false,
+    }
+    .settle(&mut conn)
+    .await
+    .expect("settlement runs");
     conn.commit().await.expect("commits");
     assert_eq!(late, Settlement::StaleLease, "A's worker is fenced");
 
@@ -1994,20 +1981,17 @@ async fn close_fences_running_work_and_failed_reads_stay_retryable() {
          before the close admits nothing"
     );
     let mut conn = deployment.conn().await;
-    let late = VerifierExecutionQueue::default()
-        .complete(
-            &mut conn,
-            &Completion {
-                lease: running.lease,
-                result_id: VerificationResultId::new_v7(),
-                verdict: VerificationVerdict::Passed,
-                summary: "finished after the close".into(),
-                drift: None,
-                pr_source_extracted: false,
-            },
-        )
-        .await
-        .expect("settlement runs");
+    let late = Completion {
+        lease: running.lease,
+        result_id: VerificationResultId::new_v7(),
+        verdict: VerificationVerdict::Passed,
+        summary: "finished after the close".into(),
+        drift: None,
+        pr_source_extracted: false,
+    }
+    .settle(&mut conn)
+    .await
+    .expect("settlement runs");
     conn.commit().await.expect("commits");
     assert_eq!(late, Settlement::StaleLease, "the running worker is fenced");
 
@@ -2909,20 +2893,17 @@ async fn every_admitted_member_is_retained_with_its_status() {
     // Running and completing the member rewrites none of its metadata row.
     let mut conn = deployment.conn().await;
     for claim in claimed {
-        let settled = VerifierExecutionQueue::default()
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: claim.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "the member passes".into(),
-                    drift: None,
-                    pr_source_extracted: true,
-                },
-            )
-            .await
-            .expect("the member completes");
+        let settled = Completion {
+            lease: claim.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "the member passes".into(),
+            drift: None,
+            pr_source_extracted: true,
+        }
+        .settle(&mut conn)
+        .await
+        .expect("the member completes");
         assert_eq!(settled, Settlement::Applied);
     }
     conn.commit().await.expect("completion commits");

@@ -232,7 +232,7 @@ impl VerifierExecutionQueue {
     /// Returns the database error when the insert fails.
     pub(super) async fn enqueue(
         conn: &mut TenantConn<'_>,
-        origin: ExecutionOrigin,
+        origin: &ExecutionOrigin,
         jobs: &[(&Job, Option<&DriftWindow>)],
     ) -> Result<(), SqlxError> {
         /// The value of one column for each of `jobs`.
@@ -304,7 +304,7 @@ impl VerifierExecutionQueue {
     pub(super) async fn enqueue_refused(
         &self,
         conn: &mut TenantConn<'_>,
-        origin: ExecutionOrigin,
+        origin: &ExecutionOrigin,
         refused: &[RefusedJob<'_>],
         admission_at: Option<DateTime<Utc>>,
     ) -> Result<Vec<ExecutionId>, SqlxError> {

@@ -2,8 +2,33 @@
 --
 -- Submissions, schedules, groups and pull request reviews each keep what they
 -- decide with. The queue keeps only what coordinates a job, whoever produced
--- it. Fresh installations only: stop every writer first. A populated dispatch
--- table refuses this migration.
+-- it. Fresh installations only: stop every earlier writer first.
+--
+-- Preflight: a job or dispatch of an earlier release holds decisions this
+-- layout keeps elsewhere: a submission's key, a group's selection and verdict,
+-- a review's membership. Nothing moves them, so the migration aborts, leaving
+-- the database unchanged, rather than drop them and let a retry admit the same
+-- work again. The locks keep a writer that is still running from adding one
+-- between the check and the change.
+LOCK TABLE wyrd.verification_queue, wyrd.operator_dispatches IN ACCESS EXCLUSIVE MODE;
+
+DO $$
+DECLARE
+    offending RECORD;
+BEGIN
+    SELECT data_tenant_id, found_in
+      INTO offending
+      FROM (SELECT data_tenant_id, 'verification_queue' AS found_in
+              FROM wyrd.verification_queue
+             UNION ALL
+            SELECT data_tenant_id, 'operator_dispatches'
+              FROM wyrd.operator_dispatches) populated
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'verification retirement preflight failed for tenant %: wyrd.% holds work of an earlier release, whose keys, group selections and review memberships this release cannot carry over. Repair: Stop every earlier server and install this release on an empty store; a populated store has no upgrade.', offending.data_tenant_id, offending.found_in;
+    END IF;
+END;
+$$;
 
 -- ---------------------------------------------------------------------------
 -- Self-contained Operator dispatches

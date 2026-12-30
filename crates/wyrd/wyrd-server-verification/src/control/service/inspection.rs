@@ -421,7 +421,7 @@ impl Retained {
             },
         );
         state.failure = None;
-        let direct = if found.origin == InputOrigin::Direct {
+        let direct = if found.origin == InputOrigin::DIRECT {
             let identity = admission.as_ref().map(|input| input.identity.clone());
             state
                 .terminal
@@ -442,7 +442,7 @@ impl Retained {
             parent: Some(found.parent),
             admission: admission.map(Box::new),
             run_id: found.run_id,
-            delivery: (found.origin == InputOrigin::PullRequest)
+            delivery: (found.origin == InputOrigin::PULL_REQUEST)
                 .then(|| found.delivery.unwrap_or_else(undelivered)),
             summary: Some(found.summary),
             _memory: memory,

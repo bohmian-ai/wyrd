@@ -184,11 +184,11 @@ impl<'a> RecordedExecution<'a> {
         effective_at: DateTime<Utc>,
     ) -> (ScribeTable, StagedRow) {
         let origin = match &self.admission.source {
-            None => InputOrigin::Direct,
-            Some(Source::Submission(_)) => InputOrigin::Submitted,
-            Some(Source::Schedule(_)) => InputOrigin::Schedule,
-            Some(Source::Group(_)) => InputOrigin::Group,
-            Some(Source::PullRequest(_)) => InputOrigin::PullRequest,
+            None => InputOrigin::DIRECT,
+            Some(Source::Submission(_)) => InputOrigin::SUBMITTED,
+            Some(Source::Schedule(_)) => InputOrigin::SCHEDULE,
+            Some(Source::Group(_)) => InputOrigin::GROUP,
+            Some(Source::PullRequest(_)) => InputOrigin::PULL_REQUEST,
         };
         let row = self
             .run

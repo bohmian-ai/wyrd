@@ -16,6 +16,7 @@
 //! reclaimed affects zero rows and observes [`Settlement::StaleLease`].
 // raw-query grep allowlist: verifier execution tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error as StdError;
 
@@ -28,7 +29,6 @@ use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
-use wyrd_spec::card::operator::DriftCounts;
 use wyrd_spec::card::verifier::SourceText;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{
@@ -39,8 +39,7 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{VerificationExecutionState, VerificationRequest};
 use wyrd_spec::verification::{
     BindingScheduleStatus, DriftWindow, FrozenTarget, GroupEndSettings, OperatorDispatchState,
-    VerificationBindingStatus, VerificationError, VerificationExecutionStatus, VerificationVerdict,
-    VerifierReadiness,
+    VerificationBindingStatus, VerificationError, VerificationExecutionStatus, VerifierReadiness,
 };
 
 use crate::queries::verification::{BindingSchedule, InactivityTimeout, binding_activity};
@@ -56,6 +55,7 @@ mod pull_requests;
 mod scheduled;
 
 pub use grouped::GroupedAdmission;
+pub(crate) use grouped::{PrecedingVerdict, lock_judged_groups, settle_group_verdict};
 pub use jobs::Job;
 use jobs::Refusal;
 pub use progress::{
@@ -63,6 +63,7 @@ pub use progress::{
     SubmittedInput,
 };
 pub use publication::{PendingLifecycle, PendingPage, PublishedLifecycle};
+pub(crate) use pull_requests::record_source_extracted;
 pub use pull_requests::{
     CurrentExecutionCursor, PullRequestBaseline, PullRequestBinding, PullRequestCause,
     PullRequestEnd, PullRequestExecution, PullRequestGeneration, PullRequestHistory,
@@ -634,7 +635,7 @@ pub const VERIFICATION_STORE_DURATION_SECONDS: &str = "wyrd_verification_store_d
 ///
 /// # Errors
 /// Returns `work`'s own error unchanged.
-async fn timed<T>(
+pub(crate) async fn timed<T>(
     op: &'static str,
     work: impl std::future::Future<Output = Result<T, SqlxError>>,
 ) -> Result<T, SqlxError> {
@@ -649,70 +650,50 @@ async fn timed<T>(
     result
 }
 
-/// Why an execution was created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionOrigin {
-    /// A due cron occurrence of a scheduled binding.
-    Schedule,
-    /// A caller's `POST /v1/tenants/{tenantKey}/verification/enqueue` submission.
-    Manual,
-    /// A `group_end` binding's judgment of one pinned group snapshot.
-    Group,
-    /// A `pull_request` binding's review of one admitted PR source.
-    PullRequest,
-}
+/// Which producer created an execution, kept for its history.
+///
+/// Provenance only: each producer names itself, any name is stored, and no
+/// queue operation reads it. A new producer therefore changes nothing here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionOrigin(Cow<'static, str>);
 
 impl ExecutionOrigin {
-    /// Stored `origin` column value.
+    /// A caller's `POST /v1/tenants/{tenantKey}/verification/enqueue` submission.
+    pub const MANUAL: Self = Self::new("manual");
+
+    /// The producer named `name`, stored as its `origin` column value.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Schedule => "schedule",
-            Self::Manual => "manual",
-            Self::Group => "group",
-            Self::PullRequest => "pull_request",
-        }
+    pub const fn new(name: &'static str) -> Self {
+        Self(Cow::Borrowed(name))
     }
 
-    /// Decode a stored `origin` value of claimable work.
-    ///
-    /// # Errors
-    /// Returns [`SqlxError::Decode`] for a value outside the live set,
-    /// including the retired `observation` origin, which no claimable row has.
-    pub(super) fn parse(value: &str) -> Result<Self, SqlxError> {
-        match value {
-            "schedule" => Ok(Self::Schedule),
-            "manual" => Ok(Self::Manual),
-            "group" => Ok(Self::Group),
-            "pull_request" => Ok(Self::PullRequest),
-            other => Err(SqlxError::Decode(
-                format!("unknown verifier execution origin {other:?}").into(),
-            )),
-        }
+    /// Stored `origin` column value.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-/// The frozen input one claimed execution judges.
+impl From<String> for ExecutionOrigin {
+    /// The producer a stored `origin` value names.
+    fn from(stored: String) -> Self {
+        Self(Cow::Owned(stored))
+    }
+}
+
+/// The frozen input one claimed execution judges, told by the input its row
+/// carries and never by who produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecutionInput {
-    /// A scheduled occurrence: its fixed window. Every samples slot of the
-    /// exact Verifier is read for the subject within it.
-    Scheduled {
-        /// The occurrence's comparison window.
-        window: DriftWindow,
-    },
-    /// A caller submission. Its declarations and route overrides live in
-    /// its Bifrost input record, never in PostgreSQL.
-    Submitted {
+    /// A fixed observation window. Every samples slot of the exact Verifier
+    /// is read for the subject within it.
+    Window(DriftWindow),
+    /// The input its producer recorded with revision zero of the execution's
+    /// history, which says what it selected. PostgreSQL never holds it.
+    Recorded {
         /// Application Run the execution belongs to, when the caller named one.
         run_id: Option<RunId>,
     },
-    /// A group snapshot. Its selector lives in the execution's Bifrost input
-    /// record; PostgreSQL holds only the snapshot digest.
-    Grouped,
-    /// A pull request source admitted for a `pull_request` binding. Its pins,
-    /// which every attempt reviews, live in its recorded input.
-    PullRequest,
 }
 
 /// Who one scheduled execution serves, who accepted it, and the authority it
@@ -1384,26 +1365,6 @@ pub struct ExecutionLease {
     pub token: LeaseToken,
 }
 
-/// One claimed execution's completion, settled with others of its tenant by
-/// [`VerifierExecutionQueue::complete_many`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct Completion {
-    /// Settlement identity.
-    pub lease: ExecutionLease,
-    /// The staged result the execution points at.
-    pub result_id: VerificationResultId,
-    /// The settled verdict, which decides whether Operators are dispatched.
-    pub verdict: VerificationVerdict,
-    /// The runner's failure summary, frozen into each dispatch.
-    pub summary: String,
-    /// The counts of the Verifier's one drift check, when it has exactly one.
-    pub drift: Option<DriftCounts>,
-    /// Whether a `pull_request` execution's pull_request extraction of its
-    /// admitted source succeeded, which makes it eligible as a later
-    /// review's baseline. Always `false` for other origins.
-    pub pr_source_extracted: bool,
-}
-
 /// An execution claimed for running, with every frozen identity the runner needs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimedExecution {
@@ -1431,7 +1392,7 @@ pub struct ClaimedExecution {
     pub verifier_version: String,
     /// Exact Card verified.
     pub card_uid: CardUid,
-    /// Why the execution exists.
+    /// Which producer created the execution; provenance only.
     pub origin: ExecutionOrigin,
     /// Binding owner; `None` for a submission.
     pub owner_card_uid: Option<CardUid>,
@@ -1866,7 +1827,7 @@ impl VerifierExecutionQueue {
             return Ok(Vec::new());
         }
         let jobs: Vec<_> = rows.iter().map(|(job, _)| (job, None)).collect();
-        Self::enqueue(conn, ExecutionOrigin::Manual, &jobs).await?;
+        Self::enqueue(conn, &ExecutionOrigin::MANUAL, &jobs).await?;
         let keyed: Vec<_> = rows
             .iter()
             .filter_map(|(job, key)| Some((job.execution_id, (*key)?)))
@@ -2963,28 +2924,23 @@ struct ClaimedRow {
     fitted_baselines: Option<Json<BTreeMap<TaskId, Value>>>,
 }
 
-/// The single frozen input of an execution of `origin` with a scheduled
-/// window `start`..`end` or a submitted `run_id`.
+/// The frozen input of an execution with a window `start`..`end`, or of one
+/// whose input was recorded, for the application Run `run_id` if any.
 ///
 /// # Errors
-/// Returns [`SqlxError::Decode`] when the columns violate their closed shape.
+/// Returns [`SqlxError::Decode`] when only one end of the window is stored.
 fn frozen_input(
-    origin: ExecutionOrigin,
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
     run_id: Option<String>,
 ) -> Result<ExecutionInput, SqlxError> {
-    match (origin, start, end) {
-        (ExecutionOrigin::Schedule, Some(start), Some(end)) => Ok(ExecutionInput::Scheduled {
-            window: DriftWindow { start, end },
-        }),
-        (ExecutionOrigin::Group, None, None) => Ok(ExecutionInput::Grouped),
-        (ExecutionOrigin::PullRequest, None, None) => Ok(ExecutionInput::PullRequest),
-        (ExecutionOrigin::Manual, None, None) => Ok(ExecutionInput::Submitted {
+    match (start, end) {
+        (Some(start), Some(end)) => Ok(ExecutionInput::Window(DriftWindow { start, end })),
+        (None, None) => Ok(ExecutionInput::Recorded {
             run_id: run_id.map(RunId::from_string),
         }),
         _ => Err(SqlxError::Decode(
-            "verifier execution has no single frozen input".into(),
+            "verifier execution has half an observation window".into(),
         )),
     }
 }
@@ -3009,11 +2965,9 @@ impl ClaimedRow {
     ///
     /// # Errors
     /// Returns [`SqlxError::Decode`] when an identity is not `UUIDv7`, the
-    /// origin or input columns violate their closed shapes, or a duration is
-    /// negative.
+    /// input columns violate their closed shape, or a duration is negative.
     fn into_claimed(self) -> Result<ClaimedExecution, SqlxError> {
-        let origin = ExecutionOrigin::parse(&self.origin)?;
-        let input = frozen_input(origin, self.window_start, self.window_end, self.run_id)?;
+        let input = frozen_input(self.window_start, self.window_end, self.run_id)?;
         let trigger = frozen_trigger(self.trigger_uid, self.trigger_digest)?;
         Ok(ClaimedExecution {
             lease: ExecutionLease {
@@ -3028,7 +2982,7 @@ impl ClaimedRow {
             verifier_card_uid: stored(CardUid::from_uuid(self.verifier_card_uid))?,
             verifier_version: self.verifier_version,
             card_uid: stored(CardUid::from_uuid(self.card_uid))?,
-            origin,
+            origin: self.origin.into(),
             owner_card_uid: self
                 .owner_card_uid
                 .map(|uid| stored(CardUid::from_uuid(uid)))
@@ -3351,8 +3305,7 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::completion::{PREVIOUS_GROUP_SQL, RECORD_GROUP_VERDICT_SQL};
-    use super::grouped::HOLDERS_SQL;
+    use super::grouped::{HOLDERS_SQL, PREVIOUS_GROUP_SQL, RECORD_GROUP_VERDICT_SQL};
     use super::publication::CURRENT_SQL;
     use super::pull_requests::{
         BASELINE_SQL, CURRENT_EXECUTIONS_SQL, CURRENT_SQL as CURRENT_REVIEW_SQL, MEMBER_SQL,

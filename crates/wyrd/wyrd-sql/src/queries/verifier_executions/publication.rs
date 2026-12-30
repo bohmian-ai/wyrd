@@ -381,7 +381,7 @@ impl PendingRow {
             execution_id: stored(ExecutionId::new(self.execution_id))?,
             admission_at: self.admission_at,
             version: self.lifecycle_version,
-            origin: ExecutionOrigin::parse(&self.origin)?,
+            origin: self.origin.into(),
             status: stored(self.status.parse())?,
             effective_at: self.updated_at,
             verifier_card_uid: stored(CardUid::from_uuid(self.verifier_card_uid))?,

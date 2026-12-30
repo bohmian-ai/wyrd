@@ -47,16 +47,16 @@ use wyrd_sql::queries::operator_dispatches::OperatorDispatchQueue;
 use wyrd_sql::queries::verification::{
     BindingActivation, FrozenTarget, NewBinding, project_bindings, record_machine_authentication,
 };
+use wyrd_sql::queries::verification_settlement::Completion;
 use wyrd_sql::queries::verification_target::VerificationTargets;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, Admitted, CancelledExecution, Cause, ClaimedExecution, Completion,
-    DueSettlement, EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionInput,
-    ExecutionLease, ExecutionOrigin, ExecutionStatus, GroupActivity, GroupSelection,
-    GroupedAdmission, PinnedGroup, Prepared, PullRequestBaseline, PullRequestCause, PullRequestEnd,
-    PullRequestGeneration, PullRequestHistory, PullRequestKey, PullRequestPins, PullRequestTarget,
-    QueueCounts, RetryOutcome, ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission,
-    Settlement, Submission, SubmissionOutcome, SubmittedInput, TerminalStatus,
-    VerifierExecutionQueue,
+    AcknowledgedInput, Admitted, CancelledExecution, Cause, ClaimedExecution, DueSettlement,
+    EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionInput, ExecutionLease,
+    ExecutionOrigin, ExecutionStatus, GroupActivity, GroupSelection, GroupedAdmission, PinnedGroup,
+    Prepared, PullRequestBaseline, PullRequestCause, PullRequestEnd, PullRequestGeneration,
+    PullRequestHistory, PullRequestKey, PullRequestPins, PullRequestTarget, QueueCounts,
+    RetryOutcome, ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission, Settlement,
+    Submission, SubmissionOutcome, SubmittedInput, TerminalStatus, VerifierExecutionQueue,
 };
 use wyrd_sql::row_types::cards::CardStatus;
 
@@ -786,7 +786,7 @@ async fn scheduled_and_submitted_executions_freeze_their_inputs() {
     } else {
         (second, first)
     };
-    assert_eq!(bound_claim.origin, ExecutionOrigin::Schedule);
+    assert_eq!(bound_claim.origin, ExecutionOrigin::SCHEDULE);
     assert_eq!(bound_claim.binding_id, Some(binding));
     assert_eq!(bound_claim.owner_card_uid, Some(owner.clone()));
     assert_eq!(
@@ -796,20 +796,17 @@ async fn scheduled_and_submitted_executions_freeze_their_inputs() {
     assert_eq!(bound_claim.verifier_card_uid, verifier);
     assert_eq!(bound_claim.verifier_version, "1.0.0");
     assert_eq!(bound_claim.card_uid, owner);
-    assert_eq!(
-        bound_claim.input,
-        ExecutionInput::Scheduled { window: window() }
-    );
+    assert_eq!(bound_claim.input, ExecutionInput::Window(window()));
     assert_eq!((bound_claim.attempt, bound_claim.max_attempts), (1, 3));
 
     assert_eq!(direct_claim.lease.execution_id, direct);
-    assert_eq!(direct_claim.origin, ExecutionOrigin::Manual);
+    assert_eq!(direct_claim.origin, ExecutionOrigin::MANUAL);
     assert_eq!(direct_claim.binding_id, None);
     assert_eq!(direct_claim.owner_card_uid, None);
     assert_eq!(direct_claim.trigger, None);
     assert_eq!(
         direct_claim.input,
-        ExecutionInput::Submitted {
+        ExecutionInput::Recorded {
             run_id: direct_request.run_id,
         }
     );
@@ -1780,7 +1777,7 @@ async fn concurrent_schedulers_create_one_run_per_occurrence() {
     assert_next_daily_boundary(cursor(&mut conn, binding).await, due);
     let claimed = claim(&queue, &mut conn).await;
     assert_eq!(claimed.lease.execution_id, execution);
-    assert_eq!(claimed.origin, ExecutionOrigin::Schedule);
+    assert_eq!(claimed.origin, ExecutionOrigin::SCHEDULE);
     assert_eq!(
         claimed.attribution,
         Attribution::new(principal, PrincipalId::new(system)),
@@ -1790,7 +1787,7 @@ async fn concurrent_schedulers_create_one_run_per_occurrence() {
         claimed.authority,
         owner_authority(fixture.data_tenant_id(), principal)
     );
-    let ExecutionInput::Scheduled { window: occurrence } = claimed.input else {
+    let ExecutionInput::Window(occurrence) = claimed.input else {
         panic!(
             "a scheduled execution analyzes a window, got {:?}",
             claimed.input
@@ -2006,20 +2003,17 @@ async fn reclaimed_lease_fences_the_stale_token() {
 
     let result = VerificationResultId::new_v7();
     assert_eq!(
-        queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: stale.lease,
-                    result_id: result,
-                    verdict: VerificationVerdict::Passed,
-                    summary: "drift detected".into(),
-                    drift: Some(DRIFT_COUNTS),
-                    pr_source_extracted: false
-                },
-            )
-            .await
-            .expect("stale completion answers"),
+        Completion {
+            lease: stale.lease,
+            result_id: result,
+            verdict: VerificationVerdict::Passed,
+            summary: "drift detected".into(),
+            drift: Some(DRIFT_COUNTS),
+            pr_source_extracted: false
+        }
+        .settle(&mut conn)
+        .await
+        .expect("stale completion answers"),
         Settlement::StaleLease
     );
     assert_eq!(
@@ -2031,38 +2025,32 @@ async fn reclaimed_lease_fences_the_stale_token() {
     );
     for settlement in [Settlement::Applied, Settlement::Replayed] {
         assert_eq!(
-            queue
-                .complete(
-                    &mut conn,
-                    &Completion {
-                        lease: current.lease,
-                        result_id: result,
-                        verdict: VerificationVerdict::Passed,
-                        summary: "drift detected".into(),
-                        drift: Some(DRIFT_COUNTS),
-                        pr_source_extracted: false
-                    },
-                )
-                .await
-                .expect("completion answers"),
+            Completion {
+                lease: current.lease,
+                result_id: result,
+                verdict: VerificationVerdict::Passed,
+                summary: "drift detected".into(),
+                drift: Some(DRIFT_COUNTS),
+                pr_source_extracted: false
+            }
+            .settle(&mut conn)
+            .await
+            .expect("completion answers"),
             settlement
         );
     }
     assert_eq!(
-        queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: current.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "drift detected".into(),
-                    drift: Some(DRIFT_COUNTS),
-                    pr_source_extracted: false
-                },
-            )
-            .await
-            .expect("conflicting completion answers"),
+        Completion {
+            lease: current.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "drift detected".into(),
+            drift: Some(DRIFT_COUNTS),
+            pr_source_extracted: false
+        }
+        .settle(&mut conn)
+        .await
+        .expect("conflicting completion answers"),
         Settlement::StaleLease,
         "a settled execution cannot point at a different result"
     );
@@ -2180,7 +2168,7 @@ async fn retries_back_off_then_exhaust_to_errored() {
             (execution, attempt)
         );
         assert!(
-            matches!(claimed.input, ExecutionInput::Scheduled { window: w, .. } if w == window()),
+            matches!(claimed.input, ExecutionInput::Window(w) if w == window()),
             "every attempt judges the same frozen window"
         );
         let retried_at = database_now(&mut conn).await;
@@ -2503,12 +2491,11 @@ async fn claim_reports_postgres_measured_queue_wait_and_age() {
 
 /// Each producer's rows belong to one tenant: another reads none of them and
 /// can write none for it. No row takes a shape its producer cannot have
-/// decided, while the queue takes a job of a producer it never heard of.
+/// decided.
 /// Removing a job frees its key and leaves the selection and member.
 ///
 /// # Panics
-/// Panics when a boundary leaks, a malformed row is stored, an unknown origin
-/// is refused, or removing the job removes anything but its key.
+/// Panics when a boundary leaks, a malformed row is stored, or removing the job removes anything but its key.
 #[tokio::test]
 async fn producer_rows_are_tenant_bound_and_well_formed() {
     let fixture = PgFixture::start().await.expect("fixture starts");
@@ -2616,16 +2603,9 @@ async fn producer_rows_are_tenant_bound_and_well_formed() {
     }
 
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-    for (sql, change) in [
-        (
-            "UPDATE wyrd.verification_queue SET origin = 'import'",
-            "a new producer",
-        ),
-        ("DELETE FROM wyrd.verification_queue", "the job is removed"),
-    ] {
-        let changed = sqlx::query(sql).execute(&mut **conn.transaction()).await;
-        assert_eq!(changed.expect(change).rows_affected(), 1, "{change}");
-    }
+    let removed = sqlx::query("DELETE FROM wyrd.verification_queue");
+    let removed = removed.execute(&mut **conn.transaction()).await;
+    assert_eq!(removed.expect("the job is removed").rows_affected(), 1);
     conn.commit().await.expect("the removal commits");
     assert_eq!(
         counts(tenant).await,
@@ -2663,20 +2643,17 @@ async fn queue_state_is_tenant_isolated() {
         .expect("owner activates");
     let failed = scheduled(&queue, &mut conn, binding).await;
     let claimed = claim(&queue, &mut conn).await;
-    queue
-        .complete(
-            &mut conn,
-            &Completion {
-                lease: claimed.lease,
-                result_id: VerificationResultId::new_v7(),
-                verdict: VerificationVerdict::Failed,
-                summary: "drift detected".into(),
-                drift: Some(DRIFT_COUNTS),
-                pr_source_extracted: false,
-            },
-        )
-        .await
-        .expect("execution completes");
+    Completion {
+        lease: claimed.lease,
+        result_id: VerificationResultId::new_v7(),
+        verdict: VerificationVerdict::Failed,
+        summary: "drift detected".into(),
+        drift: Some(DRIFT_COUNTS),
+        pr_source_extracted: false,
+    }
+    .settle(&mut conn)
+    .await
+    .expect("execution completes");
     let pending = scheduled(&queue, &mut conn, binding).await;
     conn.commit().await.expect("tenant A commits");
 
@@ -2945,20 +2922,17 @@ async fn database_clock_owns_verifier_queue_deadlines() {
     let settled = claim(&queue, &mut conn).await;
     let before_complete = database_now(&mut conn).await;
     assert_eq!(
-        queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: settled.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Failed,
-                    summary: "drift detected".into(),
-                    drift: Some(DRIFT_COUNTS),
-                    pr_source_extracted: false
-                },
-            )
-            .await
-            .expect("completion answers"),
+        Completion {
+            lease: settled.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Failed,
+            summary: "drift detected".into(),
+            drift: Some(DRIFT_COUNTS),
+            pr_source_extracted: false
+        }
+        .settle(&mut conn)
+        .await
+        .expect("completion answers"),
         Settlement::Applied
     );
     let after_complete = database_now(&mut conn).await;
@@ -3040,20 +3014,17 @@ async fn failed_execution_with_two_dispatches(
     let execution = scheduled(queue, conn, binding).await;
     let claimed = claim(queue, conn).await;
     let summary = "x".repeat(2 * MAX_SUMMARY_CHARS);
-    queue
-        .complete(
-            conn,
-            &Completion {
-                lease: claimed.lease,
-                result_id: VerificationResultId::new_v7(),
-                verdict: VerificationVerdict::Failed,
-                summary: summary.clone(),
-                drift: Some(DRIFT_COUNTS),
-                pr_source_extracted: false,
-            },
-        )
-        .await
-        .expect("failed completion settles");
+    Completion {
+        lease: claimed.lease,
+        result_id: VerificationResultId::new_v7(),
+        verdict: VerificationVerdict::Failed,
+        summary: summary.clone(),
+        drift: Some(DRIFT_COUNTS),
+        pr_source_extracted: false,
+    }
+    .settle(conn)
+    .await
+    .expect("failed completion settles");
     execution
 }
 
@@ -3860,8 +3831,8 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
         "a replayed handoff activates nothing"
     );
     let running = claim(&queue, &mut conn).await;
-    assert_eq!(running.input, ExecutionInput::PullRequest);
-    assert_eq!(running.origin, ExecutionOrigin::PullRequest);
+    assert_eq!(running.input, ExecutionInput::Recorded { run_id: None });
+    assert_eq!(running.origin, ExecutionOrigin::PULL_REQUEST);
 
     let second = pins("c");
     let t2 = database_now(&mut conn).await;
@@ -4160,11 +4131,8 @@ async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_pol
     let (_, bindings) = repository_with_bindings(&mut conn, &actor, 1).await;
     let targets = pr_targets(&mut conn, actor.id, &bindings).await;
     let complete = async |conn: &mut TenantConn<'_>, claimed: &ClaimedExecution| {
-        queue
-            .complete(
-                conn,
-                &completion(claimed, VerificationVerdict::Passed, true),
-            )
+        completion(claimed, VerificationVerdict::Passed, true)
+            .settle(conn)
             .await
             .expect("execution settles");
     };
@@ -4298,11 +4266,8 @@ async fn pull_request_baseline_is_tenant_isolated() {
     let reviewed = running_generation(&queue, &mut conn, "a", &targets)
         .await
         .remove(0);
-    queue
-        .complete(
-            &mut conn,
-            &completion(&reviewed, VerificationVerdict::Passed, true),
-        )
+    completion(&reviewed, VerificationVerdict::Passed, true)
+        .settle(&mut conn)
         .await
         .expect("tenant A's extracted review completes");
     conn.commit().await.expect("tenant A commits");
@@ -4344,21 +4309,15 @@ async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
     let reviewed = running_generation(&queue, &mut conn, "a", &targets)
         .await
         .remove(0);
-    queue
-        .complete(
-            &mut conn,
-            &completion(&reviewed, VerificationVerdict::Passed, true),
-        )
+    completion(&reviewed, VerificationVerdict::Passed, true)
+        .settle(&mut conn)
         .await
         .expect("the extracted review completes");
     let unreadable = running_generation(&queue, &mut conn, "c", &targets)
         .await
         .remove(0);
-    queue
-        .complete(
-            &mut conn,
-            &completion(&unreadable, VerificationVerdict::Inconclusive, false),
-        )
+    completion(&unreadable, VerificationVerdict::Inconclusive, false)
+        .settle(&mut conn)
         .await
         .expect("the review whose extraction failed completes");
     assert_eq!(reviews::remove_settled(&mut conn).await, 2);
@@ -4378,11 +4337,8 @@ async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
         "the review that could not read its source is skipped"
     );
 
-    queue
-        .complete(
-            &mut conn,
-            &completion(&next, VerificationVerdict::Inconclusive, true),
-        )
+    completion(&next, VerificationVerdict::Inconclusive, true)
+        .settle(&mut conn)
         .await
         .expect("the extracted but inconclusive review completes");
     assert_eq!(reviews::remove_settled(&mut conn).await, 1);
@@ -4425,11 +4381,8 @@ async fn stale_or_rolled_back_completion_records_no_extracted_source() {
 
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
     assert_eq!(
-        queue
-            .complete(
-                &mut conn,
-                &completion(&stale, VerificationVerdict::Passed, true)
-            )
+        completion(&stale, VerificationVerdict::Passed, true)
+            .settle(&mut conn)
             .await
             .expect("stale completion answers"),
         Settlement::StaleLease
@@ -4439,11 +4392,8 @@ async fn stale_or_rolled_back_completion_records_no_extracted_source() {
         "a lost lease marks nothing"
     );
     assert_eq!(
-        queue
-            .complete(
-                &mut conn,
-                &completion(&current, VerificationVerdict::Passed, true)
-            )
+        completion(&current, VerificationVerdict::Passed, true)
+            .settle(&mut conn)
             .await
             .expect("completion applies"),
         Settlement::Applied
@@ -4454,13 +4404,12 @@ async fn stale_or_rolled_back_completion_records_no_extracted_source() {
     assert!(!source_extracted(&mut conn, current.lease.execution_id).await);
 
     assert_eq!(
-        queue
-            .complete_many(
-                &mut conn,
-                &[completion(&stale, VerificationVerdict::Passed, true)],
-            )
-            .await
-            .expect("stale batched completion answers"),
+        Completion::settle_many(
+            &mut conn,
+            &[completion(&stale, VerificationVerdict::Passed, true)]
+        )
+        .await
+        .expect("stale batched completion answers"),
         [Settlement::StaleLease]
     );
     assert!(
@@ -4468,13 +4417,12 @@ async fn stale_or_rolled_back_completion_records_no_extracted_source() {
         "a lost lease marks nothing, batched"
     );
     assert_eq!(
-        queue
-            .complete_many(
-                &mut conn,
-                &[completion(&current, VerificationVerdict::Passed, true)],
-            )
-            .await
-            .expect("batched completion applies"),
+        Completion::settle_many(
+            &mut conn,
+            &[completion(&current, VerificationVerdict::Passed, true)]
+        )
+        .await
+        .expect("batched completion applies"),
         [Settlement::Applied]
     );
     conn.rollback()
@@ -4491,15 +4439,13 @@ async fn stale_or_rolled_back_completion_records_no_extracted_source() {
     );
     let late = completion(&current, VerificationVerdict::Passed, true);
     assert_eq!(
-        queue
-            .complete(&mut conn, &late)
+        late.settle(&mut conn)
             .await
             .expect("late completion answers"),
         Settlement::StaleLease
     );
     assert_eq!(
-        queue
-            .complete_many(&mut conn, std::slice::from_ref(&late))
+        Completion::settle_many(&mut conn, std::slice::from_ref(&late))
             .await
             .expect("late batched completion answers"),
         [Settlement::StaleLease]

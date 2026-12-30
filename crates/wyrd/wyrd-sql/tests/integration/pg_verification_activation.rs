@@ -12,11 +12,11 @@ use wyrd_spec::verification::{VerificationError, VerificationVerdict};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::provision_system_principal;
 use wyrd_sql::queries::verification::record_machine_authentication;
+use wyrd_sql::queries::verification_settlement::Completion;
 use wyrd_sql::queries::verification_target::VerificationTargets;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, Completion, EnqueueOutcome, ProgressPointer, PublishedLifecycle,
-    PullRequestEnd, PullRequestTarget, ScheduleOutcome, ScheduleSkip, Settlement,
-    VerifierExecutionQueue,
+    AcknowledgedInput, EnqueueOutcome, ProgressPointer, PublishedLifecycle, PullRequestEnd,
+    PullRequestTarget, ScheduleOutcome, ScheduleSkip, Settlement, VerifierExecutionQueue,
 };
 
 use super::pg_verifier_executions::{
@@ -224,10 +224,10 @@ async fn a_repeated_completion_keeps_its_dispatches_and_version() {
         ] {
             let settled = if batched {
                 let batch = std::slice::from_ref(&completion);
-                let settled = queue.complete_many(&mut conn, batch).await;
+                let settled = Completion::settle_many(&mut conn, batch).await;
                 settled.expect("the batch answers")[0]
             } else {
-                let settled = queue.complete(&mut conn, &completion).await;
+                let settled = completion.settle(&mut conn).await;
                 settled.expect("the completion answers")
             };
             assert_eq!(settled, settlement);
@@ -331,7 +331,7 @@ async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
             drift: Some(DRIFT_COUNTS),
             pr_source_extracted: false,
         };
-        let settled = queue.complete(&mut conn, &completion).await;
+        let settled = completion.settle(&mut conn).await;
         assert_eq!(settled.expect("it settles"), Settlement::Applied);
         assert_eq!(latest(&queue, &mut conn, binding).await, Some(ids[2]));
         let page = queue.pending_publications(&mut conn, None, 10).await;

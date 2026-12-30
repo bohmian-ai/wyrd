@@ -279,7 +279,7 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
                 .iter()
                 .map(|claimed| completion(claimed, VerificationVerdict::Passed, true))
                 .collect();
-            let settled = queue.complete_many(&mut conn, &completions).await;
+            let settled = Completion::settle_many(&mut conn, &completions).await;
             assert_eq!(
                 settled.expect("the generation completes"),
                 vec![Settlement::Applied; count]

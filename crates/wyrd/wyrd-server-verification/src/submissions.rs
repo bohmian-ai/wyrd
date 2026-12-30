@@ -68,8 +68,9 @@ use wyrd_server_outbox::{InputActivity, ScribeSink};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::ExecutionId;
+use wyrd_sql::queries::verification_settlement::Completion;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Completion, EnqueueOutcome, GroupActivity, PendingLifecycle, SubmissionOutcome,
+    Admission, EnqueueOutcome, GroupActivity, PendingLifecycle, SubmissionOutcome,
     VerifierExecutionQueue,
 };
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
@@ -1477,12 +1478,12 @@ mod pg_tests {
         ];
         let settle = async |conn: &mut TenantConn<'_>, together: bool| {
             if together {
-                let settled = queue.complete_many(conn, &batch).await;
+                let settled = Completion::settle_many(conn, &batch).await;
                 return settled.expect("the batch completes");
             }
             let mut settled = Vec::new();
             for one in &batch {
-                settled.push(queue.complete(conn, one).await.expect("it completes"));
+                settled.push(one.settle(conn).await.expect("it completes"));
             }
             settled
         };

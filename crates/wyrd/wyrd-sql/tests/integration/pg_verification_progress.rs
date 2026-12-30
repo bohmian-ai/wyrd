@@ -13,10 +13,11 @@ use wyrd_dev_fixtures::statements::StatementCapture;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::{ExecutionId, VerificationResultId};
 use wyrd_spec::verification::{VerificationExecutionStatus, VerificationVerdict};
+use wyrd_sql::queries::verification_settlement::Completion;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, ClaimedExecution, Completion, EnqueueRefusal, ObservedProgress,
-    PendingLifecycle, ProgressAdvance, ProgressPointer, PublishedLifecycle, RetryOutcome,
-    Settlement, Submission, SubmittedInput, VerifierExecutionQueue,
+    AcknowledgedInput, ClaimedExecution, EnqueueRefusal, ObservedProgress, PendingLifecycle,
+    ProgressAdvance, ProgressPointer, PublishedLifecycle, RetryOutcome, Settlement, Submission,
+    SubmittedInput, VerifierExecutionQueue,
 };
 use wyrd_sql::{OperatorPool, TenantConn, WyrdPostgres};
 
@@ -342,15 +343,14 @@ async fn every_queue_transition_serves_two_tenants_on_the_renamed_relation() {
             pr_source_extracted: false,
         };
         assert_eq!(
-            queue
-                .complete(&mut conn, &done(single))
+            done(single)
+                .settle(&mut conn)
                 .await
                 .expect("completion runs"),
             Settlement::Applied
         );
         assert_eq!(
-            queue
-                .complete_many(&mut conn, &[done(batched)])
+            Completion::settle_many(&mut conn, &[done(batched)])
                 .await
                 .expect("batched completion runs"),
             vec![Settlement::Applied]
@@ -739,8 +739,7 @@ async fn only_committed_lifecycle_changes_are_published() {
         pr_source_extracted: false,
     };
     assert_eq!(
-        queue
-            .complete_many(&mut conn, std::slice::from_ref(&done))
+        Completion::settle_many(&mut conn, std::slice::from_ref(&done))
             .await
             .expect("completion runs"),
         [Settlement::Applied]
@@ -767,15 +766,13 @@ async fn only_committed_lifecycle_changes_are_published() {
     conn.commit().await.expect("the clear commits");
     let mut conn = tenant.conn().await;
     assert_eq!(
-        queue
-            .complete_many(&mut conn, std::slice::from_ref(&done))
+        Completion::settle_many(&mut conn, std::slice::from_ref(&done))
             .await
             .expect("completion replays"),
         [Settlement::Replayed]
     );
     assert_eq!(
-        queue
-            .complete(&mut conn, &done)
+        done.settle(&mut conn)
             .await
             .expect("completion replays alone"),
         Settlement::Replayed

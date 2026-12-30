@@ -1,0 +1,109 @@
+{
+  "title": "AI gateway · provider modules",
+  "status": "Proposed structure",
+  "source": "../design.md#provider-architecture",
+  "baseline": "../gateway-audit.md",
+  "view": "One governed inference attempt, with the server coordinating planning, admission and settlement.",
+  "canvas": {
+    "width": 1580,
+    "height": 1220
+  },
+  "legend": {
+    "white": "Existing",
+    "plum": "Extended",
+    "citrus": "New built-in",
+    "solid": "Call or response",
+    "dashed": "Contract or accounting"
+  },
+  "owners": {
+    "wyrd-spec": "Provider identity and capability contracts",
+    "wyrd-server-gateway": "Authentication, authorization, admission, credit holds and settlement",
+    "wyrd-gateway": "CallPlan, GatewayEngine, direct HttpProviderDispatch, provider selection, protocol translation, relay and normalized usage",
+    "skald-spec": "Typed provider wire formats",
+    "skald-providers": "Shared transport, auth mechanics and stream decoding"
+  },
+  "protocols": [
+    {
+      "family": "OpenAI",
+      "builtIns": [
+        "OpenAI",
+        "Grok",
+        "DeepSeek",
+        "Mistral",
+        "Meta Muse"
+      ],
+      "examples": [
+        "Chat Completions",
+        "Responses"
+      ]
+    },
+    {
+      "family": "Anthropic",
+      "builtIns": [
+        "Anthropic"
+      ],
+      "examples": [
+        "Messages"
+      ]
+    },
+    {
+      "family": "Google",
+      "builtIns": [
+        "Gemini",
+        "Vertex AI"
+      ],
+      "examples": [
+        "GenerateContent"
+      ]
+    },
+    {
+      "family": "Jev",
+      "builtIns": [
+        "Jev"
+      ],
+      "examples": [
+        "SystemOne"
+      ]
+    }
+  ],
+  "newBuiltIns": [
+    "Grok",
+    "DeepSeek",
+    "Mistral",
+    "Meta Muse"
+  ],
+  "flows": {
+    "request": [
+      "Client",
+      "GatewayInvocation",
+      "CallPlan",
+      "Server authorization and admission",
+      "GatewayEngine",
+      "HttpProviderDispatch",
+      "Selected provider rules",
+      "Protocol module",
+      "Skald transport",
+      "Authorized upstream"
+    ],
+    "response": [
+      "Authorized upstream",
+      "Skald transport",
+      "Native relay or translation",
+      "Client"
+    ],
+    "accounting": [
+      "Terminal usage",
+      "Server settlement",
+      "Scribe outbox",
+      "Bifrost attempt evidence"
+    ]
+  },
+  "invariants": [
+    "GatewayEngine calls the concrete HttpProviderDispatch async method directly",
+    "Production routing and provider dispatch use static dispatch with no erased dispatch future",
+    "One authorized destination per attempt",
+    "Feature support varies within each protocol family",
+    "Caller-visible output prevents replay",
+    "Evidence recording is asynchronous"
+  ]
+}

@@ -1,8 +1,34 @@
--- The prospective `verification_retirement` migration.
+-- Producer-owned verification state.
 --
--- Not registered: it is outside `migrations/` and applied only to isolated
--- fixture stores with no verification history, until every change it needs is
--- here. A populated dispatch table refuses it.
+-- Submissions, schedules, groups and pull request reviews each keep what they
+-- decide with. The queue keeps only what coordinates a job, whoever produced
+-- it. Fresh installations only: stop every earlier writer first.
+--
+-- Preflight: a job or dispatch of an earlier release holds decisions this
+-- layout keeps elsewhere: a submission's key, a group's selection and verdict,
+-- a review's membership. Nothing moves them, so the migration aborts, leaving
+-- the database unchanged, rather than drop them and let a retry admit the same
+-- work again. The locks keep a writer that is still running from adding one
+-- between the check and the change.
+LOCK TABLE wyrd.verification_queue, wyrd.operator_dispatches IN ACCESS EXCLUSIVE MODE;
+
+DO $$
+DECLARE
+    offending RECORD;
+BEGIN
+    SELECT data_tenant_id, found_in
+      INTO offending
+      FROM (SELECT data_tenant_id, 'verification_queue' AS found_in
+              FROM wyrd.verification_queue
+             UNION ALL
+            SELECT data_tenant_id, 'operator_dispatches'
+              FROM wyrd.operator_dispatches) populated
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'verification retirement preflight failed for tenant %: wyrd.% holds work of an earlier release, whose keys, group selections and review memberships this release cannot carry over. Repair: Stop every earlier server and install this release on an empty store; a populated store has no upgrade.', offending.data_tenant_id, offending.found_in;
+    END IF;
+END;
+$$;
 
 -- ---------------------------------------------------------------------------
 -- Self-contained Operator dispatches
@@ -120,9 +146,6 @@ ALTER TABLE wyrd.verification_queue
     DROP CONSTRAINT verifier_executions_refused_shape,
     DROP COLUMN group_snapshot_sha256,
     DROP COLUMN group_verdict,
-    ADD CONSTRAINT verifier_executions_group_shape CHECK (
-        origin <> 'group' OR group_id IS NOT NULL
-    ),
     ADD CONSTRAINT verifier_executions_refused_shape CHECK (
         authority IS NOT NULL
         OR (status = 'errored' AND attempts = 0
@@ -209,6 +232,36 @@ ALTER TABLE wyrd.verification_queue
     DROP COLUMN pr_observed_at,
     DROP COLUMN pr_deactivated_at,
     DROP COLUMN pr_source_extracted;
+
+-- ---------------------------------------------------------------------------
+-- Producer-neutral jobs
+-- ---------------------------------------------------------------------------
+-- `origin` records who produced a job and decides nothing about it. What
+-- remains is the shape every job shares: its cause is whole or absent, and it
+-- judges one observation window, one record, or an input the caller supplied.
+DROP INDEX wyrd.verifier_runs_observation_ordinal;
+DROP INDEX wyrd.verifier_runs_observation_record;
+
+ALTER TABLE wyrd.verification_queue
+    DROP CONSTRAINT verifier_executions_origin_check,
+    DROP CONSTRAINT verifier_executions_live_origin,
+    DROP CONSTRAINT verifier_executions_run_shape,
+    DROP CONSTRAINT verifier_executions_input_shape,
+    DROP CONSTRAINT verifier_runs_check2,
+    DROP CONSTRAINT verifier_runs_check3,
+    DROP CONSTRAINT verifier_runs_check5,
+    DROP CONSTRAINT verifier_runs_observation_ordinal_shape,
+    ADD CONSTRAINT verification_queue_cause_shape CHECK (
+        num_nulls(cause_trace_id, cause_span_id, cause_sampled) = 3
+        OR (num_nulls(cause_trace_id, cause_span_id, cause_sampled) = 0
+            AND octet_length(cause_trace_id) = 16 AND octet_length(cause_span_id) = 8)
+    ),
+    ADD CONSTRAINT verification_queue_input_shape CHECK (
+        num_nulls(window_start, window_end) IN (0, 2)
+        AND num_nulls(input_record_id, input_event_time) IN (0, 2)
+        AND (window_start IS NULL OR input_record_id IS NULL)
+        AND (window_start IS NULL OR window_start < window_end)
+    );
 
 -- ---------------------------------------------------------------------------
 -- Fenced completion

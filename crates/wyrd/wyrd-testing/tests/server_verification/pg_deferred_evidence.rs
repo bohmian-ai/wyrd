@@ -276,39 +276,6 @@ pub(crate) fn limits(deadline: Duration) -> RuntimeLimits {
 #[tokio::test(flavor = "multi_thread")]
 async fn publication_is_matched_retained_and_resumes_the_waiting_execution() {
     let deployment = Deployment::start_limited(limits(Duration::from_mins(5))).await;
-    publication_resumes(deployment).await;
-}
-
-/// The same holds where a review's members, not its jobs, say which commit
-/// each execution was admitted for.
-///
-/// # Panics
-/// Panics as [`publication_resumes`] does.
-#[tokio::test(flavor = "multi_thread")]
-async fn publication_is_matched_retained_and_resumes_the_waiting_execution_after_retirement() {
-    publication_resumes(start_retired(limits(Duration::from_mins(5))).await).await;
-}
-
-/// Start on the retirement schema, running queued work under `limits`.
-///
-/// # Panics
-/// Panics when a step fails.
-async fn start_retired(limits: RuntimeLimits) -> Deployment {
-    Deployment::launch(|builder| {
-        builder
-            .with_verification_retirement_for_test()
-            .with_verification_runtime_for_test()
-            .with_verification_runtime_limits_for_test(limits)
-    })
-    .await
-}
-
-/// Prove [`publication_is_matched_retained_and_resumes_the_waiting_execution`]
-/// on `deployment`.
-///
-/// # Panics
-/// Panics when a receipt, refusal, wait or resumption differs.
-async fn publication_resumes(deployment: Deployment) {
     let (status, refused) = deployment.publish_ci(C1, json!({"status": "green"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["code"], "WYRD_VERIFICATION_409_EVIDENCE_UNMATCHED");
@@ -660,25 +627,6 @@ async fn task_input_waits_are_reported_while_an_independent_step_runs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn parked_executions_end_by_supersession_and_deadline() {
     let deployment = Deployment::start_limited(limits(Duration::from_secs(8))).await;
-    parked_executions_end(deployment).await;
-}
-
-/// The same holds where a review's members, not its jobs, are superseded.
-///
-/// # Panics
-/// Panics as [`parked_executions_end`] does.
-#[tokio::test(flavor = "multi_thread")]
-async fn parked_executions_end_by_supersession_and_deadline_after_retirement() {
-    parked_executions_end(start_retired(limits(Duration::from_secs(8))).await).await;
-}
-
-/// Prove [`parked_executions_end_by_supersession_and_deadline`] on
-/// `deployment`.
-///
-/// # Panics
-/// Panics when superseded work resumes or missing evidence does not time
-/// out.
-async fn parked_executions_end(deployment: Deployment) {
     deployment.gate("1.1.0", "1.0.0").await;
     let superseded = deployment.open(4, C2).await;
     let served = deployment.until(superseded, "waiting").await;

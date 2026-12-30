@@ -27,8 +27,9 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 use wyrd_spec::DataTenantId;
+use wyrd_sql::queries::verification_settlement::Completion;
 use wyrd_sql::queries::verifier_executions::{
-    Completion, ExecutionLease, ObservedProgress, ProgressAdvance, PublishedLifecycle, Settlement,
+    ExecutionLease, ObservedProgress, ProgressAdvance, PublishedLifecycle, Settlement,
     VerifierExecutionQueue,
 };
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
@@ -95,16 +96,16 @@ impl Grouped for Completion {
         Write::Complete(waiting)
     }
 
-    /// See [`VerifierExecutionQueue::complete_many`].
+    /// See [`Completion::settle_many`].
     ///
     /// # Errors
-    /// As [`VerifierExecutionQueue::complete_many`].
+    /// As [`Completion::settle_many`].
     async fn apply(
-        queue: &VerifierExecutionQueue,
+        _: &VerifierExecutionQueue,
         conn: &mut TenantConn<'_>,
         writes: &[Self],
     ) -> Result<Vec<Settlement>, sqlx::Error> {
-        queue.complete_many(conn, writes).await
+        Self::settle_many(conn, writes).await
     }
 }
 

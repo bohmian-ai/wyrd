@@ -410,8 +410,7 @@ async fn a_retry_the_next_day_keeps_the_accepted_execution() {
 /// another execution is queued.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key() {
-    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
-    let site = Box::pin(Site::start_from(builder, agent_turn)).await;
+    let site = Box::pin(Site::start_from(WyrdTestServer::builder(), agent_turn)).await;
     let submissions = site.server.state().verification.submissions();
     let request = |verifier: &CardUid, answer: u8| {
         json!({
@@ -512,9 +511,8 @@ async fn a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_names_one_execution_per_window_across_servers() {
     // An approval waits no longer than its execution may take.
-    let builder = WyrdTestServer::builder()
-        .with_verification_retirement_for_test()
-        .with_verification_runtime_limits_for_test(RuntimeLimits {
+    let builder =
+        WyrdTestServer::builder().with_verification_runtime_limits_for_test(RuntimeLimits {
             execution_timeout: Duration::from_hours(1),
             ..RuntimeLimits::default()
         });
@@ -782,8 +780,7 @@ async fn settled(server: &WyrdTestServer) {
 async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution() {
     let capture =
         StatementCapture::installed(&["verification.submissions", "verification.schedule"]);
-    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
-    let site = Box::pin(Site::start_from(builder, agent_turn)).await;
+    let site = Box::pin(Site::start_from(WyrdTestServer::builder(), agent_turn)).await;
     let tenant = site.server.data_tenant_id();
     for (namespace, table) in [("drift", "observations"), ("verification", "executions")] {
         site.server
@@ -924,8 +921,7 @@ async fn a_window_replayed_after_its_job_is_removed_recovers_its_first_execution
 #[tokio::test(flavor = "multi_thread")]
 async fn replays_are_read_once_for_each_accountable_authority() {
     let capture = StatementCapture::installed(&["verification.schedule"]);
-    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
-    let site = Box::pin(Site::start_from(builder, agent_turn)).await;
+    let site = Box::pin(Site::start_from(WyrdTestServer::builder(), agent_turn)).await;
     let tenant = site.server.data_tenant_id();
     let seed = site.server.verification_fixture().await.expect("a fixture");
     let verifier = seed
@@ -1050,8 +1046,7 @@ async fn replays_are_read_once_for_each_accountable_authority() {
 async fn a_full_scheduler_leaves_occurrences_due_and_loses_no_replay() {
     const PLACES: usize = 3;
     let capture = StatementCapture::installed(&["verification.schedule"]);
-    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
-    let site = Box::pin(Site::start_from(builder, agent_turn)).await;
+    let site = Box::pin(Site::start_from(WyrdTestServer::builder(), agent_turn)).await;
     let seed = site.server.verification_fixture().await.expect("a fixture");
     let verifier = seed
         .custom_drift_verifier("crowded-score", "score", 1.0, 0.5)

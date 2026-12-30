@@ -17,7 +17,8 @@ use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::verification::state::{RecordedApproval, TerminalSelection};
-use wyrd_sql::queries::verifier_executions::{ClaimedExecution, Completion, ExecutionInput};
+use wyrd_sql::queries::verification_settlement::Completion;
+use wyrd_sql::queries::verifier_executions::{ClaimedExecution, ExecutionInput};
 
 use super::VerifierRunner;
 use crate::cache::Target;
@@ -216,8 +217,8 @@ impl ClaimHost for HostedClaim<'_> {
     /// its head commit.
     ///
     /// A group whose sources cannot be read whole now defers before anything
-    /// is judged. An origin its history does not pin is unreadable input
-    /// rather than run without it.
+    /// is judged. The input its history pins decides how it runs, whoever
+    /// produced it; one the claim cannot carry is unreadable.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime with time enabled.
@@ -242,13 +243,13 @@ impl ClaimHost for HostedClaim<'_> {
             let mut memory = None;
             let mut deferred = BTreeMap::new();
             let (drift, run_id) = match (&run.input, &state.admission().source) {
-                (ExecutionInput::Submitted { run_id }, Some(Source::Submission(_))) => {
+                (ExecutionInput::Recorded { run_id }, Some(Source::Submission(_))) => {
                     (DriftChecks::default(), run_id.clone())
                 }
-                (ExecutionInput::PullRequest, Some(Source::PullRequest(_))) => {
+                (ExecutionInput::Recorded { .. }, Some(Source::PullRequest(_))) => {
                     (DriftChecks::default(), None)
                 }
-                (ExecutionInput::Scheduled { .. }, Some(Source::Schedule(selected))) => {
+                (ExecutionInput::Window(_), Some(Source::Schedule(selected))) => {
                     let checks = runner
                         .drift
                         .checks(tenant, run, system, spec, selected, telemetry);
@@ -257,7 +258,7 @@ impl ClaimHost for HostedClaim<'_> {
                         Err(outcome) => return outcome,
                     }
                 }
-                (ExecutionInput::Grouped, Some(Source::Group(selector))) => {
+                (ExecutionInput::Recorded { .. }, Some(Source::Group(selector))) => {
                     match self.sources(system, selector).await {
                         Ok(slots) => (deferred, memory) = (slots.lists, Some(slots.memory)),
                         Err(unread) => return unread.into(),

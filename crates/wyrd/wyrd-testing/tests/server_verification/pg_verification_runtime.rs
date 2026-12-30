@@ -6502,10 +6502,12 @@ impl Harness {
         sqlx::query_scalar(
             "SELECT jsonb_build_object('authority', authority, \
                     'sub', sub_principal_id, 'act', act_principal_id, \
-                    'key', idempotency_key, 'sha', request_sha256, \
+                    'key', (SELECT jsonb_build_array(k.idempotency_key, k.request_sha256) \
+                              FROM wyrd.verification_submission_keys k \
+                             WHERE k.execution_id = q.execution_id), \
                     'max_attempts', max_attempts, 'verifier', verifier_card_uid, \
                     'card', card_uid, 'created_at', created_at) \
-             FROM wyrd.verification_queue WHERE execution_id = $1",
+             FROM wyrd.verification_queue q WHERE execution_id = $1",
         )
         .bind(execution.as_uuid())
         .fetch_one(&self.assertion)

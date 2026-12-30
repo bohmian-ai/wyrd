@@ -523,6 +523,55 @@ async fn exactly_the_committed_lifecycle_is_published() {
     site.server.shutdown().await.expect("the server stops");
 }
 
+/// An execution of a producer this release has never heard of runs, completes
+/// and publishes like any other, and reads the same with and without its job:
+/// admission alone differs, so nothing that claims, judges, settles or reads it
+/// asks who produced it.
+///
+/// # Panics
+/// Panics when it does not complete, a published version names another
+/// producer, or its detail is unreadable once the job is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_producers_execution_runs_publishes_and_reads() {
+    let site = Site::start(agent_turn).await;
+    for statement in [
+        "CREATE FUNCTION public.produce() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN NEW.origin := 'import'; RETURN NEW; END $$",
+        "CREATE TRIGGER produce BEFORE INSERT ON wyrd.verification_queue \
+         FOR EACH ROW EXECUTE FUNCTION public.produce()",
+    ] {
+        let installed = sqlx::query(statement).execute(&site.pool).await;
+        installed.expect("the other producer installs");
+    }
+    let worker = site.worker();
+    let execution = site.submit_to(&site.assertion).await;
+    site.until(execution, |row| row.status == "completed").await;
+    let last = site.cleared(execution).await;
+    worker.stop().await;
+    let versions = site.published(execution).await;
+    assert!(!versions.is_empty());
+    for row in &versions {
+        assert_eq!(row["origin"].as_deref(), Some("import"), "{row:?}");
+    }
+    assert_eq!(site.current(execution).await.version, last);
+
+    let (status, live) = site.inspect(execution).await;
+    assert_eq!(
+        (status, &live["status"]),
+        (StatusCode::OK, &json!("completed"))
+    );
+    sqlx::query("DELETE FROM wyrd.verification_queue")
+        .execute(&site.pool)
+        .await
+        .expect("the job is removed");
+    let (status, retained) = site.inspect(execution).await;
+    assert_eq!(
+        (status, &retained["status"]),
+        (StatusCode::OK, &json!("completed"))
+    );
+    site.server.shutdown().await.expect("the server stops");
+}
+
 /// A publisher that stored an execution's end and died before it learned so
 /// leaves it pending, and the next one offers the identical batch. While that
 /// one waits for its answer the queue is neither locked nor held open. The

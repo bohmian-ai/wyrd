@@ -265,7 +265,7 @@ impl Support {
     }
 
     /// The errored group executions of `group` with their error codes, and
-    /// whether each asserts no authority, snapshot, or result.
+    /// whether each asserts no authority, selection, or result.
     ///
     /// # Panics
     /// Panics when the read fails.
@@ -273,8 +273,10 @@ impl Support {
         let mut conn = self.conn().await;
         sqlx::query_as(
             "SELECT error ->> 'code',
-                    authority IS NULL AND group_snapshot_sha256 IS NULL AND result_id IS NULL
-               FROM wyrd.verification_queue
+                    authority IS NULL AND result_id IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM wyrd.verification_group_selections s
+                                     WHERE s.execution_id = q.execution_id)
+               FROM wyrd.verification_queue q
               WHERE origin = 'group' AND group_id = $1 AND status = 'errored'
               ORDER BY created_at",
         )

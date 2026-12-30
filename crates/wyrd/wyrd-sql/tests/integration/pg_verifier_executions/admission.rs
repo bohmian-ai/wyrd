@@ -1,5 +1,5 @@
 //! Admission of acknowledged candidates against the state they were prepared
-//! from, on the installed schema and on the prospective retirement schema.
+//! from.
 
 use super::*;
 
@@ -17,7 +17,9 @@ use super::*;
 /// # Panics
 /// Panics when preparation writes, a rollback or replay moves source state,
 /// contenders accept twice, or a stale generation consumes a pending row.
-async fn admission_moves_only_the_state_it_was_prepared_from(fixture: PgFixture) {
+#[tokio::test]
+async fn acknowledged_admission_preserves_scheduling_state() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut setup = fixture
@@ -245,32 +247,6 @@ async fn admission_moves_only_the_state_it_was_prepared_from(fixture: PgFixture)
     conn.commit().await.expect("groups commit");
 }
 
-/// [`admission_moves_only_the_state_it_was_prepared_from`] on the installed schema.
-///
-/// # Panics
-/// As [`admission_moves_only_the_state_it_was_prepared_from`].
-#[tokio::test]
-async fn acknowledged_admission_preserves_scheduling_state() {
-    admission_moves_only_the_state_it_was_prepared_from(
-        PgFixture::start().await.expect("fixture starts"),
-    )
-    .await;
-}
-
-/// [`admission_moves_only_the_state_it_was_prepared_from`] on the retirement schema.
-///
-/// # Panics
-/// As [`admission_moves_only_the_state_it_was_prepared_from`].
-#[tokio::test]
-async fn acknowledged_admission_preserves_scheduling_state_after_retirement() {
-    admission_moves_only_the_state_it_was_prepared_from(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts"),
-    )
-    .await;
-}
-
 /// Occurrences that were already decided are answered in order by one read,
 /// however many there are: the live execution of exactly that window, nothing
 /// for a window without one, and a refusal for a binding that does not exist.
@@ -281,11 +257,9 @@ async fn acknowledged_admission_preserves_scheduling_state_after_retirement() {
 /// # Panics
 /// Panics when an answer is wrong or a statement count grows with the batch.
 #[tokio::test]
-async fn decided_occurrences_are_answered_in_one_read_after_retirement() {
+async fn decided_occurrences_are_answered_in_one_read() {
     let capture = StatementCapture::installed(&["verification.schedule.prior", "measured"]);
-    let fixture = PgFixture::start_with_verification_retirement()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -380,9 +354,7 @@ async fn decided_occurrences_are_answered_in_one_read_after_retirement() {
 #[tokio::test]
 async fn a_selection_is_recognized_after_its_job_is_removed() {
     let capture = StatementCapture::installed(&["measured", "verification.group.holders"]);
-    let fixture = PgFixture::start_with_verification_retirement()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");

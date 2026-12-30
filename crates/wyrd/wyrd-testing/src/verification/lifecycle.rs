@@ -278,7 +278,7 @@ impl<'a> PublishedLifecycle<'a> {
         let at = self.key.admission_at;
         let origin = self
             .binding
-            .map_or(InputOrigin::Submitted, |_| InputOrigin::Schedule);
+            .map_or(InputOrigin::SUBMITTED, |_| InputOrigin::SCHEDULE);
         let row = ResultRun {
             run_id: None,
             verifier_uid: self.verifier,

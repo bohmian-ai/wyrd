@@ -43,6 +43,9 @@ pub(crate) mod pg_tests {
     /// The newest migration before the execution queue selects progress.
     pub(crate) const PRE_VERIFICATION_PROGRESS_VERSION: i64 = 20_261_212_100_000;
 
+    /// The migration after which the execution queue selects progress.
+    pub(crate) const VERIFICATION_PROGRESS_VERSION: i64 = 20_261_220_100_000;
+
     /// Earlier-release state the versioned-binding upgrade accepts whole.
     const SUPPORTED_STATE: &str = include_str!("../fixtures/pre_versioned_bindings.sql");
 
@@ -769,7 +772,7 @@ pub(crate) mod pg_tests {
     ///
     /// # Panics
     /// Panics when the set does not apply.
-    async fn migrate_to(pool: &PgPool, version: i64) {
+    pub(crate) async fn migrate_to(pool: &PgPool, version: i64) {
         let mut conn = pool.acquire().await.expect("migrator connects");
         for statement in [
             "CREATE SCHEMA IF NOT EXISTS platform",
@@ -1370,6 +1373,256 @@ pub(crate) mod pg_tests {
             &["verification_finding_feedback"],
         )
         .await;
+    }
+
+    /// The leased sequence installs producer-owned verification state on an
+    /// empty store once. Before it a server refuses to start. After it the
+    /// queue has lost what each producer decided with, one completion function
+    /// remains beside lease renewal and the queue's own triggers, and every
+    /// new table forces its tenant policy, keys on the tenant first and is
+    /// granted as its neighbours are. Readiness refuses a new table that stops
+    /// forcing its policy.
+    ///
+    /// # Panics
+    /// Panics when the migration fails or repeats, an object is missing, left
+    /// over or differently granted, or readiness accepts either wrong schema.
+    #[tokio::test]
+    async fn verification_retirement_installs_producer_owned_state_once() {
+        const TABLES: [&str; 3] = [
+            "verification_group_selections",
+            "verification_pr_members",
+            "verification_submission_keys",
+        ];
+        let database = database_at(VERIFICATION_PROGRESS_VERSION).await;
+        let pool = database.migrator_pool();
+        let owner = OperatorPool::from(pool.clone());
+        let unready = |result| matches!(result, Err(SqlError::SchemaNotReady { .. }));
+        assert!(unready(wyrd_sql::verify_schema(&owner).await), "too early");
+
+        migrate_under_lease(pool).await.expect("the store migrates");
+        let ledger = async || {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT to_jsonb(m) FROM wyrd._sqlx_migrations m ORDER BY version",
+            )
+            .fetch_all(pool)
+            .await
+            .expect("the ledger reads")
+        };
+        let first = ledger().await;
+        let applied = first
+            .iter()
+            .filter(|row| row["description"] == "verification retirement")
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(applied[..], [row] if row["success"] == true),
+            "{applied:?}"
+        );
+        migrate_under_lease(pool).await.expect("a rerun succeeds");
+        assert_eq!(ledger().await, first, "a rerun changes nothing");
+
+        let names = async |sql: &'static str| {
+            sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(pool)
+                .await
+                .expect("the catalog reads")
+        };
+        assert_eq!(
+            names(
+                "SELECT column_name::text FROM information_schema.columns
+                  WHERE table_schema = 'wyrd' AND table_name = 'verification_queue'
+                    AND (column_name ~ '^(pr_|pull_request)' OR column_name IN (
+                         'idempotency_key', 'request_sha256', 'group_snapshot_sha256',
+                         'group_verdict'))"
+            )
+            .await,
+            Vec::<String>::new(),
+            "the queue keeps no producer's decision"
+        );
+        assert_eq!(
+            names(
+                "SELECT indexrelid::regclass::text FROM pg_index
+                  WHERE indrelid = 'wyrd.verification_queue'::regclass
+                    AND pg_get_indexdef(indexrelid) ~ 'origin|observation|input_record'
+                 UNION ALL
+                 SELECT conname::text FROM pg_constraint
+                  WHERE conrelid = 'wyrd.verification_queue'::regclass
+                    AND pg_get_constraintdef(oid) ~ 'origin'
+                 UNION ALL
+                 SELECT conname::text FROM pg_constraint
+                  WHERE conrelid = 'wyrd.operator_dispatches'::regclass
+                    AND confrelid = 'wyrd.verification_queue'::regclass"
+            )
+            .await,
+            Vec::<String>::new(),
+            "no rule of the queue depends on a producer, nor a dispatch on its job"
+        );
+        assert_eq!(
+            names(
+                "SELECT proname || '(' || pg_get_function_identity_arguments(oid) || ')'
+                   FROM pg_proc WHERE pronamespace = 'wyrd'::regnamespace
+                    AND proname IN ('complete_verifier_executions', 'renew_verifier_leases')
+                  ORDER BY proname"
+            )
+            .await,
+            [
+                "complete_verifier_executions(p_executions uuid[], p_tokens uuid[], p_results uuid[])",
+                "renew_verifier_leases(p_tokens uuid[], p_lease_ms bigint, p_renew_under_ms bigint)",
+            ]
+        );
+        assert_eq!(
+            names(
+                "SELECT tgname::text FROM pg_trigger
+                  WHERE tgrelid = 'wyrd.verification_queue'::regclass AND NOT tgisinternal
+                  ORDER BY tgname"
+            )
+            .await,
+            [
+                "verification_queue_advance_lifecycle",
+                "verifier_executions_notify_cancelled",
+            ],
+            "lifecycles advance and cancellation is announced"
+        );
+        let mut indexes = names(
+            "SELECT regexp_replace(pg_get_indexdef(indexrelid),
+                        '^CREATE (UNIQUE )?INDEX \\S+ ON wyrd\\.(\\S+) USING btree ', '\\1\\2 ')
+               FROM pg_index WHERE indrelid::regclass::text ~
+                    'verification_(group_selections|pr_members|submission_keys)$'",
+        )
+        .await;
+        indexes.sort_unstable();
+        assert_eq!(
+            indexes,
+            [
+                "UNIQUE verification_group_selections (data_tenant_id, binding_id, group_id) \
+                 WHERE (baseline_verdict IS NOT NULL)",
+                "UNIQUE verification_group_selections \
+                 (data_tenant_id, binding_id, group_id, selection_sha256)",
+                "UNIQUE verification_group_selections (data_tenant_id, execution_id)",
+                "UNIQUE verification_pr_members (data_tenant_id, execution_id)",
+                "UNIQUE verification_pr_members (data_tenant_id, generation, binding_id)",
+                "UNIQUE verification_submission_keys \
+                 (data_tenant_id, sub_principal_id, act_principal_id, idempotency_key)",
+                "verification_pr_members (data_tenant_id, host, repository_id, pr_number, \
+                 observed_at, binding_id)",
+                "verification_pr_members (data_tenant_id, host, repository_id, pr_number, \
+                 request_key, binding_id) WHERE (request_key IS NOT NULL)",
+                "verification_pr_members (data_tenant_id, host, repository_id, pr_number, \
+                 verifier_name, verifier_card_uid, observed_at) WHERE source_extracted",
+                "verification_pr_members (data_tenant_id, observed_at, execution_id) \
+                 WHERE (deactivated_at IS NULL)",
+                "verification_submission_keys (data_tenant_id, execution_id)",
+            ]
+        );
+        assert_eq!(
+            names(
+                "SELECT DISTINCT coalesce(relacl::text, 'owner only') FROM pg_class
+                  WHERE relnamespace = 'wyrd'::regnamespace AND relname IN (
+                        'verification_queue', 'verification_group_selections',
+                        'verification_pr_members', 'verification_submission_keys')"
+            )
+            .await
+            .len(),
+            1,
+            "a new table is granted as the queue is"
+        );
+        assert_eq!(
+            names(
+                "SELECT DISTINCT coalesce(proacl::text, 'default') || prosecdef FROM pg_proc
+                  WHERE pronamespace = 'wyrd'::regnamespace
+                    AND proname IN ('complete_verifier_executions', 'renew_verifier_leases')"
+            )
+            .await
+            .len(),
+            1,
+            "completion is granted as renewal is"
+        );
+        for table in TABLES {
+            assert_rls_metadata(pool, table, &[table]).await;
+            let force = |clause: &str| {
+                sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE wyrd.{table} {clause} ROW LEVEL SECURITY"
+                ))
+            };
+            wyrd_sql::verify_schema(&owner).await.expect("ready");
+            let bypass = sqlx::query(force("NO FORCE")).execute(pool).await;
+            bypass.expect("the policy stops applying");
+            assert!(unready(wyrd_sql::verify_schema(&owner).await), "{table}");
+            let forced = sqlx::query(force("FORCE")).execute(pool).await;
+            forced.expect("the policy applies again");
+        }
+    }
+
+    /// A store whose queue still holds an earlier release's work is refused,
+    /// though it has no dispatch: a submission's key and digest stay on its
+    /// job, no producer-owned table appears and the ledger does not move, so a
+    /// retry under the earlier release still finds the execution. Emptying the
+    /// queue lets the same store migrate.
+    ///
+    /// # Panics
+    /// Panics when the store migrates, the refusal changes anything or does
+    /// not name the tenant and table, or the emptied store is refused.
+    #[tokio::test]
+    async fn verification_retirement_refuses_a_populated_queue_without_dispatches() {
+        let database = database_at(VERIFICATION_PROGRESS_VERSION).await;
+        let pool = database.migrator_pool();
+        let tenant = DataTenantId::new_v7();
+        insert_tenant(pool, tenant, "populated-queue").await;
+        let card = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                                     status, sub_principal_id, act_principal_id)
+             VALUES ($2, $1, 'Verifier', 'drift', '1.0.0', '{}', 'h', 'active', $2, $2)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(card)
+        .execute(pool)
+        .await
+        .expect("a Card seeds");
+        sqlx::query(
+            "INSERT INTO wyrd.verification_queue (
+                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
+                 origin, sub_principal_id, act_principal_id, authority, idempotency_key,
+                 request_sha256, accepted_revision, accepted_digest, status, max_attempts,
+                 next_attempt_at, admission_at, created_at, updated_at)
+             VALUES (wyrd.uuid_v7(), $1, $2, '1.0.0', $2,
+                     'manual', $1, $1, '{}', 'retry-me', sha256('request'), 0,
+                     sha256('input'), 'pending', 3, now(), now(), now(), now())",
+        )
+        .bind(tenant.as_uuid())
+        .bind(card)
+        .execute(pool)
+        .await
+        .expect("a keyed submission seeds");
+        let stored = async || {
+            sqlx::query_as::<_, (Value, Value)>(
+                "SELECT (SELECT jsonb_agg(to_jsonb(q)) FROM wyrd.verification_queue q),
+                        (SELECT jsonb_agg(to_jsonb(m) ORDER BY version)
+                           FROM wyrd._sqlx_migrations m)",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("the store reads")
+        };
+        let before = stored().await;
+        assert_eq!(before.0[0]["idempotency_key"], "retry-me");
+
+        let message = migrate_under_lease(pool)
+            .await
+            .expect_err("a populated queue refuses the migration")
+            .to_string();
+        for named in [&tenant.to_string(), "wyrd.verification_queue", "Repair:"] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+        assert_eq!(stored().await, before, "a refused store is unchanged");
+        assert_regclass_exists(pool, "wyrd.verification_submission_keys", false).await;
+
+        sqlx::query("DELETE FROM wyrd.verification_queue")
+            .execute(pool)
+            .await
+            .expect("the queue empties");
+        migrate_under_lease(pool)
+            .await
+            .expect("an empty store migrates");
     }
 
     /// Migrations leave a unique index on refresh-token hashes that includes

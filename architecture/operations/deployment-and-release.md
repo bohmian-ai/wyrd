@@ -287,10 +287,17 @@ Destructive best-effort SQL is not rollback.
 
 The verification rebuild targets fresh installations. No earlier
 verification format shipped. Run the ordinary leased migration sequence
-on an empty installation. One forward migration, `verification_progress`,
-renames the queue to `wyrd.verification_queue` in place, updates lease
-renewal and completion, and installs the progress, lifecycle, index and
-constraint changes together. Leave applied migrations and checksums intact.
+on an empty installation. Two forward migrations install the layout:
+
+1. `verification_progress` renames the queue to `wyrd.verification_queue` in
+   place, updates lease renewal and completion, and installs the progress,
+   lifecycle, index and constraint changes together.
+2. `verification_retirement` moves submission keys, schedules, group
+   selections and pull request membership to their producers, makes Operator
+   dispatches self-contained and leaves the queue only what coordinates a job.
+
+Stop every server and worker of an earlier build before the second migration
+and start none afterward. Leave applied migrations and checksums intact.
 
 Provision only the current verification layout and grants. There is no
 supported upgrade from populated pre-release verification stores. Never

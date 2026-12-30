@@ -368,18 +368,10 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let retired: bool =
-            sqlx::query_scalar("SELECT to_regclass('wyrd.verification_pr_members') IS NOT NULL")
-                .fetch_one(&mut **conn.transaction())
-                .await
-                .expect("the schema reads");
-        let execution: Uuid = sqlx::query_scalar(if retired {
+        let execution: Uuid = sqlx::query_scalar(
             "SELECT execution_id FROM wyrd.verification_pr_members
-              WHERE review->'head'->>'sha' = $1"
-        } else {
-            "SELECT execution_id FROM wyrd.verification_queue
-              WHERE origin = 'pull_request' AND pull_request->'head'->>'sha' = $1"
-        })
+              WHERE review->'head'->>'sha' = $1",
+        )
         .bind(head)
         .fetch_one(&mut **conn.transaction())
         .await
@@ -1242,7 +1234,7 @@ async fn unreadable_execution_history_is_retried_and_never_a_first_review() {
         Deployment::start(&[("pr-review.yaml", &review), ("policy.yaml", POLICY)]).await;
     deployment.head(&sha('a'), &sha('8'), HANDLER_A);
     deployment.compare(&sha('c'), &sha('a'), &sha('c'), HANDLER_A, PATCH_A);
-    // Only the baseline query reads `pr_source_extracted`, so withholding
+    // Only the baseline query reads `source_extracted`, so withholding
     // that one column from every runtime grantee makes execution history
     // unreadable without touching admission, claims or completion.
     let admin = deployment
@@ -1258,17 +1250,17 @@ async fn unreadable_execution_history_is_retried_and_never_a_first_review() {
          BEGIN
              SELECT string_agg(quote_ident(column_name), ', ') INTO visible
                FROM information_schema.columns
-              WHERE table_schema = 'wyrd' AND table_name = 'verification_queue'
-                AND column_name <> 'pr_source_extracted';
+              WHERE table_schema = 'wyrd' AND table_name = 'verification_pr_members'
+                AND column_name <> 'source_extracted';
              FOR grantee IN
                  SELECT DISTINCT g.grantee FROM information_schema.role_table_grants g
-                  WHERE g.table_schema = 'wyrd' AND g.table_name = 'verification_queue'
+                  WHERE g.table_schema = 'wyrd' AND g.table_name = 'verification_pr_members'
                     AND g.privilege_type = 'SELECT'
                     AND g.grantee <> (SELECT tableowner FROM pg_tables
-                                       WHERE schemaname = 'wyrd' AND tablename = 'verification_queue')
+                                       WHERE schemaname = 'wyrd' AND tablename = 'verification_pr_members')
              LOOP
-                 EXECUTE format('REVOKE SELECT ON wyrd.verification_queue FROM %I', grantee);
-                 EXECUTE format('GRANT SELECT (%s) ON wyrd.verification_queue TO %I', visible, grantee);
+                 EXECUTE format('REVOKE SELECT ON wyrd.verification_pr_members FROM %I', grantee);
+                 EXECUTE format('GRANT SELECT (%s) ON wyrd.verification_pr_members TO %I', visible, grantee);
              END LOOP;
          END $$",
     )
@@ -1309,7 +1301,7 @@ async fn unreadable_execution_history_is_retried_and_never_a_first_review() {
         "no source is acquired"
     );
     let extracted: bool = sqlx::query_scalar(
-        "SELECT pr_source_extracted FROM wyrd.verification_queue WHERE execution_id = $1",
+        "SELECT source_extracted FROM wyrd.verification_pr_members WHERE execution_id = $1",
     )
     .bind(execution)
     .fetch_one(&admin)
@@ -1723,7 +1715,7 @@ async fn recovery_reuses_the_accepted_extraction_after_library_contexts_expire()
         .await
         .expect("tenant connection opens");
     let extracted: bool = sqlx::query_scalar(
-        "SELECT pr_source_extracted FROM wyrd.verification_queue WHERE execution_id = $1",
+        "SELECT source_extracted FROM wyrd.verification_pr_members WHERE execution_id = $1",
     )
     .bind(execution)
     .fetch_one(&mut **conn.transaction())

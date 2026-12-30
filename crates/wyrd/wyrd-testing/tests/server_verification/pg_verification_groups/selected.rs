@@ -803,8 +803,7 @@ fn evidenced(details: &Value, turns: &[Value], answered: &[Value]) {
 /// job's selection is admitted again, or the later activity is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_selection_admits_its_generation_once() {
-    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
-    let server = Box::pin(builder.start_bound()).await;
+    let server = Box::pin(WyrdTestServer::start_bound()).await;
     let site = Selecting::on(server.expect("bound server starts")).await;
     let first = site.turn("once", json!({"answer": "yes", "turn": 1})).await;
     site.publish().await;
@@ -1267,8 +1266,7 @@ async fn only_an_acknowledged_input_or_summary_schedules_its_group() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_keyed_input_schedules_its_group_once_its_execution_is_published() {
     let capture = StatementCapture::installed(&[SELECT]);
-    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
-    let server = Box::pin(builder.start_bound()).await;
+    let server = Box::pin(WyrdTestServer::start_bound()).await;
     let owned = Selecting::on(server.expect("bound server starts")).await;
     let site = &owned;
     let server = &site.support.server;
@@ -1377,8 +1375,7 @@ async fn a_keyed_input_schedules_its_group_once_its_execution_is_published() {
 /// the group early, twice or not at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_reply_schedules_an_input_whose_execution_moved_on() {
-    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
-    let server = Box::pin(builder.start_bound()).await;
+    let server = Box::pin(WyrdTestServer::start_bound()).await;
     let owned = Selecting::on(server.expect("bound server starts")).await;
     let site = &owned;
     let mut input = loaded("verify_in_real_time/refund.yaml");
@@ -1582,9 +1579,10 @@ async fn an_incomplete_selection_is_refused_five_minutes_past_due() {
     assert_eq!(site.generation("partial").await, None, "it is consumed");
     let (code, message, bare): (String, String, bool) = sqlx::query_as(
         "SELECT error ->> 'code', error ->> 'message',
-                status = 'errored' AND authority IS NULL AND group_snapshot_sha256 IS NULL
-                AND accepted_revision IS NULL AND accepted_digest IS NULL
+                status = 'errored' AND authority IS NULL AND accepted_revision IS NULL AND accepted_digest IS NULL
                 AND result_id IS NULL AND lease_token IS NULL AND attempts = 0
+                AND NOT EXISTS (SELECT 1 FROM wyrd.verification_group_selections s
+                                 WHERE s.execution_id = q.execution_id)
                 AND NOT EXISTS (SELECT 1 FROM wyrd.operator_dispatches d
                                  WHERE d.execution_id = q.execution_id)
            FROM wyrd.verification_queue q WHERE execution_id = $1",

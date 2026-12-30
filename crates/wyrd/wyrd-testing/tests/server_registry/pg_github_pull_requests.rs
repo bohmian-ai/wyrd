@@ -22,8 +22,9 @@ use wyrd_spec::github_connection::{
 use wyrd_spec::ids::{RepositoryId, VerificationResultId};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::verification::VerificationVerdict;
+use wyrd_sql::queries::verification_settlement::Completion;
 use wyrd_sql::queries::verifier_executions::{
-    AcknowledgedInput, Completion, Settlement, TerminalStatus, VerifierExecutionQueue,
+    AcknowledgedInput, Settlement, TerminalStatus, VerifierExecutionQueue,
 };
 use wyrd_testing::github::{GithubAppMock, GithubBrowser, PullRequest};
 use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
@@ -263,12 +264,13 @@ impl Deployment {
             .await
             .expect("tenant connection opens");
         let rows = sqlx::query_as::<_, Row>(
-            "SELECT execution_id, status, error->>'code' AS code,
-                    pull_request->'head'->>'sha' AS head,
-                    next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
-               FROM wyrd.verification_queue
-              WHERE origin = 'pull_request' AND (pull_request->>'number')::bigint = $1
-              ORDER BY pr_observed_at, binding_id",
+            "SELECT e.execution_id, e.status, e.error->>'code' AS code,
+                    m.review->'head'->>'sha' AS head,
+                    e.next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
+               FROM wyrd.verification_queue e
+               JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
+              WHERE m.pr_number = $1
+              ORDER BY m.observed_at, m.binding_id",
         )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
@@ -453,10 +455,11 @@ impl Deployment {
         let rows = sqlx::query_as(
             "SELECT v.name, v.version, o.version
                FROM wyrd.verification_queue e
+               JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                JOIN wyrd.cards o ON o.card_uid = e.owner_card_uid
-              WHERE e.origin = 'pull_request' AND (e.pull_request->>'number')::bigint = $1
-              ORDER BY e.pr_observed_at, e.binding_id",
+              WHERE m.pr_number = $1
+              ORDER BY m.observed_at, m.binding_id",
         )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
@@ -478,12 +481,13 @@ impl Deployment {
         let mut conn = self.conn().await;
         let (observed_at, pins, owner, verifier, subject): (_, Value, Uuid, Value, Value) =
             sqlx::query_as(
-                "SELECT e.pr_observed_at, e.pull_request, e.owner_card_uid,
+                "SELECT m.observed_at, m.review, e.owner_card_uid,
                         jsonb_build_object('kind', v.kind, 'name', v.name,
                                            'version', v.version, 'uid', v.card_uid),
                         jsonb_build_object('kind', s.kind, 'name', s.name,
                                            'version', s.version, 'uid', s.card_uid)
                    FROM wyrd.verification_queue e
+                   JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
                    JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                    JOIN wyrd.cards s ON s.card_uid = e.card_uid
                   WHERE e.execution_id = $1",
@@ -1553,23 +1557,19 @@ async fn completed_baseline_survives_when_a_new_head_supersedes_running_work() {
     let mock = &deployment.mock;
     mock.set_pull_request(REPOSITORY, 8, PullRequest::open(REPOSITORY, "b1", "p0"));
     assert_eq!(deployment.send(8, "opened").await.0, StatusCode::ACCEPTED);
-    let queue = VerifierExecutionQueue::default();
     let mut conn = deployment.conn().await;
     for claimed in deployment.claim(2).await {
-        let settled = queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: claimed.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "P passes".into(),
-                    drift: None,
-                    pr_source_extracted: true,
-                },
-            )
-            .await
-            .expect("P completes");
+        let settled = Completion {
+            lease: claimed.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "P passes".into(),
+            drift: None,
+            pr_source_extracted: true,
+        }
+        .settle(&mut conn)
+        .await
+        .expect("P completes");
         assert_eq!(settled, Settlement::Applied);
     }
     conn.commit().await.expect("P commits");
@@ -1600,20 +1600,17 @@ async fn completed_baseline_survives_when_a_new_head_supersedes_running_work() {
     );
     let mut conn = deployment.conn().await;
     for claimed in running {
-        let late = queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: claimed.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "A finished late".into(),
-                    drift: None,
-                    pr_source_extracted: false,
-                },
-            )
-            .await
-            .expect("settlement runs");
+        let late = Completion {
+            lease: claimed.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "A finished late".into(),
+            drift: None,
+            pr_source_extracted: false,
+        }
+        .settle(&mut conn)
+        .await
+        .expect("settlement runs");
         assert_eq!(late, Settlement::StaleLease, "A's worker is fenced");
     }
     conn.commit().await.expect("commits");
@@ -1634,23 +1631,19 @@ async fn a_new_head_supersedes_work_when_the_policy_binds_nothing() {
     let mock = &deployment.mock;
     mock.set_pull_request(REPOSITORY, 29, PullRequest::open(REPOSITORY, "b1", "p0"));
     assert_eq!(deployment.send(29, "opened").await.0, StatusCode::ACCEPTED);
-    let queue = VerifierExecutionQueue::default();
     let mut conn = deployment.conn().await;
     for claimed in deployment.claim(2).await {
-        let settled = queue
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: claimed.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "P passes".into(),
-                    drift: None,
-                    pr_source_extracted: true,
-                },
-            )
-            .await
-            .expect("P completes");
+        let settled = Completion {
+            lease: claimed.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "P passes".into(),
+            drift: None,
+            pr_source_extracted: true,
+        }
+        .settle(&mut conn)
+        .await
+        .expect("P completes");
         assert_eq!(settled, Settlement::Applied);
     }
     conn.commit().await.expect("P commits");
@@ -1694,20 +1687,17 @@ async fn a_new_head_supersedes_work_when_the_policy_binds_nothing() {
         "the new head cancels A, keeps P and admits nothing"
     );
     let mut conn = deployment.conn().await;
-    let late = queue
-        .complete(
-            &mut conn,
-            &Completion {
-                lease: running.lease,
-                result_id: VerificationResultId::new_v7(),
-                verdict: VerificationVerdict::Passed,
-                summary: "A finished late".into(),
-                drift: None,
-                pr_source_extracted: false,
-            },
-        )
-        .await
-        .expect("settlement runs");
+    let late = Completion {
+        lease: running.lease,
+        result_id: VerificationResultId::new_v7(),
+        verdict: VerificationVerdict::Passed,
+        summary: "A finished late".into(),
+        drift: None,
+        pr_source_extracted: false,
+    }
+    .settle(&mut conn)
+    .await
+    .expect("settlement runs");
     conn.commit().await.expect("commits");
     assert_eq!(late, Settlement::StaleLease, "A's worker is fenced");
 
@@ -1991,20 +1981,17 @@ async fn close_fences_running_work_and_failed_reads_stay_retryable() {
          before the close admits nothing"
     );
     let mut conn = deployment.conn().await;
-    let late = VerifierExecutionQueue::default()
-        .complete(
-            &mut conn,
-            &Completion {
-                lease: running.lease,
-                result_id: VerificationResultId::new_v7(),
-                verdict: VerificationVerdict::Passed,
-                summary: "finished after the close".into(),
-                drift: None,
-                pr_source_extracted: false,
-            },
-        )
-        .await
-        .expect("settlement runs");
+    let late = Completion {
+        lease: running.lease,
+        result_id: VerificationResultId::new_v7(),
+        verdict: VerificationVerdict::Passed,
+        summary: "finished after the close".into(),
+        drift: None,
+        pr_source_extracted: false,
+    }
+    .settle(&mut conn)
+    .await
+    .expect("settlement runs");
     conn.commit().await.expect("commits");
     assert_eq!(late, Settlement::StaleLease, "the running worker is fenced");
 
@@ -2906,20 +2893,17 @@ async fn every_admitted_member_is_retained_with_its_status() {
     // Running and completing the member rewrites none of its metadata row.
     let mut conn = deployment.conn().await;
     for claim in claimed {
-        let settled = VerifierExecutionQueue::default()
-            .complete(
-                &mut conn,
-                &Completion {
-                    lease: claim.lease,
-                    result_id: VerificationResultId::new_v7(),
-                    verdict: VerificationVerdict::Passed,
-                    summary: "the member passes".into(),
-                    drift: None,
-                    pr_source_extracted: true,
-                },
-            )
-            .await
-            .expect("the member completes");
+        let settled = Completion {
+            lease: claim.lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict: VerificationVerdict::Passed,
+            summary: "the member passes".into(),
+            drift: None,
+            pr_source_extracted: true,
+        }
+        .settle(&mut conn)
+        .await
+        .expect("the member completes");
         assert_eq!(settled, Settlement::Applied);
     }
     conn.commit().await.expect("completion commits");
@@ -3046,10 +3030,10 @@ impl Deployment {
     }
 
     /// Every frozen member of the tenant's reviews, by generation and then
-    /// binding, as the retirement schema holds them.
+    /// binding.
     ///
     /// # Panics
-    /// Panics when the read fails, as it does on the installed schema.
+    /// Panics when the read fails.
     async fn members(&self) -> Vec<Member> {
         let mut conn = self.conn().await;
         let members = sqlx::query_as(
@@ -3252,8 +3236,7 @@ async fn explicit_review_requests_admit_new_generations_and_replay_by_key() {
 async fn a_review_replays_by_delivery_and_key_after_its_jobs_are_removed() {
     use wyrd_runtime::Permission;
 
-    let deployment =
-        Deployment::launch(WyrdTestServerBuilder::with_verification_retirement_for_test).await;
+    let deployment = Deployment::launch(|builder| builder).await;
     let open = PullRequest::open(REPOSITORY, "b1", "s1");
     deployment.mock.set_pull_request(REPOSITORY, 32, open);
     let (status, opened) = deployment.send(32, "opened").await;

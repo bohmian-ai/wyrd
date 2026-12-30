@@ -358,7 +358,7 @@ pub(crate) fn lifecycle_write(
     let stored = run
         .lifecycle(
             &lifecycle,
-            row.origin.into(),
+            row.origin.clone().into(),
             row.admission_at,
             row.effective_at,
         )

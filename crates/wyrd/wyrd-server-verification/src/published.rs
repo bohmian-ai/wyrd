@@ -67,7 +67,7 @@ impl Published {
     /// The status queued work ended with; `None` for a direct execution,
     /// which was never queued, and for a version that records no end.
     pub(crate) fn settled(&self) -> Option<VerificationExecutionStatus> {
-        let ended = self.origin != InputOrigin::Direct && self.lifecycle.terminal.is_some();
+        let ended = self.origin != InputOrigin::DIRECT && self.lifecycle.terminal.is_some();
         ended.then_some(self.lifecycle.status)
     }
 }
@@ -348,7 +348,7 @@ impl Said {
     /// when no writer could have stored them.
     fn about(batch: &RecordBatch, row: usize) -> Option<(InputOrigin, Option<RunId>, Summary)> {
         let text = |name| optional(batch, name, row).ok();
-        let origin = InputOrigin::parse(&text("origin")??)?;
+        let origin = InputOrigin::recorded(text("origin")??);
         let run_id = text("run_id")?.map(RunId::from_string);
         let verifier = CardUid::new(text("verifier_card_uid")??).ok()?;
         let owner = text("workload_card_uid")?.map(CardUid::new);

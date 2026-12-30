@@ -3379,7 +3379,6 @@ pub(crate) async fn visible_details(server: &WyrdTestServer, jwt: &str, executio
 #[tokio::test(flavor = "current_thread")]
 async fn details_preserve_retained_execution_evidence() {
     let server = WyrdTestServer::builder()
-        .with_verification_retirement_for_test()
         .with_verification_runtime_for_test()
         .start_bound()
         .await

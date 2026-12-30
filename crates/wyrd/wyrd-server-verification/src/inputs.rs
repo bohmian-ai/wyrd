@@ -6,6 +6,7 @@
 //! for it: published deferred evidence and approval decisions. One not visible
 //! yet is absent, never fabricated.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use arrow::array::{Array, RecordBatch};
@@ -25,57 +26,46 @@ use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_sql::queries::verifier_executions::ExecutionOrigin;
 
 /// How an execution was created, recorded as its lifecycle's `origin`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputOrigin {
-    /// A synchronous direct verification, which has no queue row.
-    Direct,
-    /// A queued caller submission.
-    Submitted,
-    /// A `group_end` binding's judgment of one settled selection.
-    Group,
-    /// A scheduled drift occurrence.
-    Schedule,
-    /// A `pull_request` binding's admission of one pinned PR source.
-    PullRequest,
-}
+///
+/// Provenance only: a queued execution keeps the name its producer gave it,
+/// so a new producer reads and publishes without a change here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputOrigin(Cow<'static, str>);
 
 impl From<ExecutionOrigin> for InputOrigin {
-    /// The public origin of a queued execution.
+    /// The public origin of a queued execution: a manual one is `submitted`,
+    /// and any other keeps its producer's name.
     fn from(origin: ExecutionOrigin) -> Self {
-        match origin {
-            ExecutionOrigin::Manual => Self::Submitted,
-            ExecutionOrigin::Group => Self::Group,
-            ExecutionOrigin::Schedule => Self::Schedule,
-            ExecutionOrigin::PullRequest => Self::PullRequest,
+        if origin == ExecutionOrigin::MANUAL {
+            Self::SUBMITTED
+        } else {
+            Self::recorded(origin.as_str().to_owned())
         }
     }
 }
 
 impl InputOrigin {
-    /// The stored `origin` spelling.
+    /// A synchronous direct verification, which has no queue row.
+    pub const DIRECT: Self = Self(Cow::Borrowed("direct"));
+    /// A queued caller submission.
+    pub const SUBMITTED: Self = Self(Cow::Borrowed("submitted"));
+    /// A `group_end` binding's judgment of one settled selection.
+    pub const GROUP: Self = Self(Cow::Borrowed("group"));
+    /// A scheduled drift occurrence.
+    pub const SCHEDULE: Self = Self(Cow::Borrowed("schedule"));
+    /// A `pull_request` binding's admission of one pinned PR source.
+    pub const PULL_REQUEST: Self = Self(Cow::Borrowed("pull_request"));
+
+    /// The origin a lifecycle row recorded as `stored`.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Submitted => "submitted",
-            Self::Group => "group",
-            Self::Schedule => "schedule",
-            Self::PullRequest => "pull_request",
-        }
+    pub const fn recorded(stored: String) -> Self {
+        Self(Cow::Owned(stored))
     }
 
-    /// Decode a stored `origin`, `None` outside the closed set.
+    /// The stored `origin` spelling.
     #[must_use]
-    pub fn parse(stored: &str) -> Option<Self> {
-        [
-            Self::Direct,
-            Self::Submitted,
-            Self::Group,
-            Self::Schedule,
-            Self::PullRequest,
-        ]
-        .into_iter()
-        .find(|origin| origin.as_str() == stored)
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -416,21 +406,27 @@ mod tests {
         assert_eq!(payloads.value(missing, &outcome("on-topic")), Value::Null);
     }
 
-    /// Origins round-trip through their stored spelling.
+    /// A queued execution publishes its producer's name, a manual one as
+    /// `submitted`, and reads back as the origin it was published under,
+    /// whether or not this release knows the producer.
     ///
     /// # Panics
-    /// Panics when an origin spells or parses otherwise.
+    /// Panics when an origin is published or read otherwise.
     #[test]
-    fn origins_use_their_stored_spelling() {
-        for (origin, stored) in [
-            (InputOrigin::Direct, "direct"),
-            (InputOrigin::Submitted, "submitted"),
-            (InputOrigin::Group, "group"),
-            (InputOrigin::Schedule, "schedule"),
-            (InputOrigin::PullRequest, "pull_request"),
+    fn origins_publish_their_producers_name() {
+        for (produced, published) in [
+            (ExecutionOrigin::MANUAL, InputOrigin::SUBMITTED),
+            (ExecutionOrigin::GROUP, InputOrigin::GROUP),
+            (ExecutionOrigin::SCHEDULE, InputOrigin::SCHEDULE),
+            (ExecutionOrigin::PULL_REQUEST, InputOrigin::PULL_REQUEST),
+            (
+                ExecutionOrigin::new("import"),
+                InputOrigin::recorded("import".to_owned()),
+            ),
         ] {
-            assert_eq!(origin.as_str(), stored);
-            assert_eq!(InputOrigin::parse(stored), Some(origin));
+            let origin = InputOrigin::from(produced);
+            assert_eq!(origin, published);
+            assert_eq!(InputOrigin::recorded(origin.as_str().to_owned()), published);
         }
     }
 }

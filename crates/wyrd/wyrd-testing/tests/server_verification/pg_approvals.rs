@@ -1027,7 +1027,6 @@ async fn an_unacknowledged_decision_is_unavailable_and_its_retry_replays() {
 async fn a_decision_outlives_its_retry_receipt() {
     let hosted = |builder: WyrdTestServerBuilder| {
         builder
-            .with_verification_retirement_for_test()
             .with_bifrost_target_for_test(ServerTarget::Worker)
             .with_verification_runtime_for_test()
             .with_verification_runtime_limits_for_test(limits(Duration::from_mins(5)))

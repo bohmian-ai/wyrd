@@ -600,9 +600,6 @@ pub struct WyrdTestServerBuilder {
     gateway_endpoints: Option<BuiltinEndpoints>,
     /// Mock Slack and PagerDuty endpoints; `None` keeps the public ones.
     provider_endpoints: Option<ProviderEndpoints>,
-    /// Whether the server's own database gets the prospective
-    /// `verification_retirement` migration.
-    verification_retirement: bool,
     /// Address and token variable the declared test Vault backend uses.
     ///
     /// `None` keeps the unreachable default address and the default token
@@ -773,7 +770,6 @@ impl Default for WyrdTestServerBuilder {
             limits: None,
             gateway_endpoints: None,
             provider_endpoints: None,
-            verification_retirement: false,
             gateway_vault_backend: None,
             gateway_price_catalog: None,
             stalled_drain_for_test: None,
@@ -5529,16 +5525,6 @@ impl WyrdTestServerBuilder {
         self
     }
 
-    /// Serve from a new database that also has the prospective
-    /// `verification_retirement` migration.
-    ///
-    /// A server restarted over that database keeps it.
-    #[must_use]
-    pub fn with_verification_retirement_for_test(mut self) -> Self {
-        self.verification_retirement = true;
-        self
-    }
-
     /// Dispatch gateway calls over HTTP with every built-in adapter rooted at
     /// one local mock upstream `root`.
     ///
@@ -6261,11 +6247,7 @@ impl WyrdTestServerBuilder {
                 .ok()
                 .map(|(guard, _capture)| guard);
         }
-        let fixture = if self.verification_retirement {
-            PgFixture::start_with_verification_retirement().await
-        } else {
-            PgFixture::start().await
-        };
+        let fixture = PgFixture::start().await;
         let fixture =
             Arc::new(fixture.map_err(|error| WyrdTestServerError::Start(error.to_string()))?);
         let tenant_id = fixture.data_tenant_id();

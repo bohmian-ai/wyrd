@@ -12,7 +12,7 @@ use sqlx::{Error as SqlxError, Row as _};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::ids::{BindingId, ExecutionId, GroupId};
-use wyrd_spec::verification::VerificationError;
+use wyrd_spec::verification::{VerificationError, VerificationVerdict};
 
 use super::jobs::RefusedJob;
 use super::{
@@ -47,26 +47,9 @@ pub(super) const LOCK_BINDINGS_SQL: &str = r"
 ";
 
 /// Find the execution each selection `($1, $2, $3)` was admitted as, by
-/// binding, group and digest, with its 1-based position, where the
-/// execution's own row keeps its digest. Each probes
-/// `verifier_executions_group_snapshot` once.
-pub(crate) const HOLDERS_INSTALLED_SQL: &str = r"
-    SELECT c.ordinal, held.execution_id
-      FROM unnest($1::uuid[], $2::text[], $3::bytea[]) WITH ORDINALITY
-           AS c(binding_id, group_id, selection, ordinal)
-     CROSS JOIN LATERAL (
-           SELECT e.execution_id FROM wyrd.verification_queue e
-            WHERE e.origin = 'group'
-              AND e.binding_id = c.binding_id
-              AND e.group_id = c.group_id
-              AND e.group_snapshot_sha256 = c.selection
-            LIMIT 1) held
-";
-
-/// The same read of the group's own mapping, by its primary key, which never
-/// reads the queue.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const HOLDERS_SQL: &str = r"
+/// binding, group and digest, with its 1-based position. Each probes the
+/// group's own mapping once by its primary key and never reads the queue.
+pub(super) const HOLDERS_SQL: &str = r"
     SELECT c.ordinal, held.execution_id
       FROM unnest($1::uuid[], $2::text[], $3::bytea[]) WITH ORDINALITY
            AS c(binding_id, group_id, selection, ordinal)
@@ -79,8 +62,7 @@ pub(crate) const HOLDERS_SQL: &str = r"
 ";
 
 /// Hold each selection `($1, $2, $3)` for the execution `$4` admitted for it.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const HOLD_SELECTIONS_SQL: &str = r"
+const HOLD_SELECTIONS_SQL: &str = r"
     INSERT INTO wyrd.verification_group_selections (
         data_tenant_id, binding_id, group_id, selection_sha256, execution_id)
     SELECT wyrd.current_tenant(), c.*
@@ -112,6 +94,115 @@ impl GroupedAdmission {
     const fn selection(&self) -> Selection<'_> {
         (self.binding_id, &self.group_id, &self.digest)
     }
+}
+
+/// Find which of executions `$1` judge a group's selection, locking each one's
+/// binding for the rest of the transaction, so verdicts of one binding settle
+/// one at a time.
+///
+/// Bindings lock in identity order, before any queue row, so two batches
+/// sharing bindings never deadlock on them. Each execution and binding is
+/// probed by its own key, whatever the tables' statistics.
+const LOCK_JUDGED_SQL: &str = r"
+    SELECT s.execution_id
+      FROM (SELECT execution_id, binding_id
+              FROM wyrd.verification_group_selections
+             WHERE execution_id = ANY($1)
+             ORDER BY binding_id, execution_id) s
+     CROSS JOIN LATERAL (
+           SELECT b.binding_id FROM wyrd.verification_bindings b
+            WHERE b.binding_id = s.binding_id
+              FOR UPDATE) held
+";
+
+/// Release and return the baseline of the binding and group whose selection
+/// execution `$1` judges, whether or not its job still exists.
+///
+/// The execution's own verdict replaces it in a second statement, because the
+/// index allowing one baseline per binding and group checks every row as it
+/// is written.
+pub(super) const PREVIOUS_GROUP_SQL: &str = r"
+    UPDATE wyrd.verification_group_selections s
+       SET baseline_verdict = NULL, baseline_result_id = NULL
+      FROM (SELECT p.execution_id, p.baseline_result_id, p.baseline_verdict
+              FROM wyrd.verification_group_selections e
+              JOIN wyrd.verification_group_selections p
+                ON p.binding_id = e.binding_id AND p.group_id = e.group_id
+             WHERE e.execution_id = $1 AND p.baseline_verdict IS NOT NULL) previous
+     WHERE s.execution_id = previous.execution_id
+    RETURNING previous.baseline_result_id AS result_id,
+              previous.baseline_verdict AS group_verdict
+";
+
+/// Make verdict `$2` and the result of the just settled group execution `$1`
+/// its group's baseline, on the selection it judged. [`PREVIOUS_GROUP_SQL`]
+/// has released the earlier one.
+pub(super) const RECORD_GROUP_VERDICT_SQL: &str = r"
+    UPDATE wyrd.verification_group_selections s
+       SET baseline_verdict = $2, baseline_result_id = e.result_id
+      FROM wyrd.verification_queue e
+     WHERE e.execution_id = $1 AND s.execution_id = e.execution_id
+";
+
+impl ExecutionOrigin {
+    /// A `group_end` binding's judgment of one pinned group snapshot.
+    pub const GROUP: Self = Self::new("group");
+}
+
+/// The verdict a group held before another replaced it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub(crate) struct PrecedingVerdict {
+    /// The result that verdict came from.
+    pub(crate) result_id: Uuid,
+    /// The stored verdict.
+    #[sqlx(rename = "group_verdict")]
+    pub(crate) verdict: String,
+}
+
+/// Lock the bindings of those of `executions` that judge a group, and return
+/// those executions.
+///
+/// Call before completing any of them: the lock lasts for the caller's
+/// transaction and orders the verdicts of one group across transactions.
+///
+/// # Errors
+/// Returns the database error when the read fails.
+pub(crate) async fn lock_judged_groups(
+    conn: &mut TenantConn<'_>,
+    executions: &[Uuid],
+) -> Result<HashSet<Uuid>, SqlxError> {
+    let judged: Vec<Uuid> = sqlx::query_scalar(LOCK_JUDGED_SQL)
+        .bind(executions)
+        .fetch_all(&mut **conn.transaction())
+        .await?;
+    Ok(judged.into_iter().collect())
+}
+
+/// Make `verdict` of the just completed group `execution` its group's
+/// baseline, and return the verdict it changed.
+///
+/// `None` for a group's first verdict and for an unchanged one, which react
+/// to nothing; any other, including to or from `inconclusive`, is a change.
+/// The caller holds the binding's lock from [`lock_judged_groups`].
+///
+/// # Errors
+/// Returns the database error when a statement fails.
+pub(crate) async fn settle_group_verdict(
+    conn: &mut TenantConn<'_>,
+    execution: Uuid,
+    verdict: VerificationVerdict,
+) -> Result<Option<PrecedingVerdict>, SqlxError> {
+    let verdict: &'static str = verdict.into();
+    let preceding: Option<PrecedingVerdict> = sqlx::query_as(PREVIOUS_GROUP_SQL)
+        .bind(execution)
+        .fetch_optional(&mut **conn.transaction())
+        .await?;
+    sqlx::query(RECORD_GROUP_VERDICT_SQL)
+        .bind(execution)
+        .bind(verdict)
+        .execute(&mut **conn.transaction())
+        .await?;
+    Ok(preceding.filter(|preceding| preceding.verdict != verdict))
 }
 
 impl VerifierExecutionQueue {
@@ -212,7 +303,7 @@ impl VerifierExecutionQueue {
             attribution: Attribution::new(owner, system),
             error: error.clone(),
         };
-        self.enqueue_refused(conn, ExecutionOrigin::Group, &[refused], None)
+        self.enqueue_refused(conn, &ExecutionOrigin::GROUP, &[refused], None)
             .await?
             .pop()
             .ok_or(SqlxError::RowNotFound)
@@ -253,7 +344,6 @@ impl VerifierExecutionQueue {
         let (authority, attempts) = (authority.clone(), self.retry.max_attempts);
         let mut job = Job::new(execution_id, target, authority, attempts);
         job.group_id = Some(pinned.group_id.clone());
-        job.group_selection = Some(pinned.digest);
         Ok(Prepared::Candidate(GroupedAdmission {
             job,
             binding_id,
@@ -322,14 +412,13 @@ impl VerifierExecutionQueue {
             let mut cancelled = Vec::new();
             if !admitted.is_empty() {
                 let jobs: Vec<_> = admitted.iter().map(|a| (&a.job, None)).collect();
-                Self::enqueue(conn, ExecutionOrigin::Group, &jobs, None).await?;
-                if let Some(hold) = conn.verification().hold_selections {
-                    let executions = admitted.iter().map(|a| a.job.execution_id.as_uuid());
-                    Self::bind_selections(hold, admitted.iter().map(|a| a.selection()))
-                        .bind(executions.collect::<Vec<_>>())
-                        .execute(&mut **conn.transaction())
-                        .await?;
-                }
+                Self::enqueue(conn, &ExecutionOrigin::GROUP, &jobs).await?;
+                let executions = admitted.iter().map(|a| a.job.execution_id.as_uuid());
+                let selections = admitted.iter().map(|a| a.selection());
+                Self::bind_selections(HOLD_SELECTIONS_SQL, selections)
+                    .bind(executions.collect::<Vec<_>>())
+                    .execute(&mut **conn.transaction())
+                    .await?;
                 let served = admitted.iter().map(|a| a.job.authority.attribution());
                 cancelled = self.fence_principals(conn, served).await?;
             }
@@ -376,8 +465,7 @@ impl VerifierExecutionQueue {
         conn: &mut TenantConn<'_>,
         selections: &[Selection<'_>],
     ) -> Result<Vec<(usize, ExecutionId)>, SqlxError> {
-        let read = conn.verification().group_holders;
-        let rows = Self::bind_selections(read, selections.iter().copied())
+        let rows = Self::bind_selections(HOLDERS_SQL, selections.iter().copied())
             .fetch_all(&mut **conn.transaction())
             .await?;
         rows.into_iter()

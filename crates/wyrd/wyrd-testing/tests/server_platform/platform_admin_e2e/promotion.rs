@@ -143,7 +143,9 @@ impl Deployment {
         sqlx::query_scalar(
             "SELECT body FROM (
                  SELECT 1 AS n, card_uid AS id, to_jsonb(c) AS body FROM wyrd.cards c
-                 UNION ALL SELECT 2, binding_id, to_jsonb(b) FROM wyrd.verification_bindings b
+                 UNION ALL SELECT 2, binding_id, to_jsonb(b) - '{last_execution_id,
+                        last_execution_at, last_execution_card_uid}'::text[]
+                   FROM wyrd.verification_bindings b
                  UNION ALL SELECT 3, id, to_jsonb(o) FROM wyrd.auth_roles o WHERE NOT builtin
                  UNION ALL SELECT 4, id, to_jsonb(g) FROM wyrd.auth_role_bindings g
                  UNION ALL SELECT 5, id, to_jsonb(k) FROM wyrd.auth_api_keys k

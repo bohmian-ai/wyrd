@@ -358,7 +358,7 @@ mod tests {
         };
         let now = Utc::now();
         let columns = || {
-            run.columns(&pending, InputOrigin::Submitted, now, now)
+            run.columns(&pending, InputOrigin::SUBMITTED, now, now)
                 .expect("columns are authored")
         };
         run.assemble(columns()).expect("every field is named once");

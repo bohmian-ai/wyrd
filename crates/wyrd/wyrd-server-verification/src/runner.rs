@@ -57,8 +57,9 @@ use wyrd_spec::verification::execution::InputDeclaration;
 use wyrd_spec::verification::state::RecordedApproval;
 use wyrd_spec::verification::{TaskId, VerificationExecutionStatus, VerifierReadiness};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::verification_settlement::Completion;
 use wyrd_sql::queries::verifier_executions::{
-    ClaimedExecution, Completion, EnqueueRefusal, RetryOutcome, Settlement, TerminalStatus,
+    ClaimedExecution, EnqueueRefusal, ExecutionOrigin, RetryOutcome, Settlement, TerminalStatus,
     VerifierExecutionQueue,
 };
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
@@ -744,10 +745,9 @@ impl VerifierRunner {
         let lease = run.lease;
         let mut conn = self.postgres.tenant_conn(tenant).await?;
         let outcome = match settlement {
-            ClaimSettlement::Complete(completion) => applied(
-                self.queue.complete(&mut conn, completion).await?,
-                Settled::Completed,
-            ),
+            ClaimSettlement::Complete(completion) => {
+                applied(completion.settle(&mut conn).await?, Settled::Completed)
+            }
             ClaimSettlement::Requeue(Requeue::Retry(error)) => {
                 tracing::warn!(
                     execution_id = %lease.execution_id,
@@ -1025,7 +1025,7 @@ impl HostedLease {
         let claimed_at = tokio::time::Instant::from_std(loaded.0);
         let telemetry = ExecutionTelemetry::start(ExecutionMode::Queued, Some(loaded.0));
         telemetry.record_phase(Phase::Load, loaded.0, loaded.1);
-        let origin = run.origin.as_str();
+        let origin = run.origin.as_str().to_owned();
         let held = runner.renewal.hold(tenant, run.lease.token, &abandon);
         let served = verifier.is_ok().then_some(&run.authority);
         let host = HostedClaim::new(runner, tenant, run, served, &telemetry);
@@ -1068,7 +1068,7 @@ impl HostedLease {
         if failed {
             span.record("otel.status_code", "ERROR");
         }
-        if run.origin.as_str() == "pull_request"
+        if run.origin == ExecutionOrigin::PULL_REQUEST
             && matches!(
                 outcome,
                 "parked" | "completed" | "exhausted" | "cancelled" | "timed_out" | "errored"
@@ -1081,7 +1081,7 @@ impl HostedLease {
         }
         metrics::histogram!(
             wyrd_server_foundation::metrics::VERIFICATION_QUEUE_WAIT_SECONDS,
-            "origin" => origin
+            "origin" => origin.clone()
         )
         .record(run.queue_wait.as_secs_f64());
         if matches!(

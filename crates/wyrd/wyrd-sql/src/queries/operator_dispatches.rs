@@ -1,8 +1,9 @@
 //! Operator dispatch queue: leased claims, delivery settlement, and deadlines.
 //!
-//! Settlement of a failed binding-created execution inserts `wyrd.operator_dispatches`
-//! rows (see [`crate::queries::verifier_executions`]); this module is the Operator
-//! worker's side. [`OperatorDispatchQueue`] owns the server delivery ceilings —
+//! Settling an execution whose Operators react inserts `wyrd.operator_dispatches`
+//! rows through [`OperatorDispatchQueue::create`] (see
+//! [`crate::queries::verification_settlement`]); the rest of this module is the
+//! Operator worker's side. [`OperatorDispatchQueue`] owns the server delivery ceilings —
 //! attempt budget, dispatch deadline, and lease length — and every statement
 //! evaluates availability, expiry, retry eligibility, and the deadline against
 //! PostgreSQL's `statement_timestamp()`. Rust binds only durations and receives
@@ -13,6 +14,7 @@
 //! token, so a worker whose lease was reclaimed changes nothing.
 // raw-query grep allowlist: operator dispatch delivery post-dates the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
+use std::collections::HashMap;
 use std::str::FromStr as _;
 use std::time::Duration;
 
@@ -24,80 +26,118 @@ use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
-use wyrd_spec::card::operator::NotifyChannel;
+use wyrd_spec::card::operator::{DriftCounts, MAX_SUMMARY_CHARS, NotifyChannel};
 use wyrd_spec::destination::{DeliveryFailureReason, MessageSource};
 use wyrd_spec::ids::{CardUid, DestinationId, ExecutionId, IdError, OperatorDispatchId};
-use wyrd_spec::verification::VerificationError;
+use wyrd_spec::verification::{FrozenTarget, VerificationError, VerificationVerdict};
 
 use crate::queries::verifier_executions::{
-    ExecutionOrigin, LeaseToken, RetryOutcome, Settlement, settlement,
+    ExecutionOrigin, LeaseToken, PrecedingVerdict, RetryOutcome, Settlement, settlement,
 };
 use crate::{OperatorPool, TenantConn};
+
+/// Read the frozen Operators of those of executions `$1` that a binding
+/// created; a submission has none.
+const FROZEN_OPERATORS_SQL: &str = r"
+    SELECT execution_id, operators FROM wyrd.verification_queue
+     WHERE execution_id = ANY($1) AND binding_id IS NOT NULL
+";
+
+/// Insert one reaction dispatch; the (tenant, execution, reaction) key absorbs retries.
+///
+/// A destination reaction freezes the destination's current non-secret channel
+/// with the binding's message override applied, the destination's identity and
+/// revision, and which side supplied the message, all read in this statement,
+/// so no later edit changes this dispatch or its retries.
+///
+/// The failure context is frozen here from the settled execution and its
+/// exact Verifier and subject Cards plus the runner's bounded summary (`$5`),
+/// for a Verifier with one drift check that check's counts (`$6`), the
+/// settled verdict (`$7`) and, for a group verdict change, the preceding
+/// group result and verdict (`$8`, `$9`), so every delivery attempt renders
+/// the same payload.
+///
+/// The dispatch also keeps its execution's owner, origin, principals and
+/// accepted authority, so delivery never needs the job.
+const INSERT_DISPATCH_SQL: &str = r"
+    INSERT INTO wyrd.operator_dispatches (
+        dispatch_id, data_tenant_id, execution_id, operator_uid, operator_digest,
+        channel, destination_id, destination_name, destination_revision, message_source,
+        failure_context, next_attempt_at, created_at, updated_at,
+        owner_card_uid, origin, sub_principal_id, act_principal_id, authority
+    )
+    SELECT $1, e.data_tenant_id, e.execution_id, $3, $4,
+           d.channel || CASE WHEN r.message IS NULL THEN '{}'::jsonb
+                             WHEN d.provider = 'slack' THEN jsonb_build_object('text', r.message)
+                             ELSE jsonb_build_object('summary', r.message) END,
+           d.destination_id, d.name, d.revision,
+           CASE WHEN d.destination_id IS NULL THEN NULL
+                WHEN r.message IS NULL THEN 'destination' ELSE 'binding' END,
+           jsonb_build_object(
+               'dispatch_id', $1::uuid,
+               'execution_id', e.execution_id,
+               'result_id', e.result_id,
+               'binding_id', e.binding_id,
+               'verifier_card_uid', e.verifier_card_uid,
+               'verifier_ref', v.kind || '/' || v.name || '@' || v.version,
+               'subject_uid', e.card_uid,
+               'subject_ref', s.kind || '/' || s.name || '@' || s.version,
+               'verdict', $7::text,
+               'completed_at', e.settled_at,
+               'summary', $5::text
+           ) || CASE WHEN $6::jsonb IS NULL THEN '{}'::jsonb
+                     ELSE jsonb_build_object('drift', $6::jsonb) END
+             || CASE WHEN $9::text IS NULL THEN '{}'::jsonb
+                     ELSE jsonb_build_object('group', jsonb_build_object(
+                              'group_id', e.group_id,
+                              'previous_result_id', $8::uuid,
+                              'previous_verdict', $9::text)) END,
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           e.owner_card_uid, e.origin, e.sub_principal_id, e.act_principal_id, e.authority
+      FROM wyrd.verification_queue e
+      JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
+      JOIN wyrd.cards s ON s.card_uid = e.card_uid
+      LEFT JOIN wyrd.card_destination_references r
+        ON r.owner_card_uid = e.owner_card_uid AND r.reaction_digest = $4
+      LEFT JOIN wyrd.destinations d ON d.destination_id = r.destination_id
+     WHERE e.execution_id = $2
+    ON CONFLICT DO NOTHING
+";
 
 /// Fail every dispatch that can no longer be attempted.
 ///
 /// A due or lease-expired row fails when its attempt budget (`$1`) is spent or
 /// its deadline (`$2` ms after creation) has passed; a live lease is left to
 /// its holder. Returns what each failed row froze, so its outcome is recorded.
-/// `$matching` opens the row filter and `$attribution` is the relation naming
-/// who the execution served.
-macro_rules! exhaust_sql {
-    ($matching:literal, $attribution:literal) => {
-        concat!(
-            r"
-    UPDATE wyrd.operator_dispatches d
+const EXHAUST_SQL: &str = r"
+    UPDATE wyrd.operator_dispatches
        SET status = 'failed',
            last_error = CASE
-               WHEN d.created_at + ($2::bigint * INTERVAL '1 millisecond') <= statement_timestamp()
+               WHEN created_at + ($2::bigint * INTERVAL '1 millisecond') <= statement_timestamp()
                    THEN jsonb_build_object('code', 'deadline_exceeded',
                         'message', 'the dispatch delivery deadline passed',
-                        'last', d.last_error)
+                        'last', last_error)
                ELSE jsonb_build_object('code', 'attempts_exhausted',
                         'message', 'the dispatch attempt budget is spent',
-                        'last', d.last_error)
+                        'last', last_error)
            END,
            lease_expires_at = NULL, next_attempt_at = NULL,
            updated_at = statement_timestamp()
-",
-            $matching,
-            r"((d.status IN ('pending', 'retrying') AND d.next_attempt_at <= statement_timestamp())
-            OR (d.status = 'running' AND d.lease_expires_at <= statement_timestamp()))
-       AND (d.attempts >= $1
-            OR d.created_at + ($2::bigint * INTERVAL '1 millisecond') <= statement_timestamp())
-    RETURNING ",
-            $attribution,
-            r".sub_principal_id, ",
-            $attribution,
-            r".act_principal_id, d.channel, d.destination_id,
-              d.destination_name, d.destination_revision, d.message_source,
-              d.failure_context, d.attempts, d.last_error ->> 'code' AS reason
-"
-        )
-    };
-}
-
-/// Exhaustion on the installed schema, whose dispatches read their
-/// execution's queue row for attribution.
-pub(crate) const EXHAUST_INSTALLED_SQL: &str = exhaust_sql!(
-    r"      FROM wyrd.verification_queue e
-     WHERE e.execution_id = d.execution_id
-       AND ",
-    "e"
-);
-
-/// Exhaustion on a self-contained dispatch.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const EXHAUST_SQL: &str = exhaust_sql!("     WHERE ", "d");
+     WHERE ((status IN ('pending', 'retrying') AND next_attempt_at <= statement_timestamp())
+            OR (status = 'running' AND lease_expires_at <= statement_timestamp()))
+       AND (attempts >= $1
+            OR created_at + ($2::bigint * INTERVAL '1 millisecond') <= statement_timestamp())
+    RETURNING sub_principal_id, act_principal_id, channel, destination_id,
+              destination_name, destination_revision, message_source,
+              failure_context, attempts, last_error ->> 'code' AS reason
+";
 
 /// Claim the oldest due or lease-expired dispatch under a fresh lease.
 ///
 /// Returns the remaining deadline in milliseconds as PostgreSQL computes it.
-/// `$matching` joins the claimed candidate and `$context` lists the frozen
-/// owner, origin, principals and accepted authority.
-macro_rules! claim_sql {
-    ($matching:literal, $context:literal) => {
-        concat!(
-            r"
+/// The owner, origin, principals and accepted authority are the dispatch's
+/// own, so a claim never reads the execution's job.
+const CLAIM_SQL: &str = r"
     WITH candidate AS (
         SELECT dispatch_id
           FROM wyrd.operator_dispatches
@@ -113,39 +153,16 @@ macro_rules! claim_sql {
        SET status = 'running', attempts = d.attempts + 1, lease_token = $1,
            lease_expires_at = statement_timestamp() + ($2::bigint * INTERVAL '1 millisecond'),
            next_attempt_at = NULL, updated_at = statement_timestamp()
-",
-            $matching,
-            r"    RETURNING d.dispatch_id, d.execution_id, ",
-            $context,
-            r", d.operator_digest,
+      FROM candidate
+     WHERE d.dispatch_id = candidate.dispatch_id
+    RETURNING d.dispatch_id, d.execution_id, d.owner_card_uid, d.origin, d.sub_principal_id,
+              d.act_principal_id, d.authority, d.operator_digest,
               d.channel, d.destination_id, d.destination_name, d.destination_revision,
               d.message_source, d.failure_context, d.attempts,
               GREATEST(0, floor(extract(epoch FROM
                   d.created_at + ($4::bigint * INTERVAL '1 millisecond') - statement_timestamp()
               ) * 1000))::bigint AS remaining_ms
-"
-        )
-    };
-}
-
-/// Claim on the installed schema, whose dispatches read their execution's
-/// queue row for its owner, origin, principals and authority.
-pub(crate) const CLAIM_INSTALLED_SQL: &str = claim_sql!(
-    r"      FROM candidate, wyrd.verification_queue e
-     WHERE d.dispatch_id = candidate.dispatch_id
-       AND e.execution_id = d.execution_id
-",
-    "e.owner_card_uid, e.origin, e.sub_principal_id, e.act_principal_id, e.authority"
-);
-
-/// Claim of a self-contained dispatch.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const CLAIM_SQL: &str = claim_sql!(
-    r"      FROM candidate
-     WHERE d.dispatch_id = candidate.dispatch_id
-",
-    "d.owner_card_uid, d.origin, d.sub_principal_id, d.act_principal_id, d.authority"
-);
+";
 
 /// Settle a leased dispatch `delivered`.
 const DELIVER_SQL: &str = r"
@@ -255,6 +272,21 @@ pub struct FrozenDestination {
     pub channel: NotifyChannel,
 }
 
+/// A just completed execution whose verdict its Operators react to.
+#[derive(Debug)]
+pub(crate) struct DueReaction<'c> {
+    /// The execution, completed in the caller's transaction.
+    pub(crate) execution_id: Uuid,
+    /// Its verdict.
+    pub(crate) verdict: VerificationVerdict,
+    /// The runner's summary, clipped here to [`MAX_SUMMARY_CHARS`].
+    pub(crate) summary: &'c str,
+    /// The counts of the Verifier's one drift check, when it has exactly one.
+    pub(crate) drift: Option<DriftCounts>,
+    /// The group verdict this one changed; `None` outside a group.
+    pub(crate) preceding: Option<PrecedingVerdict>,
+}
+
 /// A dispatch claimed for one delivery attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimedDispatch {
@@ -264,8 +296,7 @@ pub struct ClaimedDispatch {
     pub execution_id: ExecutionId,
     /// Owner Card whose binding declared the reaction.
     pub owner_card_uid: CardUid,
-    /// What created the execution; decides how its subject's current
-    /// authority is resolved.
+    /// Which producer created the execution; provenance only.
     pub origin: ExecutionOrigin,
     /// The principal the execution served.
     pub subject: PrincipalId,
@@ -306,6 +337,58 @@ pub struct ExhaustedDispatch {
 }
 
 impl OperatorDispatchQueue {
+    /// Insert one `pending` dispatch per distinct frozen Operator of each of
+    /// `reactions`, due at PostgreSQL's statement time, in the transaction
+    /// that completed them.
+    ///
+    /// Each freezes its failure context from the completed execution, its
+    /// exact Cards and the reaction. An execution no binding created has no
+    /// Operators and dispatches nothing. No reactions cost no statement.
+    ///
+    /// # Errors
+    /// Returns the database error when a statement fails, or a decode error
+    /// when the frozen Operators are malformed.
+    pub(crate) async fn create(
+        conn: &mut TenantConn<'_>,
+        reactions: &[DueReaction<'_>],
+    ) -> Result<(), SqlxError> {
+        if reactions.is_empty() {
+            return Ok(());
+        }
+        let executions: Vec<Uuid> = reactions.iter().map(|due| due.execution_id).collect();
+        let frozen: Vec<(Uuid, Json<Vec<FrozenTarget>>)> = sqlx::query_as(FROZEN_OPERATORS_SQL)
+            .bind(executions)
+            .fetch_all(&mut **conn.transaction())
+            .await?;
+        let frozen: HashMap<Uuid, Vec<FrozenTarget>> = frozen
+            .into_iter()
+            .map(|(execution, operators)| (execution, operators.0))
+            .collect();
+        for due in reactions {
+            let verdict: &'static str = due.verdict.into();
+            let summary: String = due.summary.chars().take(MAX_SUMMARY_CHARS).collect();
+            for operator in frozen.get(&due.execution_id).into_iter().flatten() {
+                let (uid, digest) = match operator {
+                    FrozenTarget::Uid(uid) => (Some(uid.as_uuid()), None),
+                    FrozenTarget::Digest(digest) => (None, Some(digest.as_str())),
+                };
+                sqlx::query(INSERT_DISPATCH_SQL)
+                    .bind(OperatorDispatchId::new_v7().as_uuid())
+                    .bind(due.execution_id)
+                    .bind(uid)
+                    .bind(digest)
+                    .bind(&summary)
+                    .bind(due.drift.map(Json))
+                    .bind(verdict)
+                    .bind(due.preceding.as_ref().map(|preceding| preceding.result_id))
+                    .bind(due.preceding.as_ref().map(|preceding| &preceding.verdict))
+                    .execute(&mut **conn.transaction())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build a queue with explicit ceilings.
     ///
     /// # Panics
@@ -337,7 +420,7 @@ impl OperatorDispatchQueue {
         &self,
         conn: &mut TenantConn<'_>,
     ) -> Result<Vec<ExhaustedDispatch>, SqlxError> {
-        let rows: Vec<ExhaustedRow> = sqlx::query_as(conn.verification().exhaust_dispatches)
+        let rows: Vec<ExhaustedRow> = sqlx::query_as(EXHAUST_SQL)
             .bind(self.max_attempts)
             .bind(millis(self.deadline))
             .fetch_all(&mut **conn.transaction())
@@ -374,7 +457,7 @@ impl OperatorDispatchQueue {
         conn: &mut TenantConn<'_>,
     ) -> Result<Option<ClaimedDispatch>, SqlxError> {
         let token = Uuid::now_v7();
-        let row: Option<ClaimRow> = sqlx::query_as(conn.verification().claim_dispatch)
+        let row: Option<ClaimRow> = sqlx::query_as(CLAIM_SQL)
             .bind(token)
             .bind(millis(self.lease))
             .bind(self.max_attempts)
@@ -602,7 +685,7 @@ impl ClaimRow {
             execution_id: ExecutionId::new(self.execution_id).map_err(decode)?,
             owner_card_uid: CardUid::from_uuid(self.owner_card_uid.ok_or_else(malformed)?)
                 .map_err(decode)?,
-            origin: ExecutionOrigin::parse(&self.origin)?,
+            origin: self.origin.into(),
             subject: PrincipalId::new(self.sub_principal_id),
             actor: PrincipalId::new(self.act_principal_id),
             authority: self.authority.ok_or_else(malformed)?.0,

@@ -16,6 +16,7 @@
 //! reclaimed affects zero rows and observes [`Settlement::StaleLease`].
 // raw-query grep allowlist: verifier execution tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error as StdError;
 
@@ -28,7 +29,6 @@ use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
-use wyrd_spec::card::operator::DriftCounts;
 use wyrd_spec::card::verifier::SourceText;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{
@@ -39,23 +39,23 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{VerificationExecutionState, VerificationRequest};
 use wyrd_spec::verification::{
     BindingScheduleStatus, DriftWindow, FrozenTarget, GroupEndSettings, OperatorDispatchState,
-    VerificationBindingStatus, VerificationError, VerificationExecutionStatus, VerificationVerdict,
-    VerifierReadiness,
+    VerificationBindingStatus, VerificationError, VerificationExecutionStatus, VerifierReadiness,
 };
 
 use crate::queries::verification::{BindingSchedule, InactivityTimeout, binding_activity};
 use crate::{OperatorPool, TenantConn};
 
 mod approvals;
-pub(crate) mod completion;
-pub(crate) mod grouped;
-pub(crate) mod jobs;
+mod completion;
+mod grouped;
+mod jobs;
 mod progress;
 mod publication;
-pub(crate) mod pull_requests;
+mod pull_requests;
 mod scheduled;
 
 pub use grouped::GroupedAdmission;
+pub(crate) use grouped::{PrecedingVerdict, lock_judged_groups, settle_group_verdict};
 pub use jobs::Job;
 use jobs::Refusal;
 pub use progress::{
@@ -63,6 +63,7 @@ pub use progress::{
     SubmittedInput,
 };
 pub use publication::{PendingLifecycle, PendingPage, PublishedLifecycle};
+pub(crate) use pull_requests::record_source_extracted;
 pub use pull_requests::{
     CurrentExecutionCursor, PullRequestBaseline, PullRequestBinding, PullRequestCause,
     PullRequestEnd, PullRequestExecution, PullRequestGeneration, PullRequestHistory,
@@ -107,36 +108,15 @@ const LOCK_REQUEST_KEYS_SQL: &str = r"
 const REQUEST_KEY_LOCK_CLASS: i32 = 0x0C_A2_D0_31;
 
 /// Find the executions a batch's (subject, actor, key) triples hold, each
-/// returned with the 1-based position of its triple in the arrays, where the
-/// execution's own row keeps its key.
+/// returned with the 1-based position of its triple in the arrays.
 ///
-/// Each triple probes `verifier_runs_manual_idempotency` once through the
-/// lateral subquery, which names the index's leading tenant column, so the
-/// cost follows the batch's keys and never the tenant's execution count. A
-/// plain join left the plan to row estimates; with stale statistics it read
-/// and sorted every execution of the tenant on each batch.
-pub(crate) const KEY_HOLDERS_INSTALLED_SQL: &str = r"
-    SELECT k.position, e.execution_id, e.request_sha256
-      FROM unnest($1::uuid[], $2::uuid[], $3::text[]) WITH ORDINALITY AS k(subject, actor, key, position)
-     CROSS JOIN LATERAL (
-           SELECT execution_id, request_sha256
-             FROM wyrd.verification_queue
-            WHERE data_tenant_id = wyrd.current_tenant()
-              AND sub_principal_id = k.subject
-              AND act_principal_id = k.actor
-              AND idempotency_key = k.key
-            LIMIT 1
-           ) AS e
-";
-
-/// [`KEY_HOLDERS_INSTALLED_SQL`] where keys are temporary: a key is held
-/// while its job is unsettled and until PostgreSQL's statement time reaches
-/// five minutes past its settlement. No job is removed before then, and one
-/// still there afterwards holds its key no longer.
+/// A key is held while its job is unsettled and until PostgreSQL's statement
+/// time reaches five minutes past its settlement. No job is removed before
+/// then, and one still there afterwards holds its key no longer.
 ///
-/// Each triple probes the mapping's primary key once and then its one job.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const KEY_HOLDERS_SQL: &str = r"
+/// Each triple probes the mapping's primary key once and then its one job, so
+/// the cost follows the batch's keys and never the tenant's execution count.
+const KEY_HOLDERS_SQL: &str = r"
     SELECT k.position, e.execution_id, e.request_sha256
       FROM unnest($1::uuid[], $2::uuid[], $3::text[]) WITH ORDINALITY AS k(subject, actor, key, position)
      CROSS JOIN LATERAL (
@@ -146,8 +126,7 @@ pub(crate) const KEY_HOLDERS_SQL: &str = r"
                   SELECT settled_at FROM wyrd.verification_queue
                    WHERE execution_id = m.execution_id
                    LIMIT 1) q
-            WHERE m.data_tenant_id = wyrd.current_tenant()
-              AND m.sub_principal_id = k.subject
+            WHERE m.sub_principal_id = k.subject
               AND m.act_principal_id = k.actor
               AND m.idempotency_key = k.key
               AND (q.settled_at IS NULL
@@ -156,20 +135,10 @@ pub(crate) const KEY_HOLDERS_SQL: &str = r"
            ) AS e
 ";
 
-/// Give each just queued execution `$1` its key `$2` and request digest `$3`,
-/// which its own row keeps. One the queue skipped holds nothing.
-pub(crate) const HOLD_KEYS_INSTALLED_SQL: &str = r"
-    UPDATE wyrd.verification_queue q
-       SET idempotency_key = k.key, request_sha256 = k.digest
-      FROM unnest($1::uuid[], $2::text[], $3::bytea[]) AS k(execution_id, key, digest)
-     WHERE q.execution_id = k.execution_id
-";
-
-/// [`HOLD_KEYS_INSTALLED_SQL`] where keys are temporary: each is mapped to
-/// its execution, taking over the expired mapping of an earlier one, so
-/// removing that earlier job no longer reaches it.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const HOLD_KEYS_SQL: &str = r"
+/// Map key `$2` and request digest `$3` to the just queued execution `$1`,
+/// taking over the expired mapping of an earlier one, so removing that
+/// earlier job no longer reaches it. One the queue skipped holds nothing.
+const HOLD_KEYS_SQL: &str = r"
     INSERT INTO wyrd.verification_submission_keys (
         data_tenant_id, sub_principal_id, act_principal_id, idempotency_key,
         request_sha256, execution_id
@@ -485,18 +454,14 @@ const INACTIVE_PRINCIPALS_SQL: &str = r"
     SELECT id FROM machines WHERE status <> 'active'
 ";
 
-/// Read one execution's control-plane status, with the review pins `$review`
-/// names.
-macro_rules! status_sql {
-    ($review:literal) => {
-        concat!(
-            r"
+/// Read one execution's control-plane status, with the review its member keeps.
+const STATUS_SQL: &str = r"
     SELECT e.accepted_revision, e.accepted_digest, e.admission_at,
            e.execution_id, e.status, e.sub_principal_id, e.act_principal_id,
            e.verifier_card_uid, e.card_uid, e.result_id, e.error,
-           e.group_id, e.owner_card_uid, e.deployment_environment, e.run_id, ",
-            $review,
-            r" AS pull_request,
+           e.group_id, e.owner_card_uid, e.deployment_environment, e.run_id,
+           (SELECT m.review FROM wyrd.verification_pr_members m
+             WHERE m.execution_id = e.execution_id) AS pull_request,
            e.lease_token IS NOT NULL AS claimed,
            CASE WHEN v.card_uid IS NOT NULL THEN jsonb_build_object('version',
                 jsonb_build_object('kind', v.kind, 'name', v.name, 'uid', v.card_uid))
@@ -508,19 +473,7 @@ macro_rules! status_sql {
       LEFT JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
       LEFT JOIN wyrd.cards s ON s.card_uid = e.card_uid
      WHERE e.execution_id = $1
-"
-        )
-    };
-}
-
-/// The status read on the registered schema, whose queue row keeps its review.
-pub(crate) const STATUS_INSTALLED_SQL: &str = status_sql!("e.pull_request");
-
-/// The status read on the prospective schema, whose review member keeps it.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const STATUS_SQL: &str = status_sql!(
-    "(SELECT m.review FROM wyrd.verification_pr_members m WHERE m.execution_id = e.execution_id)"
-);
+";
 
 /// Read one execution's dispatches in identity order.
 const DISPATCHES_SQL: &str = r"
@@ -533,18 +486,14 @@ const DISPATCHES_SQL: &str = r"
 /// Read a binding's frozen targets, readiness, and latest admitted execution,
 /// with the permission scope of its owner Card and of that execution's Card.
 ///
-/// `$latest` joins that execution as `last`, its `execution_id` and
-/// `card_uid`. Latest means last admitted by the database clock, which
-/// several servers share; execution identities carry each server's own clock
-/// and only break a tie. A retry keeps its row, so it never becomes a newer
-/// admission.
-macro_rules! binding_targets_sql {
-    ($latest:literal) => {
-        concat!(
-            r"
+/// The binding names that execution itself, so no queue row is read. Latest
+/// means last admitted by the database clock, which several servers share;
+/// execution identities carry each server's own clock and only break a tie. A
+/// retry keeps its row, so it never becomes a newer admission.
+const BINDING_TARGETS_SQL: &str = r"
     SELECT b.card_uid, b.verifier_card_uid,
            wyrd.verifier_readiness(b.verifier_card_uid) AS readiness,
-           last.execution_id AS last_execution_id,
+           b.last_execution_id,
            jsonb_build_object('version',
                 jsonb_build_object('kind', o.kind, 'name', o.name, 'uid', o.card_uid))
            AS owner_scope,
@@ -553,37 +502,12 @@ macro_rules! binding_targets_sql {
            END AS last_execution_scope,
            b.group_end, b.schedule_cron, b.schedule_tz
       FROM wyrd.verification_bindings b
-      JOIN wyrd.cards o ON o.card_uid = b.owner_card_uid",
-            $latest,
-            r"
-      LEFT JOIN wyrd.cards s ON s.card_uid = last.card_uid
+      JOIN wyrd.cards o ON o.card_uid = b.owner_card_uid
+      LEFT JOIN wyrd.cards s ON s.card_uid = b.last_execution_card_uid
      WHERE b.binding_id = $1
-"
-        )
-    };
-}
+";
 
-/// The binding read on the registered schema, whose latest execution is the
-/// binding's newest queue row; `verifier_executions_by_binding` yields it
-/// without a sort.
-pub(crate) const BINDING_TARGETS_INSTALLED_SQL: &str = binding_targets_sql!(
-    r"
-      LEFT JOIN LATERAL (
-           SELECT e.execution_id, e.card_uid FROM wyrd.verification_queue e
-            WHERE e.binding_id = b.binding_id
-            ORDER BY e.created_at DESC, e.execution_id DESC LIMIT 1) last ON TRUE"
-);
-
-/// The binding read on the prospective schema, where the binding names its
-/// latest execution itself and no queue row is read.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const BINDING_TARGETS_SQL: &str = binding_targets_sql!(
-    r"
-      CROSS JOIN LATERAL (
-           SELECT b.last_execution_id, b.last_execution_card_uid) last(execution_id, card_uid)"
-);
-
-/// One decoded [`BINDING_TARGETS_INSTALLED_SQL`] row.
+/// One decoded [`BINDING_TARGETS_SQL`] row.
 #[derive(sqlx::FromRow)]
 struct BindingTargetsRow {
     /// Exact Card verified.
@@ -711,7 +635,7 @@ pub const VERIFICATION_STORE_DURATION_SECONDS: &str = "wyrd_verification_store_d
 ///
 /// # Errors
 /// Returns `work`'s own error unchanged.
-async fn timed<T>(
+pub(crate) async fn timed<T>(
     op: &'static str,
     work: impl std::future::Future<Output = Result<T, SqlxError>>,
 ) -> Result<T, SqlxError> {
@@ -726,70 +650,50 @@ async fn timed<T>(
     result
 }
 
-/// Why an execution was created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionOrigin {
-    /// A due cron occurrence of a scheduled binding.
-    Schedule,
-    /// A caller's `POST /v1/tenants/{tenantKey}/verification/enqueue` submission.
-    Manual,
-    /// A `group_end` binding's judgment of one pinned group snapshot.
-    Group,
-    /// A `pull_request` binding's review of one admitted PR source.
-    PullRequest,
-}
+/// Which producer created an execution, kept for its history.
+///
+/// Provenance only: each producer names itself, any name is stored, and no
+/// queue operation reads it. A new producer therefore changes nothing here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionOrigin(Cow<'static, str>);
 
 impl ExecutionOrigin {
-    /// Stored `origin` column value.
+    /// A caller's `POST /v1/tenants/{tenantKey}/verification/enqueue` submission.
+    pub const MANUAL: Self = Self::new("manual");
+
+    /// The producer named `name`, stored as its `origin` column value.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Schedule => "schedule",
-            Self::Manual => "manual",
-            Self::Group => "group",
-            Self::PullRequest => "pull_request",
-        }
+    pub const fn new(name: &'static str) -> Self {
+        Self(Cow::Borrowed(name))
     }
 
-    /// Decode a stored `origin` value of claimable work.
-    ///
-    /// # Errors
-    /// Returns [`SqlxError::Decode`] for a value outside the live set,
-    /// including the retired `observation` origin, which no claimable row has.
-    pub(super) fn parse(value: &str) -> Result<Self, SqlxError> {
-        match value {
-            "schedule" => Ok(Self::Schedule),
-            "manual" => Ok(Self::Manual),
-            "group" => Ok(Self::Group),
-            "pull_request" => Ok(Self::PullRequest),
-            other => Err(SqlxError::Decode(
-                format!("unknown verifier execution origin {other:?}").into(),
-            )),
-        }
+    /// Stored `origin` column value.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-/// The frozen input one claimed execution judges.
+impl From<String> for ExecutionOrigin {
+    /// The producer a stored `origin` value names.
+    fn from(stored: String) -> Self {
+        Self(Cow::Owned(stored))
+    }
+}
+
+/// The frozen input one claimed execution judges, told by the input its row
+/// carries and never by who produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecutionInput {
-    /// A scheduled occurrence: its fixed window. Every samples slot of the
-    /// exact Verifier is read for the subject within it.
-    Scheduled {
-        /// The occurrence's comparison window.
-        window: DriftWindow,
-    },
-    /// A caller submission. Its declarations and route overrides live in
-    /// its Bifrost input record, never in PostgreSQL.
-    Submitted {
+    /// A fixed observation window. Every samples slot of the exact Verifier
+    /// is read for the subject within it.
+    Window(DriftWindow),
+    /// The input its producer recorded with revision zero of the execution's
+    /// history, which says what it selected. PostgreSQL never holds it.
+    Recorded {
         /// Application Run the execution belongs to, when the caller named one.
         run_id: Option<RunId>,
     },
-    /// A group snapshot. Its selector lives in the execution's Bifrost input
-    /// record; PostgreSQL holds only the snapshot digest.
-    Grouped,
-    /// A pull request source admitted for a `pull_request` binding. Its pins,
-    /// which every attempt reviews, live in its recorded input.
-    PullRequest,
 }
 
 /// Who one scheduled execution serves, who accepted it, and the authority it
@@ -1461,26 +1365,6 @@ pub struct ExecutionLease {
     pub token: LeaseToken,
 }
 
-/// One claimed execution's completion, settled with others of its tenant by
-/// [`VerifierExecutionQueue::complete_many`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct Completion {
-    /// Settlement identity.
-    pub lease: ExecutionLease,
-    /// The staged result the execution points at.
-    pub result_id: VerificationResultId,
-    /// The settled verdict, which decides whether Operators are dispatched.
-    pub verdict: VerificationVerdict,
-    /// The runner's failure summary, frozen into each dispatch.
-    pub summary: String,
-    /// The counts of the Verifier's one drift check, when it has exactly one.
-    pub drift: Option<DriftCounts>,
-    /// Whether a `pull_request` execution's pull_request extraction of its
-    /// admitted source succeeded, which makes it eligible as a later
-    /// review's baseline. Always `false` for other origins.
-    pub pr_source_extracted: bool,
-}
-
 /// An execution claimed for running, with every frozen identity the runner needs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimedExecution {
@@ -1508,7 +1392,7 @@ pub struct ClaimedExecution {
     pub verifier_version: String,
     /// Exact Card verified.
     pub card_uid: CardUid,
-    /// Why the execution exists.
+    /// Which producer created the execution; provenance only.
     pub origin: ExecutionOrigin,
     /// Binding owner; `None` for a submission.
     pub owner_card_uid: Option<CardUid>,
@@ -1904,13 +1788,12 @@ impl VerifierExecutionQueue {
             .bind(&names)
             .execute(&mut **conn.transaction())
             .await?;
-        let existing: Vec<(i64, Uuid, Option<Vec<u8>>)> =
-            sqlx::query_as(conn.verification().key_holders)
-                .bind(&subjects)
-                .bind(&actors)
-                .bind(&names)
-                .fetch_all(&mut **conn.transaction())
-                .await?;
+        let existing: Vec<(i64, Uuid, Option<Vec<u8>>)> = sqlx::query_as(KEY_HOLDERS_SQL)
+            .bind(&subjects)
+            .bind(&actors)
+            .bind(&names)
+            .fetch_all(&mut **conn.transaction())
+            .await?;
         existing
             .into_iter()
             .map(|(position, execution_id, request_sha256)| {
@@ -1944,14 +1827,14 @@ impl VerifierExecutionQueue {
             return Ok(Vec::new());
         }
         let jobs: Vec<_> = rows.iter().map(|(job, _)| (job, None)).collect();
-        Self::enqueue(conn, ExecutionOrigin::Manual, &jobs, None).await?;
+        Self::enqueue(conn, &ExecutionOrigin::MANUAL, &jobs).await?;
         let keyed: Vec<_> = rows
             .iter()
             .filter_map(|(job, key)| Some((job.execution_id, (*key)?)))
             .collect();
         if !keyed.is_empty() {
             let each = || keyed.iter();
-            sqlx::query(conn.verification().hold_keys)
+            sqlx::query(HOLD_KEYS_SQL)
                 .bind(each().map(|(id, _)| id.as_uuid()).collect::<Vec<_>>())
                 .bind(each().map(|(_, key)| key.key.as_str()).collect::<Vec<_>>())
                 .bind(
@@ -2624,7 +2507,7 @@ impl VerifierExecutionQueue {
         execution_id: ExecutionId,
     ) -> Result<Option<ExecutionStatus>, SqlxError> {
         timed("execution_status", async {
-            let row: Option<StatusRow> = sqlx::query_as(conn.verification().execution_status)
+            let row: Option<StatusRow> = sqlx::query_as(STATUS_SQL)
                 .bind(execution_id.as_uuid())
                 .fetch_optional(&mut **conn.transaction())
                 .await?;
@@ -2699,7 +2582,7 @@ impl VerifierExecutionQueue {
             let Some(activity) = binding_activity(conn, binding_id, self.inactivity).await? else {
                 return Ok(None);
             };
-            let targets: BindingTargetsRow = sqlx::query_as(conn.verification().binding_targets)
+            let targets: BindingTargetsRow = sqlx::query_as(BINDING_TARGETS_SQL)
                 .bind(binding_id.as_uuid())
                 .fetch_one(&mut **conn.transaction())
                 .await?;
@@ -3041,28 +2924,23 @@ struct ClaimedRow {
     fitted_baselines: Option<Json<BTreeMap<TaskId, Value>>>,
 }
 
-/// The single frozen input of an execution of `origin` with a scheduled
-/// window `start`..`end` or a submitted `run_id`.
+/// The frozen input of an execution with a window `start`..`end`, or of one
+/// whose input was recorded, for the application Run `run_id` if any.
 ///
 /// # Errors
-/// Returns [`SqlxError::Decode`] when the columns violate their closed shape.
+/// Returns [`SqlxError::Decode`] when only one end of the window is stored.
 fn frozen_input(
-    origin: ExecutionOrigin,
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
     run_id: Option<String>,
 ) -> Result<ExecutionInput, SqlxError> {
-    match (origin, start, end) {
-        (ExecutionOrigin::Schedule, Some(start), Some(end)) => Ok(ExecutionInput::Scheduled {
-            window: DriftWindow { start, end },
-        }),
-        (ExecutionOrigin::Group, None, None) => Ok(ExecutionInput::Grouped),
-        (ExecutionOrigin::PullRequest, None, None) => Ok(ExecutionInput::PullRequest),
-        (ExecutionOrigin::Manual, None, None) => Ok(ExecutionInput::Submitted {
+    match (start, end) {
+        (Some(start), Some(end)) => Ok(ExecutionInput::Window(DriftWindow { start, end })),
+        (None, None) => Ok(ExecutionInput::Recorded {
             run_id: run_id.map(RunId::from_string),
         }),
         _ => Err(SqlxError::Decode(
-            "verifier execution has no single frozen input".into(),
+            "verifier execution has half an observation window".into(),
         )),
     }
 }
@@ -3087,11 +2965,9 @@ impl ClaimedRow {
     ///
     /// # Errors
     /// Returns [`SqlxError::Decode`] when an identity is not `UUIDv7`, the
-    /// origin or input columns violate their closed shapes, or a duration is
-    /// negative.
+    /// input columns violate their closed shape, or a duration is negative.
     fn into_claimed(self) -> Result<ClaimedExecution, SqlxError> {
-        let origin = ExecutionOrigin::parse(&self.origin)?;
-        let input = frozen_input(origin, self.window_start, self.window_end, self.run_id)?;
+        let input = frozen_input(self.window_start, self.window_end, self.run_id)?;
         let trigger = frozen_trigger(self.trigger_uid, self.trigger_digest)?;
         Ok(ClaimedExecution {
             lease: ExecutionLease {
@@ -3106,7 +2982,7 @@ impl ClaimedRow {
             verifier_card_uid: stored(CardUid::from_uuid(self.verifier_card_uid))?,
             verifier_version: self.verifier_version,
             card_uid: stored(CardUid::from_uuid(self.card_uid))?,
-            origin,
+            origin: self.origin.into(),
             owner_card_uid: self
                 .owner_card_uid
                 .map(|uid| stored(CardUid::from_uuid(uid)))
@@ -3429,18 +3305,14 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::completion::{PREVIOUS_GROUP_SQL, RECORD_GROUP_VERDICT_SQL};
-    use super::grouped::{HOLDERS_INSTALLED_SQL, HOLDERS_SQL};
+    use super::grouped::{HOLDERS_SQL, PREVIOUS_GROUP_SQL, RECORD_GROUP_VERDICT_SQL};
     use super::publication::CURRENT_SQL;
     use super::pull_requests::{
         BASELINE_SQL, CURRENT_EXECUTIONS_SQL, CURRENT_SQL as CURRENT_REVIEW_SQL, MEMBER_SQL,
         PULL_REQUEST_TENANTS_SQL, REQUESTED_SQL, SUBSCRIBERS_SQL, WAKE_SQL,
     };
     use super::scheduled::LIVE_OCCURRENCES_SQL;
-    use super::{
-        BINDING_TARGETS_INSTALLED_SQL, BINDING_TARGETS_SQL, HELD_CARDS_SQL,
-        KEY_HOLDERS_INSTALLED_SQL, KEY_HOLDERS_SQL, RUNNABLE_TENANTS_SQL,
-    };
+    use super::{BINDING_TARGETS_SQL, HELD_CARDS_SQL, KEY_HOLDERS_SQL, RUNNABLE_TENANTS_SQL};
 
     /// Executions seeded before a plan is read; enough that reading the whole
     /// tenant is the plan a row-estimate join picks.
@@ -3528,39 +3400,7 @@ mod pg_tests {
         plan
     }
 
-    /// On the installed schema a selection is found through its unique index
-    /// alone, however many executions its group and tenant have.
-    ///
-    /// # Panics
-    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
-    /// the plan sorts or reads the queue any other way.
-    #[tokio::test]
-    async fn selections_probe_the_snapshot_index_however_large_the_tenant() {
-        let fixture = PgFixture::start().await.expect("fixture starts");
-        seed_stale(
-            &fixture,
-            Uuid::now_v7(),
-            "INSERT INTO wyrd.verification_queue (
-                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-                 origin, owner_card_uid, binding_id, trigger_digest, group_id,
-                 group_snapshot_sha256, sub_principal_id, act_principal_id, authority, status,
-                 error, max_attempts, created_at, updated_at, settled_at, admission_at)
-             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
-                    'group', $2, $2, 'sha256:trigger', 'group',
-                    sha256(g::text::bytea), $2, $2, '{}', 'errored',
-                    '{}', 3, now(), now(), now(), now()
-               FROM generate_series(1, $3) AS g",
-        )
-        .await;
-        let plan = plan_holders(&fixture, HOLDERS_INSTALLED_SQL).await;
-        assert_eq!(
-            index_probes(&plan),
-            ["verifier_executions_group_snapshot"],
-            "{plan}"
-        );
-    }
-
-    /// On the retirement schema a selection is found by its primary key alone.
+    /// A selection is found by its primary key alone.
     /// A verdict finds its own selection by execution and its group's baseline
     /// by the one-baseline index, not through the group's other selections.
     ///
@@ -3569,9 +3409,7 @@ mod pg_tests {
     /// plan sorts or reads a table any other way.
     #[tokio::test]
     async fn selections_and_baselines_probe_by_index_however_large_the_group() {
-        let fixture = PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         sqlx::query("ANALYZE wyrd.verification_group_selections")
             .execute(&superuser)
@@ -3637,54 +3475,6 @@ mod pg_tests {
         assert!(probes.contains(&by_execution), "{plan}");
     }
 
-    /// The idempotency lookup probes `verifier_runs_manual_idempotency` once
-    /// per key and reads `verification_queue` through nothing else, even
-    /// when the table was analyzed empty and then filled, so a batch's cost
-    /// never follows the tenant's execution count.
-    ///
-    /// # Panics
-    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
-    /// the plan reads `verification_queue` other than through that index.
-    #[tokio::test]
-    async fn keyed_lookup_probes_the_idempotency_index_however_large_the_tenant() {
-        let fixture = PgFixture::start().await.expect("fixture starts");
-        let principal = Uuid::now_v7();
-        seed_stale(
-            &fixture,
-            principal,
-            "INSERT INTO wyrd.verification_queue (
-                 execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-                 origin, sub_principal_id, act_principal_id, authority, status, error,
-                 max_attempts, created_at, updated_at, settled_at, idempotency_key,
-                 request_sha256, admission_at)
-             SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
-                    'manual', $2, $2, '{}', 'errored', '{}', 3, now(), now(), now(),
-                    'key-' || g, '\\x00', now()
-               FROM generate_series(1, $3) AS g",
-        )
-        .await;
-
-        let keys: Vec<String> = (1..=1_000).map(|key| format!("key-{}", key * 50)).collect();
-        let principals = vec![principal; keys.len()];
-        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
-            "EXPLAIN (FORMAT JSON) {KEY_HOLDERS_INSTALLED_SQL}"
-        )))
-        .bind(&principals)
-        .bind(&principals)
-        .bind(&keys)
-        .fetch_one(&mut **conn.transaction())
-        .await
-        .expect("lookup explains");
-
-        for (node, index) in execution_reads(&plan) {
-            assert!(
-                node == "Index Scan" && index == "verifier_runs_manual_idempotency",
-                "{node} via {index} in {plan}"
-            );
-        }
-    }
-
     /// The temporary key lookup probes the mapping's primary key and then the
     /// queue's, and reads and sorts neither table, however many keys the
     /// tenant holds and however stale their statistics are.
@@ -3694,9 +3484,7 @@ mod pg_tests {
     /// the plan reads either table other than through an index.
     #[tokio::test]
     async fn temporary_key_lookup_probes_by_index_however_large_the_tenant() {
-        let fixture = PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         sqlx::query("ANALYZE wyrd.verification_submission_keys")
             .execute(&superuser)
@@ -3835,9 +3623,7 @@ mod pg_tests {
     /// Panics when a statement fails or the key is held at another instant.
     #[tokio::test]
     async fn a_key_is_free_from_exactly_five_minutes_after_settlement() {
-        let fixture = PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let principal = Uuid::now_v7();
         let execution = Uuid::now_v7();
         let superuser = fixture.superuser_pool().expect("superuser pool");
@@ -3971,52 +3757,34 @@ mod pg_tests {
         .expect("busiest binding reads")
     }
 
-    /// The binding read seeks its binding and its newest execution by index,
-    /// without a sort or a scan of the binding's history, however many
-    /// bindings and executions the tenant holds. Once the binding names its
-    /// latest execution itself, no execution is read at all.
+    /// The binding read seeks its binding by key and reads no execution, however
+    /// many bindings and executions the tenant holds.
     ///
     /// # Panics
-    /// Panics when a fixture cannot start, seeding or `EXPLAIN` fails, or a
-    /// plan sorts or reads either table other than through its index.
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or the
+    /// plan sorts, reads a table other than by an index condition, or reads an
+    /// execution.
     #[tokio::test]
-    async fn binding_status_seeks_its_binding_and_newest_execution() {
-        for retirement in [false, true] {
-            let (fixture, statement) = if retirement {
-                let fixture = PgFixture::start_with_verification_retirement().await;
-                (fixture, BINDING_TARGETS_SQL)
-            } else {
-                (PgFixture::start().await, BINDING_TARGETS_INSTALLED_SQL)
-            };
-            let fixture = fixture.expect("fixture starts");
-            let binding = seed_bindings(&fixture).await;
-            let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-            let (Json(plan),): (Json<Value>,) =
-                sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {statement}")))
-                    .bind(binding)
-                    .fetch_one(&mut **conn.transaction())
-                    .await
-                    .expect("binding read explains");
+    async fn binding_status_seeks_its_binding_and_reads_no_execution() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let binding = seed_bindings(&fixture).await;
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {BINDING_TARGETS_SQL}"
+        )))
+        .bind(binding)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("binding read explains");
 
-            assert!(!plan.to_string().contains("Sort"), "no sort: {plan}");
-            assert!(
-                plan.to_string().contains("verification_bindings_pkey"),
-                "the binding is read by key: {plan}"
-            );
-            if retirement {
-                assert!(
-                    !plan.to_string().contains("verification_queue"),
-                    "no execution is read: {plan}"
-                );
-                continue;
-            }
-            for (node, index) in execution_reads(&plan) {
-                assert!(
-                    index == "verifier_executions_by_binding",
-                    "{node} via {index} in {plan}"
-                );
-            }
-        }
+        assert!(
+            index_probes(&plan).contains(&"verification_bindings_pkey"),
+            "the binding is read by key: {plan}"
+        );
+        assert!(
+            !plan.to_string().contains("verification_queue"),
+            "no execution is read: {plan}"
+        );
     }
 
     /// Every review read seeks its own index of the members and an execution's
@@ -4029,9 +3797,7 @@ mod pg_tests {
     /// plan sorts or reads a table other than by an index condition.
     #[tokio::test]
     async fn review_reads_seek_their_member_indexes_however_large_the_tenant() {
-        let fixture = PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         seed_bindings(&fixture).await;
         // One pull request reviewed two hundred times by fifty bindings, among
@@ -4135,9 +3901,7 @@ mod pg_tests {
     /// the plan sorts or reads a table other than by an index condition.
     #[tokio::test]
     async fn review_tenants_page_by_key_however_many_reviews_they_hold() {
-        let fixture = PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         for seed in [
             "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
@@ -4194,9 +3958,7 @@ mod pg_tests {
     /// the plan sorts or reads a table other than through its index.
     #[tokio::test]
     async fn decided_occurrences_seek_their_binding_from_the_window_end() {
-        let fixture = PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts");
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let binding = seed_bindings(&fixture).await;
         let mut conn = fixture.tenant_conn().await.expect("tenant connection");
         let now = chrono::Utc::now();

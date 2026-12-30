@@ -64,9 +64,9 @@ pub use progress::{
 };
 pub use publication::{PendingLifecycle, PendingPage, PublishedLifecycle};
 pub use pull_requests::{
-    CurrentExecution, PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
-    PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
-    PullRequestMember, PullRequestPins, PullRequestTarget, access_lost, superseded,
+    CurrentExecutionCursor, PullRequestBaseline, PullRequestBinding, PullRequestCause,
+    PullRequestEnd, PullRequestExecution, PullRequestGeneration, PullRequestHistory,
+    PullRequestKey, PullRequestMember, PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
 pub use scheduled::ScheduledAdmission;
 

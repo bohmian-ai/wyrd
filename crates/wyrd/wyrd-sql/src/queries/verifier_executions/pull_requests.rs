@@ -165,61 +165,48 @@ pub(crate) const HOLD_MEMBERS_SQL: &str = concat!(
       WHERE e.execution_id = ANY($1)"
 );
 
-/// The next `$2` tenants after `$1`, in key order, for which `$held`
-/// finds a row, leaving out a workspace being deleted. Each tenant is probed
-/// once, so a page never costs the reviews its tenants hold.
-macro_rules! review_tenants_sql {
-    ($held:literal) => {
-        concat!(
-            "SELECT t.data_tenant_id
-       FROM platform.tenants t
-      CROSS JOIN LATERAL (",
-            $held,
-            " LIMIT 1) held
-      WHERE t.data_tenant_id
-            > COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
-        AND COALESCE((SELECT d.state FROM platform.workspace_deletions d
-                       WHERE d.data_tenant_id = t.data_tenant_id), 'restored') = 'restored'
-      ORDER BY t.data_tenant_id
-      LIMIT $2"
-        )
-    };
-}
+/// Every tenant holding an execution of a PR generation not deactivated.
+pub(crate) const PULL_REQUEST_TENANTS_INSTALLED_SQL: &str =
+    "SELECT DISTINCT data_tenant_id FROM wyrd.verification_queue
+      WHERE origin = 'pull_request' AND pr_deactivated_at IS NULL
+        AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
+                                    WHERE state <> 'restored')";
 
-/// One page of the tenants holding an execution of a PR generation not
-/// deactivated.
-pub(crate) const PULL_REQUEST_TENANTS_INSTALLED_SQL: &str = review_tenants_sql!(
-    "SELECT 1 FROM wyrd.verification_queue e
-         WHERE e.data_tenant_id = t.data_tenant_id
-           AND e.origin = 'pull_request' AND e.pr_deactivated_at IS NULL"
-);
-
-/// The same tenants, by the review members they hold.
+/// The next `$2` tenants after `$1`, in key order, holding a member of a PR
+/// generation not deactivated, leaving out a workspace being deleted. Each
+/// tenant is probed once, so a page never costs the reviews its tenants hold.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) const PULL_REQUEST_TENANTS_SQL: &str = review_tenants_sql!(
-    "SELECT 1 FROM wyrd.verification_pr_members m
-         WHERE m.data_tenant_id = t.data_tenant_id AND m.deactivated_at IS NULL"
-);
+pub(crate) const PULL_REQUEST_TENANTS_SQL: &str = "
+    SELECT t.data_tenant_id
+      FROM platform.tenants t
+     CROSS JOIN LATERAL (
+           SELECT 1 FROM wyrd.verification_pr_members m
+            WHERE m.data_tenant_id = t.data_tenant_id AND m.deactivated_at IS NULL
+            LIMIT 1) held
+     WHERE t.data_tenant_id
+           > COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+       AND COALESCE((SELECT d.state FROM platform.workspace_deletions d
+                      WHERE d.data_tenant_id = t.data_tenant_id), 'restored') = 'restored'
+     ORDER BY t.data_tenant_id
+     LIMIT $2
+";
 
-/// The next `$3` executions, after execution `$2` observed at `$1`, of each
-/// PR's newest generation that is not deactivated, oldest observation first.
+/// Every execution of each PR's newest generation that is not deactivated,
+/// oldest observation first.
 pub(crate) const CURRENT_EXECUTIONS_INSTALLED_SQL: &str =
-    "SELECT e.execution_id, e.pr_observed_at AS observed_at FROM wyrd.verification_queue e
+    "SELECT e.execution_id FROM wyrd.verification_queue e
       WHERE e.origin = 'pull_request' AND e.pr_deactivated_at IS NULL
-        AND (e.pr_observed_at, e.execution_id)
-            > (COALESCE($1::timestamptz, '-infinity'),
-               COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid))
         AND e.pr_observed_at = (
             SELECT max(c.pr_observed_at) FROM wyrd.verification_queue c
              WHERE c.origin = 'pull_request'
                AND c.pull_request->>'host' = e.pull_request->>'host'
                AND c.pull_request->>'repository_id' = e.pull_request->>'repository_id'
                AND (c.pull_request->>'number')::bigint = (e.pull_request->>'number')::bigint)
-      ORDER BY e.pr_observed_at, e.execution_id
-      LIMIT $3";
+      ORDER BY e.pr_observed_at, e.execution_id";
 
-/// The same executions, whether or not their jobs still exist. A newer
-/// generation deactivates every older one, so no other member is active.
+/// The next `$3` of the same executions, after execution `$2` observed at
+/// `$1`, whether or not their jobs still exist. A newer generation deactivates
+/// every older one, so no other member is active.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) const CURRENT_EXECUTIONS_SQL: &str =
     "SELECT execution_id, observed_at FROM wyrd.verification_pr_members
@@ -755,14 +742,14 @@ pub struct PullRequestTarget {
     pub authority: Result<ExecutionAuthority, (Attribution, VerificationError)>,
 }
 
-/// An execution of a pull request's current generation, and its place in the
-/// order delivery recovery visits them: the cursor of the page after it.
+/// Where a page of current pull request executions ended: its last execution
+/// in the order delivery recovery visits them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CurrentExecution {
-    /// When its generation was observed.
-    pub observed_at: DateTime<Utc>,
+pub struct CurrentExecutionCursor {
+    /// When the execution's generation was observed.
+    observed_at: DateTime<Utc>,
     /// The execution.
-    pub execution_id: ExecutionId,
+    execution_id: ExecutionId,
 }
 
 /// What a review member keeps of its execution once its job is gone.
@@ -1420,7 +1407,9 @@ impl VerifierExecutionQueue {
 
     /// The next `limit` tenants after `after`, in key order, holding an
     /// execution of a PR generation that is not deactivated, for delivery
-    /// recovery to visit. An empty page ends the walk.
+    /// recovery to visit, and where the next page starts, `None` after the
+    /// last. A schema that keeps reviews on their jobs answers with every
+    /// tenant at once.
     ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
@@ -1431,24 +1420,32 @@ impl VerifierExecutionQueue {
         operator: &OperatorPool,
         after: Option<DataTenantId>,
         limit: u32,
-    ) -> Result<Vec<DataTenantId>, SqlxError> {
+    ) -> Result<(Vec<DataTenantId>, Option<DataTenantId>), SqlxError> {
         timed("pull_request_tenants", async {
-            let rows: Vec<Uuid> = sqlx::query_scalar(operator.verification().review_tenants)
-                .bind(after.map(|tenant| tenant.as_uuid()))
-                .bind(i64::from(limit))
-                .fetch_all(operator.pool())
-                .await?;
-            rows.into_iter()
+            let statements = operator.verification();
+            let mut read = sqlx::query_scalar(statements.review_tenants);
+            if statements.reviews_paged {
+                read = read
+                    .bind(after.map(|tenant| tenant.as_uuid()))
+                    .bind(i64::from(limit));
+            }
+            let rows: Vec<Uuid> = read.fetch_all(operator.pool()).await?;
+            let tenants = rows
+                .into_iter()
                 .map(|tenant| stored(DataTenantId::new(tenant)))
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?;
+            let full = statements.reviews_paged && tenants.len() == limit as usize;
+            let next = tenants.last().copied().filter(|_| full);
+            Ok((tenants, next))
         })
         .await
     }
 
     /// The next `limit` executions after `after` of each of the tenant's PRs'
     /// newest generation that is not deactivated: the executions whose GitHub
-    /// delivery may still be outstanding, oldest observation first. An empty
-    /// page ends the walk.
+    /// delivery may still be outstanding, oldest observation first. With them,
+    /// where the next page starts, `None` after the last. A schema that keeps
+    /// reviews on their jobs answers with every execution at once.
     ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
@@ -1456,24 +1453,36 @@ impl VerifierExecutionQueue {
     pub async fn current_pull_request_executions(
         &self,
         conn: &mut TenantConn<'_>,
-        after: Option<CurrentExecution>,
+        after: Option<CurrentExecutionCursor>,
         limit: u32,
-    ) -> Result<Vec<CurrentExecution>, SqlxError> {
+    ) -> Result<(Vec<ExecutionId>, Option<CurrentExecutionCursor>), SqlxError> {
         timed("pull_request_current", async {
-            let rows = sqlx::query(conn.verification().current_reviews)
-                .bind(after.map(|last| last.observed_at))
-                .bind(after.map(|last| last.execution_id.as_uuid()))
-                .bind(i64::from(limit))
-                .fetch_all(&mut **conn.transaction())
-                .await?;
-            rows.iter()
-                .map(|row| {
-                    Ok(CurrentExecution {
+            let statements = conn.verification();
+            let mut read = sqlx::query(statements.current_reviews);
+            if statements.reviews_paged {
+                read = read
+                    .bind(after.map(|last| last.observed_at))
+                    .bind(after.map(|last| last.execution_id.as_uuid()))
+                    .bind(i64::from(limit));
+            }
+            let rows = read.fetch_all(&mut **conn.transaction()).await?;
+            let executions = rows
+                .iter()
+                .map(|row| stored(ExecutionId::new(row.try_get("execution_id")?)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let full = statements.reviews_paged && rows.len() == limit as usize;
+            let next = rows
+                .last()
+                .zip(executions.last())
+                .filter(|_| full)
+                .map(|(row, execution_id)| {
+                    Ok::<_, SqlxError>(CurrentExecutionCursor {
                         observed_at: row.try_get("observed_at")?,
-                        execution_id: stored(ExecutionId::new(row.try_get("execution_id")?))?,
+                        execution_id: *execution_id,
                     })
                 })
-                .collect()
+                .transpose()?;
+            Ok((executions, next))
         })
         .await
     }

@@ -264,16 +264,12 @@ impl<'a> GithubDeliveries<'a> {
             return Ok(());
         };
         let queue = VerifierExecutionQueue::default();
-        let mut last_tenant = None;
+        let mut after = None;
         loop {
-            let tenants = queue
-                .tenants_with_pull_requests(&operator, last_tenant, page)
+            let (tenants, next) = queue
+                .tenants_with_pull_requests(&operator, after, page)
                 .await
                 .map_err(registry_db_error)?;
-            if tenants.is_empty() {
-                return Ok(());
-            }
-            last_tenant = tenants.last().copied();
             for tenant in tenants {
                 GithubDeliveries::new(app, tenant)
                     .deliver_current(&queue, page, shutdown)
@@ -282,6 +278,10 @@ impl<'a> GithubDeliveries<'a> {
                     return Ok(());
                 }
             }
+            if next.is_none() {
+                return Ok(());
+            }
+            after = next;
         }
     }
 
@@ -297,24 +297,24 @@ impl<'a> GithubDeliveries<'a> {
         page: u32,
         shutdown: &CancellationToken,
     ) -> Result<(), WyrdError> {
-        let mut last = None;
+        let mut after = None;
         loop {
             let mut conn = self.app.registry_tenant_conn(self.tenant).await?;
-            let executions = queue
-                .current_pull_request_executions(&mut conn, last, page)
+            let (executions, next) = queue
+                .current_pull_request_executions(&mut conn, after, page)
                 .await
                 .map_err(registry_db_error)?;
             conn.commit().await.map_err(registry_db_error)?;
-            if executions.is_empty() {
-                return Ok(());
-            }
-            last = executions.last().copied();
-            for execution in executions {
+            for execution_id in executions {
                 if shutdown.is_cancelled() {
                     return Ok(());
                 }
-                self.deliver_retried(execution.execution_id).await;
+                self.deliver_retried(execution_id).await;
             }
+            if next.is_none() {
+                return Ok(());
+            }
+            after = next;
         }
     }
 

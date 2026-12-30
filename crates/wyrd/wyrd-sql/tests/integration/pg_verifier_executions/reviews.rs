@@ -328,7 +328,7 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
         assert!(replayed.deactivated, "a newer source superseded it");
 
         let limit = u32::try_from(count).expect("small");
-        let due = queue
+        let (due, _) = queue
             .current_pull_request_executions(&mut conn, None, limit)
             .instrument(span())
             .await
@@ -336,11 +336,7 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
         assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
         let mut current = second.clone();
         current.sort_unstable();
-        assert_eq!(
-            due.iter().map(|due| due.execution_id).collect::<Vec<_>>(),
-            current,
-            "only the current generation is delivered"
-        );
+        assert_eq!(due, current, "only the current generation is delivered");
 
         let member = queue
             .pull_request_member(&mut conn, first[0])
@@ -377,7 +373,7 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
         let tenants = queue.tenants_with_pull_requests(fixture.operator_pool(), None, 64);
         assert_eq!(
             tenants.await.expect("the tenants read"),
-            [fixture.data_tenant_id()]
+            (vec![fixture.data_tenant_id()], None)
         );
         let mut foreign = fixture
             .tenant_conn_for(other)
@@ -410,7 +406,7 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
         let due = queue
             .current_pull_request_executions(&mut conn, None, limit)
             .await;
-        assert_eq!(due.expect("the due reviews read"), []);
+        assert_eq!(due.expect("the due reviews read"), (Vec::new(), None));
         let baseline = queue.pull_request_baseline(&mut conn, second[0]).await;
         assert!(
             matches!(baseline, Ok(PullRequestBaseline::Previous { .. })),
@@ -425,15 +421,16 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
 
 /// Recovery walks the executions due for delivery a page at a time: the oldest
 /// generation first, each execution once, however the pages cut a generation,
-/// and nothing after the last. A superseded generation is never listed.
+/// and nothing after the last. A superseded generation is never listed. Where
+/// jobs keep the reviews, the first answer holds them all, in the same order.
 ///
 /// # Panics
 /// Panics when a page repeats, misses or reorders an execution.
 #[tokio::test]
 async fn reviews_due_for_delivery_are_walked_in_pages() {
-    for fixture in [
-        PgFixture::start().await.expect("fixture starts"),
-        retirement().await,
+    for (fixture, paged) in [
+        (PgFixture::start().await.expect("fixture starts"), false),
+        (retirement().await, true),
     ] {
         let actor = actor(fixture.data_tenant_id());
         let queue = VerifierExecutionQueue::default();
@@ -458,16 +455,19 @@ async fn reviews_due_for_delivery_are_walked_in_pages() {
         assert_eq!(expected.len(), 9);
 
         for limit in [1, 2, 9] {
-            let (mut walked, mut last) = (Vec::new(), None);
+            let (mut walked, mut after) = (Vec::new(), None);
             loop {
-                let page = queue
-                    .current_pull_request_executions(&mut conn, last, limit)
+                let (page, next) = queue
+                    .current_pull_request_executions(&mut conn, after, limit)
                     .await
                     .expect("a page reads");
-                assert!(page.len() <= limit as usize, "{page:?}");
-                let Some(end) = page.last() else { break };
-                last = Some(*end);
-                walked.extend(page.iter().map(|due| due.execution_id));
+                assert!(!paged || page.len() <= limit as usize, "{page:?}");
+                walked.extend(page);
+                after = next;
+                if after.is_none() {
+                    break;
+                }
+                assert!(paged, "one answer holds them all");
             }
             assert_eq!(walked, expected, "{limit}");
         }
@@ -484,7 +484,6 @@ async fn reviews_due_for_delivery_are_walked_in_pages() {
 /// count grows.
 #[tokio::test]
 async fn tenants_due_for_delivery_are_walked_in_pages() {
-    const TABLES: [&str; 1] = ["verification_pr_members"];
     let capture = StatementCapture::installed(&["measured"]);
     for count in [1_usize, 50] {
         let fixture = retirement().await;
@@ -528,19 +527,21 @@ async fn tenants_due_for_delivery_are_walked_in_pages() {
         let queue = VerifierExecutionQueue::default();
         let operator = fixture.operator_pool();
         for limit in [u32::try_from(count).expect("small"), 1] {
-            let (mut walked, mut last) = (Vec::new(), None);
+            let (mut walked, mut after) = (Vec::new(), None);
             loop {
                 capture.take();
-                let page = queue
-                    .tenants_with_pull_requests(operator, last, limit)
+                let (page, next) = queue
+                    .tenants_with_pull_requests(operator, after, limit)
                     .instrument(tracing::info_span!("measured"))
                     .await
                     .expect("a page reads");
-                assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
+                assert_eq!(capture.take().len(), 1, "{count}");
                 assert!(page.len() <= limit as usize, "{page:?}");
-                let Some(end) = page.last() else { break };
-                last = Some(*end);
                 walked.extend(page);
+                after = next;
+                if after.is_none() {
+                    break;
+                }
             }
             assert_eq!(walked, tenants, "{limit} of {count}");
         }
@@ -559,7 +560,6 @@ async fn tenants_due_for_delivery_are_walked_in_pages() {
 /// grows.
 #[tokio::test]
 async fn evidence_reaches_the_members_of_its_commit_in_one_statement_at_any_size() {
-    const TABLES: [&str; 1] = ["verification_pr_members"];
     let capture = StatementCapture::installed(&["measured"]);
     let span = || tracing::info_span!("measured");
     let repository = RepositoryId::new("42").expect("valid repository id");
@@ -651,7 +651,7 @@ async fn evidence_reaches_the_members_of_its_commit_in_one_statement_at_any_size
                 .instrument(span())
                 .await
                 .expect("the subscribers read");
-            assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
+            assert_eq!(capture.take().len(), 1, "{count}");
             assert_eq!(subscribers, expected, "{count}");
         }
 
@@ -667,7 +667,7 @@ async fn evidence_reaches_the_members_of_its_commit_in_one_statement_at_any_size
             .instrument(span())
             .await
             .expect("the wake runs");
-        assert_eq!(capture.take_touching(&TABLES).len(), 1, "{count}");
+        assert_eq!(capture.take().len(), 1, "{count}");
         woken.sort_unstable();
         let mut parked = waiting[0].clone();
         parked.sort_unstable();

@@ -40,9 +40,12 @@ pub(crate) struct VerificationStatements {
     /// Record of queued executions as their review's members; `None` where
     /// a job's own row keeps its review.
     pub(crate) hold_members: Option<&'static str>,
-    /// Read of one page of the tenants holding an active review generation.
+    /// Whether [`Self::review_tenants`] and [`Self::current_reviews`] each read
+    /// one page after a cursor; otherwise each takes no argument and reads all.
+    pub(crate) reviews_paged: bool,
+    /// Read of the tenants holding an active review generation.
     pub(crate) review_tenants: &'static str,
-    /// Read of one page of the executions of every active review generation.
+    /// Read of the executions of every active review generation.
     pub(crate) current_reviews: &'static str,
     /// End of one pull request's reviews.
     pub(crate) deactivate_review: &'static str,
@@ -85,6 +88,7 @@ impl VerificationStatements {
         requested_review: pull_requests::REQUESTED_INSTALLED_SQL,
         review_member: None,
         hold_members: None,
+        reviews_paged: false,
         review_tenants: pull_requests::PULL_REQUEST_TENANTS_INSTALLED_SQL,
         current_reviews: pull_requests::CURRENT_EXECUTIONS_INSTALLED_SQL,
         deactivate_review: pull_requests::DEACTIVATE_INSTALLED_SQL,
@@ -116,6 +120,7 @@ impl VerificationStatements {
         requested_review: pull_requests::REQUESTED_SQL,
         review_member: Some(pull_requests::MEMBER_SQL),
         hold_members: Some(pull_requests::HOLD_MEMBERS_SQL),
+        reviews_paged: true,
         review_tenants: pull_requests::PULL_REQUEST_TENANTS_SQL,
         current_reviews: pull_requests::CURRENT_EXECUTIONS_SQL,
         deactivate_review: pull_requests::DEACTIVATE_SQL,

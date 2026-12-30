@@ -776,12 +776,13 @@ async fn download_input(
 /// Cancel a queued execution and answer its status after the fence commits.
 ///
 /// Unfinished work settles `cancelled`; settled work keeps its status,
-/// result, and publications, so a repeat answers the current status.
+/// result, and publications, so a repeat answers the current status, from its
+/// published end once its queue row is gone.
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the path is malformed, the caller lacks
 /// `verifier:run` on the execution's Verifier, the queued execution is not in
-/// the caller's tenant, or the write fails.
+/// the caller's tenant, its published end cannot be read, or the write fails.
 #[utoipa::path(
     post,
     path = "/verification/executions/{execution_id}/cancel",
@@ -801,9 +802,10 @@ async fn download_input(
           (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND)", body = WyrdProblem),
         (status = 421, description = "This server's deployment target does not run queued Verifier \
           work (WYRD_VERIFICATION_421_WRONG_TARGET)", body = WyrdProblem),
-        (status = 503, description = "The registry is unavailable, or no verifier is \
-          configured for the access token (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
-          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+        (status = 503, description = "The registry or query visibility is unavailable, or no \
+          verifier is configured for the access token (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)",
+         body = WyrdProblem)
     ),
     tag = "Verification"
 )]

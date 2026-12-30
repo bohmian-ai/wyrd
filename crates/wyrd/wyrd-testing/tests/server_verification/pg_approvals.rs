@@ -1014,13 +1014,25 @@ async fn an_unacknowledged_decision_is_unavailable_and_its_retry_replays() {
 /// sees reads as pending, and a new decision for it is refused, so the held
 /// decision is never overwritten.
 ///
+/// Once the completed execution's job is removed and the server restarts, the
+/// same approver replays the same receipt, a contradictory decision and another
+/// approver are still refused, a viewer is denied, and the occurrence, result
+/// and executions stay as they were.
+///
 /// # Panics
 /// Panics when the decision, its replay or its conflict changes after the
-/// receipts are removed, inspection depends on the receipts, or a held
-/// decision is overwritten.
+/// receipts or the job are removed, inspection depends on the receipts, a held
+/// decision is overwritten, or a replay recreates work.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decision_outlives_its_retry_receipt() {
-    let deployment = Deployment::start_limited(limits(Duration::from_mins(5))).await;
+    let hosted = |builder: WyrdTestServerBuilder| {
+        builder
+            .with_verification_retirement_for_test()
+            .with_bifrost_target_for_test(ServerTarget::Worker)
+            .with_verification_runtime_for_test()
+            .with_verification_runtime_limits_for_test(limits(Duration::from_mins(5)))
+    };
+    let deployment = Deployment::launch(hosted).await;
     deployment.signoff().await;
     let (status, receipt) = deployment.publish_ci(H1, json!({"status": "green"})).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
@@ -1030,14 +1042,24 @@ async fn a_decision_outlives_its_retry_receipt() {
         .as_str()
         .expect("approval id")
         .to_owned();
-    let (approver, approver_jwt) = deployment
-        .user("approval-editor", &["approver", "viewer"])
-        .await;
+    // A key outlives the restart below, which a token does not.
+    let ceiling = ["verifier:approve", "executions:read"];
+    let (approver, approver_key) = deployment
+        .server
+        .bootstrap_user_key("approval-editor", &["approver", "viewer"], &ceiling)
+        .await
+        .expect("the approver bootstraps");
+    let approver_jwt = deployment
+        .server
+        .exchange_api_key(&approver_key)
+        .await
+        .expect("the approver's key exchanges");
     let approve = json!({"decision": "approved", "reason": "reviewed the diff"});
     let (status, receipt) = deployment
         .decide(&approver_jwt, execution, &approval, &approve)
         .await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
+    let accepted = receipt.clone();
     let completed = deployment.until(execution, "completed").await;
     assert_eq!(completed["result"]["outcome"]["verdict"], "passed");
 
@@ -1124,6 +1146,62 @@ async fn a_decision_outlives_its_retry_receipt() {
         status,
         StatusCode::SERVICE_UNAVAILABLE,
         "a decision Scribe already holds is never overwritten: {refused}"
+    );
+
+    let (result, kinds) = deployment
+        .published(&deployment.jwt, execution, "completed")
+        .await;
+    let before = deployment.status(execution).await;
+    let settled = wyrd_spec::ids::ExecutionId::new(execution);
+    deployment
+        .server
+        .remove_settled_execution_row(settled.expect("an execution ID"))
+        .await
+        .expect("the settled job is removed");
+    let jobs = deployment.executions().await;
+    assert_eq!(jobs, 1, "only the waiting execution is queued");
+
+    let wyrd_testing::server_journeys::github_pr::Deployment { mock, server, .. } = deployment.0;
+    let builder = hosted(WyrdTestServer::builder().with_github_app_for_test(&mock));
+    let server = Box::pin(server.restart_bound(builder))
+        .await
+        .expect("server restarts");
+    mock.set_public_url(server.base_url().expect("bound"));
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("receipt-admin", &["admin"])
+        .await
+        .expect("administrator bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let approver_jwt = server
+        .exchange_api_key(&approver_key)
+        .await
+        .expect("the approver's key exchanges again");
+    let deployment =
+        Deployment(wyrd_testing::server_journeys::github_pr::Deployment { mock, server, jwt });
+    let (_, viewer) = deployment.user("receipt-viewer", &["viewer"]).await;
+    let (status, replayed) = deployment
+        .decide(&approver_jwt, execution, &approval, &approve)
+        .await;
+    assert_eq!((status, replayed), (StatusCode::OK, accepted));
+    let reject = json!({"decision": "rejected", "reason": "reviewed the diff"});
+    for (jwt, body, expected) in [
+        (&approver_jwt, &reject, StatusCode::CONFLICT),
+        (&deployment.jwt, &approve, StatusCode::CONFLICT),
+        (&viewer, &approve, StatusCode::FORBIDDEN),
+    ] {
+        let (status, refused) = deployment.decide(jwt, execution, &approval, body).await;
+        assert_eq!(status, expected, "{refused}");
+    }
+    assert_eq!(deployment.status(execution).await, before);
+    assert_eq!(deployment.executions().await, jobs, "no work is recreated");
+    assert_eq!(
+        deployment
+            .published(&deployment.jwt, execution, "completed")
+            .await,
+        (result, kinds),
+        "one execution with the same result and history"
     );
 }
 

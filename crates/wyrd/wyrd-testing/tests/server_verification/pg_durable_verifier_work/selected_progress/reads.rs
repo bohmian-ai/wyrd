@@ -2,7 +2,7 @@
 
 use arrow::array::{AsArray as _, RecordBatch};
 use arrow::datatypes::DataType;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use chrono::{Duration, SecondsFormat};
 use serde_json::Value;
 use tracing::Instrument as _;
@@ -62,13 +62,28 @@ impl Site {
         execution: ExecutionId,
         live: bool,
     ) -> (StatusCode, Value) {
+        let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/details");
+        self.costs(capture, (Method::GET, uri), live).await
+    }
+
+    /// The answer to a repeat of `request` once every cache is warm, which
+    /// must cost what [`Self::measured`] says, `live` when it asks the queue.
+    ///
+    /// # Panics
+    /// As [`Self::measured`].
+    async fn costs(
+        &self,
+        capture: &StatementCapture,
+        request: (Method, String),
+        live: bool,
+    ) -> (StatusCode, Value) {
         self.server.flush_bifrost().await.expect("Scribe flushes");
         forget_read_cuts(&self.pool).await;
-        let mut warm = self.answer(&self.editor, execution).await;
+        let mut warm = self.send(&self.editor, request.clone(), &Value::Null).await;
         let _ = (capture.take(), capture.take_submissions());
         let _ = capture.take_tenant_bindings();
         let mut answer = self
-            .answer(&self.editor, execution)
+            .send(&self.editor, request, &Value::Null)
             .instrument(tracing::info_span!("detail.request"))
             .await;
         // A refusal names its own request, the one thing two reads differ in.
@@ -302,11 +317,13 @@ async fn a_claim_reads_any_history_in_one_statement() {
 /// and one queue read; once it is, one Bifrost statement and nothing of
 /// PostgreSQL, with its queue row or without. The statement's scans of both
 /// tables are restricted to the execution, and it returns each frame once.
+/// Cancelling it without its queue row costs the one queue read that misses and
+/// one Bifrost statement.
 ///
 /// # Panics
-/// Panics when a read costs another statement at either size, returns other
-/// detail once the end is published or the queue row is gone, or scans without
-/// its restriction.
+/// Panics when a read or that cancellation costs another statement at either
+/// size, returns other detail once the end is published or the queue row is
+/// gone, or scans without its restriction.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_detail_costs_one_statement_whatever_its_history() {
     let capture = StatementCapture::installed(&["detail.request"]);
@@ -349,6 +366,17 @@ async fn a_detail_costs_one_statement_whatever_its_history() {
                 "{at}: {detail}"
             );
         }
+        let cancel =
+            format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/cancel");
+        let (status, body) = site.costs(capture, (Method::POST, cancel), true).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::OK,
+                serde_json::json!({"execution_id": execution, "status": "completed"})
+            ),
+            "at {revisions} revisions, buried: {buried}"
+        );
         worker.stop().await;
 
         let plan = read.plan_published().await.expect("the read plans");

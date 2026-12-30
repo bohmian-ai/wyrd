@@ -22,14 +22,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use uuid::Uuid;
 use vala_verify_history::{HistoryKey, Pointer};
+use wyrd_runtime::Permission;
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_verification::{FrameOwner, GithubDeliveries, StoredHistory};
-use wyrd_spec::auth::{Attribution, PrincipalId, Sha256Hex};
-use wyrd_spec::ids::{CardUid, ExecutionId};
-use wyrd_testing::StatementCapture;
+use wyrd_spec::auth::{Attribution, CardPermissionScope, PermissionScope, PrincipalId, Sha256Hex};
+use wyrd_spec::envelope::CardKind;
+use wyrd_spec::ids::{CardName, CardUid, ExecutionId};
 use wyrd_testing::lock_waits::forget_read_cuts;
 use wyrd_testing::server_journeys::github_pr::expire_receipts;
+use wyrd_testing::{Bootstrap, StatementCapture};
 
 use super::pg_github_delivery::{bound_on, gated, located, user};
 use super::pg_github_pull_request_extraction::{Deployment, INSTALLATION, PR, REPOSITORY, sha};
@@ -529,15 +531,58 @@ async fn a_restarted_server_delivers_a_completed_review_whose_job_is_removed() {
     assert_eq!(on("wyrd.verification_pr_members"), 0, "{asked:?}");
 }
 
+/// The answer to cancelling `execution` as a new user granted `verifier:run`
+/// on nothing but the `review` Verifier version `verifier`.
+///
+/// # Panics
+/// Panics when the grant cannot be made or the request cannot be served.
+async fn cancelled_again(
+    deployment: &Deployment,
+    execution: Uuid,
+    verifier: &str,
+) -> (StatusCode, Value) {
+    let role = "review_canceller";
+    let server = &deployment.server;
+    let runs = [Permission::verifier_run_any()];
+    server.seed_role(role, &runs).await.expect("the role seeds");
+    let (id, jwt) = user(deployment, &format!("canceller-{verifier}"), &[]).await;
+    let scope = PermissionScope::Card(CardPermissionScope::Version {
+        kind: CardKind::Verifier,
+        name: CardName::new("review").expect("a name"),
+        uid: CardUid::new(verifier).expect("a Card UID"),
+    });
+    let principal = Bootstrap::User {
+        id,
+        jwt: jwt.clone(),
+    };
+    let granted = server.grant_role_at(&principal, role, &scope).await;
+    granted.expect("the role binds");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/cancel"
+        ))
+        .body(Body::empty())
+        .expect("request builds");
+    let answer = server.oneshot_authenticated(&jwt, request).await;
+    let answer = answer.expect("request answers");
+    let status = answer.status();
+    let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+    let body = serde_json::from_slice(&body.expect("the body reads"));
+    (status, body.expect("a JSON body"))
+}
+
 /// A review is cancelled before its input is acknowledged, and its job is
 /// removed. Its outcome is recorded once under the reservation's own identity,
 /// selecting nothing, although that input did arrive late. An earlier pull
 /// request's review, already delivered, fills the page before it and is sent
-/// nothing more.
+/// nothing more. A caller granted only the review's exact Verifier cancels the
+/// reservation again, whose published end names no input, and is answered
+/// `cancelled`; one granted another Verifier is refused.
 ///
 /// # Panics
 /// Panics when it is sent more than once, is lost behind the delivered review,
-/// or runs anything.
+/// is cancelled under another grant, or runs anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_reservation_whose_job_is_removed_is_delivered_once() {
     let mut deployment = start_retired(&[("review", located())]).await;
@@ -573,6 +618,19 @@ async fn a_cancelled_reservation_whose_job_is_removed_is_delivered_once() {
     let cancelled = inspect(&deployment, execution).await;
     assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
     assert_eq!(cancelled["github_delivery"], json!({"status": "pending"}));
+    assert_eq!(writes(&deployment, seen), Vec::<String>::new());
+    let verifier = cancelled["verifier_card_uid"].as_str().expect("a Verifier");
+    let exact = cancelled_again(&deployment, execution, verifier).await;
+    assert_eq!(
+        exact,
+        (
+            StatusCode::OK,
+            json!({"execution_id": execution, "status": "cancelled"})
+        )
+    );
+    let (status, refused) =
+        cancelled_again(&deployment, execution, &Uuid::now_v7().to_string()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     assert_eq!(writes(&deployment, seen), Vec::<String>::new());
     let reads = deployment.mock.repository_reads(REPOSITORY);
 

@@ -45,6 +45,7 @@ mod limits;
 mod memory;
 mod publication;
 pub(crate) mod reads;
+mod retirement;
 mod settlement;
 mod visibility;
 

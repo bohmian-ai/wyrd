@@ -6,6 +6,9 @@ use arrow::ipc::reader::StreamReader;
 use arrow::record_batch::RecordBatch;
 use uuid::Uuid;
 use wyrd_server_verification::fault::SentBatch;
+use wyrd_spec::ids::ExecutionId;
+
+use super::Harness;
 
 /// One submitted version of an execution's lifecycle.
 #[derive(Debug)]
@@ -76,4 +79,27 @@ fn rendered(batch: &RecordBatch, column: &str, row: usize) -> String {
         .column_by_name(column)
         .unwrap_or_else(|| panic!("a {column} column"));
     arrow::util::display::array_value_to_string(array, row).expect("the value renders")
+}
+
+impl Harness {
+    /// Whether the very version the row of `execution` holds was submitted as
+    /// `status`, or the row still owes it. An earlier version submitted with
+    /// the same status does not count.
+    ///
+    /// # Panics
+    /// Panics when the row cannot be read.
+    pub(super) async fn told_or_owes(&self, execution: ExecutionId, status: &str) -> bool {
+        let (version, owed): (i64, bool) = sqlx::query_as(
+            "SELECT lifecycle_version, publication_pending \
+             FROM wyrd.verification_queue WHERE execution_id = $1",
+        )
+        .bind(execution.as_uuid())
+        .fetch_one(&self.assertion)
+        .await
+        .expect("the row reads");
+        owed || self.versions().await.iter().any(|sent| {
+            sent.execution_id == execution.as_uuid()
+                && (sent.lifecycle_version, sent.status.as_str()) == (version, status)
+        })
+    }
 }

@@ -90,9 +90,10 @@ use wyrd_server_outbox::{GatewayCallContext, ScribeOutbox};
 
 mod claim;
 mod publication;
+mod retirement;
 
 use claim::HostedClaim;
-pub(crate) use publication::lifecycle_write;
+pub(crate) use publication::{committed, lifecycle_write};
 
 /// Stable error code when the exact Verifier Card cannot be loaded or is not
 /// a Verifier.
@@ -368,13 +369,18 @@ impl VerifierRunner {
     /// Renew the lease of every in-flight execution until `stop` is
     /// cancelled; the engine cancels it once [`Self::run_claims`] returned.
     /// Lifecycle versions are published until then too, those of draining
-    /// claims included.
+    /// claims included, and settled jobs are removed once they are proven
+    /// published.
     ///
     /// # Panics
     /// Panics outside a Tokio runtime with time enabled, or when the
     /// held-lease lock is poisoned.
     pub(crate) async fn run_renewals(&self, stop: CancellationToken) {
-        tokio::join!(self.renewal.run(stop.clone()), self.run_publication(stop));
+        tokio::join!(
+            self.renewal.run(stop.clone()),
+            self.run_publication(stop.clone()),
+            self.run_retirement(stop)
+        );
     }
 
     /// Resolve the claimed execution's target inside the claim transaction,

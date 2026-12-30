@@ -292,6 +292,8 @@ pub struct RuntimeLimits {
     pub drain_grace: Duration,
     /// Idle wait between scheduler passes and between empty claim rounds.
     pub poll_interval: Duration,
+    /// Wait between sweeps that remove settled jobs proven published.
+    pub retirement_interval: Duration,
     /// Wait before a crashed capability task is restarted.
     pub restart_backoff: Duration,
     /// Delivery attempts one Operator dispatch may make.
@@ -320,6 +322,7 @@ impl Default for RuntimeLimits {
             execution_timeout: Duration::from_mins(5),
             drain_grace: Duration::from_secs(30),
             poll_interval: Duration::from_secs(1),
+            retirement_interval: Duration::from_secs(30),
             restart_backoff: Duration::from_secs(1),
             operator_attempts: 3,
             operator_deadline: Duration::from_mins(5),

@@ -17,9 +17,21 @@ use wyrd_spec::verification::{VerificationError, VerificationVerdict};
 use super::jobs::RefusedJob;
 use super::{
     Admitted, DueGroup, EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionOrigin, Job,
-    PinnedGroup, Prepared, VerifierExecutionQueue, resolve_binding, stored, timed,
+    PinnedGroup, VerifierExecutionQueue, resolve_binding, stored, timed,
 };
 use crate::TenantConn;
+
+/// What preparing one scheduled occurrence or group snapshot decided, before
+/// anything is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prepared<T> {
+    /// New work to publish and then admit once Scribe acknowledges its input.
+    Candidate(T),
+    /// The occurrence or snapshot already has this execution.
+    Existing(ExecutionId),
+    /// The target refused the work.
+    Refused(EnqueueRefusal),
+}
 
 /// Consume each pending group `($1, $2)` only while it still holds generation
 /// `$3`, the activity a candidate was selected from; newer activity keeps it.

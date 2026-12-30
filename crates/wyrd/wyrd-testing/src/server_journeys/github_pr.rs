@@ -147,16 +147,35 @@ impl Deployment {
     pub async fn launch(
         configure: impl FnOnce(WyrdTestServerBuilder) -> WyrdTestServerBuilder,
     ) -> Self {
-        let mock = GithubAppMock::start().expect("the GitHub mock starts");
-        mock.add_installation(INSTALLATION, &[(REPOSITORY, "acme/policy")]);
-        mock.add_user("octo", &[INSTALLATION]);
-        mock.sign_in("octo");
-        mock.install_target(INSTALLATION);
+        let mock = Self::installed_app();
         let builder = configure(WyrdTestServer::builder().with_github_app_for_test(&mock));
         let server = builder
             .start_bound()
             .await
             .expect("bound test server starts");
+        Self::on(server, mock).await
+    }
+
+    /// GitHub with the App installed on `acme/policy` and its user signed in.
+    ///
+    /// # Panics
+    /// Panics when the mock does not start.
+    #[must_use]
+    pub fn installed_app() -> GithubAppMock {
+        let mock = GithubAppMock::start().expect("the GitHub mock starts");
+        mock.add_installation(INSTALLATION, &[(REPOSITORY, "acme/policy")]);
+        mock.add_user("octo", &[INSTALLATION]);
+        mock.sign_in("octo");
+        mock.install_target(INSTALLATION);
+        mock
+    }
+
+    /// Connect the tenant of `server`, whose GitHub App is `mock`, and declare
+    /// [`POLICY`].
+    ///
+    /// # Panics
+    /// Panics when a step fails.
+    pub async fn on(server: WyrdTestServer, mock: GithubAppMock) -> Self {
         Self::connect(&server, &mock).await;
         let Bootstrap::User { jwt, .. } = server
             .bootstrap_user("pull-request-editor", &["editor", "approver"])

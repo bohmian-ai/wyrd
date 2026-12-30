@@ -38,6 +38,7 @@ use wyrd_testing::verification::PublishedLifecycle;
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
 use super::publication::EXECUTIONS;
+use super::retirement::{hold_removal, sweeping};
 use super::{HISTORY, PrincipalId, Site, WAIT, agent_turn};
 use crate::pg_verification_groups::{block_admission, blocked_writer};
 use crate::pg_verification_routes::{enqueue, execution_id};
@@ -402,8 +403,8 @@ async fn a_retry_the_next_day_keeps_the_accepted_execution() {
 /// it for the second and refuses the third, whose content differs. Its reply is
 /// lost, and before the writer looks again the execution ends and its key's
 /// protection passes. Each caller still gets the first decision and nothing new
-/// is queued. When the job was removed meanwhile, none can be confirmed, so all
-/// three are answered 503 and still nothing is queued.
+/// is queued. When the worker removed the job meanwhile, none can be confirmed, so
+/// all three are answered 503 and still nothing is queued.
 ///
 /// # Panics
 /// Panics when the three are not decided together, an answer changes, or
@@ -459,18 +460,15 @@ async fn a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key() {
                     site.until(execution, |row| row.status == "completed").await;
                     site.cleared(execution).await;
                     worker.stop().await;
+                    site.change(
+                        execution,
+                        "settled_at = statement_timestamp() - INTERVAL '5 minutes'",
+                    )
+                    .await;
                     if removed {
-                        sqlx::query("DELETE FROM wyrd.verification_queue WHERE execution_id = $1")
-                            .bind(execution.as_uuid())
-                            .execute(&site.pool)
-                            .await
-                            .expect("the job is removed");
-                    } else {
-                        site.change(
-                            execution,
-                            "settled_at = statement_timestamp() - INTERVAL '5 minutes'",
-                        )
-                        .await;
+                        let sweeper = site.worker_within(sweeping(Duration::from_millis(200)));
+                        site.removed(execution).await;
+                        sweeper.stop().await;
                     }
                     lost.release();
                     execution
@@ -493,7 +491,11 @@ async fn a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key() {
             assert_eq!(status, StatusCode::CONFLICT, "{answer}");
             assert_eq!(execution_id(&answer["details"]), execution);
         }
-        assert_eq!(site.queued().await, 1, "{key} queues nothing more");
+        assert_eq!(
+            site.queued().await,
+            i64::from(!removed),
+            "{key} queues nothing more"
+        );
     }
     site.server.shutdown().await.expect("the server stops");
 }
@@ -501,9 +503,10 @@ async fn a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key() {
 /// Matching and conflicting requests under one key race through two servers
 /// over one database. Every accepted one names one execution and every
 /// conflict names it too, through an approval wait of more than five minutes,
-/// a restarted server, and its end. Five minutes after that, with its job
-/// still there, another race admits one replacement. Both results stay
-/// readable by their own IDs.
+/// a restarted server, and its end. Five minutes after that both servers are
+/// new, and while a worker removes the ended job another race admits one
+/// replacement, which keeps the key. Both results stay readable by their own
+/// IDs.
 ///
 /// # Panics
 /// Panics when a window admits any other number of executions, an answer names
@@ -511,24 +514,37 @@ async fn a_lost_reply_keeps_what_was_decided_for_every_request_under_a_key() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_names_one_execution_per_window_across_servers() {
     // An approval waits no longer than its execution may take.
-    let builder =
+    let builder = || {
         WyrdTestServer::builder().with_verification_runtime_limits_for_test(RuntimeLimits {
             execution_timeout: Duration::from_hours(1),
             ..RuntimeLimits::default()
-        });
-    let site = Box::pin(Site::start_from(builder, agent_turn)).await;
-    let replica = async || {
+        })
+    };
+    let mut site = Box::pin(Site::start_from(builder(), agent_turn)).await;
+    let replica = async |site: &Site| {
         let replica = site.server.start_replica(WyrdTestServer::builder()).await;
         replica.expect("a replica starts")
     };
-    let mut second = replica().await;
-    let mut finished = Vec::new();
-    for window in 1..=2 {
-        let execution = site.race(&second).await;
-        assert_eq!(site.queued().await, window, "one execution per window");
+    let mut second = replica(&site).await;
+    let mut finished: Vec<ExecutionId> = Vec::new();
+    for _window in 1..=2 {
+        let (execution, worker) = if let Some(&ended) = finished.last() {
+            let gate = hold_removal(&site.pool, ended).await;
+            let worker = site.worker_within(sweeping(Duration::from_millis(200)));
+            site.held().await;
+            let (execution, ()) = tokio::join!(site.race(&second), async {
+                gate.rollback().await.expect("the removal proceeds");
+            });
+            site.removed(ended).await;
+            (execution, worker)
+        } else {
+            (site.race(&second).await, site.worker())
+        };
+        assert_eq!(site.queued().await, 1, "one execution per window");
         assert!(!finished.contains(&execution), "a replacement is new");
-
-        let worker = site.worker();
+        // This fixture's replica serves no peer reads, so what it accepted is
+        // read here once it is published.
+        second.flush_bifrost().await.expect("the replica publishes");
         site.parked(execution, 0).await;
         worker.stop().await;
         site.change(
@@ -539,7 +555,7 @@ async fn a_key_names_one_execution_per_window_across_servers() {
         )
         .await;
         second.shutdown().await.expect("the replica stops");
-        second = replica().await;
+        second = replica(&site).await;
         assert_eq!(site.race(&second).await, execution, "while it waits");
 
         site.approve(execution).await;
@@ -548,13 +564,19 @@ async fn a_key_names_one_execution_per_window_across_servers() {
         site.cleared(execution).await;
         worker.stop().await;
         assert_eq!(site.race(&second).await, execution, "after it ends");
-        assert_eq!(site.queued().await, window);
+        assert_eq!(site.queued().await, 1);
         site.change(
             execution,
             "settled_at = statement_timestamp() - INTERVAL '5 minutes'",
         )
         .await;
         finished.push(execution);
+        second.shutdown().await.expect("the replica stops");
+        let root = site.model.uri().parse().expect("model URL");
+        let builder = builder().with_gateway_provider_root_for_test(root);
+        let server = Box::pin(site.server.restart_bound(builder)).await;
+        site.server = server.expect("the server restarts");
+        second = replica(&site).await;
     }
     let mut results = Vec::new();
     for execution in finished {

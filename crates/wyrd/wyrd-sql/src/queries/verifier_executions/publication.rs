@@ -45,9 +45,13 @@ const PENDING_TENANTS_SQL: &str = r"
     SELECT tenant FROM pending WHERE tenant IS NOT NULL
 ";
 
-/// A selection of queue rows as the lifecycle versions they hold.
+/// A selection of queue rows as the lifecycle versions they hold, beside any
+/// `$more` columns.
 macro_rules! lifecycles_sql {
     ($which:literal) => {
+        lifecycles_sql!("", $which)
+    };
+    ($more:literal, $which:literal) => {
         concat!(
             r"
     SELECT q.execution_id, q.admission_at, q.lifecycle_version, q.origin, q.status,
@@ -57,13 +61,17 @@ macro_rules! lifecycles_sql {
            q.sub_principal_id, q.act_principal_id, q.deployment_environment,
            q.accepted_revision, q.accepted_digest, q.error, q.result_id,
            (SELECT a.id FROM wyrd.auth_service_accounts a
-             WHERE a.principal_kind = 'system' AND a.status = 'active') AS system_id
+             WHERE a.principal_kind = 'system' AND a.status = 'active') AS system_id",
+            $more,
+            r"
       FROM wyrd.verification_queue q
 ",
             $which
         )
     };
 }
+
+pub(super) use lifecycles_sql;
 
 /// Read the tenant's next `$2` unpublished executions after `$1`, each with
 /// everything its row records and the tenant's SYSTEM principal, which reads
@@ -284,9 +292,9 @@ impl VerifierExecutionQueue {
     }
 }
 
-/// One row of [`PENDING_SQL`].
+/// The columns `lifecycles_sql!` selects of one row.
 #[derive(sqlx::FromRow)]
-struct PendingRow {
+pub(super) struct PendingRow {
     /// Execution identity.
     execution_id: Uuid,
     /// Admission instant.
@@ -343,16 +351,18 @@ struct PendingRow {
 }
 
 impl PendingRow {
+    /// The tenant's active SYSTEM principal, when it has one.
+    pub(super) fn system(&self) -> Option<PrincipalId> {
+        self.system_id.map(PrincipalId::new)
+    }
+
     /// The page `rows` make.
     ///
     /// # Errors
     /// As [`Self::decode`].
     fn page(rows: Vec<Self>) -> Result<PendingPage, SqlxError> {
         Ok(PendingPage {
-            system: rows
-                .first()
-                .and_then(|row| row.system_id)
-                .map(PrincipalId::new),
+            system: rows.first().and_then(Self::system),
             rows: rows
                 .into_iter()
                 .map(Self::decode)
@@ -365,7 +375,7 @@ impl PendingRow {
     /// # Errors
     /// Returns [`SqlxError::Decode`] when a stored identity, origin, status or
     /// digest is malformed.
-    fn decode(self) -> Result<PendingLifecycle, SqlxError> {
+    pub(super) fn decode(self) -> Result<PendingLifecycle, SqlxError> {
         let owner = self
             .owner_card_uid
             .map(|uid| stored(CardUid::from_uuid(uid)))
@@ -419,7 +429,7 @@ impl PendingRow {
 
 /// Postgres-backed plan checks, skipped by the fast lanes.
 #[cfg(test)]
-mod pg_tests {
+pub(super) mod pg_tests {
     use serde_json::Value;
     use sqlx::types::Json;
     use sqlx::{AssertSqlSafe, Executor, Postgres};
@@ -435,7 +445,7 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when it does not explain.
-    async fn explained<'c, 'q>(
+    pub(in super::super) async fn explained<'c, 'q>(
         connection: impl Executor<'c, Database = Postgres>,
         query: sqlx::query::QueryAs<'q, Postgres, (Json<Value>,), sqlx::postgres::PgArguments>,
     ) -> Value {
@@ -541,7 +551,7 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when it does not.
-    fn reads_only(plan: &Value, rows: f64, indexes: &[&str]) {
+    pub(in super::super) fn reads_only(plan: &Value, rows: f64, indexes: &[&str]) {
         assert_eq!(
             plan[0]["Plan"]["Actual Rows"].as_f64(),
             Some(rows),

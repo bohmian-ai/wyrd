@@ -223,8 +223,9 @@ impl VerificationQueue for SubmissionQueue {
         runner.run_claims(stop).await;
     }
 
-    /// Renew `runner`'s leases on the PostgreSQL clock, and publish the
-    /// lifecycle versions the queue committed.
+    /// Renew `runner`'s leases on the PostgreSQL clock, publish the lifecycle
+    /// versions the queue committed, and remove the settled jobs it no longer
+    /// needs.
     ///
     /// # Panics
     /// As [`VerifierRunner::run_renewals`].

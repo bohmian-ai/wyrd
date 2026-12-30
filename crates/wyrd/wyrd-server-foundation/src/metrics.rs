@@ -63,6 +63,12 @@ pub const WYRD_STORAGE_OPERATION_DURATION_SECONDS: &str = "wyrd_storage_operatio
 
 /// Non-terminal Verifier runs and Operator dispatches, by `queue` and `status`.
 pub const VERIFICATION_QUEUE_DEPTH: &str = "wyrd_verification_queue_depth";
+/// Settled Verifier runs the last removal sweep kept in the queue, by the
+/// `reason` each is held.
+pub const VERIFICATION_RETAINED_JOBS: &str = "wyrd_verification_retained_jobs";
+/// Seconds since the oldest of those runs settled, by `reason`; zero when it
+/// holds none.
+pub const VERIFICATION_RETAINED_OLDEST_SECONDS: &str = "wyrd_verification_retained_oldest_seconds";
 /// Verifier executions currently in flight in this process, by `mode`.
 pub const VERIFICATION_ACTIVE_RUNS: &str = "wyrd_verification_active_runs";
 /// Settled queued attempts and admitted direct executions, by `mode`.

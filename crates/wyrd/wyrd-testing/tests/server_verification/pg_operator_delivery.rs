@@ -70,27 +70,27 @@ const DESTINATIONS: &str = "/v1/tenants/test-tenant-1/destinations";
 
 /// One dispatch's durable delivery state.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-struct DispatchRow {
+pub(crate) struct DispatchRow {
     /// Digest of the authored reaction the dispatch delivers.
     operator_digest: String,
     /// Dispatch identity, also the PagerDuty dedup key and Idempotency-Key.
-    dispatch_id: Uuid,
+    pub(crate) dispatch_id: Uuid,
     /// Stored status.
-    status: String,
+    pub(crate) status: String,
     /// Attempts charged.
-    attempts: i32,
+    pub(crate) attempts: i32,
     /// Stored error code of a retried or failed attempt.
-    error_code: Option<String>,
+    pub(crate) error_code: Option<String>,
     /// Seconds from the settling update to the next eligible attempt.
     delay: Option<f64>,
 }
 
 /// One authored reaction and the digest its dispatch carries.
-struct Attached {
+pub(crate) struct Attached {
     /// The reaction as a binding declares it.
     reaction: Value,
     /// Its canonical digest.
-    digest: String,
+    pub(crate) digest: String,
 }
 
 impl Attached {
@@ -106,9 +106,9 @@ impl Attached {
 }
 
 /// A bound server, its seeded tenant, an administrator, and mock providers.
-struct Delivery {
+pub(crate) struct Delivery {
     /// The production bound server.
-    server: WyrdTestServer,
+    pub(crate) server: WyrdTestServer,
     /// Seeded verification state of the fixture tenant.
     seed: VerificationFixture,
     /// Drift Verifier every binding runs.
@@ -118,7 +118,7 @@ struct Delivery {
     /// Superuser pool for dispatch inspection and deadline control.
     assertion: PgPool,
     /// Local Slack, PagerDuty, and HTTP provider.
-    mock: MockServer,
+    pub(crate) mock: MockServer,
     /// Start of the range every history read selects.
     since: DateTime<Utc>,
     /// Faults on what every spawned runtime publishes; `None` leaves them the
@@ -150,7 +150,7 @@ impl Delivery {
     ///
     /// # Panics
     /// Panics when a create is refused.
-    async fn connected(self) -> Self {
+    pub(crate) async fn connected(self) -> Self {
         self.connect(&[
             json!({ "provider": "slack", "name": "ops-slack", "workspace_id": "T0001",
                     "bot_token": SLACK_TOKEN }),
@@ -197,36 +197,7 @@ impl Delivery {
             .start_bound()
             .await
             .expect("bound server starts");
-        let tenant = server.pg_fixture().data_tenant_id();
-        let seed = VerificationFixture::provision(server.state(), tenant)
-            .await
-            .expect("tenant provisions");
-        let verifier = seed
-            .drift_verifier("drift")
-            .await
-            .expect("verifier registers");
-        let jwt = match server
-            .bootstrap_user("operator-admin", &["admin"])
-            .await
-            .expect("admin bootstraps")
-        {
-            Bootstrap::User { jwt, .. } => jwt,
-            Bootstrap::Machine { .. } => panic!("admin bootstrap returned a machine"),
-        };
-        let assertion = server
-            .pg_fixture()
-            .superuser_pool()
-            .expect("fixture exposes a superuser pool");
-        Self {
-            server,
-            seed,
-            verifier,
-            jwt,
-            assertion,
-            mock,
-            since: Utc::now() - TimeDelta::hours(1),
-            publication: None,
-        }
+        Self::on(server, mock).await
     }
 
     /// Create every connection in `bodies` as the administrator.
@@ -293,7 +264,7 @@ impl Delivery {
     /// # Panics
     /// Panics when the destination cannot be stored or the action is
     /// malformed.
-    async fn reaction(&self, name: &str, action: Value) -> Attached {
+    pub(crate) async fn reaction(&self, name: &str, action: Value) -> Attached {
         if action["kind"] == "http" {
             return Attached::new(action);
         }
@@ -310,7 +281,7 @@ impl Delivery {
     ///
     /// # Panics
     /// Panics when the declaration is refused or seeding fails.
-    async fn fail_binding(&self, name: &str, reactions: &[&Attached]) -> CardUid {
+    pub(crate) async fn fail_binding(&self, name: &str, reactions: &[&Attached]) -> CardUid {
         let on_failure: Vec<&Value> = reactions
             .iter()
             .map(|attached| &attached.reaction)
@@ -412,7 +383,7 @@ impl Delivery {
     }
 
     /// Runtime bounds fast enough for tests.
-    fn limits() -> RuntimeLimits {
+    pub(crate) fn limits() -> RuntimeLimits {
         RuntimeLimits {
             lease: Duration::from_mins(1),
             execution_timeout: Duration::from_secs(20),
@@ -427,7 +398,7 @@ impl Delivery {
     ///
     /// # Panics
     /// Panics when the runtime cannot compose.
-    fn spawn(
+    pub(crate) fn spawn(
         &self,
         state: &AppState,
         limits: &RuntimeLimits,
@@ -497,7 +468,7 @@ impl Delivery {
     ///
     /// # Panics
     /// Panics when the dispatch table cannot be read.
-    async fn dispatches(&self, run: ExecutionId) -> BTreeMap<String, DispatchRow> {
+    pub(crate) async fn dispatches(&self, run: ExecutionId) -> BTreeMap<String, DispatchRow> {
         let rows: Vec<DispatchRow> = sqlx::query_as(
             "SELECT operator_digest, dispatch_id, status, attempts, \
                     last_error->>'code' AS error_code, \
@@ -517,7 +488,7 @@ impl Delivery {
     ///
     /// # Panics
     /// Panics when `done` never holds within [`WAIT`].
-    async fn wait_dispatches(
+    pub(crate) async fn wait_dispatches(
         &self,
         run: ExecutionId,
         count: usize,
@@ -633,7 +604,7 @@ impl Delivery {
     ///
     /// # Panics
     /// Panics when the read is refused.
-    async fn delivery(&self, dispatch: Uuid) -> Value {
+    pub(crate) async fn delivery(&self, dispatch: Uuid) -> Value {
         let (status, detail) = self
             .history(
                 &self.jwt,
@@ -650,7 +621,7 @@ impl Delivery {
     ///
     /// # Panics
     /// Panics when request recording is disabled.
-    async fn ledger(&self) -> Vec<(String, String, Vec<u8>)> {
+    pub(crate) async fn ledger(&self) -> Vec<(String, String, Vec<u8>)> {
         self.mock
             .received_requests()
             .await
@@ -685,7 +656,7 @@ impl Delivery {
 ///
 /// # Panics
 /// Panics when the mock has no URL.
-fn endpoints(mock: &MockServer) -> ProviderEndpoints {
+pub(crate) fn endpoints(mock: &MockServer) -> ProviderEndpoints {
     let base = Url::parse(&mock.uri()).expect("mock URI");
     ProviderEndpoints {
         slack: base.join("/slack").expect("slack URL"),
@@ -698,7 +669,7 @@ fn endpoints(mock: &MockServer) -> ProviderEndpoints {
 ///
 /// # Panics
 /// Panics when `detail` lists no attempts.
-fn attempts(detail: &Value) -> Vec<(u64, &str, Option<&str>, bool)> {
+pub(crate) fn attempts(detail: &Value) -> Vec<(u64, &str, Option<&str>, bool)> {
     detail["attempts"]
         .as_array()
         .expect("attempts")
@@ -727,7 +698,7 @@ struct QuietTenant {
 }
 
 /// A spawned runtime and the token that stops it.
-struct Running {
+pub(crate) struct Running {
     /// Cancels the runtime.
     stop: CancellationToken,
     /// The supervised runtime task.
@@ -739,7 +710,7 @@ impl Running {
     ///
     /// # Panics
     /// Panics when the runtime panics or does not drain within [`WAIT`].
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.stop.cancel();
         tokio::time::timeout(WAIT, self.task)
             .await
@@ -759,7 +730,7 @@ fn passed_outcome() -> ExecutedOutcome {
 }
 
 /// A Slack notification posting to `channel_id`.
-fn slack(channel_id: &str) -> Value {
+pub(crate) fn slack(channel_id: &str) -> Value {
     json!({ "kind": "notify", "channel": { "kind": "slack", "connection": "ops-slack",
             "channel_id": channel_id, "text": "{{verifier_ref}} failed {{subject_ref}}" } })
 }

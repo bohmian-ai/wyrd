@@ -127,6 +127,30 @@ struct HistoryBytes {
     unused: u64,
 }
 
+/// What one producer keeps in PostgreSQL about its work.
+#[derive(Debug, Clone, Copy, PartialEq, sqlx::FromRow)]
+struct Held {
+    /// Rows, across tenants.
+    rows: i64,
+    /// Bytes of those rows as stored, without index entries or free space.
+    bytes: i64,
+}
+
+/// What each producer keeps in its own table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ProducerStorage {
+    /// Submission keys, which go with their job.
+    keys: Held,
+    /// Bindings, with their schedule and latest execution.
+    bindings: Held,
+    /// Group selections.
+    groups: Held,
+    /// Pull request review members.
+    reviews: Held,
+    /// Operator dispatches.
+    deliveries: Held,
+}
+
 /// The highest segment the shard directory `shard` records as handed off.
 ///
 /// # Panics
@@ -303,6 +327,30 @@ impl Site {
         .fetch_one(&self.pool)
         .await
         .expect("decisions read")
+    }
+
+    /// The rows and bytes each producer keeps, counted table by table.
+    ///
+    /// # Panics
+    /// Panics when a table cannot be read.
+    async fn producer_storage(&self) -> ProducerStorage {
+        let held = async |table: &str| {
+            sqlx::query_as::<_, Held>(AssertSqlSafe(format!(
+                "SELECT count(*) AS rows, \
+                        COALESCE(sum(pg_column_size(kept.*)), 0)::bigint AS bytes \
+                   FROM wyrd.{table} kept"
+            )))
+            .fetch_one(&self.pool)
+            .await
+            .expect("the producer's table reads")
+        };
+        ProducerStorage {
+            keys: held("verification_submission_keys").await,
+            bindings: held("verification_bindings").await,
+            groups: held("verification_group_selections").await,
+            reviews: held("verification_pr_members").await,
+            deliveries: held("operator_dispatches").await,
+        }
     }
 
     /// Every job that has not ended, with what it selected and since when.
@@ -560,7 +608,8 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
     // The tally ends, but the worker dies before anything of it is published.
     // Its end is held only once its history is accepted, which one writer sends.
     let settling = site.hold().await;
-    let (status, accepted) = enqueue(&site.server, &site.editor, &request, None).await;
+    let (status, accepted) =
+        enqueue(&site.server, &site.editor, &request, Some("retired-key")).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let tally = execution_id(&accepted);
     site.held().await;
@@ -585,6 +634,20 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
     ];
     let (active, decided) = (site.active().await, site.decided().await);
     assert_eq!(active.len(), 1, "a release waits");
+    let produced = site.producer_storage().await;
+    // The tally's key, every binding the fixtures declared, one group, two
+    // reviews of two members each, and the held delivery.
+    let stores = [
+        ("submission keys", produced.keys, 1),
+        ("bindings", produced.bindings, 6),
+        ("group selections", produced.groups, 1),
+        ("review members", produced.reviews, 4),
+        ("dispatches", produced.deliveries, 1),
+    ];
+    for (store, held, rows) in stores {
+        assert_eq!(held.rows, rows, "{store}: {held:?}");
+        assert!(held.bytes > 0, "{store}: {held:?}");
+    }
     let calls = site.calls().await;
     let before = site.inspect(approved).await;
     assert_eq!(before.0, StatusCode::OK, "{}", before.1);
@@ -669,6 +732,11 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
         decided,
         "no decision goes with its job"
     );
+    assert_eq!(
+        site.producer_storage().await,
+        produced,
+        "no producer's storage changes while the keyed job stays"
+    );
     let (status, live) = site.inspect(tally).await;
     assert_eq!(
         (status, &live["status"]),
@@ -690,6 +758,12 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
     );
     site.removed(tally).await;
     sweeper.stop().await;
+    // Its key was the only thing any producer kept for as long as the job.
+    let unkeyed = ProducerStorage {
+        keys: Held { rows: 0, bytes: 0 },
+        ..produced
+    };
+    assert_eq!(site.producer_storage().await, unkeyed);
     let id = tally.to_string();
     let details = visible_details(&site.server, &site.editor, &id).await;
     assert_eq!(details["outcome"]["verdict"], "passed", "{details}");
@@ -807,6 +881,16 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
     );
     assert_eq!(delivery.ledger().await, [], "nothing is ever sent");
     site.server = delivery.server;
+    let given_up = site.producer_storage().await;
+    assert_eq!(given_up.deliveries.rows, 1, "the delivery keeps its record");
+    assert_eq!(
+        ProducerStorage {
+            deliveries: produced.deliveries,
+            ..given_up
+        },
+        unkeyed,
+        "only the delivery records how it ended"
+    );
 
     // The waiting release resumes from what it selected two processes ago, and
     // its job goes too.
@@ -909,6 +993,8 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
             "{producer} keeps its own rows"
         );
     }
+    let kept = site.producer_storage().await;
+    assert_eq!(kept, given_up, "draining costs no producer anything");
     // What served each removed job still does, and the one unselected revision
     // is all that nothing reads.
     let left = site.history_bytes().await;

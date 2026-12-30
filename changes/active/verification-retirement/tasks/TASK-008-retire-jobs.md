@@ -1,7 +1,7 @@
 ---
 id: TASK-008
 kind: implementation
-status: review
+status: complete
 spec: SPEC-verification-retirement
 spec_revision: 2
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012, REQ-013]
@@ -224,6 +224,24 @@ unchanged.
      bytes are the frames each published end selects, and are the same before and after
      removal. Unused bytes are every other frame: exactly the 30 bytes of the one
      unselected revision the fixture stored. Nothing here reclaims them.
+   - Producer storage is counted separately for each store, across tenants. Bytes are the
+     sum of `pg_column_size` over its rows, so they exclude index entries, page overhead
+     and free space. The change-review repair added this measurement and a key on the tally.
+
+     | Store | Before cleanup | After the first pass | After every job drained |
+     |---|---:|---:|---:|
+     | `verification_submission_keys` | 1 row, 133 bytes | unchanged | 0 rows, 0 bytes |
+     | `verification_bindings` | 6 rows, 2,032 bytes | unchanged | unchanged |
+     | `verification_group_selections` | 1 row, 142 bytes | unchanged | unchanged |
+     | `verification_pr_members` | 4 rows, 3,420 bytes | unchanged | unchanged |
+     | `operator_dispatches` | 1 row, 1,719 bytes | unchanged | 1 row, 1,807 bytes |
+
+     The journey asserts each row count, that every store starts with bytes, and that rows
+     and bytes match the previous measurement except where the table shows a change. The
+     key goes when the tally's job does. The dispatch grows once, when it records that its
+     deadline passed. The byte figures were printed by a run of the same fixture and are not
+     pinned in the test. It fails if a key outlives its job, if removal deletes or grows a
+     producer's rows, or if draining the rest changes any store.
    - Each server sweeps every tenant. Concurrent sweeps are safe but repeat reads.
 
 6. **REQ-002, REQ-011–013.** **Rebuild closeout only.** On the [integrated
@@ -245,8 +263,8 @@ unchanged.
      2 runs, and changes no dependency, route, wire schema or SDK source. Those journeys,
      the UI journeys and the Verify, Home and Drift budgets were not run again here.
 
-   - `architecture/operations/deployment-and-release.md` still says two forward migrations
-     install the layout. The index is a third. That text was left for its owner.
+   - `architecture/operations/deployment-and-release.md` names all three forward
+     migrations, including the settled-queue index. The change-review repair added it.
 
    Handoff checks at `a1e92488f`, all passed:
 

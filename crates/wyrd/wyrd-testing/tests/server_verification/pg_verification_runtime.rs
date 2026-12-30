@@ -15,14 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::Float64Array;
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
-use datafusion::parquet::arrow::ArrowWriter;
-use sha2::{Digest as _, Sha256};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -33,7 +26,7 @@ use wyrd_runtime::{Permission, PermissionSet};
 use wyrd_server_verification::authority::BackgroundAuthority;
 use wyrd_server_verification::drift::{DRIFT_INVALID, DriftEngine};
 use wyrd_server_verification::fault::{PublicationFault, SentBatch};
-use wyrd_server_verification::fitter::{BaselineFitter, FitGate};
+use wyrd_server_verification::fitter::FitGate;
 use wyrd_server_verification::groups::GroupPoller;
 use wyrd_server_verification::health::RuntimeCapability;
 use wyrd_server_verification::runner::{EngineScript, VERIFIER_UNAVAILABLE};
@@ -54,7 +47,6 @@ use wyrd_spec::verification::{
     DriftReport, DriftVerdict, FeatureDriftReport, GroupEndSettings, GroupSource, TaskId,
     VerificationError, VerificationExecutionStatus, VerificationVerdict, state::ExecutionState,
 };
-use wyrd_sql::queries::drift_baselines::DriftBaselineQueue;
 use wyrd_sql::queries::verification::{
     BindingActivation, BindingActivity, InactivityTimeout, NewBinding, binding_activity,
     project_bindings, record_machine_authentication,
@@ -67,8 +59,10 @@ use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::{ExecutionRow, VerificationFixture};
 use wyrd_testing::{StatementCapture, WyrdTestServer};
 
+use baselines::{baseline_artifact, baseline_row, baseline_state, fitter, pending_baseline};
 use sent_batches::{SentVersion, sent_values, sent_versions};
 
+mod baselines;
 mod sent_batches;
 
 /// Upper bound on every wait for the runtime to make progress.
@@ -2007,54 +2001,6 @@ async fn a_flooding_tenant_does_not_delay_another_tenants_run() {
     runtime.stop().await;
 }
 
-/// Insert a pending baseline fit of `verifier` from `data` in `seed`'s tenant.
-///
-/// # Panics
-/// Panics when the insert or its commit fails.
-async fn pending_baseline(
-    server: &WyrdTestServer,
-    seed: &VerificationFixture,
-    verifier: &CardUid,
-    data: &CardUid,
-) {
-    let mut conn = server
-        .state()
-        .postgres
-        .wyrd()
-        .tenant_conn(seed.tenant())
-        .await
-        .expect("tenant connection opens");
-    DriftBaselineQueue::default()
-        .insert_pending(&mut conn, verifier, &drift_requirement(), data)
-        .await
-        .expect("baseline inserts");
-    conn.commit().await.expect("baseline commits");
-}
-
-/// Read the baseline state of `verifier` in `seed`'s tenant.
-///
-/// # Panics
-/// Panics when the read fails or the baseline does not exist.
-async fn baseline_state(
-    server: &WyrdTestServer,
-    seed: &VerificationFixture,
-    verifier: &CardUid,
-) -> DriftBaselineState {
-    let mut conn = server
-        .state()
-        .postgres
-        .wyrd()
-        .tenant_conn(seed.tenant())
-        .await
-        .expect("tenant connection opens");
-    DriftBaselineQueue::default()
-        .status(&mut conn, verifier)
-        .await
-        .expect("baseline reads")
-        .expect("baseline exists")
-        .state
-}
-
 /// Baseline fits proceed for both tenants while Verifier executions are held.
 /// Each fit fails because the fixture's Data Card has no Parquet artifact;
 /// leaving `pending` proves it was claimed without waiting for Verifier slots.
@@ -3815,87 +3761,6 @@ async fn claim_committed_after_cancellation_is_released_unexecuted() {
         .execute(&harness.assertion)
         .await
         .expect("hold function drops");
-}
-
-/// Write a small Parquet artifact for `data` and record it as a completed
-/// Card file in the object inventory, so a fit of a baseline pinned to
-/// `data` decodes and settles `ready`.
-///
-/// # Panics
-/// Panics when the Parquet encode, the storage write, or the inventory
-/// record fails.
-async fn baseline_artifact(server: &WyrdTestServer, seed: &VerificationFixture, data: &CardUid) {
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "latency_ms",
-        DataType::Float64,
-        false,
-    )]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]))],
-    )
-    .expect("baseline batch");
-    let mut bytes = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut bytes, schema, None).expect("parquet writer");
-    writer.write(&batch).expect("batch writes");
-    writer.close().expect("writer closes");
-
-    let sha256 = STANDARD.encode(Sha256::digest(&bytes));
-    let path = wyrd_storage::tenant_path::build(seed.tenant(), data.as_str(), "data/data.parquet");
-    let storage = &server.state().storage;
-    let object = wyrd_storage::tenant_path::validate(&path, seed.tenant()).expect("valid path");
-    storage
-        .put_object(
-            &object,
-            bytes.clone(),
-            wyrd_spec::storage::ObjectDetail {
-                sha256: Some(sha256),
-                content_type: Some("application/vnd.apache.parquet".to_owned()),
-                ..wyrd_spec::storage::ObjectDetail::default()
-            },
-        )
-        .await
-        .expect("artifact writes");
-}
-
-/// Read `(state, attempts)` of `verifier`'s baseline row.
-///
-/// # Panics
-/// Panics when the read fails or the row does not exist.
-async fn baseline_row(harness: &Harness, verifier: &CardUid) -> (String, i32) {
-    sqlx::query_as(
-        "SELECT state, attempts FROM wyrd.drift_baselines \
-          WHERE data_tenant_id = $1 AND verifier_uid = $2",
-    )
-    .bind(harness.seed.tenant().as_uuid())
-    .bind(verifier.as_uuid())
-    .fetch_one(&harness.assertion)
-    .await
-    .expect("baseline row reads")
-}
-
-/// A fitter over `harness`'s server with `drain_grace`, holding fits at `gate`.
-///
-/// # Panics
-/// Panics when the server has no operator pool.
-fn fitter(harness: &Harness, drain_grace: Duration, gate: &FitGate) -> Arc<BaselineFitter> {
-    let state = harness.server.state();
-    let limits = RuntimeLimits {
-        drain_grace,
-        ..Harness::limits()
-    };
-    Arc::new(
-        BaselineFitter::new(
-            state.postgres.wyrd().clone(),
-            state
-                .postgres
-                .operator_pool()
-                .expect("server has an operator pool"),
-            state.verification_state().clone(),
-            &limits,
-        )
-        .with_fit_gate(gate.clone()),
-    )
 }
 
 /// Baseline fitting follows the runtime's shutdown drain.

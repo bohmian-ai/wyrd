@@ -12,6 +12,53 @@ use super::*;
 pub(super) const SILENT_ROLE: &str = "workload_silent";
 
 impl Delivery {
+    /// The execution the due binding was scheduled as, which is none of
+    /// `known`.
+    ///
+    /// # Panics
+    /// Panics when nothing is scheduled in time.
+    pub(crate) async fn scheduled(&self, known: &[ExecutionId]) -> ExecutionId {
+        self.new_run(known).await
+    }
+
+    /// Seed a Verifier and an administrator on `server`, whose providers are
+    /// `mock`.
+    ///
+    /// # Panics
+    /// Panics when seeding fails.
+    pub(crate) async fn on(server: WyrdTestServer, mock: MockServer) -> Self {
+        let tenant = server.pg_fixture().data_tenant_id();
+        let seed = VerificationFixture::provision(server.state(), tenant)
+            .await
+            .expect("tenant provisions");
+        let verifier = seed
+            .drift_verifier("drift")
+            .await
+            .expect("verifier registers");
+        let jwt = match server
+            .bootstrap_user("operator-admin", &["admin"])
+            .await
+            .expect("admin bootstraps")
+        {
+            Bootstrap::User { jwt, .. } => jwt,
+            Bootstrap::Machine { .. } => panic!("admin bootstrap returned a machine"),
+        };
+        let assertion = server
+            .pg_fixture()
+            .superuser_pool()
+            .expect("fixture exposes a superuser pool");
+        Self {
+            server,
+            seed,
+            verifier,
+            jwt,
+            assertion,
+            mock,
+            since: Utc::now() - TimeDelta::hours(1),
+            publication: None,
+        }
+    }
+
     /// Seed [`SILENT_ROLE`]: the built-in `workload` Role without
     /// `destinations:invoke`.
     ///

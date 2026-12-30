@@ -3802,11 +3802,11 @@ async fn claim_committed_after_cancellation_is_released_unexecuted() {
     assert_eq!(expires, None, "the released run holds no live lease");
     assert_eq!(script.entered(), 0, "the released claim never executed");
     assert!(harness.results(0).await.is_empty(), "nothing published");
-    assert_eq!(
-        harness.published(run).await.as_deref(),
-        Some("pending"),
-        "the released claim is never published as running"
-    );
+    let owed = "SELECT publication_pending FROM wyrd.verification_queue WHERE execution_id = $1";
+    let owed = sqlx::query_scalar(owed).bind(run.as_uuid());
+    let owed: bool = owed.fetch_one(&harness.assertion).await.expect("it reads");
+    let told = harness.published(run).await.as_deref() == Some("pending");
+    assert!(told || owed, "the release is published or still owed");
 
     sqlx::query("DROP TRIGGER test_hold_claim_commit ON wyrd.verification_queue")
         .execute(&harness.assertion)

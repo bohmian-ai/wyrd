@@ -3279,7 +3279,7 @@ async fn redeem_local_publications(refusals: &[&str]) {
 /// A Verifier whose `tally` code step counts the answer's words, judged by
 /// a step code check returning the count as custom data, beside the
 /// top-level `answer-is-one` assertion.
-fn tallied() -> Value {
+pub(crate) fn tallied() -> Value {
     json!({
         "inputs": { "answer": { "type": "json" } },
         "steps": [{

@@ -37,6 +37,8 @@ use crate::github_delivery::outcomes::OutcomeKey;
 use crate::history::{self, HISTORY_TABLE, Window, held, undecoded};
 use crate::inputs::{InputOrigin, optional, parent};
 
+mod proof;
+
 /// The table of published lifecycle versions.
 pub(crate) const EXECUTIONS_TABLE: &str = "executions";
 
@@ -260,6 +262,15 @@ pub(crate) fn absent(columns: &str) -> String {
 /// row of either table has none of the other's columns.
 pub(crate) fn statement(execution: ExecutionId) -> BifrostQueryRequest {
     let execution = ObservationWindow::text(&execution.to_string());
+    selecting(
+        &format!("execution_id = {execution}"),
+        "part, sequence DESC, at",
+    )
+}
+
+/// The one statement reading every published version, as part 0, and every
+/// stored frame, as part 1, of the executions `named`, in `order`.
+fn selecting(named: &str, order: &str) -> BifrostQueryRequest {
     let lifecycle = "lifecycle_version, origin, status, accepted_revision, accepted_digest, \
          disposition, error_code, error_message, result_id, verdict, started_at, ended_at, \
          run_id, verifier_card_uid, workload_card_uid, group_id, binding_id, \
@@ -269,12 +280,12 @@ pub(crate) fn statement(execution: ExecutionId) -> BifrostQueryRequest {
         sql: format!(
             "SELECT 0 AS part, execution_id, admission_at, input_digest, {lifecycle}, {}, \
              NULL AS {DATA}, NULL AS at \
-             FROM bifrost.verification.{EXECUTIONS_TABLE} WHERE execution_id = {execution} \
+             FROM bifrost.verification.{EXECUTIONS_TABLE} WHERE {named} \
              UNION ALL \
              SELECT 1 AS part, execution_id, admission_at, input_digest, {}, {frame}, {DATA}, \
              wyrd_ingested_at AS at \
-             FROM bifrost.verification.{HISTORY_TABLE} WHERE execution_id = {execution} \
-             ORDER BY part, sequence DESC, at",
+             FROM bifrost.verification.{HISTORY_TABLE} WHERE {named} \
+             ORDER BY {order}",
             absent(frame),
             absent(lifecycle),
         ),
@@ -668,12 +679,14 @@ mod tests {
 
     use super::*;
 
-    /// Every column of [`statement`] but the payload, as one row of a direct
-    /// winner fills it.
+    /// Every column of [`statement`] but the payload, as one row fills it.
+    pub(super) type Row = Vec<(&'static str, Option<String>)>;
+
+    /// The row of a direct winner.
     ///
     /// # Panics
     /// Panics when a value does not serialize.
-    fn winner(execution: ExecutionId) -> Vec<(&'static str, Option<String>)> {
+    pub(super) fn winner(execution: ExecutionId) -> Row {
         let text = |value: &str| Some(value.to_owned());
         let epoch = || text("1970-01-01T00:00:00Z");
         vec![
@@ -718,14 +731,24 @@ mod tests {
     ///
     /// # Panics
     /// Panics when there is no such column.
-    fn with(
-        mut row: Vec<(&'static str, Option<String>)>,
-        column: &str,
-        value: Option<&str>,
-    ) -> Vec<(&'static str, Option<String>)> {
+    pub(super) fn with(mut row: Row, column: &str, value: Option<&str>) -> Row {
         let at = row.iter().position(|(name, _)| *name == column);
         row[at.expect("a column of the statement")].1 = value.map(str::to_owned);
         row
+    }
+
+    /// `rows` as one batch of the statement, each beside its payload.
+    ///
+    /// # Panics
+    /// Panics when there are none or they do not make a batch.
+    pub(super) fn batch(rows: &[(Row, Option<Vec<u8>>)]) -> RecordBatch {
+        let columns = rows[0].0.iter().enumerate().map(|(at, (name, _))| {
+            let values = rows.iter().map(|(row, _)| row[at].1.clone());
+            (*name, Arc::new(values.collect::<StringArray>()) as ArrayRef)
+        });
+        let payloads = rows.iter().map(|(_, payload)| payload.as_deref());
+        let payloads = Arc::new(payloads.collect::<LargeBinaryArray>()) as ArrayRef;
+        RecordBatch::try_from_iter(columns.chain([(DATA, payloads)])).expect("one batch")
     }
 
     /// What a reader allowed every parent, as an administrator is, finds in
@@ -736,7 +759,7 @@ mod tests {
     /// Panics when the rows do not make a batch.
     async fn found(
         execution: ExecutionId,
-        rows: &[Vec<(&'static str, Option<String>)>],
+        rows: &[Row],
     ) -> (Result<Option<Found>, WyrdError>, [usize; 2]) {
         let ledger = ByteLedger::new(u64::MAX);
         let (parents, queue) = (Cell::new(0), Cell::new(0));
@@ -753,14 +776,9 @@ mod tests {
                 std::future::ready(Ok(None))
             },
         );
-        if let Some(first) = rows.first() {
-            let columns = first.iter().enumerate().map(|(at, (name, _))| {
-                let values = rows.iter().map(|row| row[at].1.clone());
-                (*name, Arc::new(values.collect::<StringArray>()) as ArrayRef)
-            });
-            let payload = Arc::new(LargeBinaryArray::from(vec![None; rows.len()])) as ArrayRef;
-            let batch = RecordBatch::try_from_iter(columns.chain([(DATA, payload)]));
-            let taken = read.take(&batch.expect("one batch")).await;
+        if !rows.is_empty() {
+            let rows: Vec<_> = rows.iter().map(|row| (row.clone(), None)).collect();
+            let taken = read.take(&batch(&rows)).await;
             taken.expect("no lifecycle row is refused as it is taken");
         }
         let found = read.finish().await;

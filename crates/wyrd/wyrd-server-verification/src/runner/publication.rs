@@ -79,14 +79,14 @@ struct Publisher<'a> {
     clears: JoinSet<(ExecutionId, i64)>,
 }
 
-/// One tenant's place in a sweep.
-struct Turn {
+/// One tenant's place in a sweep of the queue.
+pub(super) struct Turn {
     /// The tenant.
-    tenant: DataTenantId,
+    pub(super) tenant: DataTenantId,
     /// The last execution read.
-    after: Option<ExecutionId>,
-    /// Most versions its next page reads.
-    limit: u32,
+    pub(super) after: Option<ExecutionId>,
+    /// Most executions its next page reads.
+    pub(super) limit: u32,
 }
 
 impl Publisher<'_> {
@@ -298,6 +298,18 @@ impl Publisher<'_> {
     }
 }
 
+/// The version `row` commits, not yet joined with the history it selects.
+pub(crate) fn committed(row: &PendingLifecycle) -> Committed {
+    Committed {
+        execution: row.execution_id,
+        version: row.version,
+        status: row.status,
+        selected: row.selected.map(pointer),
+        error: row.error.clone(),
+        result_id: row.result_id,
+    }
+}
+
 /// The write of pending `row` for `tenant` with its acknowledgement, once
 /// its selected history proves it; `None`, logged, when it does not. A
 /// version that selects progress is proven by `ends`. It makes `activity`,
@@ -318,9 +330,8 @@ pub(crate) fn lifecycle_write(
     let refused = |error: &dyn std::fmt::Display| {
         tracing::warn!(tenant_id = %tenant, execution_id = %row.execution_id, version = row.version, %error, "a lifecycle version cannot be published; it stays pending");
     };
-    let selected = row.selected.map(pointer);
     let missing = |revision| HistoryError::Missing { revision };
-    let end = match selected {
+    let end = match row.selected.map(pointer) {
         None => None,
         Some(input) if input.revision == 0 => Some(End::admitted(input.digest)),
         Some(selected) => Some(
@@ -330,15 +341,7 @@ pub(crate) fn lifecycle_write(
                 .ok()?,
         ),
     };
-    let committed = Committed {
-        execution: row.execution_id,
-        version: row.version,
-        status: row.status,
-        selected,
-        error: row.error.clone(),
-        result_id: row.result_id,
-    };
-    let lifecycle = Lifecycle::committed(committed, end.as_ref())
+    let lifecycle = Lifecycle::committed(committed(row), end.as_ref())
         .inspect_err(|error| refused(error))
         .ok()?;
     let run = ResultRun {

@@ -17,7 +17,7 @@ use crate::chain::{FRAME_BYTES, frame_count};
 use crate::lifecycle::{JudgedFact, LastFact};
 use crate::{
     Admission, Chain, End, Extent, Footprint, Frame, HISTORY_FORMAT, Header, HeldFrame, HistoryKey,
-    Judged, Pointer, fact,
+    Judged, Pointer, Won, fact,
 };
 
 /// Why a selected history cannot be used. None of them permits an older
@@ -65,6 +65,24 @@ pub struct History {
     /// The most [`Self::admission`] and [`Self::state`] occupy, charged while
     /// they are held.
     pub memory: ByteCharge,
+}
+
+impl History {
+    /// What the whole history says about its execution, as [`EndReader`]
+    /// reads it from the selected revision alone.
+    #[must_use]
+    pub fn end(&self) -> End {
+        End {
+            input: self.chain.input,
+            selected: self.state.terminal.as_ref().map(|selected| Won {
+                result_id: selected.result_id,
+                verdict: selected.outcome.verdict,
+                started_at: selected.started_at,
+                ended_at: selected.ended_at,
+            }),
+            parked: self.parked,
+        }
+    }
 }
 
 /// What a part costs beside its bytes until its revision is joined: at most

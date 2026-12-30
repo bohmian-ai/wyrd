@@ -95,7 +95,7 @@ impl Support {
     /// # Panics
     /// Panics when registration, the credential exchange, or the window
     /// update fails.
-    async fn install(server: WyrdTestServer) -> Self {
+    pub(crate) async fn install(server: WyrdTestServer) -> Self {
         let Bootstrap::User { jwt: admin, .. } = server
             .bootstrap_user("group-admin", &["admin"])
             .await
@@ -353,7 +353,7 @@ impl Support {
     ///
     /// # Panics
     /// Panics when `group` is not a valid [`GroupId`].
-    fn activity(&self, group: &str) -> GroupActivity {
+    pub(crate) fn activity(&self, group: &str) -> GroupActivity {
         GroupActivity {
             owner_card_uid: self.owner.clone(),
             card_uid: self.agent.clone(),
@@ -366,7 +366,7 @@ impl Support {
     ///
     /// # Panics
     /// Panics when the connection does not open.
-    async fn conn(&self) -> TenantConn<'_> {
+    pub(crate) async fn conn(&self) -> TenantConn<'_> {
         self.server
             .tenant_conn_for(self.server.data_tenant_id())
             .await

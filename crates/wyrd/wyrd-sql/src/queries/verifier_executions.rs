@@ -52,9 +52,10 @@ mod jobs;
 mod progress;
 mod publication;
 mod pull_requests;
+mod retirement;
 mod scheduled;
 
-pub use grouped::GroupedAdmission;
+pub use grouped::{GroupedAdmission, Prepared};
 pub(crate) use grouped::{PrecedingVerdict, lock_judged_groups, settle_group_verdict};
 pub use jobs::Job;
 use jobs::Refusal;
@@ -69,6 +70,7 @@ pub use pull_requests::{
     PullRequestEnd, PullRequestExecution, PullRequestGeneration, PullRequestHistory,
     PullRequestKey, PullRequestMember, PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
+pub use retirement::{SettledHold, SettledJob, SettledPage};
 pub use scheduled::ScheduledAdmission;
 
 /// Resolve each binding target's frozen identities and readiness.
@@ -881,18 +883,6 @@ pub enum EnqueueOutcome {
     /// execution it had, if any.
     Unresolved,
     /// Nothing was created.
-    Refused(EnqueueRefusal),
-}
-
-/// What preparing one scheduled occurrence or group snapshot decided, before
-/// anything is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Prepared<T> {
-    /// New work to publish and then admit once Scribe acknowledges its input.
-    Candidate(T),
-    /// The occurrence or snapshot already has this execution.
-    Existing(ExecutionId),
-    /// The target refused the work.
     Refused(EnqueueRefusal),
 }
 

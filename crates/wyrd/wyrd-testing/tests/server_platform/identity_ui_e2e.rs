@@ -124,6 +124,12 @@ const REVIEW_LINKS_CASE: &str = "Reviews open from Verify and an execution at th
 /// Denies those same reviews to a reader outside their Repository.
 const REVIEW_DENIAL_CASE: &str = "Reviews deny a Repository outside the reader's scope";
 
+/// Adds a third review, which the review server's runtime runs.
+const REVIEW_ADDING_CASE: &str = "Reviews follow a newer review under another policy version";
+
+/// The model calls of that review: one for each Verifier its policy binds.
+const ADDED_REVIEW_CALLS: usize = 3;
+
 /// Counts what Verify's browser traffic costs on published lifecycles.
 const VERIFY_BUDGET_CASE: &str = "Verify budgets independent support and probe sensitivity";
 
@@ -185,7 +191,7 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Reviews keep completed reports, feedback and Verify in agreement",
     REVIEW_LINKS_CASE,
     REVIEW_DENIAL_CASE,
-    "Reviews follow a newer review under another policy version",
+    REVIEW_ADDING_CASE,
     "Deliveries page outcomes, keep tests apart and hide unreadable rows",
     DELIVERY_RETRY_CASE,
     "Settings Overview matches the pages that own its figures",
@@ -3184,9 +3190,9 @@ async fn board_ui_journey() {
         } else {
             None
         };
-        let verify = if [VERIFY_BUDGET_CASE, VERIFY_QUERY_CASE]
+        let verify = if selected_board
             .iter()
-            .any(|case| selected_board.contains(case))
+            .any(|case| case.starts_with("Verify "))
         {
             let verify = Box::pin(super::board_verify::BoardVerify::start(
                 BOARD_HUMAN_PASSWORD,
@@ -3224,7 +3230,15 @@ async fn board_ui_journey() {
         })
         .await;
         if let Some(reviews) = reviews {
-            reviews.shutdown().await;
+            let added_calls = if selected_board.contains(&REVIEW_ADDING_CASE) {
+                ADDED_REVIEW_CALLS
+            } else {
+                0
+            };
+            // A failed journey may not have added its review.
+            reviews
+                .shutdown(outcome.is_ok().then_some(added_calls))
+                .await;
         }
         if let Some(verify) = verify {
             verify.shutdown().await;

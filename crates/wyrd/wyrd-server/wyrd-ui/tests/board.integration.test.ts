@@ -1542,7 +1542,7 @@ const promptScope = (name: string) => ({ card: { family: { kind: 'Prompt', name 
 test(
   'Verify population authorization and restoration',
   async () => {
-    const fixture = loadFixture();
+    const { fixture, verify } = verifyFixture();
     const api = await TenantApi.open(fixture);
     const tenant = api.tenant.key;
     const bounds = recentBounds();
@@ -1553,6 +1553,7 @@ test(
       api.user('population-reader', [
         { role: 'viewer', scope: promptScope(kept.subjectName) },
         { role: 'viewer', scope: promptScope(revoked.subjectName) },
+        verify.summary,
       ]),
     ]);
     const newest = kept.newestFirst.slice(0, 50);

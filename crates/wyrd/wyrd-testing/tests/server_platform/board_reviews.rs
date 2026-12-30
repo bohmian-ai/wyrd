@@ -8,14 +8,17 @@
 //! waiting and stays queued itself.
 //!
 //! Verify finds an execution only once its lifecycle is published, so a second
-//! runtime publishes both reviews, over a second one that is not yet due.
+//! runtime publishes both reviews, over a second one that is not yet due. It
+//! runs until the journeys end, so a review they add is published too.
 
 use std::time::Duration;
 
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 use uuid::Uuid;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -121,8 +124,16 @@ fn report(name: &str) -> Value {
 
 /// A server holding two reviews of one head commit.
 pub(crate) struct BoardReviews {
-    /// GitHub and Wyrd, which runs no queued work.
+    /// GitHub and Wyrd, on which the second review is not due.
     deployment: Deployment,
+    /// Stops the publishing runtime.
+    stop: CancellationToken,
+    /// The runtime publishing every review's lifecycles.
+    publisher: JoinHandle<()>,
+    /// The gateway model every review's Agents call.
+    model: MockServer,
+    /// How many calls the model had answered once both reviews were published.
+    seeded_calls: usize,
     /// Where the browser reaches Wyrd.
     origin: String,
     /// What the journeys need to find the reviews.
@@ -153,13 +164,13 @@ impl BoardReviews {
         let http = super::identity_ui_e2e::free_addr();
         let grpc = super::identity_ui_e2e::free_addr();
         let origin = format!("http://{http}");
-        let root = model.uri().parse().expect("model URL parses");
+        let root: Url = model.uri().parse().expect("model URL parses");
         let deployment = Box::pin(Deployment::launch(|builder| {
             builder
                 .with_bind_addrs_for_test(http, grpc)
                 .with_public_url_for_test(&origin)
                 .with_verification_runtime_for_test()
-                .with_gateway_provider_root_for_test(root)
+                .with_gateway_provider_root_for_test(root.clone())
         }))
         .await;
         let deployment = Self::declare(deployment).await;
@@ -197,7 +208,8 @@ impl BoardReviews {
                 WyrdTestServer::builder()
                     .with_bind_addrs_for_test(http, grpc)
                     .with_public_url_for_test(&origin)
-                    .with_github_app_for_test(&mock),
+                    .with_github_app_for_test(&mock)
+                    .with_gateway_provider_root_for_test(root),
             ),
         )
         .await
@@ -225,7 +237,8 @@ impl BoardReviews {
             )
             .await
             .expect("administrator bootstraps");
-        Self::publish(&deployment).await;
+        let (stop, publisher) = Self::publish(&deployment).await;
+        let seeded_calls = Self::calls(&model).await;
         let fixture = json!({
             "server": origin,
             "tenantKey": TENANT,
@@ -239,6 +252,10 @@ impl BoardReviews {
         });
         Self {
             deployment,
+            stop,
+            publisher,
+            model,
+            seeded_calls,
             origin,
             fixture,
         }
@@ -248,13 +265,13 @@ impl BoardReviews {
     /// one queued, and require that both published sources show it.
     ///
     /// Only a runtime publishes, and one would also run what is due, so the
-    /// second review is made due tomorrow first. The runtime then finds nothing
-    /// to run and stops once no version is left to publish.
+    /// second review is made due tomorrow first. Returns the runtime, still
+    /// running, and what stops it.
     ///
     /// # Panics
     /// Panics when the second review is not queued whole, or the lifecycles are
     /// not all published within two minutes.
-    async fn publish(deployment: &Deployment) {
+    async fn publish(deployment: &Deployment) -> (CancellationToken, JoinHandle<()>) {
         let server = &deployment.server;
         let pool = server
             .pg_fixture()
@@ -289,7 +306,7 @@ impl BoardReviews {
             .build()
             .expect("the runtime composes");
         let stop = CancellationToken::new();
-        let running = tokio::spawn(runtime.run(stop.clone()));
+        let publisher = tokio::spawn(runtime.run(stop.clone()));
         while Self::unpublished(&pool).await > 0 {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -297,8 +314,6 @@ impl BoardReviews {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        stop.cancel();
-        running.await.expect("the runtime drains");
 
         let Bootstrap::User { jwt, .. } = server
             .bootstrap_user("board-review-sources", &["admin"])
@@ -311,6 +326,19 @@ impl BoardReviews {
             let (result, kinds) = deployment.published(&jwt, execution, "pending").await;
             assert_eq!((result.as_str(), kinds), ("-", vec!["input".to_owned()]));
         }
+        (stop, publisher)
+    }
+
+    /// How many calls `model` received.
+    ///
+    /// # Panics
+    /// Panics when the model does not record its requests.
+    async fn calls(model: &MockServer) -> usize {
+        model
+            .received_requests()
+            .await
+            .expect("the model records requests")
+            .len()
     }
 
     /// How many executions stand at a version not yet published.
@@ -483,15 +511,37 @@ impl BoardReviews {
         &self.fixture
     }
 
-    /// Stop the server.
+    /// Stop the runtime, then the server. With `added_calls`, how many model
+    /// calls the journeys' own reviews make, first wait up to 30 seconds for
+    /// them, and require that this model received exactly those, so none went
+    /// to another. `None` leaves them unchecked, as after a failed journey.
     ///
     /// # Panics
-    /// Panics when shutdown fails.
-    pub(crate) async fn shutdown(self) {
+    /// Panics when the runtime does not drain, shutdown fails, or the model
+    /// received any other number of calls.
+    pub(crate) async fn shutdown(self, added_calls: Option<usize>) {
+        let expected = added_calls.map(|added| self.seeded_calls + added);
+        if let Some(expected) = expected {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while Self::calls(&self.model).await < expected
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        self.stop.cancel();
+        self.publisher.await.expect("the runtime drains");
         self.deployment
             .server
             .shutdown()
             .await
             .expect("the review server shuts down");
+        if let Some(expected) = expected {
+            assert_eq!(
+                Self::calls(&self.model).await,
+                expected,
+                "this model receives every review's calls"
+            );
+        }
     }
 }

@@ -50,6 +50,25 @@ File associations. No replacement archive or broader SYSTEM access.
      comparison disabled, this test failed at that refusal.
    - The existing reader cases still cover incomplete history, mismatched
      versions and unprovable parents.
+
+   **Repair R1-1** at `12c8d723f`: 3 selected, 3 passed. The published reader now
+   refuses versions that name different Verifiers, and any version without a
+   valid summary, instead of keeping the first valid one.
+
+   ```bash
+   mise run dev:test -- wyrd-server-verification 'test(published::tests)'
+   mise exec -- cargo clippy --locked -p wyrd-server-verification --lib -- -D warnings
+   mise run fmt:check
+   ```
+
+   - `only_a_queued_end_settles_without_its_queue_row` now covers a second
+     Verifier UID and an undecodable one, each read before and after the valid
+     end. All four are unavailable. The same pair with one Verifier still settles.
+   - The test failed with the Verifier comparison disabled, and again with a
+     later invalid summary masked by an earlier valid one.
+   - Clippy, formatting and `git diff --check` passed. The journeys were not
+     rerun. Their evidence stands at `19bbdd779`, since only the refusal of
+     contradictory versions changed.
 2. **REQ-011, REQ-012.** **Inspection journey.** Reuse [live versus
    published visibility](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_durable_verifier_work/selected_progress/visibility.rs#L232)
    and extend [retained detail](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_routes.rs#L3593)
@@ -102,6 +121,16 @@ File associations. No replacement archive or broader SYSTEM access.
    transaction's `set_config` and `COMMIT`, and permission and selector
    operations, which are counted separately. An end without an admitted input
    adds one Card scope lookup for permission.
+
+   The queue lookup's SQL is unchanged. No seeded `EXPLAIN` runs that exact
+   statement. The closest existing proof is
+   `writer_lookups_probe_by_identity_however_large_the_tenant`, recorded in
+   [TASK-003](TASK-003-submission-retries.md) and not rerun. Over 100,000 seeded
+   rows with stale statistics, it shows `verification_queue` probed by
+   `execution_id` and `cards` by `card_uid`, without a sort. These are the
+   conditions the lookup uses. It runs on the installed schema. The prospective
+   schema also reads the review member by `execution_id`, which that proof does
+   not cover.
 3. **REQ-008, REQ-011.** **Approval journey.** Reuse [pending signoff](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_approvals.rs#L582)
    for restart, wakeup, conflicting decisions and denial. Extend the
    existing [approval replay](../../../../crates/wyrd/wyrd-server-verification/src/control/service/approvals.rs)

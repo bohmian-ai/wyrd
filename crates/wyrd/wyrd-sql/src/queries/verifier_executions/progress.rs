@@ -14,8 +14,8 @@ use uuid::Uuid;
 use super::{EnqueueRefusal, ExecutionLease, VerifierExecutionQueue, fixed_width, timed};
 use crate::TenantConn;
 
-/// The activation of reserved pull request executions on
-/// `wyrd.verification_queue`: each of `$1` becomes due and selects its
+/// The activation of reserved executions, those `pending` and due at
+/// `infinity`, on `wyrd.verification_queue`: each of `$1` becomes due and selects its
 /// acknowledged input, the digest at the same position of `$2`, as revision
 /// zero. Rows are locked in `execution_id` order, as every other writer of
 /// several rows does.
@@ -25,12 +25,12 @@ pub(super) const ACTIVATE_PULL_REQUESTS_SQL: &str = r"
           FROM (SELECT * FROM unnest($1::uuid[], $2::bytea[]) AS u(execution_id, digest)
                  ORDER BY u.execution_id) r
          CROSS JOIN LATERAL (
-               SELECT q.origin, q.status, q.next_attempt_at
+               SELECT q.status, q.next_attempt_at
                  FROM wyrd.verification_queue q
                 WHERE q.execution_id = r.execution_id
                 LIMIT 1
                   FOR UPDATE) q
-         WHERE q.origin = 'pull_request' AND q.status = 'pending'
+         WHERE q.status = 'pending'
            AND q.next_attempt_at = 'infinity'
     )
     UPDATE wyrd.verification_queue q

@@ -7,13 +7,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sqlx::types::{Json, Uuid};
+use sqlx::types::Uuid;
 use sqlx::{Error as SqlxError, Row as _};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::ids::{BindingId, ExecutionId, GroupId};
 use wyrd_spec::verification::VerificationError;
 
+use super::jobs::RefusedJob;
 use super::{
     Admitted, DueGroup, EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionOrigin, Job,
     PinnedGroup, Prepared, VerifierExecutionQueue, resolve_binding, stored, timed,
@@ -38,7 +39,7 @@ const CONSUME_GENERATIONS_SQL: &str = r"
 
 /// Lock the bindings `$1` the tenant holds, in identity order, so admissions
 /// of one binding decide one at a time.
-const LOCK_BINDINGS_SQL: &str = r"
+pub(super) const LOCK_BINDINGS_SQL: &str = r"
     SELECT binding_id FROM wyrd.verification_bindings
      WHERE binding_id = ANY($1)
      ORDER BY binding_id
@@ -85,51 +86,6 @@ pub(crate) const HOLD_SELECTIONS_SQL: &str = r"
     SELECT wyrd.current_tenant(), c.*
       FROM unnest($1::uuid[], $2::text[], $3::bytea[], $4::uuid[]) AS c
 ";
-
-/// Record one pending group refused before admission as terminal errored
-/// execution `$1` of binding `$2` and group `$3`, frozen from the binding
-/// like a runnable one but with no accepted authority, inputs, or selection:
-/// `$4` is the stored owner principal it would have served, `$5` the SYSTEM
-/// principal recording the refusal, `$6` the structured error. A missing
-/// binding or Verifier Card inserts nothing.
-///
-/// The refused row was admitted when it was recorded and selects no input.
-macro_rules! refuse_sql {
-    () => {
-        r"
-    INSERT INTO wyrd.verification_queue (
-        execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-        origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
-        group_id, sub_principal_id, act_principal_id, status, error, max_attempts,
-        created_at, updated_at, settled_at, admission_at
-    )
-    SELECT $1, wyrd.current_tenant(), b.verifier_card_uid, v.version, b.card_uid,
-           'group', b.owner_card_uid, b.binding_id, b.trigger_uid, b.trigger_digest,
-           b.operators, $3, $4, $5, 'errored', $6, $7,
-           statement_timestamp(), statement_timestamp(), statement_timestamp(),
-           statement_timestamp()
-      FROM wyrd.verification_bindings b
-      JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
-     WHERE b.binding_id = $2
-    RETURNING execution_id, binding_id, card_uid, created_at
-"
-    };
-}
-
-/// The refusal on the registered schema, where a binding's last job is found
-/// through its queue rows.
-pub(crate) const REFUSE_INSTALLED_SQL: &str = refuse_sql!();
-
-/// The refusal on the prospective schema, which also names it as the
-/// binding's last execution.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const REFUSE_SQL: &str = concat!(
-    "WITH job AS (",
-    refuse_sql!(),
-    "), named AS (",
-    super::jobs::name_latest_sql!(),
-    ") SELECT execution_id FROM job"
-);
 
 /// One prepared group selection: its job and what decides it, admitted by
 /// [`VerifierExecutionQueue::accept_grouped`].
@@ -249,17 +205,17 @@ impl VerifierExecutionQueue {
         system: PrincipalId,
         error: &VerificationError,
     ) -> Result<ExecutionId, SqlxError> {
-        let execution_id: Uuid = sqlx::query_scalar(conn.verification().refuse_group)
-            .bind(ExecutionId::new_v7().as_uuid())
-            .bind(binding_id.as_uuid())
-            .bind(group_id.as_str())
-            .bind(owner.as_uuid())
-            .bind(system.as_uuid())
-            .bind(Json(error))
-            .bind(self.retry.max_attempts)
-            .fetch_one(&mut **conn.transaction())
-            .await?;
-        stored(ExecutionId::new(execution_id))
+        let refused = RefusedJob {
+            execution_id: ExecutionId::new_v7(),
+            binding_id,
+            group_id: Some(group_id),
+            attribution: Attribution::new(owner, system),
+            error: error.clone(),
+        };
+        self.enqueue_refused(conn, ExecutionOrigin::Group, &[refused], None)
+            .await?
+            .pop()
+            .ok_or(SqlxError::RowNotFound)
     }
 
     /// Prepare one group execution of `binding_id` judging `pinned` for
@@ -366,7 +322,7 @@ impl VerifierExecutionQueue {
             let mut cancelled = Vec::new();
             if !admitted.is_empty() {
                 let jobs: Vec<_> = admitted.iter().map(|a| (&a.job, None)).collect();
-                Self::enqueue(conn, ExecutionOrigin::Group, &jobs).await?;
+                Self::enqueue(conn, ExecutionOrigin::Group, &jobs, None).await?;
                 if let Some(hold) = conn.verification().hold_selections {
                     let executions = admitted.iter().map(|a| a.job.execution_id.as_uuid());
                     Self::bind_selections(hold, admitted.iter().map(|a| a.selection()))

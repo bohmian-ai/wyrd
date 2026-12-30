@@ -186,7 +186,8 @@ impl WyrdPostgres {
     /// that requires cross-tenant maintenance must fail fast when this is `None`.
     #[must_use]
     pub fn operator_pool(&self) -> Option<OperatorPool> {
-        self.platform_admin.clone().map(OperatorPool::from)
+        let pool = self.platform_admin.clone().map(OperatorPool::from)?;
+        Some(pool.with_verification(self.verification))
     }
 
     /// Acquire one plain connection from the app pool.

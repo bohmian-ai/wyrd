@@ -25,8 +25,8 @@ use wyrd_runtime::Permission;
 use wyrd_runtime::permission::{Action, PermissionScope, Resource};
 use wyrd_spec::error::WyrdError;
 
-use wyrd_spec::auth::CardPermissionScope;
-use wyrd_spec::ids::{ApprovalId, ExecutionId, SlotName, VerificationResultId};
+use wyrd_spec::auth::{Attribution, CardPermissionScope};
+use wyrd_spec::ids::{ApprovalId, CardUid, ExecutionId, SlotName, VerificationResultId};
 use wyrd_spec::storage::{DownloadInitResponse, StorageBackendKind};
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::RunId;
@@ -45,7 +45,7 @@ use wyrd_spec::verification::{
     PublicationName, TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 use wyrd_sql::TenantConn;
-use wyrd_sql::queries::verifier_executions::ExecutionStatus;
+use wyrd_sql::queries::verifier_executions::{ExecutionStatus, PullRequestMember};
 use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path::ValidatedPath;
 
@@ -397,6 +397,56 @@ impl Retained {
         })
     }
 
+    /// The execution as `found` published it, read through `query`, with no
+    /// approval decision read yet.
+    fn of_published(found: Published, query: AuthorizedQueryRunner) -> Self {
+        let error = match found.lifecycle.terminal {
+            Some(Terminal {
+                disposition: Disposition::Stopped(error),
+                ..
+            }) => Some(error),
+            _ => None,
+        };
+        let revision = found
+            .history
+            .as_ref()
+            .map_or(0, |history| history.chain.selected().revision);
+        let (mut state, admission, memory) = found.history.map_or_else(
+            || (ExecutionState::default(), None, None),
+            |history| {
+                let admission = Some(history.admission);
+                (history.state, admission, Some(history.memory))
+            },
+        );
+        state.failure = None;
+        let direct = if found.origin == InputOrigin::Direct {
+            let identity = admission.as_ref().map(|input| input.identity.clone());
+            state
+                .terminal
+                .as_ref()
+                .map(|end| end.result_id)
+                .zip(identity)
+        } else {
+            None
+        };
+        Self {
+            queued: None,
+            revision,
+            state,
+            query,
+            direct,
+            decisions: BTreeMap::new(),
+            settled: Some((found.lifecycle.status, error)),
+            parent: Some(found.parent),
+            admission: admission.map(Box::new),
+            run_id: found.run_id,
+            delivery: (found.origin == InputOrigin::PullRequest)
+                .then(|| found.delivery.unwrap_or_else(undelivered)),
+            summary: Some(found.summary),
+            _memory: memory,
+        }
+    }
+
     /// The execution's status: the outcome its state selected, read as
     /// completed once its queue row, if any, commits completion; else the
     /// failure its state retained; else `waiting` for a queued execution parked on deferred inputs or an
@@ -572,7 +622,7 @@ impl Retained {
     }
 }
 
-/// One queued `pull_request` execution as GitHub delivery presents it.
+/// One `pull_request` execution as GitHub delivery presents it.
 pub(crate) struct Presented {
     /// The PR source it was admitted for.
     pub(crate) activation: PullRequestActivation,
@@ -582,8 +632,14 @@ pub(crate) struct Presented {
     pub(crate) waiting: String,
     /// A completed execution's verdict and final step results.
     pub(crate) outcome: Option<(VerificationVerdict, Vec<StepResult>)>,
-    /// Its queue row.
-    pub(crate) queued: ExecutionStatus,
+    /// Its exact Verifier.
+    pub(crate) verifier_card_uid: CardUid,
+    /// Its exact subject.
+    pub(crate) card_uid: CardUid,
+    /// Who it served and who accepted it.
+    pub(crate) attribution: Attribution,
+    /// The result it completed with.
+    pub(crate) result_id: Option<VerificationResultId>,
     /// The identity its outcome is recorded under.
     pub(crate) key: OutcomeKey,
 }
@@ -938,75 +994,31 @@ impl<'a> VerificationControl<'a> {
         found: Published,
         query: AuthorizedQueryRunner,
     ) -> Result<Retained, WyrdError> {
-        let error = match found.lifecycle.terminal {
-            Some(Terminal {
-                disposition: Disposition::Stopped(error),
-                ..
-            }) => Some(error),
-            _ => None,
-        };
-        let revision = found
-            .history
-            .as_ref()
-            .map_or(0, |history| history.chain.selected().revision);
-        let (mut state, admission, memory) = found.history.map_or_else(
-            || (ExecutionState::default(), None, None),
-            |history| {
-                let admission = Some(history.admission);
-                (history.state, admission, Some(history.memory))
-            },
-        );
-        state.failure = None;
-        let identity = admission.as_ref().map(|input| input.identity.clone());
+        let mut retained = Retained::of_published(found, query);
+        let identity = retained.admission.as_ref().map(|input| &input.identity);
         self.authorize_action(
             read,
-            identity.as_ref().and_then(|identity| {
+            identity.and_then(|identity| {
                 let uid = identity.verifier.uid.clone()?;
                 Some(CardPermissionScope::exact(&identity.verifier, uid))
             }),
         )?;
-        let direct = if found.origin == InputOrigin::Direct {
-            state
-                .terminal
-                .as_ref()
-                .map(|end| end.result_id)
-                .zip(identity)
-        } else {
-            None
-        };
-        let (query, decisions) = if read.operation == GET_EXECUTION || !read.reading() {
-            let query = self.beside(read, query, &state).await?;
-            let decisions = self.decided(read, &query, &state).await?;
-            (query, decisions)
-        } else {
-            (query, BTreeMap::new())
-        };
-        Ok(Retained {
-            queued: None,
-            revision,
-            state,
-            query,
-            direct,
-            decisions,
-            settled: Some((found.lifecycle.status, error)),
-            parent: Some(found.parent),
-            admission: admission.map(Box::new),
-            run_id: found.run_id,
-            delivery: (found.origin == InputOrigin::PullRequest)
-                .then(|| found.delivery.unwrap_or_else(undelivered)),
-            summary: Some(found.summary),
-            _memory: memory,
-        })
+        if read.operation == GET_EXECUTION || !read.reading() {
+            retained.query = self.beside(read, retained.query, &retained.state).await?;
+            retained.decisions = self.decided(read, &retained.query, &retained.state).await?;
+        }
+        Ok(retained)
     }
 
-    /// What GitHub delivery presents of `tenant`'s queued `pull_request`
-    /// execution `execution_id`, read as [`Self::retained`] reads it but as
-    /// the tenant's SYSTEM principal serving no caller, with no
-    /// authorization: delivery is server work on the execution's own
-    /// accepted state. `None` when the execution has no queue row or is not
-    /// a `pull_request` execution, and when an outcome is already recorded for
-    /// what the row selects, which the one history statement answers before
-    /// anything else is read.
+    /// What GitHub delivery presents of `tenant`'s `pull_request` execution
+    /// `execution_id`, read as [`Self::retained`] reads it but as the tenant's
+    /// SYSTEM principal serving no caller, with no authorization: delivery is
+    /// server work on the execution's own accepted state. Its queue row
+    /// answers while one exists, and then its published end, with what its
+    /// review member keeps of it. `None` when it is not a `pull_request`
+    /// execution, when neither answers yet, and when an outcome is already
+    /// recorded for what they select, which the one history statement answers
+    /// before anything else is read.
     ///
     /// A completed execution also carries its selected result's verdict and
     /// final step results, read from its retained records, never recomputed.
@@ -1026,23 +1038,48 @@ impl<'a> VerificationControl<'a> {
             .execution_row(&mut conn, execution_id)
             .await
             .map_err(registry_db_error)?;
+        let member = match &queued {
+            Some(queued) => queued
+                .state
+                .pull_request
+                .clone()
+                .map(|source| PullRequestMember {
+                    source,
+                    verifier_card_uid: queued.verifier_card_uid.clone(),
+                    card_uid: queued.card_uid.clone(),
+                    attribution: queued.attribution,
+                }),
+            None => self
+                .queue
+                .pull_request_member(&mut conn, execution_id)
+                .await
+                .map_err(registry_db_error)?,
+        };
         conn.commit().await.map_err(registry_db_error)?;
-        let Some(queued) = queued else {
+        let Some(member) = member else {
             return Ok(None);
         };
-        let Some(activation) = queued.state.pull_request.clone() else {
-            return Ok(None);
-        };
-        let key = OutcomeKey::queued(tenant, execution_id, &queued);
         let query = self.records(tenant, None, &HISTORY_TABLES).await?;
-        let (queued, history, delivery) =
-            PublishedReader::new(&query, tenant, self.state.resources.memory())
-                .beside(execution_id, queued)
+        let reader = PublishedReader::new(&query, tenant, self.state.resources.memory());
+        let (key, mut retained) = if let Some(queued) = queued {
+            let key = OutcomeKey::queued(tenant, execution_id, &queued);
+            let (queued, history, delivery) = reader.beside(execution_id, queued).await?;
+            if delivery.is_some() {
+                return Ok(None);
+            }
+            (key, Retained::of_row(queued, history, None, query)?)
+        } else {
+            let found = reader
+                .read(execution_id, |_| Ok(()), || std::future::ready(Ok(None)))
                 .await?;
-        if delivery.is_some() {
-            return Ok(None);
-        }
-        let mut retained = Retained::of_row(queued, history, None, query)?;
+            let Some(Found::Published(published)) = found else {
+                return Ok(None);
+            };
+            let Some(key) = published.undelivered else {
+                return Ok(None);
+            };
+            (key, Retained::of_published(*published, query))
+        };
         if !retained.state.approvals.is_empty() {
             retained.query = self.records(tenant, None, &APPROVAL_TABLES).await?;
         }
@@ -1085,15 +1122,15 @@ impl<'a> VerificationControl<'a> {
                 .ok_or(BifrostError::QueryVisibilityUnavailable)?;
             outcome = Some((details.verdict, details.steps));
         }
-        let Some(queued) = retained.queued else {
-            return Ok(None);
-        };
         Ok(Some(Presented {
-            activation,
+            activation: member.source,
             status,
             waiting,
             outcome,
-            queued,
+            verifier_card_uid: member.verifier_card_uid,
+            card_uid: member.card_uid,
+            attribution: member.attribution,
+            result_id: retained.result_id(),
             key,
         }))
     }

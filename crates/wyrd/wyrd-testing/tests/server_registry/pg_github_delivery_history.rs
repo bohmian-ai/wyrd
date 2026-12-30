@@ -5,7 +5,7 @@
 //!
 //! The pull request, its Verifiers and GitHub are those of
 //! [`pg_github_delivery`](super::pg_github_delivery). Only the delivery owner
-//! is ever restarted, never the server.
+//! is restarted, never the server, unless a test says so.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +16,7 @@ use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -57,6 +58,62 @@ async fn start(verifiers: &[(&str, String)], runtime: bool) -> Deployment {
     .await
 }
 
+/// [`start`] on the retirement schema, running queued work, where a review
+/// outlives its jobs.
+///
+/// # Panics
+/// Panics when the deployment does not start.
+async fn start_retired(verifiers: &[(&str, String)]) -> Deployment {
+    Box::pin(bound_on(verifiers, &[], |builder| {
+        builder
+            .with_verification_retirement_for_test()
+            .with_verification_runtime_for_test()
+    }))
+    .await
+}
+
+/// Remove the only queue rows left, those of `executions`, once each one's
+/// end is published.
+///
+/// # Panics
+/// Panics when an end is not published in time or another row is queued.
+async fn remove_jobs(deployment: &Deployment, executions: &[Uuid]) {
+    let pool = deployment.server.pg_fixture().superuser_pool();
+    let pool = pool.expect("superuser pool opens");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut removed = 0;
+    while removed < executions.len() as u64 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{executions:?} never published their ends"
+        );
+        removed += sqlx::query(
+            "DELETE FROM wyrd.verification_queue
+              WHERE execution_id = ANY($1) AND settled_at IS NOT NULL
+                AND NOT publication_pending",
+        )
+        .bind(executions)
+        .execute(&pool)
+        .await
+        .expect("the settled jobs are removed")
+        .rows_affected();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(queued(deployment).await, 0);
+}
+
+/// How many jobs the queue holds.
+///
+/// # Panics
+/// Panics when the queue cannot be read.
+async fn queued(deployment: &Deployment) -> i64 {
+    let pool = deployment.server.pg_fixture().superuser_pool();
+    sqlx::query_scalar("SELECT count(*) FROM wyrd.verification_queue")
+        .fetch_one(&pool.expect("superuser pool opens"))
+        .await
+        .expect("the queue reads")
+}
+
 /// A delivery owner started over the server's own state, as a restarted
 /// process starts one.
 struct Owner {
@@ -91,13 +148,14 @@ impl Owner {
 }
 
 /// Run the one scan a restarted owner makes, to its end: every execution
-/// without an outcome is delivered when this returns.
+/// without an outcome is delivered when this returns. It reads one tenant and
+/// one execution at a time, so each execution is found on its own page.
 ///
 /// # Panics
 /// Panics when the executions cannot be listed.
 async fn scan(deployment: &Deployment) {
     let state = deployment.server.state().verification_state();
-    GithubDeliveries::deliver_missing(state, &CancellationToken::new())
+    GithubDeliveries::deliver_missing(state, 1, &CancellationToken::new())
         .await
         .expect("the scan ends");
 }
@@ -201,6 +259,29 @@ async fn selected(deployment: &Deployment, execution: Uuid) -> Option<(i64, Stri
     revision.zip(digest.map(hex::encode))
 }
 
+/// The digest naming the reservation of `execution`, which never selected an
+/// input: its tenant, execution and admission instant.
+///
+/// # Panics
+/// Panics when the queue holds no such row.
+async fn reservation_digest(deployment: &Deployment, execution: Uuid) -> String {
+    let pool = deployment.server.pg_fixture().superuser_pool();
+    let admitted: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT admission_at FROM wyrd.verification_queue WHERE execution_id = $1",
+    )
+    .bind(execution)
+    .fetch_one(&pool.expect("superuser pool opens"))
+    .await
+    .expect("the queue row reads");
+    let digest = Sha256::new()
+        .chain_update(b"wyrd.verification.github_delivery.reservation.v1")
+        .chain_update(deployment.server.data_tenant_id().as_uuid().as_bytes())
+        .chain_update(execution.as_bytes())
+        .chain_update(admitted.timestamp_micros().to_be_bytes())
+        .finalize();
+    hex::encode(digest)
+}
+
 /// The execution whose Check is named `name`, with that Check's id.
 ///
 /// # Panics
@@ -230,6 +311,15 @@ async fn checked(deployment: &Deployment, name: &str) -> (Uuid, Value) {
 /// # Panics
 /// Panics when the revocation is refused.
 async fn revoke_principal(deployment: &mut Deployment, execution: Uuid) {
+    deployment.jwt = revoke(deployment, execution).await;
+}
+
+/// Revoke the principal `execution` acts for as a new administrator, whose JWT
+/// this returns.
+///
+/// # Panics
+/// Panics when the revocation is refused.
+async fn revoke(deployment: &Deployment, execution: Uuid) -> String {
     let (_, admin) = user(deployment, "delivery-admin", &["admin"]).await;
     let pool = deployment.server.pg_fixture().superuser_pool();
     let principal: Uuid = sqlx::query_scalar(
@@ -255,7 +345,7 @@ async fn revoke_principal(deployment: &mut Deployment, execution: Uuid) {
         .await
         .expect("request answers");
     assert!(revoked.status().is_success(), "{}", revoked.status());
-    deployment.jwt = admin;
+    admin
 }
 
 /// Two executions of one pull request were delivered, one completed and one
@@ -272,7 +362,28 @@ async fn revoke_principal(deployment: &mut Deployment, execution: Uuid) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
     let verifiers = [("review", located()), ("gated", gated(&["first"]))];
-    let mut deployment = start(&verifiers, true).await;
+    only_the_missing_delivery_is_sent(start(&verifiers, true).await, false).await;
+}
+
+/// The same holds once both jobs are removed: the cancellation, still
+/// undelivered, is sent from what the review and its history keep, the normal
+/// outcomes stay as they were, and no verification runs again.
+///
+/// # Panics
+/// Panics as [`only_the_missing_delivery_is_sent`] does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_owner_sends_only_the_missing_github_delivery_without_its_jobs() {
+    let verifiers = [("review", located()), ("gated", gated(&["first"]))];
+    only_the_missing_delivery_is_sent(start_retired(&verifiers).await, true).await;
+}
+
+/// Prove [`a_restarted_owner_sends_only_the_missing_github_delivery`] on
+/// `deployment`, with both jobs `removed` before the owner restarts or not.
+///
+/// # Panics
+/// Panics when a recorded outcome is sent again, the missing one is not sent
+/// once, or a pair, record or source read differs.
+async fn only_the_missing_delivery_is_sent(mut deployment: Deployment, removed: bool) {
     deployment.admit(&sha('a'), "opened").await;
     let (review, _) = checked(&deployment, "wyrd/review").await;
     let (waiting, check) = checked(&deployment, "wyrd/gated").await;
@@ -281,6 +392,13 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
     recorded(&deployment, waiting, "waiting").await;
 
     revoke_principal(&mut deployment, waiting).await;
+    let pairs = [
+        selected(&deployment, review).await,
+        selected(&deployment, waiting).await,
+    ];
+    if removed {
+        remove_jobs(&deployment, &[review, waiting]).await;
+    }
     let cancelled = inspect(&deployment, waiting).await;
     assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
     assert_eq!(
@@ -288,10 +406,6 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
         json!({"status": "pending"}),
         "the waiting outcome does not answer for the cancellation"
     );
-    let pairs = [
-        selected(&deployment, review).await,
-        selected(&deployment, waiting).await,
-    ];
     let first = stored(&deployment, review).await;
     assert_eq!(first.len(), 1, "{first:?}");
     let seen = deployment.mock.delivery_requests().len();
@@ -314,14 +428,18 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
     assert_eq!(writes(&deployment, seen), only, "nothing is owed any more");
     assert_eq!(deployment.mock.repository_reads(REPOSITORY), reads);
     assert_eq!(stored(&deployment, review).await, first);
-    assert_eq!(
-        [
-            selected(&deployment, review).await,
-            selected(&deployment, waiting).await,
-        ],
-        pairs,
-        "no outcome moves the selected pair"
-    );
+    if removed {
+        assert_eq!(queued(&deployment).await, 0, "nothing runs again");
+    } else {
+        assert_eq!(
+            [
+                selected(&deployment, review).await,
+                selected(&deployment, waiting).await,
+            ],
+            pairs,
+            "no outcome moves the selected pair"
+        );
+    }
     let (revision, digest) = pairs[1].clone().expect("a waiting execution selects");
     let own: Vec<_> = stored(&deployment, waiting)
         .await
@@ -337,6 +455,147 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
         )),
         "two outcomes at one pair"
     );
+}
+
+/// The server stops while GitHub still holds the first answer to a completed
+/// review's delivery, and the review's job is removed. The restarted server
+/// creates its Check and its review once, and records the one outcome with the
+/// result and report it refers to, reading no source and queueing no work
+/// again. Inspection then serves the review from its published record in one
+/// Bifrost statement, asking the queue and its review's members nothing beside
+/// it.
+///
+/// # Panics
+/// Panics when anything is sent twice or not at all, the outcome refers to
+/// something else, or inspection reads a member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_server_delivers_a_completed_review_whose_job_is_removed() {
+    let capture = StatementCapture::installed(&["detail.request"]);
+    let deployment = start_retired(&[("review", located())]).await;
+    let held = deployment.mock.hold_next_delivery_request("GET /commits/");
+    let execution = deployment.admit(&sha('a'), "opened").await;
+    held.arrived().await;
+    let (revision, digest) = {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while inspect(&deployment, execution).await["status"] != "completed" {
+            assert!(tokio::time::Instant::now() < deadline, "it never completed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pair = selected(&deployment, execution).await;
+        pair.expect("a completed execution selects")
+    };
+    remove_jobs(&deployment, &[execution]).await;
+    let undelivered = inspect(&deployment, execution).await;
+    assert_eq!(
+        undelivered["github_delivery"],
+        json!({"status": "pending"}),
+        "{undelivered}"
+    );
+    let reads = deployment.mock.repository_reads(REPOSITORY);
+    assert_eq!(writes(&deployment, 0), Vec::<String>::new());
+
+    let deployment = Box::pin(deployment.restart()).await;
+    let served = recorded(&deployment, execution, "completed").await;
+    assert_eq!(served["github_delivery"], json!({"status": "delivered"}));
+    assert_eq!(served["result"], undelivered["result"]);
+    scan(&deployment).await;
+    let sent = [
+        "POST /check-runs".to_owned(),
+        format!("POST /pulls/{PR}/reviews"),
+    ];
+    assert_eq!(writes(&deployment, 0), sent, "each is sent once");
+    let outcome = json!({
+        "delivery": {"status": "delivered"},
+        "result_id": undelivered["result_id"],
+        "report": {"step": "review"},
+    });
+    assert_eq!(
+        stored(&deployment, execution).await,
+        [("github_delivery".to_owned(), revision, digest, outcome)]
+    );
+    assert_eq!(deployment.mock.repository_reads(REPOSITORY), reads);
+    assert_eq!(queued(&deployment).await, 0, "nothing runs again");
+
+    let _ = (capture.take(), capture.take_submissions());
+    let warm = inspect(&deployment, execution)
+        .instrument(tracing::info_span!("detail.request"))
+        .await;
+    assert_eq!(warm, served);
+    assert_eq!(capture.take_submissions(), 1, "one Bifrost statement");
+    let asked = capture.take();
+    let on = |table: &str| asked.iter().filter(|(_, sql)| sql.contains(table)).count();
+    assert_eq!(on("wyrd.operator_dispatches"), 1, "it is seen: {asked:?}");
+    assert_eq!(on("wyrd.verification_queue"), 0, "{asked:?}");
+    assert_eq!(on("wyrd.verification_pr_members"), 0, "{asked:?}");
+}
+
+/// A review is cancelled before its input is acknowledged, and its job is
+/// removed. Its outcome is recorded once under the reservation's own identity,
+/// selecting nothing, although that input did arrive late. An earlier pull
+/// request's review, already delivered, fills the page before it and is sent
+/// nothing more.
+///
+/// # Panics
+/// Panics when it is sent more than once, is lost behind the delivered review,
+/// or runs anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_reservation_whose_job_is_removed_is_delivered_once() {
+    let mut deployment = start_retired(&[("review", located())]).await;
+    let earlier = deployment.admit(&sha('a'), "opened").await;
+    let delivered = recorded(&deployment, earlier, "completed").await;
+    assert_eq!(delivered["github_delivery"], json!({"status": "delivered"}));
+    let first = stored(&deployment, earlier).await;
+    let seen = deployment.mock.delivery_requests().len();
+
+    let held = deployment
+        .server
+        .stall_bifrost_writes_into(HISTORY)
+        .expect("Scribe stalls");
+    let head = sha('b');
+    let (execution, admin) = tokio::join!(deployment.admit_on(PR + 1, &head, "opened"), async {
+        held.wait_entered().await;
+        let pool = deployment.server.pg_fixture().superuser_pool();
+        let cancelled = sqlx::query_scalar::<_, Uuid>(
+            "SELECT execution_id FROM wyrd.verification_queue
+              WHERE next_attempt_at = 'infinity' AND accepted_digest IS NULL",
+        )
+        .fetch_one(&pool.expect("superuser pool opens"))
+        .await
+        .expect("the reservation reads");
+        let admin = revoke(&deployment, cancelled).await;
+        held.release();
+        admin
+    });
+    deployment.jwt = admin;
+    assert_eq!(selected(&deployment, execution).await, None);
+    let reservation = reservation_digest(&deployment, execution).await;
+    remove_jobs(&deployment, &[earlier, execution]).await;
+    let cancelled = inspect(&deployment, execution).await;
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+    assert_eq!(cancelled["github_delivery"], json!({"status": "pending"}));
+    assert_eq!(writes(&deployment, seen), Vec::<String>::new());
+    let reads = deployment.mock.repository_reads(REPOSITORY);
+
+    scan(&deployment).await;
+    let served = recorded(&deployment, execution, "cancelled").await;
+    assert_eq!(served["github_delivery"], json!({"status": "delivered"}));
+    scan(&deployment).await;
+    assert_eq!(writes(&deployment, seen), ["POST /check-runs"]);
+    let checks = deployment.mock.check_runs(REPOSITORY);
+    let check = checks
+        .iter()
+        .find(|check| check["external_id"] == execution.to_string());
+    assert_eq!(check.expect("its Check")["conclusion"], "cancelled");
+    assert_eq!(stored(&deployment, earlier).await, first);
+    let outcomes = stored(&deployment, execution).await;
+    let [(kind, revision, digest, content)] = &outcomes[..] else {
+        panic!("one outcome: {outcomes:?}");
+    };
+    assert_eq!((kind.as_str(), *revision), ("github_delivery_cancelled", 0));
+    assert_eq!(digest, &reservation, "the reservation's own digest");
+    assert_eq!(content, &json!({"delivery": {"status": "delivered"}}));
+    assert_eq!(deployment.mock.repository_reads(REPOSITORY), reads);
+    assert_eq!(queued(&deployment).await, 0, "nothing runs");
 }
 
 /// A delivery stalls on GitHub while a restarted owner delivers the same

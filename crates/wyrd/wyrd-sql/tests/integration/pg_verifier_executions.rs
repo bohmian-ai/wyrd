@@ -53,14 +53,16 @@ use wyrd_sql::queries::verifier_executions::{
     DueSettlement, EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionInput,
     ExecutionLease, ExecutionOrigin, ExecutionStatus, GroupActivity, GroupSelection,
     GroupedAdmission, PinnedGroup, Prepared, PullRequestBaseline, PullRequestCause, PullRequestEnd,
-    PullRequestHistory, PullRequestKey, PullRequestPins, PullRequestTarget, QueueCounts,
-    RetryOutcome, ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission, Settlement,
-    Submission, SubmissionOutcome, SubmittedInput, TerminalStatus, VerifierExecutionQueue,
+    PullRequestGeneration, PullRequestHistory, PullRequestKey, PullRequestPins, PullRequestTarget,
+    QueueCounts, RetryOutcome, ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission,
+    Settlement, Submission, SubmissionOutcome, SubmittedInput, TerminalStatus,
+    VerifierExecutionQueue,
 };
 use wyrd_sql::row_types::cards::CardStatus;
 
 mod admission;
 mod completion;
+mod reviews;
 
 /// Counts every test completion freezes, matching a one-of-three drift report.
 pub(super) const DRIFT_COUNTS: DriftCounts = DriftCounts {
@@ -3706,9 +3708,7 @@ pub(super) async fn pr_targets(
 ///
 /// # Panics
 /// Panics when a reservation, activation, claim or supersession differs.
-#[tokio::test]
-async fn pull_request_generations_reserve_activate_and_supersede() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+async fn generations_supersede(fixture: PgFixture) {
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -3819,12 +3819,7 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
         "a replayed handoff activates nothing"
     );
     let running = claim(&queue, &mut conn).await;
-    assert_eq!(
-        running.input,
-        ExecutionInput::PullRequest {
-            pull_request: Box::new(first.source.clone())
-        }
-    );
+    assert_eq!(running.input, ExecutionInput::PullRequest);
     assert_eq!(running.origin, ExecutionOrigin::PullRequest);
 
     let second = pins("c");
@@ -3879,6 +3874,29 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
     assert!(history.current.expect("current").reviews(&second.source));
 }
 
+/// [`generations_supersede`] on the installed schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn pull_request_generations_reserve_activate_and_supersede() {
+    generations_supersede(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`generations_supersede`] on the prospective retirement schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn pull_request_generations_reserve_activate_and_supersede_after_retirement() {
+    generations_supersede(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("retirement fixture starts"),
+    )
+    .await;
+}
+
 /// A PR generation reserved for a Repository owner revoked after its
 /// authority was resolved is cancelled by the admission's principal fence,
 /// and the reservation returns each cancelled execution with its Verifier and
@@ -3931,9 +3949,7 @@ async fn pull_request_reservation_of_a_revoked_owner_is_cancelled() {
 ///
 /// # Panics
 /// Panics when a cancellation, deactivation, activation or refusal differs.
-#[tokio::test]
-async fn pull_request_ends_access_loss_and_refusals_settle_durably() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+async fn ends_settle_durably(fixture: PgFixture) {
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -4039,6 +4055,29 @@ async fn pull_request_ends_access_loss_and_refusals_settle_durably() {
     );
 }
 
+/// [`ends_settle_durably`] on the installed schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn pull_request_ends_access_loss_and_refusals_settle_durably() {
+    ends_settle_durably(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`ends_settle_durably`] on the prospective retirement schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn pull_request_ends_access_loss_and_refusals_settle_durably_after_retirement() {
+    ends_settle_durably(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("retirement fixture starts"),
+    )
+    .await;
+}
+
 /// Reserve and activate a generation of the test PR at `head` for
 /// `targets`, claim each execution, and return the claims in binding order.
 ///
@@ -4089,18 +4128,32 @@ fn completion(
     }
 }
 
-/// Whether `execution`'s row records its pull request source as extracted.
+/// Whether reviews are kept by their members, not by their jobs' rows.
+///
+/// # Panics
+/// Panics when the read fails.
+async fn members_kept(conn: &mut TenantConn<'_>) -> bool {
+    sqlx::query_scalar("SELECT to_regclass('wyrd.verification_pr_members') IS NOT NULL")
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("the schema reads")
+}
+
+/// Whether `execution`'s source is recorded as extracted.
 ///
 /// # Panics
 /// Panics when the read fails or `execution` has no row visible to `conn`.
 async fn source_extracted(conn: &mut TenantConn<'_>, execution: ExecutionId) -> bool {
-    sqlx::query_scalar(
-        "SELECT pr_source_extracted FROM wyrd.verification_queue WHERE execution_id = $1",
-    )
-    .bind(execution.as_uuid())
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("execution reads")
+    let read = if members_kept(conn).await {
+        "SELECT source_extracted FROM wyrd.verification_pr_members WHERE execution_id = $1"
+    } else {
+        "SELECT pr_source_extracted FROM wyrd.verification_queue WHERE execution_id = $1"
+    };
+    sqlx::query_scalar(read)
+        .bind(execution.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("execution reads")
 }
 
 /// A PR execution's baseline is the latest completed execution of the same
@@ -4110,11 +4163,13 @@ async fn source_extracted(conn: &mut TenantConn<'_>, execution: ExecutionId) -> 
 /// Work that never completed is never a baseline, and a later generation
 /// reviews against the newest completed one, not the one it superseded.
 ///
+/// Where members keep the reviews, every settled job is removed before it is
+/// compared with, and an older review under the exact Verifier is preferred to
+/// a newer one under another version.
+///
 /// # Panics
 /// Panics when a selected baseline differs.
-#[tokio::test]
-async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_policy() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+async fn baseline_keeps_the_policy(fixture: PgFixture) {
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -4141,6 +4196,7 @@ async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_pol
         PullRequestBaseline::FirstReview
     );
     complete(&mut conn, &p).await;
+    let members = members_kept(&mut conn).await;
 
     let a = running_generation(&queue, &mut conn, "c", &targets)
         .await
@@ -4148,6 +4204,9 @@ async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_pol
     let b = running_generation(&queue, &mut conn, "d", &targets)
         .await
         .remove(0);
+    if members {
+        assert_eq!(reviews::remove_settled(&mut conn).await, 2, "P and A end");
+    }
     let previous = PullRequestBaseline::Previous {
         execution_id: p.lease.execution_id,
         head: "a".repeat(40),
@@ -4176,9 +4235,39 @@ async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_pol
         .execute(&mut **conn.transaction())
         .await
         .expect("another version of the Verifier registers");
-    sqlx::query(
-        "UPDATE wyrd.verification_queue SET verifier_card_uid = $1 WHERE execution_id = $2",
-    )
+    if members {
+        sqlx::query(
+            "UPDATE wyrd.verification_pr_members
+                SET review = jsonb_set(review, '{verifier,uid}', to_jsonb($1::uuid)),
+                    source_extracted = true
+              WHERE execution_id = $2",
+        )
+        .bind(other_version.as_uuid())
+        .bind(a.lease.execution_id.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("A extracted under another version of the Verifier");
+        assert_eq!(
+            queue
+                .pull_request_baseline(&mut conn, b.lease.execution_id)
+                .await
+                .expect("baseline reads"),
+            previous,
+            "the exact version is preferred to a newer review"
+        );
+        sqlx::query("UPDATE wyrd.verification_pr_members SET source_extracted = false WHERE execution_id = $1")
+            .bind(a.lease.execution_id.as_uuid())
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("A extracted nothing");
+    }
+    sqlx::query(if members {
+        "UPDATE wyrd.verification_pr_members
+            SET review = jsonb_set(review, '{verifier,uid}', to_jsonb($1::uuid))
+          WHERE execution_id = $2"
+    } else {
+        "UPDATE wyrd.verification_queue SET verifier_card_uid = $1 WHERE execution_id = $2"
+    })
     .bind(other_version.as_uuid())
     .bind(p.lease.execution_id.as_uuid())
     .execute(&mut **conn.transaction())
@@ -4192,9 +4281,11 @@ async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_pol
         PullRequestBaseline::PolicyChanged
     );
 
-    sqlx::query(
-        "UPDATE wyrd.verification_queue SET pr_source_extracted = false WHERE execution_id = $1",
-    )
+    sqlx::query(if members {
+        "UPDATE wyrd.verification_pr_members SET source_extracted = false WHERE execution_id = $1"
+    } else {
+        "UPDATE wyrd.verification_queue SET pr_source_extracted = false WHERE execution_id = $1"
+    })
     .bind(p.lease.execution_id.as_uuid())
     .execute(&mut **conn.transaction())
     .await
@@ -4207,6 +4298,30 @@ async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_pol
         PullRequestBaseline::FirstReview,
         "an unextracted review under another version is no policy change"
     );
+}
+
+/// [`baseline_keeps_the_policy`] on the installed schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_policy() {
+    baseline_keeps_the_policy(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`baseline_keeps_the_policy`] on the prospective retirement schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_policy_after_retirement()
+ {
+    baseline_keeps_the_policy(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("retirement fixture starts"),
+    )
+    .await;
 }
 
 /// Another tenant's extracted review is never a baseline: tenant B reviews
@@ -4265,9 +4380,7 @@ async fn pull_request_baseline_is_tenant_isolated() {
 ///
 /// # Panics
 /// Panics when a selected baseline differs.
-#[tokio::test]
-async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+async fn baseline_follows_the_source(fixture: PgFixture) {
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -4293,6 +4406,10 @@ async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
         )
         .await
         .expect("the review whose extraction failed completes");
+    let members = members_kept(&mut conn).await;
+    if members {
+        assert_eq!(reviews::remove_settled(&mut conn).await, 2);
+    }
 
     let next = running_generation(&queue, &mut conn, "d", &targets)
         .await
@@ -4316,6 +4433,9 @@ async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
         )
         .await
         .expect("the extracted but inconclusive review completes");
+    if members {
+        assert_eq!(reviews::remove_settled(&mut conn).await, 1);
+    }
     let last = running_generation(&queue, &mut conn, "e", &targets)
         .await
         .remove(0);
@@ -4332,15 +4452,36 @@ async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
     );
 }
 
+/// [`baseline_follows_the_source`] on the installed schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
+    baseline_follows_the_source(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`baseline_follows_the_source`] on the prospective retirement schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn pull_request_baseline_follows_extracted_source_not_the_verdict_after_retirement() {
+    baseline_follows_the_source(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("retirement fixture starts"),
+    )
+    .await;
+}
+
 /// A completion under a lost lease, one whose transaction rolls back, and
 /// one arriving after cancellation record no extracted source, single and
 /// batched alike.
 ///
 /// # Panics
 /// Panics when a stale or rolled-back completion leaves the fact behind.
-#[tokio::test]
-async fn stale_or_rolled_back_completion_records_no_extracted_source() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
+async fn lost_completions_extract_nothing(fixture: PgFixture) {
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -4363,6 +4504,10 @@ async fn stale_or_rolled_back_completion_records_no_extracted_source() {
             .await
             .expect("stale completion answers"),
         Settlement::StaleLease
+    );
+    assert!(
+        !source_extracted(&mut conn, current.lease.execution_id).await,
+        "a lost lease marks nothing"
     );
     assert_eq!(
         queue
@@ -4388,6 +4533,10 @@ async fn stale_or_rolled_back_completion_records_no_extracted_source() {
             .await
             .expect("stale batched completion answers"),
         [Settlement::StaleLease]
+    );
+    assert!(
+        !source_extracted(&mut conn, current.lease.execution_id).await,
+        "a lost lease marks nothing, batched"
     );
     assert_eq!(
         queue
@@ -4432,6 +4581,29 @@ async fn stale_or_rolled_back_completion_records_no_extracted_source() {
         !source_extracted(&mut conn, current.lease.execution_id).await,
         "cancelled work never becomes eligible"
     );
+}
+
+/// [`lost_completions_extract_nothing`] on the installed schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn stale_or_rolled_back_completion_records_no_extracted_source() {
+    lost_completions_extract_nothing(PgFixture::start().await.expect("fixture starts")).await;
+}
+
+/// [`lost_completions_extract_nothing`] on the prospective retirement schema.
+///
+/// # Panics
+/// Panics when the shared assertions fail.
+#[tokio::test]
+async fn stale_or_rolled_back_completion_records_no_extracted_source_after_retirement() {
+    lost_completions_extract_nothing(
+        PgFixture::start_with_verification_retirement()
+            .await
+            .expect("retirement fixture starts"),
+    )
+    .await;
 }
 
 /// Only a completed `pull_request` execution can record extracted source:

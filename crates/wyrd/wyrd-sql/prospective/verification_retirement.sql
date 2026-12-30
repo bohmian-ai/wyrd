@@ -125,12 +125,90 @@ ALTER TABLE wyrd.verification_queue
     ),
     ADD CONSTRAINT verifier_executions_refused_shape CHECK (
         authority IS NOT NULL
-        OR (origin IN ('group', 'pull_request') AND status = 'errored' AND attempts = 0
+        OR (status = 'errored' AND attempts = 0
             AND result_id IS NULL
             AND lease_token IS NULL AND settled_at IS NOT NULL
             AND window_start IS NULL AND window_end IS NULL
             AND input_record_id IS NULL AND input_event_time IS NULL)
     );
+
+-- ---------------------------------------------------------------------------
+-- Pull request review members
+-- ---------------------------------------------------------------------------
+-- One binding's execution in one admitted generation of a pull request.
+-- `review` freezes what the generation was admitted with and the exact
+-- Verifier and Repository Card references; the identities it is found by are
+-- read out of it, so they cannot disagree with it. `refusal` is the error of a
+-- binding refused at admission, which never had a runnable job.
+-- `deactivated_at` marks a generation that was superseded, closed, drafted or
+-- lost repository access. `source_extracted` marks a completed review a later
+-- one can compare its source with. No foreign key: a member outlives the
+-- execution's job and its binding.
+CREATE TABLE wyrd.verification_pr_members (
+    data_tenant_id    UUID        NOT NULL REFERENCES platform.tenants(data_tenant_id),
+    host              TEXT        NOT NULL GENERATED ALWAYS AS (review->>'host') STORED,
+    repository_id     TEXT        NOT NULL GENERATED ALWAYS AS (review->>'repository_id') STORED,
+    pr_number         BIGINT      NOT NULL GENERATED ALWAYS AS ((review->>'number')::bigint) STORED,
+    generation        UUID        NOT NULL GENERATED ALWAYS AS ((review->>'generation')::uuid) STORED,
+    request_key       TEXT        GENERATED ALWAYS AS (review->>'request_key') STORED,
+    verifier_card_uid UUID        NOT NULL
+        GENERATED ALWAYS AS ((review->'verifier'->>'uid')::uuid) STORED,
+    verifier_name     TEXT        NOT NULL GENERATED ALWAYS AS (review->'verifier'->>'name') STORED,
+    observed_at       TIMESTAMPTZ NOT NULL,
+    deactivated_at    TIMESTAMPTZ,
+    binding_id        UUID        NOT NULL,
+    execution_id      UUID        NOT NULL,
+    card_uid          UUID        NOT NULL,
+    sub_principal_id  UUID        NOT NULL,
+    act_principal_id  UUID        NOT NULL,
+    review            JSONB       NOT NULL,
+    refusal           JSONB,
+    source_extracted  BOOLEAN     NOT NULL DEFAULT false,
+    PRIMARY KEY (data_tenant_id, execution_id),
+    UNIQUE (data_tenant_id, generation, binding_id),
+    CHECK (refusal IS NULL OR NOT source_extracted)
+);
+
+-- One pull request's generations, each in member order.
+CREATE INDEX verification_pr_members_generation
+    ON wyrd.verification_pr_members (
+        data_tenant_id, host, repository_id, pr_number, observed_at, binding_id);
+
+-- The generation an explicit request's key admitted, in member order.
+CREATE INDEX verification_pr_members_requested
+    ON wyrd.verification_pr_members (
+        data_tenant_id, host, repository_id, pr_number, request_key, binding_id)
+    WHERE request_key IS NOT NULL;
+
+-- The current generations, oldest observation first.
+CREATE INDEX verification_pr_members_current
+    ON wyrd.verification_pr_members (data_tenant_id, observed_at, execution_id)
+    WHERE deactivated_at IS NULL;
+
+-- One pull request's extracted reviews, by Verifier and observation.
+CREATE INDEX verification_pr_members_extracted
+    ON wyrd.verification_pr_members (
+        data_tenant_id, host, repository_id, pr_number, verifier_name, verifier_card_uid,
+        observed_at)
+    WHERE source_extracted;
+
+ALTER TABLE wyrd.verification_pr_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wyrd.verification_pr_members FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON wyrd.verification_pr_members
+    USING (data_tenant_id = wyrd.current_tenant())
+    WITH CHECK (data_tenant_id = wyrd.current_tenant());
+CREATE POLICY operator_access ON wyrd.verification_pr_members TO CURRENT_USER
+    USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
+
+DROP INDEX wyrd.verifier_executions_pull_request;
+
+ALTER TABLE wyrd.verification_queue
+    DROP CONSTRAINT verifier_executions_pull_request_shape,
+    DROP CONSTRAINT verifier_executions_pr_source_extracted,
+    DROP COLUMN pull_request,
+    DROP COLUMN pr_observed_at,
+    DROP COLUMN pr_deactivated_at,
+    DROP COLUMN pr_source_extracted;
 
 -- ---------------------------------------------------------------------------
 -- Fenced completion

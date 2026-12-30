@@ -6,7 +6,7 @@
 //! whichever statements its connection carries.
 
 use crate::queries::operator_dispatches;
-use crate::queries::verifier_executions::{self, completion, grouped, jobs};
+use crate::queries::verifier_executions::{self, completion, grouped, jobs, pull_requests};
 
 /// One schema's statements.
 ///
@@ -26,8 +26,39 @@ pub(crate) struct VerificationStatements {
     /// Assignment of group selections to the executions admitted for them;
     /// `None` where a job's own row keeps its selection.
     pub(crate) hold_selections: Option<&'static str>,
-    /// Insert of one group refused before admission.
-    pub(crate) refuse_group: &'static str,
+    /// Insert of a batch of bindings' work refused before admission.
+    pub(crate) refuse_jobs: &'static str,
+    /// Read of one execution's status.
+    pub(crate) execution_status: &'static str,
+    /// Read of a pull request's newest review generation.
+    pub(crate) current_review: &'static str,
+    /// Read of the review generation an explicit request's key admitted.
+    pub(crate) requested_review: &'static str,
+    /// Read of one review member by its execution; `None` where only the
+    /// execution's own row keeps its review.
+    pub(crate) review_member: Option<&'static str>,
+    /// Record of queued executions as their review's members; `None` where
+    /// a job's own row keeps its review.
+    pub(crate) hold_members: Option<&'static str>,
+    /// Whether [`Self::review_tenants`] and [`Self::current_reviews`] each read
+    /// one page after a cursor; otherwise each takes no argument and reads all.
+    pub(crate) reviews_paged: bool,
+    /// Read of the tenants holding an active review generation.
+    pub(crate) review_tenants: &'static str,
+    /// Read of the executions of every active review generation.
+    pub(crate) current_reviews: &'static str,
+    /// End of one pull request's reviews.
+    pub(crate) deactivate_review: &'static str,
+    /// End of every review of repositories a tenant can no longer reach.
+    pub(crate) cancel_repositories: &'static str,
+    /// Read of the subscribers of one commit's deferred evidence.
+    pub(crate) evidence_subscribers: &'static str,
+    /// Wake of the reviews parked on one commit's deferred evidence.
+    pub(crate) wake_evidence: &'static str,
+    /// Read of the earlier review an execution is compared with.
+    pub(crate) review_baseline: &'static str,
+    /// Record that completed reviews extracted their source.
+    pub(crate) record_source_extracted: &'static str,
     /// The verdict a group execution's own is compared with.
     pub(crate) previous_group: &'static str,
     /// Record of a group execution's verdict as its group's latest.
@@ -51,7 +82,21 @@ impl VerificationStatements {
         binding_targets: verifier_executions::BINDING_TARGETS_INSTALLED_SQL,
         group_holders: grouped::HOLDERS_INSTALLED_SQL,
         hold_selections: None,
-        refuse_group: grouped::REFUSE_INSTALLED_SQL,
+        refuse_jobs: jobs::REFUSE_JOBS_INSTALLED_SQL,
+        execution_status: verifier_executions::STATUS_INSTALLED_SQL,
+        current_review: pull_requests::CURRENT_INSTALLED_SQL,
+        requested_review: pull_requests::REQUESTED_INSTALLED_SQL,
+        review_member: None,
+        hold_members: None,
+        reviews_paged: false,
+        review_tenants: pull_requests::PULL_REQUEST_TENANTS_INSTALLED_SQL,
+        current_reviews: pull_requests::CURRENT_EXECUTIONS_INSTALLED_SQL,
+        deactivate_review: pull_requests::DEACTIVATE_INSTALLED_SQL,
+        cancel_repositories: pull_requests::CANCEL_REPOSITORIES_INSTALLED_SQL,
+        evidence_subscribers: pull_requests::SUBSCRIBERS_INSTALLED_SQL,
+        wake_evidence: pull_requests::WAKE_INSTALLED_SQL,
+        review_baseline: pull_requests::BASELINE_INSTALLED_SQL,
+        record_source_extracted: completion::RECORD_SOURCE_EXTRACTED_INSTALLED_SQL,
         previous_group: completion::PREVIOUS_GROUP_INSTALLED_SQL,
         record_group_verdict: completion::RECORD_GROUP_VERDICT_INSTALLED_SQL,
         complete: completion::COMPLETE_INSTALLED_SQL,
@@ -69,7 +114,21 @@ impl VerificationStatements {
         binding_targets: verifier_executions::BINDING_TARGETS_SQL,
         group_holders: grouped::HOLDERS_SQL,
         hold_selections: Some(grouped::HOLD_SELECTIONS_SQL),
-        refuse_group: grouped::REFUSE_SQL,
+        refuse_jobs: jobs::REFUSE_JOBS_SQL,
+        execution_status: verifier_executions::STATUS_SQL,
+        current_review: pull_requests::CURRENT_SQL,
+        requested_review: pull_requests::REQUESTED_SQL,
+        review_member: Some(pull_requests::MEMBER_SQL),
+        hold_members: Some(pull_requests::HOLD_MEMBERS_SQL),
+        reviews_paged: true,
+        review_tenants: pull_requests::PULL_REQUEST_TENANTS_SQL,
+        current_reviews: pull_requests::CURRENT_EXECUTIONS_SQL,
+        deactivate_review: pull_requests::DEACTIVATE_SQL,
+        cancel_repositories: pull_requests::CANCEL_REPOSITORIES_SQL,
+        evidence_subscribers: pull_requests::SUBSCRIBERS_SQL,
+        wake_evidence: pull_requests::WAKE_SQL,
+        review_baseline: pull_requests::BASELINE_SQL,
+        record_source_extracted: completion::RECORD_SOURCE_EXTRACTED_SQL,
         previous_group: completion::PREVIOUS_GROUP_SQL,
         record_group_verdict: completion::RECORD_GROUP_VERDICT_SQL,
         complete: completion::COMPLETE_SQL,

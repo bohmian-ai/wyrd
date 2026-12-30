@@ -36,9 +36,7 @@ use wyrd_spec::ids::{
 };
 use wyrd_spec::vala::ids::{RunId, SpanId, TraceId};
 use wyrd_spec::verification::TaskId;
-use wyrd_spec::verification::execution::{
-    PullRequestActivation, VerificationExecutionState, VerificationRequest,
-};
+use wyrd_spec::verification::execution::{VerificationExecutionState, VerificationRequest};
 use wyrd_spec::verification::{
     BindingScheduleStatus, DriftWindow, FrozenTarget, GroupEndSettings, OperatorDispatchState,
     VerificationBindingStatus, VerificationError, VerificationExecutionStatus, VerificationVerdict,
@@ -54,7 +52,7 @@ pub(crate) mod grouped;
 pub(crate) mod jobs;
 mod progress;
 mod publication;
-mod pull_requests;
+pub(crate) mod pull_requests;
 mod scheduled;
 
 pub use grouped::GroupedAdmission;
@@ -66,13 +64,13 @@ pub use progress::{
 };
 pub use publication::{PendingLifecycle, PendingPage, PublishedLifecycle};
 pub use pull_requests::{
-    PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
-    PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
-    PullRequestPins, PullRequestTarget, access_lost, superseded,
+    CurrentExecutionCursor, PullRequestBaseline, PullRequestBinding, PullRequestCause,
+    PullRequestEnd, PullRequestExecution, PullRequestGeneration, PullRequestHistory,
+    PullRequestKey, PullRequestMember, PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
 pub use scheduled::ScheduledAdmission;
 
-/// Resolve a binding target's frozen identities and readiness.
+/// Resolve each binding target's frozen identities and readiness.
 const RESOLVE_BINDING_SQL: &str = r"
     SELECT b.verifier_card_uid, v.version AS verifier_version,
            wyrd.verifier_readiness(b.verifier_card_uid) AS readiness,
@@ -83,7 +81,7 @@ const RESOLVE_BINDING_SQL: &str = r"
            b.owner_card_uid, b.binding_id, b.trigger_uid, b.trigger_digest, b.operators
       FROM wyrd.verification_bindings b
       LEFT JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
-     WHERE b.binding_id = $1
+     WHERE b.binding_id = ANY($1)
 ";
 
 /// The batch's execution IDs that already exist in the caller's tenant.
@@ -370,7 +368,7 @@ const CLAIM_SQL: &str = r"
               e.sub_principal_id, e.act_principal_id, e.authority, e.attempts,
               e.max_attempts, e.lease_expires_at, e.cause_trace_id,
               e.cause_span_id, e.cause_sampled, e.group_id, e.deployment_environment,
-              e.pull_request, candidate.exhausted, candidate.claimed_before,
+              candidate.exhausted, candidate.claimed_before,
               GREATEST(0, (EXTRACT(EPOCH FROM statement_timestamp() - candidate.due_at)
                            * 1000)::bigint) AS queue_wait_ms,
               GREATEST(0, (EXTRACT(EPOCH FROM statement_timestamp() - e.created_at)
@@ -487,12 +485,18 @@ const INACTIVE_PRINCIPALS_SQL: &str = r"
     SELECT id FROM machines WHERE status <> 'active'
 ";
 
-/// Read one execution's control-plane status.
-const STATUS_SQL: &str = r"
+/// Read one execution's control-plane status, with the review pins `$review`
+/// names.
+macro_rules! status_sql {
+    ($review:literal) => {
+        concat!(
+            r"
     SELECT e.accepted_revision, e.accepted_digest, e.admission_at,
            e.execution_id, e.status, e.sub_principal_id, e.act_principal_id,
            e.verifier_card_uid, e.card_uid, e.result_id, e.error,
-           e.group_id, e.owner_card_uid, e.deployment_environment, e.pull_request, e.run_id,
+           e.group_id, e.owner_card_uid, e.deployment_environment, e.run_id, ",
+            $review,
+            r" AS pull_request,
            e.lease_token IS NOT NULL AS claimed,
            CASE WHEN v.card_uid IS NOT NULL THEN jsonb_build_object('version',
                 jsonb_build_object('kind', v.kind, 'name', v.name, 'uid', v.card_uid))
@@ -504,7 +508,19 @@ const STATUS_SQL: &str = r"
       LEFT JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
       LEFT JOIN wyrd.cards s ON s.card_uid = e.card_uid
      WHERE e.execution_id = $1
-";
+"
+        )
+    };
+}
+
+/// The status read on the registered schema, whose queue row keeps its review.
+pub(crate) const STATUS_INSTALLED_SQL: &str = status_sql!("e.pull_request");
+
+/// The status read on the prospective schema, whose review member keeps it.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const STATUS_SQL: &str = status_sql!(
+    "(SELECT m.review FROM wyrd.verification_pr_members m WHERE m.execution_id = e.execution_id)"
+);
 
 /// Read one execution's dispatches in identity order.
 const DISPATCHES_SQL: &str = r"
@@ -771,12 +787,9 @@ pub enum ExecutionInput {
     /// A group snapshot. Its selector lives in the execution's Bifrost input
     /// record; PostgreSQL holds only the snapshot digest.
     Grouped,
-    /// A pull request source admitted for a `pull_request` binding: the
-    /// pins frozen at admission, which every attempt reviews.
-    PullRequest {
-        /// The admitted PR source.
-        pull_request: Box<PullRequestActivation>,
-    },
+    /// A pull request source admitted for a `pull_request` binding. Its pins,
+    /// which every attempt reviews, live in its recorded input.
+    PullRequest,
 }
 
 /// Who one scheduled execution serves, who accepted it, and the authority it
@@ -1931,7 +1944,7 @@ impl VerifierExecutionQueue {
             return Ok(Vec::new());
         }
         let jobs: Vec<_> = rows.iter().map(|(job, _)| (job, None)).collect();
-        Self::enqueue(conn, ExecutionOrigin::Manual, &jobs).await?;
+        Self::enqueue(conn, ExecutionOrigin::Manual, &jobs, None).await?;
         let keyed: Vec<_> = rows
             .iter()
             .filter_map(|(job, key)| Some((job.execution_id, (*key)?)))
@@ -2611,7 +2624,7 @@ impl VerifierExecutionQueue {
         execution_id: ExecutionId,
     ) -> Result<Option<ExecutionStatus>, SqlxError> {
         timed("execution_status", async {
-            let row: Option<StatusRow> = sqlx::query_as(STATUS_SQL)
+            let row: Option<StatusRow> = sqlx::query_as(conn.verification().execution_status)
                 .bind(execution_id.as_uuid())
                 .fetch_optional(&mut **conn.transaction())
                 .await?;
@@ -2931,17 +2944,33 @@ async fn resolve_binding(
     conn: &mut TenantConn<'_>,
     binding_id: BindingId,
 ) -> Result<Result<ResolvedTarget, EnqueueRefusal>, SqlxError> {
-    let resolved: Option<ResolvedTarget> = sqlx::query_as(RESOLVE_BINDING_SQL)
-        .bind(binding_id.as_uuid())
-        .fetch_optional(&mut **conn.transaction())
+    let binding_id = binding_id.as_uuid();
+    let resolved = resolve_bindings(conn, &[binding_id]).await?;
+    let resolved = resolved.into_values().next();
+    Ok(resolved.unwrap_or(Err(EnqueueRefusal::BindingNotFound)))
+}
+
+/// [`resolve_binding`] of every one of `bindings` in one statement, by
+/// binding; one that no longer exists is left out.
+///
+/// # Errors
+/// As [`resolve_binding`].
+async fn resolve_bindings(
+    conn: &mut TenantConn<'_>,
+    bindings: &[Uuid],
+) -> Result<HashMap<Uuid, Result<ResolvedTarget, EnqueueRefusal>>, SqlxError> {
+    let resolved: Vec<ResolvedTarget> = sqlx::query_as(RESOLVE_BINDING_SQL)
+        .bind(bindings)
+        .fetch_all(&mut **conn.transaction())
         .await?;
-    let Some(resolved) = resolved else {
-        return Ok(Err(EnqueueRefusal::BindingNotFound));
-    };
-    Ok(match resolved.refusal()? {
-        Some(refusal) => Err(refusal),
-        None => Ok(resolved),
-    })
+    let mut targets = HashMap::with_capacity(resolved.len());
+    for target in resolved {
+        if let Some(binding) = target.binding_id {
+            let refusal = target.refusal()?;
+            targets.insert(binding, refusal.map_or(Ok(target), Err));
+        }
+    }
+    Ok(targets)
 }
 
 /// A claimed execution row from [`CLAIM_SQL`].
@@ -2999,8 +3028,6 @@ struct ClaimedRow {
     group_id: Option<String>,
     /// Accepted deployment environment tag.
     deployment_environment: Option<String>,
-    /// Admitted pull request pins of a `pull_request` execution.
-    pull_request: Option<Json<PullRequestPins>>,
     /// Milliseconds the execution was claimable before this claim.
     queue_wait_ms: i64,
     /// Milliseconds since the execution was admitted.
@@ -3015,8 +3042,7 @@ struct ClaimedRow {
 }
 
 /// The single frozen input of an execution of `origin` with a scheduled
-/// window `start`..`end`, a submitted `run_id`, or admitted `pull_request`
-/// pins.
+/// window `start`..`end` or a submitted `run_id`.
 ///
 /// # Errors
 /// Returns [`SqlxError::Decode`] when the columns violate their closed shape.
@@ -3025,18 +3051,13 @@ fn frozen_input(
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
     run_id: Option<String>,
-    pull_request: Option<Json<PullRequestPins>>,
 ) -> Result<ExecutionInput, SqlxError> {
-    if let (ExecutionOrigin::PullRequest, Some(Json(pins))) = (origin, pull_request) {
-        return Ok(ExecutionInput::PullRequest {
-            pull_request: Box::new(pins.source),
-        });
-    }
     match (origin, start, end) {
         (ExecutionOrigin::Schedule, Some(start), Some(end)) => Ok(ExecutionInput::Scheduled {
             window: DriftWindow { start, end },
         }),
         (ExecutionOrigin::Group, None, None) => Ok(ExecutionInput::Grouped),
+        (ExecutionOrigin::PullRequest, None, None) => Ok(ExecutionInput::PullRequest),
         (ExecutionOrigin::Manual, None, None) => Ok(ExecutionInput::Submitted {
             run_id: run_id.map(RunId::from_string),
         }),
@@ -3070,13 +3091,7 @@ impl ClaimedRow {
     /// negative.
     fn into_claimed(self) -> Result<ClaimedExecution, SqlxError> {
         let origin = ExecutionOrigin::parse(&self.origin)?;
-        let input = frozen_input(
-            origin,
-            self.window_start,
-            self.window_end,
-            self.run_id,
-            self.pull_request,
-        )?;
+        let input = frozen_input(origin, self.window_start, self.window_end, self.run_id)?;
         let trigger = frozen_trigger(self.trigger_uid, self.trigger_digest)?;
         Ok(ClaimedExecution {
             lease: ExecutionLease {
@@ -3417,6 +3432,10 @@ mod pg_tests {
     use super::completion::{PREVIOUS_GROUP_SQL, RECORD_GROUP_VERDICT_SQL};
     use super::grouped::{HOLDERS_INSTALLED_SQL, HOLDERS_SQL};
     use super::publication::CURRENT_SQL;
+    use super::pull_requests::{
+        BASELINE_SQL, CURRENT_EXECUTIONS_SQL, CURRENT_SQL as CURRENT_REVIEW_SQL, MEMBER_SQL,
+        PULL_REQUEST_TENANTS_SQL, REQUESTED_SQL, SUBSCRIBERS_SQL, WAKE_SQL,
+    };
     use super::scheduled::LIVE_OCCURRENCES_SQL;
     use super::{
         BINDING_TARGETS_INSTALLED_SQL, BINDING_TARGETS_SQL, HELD_CARDS_SQL,
@@ -3998,6 +4017,172 @@ mod pg_tests {
                 );
             }
         }
+    }
+
+    /// Every review read seeks its own index of the members and an execution's
+    /// own key, without a sort or a scan, however many reviews the tenant
+    /// keeps. A commit's evidence subscribers and the wake of its consumers
+    /// read only the active members, and then each one's job by its key.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan sorts or reads a table other than by an index condition.
+    #[tokio::test]
+    async fn review_reads_seek_their_member_indexes_however_large_the_tenant() {
+        let fixture = PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        seed_bindings(&fixture).await;
+        // One pull request reviewed two hundred times by fifty bindings, among
+        // others; only its newest generation is still active.
+        sqlx::query(
+            "INSERT INTO wyrd.verification_pr_members (
+                 data_tenant_id, execution_id, binding_id, observed_at, deactivated_at, card_uid,
+                 sub_principal_id, act_principal_id, source_extracted, review)
+             SELECT $1, gen_random_uuid(), gen_random_uuid(), now() + g * INTERVAL '1 second',
+                    CASE WHEN g < 200 THEN now() END, gen_random_uuid(), $1, $1, true,
+                    jsonb_build_object(
+                        'host', 'github.com', 'repository_id', '42', 'number', p,
+                        'generation', md5(p || '-' || g)::uuid, 'request_key', 'key-' || g,
+                        'head', jsonb_build_object('sha', 'a'),
+                        'verifier', jsonb_build_object(
+                            'name', 'review-' || m, 'uid', md5(m::text)::uuid))
+               FROM generate_series(1, 10) AS p, generate_series(1, 200) AS g,
+                    generate_series(1, 50) AS m",
+        )
+        .bind(fixture.data_tenant_id().as_uuid())
+        .execute(&superuser)
+        .await
+        .expect("members seed");
+        sqlx::query("ANALYZE wyrd.verification_pr_members")
+            .execute(&superuser)
+            .await
+            .expect("members analyze");
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let member: Uuid = sqlx::query_scalar(
+            "SELECT execution_id FROM wyrd.verification_pr_members
+              WHERE pr_number = 7 AND deactivated_at IS NULL LIMIT 1",
+        )
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("a current member reads");
+
+        let review = "'github.com', '42', 7";
+        for (sql, arguments, types, index) in [
+            (
+                CURRENT_REVIEW_SQL,
+                format!("({review})"),
+                "(text, text, bigint)",
+                "generation",
+            ),
+            (
+                REQUESTED_SQL,
+                format!("({review}, 'key-7')"),
+                "(text, text, bigint, text)",
+                "requested",
+            ),
+            (
+                CURRENT_EXECUTIONS_SQL,
+                format!("(now(), '{member}', 64)"),
+                "(timestamptz, uuid, bigint)",
+                "current",
+            ),
+            (
+                SUBSCRIBERS_SQL,
+                format!("('{member}', 'github.com', '42', 'a')"),
+                "(uuid, text, text, text)",
+                "current",
+            ),
+            (
+                WAKE_SQL,
+                format!("('github.com', '42', 'a', ARRAY['{member}']::uuid[])"),
+                "(text, text, text, uuid[])",
+                "current",
+            ),
+            (MEMBER_SQL, format!("('{member}')"), "(uuid)", "pkey"),
+            (BASELINE_SQL, format!("('{member}')"), "(uuid)", "extracted"),
+        ] {
+            let prepare = format!("PREPARE review_read{types} AS {sql}");
+            sqlx::raw_sql(AssertSqlSafe(prepare))
+                .execute(&mut **conn.transaction())
+                .await
+                .expect("the statement prepares");
+            let explain = format!("EXPLAIN (FORMAT JSON) EXECUTE review_read{arguments}");
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(explain))
+                .persistent(false)
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("the statement explains");
+            sqlx::raw_sql("DEALLOCATE review_read")
+                .execute(&mut **conn.transaction())
+                .await
+                .expect("the statement is dropped");
+            let probes = index_probes(&plan);
+            assert!(
+                probes.contains(&format!("verification_pr_members_{index}").as_str()),
+                "{index}: {plan}"
+            );
+        }
+    }
+
+    /// A page of the tenants holding reviews walks the tenants' key and probes
+    /// each one's active members and deletion by key, however many reviews
+    /// they hold.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// the plan sorts or reads a table other than by an index condition.
+    #[tokio::test]
+    async fn review_tenants_page_by_key_however_many_reviews_they_hold() {
+        let fixture = PgFixture::start_with_verification_retirement()
+            .await
+            .expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        for seed in [
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT gen_random_uuid(), 'reviewed-' || g, 'Reviewed', 'active'
+               FROM generate_series(1, 2000) AS g",
+            "INSERT INTO platform.workspace_deletions (
+                 data_tenant_id, revision, origin, state, requested_by, requested_at)
+             SELECT data_tenant_id, 1, 'operator_approval', 'pending', data_tenant_id, now()
+               FROM platform.tenants WHERE slug LIKE 'reviewed-%9'",
+            "INSERT INTO wyrd.verification_pr_members (
+                 data_tenant_id, execution_id, binding_id, observed_at, deactivated_at, card_uid,
+                 sub_principal_id, act_principal_id, review)
+             SELECT t.data_tenant_id, gen_random_uuid(), gen_random_uuid(), now(),
+                    CASE WHEN g > 5 THEN now() END, gen_random_uuid(), t.data_tenant_id,
+                    t.data_tenant_id,
+                    jsonb_build_object(
+                        'host', 'github.com', 'repository_id', '42', 'number', g,
+                        'generation', gen_random_uuid(),
+                        'verifier', jsonb_build_object('name', 'review', 'uid', gen_random_uuid()))
+               FROM platform.tenants t, generate_series(1, 50) AS g",
+            "ANALYZE platform.tenants",
+            "ANALYZE platform.workspace_deletions",
+            "ANALYZE wyrd.verification_pr_members",
+        ] {
+            sqlx::raw_sql(seed)
+                .execute(&superuser)
+                .await
+                .expect("the tenants seed");
+        }
+        let explain = AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {PULL_REQUEST_TENANTS_SQL}"));
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(explain)
+            .bind(Uuid::nil())
+            .bind(64_i64)
+            .fetch_one(fixture.operator_pool().pool())
+            .await
+            .expect("the page explains");
+        assert_eq!(
+            index_probes(&plan),
+            [
+                "tenants_pkey",
+                "verification_pr_members_current",
+                "workspace_deletions_pkey"
+            ],
+            "{plan}"
+        );
     }
 
     /// Finding the live executions of already decided occurrences seeks each

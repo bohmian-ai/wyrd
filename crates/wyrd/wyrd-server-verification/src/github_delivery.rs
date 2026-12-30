@@ -85,6 +85,9 @@ const RECORD_DEADLINE: Duration = Duration::from_secs(30);
 /// scan.
 const RECOVERY_RETRY: Duration = Duration::from_secs(60);
 
+/// Most tenants, or executions of one tenant, a recovery scan reads at once.
+const RECOVERY_PAGE: u32 = 64;
+
 /// Why one delivery attempt did not finish.
 enum Halt {
     /// Stop without writing again, recording this reason as `skipped`.
@@ -233,7 +236,7 @@ impl<'a> GithubDeliveries<'a> {
     /// until it succeeds, then idle until `shutdown`: a supervised worker runs
     /// until shutdown.
     pub async fn recover(app: VerificationState, shutdown: CancellationToken) {
-        while let Err(error) = Self::deliver_missing(&app, &shutdown).await {
+        while let Err(error) = Self::deliver_missing(&app, RECOVERY_PAGE, &shutdown).await {
             tracing::warn!(%error, "GitHub delivery recovery scan failed; retrying");
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -245,8 +248,8 @@ impl<'a> GithubDeliveries<'a> {
 
     /// Deliver every current PR execution of every tenant that has no
     /// outcome for its current state, and return once each was tried or
-    /// `shutdown` ended the scan between two. Does nothing without an
-    /// operator pool.
+    /// `shutdown` ended the scan between two. Tenants and executions are each
+    /// read `page` at a time. Does nothing without an operator pool.
     ///
     /// # Errors
     /// Returns the registry error of listing the tenants or their executions;
@@ -254,20 +257,51 @@ impl<'a> GithubDeliveries<'a> {
     // ponytail: one execution at a time; bound a concurrent pool if restart backlogs grow.
     pub async fn deliver_missing(
         app: &VerificationState,
+        page: u32,
         shutdown: &CancellationToken,
     ) -> Result<(), WyrdError> {
         let Some(operator) = app.postgres.operator_pool() else {
             return Ok(());
         };
         let queue = VerifierExecutionQueue::default();
-        let tenants = queue
-            .tenants_with_pull_requests(&operator)
-            .await
-            .map_err(registry_db_error)?;
-        for tenant in tenants {
-            let mut conn = app.registry_tenant_conn(tenant).await?;
-            let executions = queue
-                .current_pull_request_executions(&mut conn)
+        let mut after = None;
+        loop {
+            let (tenants, next) = queue
+                .tenants_with_pull_requests(&operator, after, page)
+                .await
+                .map_err(registry_db_error)?;
+            for tenant in tenants {
+                GithubDeliveries::new(app, tenant)
+                    .deliver_current(&queue, page, shutdown)
+                    .await?;
+                if shutdown.is_cancelled() {
+                    return Ok(());
+                }
+            }
+            if next.is_none() {
+                return Ok(());
+            }
+            after = next;
+        }
+    }
+
+    /// Deliver every current PR execution of the tenant that has no outcome
+    /// for its current state, reading `page` of them at a time, until each
+    /// was tried or `shutdown` ended the scan between two.
+    ///
+    /// # Errors
+    /// Returns the registry error of listing the executions.
+    async fn deliver_current(
+        &self,
+        queue: &VerifierExecutionQueue,
+        page: u32,
+        shutdown: &CancellationToken,
+    ) -> Result<(), WyrdError> {
+        let mut after = None;
+        loop {
+            let mut conn = self.app.registry_tenant_conn(self.tenant).await?;
+            let (executions, next) = queue
+                .current_pull_request_executions(&mut conn, after, page)
                 .await
                 .map_err(registry_db_error)?;
             conn.commit().await.map_err(registry_db_error)?;
@@ -275,12 +309,13 @@ impl<'a> GithubDeliveries<'a> {
                 if shutdown.is_cancelled() {
                     return Ok(());
                 }
-                GithubDeliveries::new(app, tenant)
-                    .deliver_retried(execution_id)
-                    .await;
+                self.deliver_retried(execution_id).await;
             }
+            if next.is_none() {
+                return Ok(());
+            }
+            after = next;
         }
-        Ok(())
     }
 
     /// [`Self::deliver`], tried again with backoff while it fails.
@@ -362,7 +397,7 @@ impl<'a> GithubDeliveries<'a> {
         presented: &Presented,
     ) -> Result<(Presentation, Option<ReportSource>), WyrdError> {
         let mut conn = self.app.registry_tenant_conn(self.tenant).await?;
-        let verifier = get_card_by_uid(&mut conn, &presented.queued.verifier_card_uid).await?;
+        let verifier = get_card_by_uid(&mut conn, &presented.verifier_card_uid).await?;
         conn.commit().await.map_err(registry_db_error)?;
         let name = format!("wyrd/{}", verifier.name);
         let (verdict, steps): (_, &[StepResult]) = match &presented.outcome {
@@ -577,12 +612,12 @@ impl<'a> GithubDeliveries<'a> {
     ) -> Result<(), WyrdError> {
         let outcome = Outcome {
             delivery,
-            result_id: presented.queued.result_id,
+            result_id: presented.result_id,
             report,
         };
         let row = presented
             .key
-            .row(&outcome, &presented.queued.card_uid)
+            .row(&outcome, &presented.card_uid)
             .map_err(|error| WyrdError::internal(format!("delivery row: {error}")))?;
         let writer = || {
             WyrdError::from(BifrostError::WriterUnavailable {
@@ -604,7 +639,7 @@ impl<'a> GithubDeliveries<'a> {
                 table: ScribeTable::ExecutionHistory,
                 batch: presented.key.batch(),
                 row,
-                attribution: presented.queued.attribution,
+                attribution: presented.attribution,
                 activity: None,
                 acked: Mutex::new(Some(sender)),
             },

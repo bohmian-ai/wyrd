@@ -245,7 +245,7 @@ impl ClaimHost for HostedClaim<'_> {
                 (ExecutionInput::Submitted { run_id }, Some(Source::Submission(_))) => {
                     (DriftChecks::default(), run_id.clone())
                 }
-                (ExecutionInput::PullRequest { .. }, Some(Source::PullRequest(_))) => {
+                (ExecutionInput::PullRequest, Some(Source::PullRequest(_))) => {
                     (DriftChecks::default(), None)
                 }
                 (ExecutionInput::Scheduled { .. }, Some(Source::Schedule(selected))) => {

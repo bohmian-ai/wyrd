@@ -44,6 +44,7 @@ use vala_verify::{
     VerificationQueue as _,
 };
 use vala_verify_eval::{Decisions, DriftChecks, EngineError, HostWork, VerificationGraph};
+use vala_verify_history::Source;
 use wyrd_runtime::AcceptedAuthority;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{CardPermissionScope, PrincipalId};
@@ -57,8 +58,8 @@ use wyrd_spec::verification::state::RecordedApproval;
 use wyrd_spec::verification::{TaskId, VerificationExecutionStatus, VerifierReadiness};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::verifier_executions::{
-    ClaimedExecution, Completion, EnqueueRefusal, ExecutionInput, RetryOutcome, Settlement,
-    TerminalStatus, VerifierExecutionQueue,
+    ClaimedExecution, Completion, EnqueueRefusal, RetryOutcome, Settlement, TerminalStatus,
+    VerifierExecutionQueue,
 };
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
@@ -442,7 +443,7 @@ impl VerifierRunner {
         state: &HostedRunState,
         evidence: &mut BTreeMap<SlotName, InputDeclaration>,
     ) -> Result<(), EngineOutcome> {
-        let ExecutionInput::PullRequest { pull_request } = &run.input else {
+        let Some(Source::PullRequest(pull_request)) = &state.admission().source else {
             return Ok(());
         };
         let missing: Vec<&SlotName> = spec
@@ -562,11 +563,11 @@ impl VerifierRunner {
                     envelopes: telemetry.envelopes(),
                     execution: Some(state.clone()),
                     mode: ExecutionMode::Queued,
-                    pull_request: match &run.input {
-                        ExecutionInput::PullRequest { pull_request } => Some(PullRequestSource {
+                    pull_request: match &state.admission().source {
+                        Some(Source::PullRequest(pull_request)) => Some(PullRequestSource {
                             execution_id: run.lease.execution_id,
                             repository: run.card_uid.clone(),
-                            activation: (**pull_request).clone(),
+                            activation: pull_request.clone(),
                         }),
                         _ => None,
                     },

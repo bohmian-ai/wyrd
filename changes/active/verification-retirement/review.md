@@ -107,3 +107,9 @@ covers publication only.
   2. **R2-2 — Subscriber and wake measurements can miss additional statements:** `reviews.rs:561` filters `StatementCapture` solely to `verification_pr_members`, hiding any extra `verification_queue` or binding statements. Count all statements in the isolated measurement span at both 1 and 50 items.
 - **Round 3 (`f40876516..5816529d7`, delta `4dbf3b2b5..5816529d7`):** **PASS** (Astra 6.3 medium, read-only, under approved `SPEC-verification-retirement` revision 2). Both R2-1 and R2-2 closed; 8/8 focused SQL tests, 3/3 recovery journeys, Clippy, formatting, and `git diff --check` verified. Advisory (non-blocking): clarify `github_delivery.rs` doc comment that pagination currently applies to prospective schema (until TASK-007).
 - **Integrated:** PR #345 squash-merged to `main` at `1382156cc` (verified identical to reviewed `e7f110fc8`).
+
+## TASK-006 — Inspect and cancel settled work after the queue forgets it
+
+- **Round 1 (`1382156cc..f82a258f5`):** `FIX_REQUIRED` (Astra 6.3 medium, read-only, under approved `SPEC-verification-retirement` revision 2).
+  1. **R1-1 — Conflicting published Verifier identities can establish cancellation authority** (REQ-011, Acceptance 1–2): `published.rs:324–342` compares origins but retains the first valid summary without comparing `verifier_card_uid`, so contradictory lifecycle versions can authorize inputless repeat cancellation depending on row order. Reject conflicting published Verifier identities in the shared reader and cover both row orders plus a matching-UID positive control in the pure unit tests.
+  - Advisory (non-blocking): also reject undecodable later summaries (`published.rs:324–333`) and cite reusable seeded PostgreSQL EXPLAIN evidence for the unchanged queue lookup.

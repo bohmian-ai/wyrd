@@ -47,26 +47,9 @@ pub(super) const LOCK_BINDINGS_SQL: &str = r"
 ";
 
 /// Find the execution each selection `($1, $2, $3)` was admitted as, by
-/// binding, group and digest, with its 1-based position, where the
-/// execution's own row keeps its digest. Each probes
-/// `verifier_executions_group_snapshot` once.
-pub(crate) const HOLDERS_INSTALLED_SQL: &str = r"
-    SELECT c.ordinal, held.execution_id
-      FROM unnest($1::uuid[], $2::text[], $3::bytea[]) WITH ORDINALITY
-           AS c(binding_id, group_id, selection, ordinal)
-     CROSS JOIN LATERAL (
-           SELECT e.execution_id FROM wyrd.verification_queue e
-            WHERE e.origin = 'group'
-              AND e.binding_id = c.binding_id
-              AND e.group_id = c.group_id
-              AND e.group_snapshot_sha256 = c.selection
-            LIMIT 1) held
-";
-
-/// The same read of the group's own mapping, by its primary key, which never
-/// reads the queue.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const HOLDERS_SQL: &str = r"
+/// binding, group and digest, with its 1-based position. Each probes the
+/// group's own mapping once by its primary key and never reads the queue.
+pub(super) const HOLDERS_SQL: &str = r"
     SELECT c.ordinal, held.execution_id
       FROM unnest($1::uuid[], $2::text[], $3::bytea[]) WITH ORDINALITY
            AS c(binding_id, group_id, selection, ordinal)
@@ -79,8 +62,7 @@ pub(crate) const HOLDERS_SQL: &str = r"
 ";
 
 /// Hold each selection `($1, $2, $3)` for the execution `$4` admitted for it.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const HOLD_SELECTIONS_SQL: &str = r"
+const HOLD_SELECTIONS_SQL: &str = r"
     INSERT INTO wyrd.verification_group_selections (
         data_tenant_id, binding_id, group_id, selection_sha256, execution_id)
     SELECT wyrd.current_tenant(), c.*
@@ -253,7 +235,6 @@ impl VerifierExecutionQueue {
         let (authority, attempts) = (authority.clone(), self.retry.max_attempts);
         let mut job = Job::new(execution_id, target, authority, attempts);
         job.group_id = Some(pinned.group_id.clone());
-        job.group_selection = Some(pinned.digest);
         Ok(Prepared::Candidate(GroupedAdmission {
             job,
             binding_id,
@@ -322,14 +303,13 @@ impl VerifierExecutionQueue {
             let mut cancelled = Vec::new();
             if !admitted.is_empty() {
                 let jobs: Vec<_> = admitted.iter().map(|a| (&a.job, None)).collect();
-                Self::enqueue(conn, ExecutionOrigin::Group, &jobs, None).await?;
-                if let Some(hold) = conn.verification().hold_selections {
-                    let executions = admitted.iter().map(|a| a.job.execution_id.as_uuid());
-                    Self::bind_selections(hold, admitted.iter().map(|a| a.selection()))
-                        .bind(executions.collect::<Vec<_>>())
-                        .execute(&mut **conn.transaction())
-                        .await?;
-                }
+                Self::enqueue(conn, ExecutionOrigin::Group, &jobs).await?;
+                let executions = admitted.iter().map(|a| a.job.execution_id.as_uuid());
+                let selections = admitted.iter().map(|a| a.selection());
+                Self::bind_selections(HOLD_SELECTIONS_SQL, selections)
+                    .bind(executions.collect::<Vec<_>>())
+                    .execute(&mut **conn.transaction())
+                    .await?;
                 let served = admitted.iter().map(|a| a.job.authority.attribution());
                 cancelled = self.fence_principals(conn, served).await?;
             }
@@ -376,8 +356,7 @@ impl VerifierExecutionQueue {
         conn: &mut TenantConn<'_>,
         selections: &[Selection<'_>],
     ) -> Result<Vec<(usize, ExecutionId)>, SqlxError> {
-        let read = conn.verification().group_holders;
-        let rows = Self::bind_selections(read, selections.iter().copied())
+        let rows = Self::bind_selections(HOLDERS_SQL, selections.iter().copied())
             .fetch_all(&mut **conn.transaction())
             .await?;
         rows.into_iter()

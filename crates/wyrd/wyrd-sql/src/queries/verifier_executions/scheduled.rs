@@ -156,7 +156,7 @@ impl VerifierExecutionQueue {
             for (position, admission) in admissions.iter().enumerate() {
                 if Self::advance_expected(conn, admission).await? {
                     let (job, window) = (&admission.job, Some(&admission.window));
-                    Self::enqueue(conn, ExecutionOrigin::Schedule, &[(job, window)], None).await?;
+                    Self::enqueue(conn, ExecutionOrigin::Schedule, &[(job, window)]).await?;
                     enqueued.push(job.authority.attribution());
                     outcomes.push(EnqueueOutcome::Enqueued(job.execution_id));
                 } else {

@@ -881,3 +881,653 @@ pub(crate) mod tests {
         assert_eq!(unkeyed_lanes.len(), SubmissionSink::LANES);
     }
 }
+
+/// The writer over real queue rows, with every producer in one tenant batch.
+#[cfg(test)]
+mod pg_tests {
+    use std::collections::BTreeMap;
+
+    use chrono::{DateTime, Duration, SubsecRound, Utc};
+    use serde_json::{Value, json};
+    use sqlx::{AssertSqlSafe, PgPool};
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_runtime::principal::{Principal, PrincipalId, PrincipalKind};
+    use wyrd_runtime::{AcceptedAuthority, PermissionSet};
+    use wyrd_spec::auth::{Attribution, WorkloadFamily, WorkloadKind};
+    use wyrd_spec::card::trigger::TriggerDuration;
+    use wyrd_spec::card::verifier::{OWNER_OCCURRENCE_KEY, SourceText};
+    use wyrd_spec::envelope::CardKind;
+    use wyrd_spec::ids::{
+        BindingId, CardName, CardUid, GroupId, RepositoryId, SlotName, VerificationResultId,
+    };
+    use wyrd_spec::verification::execution::{
+        PullRequestActivation, PullRequestRef, VerificationRequest,
+    };
+    use wyrd_spec::verification::{
+        DriftWindow, GroupEndSettings, GroupSource, VerificationVerdict,
+    };
+    use wyrd_sql::queries::auth::{insert_service_account, provision_system_principal};
+    use wyrd_sql::queries::verification::{BindingActivation, NewBinding, project_bindings};
+    use wyrd_sql::queries::verifier_executions::{
+        AcknowledgedInput, ExecutionAuthority, GroupSelection, PinnedGroup, Prepared,
+        PullRequestAdmission, PullRequestCause, PullRequestPins, PullRequestTarget, Settlement,
+        Submission, SubmittedInput,
+    };
+
+    use super::*;
+
+    /// One tenant's Cards, bindings and principals, for work of every
+    /// producer.
+    struct Producers {
+        /// The tenant.
+        tenant: DataTenantId,
+        /// The caller, who also owns every binding.
+        owner: Principal,
+        /// The owner's authority, exercised by the tenant's SYSTEM principal.
+        background: ExecutionAuthority,
+        /// A Verifier that can run.
+        ready: CardUid,
+        /// A Verifier stored under a retired contract, which nothing can run.
+        retired: CardUid,
+        /// The Service every submission, schedule and group judges.
+        service: CardUid,
+        /// Two daily schedules, one group and one pull request binding.
+        bindings: [BindingId; 4],
+        /// When both schedules are due.
+        due: DateTime<Utc>,
+    }
+
+    impl Producers {
+        /// Seed `tenant` and commit.
+        ///
+        /// # Panics
+        /// Panics when a write fails.
+        async fn seed(fixture: &PgFixture, tenant: DataTenantId) -> Self {
+            let owner = Principal::new(
+                PrincipalId::new(Uuid::now_v7()),
+                PrincipalKind::Service,
+                tenant,
+                PermissionSet::default(),
+            );
+            let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant opens");
+            let family = WorkloadFamily {
+                kind: WorkloadKind::Service,
+                name: CardName::new("svc").expect("a family name"),
+            };
+            insert_service_account(
+                &mut conn,
+                owner.id.as_uuid(),
+                "service",
+                Some(&family),
+                "svc",
+                None,
+                Attribution::direct(owner.id),
+            )
+            .await
+            .expect("the owner inserts");
+            let system = provision_system_principal(&mut conn, Attribution::unresolved())
+                .await
+                .expect("SYSTEM provisions");
+            let drift = json!({
+                "inputs": {"samples": {"type": "samples", "features": ["latency"]}},
+                "requirements": [{
+                    "id": "drift", "statement": "latency keeps its distribution",
+                    "check": {
+                        "kind": "drift", "on": "inputs.samples", "method": "Custom",
+                        "signal": {"kind": "Metric", "name": "latency"},
+                        "condition": {"kind": "Statistical"},
+                        "profile": {
+                            "kind": "Custom", "metric_name": "latency",
+                            "baseline_value": 1.0, "alert_threshold": 0.5
+                        }
+                    }
+                }]
+            });
+            let ready = card(&mut conn, &owner, "Verifier", "ready", &drift).await;
+            let nightly = card(&mut conn, &owner, "Verifier", "nightly", &drift).await;
+            let decided = card(&mut conn, &owner, "Verifier", "decided", &drift).await;
+            let judge = card(&mut conn, &owner, "Verifier", "judge", &drift).await;
+            let retired = json!({"implementation": {"kind": "eval", "spec": {"tasks": {}}}});
+            let retired = card(&mut conn, &owner, "Verifier", "retired", &retired).await;
+            let service = card(&mut conn, &owner, "Service", "svc", &json!({})).await;
+            let repository = card(&mut conn, &owner, "Repository", "app", &json!({})).await;
+            let binding = |on: &CardUid, verifier: &CardUid, activation| NewBinding {
+                subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
+                card_uid: on.clone(),
+                verifier_card_uid: verifier.clone(),
+                trigger_digest: "sha256:trigger".to_owned(),
+                reactions: vec!["sha256:pager".to_owned()],
+                activation,
+            };
+            let daily = || BindingActivation::Schedule {
+                cron: "0 2 * * *".to_owned(),
+                tz: None,
+            };
+            let turns = GroupSource {
+                reference: source(),
+                subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
+                card_uid: service.clone(),
+                verifier_card_uid: ready.clone(),
+            };
+            let group = BindingActivation::GroupEnd(GroupEndSettings {
+                after: TriggerDuration::parse("1h").expect("a duration"),
+                sources: BTreeMap::from([(turns_slot(), turns)]),
+                order_by: None,
+            });
+            let owned = [
+                binding(&service, &nightly, daily()),
+                binding(&service, &decided, daily()),
+                binding(&service, &judge, group),
+            ];
+            let mut bindings = project_bindings(&mut conn, &service, &CardKind::Service, &owned)
+                .await
+                .expect("the Service binds");
+            let review = [binding(&repository, &ready, BindingActivation::PullRequest)];
+            bindings.extend(
+                project_bindings(&mut conn, &repository, &CardKind::Repository, &review)
+                    .await
+                    .expect("the Repository binds"),
+            );
+            let due = Utc::now().trunc_subsecs(0) - Duration::hours(1);
+            sqlx::query(
+                "UPDATE wyrd.verification_bindings SET next_run_at = $1
+                  WHERE activation = 'schedule'",
+            )
+            .bind(due)
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("the schedules come due");
+            conn.commit().await.expect("the tenant commits");
+            let authority = AcceptedAuthority::new(&owner, &[]).expect("representable");
+            Self {
+                tenant,
+                background: ExecutionAuthority::background(authority, PrincipalId::new(system)),
+                owner,
+                ready,
+                retired,
+                service,
+                bindings: bindings.try_into().expect("four bindings"),
+                due,
+            }
+        }
+
+        /// A caller's submission of `verifier` for `environment` under `key`.
+        ///
+        /// # Panics
+        /// Panics when the request cannot be canonicalized.
+        fn submission(&self, verifier: &CardUid, environment: &str, key: &str) -> Submission {
+            let request = VerificationRequest {
+                verifier_card_uid: verifier.clone(),
+                card_uid: self.service.clone(),
+                run_id: None,
+                group_id: None,
+                inputs: BTreeMap::new(),
+                execution_route_overrides: BTreeMap::new(),
+                deployment_environment: Some(environment.to_owned()),
+            };
+            let authority = AcceptedAuthority::new(&self.owner, &[]).expect("representable");
+            let mut submission = Submission::new(authority, request, None, Some(key.to_owned()))
+                .expect("the request canonicalizes");
+            submission.input = Some(SubmittedInput::Acknowledged(acknowledged()));
+            submission
+        }
+
+        /// The candidate for the due occurrence of `binding`.
+        ///
+        /// # Panics
+        /// Panics when it cannot be prepared.
+        async fn occurrence(
+            &self,
+            queue: &VerifierExecutionQueue,
+            conn: &mut TenantConn<'_>,
+            binding: BindingId,
+        ) -> Admission {
+            let day = Duration::days(1);
+            let window = DriftWindow {
+                start: self.due - day,
+                end: self.due,
+            };
+            let mut candidate = queue
+                .prepare_scheduled(
+                    conn,
+                    binding,
+                    window,
+                    &self.background,
+                    self.due,
+                    self.due + day,
+                )
+                .await
+                .expect("the occurrence prepares")
+                .expect("its Verifier is ready");
+            candidate.job.input = Some(acknowledged());
+            Admission::Scheduled(candidate)
+        }
+
+        /// The candidate for a new selection of the one group.
+        ///
+        /// # Panics
+        /// Panics when it cannot be prepared.
+        async fn selection(
+            &self,
+            queue: &VerifierExecutionQueue,
+            conn: &mut TenantConn<'_>,
+        ) -> Admission {
+            let selected = GroupSelection {
+                reference: source(),
+                executions: vec![(ExecutionId::new_v7(), None)],
+            };
+            let pinned = PinnedGroup::new(
+                self.bindings[2],
+                GroupId::new("order-1").expect("a group ID"),
+                BTreeMap::from([(turns_slot(), selected)]),
+            )
+            .expect("the selection pins");
+            let prepared = queue
+                .prepare_group(conn, self.bindings[2], &pinned, &self.background, None)
+                .await
+                .expect("the group prepares");
+            let Prepared::Candidate(mut candidate) = prepared else {
+                panic!("a new selection is a candidate");
+            };
+            candidate.job.input = Some(acknowledged());
+            Admission::Grouped(candidate)
+        }
+
+        /// The activation of the one execution reserved for a new pull
+        /// request.
+        ///
+        /// # Panics
+        /// Panics when it cannot be reserved.
+        async fn review(
+            &self,
+            queue: &VerifierExecutionQueue,
+            conn: &mut TenantConn<'_>,
+        ) -> Admission {
+            let repository = RepositoryId::new("42").expect("a repository ID");
+            let at = |name: &str, sha: &str| PullRequestRef {
+                ref_name: name.to_owned(),
+                sha: sha.repeat(40),
+            };
+            let pins = PullRequestPins {
+                source: PullRequestActivation {
+                    host: "github.com".to_owned(),
+                    repository_id: repository.clone(),
+                    number: 7,
+                    base: at("main", "b"),
+                    head: at("feature", "a"),
+                    head_repository_id: Some(repository),
+                },
+                delivery_id: None,
+                request_key: None,
+                generation: Uuid::now_v7(),
+                cause: PullRequestCause::Synchronize,
+                title: "Add a feature".to_owned(),
+                full_name: "acme/app".to_owned(),
+            };
+            let target = PullRequestTarget {
+                binding_id: self.bindings[3],
+                authority: Ok(self.background.clone()),
+            };
+            let (reserved, _) = queue
+                .reserve_pull_request(conn, &pins, Utc::now(), &[target])
+                .await
+                .expect("the review reserves")
+                .outcome;
+            Admission::PullRequest(PullRequestAdmission {
+                execution_id: reserved[0],
+                attribution: self.background.attribution(),
+                input: Some(acknowledged()),
+            })
+        }
+    }
+
+    /// Insert one active Card of `kind` named `name`.
+    ///
+    /// # Panics
+    /// Panics when the insert fails.
+    async fn card(
+        conn: &mut TenantConn<'_>,
+        owner: &Principal,
+        kind: &str,
+        name: &str,
+        spec: &Value,
+    ) -> CardUid {
+        let uid = CardUid::from_uuid(Uuid::now_v7()).expect("a Card UID");
+        sqlx::query(
+            "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec,
+                 spec_hash, status, sub_principal_id, act_principal_id)
+             VALUES ($1, wyrd.current_tenant(), $2, $3, '1.0.0', $4, 'h', 'active', $5, $5)",
+        )
+        .bind(uid.as_uuid())
+        .bind(kind)
+        .bind(name)
+        .bind(spec)
+        .bind(owner.id.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the Card inserts");
+        uid
+    }
+
+    /// The group's one slot.
+    ///
+    /// # Panics
+    /// Never: the literal is a slot name.
+    fn turns_slot() -> SlotName {
+        SlotName::new("turns").expect("a slot name")
+    }
+
+    /// The source the group's slot reads.
+    ///
+    /// # Panics
+    /// Never: the literal is a source.
+    fn source() -> SourceText {
+        serde_json::from_value(json!("verifiers.ready.requirements.drift.outcome"))
+            .expect("a source")
+    }
+
+    /// An input Scribe acknowledged.
+    fn acknowledged() -> AcknowledgedInput {
+        AcknowledgedInput {
+            digest: [7; 32],
+            admission_at: Utc::now().trunc_subsecs(6),
+        }
+    }
+
+    /// `admission` as Scribe's acknowledgement stages it, and where its caller
+    /// waits.
+    fn staged(admission: Admission) -> (Acknowledged, oneshot::Receiver<SubmissionOutcome>) {
+        let (reply, answer) = AdmissionReply::channel();
+        let queued = Queued {
+            admission,
+            claim: None,
+            reply: Some(reply),
+            confirmation: None,
+        };
+        let decision = Mutex::default();
+        (Acknowledged { queued, decision }, answer)
+    }
+
+    /// Every row `tenant`'s producers and queue hold.
+    ///
+    /// # Panics
+    /// Panics when they cannot be read.
+    async fn state(pool: &PgPool, tenant: DataTenantId) -> Vec<Value> {
+        let mut rows = Vec::new();
+        for table in [
+            "verification_queue",
+            "verification_submission_keys",
+            "verification_group_selections",
+            "verification_pr_members",
+            "verification_bindings",
+            "operator_dispatches",
+        ] {
+            let held: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT to_jsonb(t) FROM wyrd.{table} t WHERE data_tenant_id = $1
+                  ORDER BY to_jsonb(t)::text"
+            )))
+            .bind(tenant.as_uuid())
+            .fetch_all(pool)
+            .await
+            .expect("the rows read");
+            rows.extend(held);
+        }
+        rows
+    }
+
+    /// What completions caused in the open transaction: each job's end, group
+    /// baseline and extracted source, and each dispatch but for its own
+    /// identity and times.
+    ///
+    /// # Panics
+    /// Panics when it cannot be read.
+    async fn effects(conn: &mut TenantConn<'_>) -> Vec<Value> {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_array('job', execution_id, status, result_id)
+               FROM wyrd.verification_queue
+             UNION ALL
+             SELECT jsonb_build_array('baseline', execution_id, baseline_verdict,
+                                      baseline_result_id)
+               FROM wyrd.verification_group_selections WHERE baseline_verdict IS NOT NULL
+             UNION ALL
+             SELECT jsonb_build_array('extracted', execution_id)
+               FROM wyrd.verification_pr_members WHERE source_extracted
+             UNION ALL
+             SELECT jsonb_build_array('dispatch', execution_id, operator_digest, origin,
+                                      failure_context - 'dispatch_id' - 'completed_at')
+               FROM wyrd.operator_dispatches
+             ORDER BY 1",
+        )
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("the effects read")
+    }
+
+    /// One tenant batch holds a caller's keyed submission, its replay, a
+    /// conflicting and an unrunnable one, a due occurrence, one decided
+    /// earlier whose job is gone, two selections of one group and a pull
+    /// request review. A refused commit leaves nothing of any of them while
+    /// another tenant's batch commits; written again, all of them commit
+    /// together; and when that reply is lost, a third write changes nothing
+    /// and answers each caller what was decided.
+    ///
+    /// The jobs then complete together, beside an attempt whose lease is
+    /// stale. Rolled back after its effects, one at a time or as a batch, a
+    /// completion leaves no winner, baseline, extracted source or dispatch;
+    /// both ways have the same effects; and repeating either after a lost
+    /// reply changes nothing, dispatch identities included.
+    ///
+    /// # Panics
+    /// Panics when a batch commits in parts, an answer or job count differs,
+    /// or a rolled back or repeated write leaves a trace.
+    #[tokio::test]
+    async fn one_tenant_batch_admits_and_completes_every_producer_together() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let pool = fixture.superuser_pool().expect("superuser pool");
+        let other = fixture
+            .seed_additional_tenant("mixed-other")
+            .await
+            .expect("second tenant seeds");
+        let producers = Producers::seed(&fixture, fixture.data_tenant_id()).await;
+        let neighbour = Producers::seed(&fixture, other).await;
+        let tenant = producers.tenant;
+        let outbox = SubmissionSink::outbox(fixture.wyrd_postgres().clone());
+        let sink = outbox.sink();
+        let queue = &sink.queue;
+
+        let first = producers.submission(&producers.ready, "one", "key-1");
+        let replay = producers.submission(&producers.ready, "one", "key-1");
+        let conflict = producers.submission(&producers.ready, "two", "key-1");
+        let refused = producers.submission(&producers.retired, "one", "key-2");
+        let submitted = first.execution_id;
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant opens");
+        let [nightly, decided, ..] = producers.bindings;
+        let admissions = vec![
+            Admission::Submitted(first),
+            Admission::Submitted(replay),
+            Admission::Submitted(conflict),
+            Admission::Submitted(refused),
+            producers.review(queue, &mut conn).await,
+            producers.occurrence(queue, &mut conn, nightly).await,
+            producers.occurrence(queue, &mut conn, decided).await,
+            producers.selection(queue, &mut conn).await,
+            producers.selection(queue, &mut conn).await,
+        ];
+        sqlx::query(
+            "UPDATE wyrd.verification_bindings SET next_run_at = next_run_at + INTERVAL '1 day'
+              WHERE binding_id = $1",
+        )
+        .bind(decided.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the occurrence was decided");
+        conn.commit().await.expect("the candidates commit");
+        let ids: Vec<_> = admissions.iter().map(Admission::execution_id).collect();
+        let (items, mut answers): (Vec<_>, Vec<_>) = admissions.into_iter().map(staged).unzip();
+        let lone = neighbour.submission(&neighbour.ready, "one", "key-1");
+        let (lone, _answer) = staged(Admission::Submitted(lone));
+
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE SEQUENCE public.commits;
+             CREATE FUNCTION public.refuse_commit() RETURNS trigger LANGUAGE plpgsql
+                 SECURITY DEFINER AS $$ BEGIN
+                 IF NEW.data_tenant_id = '{}' AND nextval('public.commits') = 1 THEN
+                     RAISE EXCEPTION 'injected commit refusal';
+                 END IF; RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON wyrd.verification_queue
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                 EXECUTE FUNCTION public.refuse_commit()",
+            tenant.as_uuid()
+        )))
+        .execute(&pool)
+        .await
+        .expect("the first commit will be refused");
+        let before = state(&pool, tenant).await;
+        let (failed, neighbouring) = tokio::join!(
+            sink.write(tenant, Uuid::now_v7(), &items),
+            sink.write(other, Uuid::now_v7(), std::slice::from_ref(&lone)),
+        );
+        failed.expect_err("the commit is refused");
+        neighbouring.expect("another tenant's batch commits");
+        assert_eq!(state(&pool, tenant).await, before, "nothing survives");
+
+        sink.lose_next_submission_reply();
+        sink.write(tenant, Uuid::now_v7(), &items)
+            .await
+            .expect_err("the commit's reply is lost");
+        let admitted = state(&pool, tenant).await;
+        let commits: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT xmin::text FROM (
+                 SELECT xmin, data_tenant_id FROM wyrd.verification_queue
+                 UNION ALL SELECT xmin, data_tenant_id FROM wyrd.verification_submission_keys
+                 UNION ALL SELECT xmin, data_tenant_id FROM wyrd.verification_group_selections
+                 UNION ALL SELECT xmin, data_tenant_id FROM wyrd.verification_bindings
+                            WHERE last_execution_id IS NOT NULL AND activation <> 'pull_request'
+             ) written WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_all(&pool)
+        .await
+        .expect("the commits read");
+        assert_eq!(commits.len(), 1, "every producer in one commit");
+        sink.write(tenant, Uuid::now_v7(), &items)
+            .await
+            .expect("the retry settles");
+        assert_eq!(state(&pool, tenant).await, admitted, "nothing is repeated");
+
+        let answers: Vec<_> = answers
+            .iter_mut()
+            .take(5)
+            .map(oneshot::Receiver::try_recv)
+            .collect();
+        assert!(
+            matches!(
+                answers[..],
+                [
+                    Ok(SubmissionOutcome::Accepted),
+                    Ok(SubmissionOutcome::Replayed(replayed)),
+                    Ok(SubmissionOutcome::Conflict { original }),
+                    Ok(SubmissionOutcome::Refused(_)),
+                    Ok(SubmissionOutcome::Accepted),
+                ] if replayed == submitted && original == submitted
+            ),
+            "{answers:?}"
+        );
+        let mut jobs: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT execution_id FROM wyrd.verification_queue WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_all(&pool)
+        .await
+        .expect("the jobs read");
+        jobs.sort_unstable();
+        let mut expected: Vec<_> = [0, 3, 4, 5, 7, 8].map(|at| ids[at].as_uuid()).into();
+        expected.sort_unstable();
+        assert_eq!(jobs, expected, "one job for each admitted or refused item");
+
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant opens");
+        let minutes = Duration::minutes(5);
+        let claimed = queue
+            .claim(&mut conn, minutes, minutes, 10)
+            .await
+            .expect("the jobs claim");
+        conn.commit().await.expect("the claims commit");
+        assert_eq!(claimed.len(), 5);
+        let completion = |at: usize, verdict| Completion {
+            lease: claimed
+                .iter()
+                .find(|claim| claim.lease.execution_id == ids[at])
+                .expect("the job was claimed")
+                .lease,
+            result_id: VerificationResultId::new_v7(),
+            verdict,
+            summary: "verification".to_owned(),
+            drift: None,
+            pr_source_extracted: at == 4,
+        };
+        let mut stale = completion(0, VerificationVerdict::Failed);
+        stale.lease.token = completion(5, VerificationVerdict::Failed).lease.token;
+        let batch = [
+            stale,
+            completion(5, VerificationVerdict::Failed),
+            completion(7, VerificationVerdict::Passed),
+            completion(0, VerificationVerdict::Failed),
+            completion(8, VerificationVerdict::Failed),
+            completion(4, VerificationVerdict::Passed),
+        ];
+        let settle = async |conn: &mut TenantConn<'_>, together: bool| {
+            if together {
+                let settled = queue.complete_many(conn, &batch).await;
+                return settled.expect("the batch completes");
+            }
+            let mut settled = Vec::new();
+            for one in &batch {
+                settled.push(queue.complete(conn, one).await.expect("it completes"));
+            }
+            settled
+        };
+        let running = state(&pool, tenant).await;
+        let mut caused = Vec::new();
+        for (together, commits) in [(false, false), (true, false), (true, true)] {
+            let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant opens");
+            let settled = settle(&mut conn, together).await;
+            assert_eq!(settled[0], Settlement::StaleLease);
+            assert_eq!(settled[1..], [Settlement::Applied; 5]);
+            caused.push(effects(&mut conn).await);
+            if commits {
+                conn.commit().await.expect("the completions commit");
+            } else {
+                conn.rollback().await.expect("the completions roll back");
+                assert_eq!(state(&pool, tenant).await, running, "nothing survives");
+            }
+        }
+        assert_eq!(caused[0], caused[1], "a batch causes what each alone does");
+        assert_eq!(caused[1], caused[2], "a retry causes what was rolled back");
+        let of = |kind: &str| {
+            let found = caused[2].iter().filter(|row| row[0] == kind);
+            found.map(|row| row[1].clone()).collect::<Vec<_>>()
+        };
+        let mut dispatched = [json!(ids[5]), json!(ids[8])];
+        dispatched.sort_by_key(Value::to_string);
+        let mut dispatches = of("dispatch");
+        dispatches.sort_by_key(Value::to_string);
+        assert_eq!(dispatches, dispatched, "the failed schedule and the change");
+        assert_eq!(of("baseline"), [json!(ids[8])], "the group's last verdict");
+        assert_eq!(of("extracted"), [json!(ids[4])]);
+
+        let completed = state(&pool, tenant).await;
+        for together in [true, false] {
+            let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant opens");
+            let settled = settle(&mut conn, together).await;
+            assert_eq!(settled[0], Settlement::StaleLease);
+            assert_eq!(settled[1..], [Settlement::Replayed; 5]);
+            conn.commit().await.expect("the repeat commits");
+            assert_eq!(state(&pool, tenant).await, completed, "a repeat is inert");
+        }
+        assert_eq!(
+            state(&pool, other).await.len(),
+            6,
+            "a job, its key, 4 bindings"
+        );
+    }
+}

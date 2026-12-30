@@ -60,20 +60,6 @@ async fn start(verifiers: &[(&str, String)], runtime: bool) -> Deployment {
     .await
 }
 
-/// [`start`] on the retirement schema, running queued work, where a review
-/// outlives its jobs.
-///
-/// # Panics
-/// Panics when the deployment does not start.
-async fn start_retired(verifiers: &[(&str, String)]) -> Deployment {
-    Box::pin(bound_on(verifiers, &[], |builder| {
-        builder
-            .with_verification_retirement_for_test()
-            .with_verification_runtime_for_test()
-    }))
-    .await
-}
-
 /// Remove the only queue rows left, those of `executions`, once each one's
 /// end is published.
 ///
@@ -376,7 +362,7 @@ async fn a_restarted_owner_sends_only_the_missing_github_delivery() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_owner_sends_only_the_missing_github_delivery_without_its_jobs() {
     let verifiers = [("review", located()), ("gated", gated(&["first"]))];
-    only_the_missing_delivery_is_sent(start_retired(&verifiers).await, true).await;
+    only_the_missing_delivery_is_sent(start(&verifiers, true).await, true).await;
 }
 
 /// Prove [`a_restarted_owner_sends_only_the_missing_github_delivery`] on
@@ -473,7 +459,7 @@ async fn only_the_missing_delivery_is_sent(mut deployment: Deployment, removed: 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_server_delivers_a_completed_review_whose_job_is_removed() {
     let capture = StatementCapture::installed(&["detail.request"]);
-    let deployment = start_retired(&[("review", located())]).await;
+    let deployment = start(&[("review", located())], true).await;
     let held = deployment.mock.hold_next_delivery_request("GET /commits/");
     let execution = deployment.admit(&sha('a'), "opened").await;
     held.arrived().await;
@@ -585,7 +571,7 @@ async fn cancelled_again(
 /// is cancelled under another grant, or runs anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_reservation_whose_job_is_removed_is_delivered_once() {
-    let mut deployment = start_retired(&[("review", located())]).await;
+    let mut deployment = start(&[("review", located())], true).await;
     let earlier = deployment.admit(&sha('a'), "opened").await;
     let delivered = recorded(&deployment, earlier, "completed").await;
     assert_eq!(delivered["github_delivery"], json!({"status": "delivered"}));

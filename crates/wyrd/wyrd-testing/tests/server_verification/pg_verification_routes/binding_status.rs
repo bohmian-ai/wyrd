@@ -27,9 +27,7 @@ async fn binding_status_follows_owner_and_execution_scopes() {
 /// As [`binding_status_follows_owner_and_execution_scopes`].
 #[tokio::test(flavor = "current_thread")]
 async fn binding_status_follows_the_same_scopes_after_its_last_job_is_removed() {
-    let server = WyrdTestServer::builder()
-        .with_verification_retirement_for_test()
-        .start_in_process()
+    let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
     answers_follow_scopes(server, true).await;
@@ -342,9 +340,7 @@ async fn naming_a_removed_last_execution_costs_one_read() {
     use tracing::Instrument as _;
 
     let capture = wyrd_testing::StatementCapture::installed(&["binding.request", "get_binding"]);
-    let server = WyrdTestServer::builder()
-        .with_verification_retirement_for_test()
-        .start_in_process()
+    let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
     let fixture = Fixture::seed(&server).await;

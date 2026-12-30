@@ -121,10 +121,10 @@ struct EnqueueArgs {
     /// The exact Verifier, subject, optional Run, and input declarations.
     #[serde(flatten)]
     request: VerificationRequest,
-    /// Optional opaque retry key, scoped to the caller. The same key and
-    /// request return the original `execution_id`, and a different request is
-    /// a conflict naming it. Without a key every call starts a new execution,
-    /// so a call that may have been accepted is retried under its key.
+    /// Optional opaque retry key, scoped to the caller. Until five minutes
+    /// after the execution ends, the same key and body return its
+    /// `execution_id`, and a different body is refused with 409. After that
+    /// the key starts a new execution. Without a key every request starts one.
     #[serde(default)]
     idempotency_key: Option<String>,
 }

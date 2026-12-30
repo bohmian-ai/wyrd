@@ -21,7 +21,8 @@ use wyrd_sql::queries::verifier_executions::{
 use wyrd_sql::{OperatorPool, TenantConn, WyrdPostgres};
 
 use super::pg_migration::pg_tests::{
-    PRE_VERIFICATION_PROGRESS_VERSION, database_at, migrate_under_lease,
+    PRE_VERIFICATION_PROGRESS_VERSION, VERIFICATION_PROGRESS_VERSION, database_at, migrate_to,
+    migrate_under_lease,
 };
 use super::pg_verifier_executions::{
     actor, authority, claim, custom_drift, declare_service, engine_error, register_verifier,
@@ -86,9 +87,7 @@ async fn verification_progress_renames_the_queue_in_place_once() {
         "the inventory sees the queue: {before:#?}"
     );
 
-    migrate_under_lease(pool)
-        .await
-        .expect("the migration applies");
+    migrate_to(pool, VERIFICATION_PROGRESS_VERSION).await;
     let recorded = || async {
         sqlx::query_as::<_, (i64, Vec<u8>, bool, DateTime<Utc>)>(
             "SELECT version, checksum, success, installed_on FROM wyrd._sqlx_migrations
@@ -99,9 +98,7 @@ async fn verification_progress_renames_the_queue_in_place_once() {
         .expect("the ledger reads")
     };
     let first = recorded().await;
-    migrate_under_lease(pool)
-        .await
-        .expect("an unchanged rerun succeeds");
+    migrate_to(pool, VERIFICATION_PROGRESS_VERSION).await;
 
     assert_eq!(first.len(), 1, "one recorded application");
     assert_eq!(recorded().await, first, "a rerun records nothing");
@@ -113,6 +110,9 @@ async fn verification_progress_renames_the_queue_in_place_once() {
         inventory(pool, "verifier_executions").await.is_empty(),
         "nothing answers to the old name"
     );
+    migrate_under_lease(pool)
+        .await
+        .expect("the migrations after it apply");
     wyrd_sql::verify_schema(&OperatorPool::from(pool.clone()))
         .await
         .expect("the renamed queue passes the serving checks");

@@ -59,49 +59,21 @@ const LOCK_LEASED_SQL: &str = r"
        FOR NO KEY UPDATE
 ";
 
-/// Record group execution `$1`'s verdict `$2`, which later group results of
-/// its binding and group are compared with, on its own queue row.
-pub(crate) const RECORD_GROUP_VERDICT_INSTALLED_SQL: &str = r"
-    UPDATE wyrd.verification_queue SET group_verdict = $2 WHERE execution_id = $1
-";
-
 /// Make verdict `$2` and the result of the just settled group execution `$1`
 /// its group's baseline, on the selection it judged. [`PREVIOUS_GROUP_SQL`]
 /// has released the earlier one.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const RECORD_GROUP_VERDICT_SQL: &str = r"
+pub(super) const RECORD_GROUP_VERDICT_SQL: &str = r"
     UPDATE wyrd.verification_group_selections s
        SET baseline_verdict = $2, baseline_result_id = e.result_id
       FROM wyrd.verification_queue e
      WHERE e.execution_id = $1 AND s.execution_id = e.execution_id
 ";
 
-/// Record that completed `pull_request` executions `$1` extracted their
-/// admitted source, on their own queue rows.
-pub(crate) const RECORD_SOURCE_EXTRACTED_INSTALLED_SQL: &str = r"
-    UPDATE wyrd.verification_queue SET pr_source_extracted = true WHERE execution_id = ANY($1)
-";
-
-/// The same record on the review members the executions `$1` ran, where the
-/// next review finds it once their jobs are gone. An execution that is no
-/// review's member records nothing.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const RECORD_SOURCE_EXTRACTED_SQL: &str = r"
+/// Record that completed executions `$1` extracted their admitted source, on
+/// the review members they ran, where the next review finds it once their
+/// jobs are gone. An execution that is no review's member records nothing.
+const RECORD_SOURCE_EXTRACTED_SQL: &str = r"
     UPDATE wyrd.verification_pr_members SET source_extracted = true WHERE execution_id = ANY($1)
-";
-
-/// The latest other settled group verdict of execution `$1`'s binding and
-/// group, in settlement order, which its verdict is compared with.
-pub(crate) const PREVIOUS_GROUP_INSTALLED_SQL: &str = r"
-    SELECT p.result_id, p.group_verdict
-      FROM wyrd.verification_queue e
-      JOIN wyrd.verification_queue p
-        ON p.binding_id = e.binding_id AND p.group_id = e.group_id
-     WHERE e.execution_id = $1
-       AND p.execution_id <> e.execution_id
-       AND p.origin = 'group' AND p.group_verdict IS NOT NULL
-     ORDER BY p.settled_at DESC, p.execution_id DESC
-     LIMIT 1
 ";
 
 /// Release and return the baseline of the binding and group whose selection
@@ -110,8 +82,7 @@ pub(crate) const PREVIOUS_GROUP_INSTALLED_SQL: &str = r"
 /// The execution's own verdict replaces it in a second statement, because the
 /// index allowing one baseline per binding and group checks every row as it
 /// is written.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const PREVIOUS_GROUP_SQL: &str = r"
+pub(super) const PREVIOUS_GROUP_SQL: &str = r"
     UPDATE wyrd.verification_group_selections s
        SET baseline_verdict = NULL, baseline_result_id = NULL
       FROM (SELECT p.execution_id, p.baseline_result_id, p.baseline_verdict
@@ -133,65 +104,8 @@ pub(crate) const PREVIOUS_GROUP_SQL: &str = r"
 /// in `execution_id` order, the order `wyrd.renew_verifier_leases` also locks in, so
 /// its plan never depends on row estimates and concurrent batches and
 /// renewals sharing executions never deadlock.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const COMPLETE_SQL: &str = r"
+const COMPLETE_SQL: &str = r"
     SELECT ordinal, replayed FROM wyrd.complete_verifier_executions($1, $2, $3)
-";
-
-/// The same completion on the installed schema.
-///
-/// The installed function completes no group execution, so one is completed
-/// here, and only as the batch's sole item. It also overwrites the extracted
-/// source, does not tell a replay from a new completion, and answers by
-/// execution rather than position. So `item` first locks each row, in
-/// `execution_id` order, and reads its status as of that lock, which a
-/// concurrent completion can no longer change. `decided` then gives each
-/// running execution one winner, its first position: only winners reach the
-/// function, a position repeating the winner's result is a replay, and one
-/// with another result returns nothing.
-pub(crate) const COMPLETE_INSTALLED_SQL: &str = r"
-    WITH item AS MATERIALIZED (
-        SELECT u.ordinal, u.execution_id, u.lease_token, u.result_id, held.replayed
-          FROM (SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) WITH ORDINALITY
-                       AS i(execution_id, lease_token, result_id, ordinal)
-                 ORDER BY execution_id, ordinal) u
-         CROSS JOIN LATERAL (
-               SELECT e.status = 'completed' AS replayed
-                 FROM wyrd.verification_queue e
-                WHERE e.execution_id = u.execution_id AND e.lease_token = u.lease_token
-                  AND (e.status = 'running'
-                       OR (e.status = 'completed' AND e.result_id = u.result_id))
-                  FOR NO KEY UPDATE) held
-    ), decided AS MATERIALIZED (
-        SELECT item.*,
-               first_value(ordinal) OVER first AS winner,
-               first_value(result_id) OVER first AS won_result
-          FROM item
-        WINDOW first AS (PARTITION BY execution_id ORDER BY ordinal)
-    ), winner AS MATERIALIZED (
-        SELECT * FROM decided WHERE NOT replayed AND ordinal = winner
-    ), won AS (
-        SELECT execution_id
-          FROM wyrd.complete_verifier_executions(
-               ARRAY(SELECT execution_id FROM winner ORDER BY ordinal),
-               ARRAY(SELECT lease_token FROM winner ORDER BY ordinal),
-               ARRAY(SELECT result_id FROM winner ORDER BY ordinal),
-               ARRAY(SELECT false FROM winner))
-    ), won_group AS (
-        UPDATE wyrd.verification_queue
-           SET status = 'completed', result_id = ($3::uuid[])[1], error = NULL,
-               lease_expires_at = NULL, next_attempt_at = NULL,
-               settled_at = statement_timestamp(), updated_at = statement_timestamp()
-         WHERE execution_id = ($1::uuid[])[1] AND lease_token = ($2::uuid[])[1]
-           AND origin = 'group' AND status = 'running'
-        RETURNING execution_id
-    )
-    SELECT ordinal, replayed OR ordinal <> winner AS replayed
-      FROM decided
-     WHERE replayed
-        OR (result_id = won_result
-            AND execution_id IN (SELECT execution_id FROM won
-                                 UNION ALL SELECT execution_id FROM won_group))
 ";
 
 /// Insert one reaction dispatch; the (tenant, execution, reaction) key absorbs retries.
@@ -208,17 +122,14 @@ pub(crate) const COMPLETE_INSTALLED_SQL: &str = r"
 /// group result and verdict (`$8`, `$9`), so every delivery attempt renders
 /// the same payload.
 ///
-/// `$columns` and `$values` add what a self-contained dispatch also copies.
-macro_rules! insert_dispatch_sql {
-    ($columns:literal, $values:literal) => {
-        concat!(
-            r"
+/// The dispatch also keeps its execution's owner, origin, principals and
+/// accepted authority, so delivery never needs the job.
+const INSERT_DISPATCH_SQL: &str = r"
     INSERT INTO wyrd.operator_dispatches (
         dispatch_id, data_tenant_id, execution_id, operator_uid, operator_digest,
         channel, destination_id, destination_name, destination_revision, message_source,
-        failure_context, next_attempt_at, created_at, updated_at",
-            $columns,
-            r"
+        failure_context, next_attempt_at, created_at, updated_at,
+        owner_card_uid, origin, sub_principal_id, act_principal_id, authority
     )
     SELECT $1, e.data_tenant_id, e.execution_id, $3, $4,
            d.channel || CASE WHEN r.message IS NULL THEN '{}'::jsonb
@@ -246,9 +157,8 @@ macro_rules! insert_dispatch_sql {
                               'group_id', e.group_id,
                               'previous_result_id', $8::uuid,
                               'previous_verdict', $9::text)) END,
-           statement_timestamp(), statement_timestamp(), statement_timestamp()",
-            $values,
-            r"
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           e.owner_card_uid, e.origin, e.sub_principal_id, e.act_principal_id, e.authority
       FROM wyrd.verification_queue e
       JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
       JOIN wyrd.cards s ON s.card_uid = e.card_uid
@@ -257,24 +167,7 @@ macro_rules! insert_dispatch_sql {
       LEFT JOIN wyrd.destinations d ON d.destination_id = r.destination_id
      WHERE e.execution_id = $2
     ON CONFLICT DO NOTHING
-"
-        )
-    };
-}
-
-/// Dispatch insert on the installed schema, whose dispatches read the rest
-/// from their execution's queue row.
-pub(crate) const INSERT_DISPATCH_INSTALLED_SQL: &str = insert_dispatch_sql!("", "");
-
-/// Insert of a dispatch that also keeps its execution's owner, origin,
-/// principals and accepted authority, so delivery never needs the job.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const INSERT_DISPATCH_SQL: &str = insert_dispatch_sql!(
-    ",
-        owner_card_uid, origin, sub_principal_id, act_principal_id, authority",
-    ",
-           e.owner_card_uid, e.origin, e.sub_principal_id, e.act_principal_id, e.authority"
-);
+";
 
 impl VerifierExecutionQueue {
     /// Settle one claimed execution `completed`: [`Self::complete_many`] of a
@@ -318,14 +211,12 @@ impl VerifierExecutionQueue {
     /// caller's transaction, then settle after the others, one at a time in
     /// the order given, once the batch holds every row it can settle. Each
     /// compares its verdict with the preceding one of its binding and group,
-    /// then stores its own. On the installed schema the preceding one is the
-    /// latest other settled job by `(settled_at, execution_id)`. On the
-    /// retirement schema it is the baseline the group's selections keep, which
-    /// follows settlement order and outlives the job. The first result
-    /// dispatches nothing, an unchanged verdict dispatches nothing, and a
-    /// changed one — including to or from `inconclusive` — dispatches once per
-    /// frozen `on_verdict_change` Operator with the group, previous result,
-    /// and previous verdict in its context.
+    /// then stores its own. The preceding one is the baseline the group's
+    /// selections keep, which follows settlement order and outlives the job.
+    /// The first result dispatches nothing, an unchanged verdict dispatches
+    /// nothing, and a changed one — including to or from `inconclusive` —
+    /// dispatches once per frozen `on_verdict_change` Operator with the group,
+    /// previous result, and previous verdict in its context.
     ///
     /// # Errors
     /// Returns the database error when a statement fails, or a decode error
@@ -392,7 +283,7 @@ impl VerifierExecutionQueue {
                 .map(|(c, _)| c.lease.execution_id.as_uuid())
                 .collect();
             if !extracted.is_empty() {
-                sqlx::query(conn.verification().record_source_extracted)
+                sqlx::query(RECORD_SOURCE_EXTRACTED_SQL)
                     .bind(extracted)
                     .execute(&mut **conn.transaction())
                     .await?;
@@ -425,7 +316,7 @@ async fn settle_completions(
     let executions: Vec<Uuid> = batch().map(|c| c.lease.execution_id.as_uuid()).collect();
     let tokens: Vec<Uuid> = batch().map(|c| c.lease.token.0).collect();
     let results: Vec<Uuid> = batch().map(|c| c.result_id.as_uuid()).collect();
-    let settled: Vec<(i64, bool)> = sqlx::query_as(conn.verification().complete)
+    let settled: Vec<(i64, bool)> = sqlx::query_as(COMPLETE_SQL)
         .bind(executions)
         .bind(tokens)
         .bind(results)
@@ -458,11 +349,11 @@ async fn react_to_group(
 ) -> Result<(), SqlxError> {
     let execution = completion.lease.execution_id.as_uuid();
     let verdict: &'static str = completion.verdict.into();
-    let previous: Option<(Uuid, String)> = sqlx::query_as(conn.verification().previous_group)
+    let previous: Option<(Uuid, String)> = sqlx::query_as(PREVIOUS_GROUP_SQL)
         .bind(execution)
         .fetch_optional(&mut **conn.transaction())
         .await?;
-    sqlx::query(conn.verification().record_group_verdict)
+    sqlx::query(RECORD_GROUP_VERDICT_SQL)
         .bind(execution)
         .bind(verdict)
         .execute(&mut **conn.transaction())
@@ -497,7 +388,7 @@ async fn insert_dispatches(
             FrozenTarget::Uid(uid) => (Some(uid.as_uuid()), None),
             FrozenTarget::Digest(digest) => (None, Some(digest.as_str())),
         };
-        sqlx::query(conn.verification().insert_dispatch)
+        sqlx::query(INSERT_DISPATCH_SQL)
             .bind(OperatorDispatchId::new_v7().as_uuid())
             .bind(completion.lease.execution_id.as_uuid())
             .bind(uid)

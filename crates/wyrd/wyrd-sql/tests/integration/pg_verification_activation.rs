@@ -256,7 +256,9 @@ async fn a_repeated_completion_keeps_its_dispatches_and_version() {
 ///
 /// # Panics
 /// Panics when the binding names any other execution at any step.
-async fn a_binding_names_its_last_admission(fixture: PgFixture) {
+#[tokio::test]
+async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let superuser = fixture.superuser_pool().expect("superuser pool");
@@ -348,29 +350,6 @@ async fn a_binding_names_its_last_admission(fixture: PgFixture) {
     }
 }
 
-/// [`a_binding_names_its_last_admission`] on the installed schema.
-///
-/// # Panics
-/// As [`a_binding_names_its_last_admission`].
-#[tokio::test]
-async fn a_binding_names_what_it_admitted_last_whatever_ends_last() {
-    a_binding_names_its_last_admission(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`a_binding_names_its_last_admission`] on the retirement schema.
-///
-/// # Panics
-/// As [`a_binding_names_its_last_admission`].
-#[tokio::test]
-async fn a_binding_names_what_it_admitted_last_whatever_ends_last_after_retirement() {
-    a_binding_names_its_last_admission(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts"),
-    )
-    .await;
-}
-
 /// An input acknowledged for a reserved execution is selected once, and only
 /// while the reservation still waits: one refused, closed or superseded
 /// before then stays ended, selects nothing and never runs. A refusal in turn
@@ -380,7 +359,9 @@ async fn a_binding_names_what_it_admitted_last_whatever_ends_last_after_retireme
 /// # Panics
 /// Panics when an ended member is revived, an activated one is refused, or an
 /// admission instant differs.
-async fn ended_reservations_stay_ended(fixture: PgFixture) {
+#[tokio::test]
+async fn an_ended_reservation_never_selects_a_late_input() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -474,29 +455,6 @@ async fn ended_reservations_stay_ended(fixture: PgFixture) {
         .await
         .expect("claim runs");
     assert!(runs.is_empty(), "nothing that ended runs: {runs:?}");
-}
-
-/// [`ended_reservations_stay_ended`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn an_ended_reservation_never_selects_a_late_input() {
-    ended_reservations_stay_ended(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`ended_reservations_stay_ended`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn an_ended_reservation_never_selects_a_late_input_after_retirement() {
-    ended_reservations_stay_ended(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
 }
 
 /// Activating and refusing a generation's members each cost one statement

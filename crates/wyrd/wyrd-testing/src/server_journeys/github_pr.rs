@@ -315,27 +315,15 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let retired: bool =
-            sqlx::query_scalar("SELECT to_regclass('wyrd.verification_pr_members') IS NOT NULL")
-                .fetch_one(&mut **conn.transaction())
-                .await
-                .expect("the schema reads");
-        let rows = sqlx::query_as::<_, Row>(if retired {
+        let rows = sqlx::query_as::<_, Row>(
             "SELECT e.execution_id, e.status, e.error->>'code' AS code,
                     m.review->'head'->>'sha' AS head,
                     e.next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
                FROM wyrd.verification_queue e
                JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
               WHERE m.pr_number = $1
-              ORDER BY m.observed_at, m.binding_id"
-        } else {
-            "SELECT execution_id, status, error->>'code' AS code,
-                    pull_request->'head'->>'sha' AS head,
-                    next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
-               FROM wyrd.verification_queue
-              WHERE origin = 'pull_request' AND (pull_request->>'number')::bigint = $1
-              ORDER BY pr_observed_at, binding_id"
-        })
+              ORDER BY m.observed_at, m.binding_id",
+        )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
         .await
@@ -495,10 +483,11 @@ impl Deployment {
         let rows = sqlx::query_as(
             "SELECT v.name, v.version, o.version
                FROM wyrd.verification_queue e
+               JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                JOIN wyrd.cards o ON o.card_uid = e.owner_card_uid
-              WHERE e.origin = 'pull_request' AND (e.pull_request->>'number')::bigint = $1
-              ORDER BY e.pr_observed_at, e.binding_id",
+              WHERE m.pr_number = $1
+              ORDER BY m.observed_at, m.binding_id",
         )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())

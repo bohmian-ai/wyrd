@@ -54,41 +54,16 @@ const PULL_REQUEST_LOCK_CLASS: i32 = 0x0CA2_D032;
 /// Serialize every decision about one tenant's PR until the transaction ends.
 const LOCK_PULL_REQUEST_SQL: &str = "SELECT pg_advisory_xact_lock($1, hashtext($2))";
 
-/// The PR predicate the installed statements share: `$1` host, `$2`
-/// repository id, `$3` number. It matches the partial
-/// `verifier_executions_pull_request` index.
-macro_rules! this_pull_request {
-    () => {
-        "origin = 'pull_request' AND pull_request->>'host' = $1 \
-         AND pull_request->>'repository_id' = $2 \
-         AND (pull_request->>'number')::bigint = $3"
-    };
-}
-
-/// The same predicate on a review member.
-#[cfg(any(test, feature = "test-support"))]
+/// The PR predicate the statements share on review members: `$1` host, `$2`
+/// repository id, `$3` number.
 macro_rules! this_review {
     () => {
         "host = $1 AND repository_id = $2 AND pr_number = $3"
     };
 }
 
-/// The columns [`GenerationRow`] reads from the queue rows `e`.
-macro_rules! generation_columns {
-    () => {
-        "SELECT execution_id, binding_id, next_attempt_at = 'infinity' AS reserved,
-                    CASE WHEN authority IS NULL THEN error END AS refusal, verifier_card_uid,
-                    card_uid, owner_card_uid, sub_principal_id, act_principal_id, pull_request,
-                    pull_request->'verifier' AS verifier_ref,
-                    pull_request->'repository' AS repository_ref, pr_observed_at,
-                    pr_deactivated_at
-               FROM wyrd.verification_queue e WHERE "
-    };
-}
-
-/// The same columns from the review members `m`. A member whose job was
-/// removed is no longer reserved.
-#[cfg(any(test, feature = "test-support"))]
+/// The columns [`GenerationRow`] reads from the review members `m`. A member
+/// whose job was removed is no longer reserved.
 macro_rules! member_columns {
     () => {
         "SELECT m.execution_id, m.binding_id, e.next_attempt_at = 'infinity' AS reserved,
@@ -104,18 +79,8 @@ macro_rules! member_columns {
     };
 }
 
-/// Every execution of the PR's newest generation, in binding order.
-pub(crate) const CURRENT_INSTALLED_SQL: &str = concat!(
-    generation_columns!(),
-    this_pull_request!(),
-    " AND pr_observed_at = (SELECT max(pr_observed_at) FROM wyrd.verification_queue WHERE ",
-    this_pull_request!(),
-    ") ORDER BY binding_id"
-);
-
-/// The same read of the review's own members.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const CURRENT_SQL: &str = concat!(
+/// Every member of the PR's newest generation, in binding order.
+pub(super) const CURRENT_SQL: &str = concat!(
     member_columns!(),
     this_review!(),
     " AND observed_at = (SELECT max(observed_at) FROM wyrd.verification_pr_members WHERE ",
@@ -123,60 +88,76 @@ pub(crate) const CURRENT_SQL: &str = concat!(
     ") ORDER BY m.binding_id"
 );
 
-/// Every execution of the PR's generation admitted by explicit review
-/// request key `$4`, in binding order.
-pub(crate) const REQUESTED_INSTALLED_SQL: &str = concat!(
-    generation_columns!(),
-    this_pull_request!(),
-    " AND pull_request->>'request_key' = $4 ORDER BY binding_id"
-);
-
-/// The same read of the review's own members.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const REQUESTED_SQL: &str = concat!(
+/// Every member of the PR's generation admitted by explicit review request
+/// key `$4`, in binding order.
+pub(super) const REQUESTED_SQL: &str = concat!(
     member_columns!(),
     this_review!(),
     " AND request_key = $4 ORDER BY m.binding_id"
 );
 
 /// The columns [`MemberRow`] reads of the review member execution `$1` ran.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const MEMBER_SQL: &str = "
+pub(super) const MEMBER_SQL: &str = "
     SELECT card_uid, sub_principal_id, act_principal_id, verifier_card_uid,
            review AS pull_request
       FROM wyrd.verification_pr_members
      WHERE execution_id = $1
 ";
 
+/// The exact Card reference of the `wyrd.cards` row aliased `$card`, as a
+/// review freezes it.
+macro_rules! card_ref {
+    ($card:literal) => {
+        concat!(
+            "jsonb_build_object('kind', ",
+            $card,
+            ".kind, 'name', ",
+            $card,
+            ".name, 'version', ",
+            $card,
+            ".version, 'uid', ",
+            $card,
+            ".card_uid)"
+        )
+    };
+}
+
+/// The references a review freezes beside its pins: the exact Verifier `v`,
+/// and the Repository Card `$owner` names.
+macro_rules! review_refs {
+    ($owner:literal) => {
+        concat!(
+            "jsonb_build_object('verifier', ",
+            card_ref!("v"),
+            ", 'repository', (SELECT ",
+            card_ref!("o"),
+            " FROM wyrd.cards o WHERE o.card_uid = ",
+            $owner,
+            "))"
+        )
+    };
+}
+
 /// Record the just queued executions `$1` as the members of the generation
 /// `$2` pins, observed at `$3`, each frozen from its own queue row with the
 /// exact Verifier and Repository Card references.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const HOLD_MEMBERS_SQL: &str = concat!(
+const HOLD_MEMBERS_SQL: &str = concat!(
     "INSERT INTO wyrd.verification_pr_members (
         data_tenant_id, execution_id, binding_id, observed_at, card_uid, sub_principal_id,
         act_principal_id, refusal, review)
      SELECT wyrd.current_tenant(), e.execution_id, e.binding_id, $3, e.card_uid,
             e.sub_principal_id, e.act_principal_id,
             CASE WHEN e.authority IS NULL THEN e.error END, $2::jsonb || ",
-    super::jobs::review_refs!("e.owner_card_uid"),
+    review_refs!("e.owner_card_uid"),
     " FROM wyrd.verification_queue e
        JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
       WHERE e.execution_id = ANY($1)"
 );
 
-/// Every tenant holding an execution of a PR generation not deactivated.
-pub(crate) const PULL_REQUEST_TENANTS_INSTALLED_SQL: &str =
-    "SELECT DISTINCT data_tenant_id FROM wyrd.verification_queue
-      WHERE origin = 'pull_request' AND pr_deactivated_at IS NULL
-        AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
-                                    WHERE state <> 'restored')";
-
 /// The next `$2` tenants after `$1`, in key order, holding a member of a PR
 /// generation not deactivated, leaving out a workspace being deleted. Each
 /// tenant is probed once, so a page never costs the reviews its tenants hold.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const PULL_REQUEST_TENANTS_SQL: &str = "
+pub(super) const PULL_REQUEST_TENANTS_SQL: &str = "
     SELECT t.data_tenant_id
       FROM platform.tenants t
      CROSS JOIN LATERAL (
@@ -191,24 +172,11 @@ pub(crate) const PULL_REQUEST_TENANTS_SQL: &str = "
      LIMIT $2
 ";
 
-/// Every execution of each PR's newest generation that is not deactivated,
-/// oldest observation first.
-pub(crate) const CURRENT_EXECUTIONS_INSTALLED_SQL: &str =
-    "SELECT e.execution_id FROM wyrd.verification_queue e
-      WHERE e.origin = 'pull_request' AND e.pr_deactivated_at IS NULL
-        AND e.pr_observed_at = (
-            SELECT max(c.pr_observed_at) FROM wyrd.verification_queue c
-             WHERE c.origin = 'pull_request'
-               AND c.pull_request->>'host' = e.pull_request->>'host'
-               AND c.pull_request->>'repository_id' = e.pull_request->>'repository_id'
-               AND (c.pull_request->>'number')::bigint = (e.pull_request->>'number')::bigint)
-      ORDER BY e.pr_observed_at, e.execution_id";
-
-/// The next `$3` of the same executions, after execution `$2` observed at
+/// The next `$3` executions of each PR's newest generation that is not
+/// deactivated, oldest observation first, after execution `$2` observed at
 /// `$1`, whether or not their jobs still exist. A newer generation deactivates
 /// every older one, so no other member is active.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const CURRENT_EXECUTIONS_SQL: &str =
+pub(super) const CURRENT_EXECUTIONS_SQL: &str =
     "SELECT execution_id, observed_at FROM wyrd.verification_pr_members
       WHERE deactivated_at IS NULL
         AND (observed_at, execution_id)
@@ -217,37 +185,12 @@ pub(crate) const CURRENT_EXECUTIONS_SQL: &str =
       ORDER BY observed_at, execution_id
       LIMIT $3";
 
-/// Cancel the PR's unfinished executions with error `$4`, fencing their
-/// workers as [`super::CANCEL_SQL`] does, and mark every generation not yet
-/// deactivated as deactivated at `$5`, or at statement time when `$5` is
-/// null.
-pub(crate) const DEACTIVATE_INSTALLED_SQL: &str = concat!(
-    "UPDATE wyrd.verification_queue
-        SET status = CASE WHEN status IN ('pending', 'retrying', 'running')
-                          THEN 'cancelled' ELSE status END,
-            error = CASE WHEN status IN ('pending', 'retrying', 'running') THEN $4 ELSE error END,
-            lease_expires_at = CASE WHEN status IN ('pending', 'retrying', 'running')
-                                    THEN NULL ELSE lease_expires_at END,
-            next_attempt_at = CASE WHEN status IN ('pending', 'retrying', 'running')
-                                   THEN NULL ELSE next_attempt_at END,
-            settled_at = CASE WHEN status IN ('pending', 'retrying', 'running')
-                              THEN statement_timestamp() ELSE settled_at END,
-            pr_deactivated_at = COALESCE(pr_deactivated_at, $5, statement_timestamp()),
-            updated_at = statement_timestamp()
-      WHERE ",
-    this_pull_request!(),
-    " AND (status IN ('pending', 'retrying', 'running') OR pr_deactivated_at IS NULL)
-     RETURNING execution_id, verifier_card_uid, card_uid, sub_principal_id, act_principal_id, error,
-               status = 'cancelled' AND settled_at = statement_timestamp() AS cancelled"
-);
-
 /// Cancel the unfinished executions of the active review members `$which`
 /// selects with error `$error`, fencing their workers as
 /// [`super::CANCEL_SQL`] does, and deactivate those members at `$at`.
 ///
 /// Queue rows are locked first, in `execution_id` order, and only then the
 /// members: a completion holds its execution's row before it marks the member.
-#[cfg(any(test, feature = "test-support"))]
 macro_rules! end_reviews_sql {
     ($which:expr, $error:literal, $at:literal) => {
         concat!(
@@ -291,41 +234,17 @@ macro_rules! end_reviews_sql {
     };
 }
 
-/// The same end of the PR's active generation, on the review's own members.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const DEACTIVATE_SQL: &str = end_reviews_sql!(
+/// End the PR's active generation with error `$4` at `$5`, or at statement time
+/// when `$5` is null.
+const DEACTIVATE_SQL: &str = end_reviews_sql!(
     this_review!(),
     "$4",
     "COALESCE($5::timestamptz, statement_timestamp())"
 );
 
-/// Cancel the unfinished PR executions of host `$1` whose repository is one
-/// of `$2`, or of every repository when `$2` is null, with error `$3`, and
-/// deactivate their generations at statement time.
-pub(crate) const CANCEL_REPOSITORIES_INSTALLED_SQL: &str = "
-    UPDATE wyrd.verification_queue
-       SET status = CASE WHEN status IN ('pending', 'retrying', 'running')
-                         THEN 'cancelled' ELSE status END,
-           error = CASE WHEN status IN ('pending', 'retrying', 'running') THEN $3 ELSE error END,
-           lease_expires_at = CASE WHEN status IN ('pending', 'retrying', 'running')
-                                   THEN NULL ELSE lease_expires_at END,
-           next_attempt_at = CASE WHEN status IN ('pending', 'retrying', 'running')
-                                  THEN NULL ELSE next_attempt_at END,
-           settled_at = CASE WHEN status IN ('pending', 'retrying', 'running')
-                             THEN statement_timestamp() ELSE settled_at END,
-           pr_deactivated_at = COALESCE(pr_deactivated_at, statement_timestamp()),
-           updated_at = statement_timestamp()
-     WHERE origin = 'pull_request' AND pull_request->>'host' = $1
-       AND ($2::text[] IS NULL OR pull_request->>'repository_id' = ANY($2))
-       AND (status IN ('pending', 'retrying', 'running') OR pr_deactivated_at IS NULL)
-     RETURNING execution_id, verifier_card_uid, card_uid, sub_principal_id, act_principal_id, error,
-               status = 'cancelled' AND settled_at = statement_timestamp() AS cancelled
-";
-
-/// The same end of every active generation of those repositories, on the
-/// reviews' own members.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const CANCEL_REPOSITORIES_SQL: &str = end_reviews_sql!(
+/// End every active generation of host `$1` whose repository is one of `$2`, or
+/// of every repository when `$2` is null, with error `$3` at statement time.
+const CANCEL_REPOSITORIES_SQL: &str = end_reviews_sql!(
     "host = $1 AND ($2::text[] IS NULL OR repository_id = ANY($2))",
     "$3",
     "statement_timestamp()"
@@ -342,27 +261,11 @@ const BINDINGS_SQL: &str = "
 
 /// Every subscriber of deferred evidence for commit `$4` of repository `$3`
 /// on host `$2`: each `pull_request` binding of selected Repository Card
-/// `$1`, when one is selected, and each unfinished execution admitted for
-/// that head commit, which keeps the exact Verifier it was admitted with.
-/// One row per Verifier version and subject, in that order.
-pub(crate) const SUBSCRIBERS_INSTALLED_SQL: &str = "
-    SELECT verifier_card_uid, card_uid
-      FROM wyrd.verification_bindings
-     WHERE owner_card_uid = $1 AND activation = 'pull_request'
-    UNION
-    SELECT verifier_card_uid, card_uid
-      FROM wyrd.verification_queue
-     WHERE origin = 'pull_request' AND pull_request->>'host' = $2
-       AND pull_request->>'repository_id' = $3 AND pull_request->'head'->>'sha' = $4
-       AND status IN ('pending', 'retrying', 'running')
-     ORDER BY verifier_card_uid, card_uid
-";
-
-/// The same subscribers, whose admitted executions are the review members of
-/// that head commit, each as often as it subscribes and in no order. Each
-/// member's job is probed by its own key, never joined from the queue.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const SUBSCRIBERS_SQL: &str = "
+/// `$1`, when one is selected, and each unfinished review member admitted for
+/// that head commit, which keeps the exact Verifier it was admitted with. A
+/// subscriber appears as often as it subscribes and in no order. Each member's
+/// job is probed by its own key, never joined from the queue.
+pub(super) const SUBSCRIBERS_SQL: &str = "
     SELECT verifier_card_uid, card_uid
       FROM wyrd.verification_bindings
      WHERE owner_card_uid = $1 AND activation = 'pull_request'
@@ -378,24 +281,12 @@ pub(crate) const SUBSCRIBERS_SQL: &str = "
        AND m.review->'head'->>'sha' = $4
 ";
 
-/// Make the queued executions of Verifiers `$4` admitted for commit `$3` of
+/// Make the queued review members of Verifiers `$4` admitted for commit `$3` of
 /// repository `$2` on host `$1` due now, so a parked consumer of newly
 /// accepted evidence is claimed again at once. A reserved, running, settled,
 /// or already due execution is left as it is.
 // ponytail: also wakes a consumer in retry backoff; a parked flag if early retries ever matter.
-pub(crate) const WAKE_INSTALLED_SQL: &str = "
-    UPDATE wyrd.verification_queue
-       SET next_attempt_at = statement_timestamp(), updated_at = statement_timestamp()
-     WHERE origin = 'pull_request' AND pull_request->>'host' = $1
-       AND pull_request->>'repository_id' = $2 AND pull_request->'head'->>'sha' = $3
-       AND verifier_card_uid = ANY($4) AND status IN ('pending', 'retrying')
-       AND next_attempt_at > statement_timestamp() AND next_attempt_at <> 'infinity'
-    RETURNING execution_id
-";
-
-/// The same wake of the review members admitted for that commit.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const WAKE_SQL: &str = "
+pub(super) const WAKE_SQL: &str = "
     UPDATE wyrd.verification_queue
        SET next_attempt_at = statement_timestamp(), updated_at = statement_timestamp()
      WHERE execution_id = ANY(ARRAY(
@@ -433,36 +324,11 @@ pub(super) const REFUSE_RESERVED_SQL: &str = "
     RETURNING e.execution_id
 ";
 
-/// The newest completed review of execution `$1`'s PR that extracted its
-/// source, observed before it under the same Verifier name, preferring the exact same Verifier
-/// version: its id, its reviewed head, and whether it ran that version.
-pub(crate) const BASELINE_INSTALLED_SQL: &str = "
-    WITH current AS (
-        SELECT e.pull_request, e.pr_observed_at, e.verifier_card_uid, v.kind, v.name
-          FROM wyrd.verification_queue e
-          JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
-         WHERE e.execution_id = $1 AND e.origin = 'pull_request'
-    )
-    SELECT e.execution_id, e.pull_request->'head'->>'sha' AS head,
-           e.verifier_card_uid = c.verifier_card_uid AS same_policy
-      FROM current c
-      JOIN wyrd.verification_queue e
-        ON e.origin = 'pull_request' AND e.status = 'completed' AND e.pr_source_extracted
-       AND e.pull_request->>'host' = c.pull_request->>'host'
-       AND e.pull_request->>'repository_id' = c.pull_request->>'repository_id'
-       AND (e.pull_request->>'number')::bigint = (c.pull_request->>'number')::bigint
-       AND e.pr_observed_at < c.pr_observed_at
-      JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
-     WHERE v.kind = c.kind AND v.name = c.name
-     ORDER BY same_policy DESC, e.pr_observed_at DESC
-     LIMIT 1
-";
-
-/// The same comparison among the PR's own members, whether or not their jobs
-/// still exist: the newest extracted review under the exact Verifier version,
-/// or a row naming none when only another version extracted one.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) const BASELINE_SQL: &str = "
+/// The review execution `$1` compares its source with, among its PR's members
+/// observed before it under the same Verifier name, whether or not their jobs
+/// still exist: the newest extracted one under the exact Verifier version, or
+/// a row naming none when only another version extracted one.
+pub(super) const BASELINE_SQL: &str = "
     SELECT exact.execution_id, exact.head, exact.execution_id IS NOT NULL AS same_policy
       FROM wyrd.verification_pr_members c
       LEFT JOIN LATERAL (
@@ -928,7 +794,7 @@ impl VerifierExecutionQueue {
                 ))
                 .execute(&mut **conn.transaction())
                 .await?;
-            let rows: Vec<GenerationRow> = sqlx::query_as(conn.verification().current_review)
+            let rows: Vec<GenerationRow> = sqlx::query_as(CURRENT_SQL)
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(number)
@@ -973,7 +839,7 @@ impl VerifierExecutionQueue {
         request_key: &str,
     ) -> Result<Option<PullRequestGeneration>, SqlxError> {
         timed("pull_request_requested", async {
-            let rows: Vec<GenerationRow> = sqlx::query_as(conn.verification().requested_review)
+            let rows: Vec<GenerationRow> = sqlx::query_as(REQUESTED_SQL)
                 .bind(key.host)
                 .bind(key.repository_id.as_str())
                 .bind(key.number()?)
@@ -1026,7 +892,7 @@ impl VerifierExecutionQueue {
         (host, repository_id, commit): (&str, &RepositoryId, &str),
     ) -> Result<BTreeSet<(CardUid, CardUid)>, SqlxError> {
         timed("evidence_subscribers", async {
-            let rows = sqlx::query(conn.verification().evidence_subscribers)
+            let rows = sqlx::query(SUBSCRIBERS_SQL)
                 .bind(selected.map(CardUid::as_uuid))
                 .bind(host)
                 .bind(repository_id.as_str())
@@ -1064,7 +930,7 @@ impl VerifierExecutionQueue {
     ) -> Result<Vec<ExecutionId>, SqlxError> {
         timed("evidence_wake", async {
             let verifiers: Vec<Uuid> = verifiers.iter().map(CardUid::as_uuid).collect();
-            let rows = sqlx::query(conn.verification().wake_evidence)
+            let rows = sqlx::query(WAKE_SQL)
                 .bind(host)
                 .bind(repository_id.as_str())
                 .bind(commit)
@@ -1114,7 +980,7 @@ impl VerifierExecutionQueue {
         observed_at: DateTime<Utc>,
         end: PullRequestEnd,
     ) -> Result<Vec<CancelledExecution>, SqlxError> {
-        let rows: Vec<EndedRow> = sqlx::query_as(conn.verification().deactivate_review)
+        let rows: Vec<EndedRow> = sqlx::query_as(DEACTIVATE_SQL)
             .bind(key.host)
             .bind(key.repository_id.as_str())
             .bind(key.number()?)
@@ -1144,7 +1010,7 @@ impl VerifierExecutionQueue {
         repositories: Option<&[String]>,
     ) -> Result<Vec<CancelledExecution>, SqlxError> {
         timed("pull_request_access_lost", async {
-            let rows: Vec<EndedRow> = sqlx::query_as(conn.verification().cancel_repositories)
+            let rows: Vec<EndedRow> = sqlx::query_as(CANCEL_REPOSITORIES_SQL)
                 .bind(host)
                 .bind(repositories)
                 .bind(Json(access_lost()))
@@ -1225,22 +1091,20 @@ impl VerifierExecutionQueue {
             let mut members: Vec<ExecutionId> = jobs.iter().map(|job| job.execution_id).collect();
             if !jobs.is_empty() {
                 let queued: Vec<_> = jobs.iter().map(|job| (job, None)).collect();
-                Self::enqueue(conn, origin, &queued, Some(pins)).await?;
+                Self::enqueue(conn, origin, &queued).await?;
             }
             if !refused.is_empty() {
-                let review = Some((pins, observed_at));
-                members.extend(self.enqueue_refused(conn, origin, &refused, review).await?);
+                let recorded = self.enqueue_refused(conn, origin, &refused, Some(observed_at));
+                members.extend(recorded.await?);
             }
             // Identities were drawn in target order.
             members.sort_unstable();
-            if let Some(hold) = conn.verification().hold_members {
-                sqlx::query(hold)
-                    .bind(members.iter().map(ExecutionId::as_uuid).collect::<Vec<_>>())
-                    .bind(Json(pins))
-                    .bind(observed_at)
-                    .execute(&mut **conn.transaction())
-                    .await?;
-            }
+            sqlx::query(HOLD_MEMBERS_SQL)
+                .bind(members.iter().map(ExecutionId::as_uuid).collect::<Vec<_>>())
+                .bind(Json(pins))
+                .bind(observed_at)
+                .execute(&mut **conn.transaction())
+                .await?;
             let accepted = jobs.iter().map(|job| job.authority.attribution());
             let cancelled = self.fence_principals(conn, accepted).await?;
             Ok(Admitted {
@@ -1274,7 +1138,7 @@ impl VerifierExecutionQueue {
         execution: ExecutionId,
     ) -> Result<PullRequestBaseline, SqlxError> {
         timed("pull_request_baseline", async {
-            let row: Option<BaselineRow> = sqlx::query_as(conn.verification().review_baseline)
+            let row: Option<BaselineRow> = sqlx::query_as(BASELINE_SQL)
                 .bind(execution.as_uuid())
                 .fetch_optional(&mut **conn.transaction())
                 .await?;
@@ -1370,8 +1234,7 @@ impl VerifierExecutionQueue {
     }
 
     /// What the review member that ran `execution` keeps of it, for a caller
-    /// that found no queue row; `None` when no member did, and on a schema
-    /// where only the queue row knows.
+    /// that found no queue row; `None` when no member did.
     ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
@@ -1381,11 +1244,8 @@ impl VerifierExecutionQueue {
         conn: &mut TenantConn<'_>,
         execution: ExecutionId,
     ) -> Result<Option<PullRequestMember>, SqlxError> {
-        let Some(read) = conn.verification().review_member else {
-            return Ok(None);
-        };
         timed("pull_request_member", async {
-            let row: Option<MemberRow> = sqlx::query_as(read)
+            let row: Option<MemberRow> = sqlx::query_as(MEMBER_SQL)
                 .bind(execution.as_uuid())
                 .fetch_optional(&mut **conn.transaction())
                 .await?;
@@ -1408,8 +1268,7 @@ impl VerifierExecutionQueue {
     /// The next `limit` tenants after `after`, in key order, holding an
     /// execution of a PR generation that is not deactivated, for delivery
     /// recovery to visit, and where the next page starts, `None` after the
-    /// last. A schema that keeps reviews on their jobs answers with every
-    /// tenant at once.
+    /// last.
     ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
@@ -1422,19 +1281,16 @@ impl VerifierExecutionQueue {
         limit: u32,
     ) -> Result<(Vec<DataTenantId>, Option<DataTenantId>), SqlxError> {
         timed("pull_request_tenants", async {
-            let statements = operator.verification();
-            let mut read = sqlx::query_scalar(statements.review_tenants);
-            if statements.reviews_paged {
-                read = read
-                    .bind(after.map(|tenant| tenant.as_uuid()))
-                    .bind(i64::from(limit));
-            }
-            let rows: Vec<Uuid> = read.fetch_all(operator.pool()).await?;
+            let rows: Vec<Uuid> = sqlx::query_scalar(PULL_REQUEST_TENANTS_SQL)
+                .bind(after.map(|tenant| tenant.as_uuid()))
+                .bind(i64::from(limit))
+                .fetch_all(operator.pool())
+                .await?;
             let tenants = rows
                 .into_iter()
                 .map(|tenant| stored(DataTenantId::new(tenant)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let full = statements.reviews_paged && tenants.len() == limit as usize;
+            let full = tenants.len() == limit as usize;
             let next = tenants.last().copied().filter(|_| full);
             Ok((tenants, next))
         })
@@ -1444,8 +1300,7 @@ impl VerifierExecutionQueue {
     /// The next `limit` executions after `after` of each of the tenant's PRs'
     /// newest generation that is not deactivated: the executions whose GitHub
     /// delivery may still be outstanding, oldest observation first. With them,
-    /// where the next page starts, `None` after the last. A schema that keeps
-    /// reviews on their jobs answers with every execution at once.
+    /// where the next page starts, `None` after the last.
     ///
     /// # Errors
     /// Returns the database error when the read fails, or a decode error when
@@ -1457,20 +1312,17 @@ impl VerifierExecutionQueue {
         limit: u32,
     ) -> Result<(Vec<ExecutionId>, Option<CurrentExecutionCursor>), SqlxError> {
         timed("pull_request_current", async {
-            let statements = conn.verification();
-            let mut read = sqlx::query(statements.current_reviews);
-            if statements.reviews_paged {
-                read = read
-                    .bind(after.map(|last| last.observed_at))
-                    .bind(after.map(|last| last.execution_id.as_uuid()))
-                    .bind(i64::from(limit));
-            }
-            let rows = read.fetch_all(&mut **conn.transaction()).await?;
+            let rows = sqlx::query(CURRENT_EXECUTIONS_SQL)
+                .bind(after.map(|last| last.observed_at))
+                .bind(after.map(|last| last.execution_id.as_uuid()))
+                .bind(i64::from(limit))
+                .fetch_all(&mut **conn.transaction())
+                .await?;
             let executions = rows
                 .iter()
                 .map(|row| stored(ExecutionId::new(row.try_get("execution_id")?)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let full = statements.reviews_paged && rows.len() == limit as usize;
+            let full = rows.len() == limit as usize;
             let next = rows
                 .last()
                 .zip(executions.last())

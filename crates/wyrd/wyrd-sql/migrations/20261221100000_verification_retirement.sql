@@ -1,8 +1,9 @@
--- The prospective `verification_retirement` migration.
+-- Producer-owned verification state.
 --
--- Not registered: it is outside `migrations/` and applied only to isolated
--- fixture stores with no verification history, until every change it needs is
--- here. A populated dispatch table refuses it.
+-- Submissions, schedules, groups and pull request reviews each keep what they
+-- decide with. The queue keeps only what coordinates a job, whoever produced
+-- it. Fresh installations only: stop every writer first. A populated dispatch
+-- table refuses this migration.
 
 -- ---------------------------------------------------------------------------
 -- Self-contained Operator dispatches
@@ -120,9 +121,6 @@ ALTER TABLE wyrd.verification_queue
     DROP CONSTRAINT verifier_executions_refused_shape,
     DROP COLUMN group_snapshot_sha256,
     DROP COLUMN group_verdict,
-    ADD CONSTRAINT verifier_executions_group_shape CHECK (
-        origin <> 'group' OR group_id IS NOT NULL
-    ),
     ADD CONSTRAINT verifier_executions_refused_shape CHECK (
         authority IS NOT NULL
         OR (status = 'errored' AND attempts = 0
@@ -209,6 +207,36 @@ ALTER TABLE wyrd.verification_queue
     DROP COLUMN pr_observed_at,
     DROP COLUMN pr_deactivated_at,
     DROP COLUMN pr_source_extracted;
+
+-- ---------------------------------------------------------------------------
+-- Producer-neutral jobs
+-- ---------------------------------------------------------------------------
+-- `origin` records who produced a job and decides nothing about it. What
+-- remains is the shape every job shares: its cause is whole or absent, and it
+-- judges one observation window, one record, or an input the caller supplied.
+DROP INDEX wyrd.verifier_runs_observation_ordinal;
+DROP INDEX wyrd.verifier_runs_observation_record;
+
+ALTER TABLE wyrd.verification_queue
+    DROP CONSTRAINT verifier_executions_origin_check,
+    DROP CONSTRAINT verifier_executions_live_origin,
+    DROP CONSTRAINT verifier_executions_run_shape,
+    DROP CONSTRAINT verifier_executions_input_shape,
+    DROP CONSTRAINT verifier_runs_check2,
+    DROP CONSTRAINT verifier_runs_check3,
+    DROP CONSTRAINT verifier_runs_check5,
+    DROP CONSTRAINT verifier_runs_observation_ordinal_shape,
+    ADD CONSTRAINT verification_queue_cause_shape CHECK (
+        num_nulls(cause_trace_id, cause_span_id, cause_sampled) = 3
+        OR (num_nulls(cause_trace_id, cause_span_id, cause_sampled) = 0
+            AND octet_length(cause_trace_id) = 16 AND octet_length(cause_span_id) = 8)
+    ),
+    ADD CONSTRAINT verification_queue_input_shape CHECK (
+        num_nulls(window_start, window_end) IN (0, 2)
+        AND num_nulls(input_record_id, input_event_time) IN (0, 2)
+        AND (window_start IS NULL OR input_record_id IS NULL)
+        AND (window_start IS NULL OR window_start < window_end)
+    );
 
 -- ---------------------------------------------------------------------------
 -- Fenced completion

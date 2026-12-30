@@ -1,19 +1,8 @@
-//! Pull request reviews kept by their members on the prospective retirement
-//! schema: whole admission, and every read of them once their jobs are gone.
+//! Pull request reviews kept by their members: whole admission, and every read of them once their jobs are gone.
 
 use std::time::Duration as Wait;
 
 use super::*;
-
-/// A started fixture on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when it cannot start.
-async fn retirement() -> PgFixture {
-    PgFixture::start_with_verification_retirement()
-        .await
-        .expect("retirement fixture starts")
-}
 
 /// Remove every settled job, and return how many.
 ///
@@ -53,7 +42,7 @@ fn members(generation: &PullRequestGeneration) -> Vec<ExecutionId> {
 /// Panics when a rollback leaves a part of it, or a commit misses one.
 #[tokio::test]
 async fn a_generation_is_admitted_whole_or_not_at_all() {
-    let fixture = retirement().await;
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let repository = RepositoryId::new("42").expect("valid repository id");
@@ -183,7 +172,7 @@ impl End {
 /// Panics when ended work is activated or claimed.
 #[tokio::test]
 async fn a_late_input_never_revives_the_reservation_it_races() {
-    let fixture = retirement().await;
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -252,7 +241,7 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
     let span = || tracing::info_span!("measured");
     let mut writes = Vec::new();
     for count in [1_usize, 50] {
-        let fixture = retirement().await;
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let other = fixture
             .seed_additional_tenant("review-members-other")
             .await
@@ -421,56 +410,50 @@ async fn reviews_are_read_without_their_jobs_in_one_statement_at_any_size() {
 
 /// Recovery walks the executions due for delivery a page at a time: the oldest
 /// generation first, each execution once, however the pages cut a generation,
-/// and nothing after the last. A superseded generation is never listed. Where
-/// jobs keep the reviews, the first answer holds them all, in the same order.
+/// and nothing after the last. A superseded generation is never listed.
 ///
 /// # Panics
 /// Panics when a page repeats, misses or reorders an execution.
 #[tokio::test]
 async fn reviews_due_for_delivery_are_walked_in_pages() {
-    for (fixture, paged) in [
-        (PgFixture::start().await.expect("fixture starts"), false),
-        (retirement().await, true),
-    ] {
-        let actor = actor(fixture.data_tenant_id());
-        let queue = VerifierExecutionQueue::default();
-        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-        let (_, bindings) = repository_with_bindings(&mut conn, &actor, 3).await;
-        let targets = pr_targets(&mut conn, actor.id, &bindings).await;
-        let mut expected = Vec::new();
-        for (number, head) in [(9, "a"), (8, "a"), (7, "a"), (7, "c")] {
-            let observed = database_now(&mut conn).await;
-            let mut pins = pins(head);
-            pins.source.number = number;
-            let (mut reserved, superseded) = queue
-                .reserve_pull_request(&mut conn, &pins, observed, &targets)
-                .await
-                .expect("the generation reserves")
-                .outcome;
-            let replaced: Vec<_> = superseded.iter().map(|ended| ended.execution_id).collect();
-            expected.retain(|execution| !replaced.contains(execution));
-            reserved.sort_unstable();
-            expected.extend(reserved);
-        }
-        assert_eq!(expected.len(), 9);
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let actor = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (_, bindings) = repository_with_bindings(&mut conn, &actor, 3).await;
+    let targets = pr_targets(&mut conn, actor.id, &bindings).await;
+    let mut expected = Vec::new();
+    for (number, head) in [(9, "a"), (8, "a"), (7, "a"), (7, "c")] {
+        let observed = database_now(&mut conn).await;
+        let mut pins = pins(head);
+        pins.source.number = number;
+        let (mut reserved, superseded) = queue
+            .reserve_pull_request(&mut conn, &pins, observed, &targets)
+            .await
+            .expect("the generation reserves")
+            .outcome;
+        let replaced: Vec<_> = superseded.iter().map(|ended| ended.execution_id).collect();
+        expected.retain(|execution| !replaced.contains(execution));
+        reserved.sort_unstable();
+        expected.extend(reserved);
+    }
+    assert_eq!(expected.len(), 9);
 
-        for limit in [1, 2, 9] {
-            let (mut walked, mut after) = (Vec::new(), None);
-            loop {
-                let (page, next) = queue
-                    .current_pull_request_executions(&mut conn, after, limit)
-                    .await
-                    .expect("a page reads");
-                assert!(!paged || page.len() <= limit as usize, "{page:?}");
-                walked.extend(page);
-                after = next;
-                if after.is_none() {
-                    break;
-                }
-                assert!(paged, "one answer holds them all");
+    for limit in [1, 2, 9] {
+        let (mut walked, mut after) = (Vec::new(), None);
+        loop {
+            let (page, next) = queue
+                .current_pull_request_executions(&mut conn, after, limit)
+                .await
+                .expect("a page reads");
+            assert!(page.len() <= limit as usize, "{page:?}");
+            walked.extend(page);
+            after = next;
+            if after.is_none() {
+                break;
             }
-            assert_eq!(walked, expected, "{limit}");
         }
+        assert_eq!(walked, expected, "{limit}");
     }
 }
 
@@ -486,7 +469,7 @@ async fn reviews_due_for_delivery_are_walked_in_pages() {
 async fn tenants_due_for_delivery_are_walked_in_pages() {
     let capture = StatementCapture::installed(&["measured"]);
     for count in [1_usize, 50] {
-        let fixture = retirement().await;
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         let mut tenants = Vec::new();
         for index in 0..count + 2 {
@@ -566,7 +549,7 @@ async fn evidence_reaches_the_members_of_its_commit_in_one_statement_at_any_size
     let head = "a".repeat(40);
     let commit = ("github.com", &repository, head.as_str());
     for count in [1_usize, 50] {
-        let fixture = retirement().await;
+        let fixture = PgFixture::start().await.expect("fixture starts");
         let other = fixture
             .seed_additional_tenant("evidence-members-other")
             .await

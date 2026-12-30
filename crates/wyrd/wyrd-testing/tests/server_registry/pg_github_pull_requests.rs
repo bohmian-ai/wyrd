@@ -263,12 +263,13 @@ impl Deployment {
             .await
             .expect("tenant connection opens");
         let rows = sqlx::query_as::<_, Row>(
-            "SELECT execution_id, status, error->>'code' AS code,
-                    pull_request->'head'->>'sha' AS head,
-                    next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
-               FROM wyrd.verification_queue
-              WHERE origin = 'pull_request' AND (pull_request->>'number')::bigint = $1
-              ORDER BY pr_observed_at, binding_id",
+            "SELECT e.execution_id, e.status, e.error->>'code' AS code,
+                    m.review->'head'->>'sha' AS head,
+                    e.next_attempt_at IS NOT DISTINCT FROM 'infinity' AS reserved
+               FROM wyrd.verification_queue e
+               JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
+              WHERE m.pr_number = $1
+              ORDER BY m.observed_at, m.binding_id",
         )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
@@ -453,10 +454,11 @@ impl Deployment {
         let rows = sqlx::query_as(
             "SELECT v.name, v.version, o.version
                FROM wyrd.verification_queue e
+               JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                JOIN wyrd.cards o ON o.card_uid = e.owner_card_uid
-              WHERE e.origin = 'pull_request' AND (e.pull_request->>'number')::bigint = $1
-              ORDER BY e.pr_observed_at, e.binding_id",
+              WHERE m.pr_number = $1
+              ORDER BY m.observed_at, m.binding_id",
         )
         .bind(i64::try_from(number).expect("small"))
         .fetch_all(&mut **conn.transaction())
@@ -478,12 +480,13 @@ impl Deployment {
         let mut conn = self.conn().await;
         let (observed_at, pins, owner, verifier, subject): (_, Value, Uuid, Value, Value) =
             sqlx::query_as(
-                "SELECT e.pr_observed_at, e.pull_request, e.owner_card_uid,
+                "SELECT m.observed_at, m.review, e.owner_card_uid,
                         jsonb_build_object('kind', v.kind, 'name', v.name,
                                            'version', v.version, 'uid', v.card_uid),
                         jsonb_build_object('kind', s.kind, 'name', s.name,
                                            'version', s.version, 'uid', s.card_uid)
                    FROM wyrd.verification_queue e
+                   JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
                    JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                    JOIN wyrd.cards s ON s.card_uid = e.card_uid
                   WHERE e.execution_id = $1",
@@ -3046,10 +3049,10 @@ impl Deployment {
     }
 
     /// Every frozen member of the tenant's reviews, by generation and then
-    /// binding, as the retirement schema holds them.
+    /// binding.
     ///
     /// # Panics
-    /// Panics when the read fails, as it does on the installed schema.
+    /// Panics when the read fails.
     async fn members(&self) -> Vec<Member> {
         let mut conn = self.conn().await;
         let members = sqlx::query_as(
@@ -3252,8 +3255,7 @@ async fn explicit_review_requests_admit_new_generations_and_replay_by_key() {
 async fn a_review_replays_by_delivery_and_key_after_its_jobs_are_removed() {
     use wyrd_runtime::Permission;
 
-    let deployment =
-        Deployment::launch(WyrdTestServerBuilder::with_verification_retirement_for_test).await;
+    let deployment = Deployment::launch(|builder| builder).await;
     let open = PullRequest::open(REPOSITORY, "b1", "s1");
     deployment.mock.set_pull_request(REPOSITORY, 32, open);
     let (status, opened) = deployment.send(32, "opened").await;

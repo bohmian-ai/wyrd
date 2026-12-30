@@ -4,7 +4,8 @@
 //!
 //! Delivery runs in the background once the runner settles or parks an
 //! execution, and again for every current PR execution when the server
-//! starts. It reads only the execution's accepted state, its selected
+//! starts, listing tenants and their review members a bounded page at a time.
+//! It reads only the execution's accepted state, its selected
 //! result and the extraction its source was pinned by; it never recomputes
 //! verification and never changes the verdict.
 //!

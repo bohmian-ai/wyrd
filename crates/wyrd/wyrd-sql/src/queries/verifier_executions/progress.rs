@@ -456,13 +456,12 @@ mod pg_tests {
         sqlx::query(
             "INSERT INTO wyrd.verification_queue (
                  execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
-                 origin, owner_card_uid, binding_id, trigger_digest, pull_request,
-                 pr_observed_at, sub_principal_id, act_principal_id, authority, status, attempts, max_attempts, next_attempt_at,
+                 origin, owner_card_uid, binding_id, trigger_digest, sub_principal_id,
+                 act_principal_id, authority, status, attempts, max_attempts, next_attempt_at,
                  created_at, updated_at, admission_at)
              SELECT gen_random_uuid(), $1, gen_random_uuid(), '1.0.0', gen_random_uuid(),
                     'pull_request', gen_random_uuid(), gen_random_uuid(), 'd',
-                    jsonb_build_object('host', 'github.com', 'repository_id', '42', 'number', g),
-                    now(), $2, $2, '{}', 'pending', 0, 3, 'infinity', now(), now(), now()
+                    $2, $2, '{}', 'pending', 0, 3, 'infinity', now(), now(), now()
                FROM generate_series(1, $3) AS g",
         )
         .bind(fixture.data_tenant_id().as_uuid())

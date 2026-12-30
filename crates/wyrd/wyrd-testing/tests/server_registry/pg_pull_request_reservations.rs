@@ -53,9 +53,10 @@ impl Deployment {
     async fn selections(&self, number: i64) -> Vec<Option<i64>> {
         let mut conn = self.conn().await;
         sqlx::query_scalar(
-            "SELECT accepted_revision FROM wyrd.verification_queue
-              WHERE origin = 'pull_request' AND (pull_request->>'number')::bigint = $1
-              ORDER BY pr_observed_at, binding_id",
+            "SELECT e.accepted_revision FROM wyrd.verification_queue e
+               JOIN wyrd.verification_pr_members m ON m.execution_id = e.execution_id
+              WHERE m.pr_number = $1
+              ORDER BY m.observed_at, m.binding_id",
         )
         .bind(number)
         .fetch_all(&mut **conn.transaction())
@@ -96,7 +97,8 @@ impl Deployment {
         let pool = self.server.pg_fixture().superuser_pool();
         sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM wyrd.verification_queue
-                      WHERE (pull_request->>'number')::bigint = $1
+                       JOIN wyrd.verification_pr_members USING (data_tenant_id, execution_id)
+                      WHERE pr_number = $1
                         AND (result_id IS NOT NULL OR attempts > 0))
                   + (SELECT count(*) FROM wyrd.operator_dispatches)",
         )
@@ -380,8 +382,9 @@ async fn a_member_refused_before_its_acknowledgement_stays_refused() {
             "SELECT c.name, q.execution_id, q.error->>'code', q.accepted_revision,
                     q.attempts, q.authority
                FROM wyrd.verification_queue q
+               JOIN wyrd.verification_pr_members m ON m.execution_id = q.execution_id
                JOIN wyrd.cards c ON c.card_uid = q.verifier_card_uid
-              WHERE (q.pull_request->>'number')::bigint = 9 ORDER BY c.name",
+              WHERE m.pr_number = 9 ORDER BY c.name",
         )
         .fetch_all(&pool)
         .await

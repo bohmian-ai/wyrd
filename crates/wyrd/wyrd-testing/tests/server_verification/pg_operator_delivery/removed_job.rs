@@ -1,9 +1,8 @@
 //! Delivery of a scheduled failure whose completed job is gone.
 //!
-//! Each journey runs on a database with the prospective
-//! `verification_retirement` migration, holds the dispatches of a real
-//! scheduled failure pending, removes the completed job as a fixture, and
-//! restarts the server inside the five-minute delivery deadline.
+//! Each journey holds the dispatches of a real scheduled failure pending,
+//! removes the completed job as a fixture, and restarts the server inside the
+//! five-minute delivery deadline.
 
 use wyrd_runtime::builtin_roles::BUILTIN_ROLES;
 
@@ -64,16 +63,13 @@ impl Delivery {
         conn.commit().await.expect("the change commits");
     }
 
-    /// Start a server on the retirement schema with the providers connected
-    /// and accepting everything, and check the server is connected to that
-    /// schema.
+    /// Start a server with the providers connected and accepting everything.
     ///
     /// # Panics
-    /// Panics when startup fails or the server sees another schema.
-    async fn start_retired() -> Self {
-        let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
+    /// Panics when startup fails.
+    async fn start_accepting() -> Self {
+        let builder = WyrdTestServer::builder();
         let delivery = Box::pin(Self::boot_from(builder)).await.connected().await;
-        delivery.require_retired().await;
         Mock::given(method("POST"))
             .and(path("/slack"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
@@ -84,30 +80,6 @@ impl Delivery {
             .mount(&delivery.mock)
             .await;
         delivery
-    }
-
-    /// Require that the server's own connection resolves only the
-    /// retirement schema's completion function.
-    ///
-    /// # Panics
-    /// Panics when it does not.
-    async fn require_retired(&self) {
-        let mut conn = self
-            .server
-            .tenant_conn_for(self.server.data_tenant_id())
-            .await
-            .expect("tenant connection opens");
-        let signatures: Vec<String> = sqlx::query_scalar(
-            "SELECT pg_get_function_identity_arguments(oid) FROM pg_proc \
-              WHERE proname = 'complete_verifier_executions'",
-        )
-        .fetch_all(&mut **conn.transaction())
-        .await
-        .expect("functions read");
-        assert_eq!(
-            signatures,
-            ["p_executions uuid[], p_tokens uuid[], p_results uuid[]"]
-        );
     }
 
     /// Run the one due occurrence to its failed verdict on a runtime with no
@@ -155,7 +127,7 @@ impl Delivery {
     /// providers in a new process that never saw the removed jobs.
     ///
     /// # Panics
-    /// Panics when the server does not restart on the retirement schema.
+    /// Panics when the server does not restart.
     async fn restarted(self) -> Self {
         let builder =
             WyrdTestServer::builder().with_provider_endpoints_for_test(endpoints(&self.mock));
@@ -172,14 +144,12 @@ impl Delivery {
         else {
             panic!("admin bootstrap returned a machine");
         };
-        let restarted = Self {
+        Self {
             server,
             seed,
             jwt,
             ..self
-        };
-        restarted.require_retired().await;
-        restarted
+        }
     }
 
     /// Require that no job is left in the queue.
@@ -207,7 +177,7 @@ impl Delivery {
 /// not served, or cancellation changes anything.
 #[tokio::test]
 async fn a_scheduled_failure_is_delivered_after_its_job_is_removed() {
-    let delivery = Delivery::start_retired().await;
+    let delivery = Delivery::start_accepting().await;
     let posted = delivery.reaction("posted", slack("C0123456789")).await;
     let hooked = delivery
         .reaction("hooked", hook(&delivery.mock.uri(), "/hook"))
@@ -279,7 +249,7 @@ async fn a_scheduled_failure_is_delivered_after_its_job_is_removed() {
 /// differently.
 #[tokio::test]
 async fn a_removed_job_still_bounds_its_dispatch_authority() {
-    let delivery = Delivery::start_retired().await;
+    let delivery = Delivery::start_accepting().await;
     delivery.silent_role().await;
     let revoked = delivery.reaction("revoked", slack("CREVOKED")).await;
     let widened = delivery.reaction("widened", slack("CWIDENED")).await;

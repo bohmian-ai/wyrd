@@ -291,8 +291,9 @@ async fn publish_evidence(
     path = "/verification/enqueue",
     request_body = VerificationRequest,
     params(("Idempotency-Key" = Option<String>, Header, description = "Optional opaque retry key, \
-        scoped to the caller. The same key and body return the original execution_id, and a \
-        different body is refused with 409. Without a key every request starts a new execution")),
+        scoped to the caller. Until five minutes after the execution ends, the same key and body \
+        return its execution_id, and a different body is refused with 409. After that the key \
+        starts a new execution. Without a key every request starts one.")),
     responses(
         (status = 429, description = "An exhausted tenant bifrost_ingress budget rejects new work; \
           details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),

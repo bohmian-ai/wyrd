@@ -1,5 +1,4 @@
-//! Fenced completion and the dispatches it creates, on the installed schema
-//! and on the prospective retirement schema.
+//! Fenced completion and the dispatches it creates.
 
 use super::*;
 use sqlx::types::Json;
@@ -12,7 +11,9 @@ use sqlx::types::Json;
 /// # Panics
 /// Panics when dispatch fan-out differs or the status projection carries a
 /// verdict.
-async fn dispatches_each_distinct_operator_once(fixture: PgFixture) {
+#[tokio::test]
+async fn failed_binding_runs_dispatch_each_distinct_operator_once() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture
@@ -133,29 +134,6 @@ async fn dispatches_each_distinct_operator_once(fixture: PgFixture) {
     assert_eq!(dispatches, 2);
 }
 
-/// [`dispatches_each_distinct_operator_once`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn failed_binding_runs_dispatch_each_distinct_operator_once() {
-    dispatches_each_distinct_operator_once(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`dispatches_each_distinct_operator_once`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn failed_binding_runs_dispatch_each_distinct_operator_once_after_retirement() {
-    dispatches_each_distinct_operator_once(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
 /// One batch completes many executions with exactly the effects of
 /// completing each alone: a failed binding run dispatches each of its
 /// Operators once, a passed submission dispatches nothing, and a completion
@@ -168,7 +146,9 @@ async fn failed_binding_runs_dispatch_each_distinct_operator_once_after_retireme
 ///
 /// # Panics
 /// Panics when a settlement, status, stored result, or dispatch differs.
-async fn batch_completes_like_complete(fixture: PgFixture) {
+#[tokio::test]
+async fn a_batch_completes_many_executions_like_complete() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let actor = actor(tenant);
     let queue = VerifierExecutionQueue::default();
@@ -363,35 +343,14 @@ async fn batch_completes_like_complete(fixture: PgFixture) {
     );
 }
 
-/// [`batch_completes_like_complete`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn a_batch_completes_many_executions_like_complete() {
-    batch_completes_like_complete(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`batch_completes_like_complete`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn a_batch_completes_many_executions_like_complete_after_retirement() {
-    batch_completes_like_complete(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
 /// Batched completion records each execution's extracted source exactly as
 /// single completion does, and an identical replay keeps it.
 ///
 /// # Panics
 /// Panics when a recorded fact differs.
-async fn completion_records_extracted_source(fixture: PgFixture) {
+#[tokio::test]
+async fn batched_and_single_completion_record_extracted_source_alike() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -443,29 +402,6 @@ async fn completion_records_extracted_source(fixture: PgFixture) {
     assert_eq!(replayed, recorded, "identical replay preserves each fact");
 }
 
-/// [`completion_records_extracted_source`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn batched_and_single_completion_record_extracted_source_alike() {
-    completion_records_extracted_source(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`completion_records_extracted_source`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn batched_and_single_completion_record_extracted_source_alike_after_retirement() {
-    completion_records_extracted_source(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
 /// Acknowledged source activity schedules one pending row per matching
 /// binding and group, due exactly `after` past database time — a one-year
 /// `after` included, and `1d` equal to `24h` across a session time zone's
@@ -482,7 +418,9 @@ async fn batched_and_single_completion_record_extracted_source_alike_after_retir
 /// # Panics
 /// Panics when scheduling, snapshot identity, the pinned input,
 /// verdict-change dispatch, or the refused shape differs.
-async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
+#[tokio::test]
+async fn group_snapshots_are_idempotent_and_react_in_settlement_order() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -886,11 +824,10 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         .consume_group(&mut conn, &due)
         .await
         .expect("row consumed");
-    let shape: (String, bool, bool, bool, bool, bool, i32) = sqlx::query_as(
-        "SELECT status, authority IS NULL, to_jsonb(q) ->> 'group_snapshot_sha256' IS NULL,
-                result_id IS NULL, settled_at IS NOT NULL,
+    let shape: (String, bool, bool, bool, bool, i32) = sqlx::query_as(
+        "SELECT status, authority IS NULL, result_id IS NULL, settled_at IS NOT NULL,
                 lease_token IS NULL AND next_attempt_at IS NULL, attempts
-           FROM wyrd.verification_queue q WHERE execution_id = $1",
+           FROM wyrd.verification_queue WHERE execution_id = $1",
     )
     .bind(refused.as_uuid())
     .fetch_one(&mut **conn.transaction())
@@ -898,8 +835,8 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
     .expect("the refusal reads");
     assert_eq!(
         shape,
-        ("errored".to_owned(), true, true, true, true, true, 0),
-        "terminal, authority-free, unpinned, and unleased"
+        ("errored".to_owned(), true, true, true, true, 0),
+        "terminal, authority-free, and unleased"
     );
     let status = queue
         .execution_status(&mut conn, refused)
@@ -935,18 +872,7 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         "the refusal consumed its group"
     );
     // An otherwise valid refusal admits no runnable status or any input,
-    // window, record, or snapshot field, malformed or not. Only the installed
-    // schema keeps a snapshot on the row.
-    let keeps_snapshot: bool = sqlx::query_scalar(
-        "SELECT to_jsonb(q) ? 'group_snapshot_sha256' FROM wyrd.verification_queue q
-          WHERE execution_id = $1",
-    )
-    .bind(refused.as_uuid())
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("the row's columns read");
-    let snapshot = "UPDATE wyrd.verification_queue
-            SET group_snapshot_sha256 = '\\x00' WHERE execution_id = $1";
+    // window or record field, malformed or not.
     for change in [
         "UPDATE wyrd.verification_queue
             SET status = 'pending', error = NULL, settled_at = NULL,
@@ -960,10 +886,7 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
         "UPDATE wyrd.verification_queue
             SET input_record_id = 'record', input_event_time = statement_timestamp()
           WHERE execution_id = $1",
-    ]
-    .into_iter()
-    .chain(keeps_snapshot.then_some(snapshot))
-    {
+    ] {
         let mut attempt = sqlx::Connection::begin(&mut **conn.transaction())
             .await
             .expect("nested transaction begins");
@@ -983,30 +906,6 @@ async fn group_snapshots_react_in_settlement_order(fixture: PgFixture) {
             .await
             .expect("nested transaction rolls back");
     }
-}
-
-/// [`group_snapshots_react_in_settlement_order`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn group_snapshots_are_idempotent_and_react_in_settlement_order() {
-    group_snapshots_react_in_settlement_order(PgFixture::start().await.expect("fixture starts"))
-        .await;
-}
-
-/// [`group_snapshots_react_in_settlement_order`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn group_snapshots_are_idempotent_and_react_in_settlement_order_after_retirement() {
-    group_snapshots_react_in_settlement_order(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
 }
 
 /// The one baseline each of a tenant's groups holds: the execution, verdict
@@ -1072,9 +971,7 @@ async fn changes(
 async fn a_group_verdict_is_compared_after_its_baselines_job_is_removed() {
     use VerificationVerdict::{Failed, Inconclusive, Passed};
 
-    let fixture = PgFixture::start_with_verification_retirement()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let operators = ["sha256:operator", "sha256:pager"];
@@ -1218,7 +1115,9 @@ async fn a_group_verdict_is_compared_after_its_baselines_job_is_removed() {
 ///
 /// # Panics
 /// Panics when any transition, fence, or ceiling differs.
-async fn delivery_obeys_budget_deadline_and_fencing(fixture: PgFixture) {
+#[tokio::test]
+async fn dispatch_delivery_obeys_budget_deadline_and_fencing() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let executions = VerifierExecutionQueue::default();
     let dispatches = OperatorDispatchQueue::default();
@@ -1354,37 +1253,15 @@ async fn delivery_obeys_budget_deadline_and_fencing(fixture: PgFixture) {
     assert_eq!(status.state.status, VerificationExecutionStatus::Completed);
 }
 
-/// [`delivery_obeys_budget_deadline_and_fencing`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn dispatch_delivery_obeys_budget_deadline_and_fencing() {
-    delivery_obeys_budget_deadline_and_fencing(PgFixture::start().await.expect("fixture starts"))
-        .await;
-}
-
-/// [`delivery_obeys_budget_deadline_and_fencing`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn dispatch_delivery_obeys_budget_deadline_and_fencing_after_retirement() {
-    delivery_obeys_budget_deadline_and_fencing(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
 /// A dispatch whose deadline has passed is failed once by the exhaustion pass,
 /// which returns it for recording, and is never handed to a worker; the
 /// deadline is PostgreSQL's creation time plus the bound duration.
 ///
 /// # Panics
 /// Panics when an expired dispatch is claimed or not failed.
-async fn expired_deadline_fails_without_a_claim(fixture: PgFixture) {
+#[tokio::test]
+async fn expired_dispatch_deadline_fails_without_a_claim() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let executions = VerifierExecutionQueue::default();
     let expired = OperatorDispatchQueue::new(
@@ -1428,66 +1305,18 @@ async fn expired_deadline_fails_without_a_claim(fixture: PgFixture) {
     }));
 }
 
-/// [`expired_deadline_fails_without_a_claim`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn expired_dispatch_deadline_fails_without_a_claim() {
-    expired_deadline_fails_without_a_claim(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`expired_deadline_fails_without_a_claim`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn expired_dispatch_deadline_fails_without_a_claim_after_retirement() {
-    expired_deadline_fails_without_a_claim(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
-/// What every migration left of fenced completion: whether the superseded
-/// signature exists, and who may execute the current one.
-///
-/// # Panics
-/// Panics when the function catalog cannot be read.
-async fn completion_functions(fixture: &PgFixture) -> Vec<(i16, Option<String>)> {
-    sqlx::query_as(
-        "SELECT pronargs, proacl::text FROM pg_proc
-          WHERE pronamespace = 'wyrd'::regnamespace AND proname = 'complete_verifier_executions'",
-    )
-    .fetch_all(&fixture.superuser_pool().expect("superuser pool"))
-    .await
-    .expect("functions read")
-}
-
-/// On the retirement schema a dispatch needs nothing of the execution that
-/// created it: once the completed job is removed, a claim still carries the
-/// owner, origin, principals and accepted authority the job froze, one
+/// A dispatch needs nothing of the execution that created it: once the
+/// completed job is removed, a claim still carries the owner, origin, principals and accepted authority the job froze, one
 /// dispatch delivers without touching its sibling, the sibling fails at its
 /// deadline still attributed to the same principals, and another tenant sees
-/// neither. The retired completion signature is gone and its replacement
-/// keeps the same grants.
+/// neither.
 ///
 /// # Panics
 /// Panics when the removal is refused, a removed job strands or changes a
-/// dispatch, a tenant boundary leaks, or the function's grants differ.
+/// dispatch, or a tenant boundary leaks.
 #[tokio::test]
 async fn a_dispatch_outlives_its_removed_execution() {
-    let installed = PgFixture::start().await.expect("fixture starts");
-    let fixture = PgFixture::start_with_verification_retirement()
-        .await
-        .expect("retirement fixture starts");
-    let [(4, granted)] = &completion_functions(&installed).await[..] else {
-        panic!("the installed schema has one completion function");
-    };
-    assert_eq!(completion_functions(&fixture).await, [(3, granted.clone())]);
-
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let other = fixture
         .seed_additional_tenant("dispatches-other")
         .await
@@ -1612,7 +1441,6 @@ async fn seed_leased(fixture: &PgFixture, binding: BindingId, claimed: Execution
                         'window_end', q.window_end - n * INTERVAL '1 day')
                     || CASE WHEN n = 51 THEN jsonb_build_object(
                             'origin', 'group', 'group_id', 'seeded',
-                            'group_snapshot_sha256', '\\x' || repeat('00', 32),
                             'window_start', NULL, 'window_end', NULL)
                         WHEN n > 51 THEN jsonb_build_object(
                             'status', 'completed', 'result_id', gen_random_uuid(),
@@ -1669,7 +1497,9 @@ fn plan_nodes(plan: &Value) -> Vec<&Value> {
 /// # Panics
 /// Panics when a completion is not applied, the statement count depends on the
 /// batch size, or a statement scans a table or handles rows beyond its batch.
-async fn batch_costs_the_same_at_any_size(fixture: PgFixture) {
+#[tokio::test]
+async fn a_completion_batch_costs_the_same_statements_at_any_size() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let capture = StatementCapture::installed(&["measured"]);
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
@@ -1769,27 +1599,4 @@ async fn batch_costs_the_same_at_any_size(fixture: PgFixture) {
             .await
             .expect("the explained batch rolls back");
     }
-}
-
-/// [`batch_costs_the_same_at_any_size`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn a_completion_batch_costs_the_same_statements_at_any_size() {
-    batch_costs_the_same_at_any_size(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`batch_costs_the_same_at_any_size`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn a_completion_batch_costs_the_same_statements_at_any_size_after_retirement() {
-    batch_costs_the_same_at_any_size(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
 }

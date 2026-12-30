@@ -938,7 +938,9 @@ async fn unrunnable_targets_are_refused() {
 ///
 /// # Panics
 /// Panics when any keyed outcome, row count, or state differs.
-async fn keys_replay_conflict_and_scope(fixture: PgFixture) {
+#[tokio::test]
+async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let (alice, bob, carol) = (actor(tenant), actor(tenant), actor(tenant));
     let queue = VerifierExecutionQueue::default();
@@ -1065,29 +1067,6 @@ async fn keys_replay_conflict_and_scope(fixture: PgFixture) {
     assert_eq!(execution_count(&mut conn).await, 5, "only one is queued");
 }
 
-/// [`keys_replay_conflict_and_scope`] on the installed schema.
-///
-/// # Panics
-/// As [`keys_replay_conflict_and_scope`].
-#[tokio::test]
-async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
-    keys_replay_conflict_and_scope(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`keys_replay_conflict_and_scope`] on the retirement schema.
-///
-/// # Panics
-/// As [`keys_replay_conflict_and_scope`].
-#[tokio::test]
-async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor_after_retirement() {
-    keys_replay_conflict_and_scope(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts"),
-    )
-    .await;
-}
-
 /// Another tenant's keyed submission, or one that names another tenant's
 /// Cards, never replays or conflicts with this tenant's executions.
 ///
@@ -1140,7 +1119,9 @@ async fn keyed_submissions_are_tenant_scoped() {
 /// # Panics
 /// Panics when the later writer does not wait, decides without seeing the
 /// committed original, or queues an execution.
-async fn keyed_writers_serialize(fixture: PgFixture) {
+#[tokio::test]
+async fn concurrent_keyed_writers_serialize_on_the_key() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let alice = actor(tenant);
     let queue = VerifierExecutionQueue::default();
@@ -1196,29 +1177,6 @@ async fn keyed_writers_serialize(fixture: PgFixture) {
     assert_eq!(execution_count(&mut probe).await, 1);
 }
 
-/// [`keyed_writers_serialize`] on the installed schema.
-///
-/// # Panics
-/// As [`keyed_writers_serialize`].
-#[tokio::test]
-async fn concurrent_keyed_writers_serialize_on_the_key() {
-    keyed_writers_serialize(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`keyed_writers_serialize`] on the retirement schema.
-///
-/// # Panics
-/// As [`keyed_writers_serialize`].
-#[tokio::test]
-async fn concurrent_keyed_writers_serialize_on_the_key_after_retirement() {
-    keyed_writers_serialize(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts"),
-    )
-    .await;
-}
-
 /// Settle `execution` as having ended `ago` before PostgreSQL's time now, and
 /// return the stored instant.
 ///
@@ -1253,9 +1211,7 @@ async fn settled_ago(
 /// Panics when a key is held or freed at any other time.
 #[tokio::test]
 async fn a_key_is_held_until_five_minutes_after_settlement() {
-    let fixture = PgFixture::start_with_verification_retirement()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let alice = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -1337,9 +1293,7 @@ async fn a_key_is_held_until_five_minutes_after_settlement() {
 #[tokio::test]
 async fn keyed_batches_cost_the_same_statements_at_any_size() {
     let capture = StatementCapture::installed(&["measured"]);
-    let fixture = PgFixture::start_with_verification_retirement()
-        .await
-        .expect("fixture starts");
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let alice = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -1752,7 +1706,9 @@ async fn await_blocked_backends(conn: &mut TenantConn<'_>, count: i64) {
 /// # Panics
 /// Panics when an occurrence produces zero or two executions, the window or cursor
 /// is wrong, or a restarted scheduler executes the occurrence again.
-async fn schedulers_create_one_run_per_occurrence(fixture: PgFixture) {
+#[tokio::test]
+async fn concurrent_schedulers_create_one_run_per_occurrence() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut setup = fixture
@@ -1861,30 +1817,6 @@ async fn schedulers_create_one_run_per_occurrence(fixture: PgFixture) {
         assert_eq!(latest(&queue, &mut conn, binding).await, Some(execution));
         assert_next_daily_boundary(cursor(&mut conn, binding).await, due);
     }
-}
-
-/// [`schedulers_create_one_run_per_occurrence`] on the installed schema.
-///
-/// # Panics
-/// As [`schedulers_create_one_run_per_occurrence`].
-#[tokio::test]
-async fn concurrent_schedulers_create_one_run_per_occurrence() {
-    schedulers_create_one_run_per_occurrence(PgFixture::start().await.expect("fixture starts"))
-        .await;
-}
-
-/// [`schedulers_create_one_run_per_occurrence`] on the retirement schema.
-///
-/// # Panics
-/// As [`schedulers_create_one_run_per_occurrence`].
-#[tokio::test]
-async fn concurrent_schedulers_create_one_run_per_occurrence_after_retirement() {
-    schedulers_create_one_run_per_occurrence(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("fixture starts"),
-    )
-    .await;
 }
 
 /// Inactive owners, unready PSI Verifiers, and missed occurrences create no
@@ -2569,6 +2501,139 @@ async fn claim_reports_postgres_measured_queue_wait_and_age() {
     );
 }
 
+/// Each producer's rows belong to one tenant: another reads none of them and
+/// can write none for it. No row takes a shape its producer cannot have
+/// decided, while the queue takes a job of a producer it never heard of.
+/// Removing a job frees its key and leaves the selection and member.
+///
+/// # Panics
+/// Panics when a boundary leaks, a malformed row is stored, an unknown origin
+/// is refused, or removing the job removes anything but its key.
+#[tokio::test]
+async fn producer_rows_are_tenant_bound_and_well_formed() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let other = fixture
+        .seed_additional_tenant("producer-rows-other")
+        .await
+        .expect("second tenant seeds");
+    let tenant = fixture.data_tenant_id();
+    let actor = actor(tenant);
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
+    let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
+    bind(&mut conn, &owner, &verifier, vec![]).await;
+    let keyed = submission(authority(&actor), request(&verifier, &owner), Some("key-1"));
+    accept(&queue, &mut conn, &keyed).await;
+    let selection = "INSERT INTO wyrd.verification_group_selections (
+                         data_tenant_id, binding_id, group_id, selection_sha256, execution_id)
+                     SELECT $1, binding_id, 'g', sha256('g'), gen_random_uuid()
+                       FROM wyrd.verification_bindings";
+    let member = "INSERT INTO wyrd.verification_pr_members (
+                      data_tenant_id, execution_id, binding_id, observed_at, card_uid,
+                      sub_principal_id, act_principal_id, review)
+                  VALUES ($1, gen_random_uuid(), gen_random_uuid(), now(), gen_random_uuid(),
+                      $1, $1, jsonb_build_object(
+                          'host', 'github.com', 'repository_id', '42', 'number', 7,
+                          'generation', $1, 'verifier',
+                          jsonb_build_object('name', 'drift', 'uid', $1)))";
+    let key = "INSERT INTO wyrd.verification_submission_keys (
+                   data_tenant_id, sub_principal_id, act_principal_id, idempotency_key,
+                   request_sha256, execution_id)
+               VALUES ($1, $1, $1, 'key-2', sha256('r'), gen_random_uuid())";
+    for producer in [selection, member] {
+        let stored = sqlx::query(producer).bind(tenant.as_uuid());
+        let stored = stored.execute(&mut **conn.transaction()).await;
+        assert_eq!(stored.expect("the row stores").rows_affected(), 1);
+    }
+    conn.commit().await.expect("the rows commit");
+
+    let counts = async |tenant| -> Vec<i64> {
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("connects");
+        sqlx::query_scalar(
+            "SELECT count(*) FROM wyrd.verification_submission_keys
+             UNION ALL SELECT count(*) FROM wyrd.verification_group_selections
+             UNION ALL SELECT count(*) FROM wyrd.verification_pr_members",
+        )
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("the rows count")
+    };
+    assert_eq!(counts(tenant).await, [1, 1, 1]);
+    assert_eq!(counts(other).await, [0, 0, 0], "another tenant's rows");
+    let refused = async |sql: &'static str| {
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let written = sqlx::query(sql).bind(other.as_uuid());
+        let error = written.execute(&mut **conn.transaction()).await;
+        let error = error.expect_err(sql).into_database_error().expect(sql);
+        (
+            error.code().expect("a state").into_owned(),
+            error.constraint().map(str::to_owned),
+        )
+    };
+    for producer in [selection, member, key] {
+        assert_eq!(refused(producer).await, ("42501".to_owned(), None));
+    }
+    for (malformed, constraint) in [
+        (
+            "UPDATE wyrd.verification_queue SET cause_sampled = true WHERE $1 IS NOT NULL",
+            "verification_queue_cause_shape",
+        ),
+        (
+            "UPDATE wyrd.verification_queue SET window_start = now(), window_end = now()
+              WHERE $1 IS NOT NULL",
+            "verification_queue_input_shape",
+        ),
+        (
+            "UPDATE wyrd.verification_queue SET authority = NULL WHERE $1 IS NOT NULL",
+            "verifier_executions_refused_shape",
+        ),
+        (
+            "UPDATE wyrd.verification_submission_keys SET request_sha256 = ''
+              WHERE $1 IS NOT NULL",
+            "verification_submission_keys_request_sha256_check",
+        ),
+        (
+            "UPDATE wyrd.verification_group_selections SET baseline_verdict = 'passed'
+              WHERE $1 IS NOT NULL",
+            "verification_group_selections_check",
+        ),
+        (
+            "UPDATE wyrd.verification_pr_members SET refusal = '{}', source_extracted = true
+              WHERE $1 IS NOT NULL",
+            "verification_pr_members_check",
+        ),
+        (
+            "UPDATE wyrd.verification_bindings SET last_execution_at = now()
+              WHERE last_execution_id IS NULL AND $1 IS NOT NULL",
+            "verification_bindings_last_execution",
+        ),
+    ] {
+        assert_eq!(
+            refused(malformed).await,
+            ("23514".to_owned(), Some(constraint.to_owned()))
+        );
+    }
+
+    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+    for (sql, change) in [
+        (
+            "UPDATE wyrd.verification_queue SET origin = 'import'",
+            "a new producer",
+        ),
+        ("DELETE FROM wyrd.verification_queue", "the job is removed"),
+    ] {
+        let changed = sqlx::query(sql).execute(&mut **conn.transaction()).await;
+        assert_eq!(changed.expect(change).rows_affected(), 1, "{change}");
+    }
+    conn.commit().await.expect("the removal commits");
+    assert_eq!(
+        counts(tenant).await,
+        [0, 1, 1],
+        "only the key was the job's"
+    );
+}
+
 /// Runs, dispatches, and status reads are invisible to another tenant, which
 /// can neither claim nor settle them; cross-tenant discovery names only the
 /// owning tenant, and queue depth counts every tenant's non-terminal work.
@@ -2746,12 +2811,8 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
     record_machine_authentication(&mut conn, principal, &owner)
         .await
         .expect("owner activates");
-    let earlier = scheduled(&queue, &mut conn, ready).await;
+    scheduled(&queue, &mut conn, ready).await;
     let later = scheduled(&queue, &mut conn, ready).await;
-    assert!(
-        earlier.as_uuid() < later.as_uuid(),
-        "identities are minted in order"
-    );
     let status = queue
         .binding_status(&mut conn, ready)
         .await
@@ -2772,28 +2833,6 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
         "the exchange is stamped by the database clock"
     );
     assert_eq!(status.last_execution_id, Some(later));
-    // A server whose clock lags mints a lower identity for a later admission,
-    // so admission time decides and identity only breaks a tie.
-    for (admitted_later, latest) in [("1 minute", earlier), ("0", later)] {
-        sqlx::query(
-            "UPDATE wyrd.verification_queue e SET created_at = l.created_at + $3::text::interval
-               FROM wyrd.verification_queue l WHERE e.execution_id = $1 AND l.execution_id = $2",
-        )
-        .bind(earlier.as_uuid())
-        .bind(later.as_uuid())
-        .bind(admitted_later)
-        .execute(&mut **conn.transaction())
-        .await
-        .expect("admission time is arranged");
-        let reread = queue
-            .binding_status(&mut conn, ready)
-            .await
-            .expect("status reads")
-            .expect("binding exists")
-            .status;
-        assert_eq!(reread.last_execution_id, Some(latest), "{admitted_later}");
-    }
-
     let psi_status = queue
         .binding_status(&mut conn, unready)
         .await
@@ -3708,7 +3747,9 @@ pub(super) async fn pr_targets(
 ///
 /// # Panics
 /// Panics when a reservation, activation, claim or supersession differs.
-async fn generations_supersede(fixture: PgFixture) {
+#[tokio::test]
+async fn pull_request_generations_reserve_activate_and_supersede() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -3874,29 +3915,6 @@ async fn generations_supersede(fixture: PgFixture) {
     assert!(history.current.expect("current").reviews(&second.source));
 }
 
-/// [`generations_supersede`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn pull_request_generations_reserve_activate_and_supersede() {
-    generations_supersede(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`generations_supersede`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn pull_request_generations_reserve_activate_and_supersede_after_retirement() {
-    generations_supersede(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
 /// A PR generation reserved for a Repository owner revoked after its
 /// authority was resolved is cancelled by the admission's principal fence,
 /// and the reservation returns each cancelled execution with its Verifier and
@@ -3949,7 +3967,9 @@ async fn pull_request_reservation_of_a_revoked_owner_is_cancelled() {
 ///
 /// # Panics
 /// Panics when a cancellation, deactivation, activation or refusal differs.
-async fn ends_settle_durably(fixture: PgFixture) {
+#[tokio::test]
+async fn pull_request_ends_access_loss_and_refusals_settle_durably() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -4055,29 +4075,6 @@ async fn ends_settle_durably(fixture: PgFixture) {
     );
 }
 
-/// [`ends_settle_durably`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn pull_request_ends_access_loss_and_refusals_settle_durably() {
-    ends_settle_durably(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`ends_settle_durably`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn pull_request_ends_access_loss_and_refusals_settle_durably_after_retirement() {
-    ends_settle_durably(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
 /// Reserve and activate a generation of the test PR at `head` for
 /// `targets`, claim each execution, and return the claims in binding order.
 ///
@@ -4128,32 +4125,18 @@ fn completion(
     }
 }
 
-/// Whether reviews are kept by their members, not by their jobs' rows.
-///
-/// # Panics
-/// Panics when the read fails.
-async fn members_kept(conn: &mut TenantConn<'_>) -> bool {
-    sqlx::query_scalar("SELECT to_regclass('wyrd.verification_pr_members') IS NOT NULL")
-        .fetch_one(&mut **conn.transaction())
-        .await
-        .expect("the schema reads")
-}
-
 /// Whether `execution`'s source is recorded as extracted.
 ///
 /// # Panics
-/// Panics when the read fails or `execution` has no row visible to `conn`.
+/// Panics when the read fails or `execution` has no member visible to `conn`.
 async fn source_extracted(conn: &mut TenantConn<'_>, execution: ExecutionId) -> bool {
-    let read = if members_kept(conn).await {
-        "SELECT source_extracted FROM wyrd.verification_pr_members WHERE execution_id = $1"
-    } else {
-        "SELECT pr_source_extracted FROM wyrd.verification_queue WHERE execution_id = $1"
-    };
-    sqlx::query_scalar(read)
-        .bind(execution.as_uuid())
-        .fetch_one(&mut **conn.transaction())
-        .await
-        .expect("execution reads")
+    sqlx::query_scalar(
+        "SELECT source_extracted FROM wyrd.verification_pr_members WHERE execution_id = $1",
+    )
+    .bind(execution.as_uuid())
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("the member reads")
 }
 
 /// A PR execution's baseline is the latest completed execution of the same
@@ -4163,13 +4146,14 @@ async fn source_extracted(conn: &mut TenantConn<'_>, execution: ExecutionId) -> 
 /// Work that never completed is never a baseline, and a later generation
 /// reviews against the newest completed one, not the one it superseded.
 ///
-/// Where members keep the reviews, every settled job is removed before it is
-/// compared with, and an older review under the exact Verifier is preferred to
+/// Every settled job is removed before it is compared with, and an older review under the exact Verifier is preferred to
 /// a newer one under another version.
 ///
 /// # Panics
 /// Panics when a selected baseline differs.
-async fn baseline_keeps_the_policy(fixture: PgFixture) {
+#[tokio::test]
+async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_policy() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -4196,7 +4180,6 @@ async fn baseline_keeps_the_policy(fixture: PgFixture) {
         PullRequestBaseline::FirstReview
     );
     complete(&mut conn, &p).await;
-    let members = members_kept(&mut conn).await;
 
     let a = running_generation(&queue, &mut conn, "c", &targets)
         .await
@@ -4204,9 +4187,7 @@ async fn baseline_keeps_the_policy(fixture: PgFixture) {
     let b = running_generation(&queue, &mut conn, "d", &targets)
         .await
         .remove(0);
-    if members {
-        assert_eq!(reviews::remove_settled(&mut conn).await, 2, "P and A end");
-    }
+    assert_eq!(reviews::remove_settled(&mut conn).await, 2, "P and A end");
     let previous = PullRequestBaseline::Previous {
         execution_id: p.lease.execution_id,
         head: "a".repeat(40),
@@ -4235,39 +4216,37 @@ async fn baseline_keeps_the_policy(fixture: PgFixture) {
         .execute(&mut **conn.transaction())
         .await
         .expect("another version of the Verifier registers");
-    if members {
-        sqlx::query(
-            "UPDATE wyrd.verification_pr_members
+    sqlx::query(
+        "UPDATE wyrd.verification_pr_members
                 SET review = jsonb_set(review, '{verifier,uid}', to_jsonb($1::uuid)),
                     source_extracted = true
               WHERE execution_id = $2",
-        )
-        .bind(other_version.as_uuid())
-        .bind(a.lease.execution_id.as_uuid())
-        .execute(&mut **conn.transaction())
-        .await
-        .expect("A extracted under another version of the Verifier");
-        assert_eq!(
-            queue
-                .pull_request_baseline(&mut conn, b.lease.execution_id)
-                .await
-                .expect("baseline reads"),
-            previous,
-            "the exact version is preferred to a newer review"
-        );
-        sqlx::query("UPDATE wyrd.verification_pr_members SET source_extracted = false WHERE execution_id = $1")
-            .bind(a.lease.execution_id.as_uuid())
-            .execute(&mut **conn.transaction())
+    )
+    .bind(other_version.as_uuid())
+    .bind(a.lease.execution_id.as_uuid())
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("A extracted under another version of the Verifier");
+    assert_eq!(
+        queue
+            .pull_request_baseline(&mut conn, b.lease.execution_id)
             .await
-            .expect("A extracted nothing");
-    }
-    sqlx::query(if members {
+            .expect("baseline reads"),
+        previous,
+        "the exact version is preferred to a newer review"
+    );
+    sqlx::query(
+        "UPDATE wyrd.verification_pr_members SET source_extracted = false WHERE execution_id = $1",
+    )
+    .bind(a.lease.execution_id.as_uuid())
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("A extracted nothing");
+    sqlx::query(
         "UPDATE wyrd.verification_pr_members
             SET review = jsonb_set(review, '{verifier,uid}', to_jsonb($1::uuid))
-          WHERE execution_id = $2"
-    } else {
-        "UPDATE wyrd.verification_queue SET verifier_card_uid = $1 WHERE execution_id = $2"
-    })
+          WHERE execution_id = $2",
+    )
     .bind(other_version.as_uuid())
     .bind(p.lease.execution_id.as_uuid())
     .execute(&mut **conn.transaction())
@@ -4281,11 +4260,9 @@ async fn baseline_keeps_the_policy(fixture: PgFixture) {
         PullRequestBaseline::PolicyChanged
     );
 
-    sqlx::query(if members {
-        "UPDATE wyrd.verification_pr_members SET source_extracted = false WHERE execution_id = $1"
-    } else {
-        "UPDATE wyrd.verification_queue SET pr_source_extracted = false WHERE execution_id = $1"
-    })
+    sqlx::query(
+        "UPDATE wyrd.verification_pr_members SET source_extracted = false WHERE execution_id = $1",
+    )
     .bind(p.lease.execution_id.as_uuid())
     .execute(&mut **conn.transaction())
     .await
@@ -4298,30 +4275,6 @@ async fn baseline_keeps_the_policy(fixture: PgFixture) {
         PullRequestBaseline::FirstReview,
         "an unextracted review under another version is no policy change"
     );
-}
-
-/// [`baseline_keeps_the_policy`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_policy() {
-    baseline_keeps_the_policy(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`baseline_keeps_the_policy`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn pull_request_baseline_is_the_latest_extracted_review_under_the_same_policy_after_retirement()
- {
-    baseline_keeps_the_policy(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
 }
 
 /// Another tenant's extracted review is never a baseline: tenant B reviews
@@ -4380,7 +4333,9 @@ async fn pull_request_baseline_is_tenant_isolated() {
 ///
 /// # Panics
 /// Panics when a selected baseline differs.
-async fn baseline_follows_the_source(fixture: PgFixture) {
+#[tokio::test]
+async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -4406,10 +4361,7 @@ async fn baseline_follows_the_source(fixture: PgFixture) {
         )
         .await
         .expect("the review whose extraction failed completes");
-    let members = members_kept(&mut conn).await;
-    if members {
-        assert_eq!(reviews::remove_settled(&mut conn).await, 2);
-    }
+    assert_eq!(reviews::remove_settled(&mut conn).await, 2);
 
     let next = running_generation(&queue, &mut conn, "d", &targets)
         .await
@@ -4433,9 +4385,7 @@ async fn baseline_follows_the_source(fixture: PgFixture) {
         )
         .await
         .expect("the extracted but inconclusive review completes");
-    if members {
-        assert_eq!(reviews::remove_settled(&mut conn).await, 1);
-    }
+    assert_eq!(reviews::remove_settled(&mut conn).await, 1);
     let last = running_generation(&queue, &mut conn, "e", &targets)
         .await
         .remove(0);
@@ -4452,36 +4402,15 @@ async fn baseline_follows_the_source(fixture: PgFixture) {
     );
 }
 
-/// [`baseline_follows_the_source`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn pull_request_baseline_follows_extracted_source_not_the_verdict() {
-    baseline_follows_the_source(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`baseline_follows_the_source`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn pull_request_baseline_follows_extracted_source_not_the_verdict_after_retirement() {
-    baseline_follows_the_source(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
 /// A completion under a lost lease, one whose transaction rolls back, and
 /// one arriving after cancellation record no extracted source, single and
 /// batched alike.
 ///
 /// # Panics
 /// Panics when a stale or rolled-back completion leaves the fact behind.
-async fn lost_completions_extract_nothing(fixture: PgFixture) {
+#[tokio::test]
+async fn stale_or_rolled_back_completion_records_no_extracted_source() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
     let actor = actor(fixture.data_tenant_id());
     let queue = VerifierExecutionQueue::default();
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
@@ -4580,67 +4509,5 @@ async fn lost_completions_extract_nothing(fixture: PgFixture) {
     assert!(
         !source_extracted(&mut conn, current.lease.execution_id).await,
         "cancelled work never becomes eligible"
-    );
-}
-
-/// [`lost_completions_extract_nothing`] on the installed schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn stale_or_rolled_back_completion_records_no_extracted_source() {
-    lost_completions_extract_nothing(PgFixture::start().await.expect("fixture starts")).await;
-}
-
-/// [`lost_completions_extract_nothing`] on the prospective retirement schema.
-///
-/// # Panics
-/// Panics when the shared assertions fail.
-#[tokio::test]
-async fn stale_or_rolled_back_completion_records_no_extracted_source_after_retirement() {
-    lost_completions_extract_nothing(
-        PgFixture::start_with_verification_retirement()
-            .await
-            .expect("retirement fixture starts"),
-    )
-    .await;
-}
-
-/// Only a completed `pull_request` execution can record extracted source:
-/// a submission's completion claiming it is refused.
-///
-/// # Panics
-/// Panics when the database accepts the fact on another origin.
-#[tokio::test]
-async fn only_pull_request_executions_record_extracted_source() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
-    let tenant = fixture.data_tenant_id();
-    let actor = actor(tenant);
-    let queue = VerifierExecutionQueue::default();
-    let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-    let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
-    let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
-    submitted(
-        &queue,
-        &mut conn,
-        &submission(authority(&actor), request(&verifier, &owner), None),
-    )
-    .await;
-    let claimed = claim(&queue, &mut conn).await;
-
-    let refused = queue
-        .complete(
-            &mut conn,
-            &completion(&claimed, VerificationVerdict::Passed, true),
-        )
-        .await
-        .expect_err("a submission cannot record extracted source");
-
-    assert_eq!(
-        refused
-            .as_database_error()
-            .and_then(sqlx::error::DatabaseError::code)
-            .as_deref(),
-        Some("23514")
     );
 }

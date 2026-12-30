@@ -11,7 +11,6 @@ use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use wyrd_spec::DataTenantId;
 
 use crate::SqlError;
-use crate::queries::verification_statements::VerificationStatements;
 
 /// PostgreSQL GUC holding the tenant UUID for row-level-security policies.
 pub const CURRENT_TENANT_GUC: &str = "app.current_tenant";
@@ -35,8 +34,6 @@ pub const BIND_CURRENT_TENANT_SQL: &str = "SELECT set_config('app.current_tenant
 pub struct TenantConn<'a> {
     tx: Transaction<'a, Postgres>,
     data_tenant_id: DataTenantId,
-    /// Verification statements matching the connected database's schema.
-    verification: &'static VerificationStatements,
 }
 
 impl<'a> TenantConn<'a> {
@@ -57,26 +54,7 @@ impl<'a> TenantConn<'a> {
             target: "wyrd_sql::tenant_binding",
             "tenant transaction bound"
         );
-        Ok(Self {
-            tx,
-            data_tenant_id,
-            verification: &VerificationStatements::INSTALLED,
-        })
-    }
-
-    /// This transaction running `verification`'s statements, chosen by the
-    /// [`crate::WyrdPostgres`] that opened it.
-    pub(crate) fn with_verification(
-        mut self,
-        verification: &'static VerificationStatements,
-    ) -> Self {
-        self.verification = verification;
-        self
-    }
-
-    /// The verification statements matching the connected database's schema.
-    pub(crate) fn verification(&self) -> &'static VerificationStatements {
-        self.verification
+        Ok(Self { tx, data_tenant_id })
     }
 
     /// Return the tenant isolation key bound on this transaction.

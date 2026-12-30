@@ -227,8 +227,7 @@ async fn run(assertion: &sqlx::PgPool, statements: &[&'static str]) {
 /// execution, or an unconfirmed one is called anything else.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_refused_commit_is_written_again() {
-    let builder = WyrdTestServer::builder().with_verification_retirement_for_test();
-    let server = Box::pin(builder.start_bound())
+    let server = Box::pin(WyrdTestServer::start_bound())
         .await
         .expect("test server starts");
     let fixture = Fixture::seed(&server).await;

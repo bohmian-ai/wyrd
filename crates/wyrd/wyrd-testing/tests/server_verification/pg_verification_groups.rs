@@ -155,11 +155,15 @@ impl Support {
         execution
     }
 
-    /// Read `execution` as the admin once the queue writer has accepted it.
+    /// Read `execution` as the admin once the queue writer has accepted it
+    /// and Bifrost can serve what it published.
+    ///
+    /// A running worker can settle the execution before its published rows
+    /// are visible, and inspection then refuses the read as retryable.
     ///
     /// # Panics
     /// Panics when it is not readable within [`VISIBLE`] or a read answers
-    /// anything but OK or not found.
+    /// anything but OK, execution not found, or query visibility unavailable.
     async fn execution(&self, execution: ExecutionId) -> Value {
         let deadline = tokio::time::Instant::now() + VISIBLE;
         loop {
@@ -177,13 +181,22 @@ impl Support {
             if status == StatusCode::OK {
                 return body;
             }
-            assert_eq!(
-                body["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
+            assert!(
+                matches!(
+                    (status, body["code"].as_str()),
+                    (
+                        StatusCode::NOT_FOUND,
+                        Some("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND")
+                    ) | (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some("WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE")
+                    )
+                ),
                 "{status}: {body}"
             );
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "execution {execution} never became readable"
+                "execution {execution} never became readable: {status}: {body}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

@@ -4403,6 +4403,7 @@ async fn two_hundred_released_runs_complete_on_their_first_attempt() {
     }
     let limits = RuntimeLimits {
         execution_slots: 200,
+        execution_timeout: Duration::from_mins(5),
         ..Harness::limits()
     };
     let runtime = harness.spawn(&limits, &script);

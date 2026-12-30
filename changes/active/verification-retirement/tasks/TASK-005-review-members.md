@@ -62,7 +62,10 @@ existing provider adapter.
      Another tenant reads none of it.
    - `review_reads_seek_their_member_indexes_however_large_the_tenant`: over
      100,000 seeded members, `EXPLAIN` shows each read using its intended index
-     without a sort or full scan.
+     without a sort or full scan. Round 2 adds the evidence subscribers and the
+     wake, among 100,000 queued jobs with stale statistics. The first run caught
+     the subscriber join reading the tenant's whole queue. It now probes each
+     active member's job by key.
    - The existing supersession, ending and late input cases now run on both
      schemas, the prospective one with the suffix `_after_retirement`.
 2. **REQ-002, REQ-007, REQ-009, REQ-012.** **Same SQL owner.** Extend the
@@ -157,20 +160,65 @@ Clippy with `-D warnings` on the three changed crates, a plain build of `wyrd-sq
 `fmt:check`, `check:deps`, `check:tenant-isolation` and `git diff --check` passed.
 The unit tests of `wyrd-server-verification` that need no Postgres passed, 145 of 145.
 
+## Round 2 repair
+
+Repairs the three findings on `068e2e5ea`.
+
+1. **Bounded recovery.** Tenants page by their key, executions by observation and then
+   execution, under row security for a tenant and the operator pool across tenants.
+   - `tenants_due_for_delivery_are_walked_in_pages`: 1 and 50 tenants, exact
+     identities, one statement each page. It passes over a workspace being deleted
+     and a tenant whose reviews all ended.
+   - `reviews_due_for_delivery_are_walked_in_pages`: both schemas, pages of 1, 2 and
+     9, exact order with no repeat, including pages that cut a generation.
+   - `review_tenants_page_by_key_however_many_reviews_they_hold`: `EXPLAIN` over
+     2,000 tenants and 100,000 members uses the three keys without a sort or scan.
+   - `a_cancelled_reservation_whose_job_is_removed_is_delivered_once`: read one
+     execution at a time, a review already delivered fills the first page and the
+     missing cancellation is found and sent from the next. It also compares the
+     exact reservation digest.
+2. **Evidence subscribers and wake.**
+   - `evidence_reaches_the_members_of_its_commit_in_one_statement_at_any_size`: 1 and
+     50 members whose bindings the selected policy no longer owns. Exact subscribers
+     and woken executions. Another commit, a closed review, settled work and another
+     tenant are excluded.
+   - `pg_deferred_evidence` runs its publication and supersession journeys on both
+     schemas. The first publishes after the policy moves on, and asserts the parked
+     execution is due at once instead of at its one-minute recheck.
+3. **Lost leases.** `lost_completions_extract_nothing` reads the member right after each
+   stale completion, single and batched, before any valid completion or rollback.
+
+Checks at `9b9301819`, run in sequence. Entries 1 to 4 keep their Round 1
+evidence where this repair does not change the behavior.
+
+| Check | Result |
+|---|---|
+| The `wyrd-sql` selection under entry 1 | 100 of 100 passed |
+| `mise run dev:journey -- server_verification 'test(/pg_deferred_evidence::/)'` | 15 of 15 passed |
+| `mise run dev:journey -- server_registry 'test(/pg_github_delivery_history::/)'` | 10 of 10 passed |
+| Clippy `-D warnings`: `wyrd-sql` lib and `integration`, `wyrd-server-verification` lib, `wyrd-testing` lib, `server_verification` and `server_registry` | Passed |
+| `fmt:check`, `check:tenant-isolation`, `git diff --check` | Passed |
+
 ## Wait accounting
 
-PostgreSQL statements on the prospective schema. The tests pin the one-statement
-reads and the equal cost of admission at 1 and 50, not the other totals.
+PostgreSQL statements on the prospective schema. "Measured" rows are pinned by
+`StatementCapture` at 1 and 50. "From source" rows are counted by reading the code,
+and no test pins them. For admission the tests pin only that 1 and 50 cost the same.
 
-| Work | Statements |
-|---|---|
-| Current or requested membership, any size | 1, after the pull request's advisory lock for current |
-| Reviews due for delivery, any size | 1 for each tenant |
-| Baseline of one execution | 1 |
-| End a pull request's reviews, any size | 1 |
-| Admit a generation, any size | 6: end, lock bindings, resolve, enqueue, hold members, fence. One more when a binding is refused |
-| Find a delivery whose job is gone | 2: queue miss, then member |
+| Work | Statements | Basis |
+|---|---|---|
+| Current or requested membership, any size | 1, after the pull request's advisory lock for current | Measured |
+| Page of tenants due for delivery recovery | 1 | Measured |
+| Page of a tenant's executions due for delivery | 1 | Measured |
+| Baseline of one execution | 1 | Measured |
+| Subscribers of one commit's evidence, any size | 1 | Measured |
+| Wake of one commit's consumers, any size | 1 | Measured |
+| End a pull request's reviews, any size | 1 | Measured |
+| Admit a generation, any size | 6: end, lock bindings, resolve, enqueue, hold members, fence. One more when a binding is refused | From source |
+| Find a delivery whose job is gone | 2: queue miss, then member | From source |
 
+- Recovery runs in the background at start. It reads 64 tenants, then 64 executions,
+  at a time, and one empty page ends each walk.
 - Ending a review locks queue rows before members, in the order a completion does.
 - Webhooks and explicit reviews wait on admission. Direct verification, gateway
   calls, Bifrost queries and appends are unchanged.

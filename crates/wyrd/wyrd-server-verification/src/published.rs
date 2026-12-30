@@ -321,14 +321,15 @@ impl Said {
             Ok(None) => self.unproven = Some("a version names no parent".to_owned()),
             Err(error) => self.unproven = Some(error.to_string()),
         }
-        let about = Self::about(batch, row);
-        if let (Some((said, ..)), Some((origin, ..))) = (&self.about, &about)
-            && said != origin
-        {
-            self.contradicted = Some("published versions name different origins");
-        }
-        self.about = self.about.take().or(about);
-        if self.about.is_none() {
+        if let Some(about) = Self::about(batch, row) {
+            let (origin, _, summary) = self.about.get_or_insert_with(|| about.clone());
+            if *origin != about.0 {
+                self.contradicted = Some("published versions name different origins");
+            }
+            if summary.verifier != about.2.verifier {
+                self.contradicted = Some("published versions name different Verifiers");
+            }
+        } else {
             self.contradicted = Some("a published version has no valid summary");
         }
         let (Some(key), Some(version)) = (rows.key(tenant, row), rows.lifecycle(row)) else {
@@ -823,12 +824,13 @@ mod tests {
     /// Only the published end of queued work settles a cancellation whose
     /// queue row is gone: not a direct call's, however it ended, and not a
     /// queued version that records no end. Versions that disagree on the
-    /// origin are unavailable, whichever is read first, so a direct call can
-    /// never pass for queued work.
+    /// origin or the Verifier, or that hold an invalid summary, are
+    /// unavailable, whichever is read first, so a direct call never passes for
+    /// queued work and one Verifier's grant never settles another's.
     ///
     /// # Panics
     /// Panics when another record settles, a queued end does not, or
-    /// conflicting origins are served.
+    /// conflicting or invalid summaries are served.
     #[tokio::test]
     async fn only_a_queued_end_settles_without_its_queue_row() {
         let execution = ExecutionId::new_v7();
@@ -870,15 +872,20 @@ mod tests {
         let (read, _) = found(execution, &[open.clone(), later.clone()]).await;
         assert!(
             matches!(read, Ok(Some(Found::Published(ended))) if ended.settled().is_some()),
-            "an earlier version of the same origin changes nothing"
+            "an earlier version of the same origin and Verifier changes nothing"
         );
-        let direct = with(open, "origin", Some("direct"));
-        for rows in [[direct.clone(), later.clone()], [later, direct]] {
-            let (read, _) = found(execution, &rows).await;
-            assert_eq!(
-                read.err().expect("two origins are refused").code(),
-                "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
-            );
+        let other = uuid::Uuid::now_v7().to_string();
+        for (column, value) in [
+            ("origin", "direct"),
+            ("verifier_card_uid", other.as_str()),
+            ("verifier_card_uid", "not-a-uid"),
+        ] {
+            let earlier = with(open.clone(), column, Some(value));
+            for rows in [[earlier.clone(), later.clone()], [later.clone(), earlier]] {
+                let (read, _) = found(execution, &rows).await;
+                let refused = read.err().unwrap_or_else(|| panic!("served: {rows:?}"));
+                assert_eq!(refused.code(), "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE");
+            }
         }
     }
 }

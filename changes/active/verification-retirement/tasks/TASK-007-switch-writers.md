@@ -39,30 +39,36 @@ queue-free direct path. No dual writes or populated pre-release upgrade.
    paths. An old branch can survive a happy-path journey, so check the
    actual SQL, handlers and worker composition directly.
 
-   **Evidence** at `963d6ca1d`, by source inspection. The runs in this record tested
-   this tree before it was committed. The upgrade journey's snapshot query was the
-   only later edit, and that journey passed after it.
+   **Evidence** at `9e35f5e09`, by source inspection. The runs in this record tested
+   this tree before it was committed. It includes the Round 1 repairs.
+   Only lines in other test files changed between the runs.
 
    | Step | One path for all four producers |
    |---|---|
    | Submission | `SubmissionSink::write` opens one `TenantConn` per tenant batch and commits once. Each producer settles its own identity there: `accept_submissions` (keys), `accept_scheduled` (binding due time), `accept_grouped` (selections), `activate_pull_requests` (members). |
    | Enqueue | Every producer calls the shared `enqueue` in `jobs.rs`. Pull request executions are enqueued at reservation. |
-   | Claim | One `CLAIM_SQL`. It reads no producer table and does not branch on `origin`. |
-   | Completion | `complete_many` calls the three-argument `complete_verifier_executions`. Group baselines and the extraction marker follow only `Settlement::Applied`, 001's winner decision. |
+   | Claim | One `CLAIM_SQL`. It reads no producer table. The claim takes its input from the columns that hold it, a recorded Run or a drift window, and never reads `origin`. |
+   | Completion | `complete_leased` is only the fence: it settles leases and names the winners. |
+   | Settlement | `Completion::settle_many` composes the owners in the caller's transaction. The group owner locks its bindings before the fence and records verdicts after it, the Operator owner creates due dispatches, and the pull request owner marks extraction. Only `Settlement::Applied` has effects, 001's winner decision. |
    | Publication | One `Publisher` over the pending versions, with no producer branch. |
 
-   - A new producer needs its own implementation and an `Admission` arm in the
-     sink. The queue accepts an unknown origin, tested under entry 2.
-   - Two queue statements still read `origin`. `SETTLING_SQL` locks the binding of
-     a group execution so its verdicts settle in order. `LIVE_OCCURRENCES_SQL`
-     finds the scheduled job a replayed occurrence named.
+   - Another producer over existing inputs needs only its implementation and server
+     wiring: an `Admission` arm, and a call in `settle_many` if it keeps a
+     decision. `ExecutionOrigin` and `InputOrigin` are open names that each
+     producer declares. The two `an_unknown_producers_*` tests under entries 2
+     and 4 prove it for origin `import`.
+   - One production statement compares `origin`: `LIVE_OCCURRENCES_SQL`, which the
+     schedule owner uses to find its own replayed occurrence. The server also
+     attaches the GitHub delivery owner to pull request executions by name.
+   - An Operator dispatch is authorized from the authority frozen in it, no longer
+     from its origin.
    - Removed: `verification_statements.rs` with its installed and prospective SQL
      pairs, the `prospective/` directory, both fixture switches, and every
      duplicated `*_after_retirement` test. No `TenantConn` query in this area has a
      manual `data_tenant_id` predicate.
    - Nothing in production deletes completed jobs.
-   - Operators must stop every earlier writer before migrating. A populated
-     dispatch table refuses the migration.
+   - Operators must stop every earlier writer before migrating. A row in the queue
+     or the dispatch table refuses the migration.
 2. **REQ-002, REQ-009, REQ-013.** **Migration integration.** Promote the
    prospective migration with all callers and fixtures into [ordinary
    installation](../../../../architecture/operations/deployment-and-release.md#verification-queue-installation).
@@ -74,14 +80,13 @@ queue-free direct path. No dual writes or populated pre-release upgrade.
    schema or RLS. A cloned fixture misses registration errors. Credit
    selected CI's `mise run test:sql` when it covers these cases.
 
-   **Evidence** at `963d6ca1d`: 94 selected, 94 passed. The upgrade journey selected 1
-   and passed 1. `mise run test:sql` was not run whole. It selects both new SQL
-   tests, so CI covers them.
+   **Evidence** at `9e35f5e09`: 113 selected, 113 passed. The upgrade journey selected
+   1 and passed 1. `mise run test:sql` was not run whole.
 
    ```bash
    scripts/postgres/with-test-postgres.sh -- mise exec -- cargo nextest run \
      --locked -p wyrd-sql --no-fail-fast -E 'test(pg_migration) |
-     test(pg_verifier_executions) | test(pg_verification_activation) |
+     test(verifier_executions) | test(pg_verification_activation) |
      test(pg_verification_progress)'
    mise run dev:journey -- server_platform \
      'test(an_upgrade_refuses_retired_state_before_serving_and_keeps_the_rest)'
@@ -95,6 +100,17 @@ queue-free direct path. No dual writes or populated pre-release upgrade.
      checksums unchanged. It checks removed columns and rules, function signatures,
      queue triggers, the exact indexes, grants and forced RLS. Startup refuses the
      previous schema and a table without forced RLS.
+   - `verification_retirement_refuses_a_populated_queue_without_dispatches` starts at
+     `verification_progress` with one keyed submission and no dispatch. The
+     migration is refused, naming the tenant, the table and the repair. The job,
+     its key and the ledger are unchanged. After the queue is emptied the same
+     store migrates. The preflight is in the migration, which has not merged.
+   - `an_unknown_producers_execution_is_claimed_completed_and_delivered` admits an
+     `import` execution through the shared `enqueue`. It is claimed with its
+     input, completed and dispatched with its origin as provenance.
+   - `a_completion_batch_costs_the_same_statements_at_any_size` pins the fence and
+     lock at two statements for any batch, and at four when one group is judged.
+     Its plan checks run over 20,000 seeded selections.
    - `producer_rows_are_tenant_bound_and_well_formed`: another tenant can neither
      read nor insert producer rows. Seven malformed shapes are refused by their
      named checks. Removing a job removes only its key.
@@ -105,10 +121,7 @@ queue-free direct path. No dual writes or populated pre-release upgrade.
    - Removed tests: `only_pull_request_executions_record_extracted_source` and one
      admission loop. Each covered a state the new layout cannot store or that
      another case already covers.
-   - An earlier focused run also covered the in-source cases, which include the
-     seeded plans. It passed 154 of 155. The one failure was a wrong expectation in
-     the new migration test, fixed before the run above. Production SQL did not
-     change after it.
+   - The selection includes the in-source cases with the seeded plans.
 3. **REQ-001–007, REQ-009.** **Writer integration with PostgreSQL.**
    Mix producers in one tenant batch and commit another tenant independently.
    Count one admission commit per tenant batch. Lose a commit reply.
@@ -122,7 +135,7 @@ queue-free direct path. No dual writes or populated pre-release upgrade.
    order after lost replies. Check external IO stays outside settlement
    locks. Exercise only mixed behavior missing from 001–005.
 
-   **Evidence** at `963d6ca1d`: 1 selected, 1 passed.
+   **Evidence** at `9e35f5e09`: 1 selected, 1 passed.
 
    ```bash
    scripts/postgres/with-test-postgres.sh -- mise run dev:test -- \
@@ -144,10 +157,9 @@ queue-free direct path. No dual writes or populated pre-release upgrade.
      and effects. A stale lease beside healthy ones changes nothing. Repeats keep
      their dispatch IDs.
 
-   By inspection, `complete_many` runs only SQL on the caller's transaction, so no
-   external IO happens under its locks. Statement counts and waits are unchanged
-   from 001–005. `a_completion_batch_costs_the_same_statements_at_any_size` is in
-   the entry 2 run.
+   By inspection, `Completion::settle_many` runs only SQL on the caller's
+   transaction, so no external IO happens under its locks. Judged groups' bindings
+   lock before queue rows, as before.
 4. **REQ-002–004, REQ-006, REQ-008, REQ-011–013.** **Ordinary server
    journeys.** Connect 003's confirmed input to 004's real group selection.
    Check the ordinary server still retains completed jobs. Verify the
@@ -160,12 +172,21 @@ queue-free direct path. No dual writes or populated pre-release upgrade.
    cancellation, revocation and publication after restart. Recheck only
    the paths and read budgets affected by ordinary wiring.
 
-   **Evidence** at `963d6ca1d`: `server_verification` 9 selected, 9 passed.
-   `server_registry` 5 selected, 5 passed. OpenAPI 30 selected, 30 passed.
+   **Evidence** at `9e35f5e09`: `server_verification` 16 selected, 16 passed
+   in two runs. `server_registry` 10 selected, 10 passed. The Python SDK journey selected
+   1 and passed 1.
+   OpenAPI selected 30 and passed 30 at `963d6ca1d`. The repair changes no route,
+   schema or description.
 
    ```bash
    mise run dev:journey -- server_verification \
-     'test(a_held_history_never_delays_the_reply) |
+     'test(selected_work_survives_a_racing_approval_and_takeover) |
+     test(a_lost_terminal_acknowledgement_is_offered_again) |
+     test(an_unknown_producers_execution_runs_publishes_and_reads) |
+     test(a_decision_outlives_its_retry_receipt) |
+     test(a_removed_job_still_bounds_its_dispatch_authority) |
+     test(crashed_runner_restarts_and_reclaims_without_duplicates) |
+     test(a_held_history_never_delays_the_reply) |
      test(a_keyed_input_schedules_its_group_once_its_execution_is_published) |
      test(a_lost_reply_schedules_an_input_whose_execution_moved_on) |
      test(enqueued_executions_replay_conflict_and_read_back) |
@@ -173,46 +194,68 @@ queue-free direct path. No dual writes or populated pre-release upgrade.
      test(an_incomplete_selection_is_refused_five_minutes_past_due) |
      test(exhausted_ingress_budget_refuses_due_groups) |
      test(missing_trace_retries_same_execution) |
-     test(a_scheduled_failure_is_delivered_after_its_job_is_removed)'
+     test(a_scheduled_failure_is_delivered_after_its_job_is_removed) |
+     test(revoked_owner_stops_the_retry_before_the_provider)'
    mise run dev:journey -- server_registry \
      'test(unreadable_execution_history_is_retried_and_never_a_first_review) |
      test(recovery_reuses_the_accepted_extraction_after_library_contexts_expire) |
      test(a_member_refused_before_its_acknowledgement_stays_refused) |
      test(a_review_replays_by_delivery_and_key_after_its_jobs_are_removed) |
-     test(pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook)'
+     test(pull_request_lifecycle_admits_supersedes_and_ends_through_the_webhook) |
+     test(a_restarted_owner_sends_only_the_missing_github_delivery_without_its_jobs) |
+     test(a_new_head_supersedes_work_when_the_policy_binds_nothing) |
+     test(close_fences_running_work_and_failed_reads_stay_retryable) |
+     test(completed_baseline_survives_when_a_new_head_supersedes_running_work) |
+     test(every_admitted_member_is_retained_with_its_status)'
    mise run dev:journey -- server_transport 'test(/^pg_openapi_contract::/)'
+   mise run py:build:testing
+   scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner &&
+     cd sdks/wyrd-sdk-python && mise exec -- uv run python -m pytest -q \
+     tests/integration/test_verifier_building_blocks.py::test_submitted_review_is_judged_in_the_background'
    ```
 
+   Every recovery path ran on this tree with the ordinary installation. None is
+   credited from an earlier task:
+
+   | Recovery | Case, all passed at `9e35f5e09` |
+   |---|---|
+   | Takeover, racing an approval | `selected_work_survives_a_racing_approval_and_takeover` |
+   | Runner crash and reclaim | `crashed_runner_restarts_and_reclaims_without_duplicates` |
+   | Approval replay | `a_decision_outlives_its_retry_receipt` |
+   | Publication after a restart | `a_lost_terminal_acknowledgement_is_offered_again` |
+   | Revocation of a dispatch's owner | `revoked_owner_stops_the_retry_before_the_provider` |
+   | Dispatch authority without its job | `a_removed_job_still_bounds_its_dispatch_authority` |
+   | GitHub delivery after a restart | `a_restarted_owner_sends_only_the_missing_github_delivery_without_its_jobs` |
+   | Extraction recovery | `recovery_reuses_the_accepted_extraction_after_library_contexts_expire` |
+   | Submit, reconnect and read through the Python SDK | `test_submitted_review_is_judged_in_the_background` |
+
+   - Another producer: `an_unknown_producers_execution_runs_publishes_and_reads` runs
+     an `import` execution through the real worker, publication and HTTP read.
    - Confirmed input to group: `a_keyed_input_schedules_its_group_once_its_execution_is_published`,
      and `a_lost_reply_schedules_an_input_whose_execution_moved_on` for a lost reply.
    - Held direct reply: `a_held_history_never_delays_the_reply` sees zero SQL, queue
      and Bifrost statements while recording is held. Its cold request and closing
      detail read show the capture observes both stores.
    - Retry contract: `enqueued_executions_replay_conflict_and_read_back` covers
-     replay and the 409 over HTTP and MCP. The expiry text is now in the HTTP
+     replay and the 409 over HTTP and MCP. The expiry text is in the HTTP
      header, the MCP argument and `mcp-tools.md`.
-   - The other cases exercise fixture queries rewritten for the new tables. They
+   - The other cases exercise the switched claim, group and completion paths. They
      also show the ordinary server keeps a completed job until a test removes it.
 
-   Not rerun: approval replay, takeover, revocation, publication after restart and
-   SDK journeys. Their production paths and SDK sources are unchanged since 003–006,
-   whose evidence is credited. Their converted fixtures compile.
+   Not run: the TypeScript SDK journeys and the other Python ones. No SDK source
+   or wire contract changed in this task's repair.
 
-   Clippy with `-D warnings` on the changed crates and test targets, `fmt:check`,
-   `check:deps`, `check:tenant-isolation`, `codegen:check` and `git diff --check`
-   passed.
+   Clippy with `-D warnings` on `wyrd-sql`, `wyrd-server-mcp`,
+   `wyrd-server-verification` and the affected `wyrd-testing` targets, `fmt:check`,
+   `check:deps`, `check:tenant-isolation`, `check:docs`, `codegen:check` and
+   `git diff --check` passed.
 
-   Architecture check: no rule is contradicted, and `architecture/` is unedited.
+   Architecture check: no rule is contradicted.
 
    - [Bifrost design](../../../../architecture/bifrost-design.md) requires the
      extraction marker to be a coordination column written with the lease-fenced
-     completion. It is: `complete_many` writes it to the review member in the
-     winning completion's transaction. The passage's name for it,
-     `pr_source_extracted`, remains the completion field. The column is
-     `source_extracted`.
+     completion. It is: the pull request owner writes `source_extracted` to the
+     review member in the winning completion's transaction.
    - [Queue installation](../../../../architecture/operations/deployment-and-release.md#verification-queue-installation)
-     requires a fresh store, the leased sequence, intact applied migrations, and
-     verified schema and RLS before serving. All hold. Its text describes only
-     `verification_progress`. The approved [REQ-009](../spec.md) adds
-     `verification_retirement` after it, so a maintainer should decide whether
-     that section names both.
+     now names both migrations and the writer-stop boundary, as the Round 1
+     advisory asked. No other architecture text changed.

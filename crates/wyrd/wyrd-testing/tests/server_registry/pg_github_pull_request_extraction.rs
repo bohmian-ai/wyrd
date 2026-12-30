@@ -360,10 +360,18 @@ impl Deployment {
             .tenant_conn_for(self.server.data_tenant_id())
             .await
             .expect("tenant connection opens");
-        let execution: Uuid = sqlx::query_scalar(
+        let retired: bool =
+            sqlx::query_scalar("SELECT to_regclass('wyrd.verification_pr_members') IS NOT NULL")
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("the schema reads");
+        let execution: Uuid = sqlx::query_scalar(if retired {
+            "SELECT execution_id FROM wyrd.verification_pr_members
+              WHERE review->'head'->>'sha' = $1"
+        } else {
             "SELECT execution_id FROM wyrd.verification_queue
-              WHERE origin = 'pull_request' AND pull_request->'head'->>'sha' = $1",
-        )
+              WHERE origin = 'pull_request' AND pull_request->'head'->>'sha' = $1"
+        })
         .bind(head)
         .fetch_one(&mut **conn.transaction())
         .await
@@ -1305,8 +1313,9 @@ async fn unreadable_execution_history_is_retried_and_never_a_first_review() {
 /// Hold every slot of `server`'s reserved Scribe share, so nothing more can
 /// be staged for persistence until the returned reservations drop.
 ///
-/// Staged work is flushed between attempts, so slots that in-flight writes
-/// free are taken as they return.
+/// Staged work is flushed once, before any slot is held: publishing it stages
+/// its usage, which needs a slot too. Slots that in-flight writes still hold
+/// are taken as each is acknowledged.
 ///
 /// # Panics
 /// Panics when Bifrost cannot flush or the share is not held within 30
@@ -1315,8 +1324,8 @@ pub(super) async fn hold_scribe(server: &WyrdTestServer) -> Vec<ScribeReservatio
     let outbox = server.state().bifrost.scribe_outbox();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut share = Vec::new();
+    server.flush_bifrost().await.expect("staged work drains");
     loop {
-        server.flush_bifrost().await.expect("staged work drains");
         let full = outbox
             .reserve(usize::MAX)
             .expect_err("no reservation holds every slot");
@@ -1332,6 +1341,7 @@ pub(super) async fn hold_scribe(server: &WyrdTestServer) -> Vec<ScribeReservatio
             tokio::time::Instant::now() < deadline,
             "Scribe slots stay held elsewhere"
         );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 

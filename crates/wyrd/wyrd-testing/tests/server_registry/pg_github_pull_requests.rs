@@ -74,6 +74,17 @@ pub(crate) struct Row {
     pub(crate) reserved: bool,
 }
 
+/// One frozen review member as GitHub's member table holds it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct Member {
+    /// Its execution.
+    execution_id: Uuid,
+    /// The exact Verifier it runs.
+    verifier_card_uid: Uuid,
+    /// Whether its generation is the current one.
+    current: bool,
+}
+
 /// A connected, declared deployment: the mock, the server, and the
 /// declaring editor's id and JWT.
 pub(crate) struct Deployment {
@@ -3034,6 +3045,25 @@ impl Deployment {
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
+    /// Every frozen member of the tenant's reviews, by generation and then
+    /// binding, as the retirement schema holds them.
+    ///
+    /// # Panics
+    /// Panics when the read fails, as it does on the installed schema.
+    async fn members(&self) -> Vec<Member> {
+        let mut conn = self.conn().await;
+        let members = sqlx::query_as(
+            "SELECT execution_id, verifier_card_uid, deactivated_at IS NULL AS current
+               FROM wyrd.verification_pr_members
+              ORDER BY observed_at, binding_id",
+        )
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("members read");
+        conn.commit().await.expect("read commits");
+        members
+    }
+
     /// The review request for PR `number` of the connected repository.
     pub(crate) fn review(&self, number: u64) -> GithubPullRequestReviewRequest {
         GithubPullRequestReviewRequest {
@@ -3203,6 +3233,166 @@ async fn explicit_review_requests_admit_new_generations_and_replay_by_key() {
         "a retry after a restart returns the same generation"
     );
     assert_eq!(deployment.rows(31).await, after);
+}
+
+/// The current and superseded reviews of a pull request, none of whose jobs is
+/// queued any more, answer after a restart as they first did. GitHub, whose
+/// delivery's answer was lost, redelivers it, and a requester whose own answer
+/// was lost repeats its key after both the policy and the head moved on: the
+/// first replays the current generation, the second its original generation and
+/// ordered members, and neither admits or activates anything. A caller that
+/// lost its grant on one original member, though not on the one the policy
+/// still binds, is then refused that key, told of no execution or generation,
+/// and creates nothing.
+///
+/// # Panics
+/// Panics when a replay admits work or answers other members, or the refusal
+/// is missing or discloses the review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_replays_by_delivery_and_key_after_its_jobs_are_removed() {
+    use wyrd_runtime::Permission;
+
+    let deployment =
+        Deployment::launch(WyrdTestServerBuilder::with_verification_retirement_for_test).await;
+    let open = PullRequest::open(REPOSITORY, "b1", "s1");
+    deployment.mock.set_pull_request(REPOSITORY, 32, open);
+    let (status, opened) = deployment.send(32, "opened").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let delivered = deployment.members().await;
+    assert_eq!(delivered.len(), 2, "{delivered:?}");
+    deployment.mock.lose_answer(&opened);
+    let redelivered = deployment.mock.redeliver(&opened).await;
+    assert_eq!(redelivered.expect("redelivers"), StatusCode::ACCEPTED);
+    assert_eq!(
+        deployment.members().await,
+        delivered,
+        "replayed while queued"
+    );
+
+    let (status, lost) = deployment.review_once(32, "review-32").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{lost}");
+    let requested = deployment.members().await[2..].to_vec();
+    assert_eq!(requested.len(), 2, "{requested:?}");
+    let ordered: Vec<_> = requested.iter().map(|member| member.execution_id).collect();
+    assert_eq!(lost["executions"], json!(ordered), "in binding order");
+
+    deployment
+        .declare(POLICY_V2, "pull-request-policy-v2")
+        .await;
+    deployment
+        .mock
+        .edit_pull_request(REPOSITORY, 32, |pr| pr.head_sha = "s2".to_owned());
+    let (status, advanced) = deployment.send(32, "synchronize").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    deployment.mock.lose_answer(&advanced);
+    let members = deployment.members().await;
+    assert_eq!(
+        members
+            .iter()
+            .map(|member| member.current)
+            .collect::<Vec<_>>(),
+        [false, false, false, false, true],
+        "the narrowed policy reviews the new head alone"
+    );
+
+    let superseded: Vec<_> = members[..4].iter().map(|m| m.execution_id).collect();
+    deployment.await_newest(&superseded, "cancelled").await;
+    deployment
+        .await_newest(&[members[4].execution_id], "completed")
+        .await;
+    let pool = deployment.server.pg_fixture().superuser_pool();
+    let pool = pool.expect("superuser pool opens");
+    let removed = sqlx::query("DELETE FROM wyrd.verification_queue WHERE settled_at IS NOT NULL")
+        .execute(&pool)
+        .await
+        .expect("the settled jobs are removed");
+    assert_eq!(removed.rows_affected(), 5);
+
+    let Deployment { mock, server, jwt } = deployment;
+    let server =
+        Box::pin(server.restart_bound(WyrdTestServer::builder().with_github_app_for_test(&mock)))
+            .await
+            .expect("server restarts");
+    let mut deployment = Deployment { mock, server, jwt };
+    let unchanged = async |deployment: &Deployment, case: &str| {
+        assert_eq!(deployment.members().await, members, "{case}");
+        let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM wyrd.verification_queue")
+            .fetch_one(&pool)
+            .await
+            .expect("the queue reads");
+        assert_eq!(queued, 0, "{case} activates nothing");
+    };
+    let redelivered = deployment.mock.redeliver(&advanced).await;
+    assert_eq!(redelivered.expect("redelivers"), StatusCode::ACCEPTED);
+    unchanged(&deployment, "the redelivery").await;
+    let replayed = deployment.review_once(32, "review-32").await;
+    assert_eq!(replayed, (StatusCode::ACCEPTED, lost.clone()));
+    unchanged(&deployment, "the repeated key").await;
+
+    let verifiers: Vec<_> = requested
+        .iter()
+        .map(|member| {
+            wyrd_spec::ids::CardUid::from_uuid(member.verifier_card_uid).expect("a Card uid")
+        })
+        .collect();
+    let mut conn = deployment.conn().await;
+    let mut scopes = wyrd_sql::queries::cards::card_scopes(&mut conn, &verifiers)
+        .await
+        .expect("scopes read");
+    conn.commit().await.expect("read commits");
+    let mut run = |member: usize| {
+        Permission::verifier_run(scopes.remove(&verifiers[member]).expect("registered"))
+    };
+    // The policy still binds the first member's Verifier, never the second's.
+    let bound = usize::from(requested[0].verifier_card_uid != members[4].verifier_card_uid);
+    let kept = [Permission::card_read(), run(bound)];
+    let revocable = [run(1 - bound)];
+    let server = &deployment.server;
+    let seeded = server.seed_role("review_bound", &kept).await;
+    seeded.expect("role seeds");
+    let seeded = server.seed_role("review_unbound", &revocable).await;
+    seeded.expect("role seeds");
+    let requester = server
+        .bootstrap_user("review-requester", &["review_bound"])
+        .await
+        .expect("requester bootstraps");
+    server
+        .grant_role(&requester, "review_unbound")
+        .await
+        .expect("the role is granted");
+    let Bootstrap::User { jwt, .. } = &requester else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    deployment.jwt.clone_from(jwt);
+    let granted = wyrd_testing::principal::within_propagation(&StatusCode::ACCEPTED, || async {
+        deployment.review_once(32, "review-32").await.0
+    });
+    assert_eq!(granted.await, StatusCode::ACCEPTED, "both grants suffice");
+
+    let revoked = deployment
+        .server
+        .revoke_role(&requester, "review_unbound")
+        .await;
+    revoked.expect("the role is revoked");
+    let refused = wyrd_testing::principal::within_propagation(&StatusCode::FORBIDDEN, || async {
+        deployment.review_once(32, "review-32").await.0
+    });
+    assert_eq!(refused.await, StatusCode::FORBIDDEN);
+    let (_, denied) = deployment.review_once(32, "review-32").await;
+    assert_eq!(
+        denied["code"], "WYRD_PERMISSION_403_DENIED_RBAC",
+        "{denied}"
+    );
+    let text = denied.to_string();
+    let generation = lost["generation"].as_str().expect("a generation");
+    for hidden in ordered
+        .iter()
+        .map(Uuid::to_string)
+        .chain([generation.to_owned()])
+    {
+        assert!(!text.contains(&hidden), "{hidden} is disclosed: {denied}");
+    }
+    unchanged(&deployment, "the refusal").await;
 }
 
 /// A review request accepts no work when the caller may not run a selected

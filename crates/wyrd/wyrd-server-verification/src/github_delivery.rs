@@ -362,7 +362,7 @@ impl<'a> GithubDeliveries<'a> {
         presented: &Presented,
     ) -> Result<(Presentation, Option<ReportSource>), WyrdError> {
         let mut conn = self.app.registry_tenant_conn(self.tenant).await?;
-        let verifier = get_card_by_uid(&mut conn, &presented.queued.verifier_card_uid).await?;
+        let verifier = get_card_by_uid(&mut conn, &presented.verifier_card_uid).await?;
         conn.commit().await.map_err(registry_db_error)?;
         let name = format!("wyrd/{}", verifier.name);
         let (verdict, steps): (_, &[StepResult]) = match &presented.outcome {
@@ -577,12 +577,12 @@ impl<'a> GithubDeliveries<'a> {
     ) -> Result<(), WyrdError> {
         let outcome = Outcome {
             delivery,
-            result_id: presented.queued.result_id,
+            result_id: presented.result_id,
             report,
         };
         let row = presented
             .key
-            .row(&outcome, &presented.queued.card_uid)
+            .row(&outcome, &presented.card_uid)
             .map_err(|error| WyrdError::internal(format!("delivery row: {error}")))?;
         let writer = || {
             WyrdError::from(BifrostError::WriterUnavailable {
@@ -604,7 +604,7 @@ impl<'a> GithubDeliveries<'a> {
                 table: ScribeTable::ExecutionHistory,
                 batch: presented.key.batch(),
                 row,
-                attribution: presented.queued.attribution,
+                attribution: presented.attribution,
                 activity: None,
                 acked: Mutex::new(Some(sender)),
             },

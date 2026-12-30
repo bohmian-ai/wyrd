@@ -77,9 +77,17 @@ pub(crate) const RECORD_GROUP_VERDICT_SQL: &str = r"
 ";
 
 /// Record that completed `pull_request` executions `$1` extracted their
-/// admitted source.
-const RECORD_SOURCE_EXTRACTED_SQL: &str = r"
+/// admitted source, on their own queue rows.
+pub(crate) const RECORD_SOURCE_EXTRACTED_INSTALLED_SQL: &str = r"
     UPDATE wyrd.verification_queue SET pr_source_extracted = true WHERE execution_id = ANY($1)
+";
+
+/// The same record on the review members the executions `$1` ran, where the
+/// next review finds it once their jobs are gone. An execution that is no
+/// review's member records nothing.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const RECORD_SOURCE_EXTRACTED_SQL: &str = r"
+    UPDATE wyrd.verification_pr_members SET source_extracted = true WHERE execution_id = ANY($1)
 ";
 
 /// The latest other settled group verdict of execution `$1`'s binding and
@@ -384,7 +392,7 @@ impl VerifierExecutionQueue {
                 .map(|(c, _)| c.lease.execution_id.as_uuid())
                 .collect();
             if !extracted.is_empty() {
-                sqlx::query(RECORD_SOURCE_EXTRACTED_SQL)
+                sqlx::query(conn.verification().record_source_extracted)
                     .bind(extracted)
                     .execute(&mut **conn.transaction())
                     .await?;

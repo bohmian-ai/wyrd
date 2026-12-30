@@ -57,6 +57,9 @@ pub(crate) struct Published {
     /// The first GitHub delivery outcome recorded for its end; `None` while
     /// none is visible, or before it ended.
     pub(crate) delivery: Option<GithubDelivery>,
+    /// The identity that outcome is still to be recorded under; `None` once
+    /// one is visible, or before it ended.
+    pub(crate) undelivered: Option<OutcomeKey>,
 }
 
 /// What a published execution's lifecycle rows name beside their versions.
@@ -379,6 +382,7 @@ impl Said {
             parent,
             history,
             delivery: None,
+            undelivered: None,
         })
     }
 }
@@ -601,6 +605,7 @@ where
         let published = self.said.published(*lifecycle, history);
         let mut published = published.ok_or_else(|| corrupt("a published end names no parent"))?;
         published.delivery = self.delivery;
+        published.undelivered = self.wanted;
         Ok(Some(Found::Published(Box::new(published))))
     }
 

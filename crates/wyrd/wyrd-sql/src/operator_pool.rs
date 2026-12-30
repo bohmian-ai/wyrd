@@ -15,6 +15,7 @@ use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use tokio::time::Instant;
 use wyrd_spec::DataTenantId;
 
+use crate::queries::verification_statements::VerificationStatements;
 use crate::{SqlError, TenantConn};
 
 /// Audited cross-tenant operator-session Postgres pool handle.
@@ -35,6 +36,8 @@ use crate::{SqlError, TenantConn};
 pub struct OperatorPool {
     /// Operator-session pool.
     pool: PgPool,
+    /// Verification statements matching the connected database's schema.
+    verification: &'static VerificationStatements,
 }
 
 impl OperatorPool {
@@ -168,11 +171,29 @@ impl OperatorPool {
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
+
+    /// This pool running `verification`'s statements, chosen by the
+    /// [`crate::WyrdPostgres`] that built it.
+    pub(crate) fn with_verification(
+        mut self,
+        verification: &'static VerificationStatements,
+    ) -> Self {
+        self.verification = verification;
+        self
+    }
+
+    /// The verification statements matching the connected database's schema.
+    pub(crate) fn verification(&self) -> &'static VerificationStatements {
+        self.verification
+    }
 }
 
 impl From<PgPool> for OperatorPool {
     fn from(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            verification: &VerificationStatements::INSTALLED,
+        }
     }
 }
 

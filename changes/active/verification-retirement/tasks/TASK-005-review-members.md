@@ -164,13 +164,15 @@ The unit tests of `wyrd-server-verification` that need no Postgres passed, 145 o
 
 Repairs the three findings on `068e2e5ea`.
 
-1. **Bounded recovery.** Tenants page by their key, executions by observation and then
-   execution, under row security for a tenant and the operator pool across tenants.
+1. **Bounded recovery.** On the prospective schema tenants page by their key, executions
+   by observation and then execution, under row security for a tenant and the operator
+   pool across tenants. Round 3 removes the paging from the installed schema.
    - `tenants_due_for_delivery_are_walked_in_pages`: 1 and 50 tenants, exact
      identities, one statement each page. It passes over a workspace being deleted
      and a tenant whose reviews all ended.
-   - `reviews_due_for_delivery_are_walked_in_pages`: both schemas, pages of 1, 2 and
-     9, exact order with no repeat, including pages that cut a generation.
+   - `reviews_due_for_delivery_are_walked_in_pages`: pages of 1, 2 and 9 on
+     the prospective schema, exact order with no repeat, including pages that cut a
+     generation. The installed schema answers with all of them at once.
    - `review_tenants_page_by_key_however_many_reviews_they_hold`: `EXPLAIN` over
      2,000 tenants and 100,000 members uses the three keys without a sort or scan.
    - `a_cancelled_reservation_whose_job_is_removed_is_delivered_once`: read one
@@ -199,6 +201,28 @@ evidence where this repair does not change the behavior.
 | Clippy `-D warnings`: `wyrd-sql` lib and `integration`, `wyrd-server-verification` lib, `wyrd-testing` lib, `server_verification` and `server_registry` | Passed |
 | `fmt:check`, `check:tenant-isolation`, `git diff --check` | Passed |
 
+## Round 3 repair
+
+Repairs the two findings on `4dbf3b2b5`.
+
+1. **Installed recovery.** Both installed recovery statements are again the text at
+   base `f40876516`, compared exactly, and take no arguments. Keyset paging applies
+   to the prospective schema only. `reviews_due_for_delivery_are_walked_in_pages`
+   runs both: the installed schema answers with everything at once, in order.
+2. **Evidence subscribers and wake.** The subscriber, wake and tenant page
+   measurements count every statement in their span, on any table. Each is exactly
+   one at 1 and 50, with the same exact subscribers and woken executions.
+
+Checks at `076b04eba`, run in sequence. Earlier evidence stands where this repair
+does not change the behavior.
+
+| Check | Result |
+|---|---|
+| `wyrd-sql`, run as under entry 1 with `test(/pg_verifier_executions::reviews::/) or test(review_reads_seek) or test(review_tenants_page)` | 8 of 8 passed |
+| `mise run dev:journey -- server_registry 'test(a_restarted_owner_sends_only_the_missing_github_delivery) or test(a_cancelled_reservation_whose_job_is_removed)'` | 3 of 3 passed, both schemas |
+| Clippy `-D warnings`: `wyrd-sql` lib and `integration`; `mise run dev:lint -- wyrd-server-verification` | Passed |
+| `fmt:check`, `git diff --check` | Passed |
+
 ## Wait accounting
 
 PostgreSQL statements on the prospective schema. "Measured" rows are pinned by
@@ -218,7 +242,7 @@ and no test pins them. For admission the tests pin only that 1 and 50 cost the s
 | Find a delivery whose job is gone | 2: queue miss, then member | From source |
 
 - Recovery runs in the background at start. It reads 64 tenants, then 64 executions,
-  at a time, and one empty page ends each walk.
+  at a time. A short page ends each walk, so a full last page costs one more read.
 - Ending a review locks queue rows before members, in the order a completion does.
 - Webhooks and explicit reviews wait on admission. Direct verification, gateway
   calls, Bifrost queries and appends are unchanged.
@@ -227,6 +251,8 @@ and no test pins them. For admission the tests pin only that 1 and 50 cost the s
 
 - The installed schema still keeps reviews on the job until 007 registers the
   prospective one, so general deletion stays disabled.
+- Until 007, recovery on the installed schema reads every eligible tenant at once, and
+  every current execution of a tenant at once, as it does on `main`.
 - Nothing removes members yet. They outlive their job and binding.
 - `KEY_HOLDERS_INSTALLED_SQL` and `KEY_HOLDERS_SQL`, from 003, still name the tenant
   by hand. This task leaves them alone.

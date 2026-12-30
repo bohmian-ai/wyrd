@@ -5293,7 +5293,7 @@ A `verify` call is bounded by `WYRD_VERIFICATION_TIMEOUT_MS`, 60 seconds by defa
 
 - Assertions and code checks add no model call. A code check can wait for a free Python worker, and is refused with `WYRD_SERVER_503_SERVICE_UNAVAILABLE` when none is available.
 - A model judge adds at least one model call. Keep it on the request path only when its measured time fits, as the finance policy judge must because the release cannot happen without it.
-- Move checks that can be decided after the response into a separate Verifier, and `submit` it after you respond. `submit` returns once the inputs are staged.
+- Move checks that can be decided after the response into a separate Verifier, and `submit` it after you respond. `submit` returns once the server has stored the inputs and committed the execution to its queue, so a returned execution survives a server restart. If you call the HTTP API and lose the reply, [retry with the same key](/wyrd/understand/how-verification-works/#verify-and-submit).
 
 Measure the Verifier you deploy: time the `verify` call in your application on representative evidence, and read each step's `duration_ms` in the execution's details. [Where the time goes](/wyrd/understand/how-verification-works/#where-the-time-goes) explains what the total includes.
 
@@ -7641,12 +7641,16 @@ Wyrd runs a Verifier on three paths. They differ in when the verdict arrives, an
 result = run.observe.verify("no-refund-promise", answer="Your refund request is approved.")
 ```
 
-`submit` returns once its inputs are staged, and the server then queues an execution that any process holding it can wait on:
+`submit` returns an execution once the server has stored its inputs and committed it to the queue. Any process holding the execution can wait on it:
 
 ```python
 execution = run.observe.submit("no-refund-promise", answer="You have a guaranteed refund.")
 result = execution.wait(60)
 ```
+
+The SDK repeats a lost request under one key. A direct HTTP caller that loses the reply sends the same content again with the same `Idempotency-Key` to get the same execution ID. The key works while the execution is active and for five minutes after it settles; different content under it is refused with `409`.
+
+`verify` never waits for storage. The server stages the record before it replies, and the record is written independently, before or after the verdict arrives.
 
 _Diagram `verification-paths`: see the web page._
 
@@ -7709,7 +7713,7 @@ The whole call is bounded by `WYRD_VERIFICATION_TIMEOUT_MS`, 60 seconds by defau
 
 ## What Wyrd retains, and how requirements change
 
-Wyrd returns the verdict, then writes its record in the background, so storage does not slow the request. Once committed to Bifrost's write-ahead log, the record is durable; a server stop or write failure before that can lose it. Either way, the verdict the application received stands.
+For `verify`, Wyrd stages the record before it replies and writes it in the background without holding the reply, so storage does not slow the request. Once committed to Bifrost's write-ahead log, the record is durable; a server stop or write failure before that can lose it. Either way, the verdict the application received stands.
 
 SQL reads them from two Bifrost tables: `bifrost.verification.executions` holds each execution's status and verdict, and `bifrost.verification.execution_history` its inputs, recorded progress, requirement outcomes and steps. [Execution records](/wyrd/understand/bifrost/#execution-records) shows how they join. The result the call returns is compact: the verdict and each requirement's outcome. The checks, provenance, step outputs, and pinned evidence stay in storage for later inspection, as the Quickstart's [stored verdicts](/wyrd/get-started/quickstart/#4-confirm-the-stored-verdicts) step shows. [Runs and evidence](/wyrd/understand/runs-observations-and-evidence/) and [Bifrost](/wyrd/understand/bifrost/) explain retention and query visibility.
 

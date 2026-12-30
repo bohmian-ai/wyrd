@@ -101,10 +101,10 @@ usage = 'arg "<package>" help="Workspace package name to lint"'
 run = 'cargo clippy --locked -p "$usage_package" --lib -- -D warnings'
 
 [tasks."dev:journey"]
-description = "Run one explicit wyrd-testing journey target with repository Postgres and built server (`mise run dev:journey -- <target> <filter>`)"
+description = "Run one wyrd-testing journey target with repository Postgres and built server (`mise run dev:journey -- <target> [filter]`)"
 usage = '''
 arg "<target>" help="wyrd-testing test target name (e.g. server_transport, server_platform, server_verification, server_registry, server, oracle, scribe, forge, otlp, gateway)"
-arg "<filter>" help="Nextest filter expression"
+arg "[filter]" default="all()" help="Nextest filter expression"
 '''
 run = '''
 set -eu

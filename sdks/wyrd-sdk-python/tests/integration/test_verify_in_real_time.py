@@ -623,7 +623,8 @@ def test_grouped_refund_changes_verdict(
         history = (
             Bifrost(client=admin)
             .sql(
-                "SELECT execution_id, result_id, verdict FROM bifrost.verification.executions "
+                "SELECT execution_id, result_id, verdict, verifier_card_uid "
+                "FROM bifrost.verification.executions "
                 "WHERE binding_id = $1 AND result_id IS NOT NULL ORDER BY ended_at",
                 [binding_id],
             )
@@ -634,10 +635,17 @@ def test_grouped_refund_changes_verdict(
             break
         assert time.monotonic() < deadline, f"{published} are published: {history}"
         time.sleep(0.5)
-    assert [(row["execution_id"], row["verdict"]) for row in history] == [
-        (execution["execution_id"], execution["result"]["outcome"]["verdict"])
+    verifier = str(registered["refund-verifier"].uid)
+    assert [execution["verifier_card_uid"] for execution in executions] == [verifier] * 4
+    assert history == [
+        {
+            "execution_id": execution["execution_id"],
+            "result_id": execution["result_id"],
+            "verdict": execution["result"]["outcome"]["verdict"],
+            "verifier_card_uid": verifier,
+        }
         for execution in executions
-    ], "every execution stays retained"
+    ], "every execution stays retained under its own result"
     with receiver.delivered:
         assert receiver.delivered.wait_for(
             lambda: len(receiver.to("/hooks/refund-verification")) >= 2, WAIT_SECONDS

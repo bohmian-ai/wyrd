@@ -673,7 +673,7 @@ impl Site {
             .await
             .frames(pointer.revision)
             .await
-            .expect("the history reads");
+            .unwrap_or_else(|error| panic!("{execution} at {pointer:?} is unread: {error}"));
         let key = HistoryKey {
             tenant: self.server.data_tenant_id(),
             execution,
@@ -685,7 +685,7 @@ impl Site {
             reader.push(frame);
         }
         let (_, history) = reader.finish().next().expect("one history");
-        history.expect("the selected history is valid")
+        history.unwrap_or_else(|error| panic!("{execution} at {pointer:?} is invalid: {error}"))
     }
 
     /// Store `frames` in the server's Scribe as a writer would.

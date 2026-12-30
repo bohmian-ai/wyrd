@@ -14,7 +14,7 @@ export const verificationPaths: SequenceSpec = {
   flows: [
     {
       name: 'verify',
-      rest: 'Your code sends named evidence and waits for the result, up to 60 seconds. The server answers first and stores the inputs and result afterward. Press Play to step through it.',
+      rest: 'Your code sends named evidence and waits for the result, up to 60 seconds. The server hands the record to its outbox and answers without waiting for storage. Press Play to step through it.',
       messages: [
         {
           from: 'svc',
@@ -32,27 +32,29 @@ export const verificationPaths: SequenceSpec = {
         },
         {
           from: 'srv',
+          to: 'bif',
+          kind: 'best',
+          label: 'stage inputs + result · no wait',
+          say: 'The server stages the pinned inputs and the result on the Scribe outbox, then replies without waiting. Scribe writes them to <code>bifrost.verification.execution_history</code> and <code>bifrost.verification.executions</code> independently, so the rows can land before or after your reply. No work is queued.'
+        },
+        {
+          from: 'srv',
           to: 'svc',
           kind: 'ref',
           label: 'VerificationResult · verdict, breakdown',
           say: 'The result comes back as an ordinary value. A <code>failed</code> verdict is not an exception; your code reads the requirement breakdown and decides.'
-        },
-        {
-          from: 'srv',
-          to: 'bif',
-          kind: 'best',
-          label: 'inputs + result rows',
-          say: 'Before replying, the server stages the pinned inputs and the result on the Scribe outbox; Scribe writes them to <code>bifrost.verification.execution_history</code> and <code>bifrost.verification.executions</code> afterward. No work is queued.'
         }
       ]
     },
     {
       name: 'submit',
-      rest: 'Your code stages evidence and gets an execution ID back. The queue runs the same engine later, and your code reads the verdict with <code>wait</code>. Press Play.',
+      rest: 'Your code sends evidence and gets an execution ID back once the server has queued it durably. The queue runs the same engine later, and your code reads the verdict with <code>wait</code>. Press Play.',
       messages: [
         { from: 'svc', to: 'srv', kind: 'control', label: 'observe.submit(...) · Idempotency-Key', say: 'The SDK uploads missing files, then posts the evidence once with one key it reuses on every transport retry.' },
-        { from: 'srv', to: 'svc', kind: 'ref', label: '202 · execution_id', say: '202 confirms durable admission. The batched queue writer commits the request first; a replay returns the same execution and a conflict is refused.' },
-        { from: 'srv', to: 'bif', kind: 'data', label: 'stage inputs', say: 'Inputs are staged on the Scribe outbox. Only after Scribe acknowledges them is the queued row created. Staged work lost before that has no durable outcome.' },
+        { from: 'srv', to: 'bif', kind: 'data', label: 'stage inputs', say: 'The server stages the inputs on the Scribe outbox. Nothing is queued yet, and your call is still waiting.' },
+        { from: 'bif', to: 'srv', kind: 'ref', label: 'every input frame acknowledged', say: 'Scribe acknowledges every frame of the inputs once it is durable. Work lost before the commit that follows was never accepted.' },
+        { from: 'srv', to: 'srv', kind: 'control', label: 'commit · queued at revision 0', say: 'The queue writer commits the execution to PostgreSQL, selecting the acknowledged inputs as revision 0. Only this commit makes it runnable.' },
+        { from: 'srv', to: 'svc', kind: 'ref', label: '202 · execution_id', say: '202 confirms the committed execution. If the reply is lost, retry the same content with the same key while the execution is active or within five minutes after it settles to get the same ID. Different content is refused with 409.' },
         {
           from: 'srv',
           to: 'srv',

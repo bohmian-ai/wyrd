@@ -93,14 +93,15 @@ impl Site {
         .expect("dispatches read")
     }
 
-    /// The lease of `execution`: its token and when it ends.
+    /// The lease of `execution`: its token, when it ends, and the PostgreSQL
+    /// time it was read at.
     ///
     /// # Panics
     /// Panics when it is not leased.
-    async fn lease(&self, execution: ExecutionId) -> (Uuid, DateTime<Utc>) {
+    async fn lease(&self, execution: ExecutionId) -> (Uuid, DateTime<Utc>, DateTime<Utc>) {
         sqlx::query_as(
-            "SELECT lease_token, lease_expires_at FROM wyrd.verification_queue \
-             WHERE execution_id = $1 AND status = 'running'",
+            "SELECT lease_token, lease_expires_at, statement_timestamp() \
+             FROM wyrd.verification_queue WHERE execution_id = $1 AND status = 'running'",
         )
         .bind(execution.as_uuid())
         .fetch_one(&self.pool)
@@ -109,17 +110,24 @@ impl Site {
     }
 }
 
-/// A claim whose graph ended gives its compute back and keeps everything
-/// else until it settles. While Scribe holds one execution's outcome, the
-/// next one runs to its own outcome. Both then keep their lease, renewed past
-/// its first end under one token, and their claim slots, so a third that is
-/// due stays unclaimed. Each completes on its first attempt once stored.
+/// Stalled history writes delay settling and nothing else. While Scribe holds
+/// a write of each of two executions, both decide, keep their lease, renewed
+/// past its first end under one token, and keep their claim slots, so a third
+/// that is due stays unclaimed; neither moves the revision its job selects.
+/// Once stored, each completes on its first attempt with the verdict and
+/// result its selected history holds.
+///
+/// A held write may hold only the start of the judgment, so its arrival, or
+/// how many revisions follow it, says nothing about the decision. That both
+/// were made during the stall is read from when they ended, on the clock the
+/// worker shares with this process.
 ///
 /// # Panics
-/// Panics when a stalled write keeps the next execution from running, a
-/// lease lapses or changes hands, or a slot is given away.
+/// Panics when a stalled write delays a decision, a lease lapses or changes
+/// hands, a slot is given away, a job selects anything early, or a completed
+/// job and its selected history disagree.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stalled_outcome_keeps_its_lease_and_slot_but_no_compute() {
+async fn stalled_writes_keep_decisions_leases_and_claim_slots() {
     let site = Site::start(agent_turn).await;
     // Writes of one lane keep their order, so the second execution is one
     // written in another lane than the first; the others are never due.
@@ -141,34 +149,68 @@ async fn a_stalled_outcome_keeps_its_lease_and_slot_but_no_compute() {
         lease,
         ..Harness::limits()
     });
-    let mut holds = Vec::new();
+    let mut held = Vec::new();
     for execution in [first, second] {
+        let admitted = site.row(execution).await.selected();
+        assert_eq!(admitted.revision, 0, "{execution} selects its input");
         let hold = worker.fault.hold_next(HISTORY);
         site.change(execution, due).await;
         tokio::time::timeout(WAIT, hold.arrived())
             .await
-            .expect("it runs to its outcome");
-        holds.push(hold);
+            .unwrap_or_else(|_| panic!("{execution} never writes its history"));
+        held.push((execution, admitted, hold));
     }
     let third = site.submit_to(&site.assertion).await;
     let before = [site.lease(first).await, site.lease(second).await];
     tokio::time::sleep(lease * 2).await;
-    for (execution, (token, expiry)) in [first, second].into_iter().zip(before) {
-        let (renewed, extended) = site.lease(execution).await;
-        assert_eq!(renewed, token, "one claim holds it throughout");
-        assert!(extended > expiry + lease / 2, "{extended} after {expiry}");
-        assert_eq!(site.row(execution).await.accepted_revision, 0);
+    for ((execution, admitted, _), (token, expiry, _)) in held.iter().zip(before) {
+        let (renewed, extended, now) = site.lease(*execution).await;
+        assert_eq!(renewed, token, "one claim holds {execution} throughout");
+        assert!(
+            expiry < now && now < extended,
+            "{execution} is renewed past {expiry}: until {extended} at {now}"
+        );
+        let row = site.row(*execution).await;
+        assert_eq!(row.selected(), *admitted, "{execution} selects its input");
+        let waiting = site.row(third).await;
+        assert_eq!((waiting.status.as_str(), waiting.attempts), ("pending", 0));
+        assert!(
+            waiting.next_attempt_at.is_some_and(|due| due < now),
+            "{third} is due: {waiting:?} at {now}"
+        );
     }
-    let waiting = site.row(third).await;
-    assert_eq!((waiting.status.as_str(), waiting.attempts), ("pending", 0));
 
-    for hold in &holds {
+    let cutoff = Utc::now();
+    for (_, _, hold) in &held {
         hold.release();
     }
     for execution in [first, second, third] {
         let done = site.until(execution, |row| row.status == "completed").await;
-        assert_eq!(done.attempts, 1, "{done:?}");
-        assert_eq!(done.accepted_revision, 1, "the held write was the outcome");
+        let pointer = done.selected();
+        let at = format!("{execution} at {pointer:?}");
+        assert_eq!(done.attempts, 1, "{at}: {done:?}");
+        let state = site.folded(execution, pointer).await.state;
+        let [judged] = &state.invocations[..] else {
+            panic!("{at} judges once: {:?}", state.invocations);
+        };
+        assert_eq!(judged.producer.step_id.as_str(), "answer-is-one", "{at}");
+        assert!(judged.settlement.is_some(), "{at} is settled: {judged:?}");
+        let terminal = state
+            .terminal
+            .unwrap_or_else(|| panic!("{at} holds no decision"));
+        assert_eq!(
+            terminal.outcome.verdict,
+            VerificationVerdict::Passed,
+            "{at}"
+        );
+        assert_eq!(done.result_id, Some(terminal.result_id.as_uuid()), "{at}");
+        if execution != third {
+            assert!(
+                terminal.ended_at < cutoff,
+                "{at} decided at {} only after the stall ended at {cutoff}",
+                terminal.ended_at
+            );
+        }
     }
     worker.stop().await;
     site.server.shutdown().await.expect("the server stops");

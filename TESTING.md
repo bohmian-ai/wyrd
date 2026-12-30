@@ -114,7 +114,8 @@ operate on a single package's library with default features.
 mise run dev:check -- <package>                    # compile check during development
 mise run dev:lint -- <package>                     # library Clippy
 mise run dev:test -- <package> 'test(=module::tests::name)'
-mise run dev:journey -- <target> 'test(=module::name)'  # wyrd-testing, server and Postgres
+mise run dev:journey -- <target>                       # whole target, defaults to all()
+mise run dev:journey -- <target> 'test(=module::name)'  # one journey in that target
 ```
 
 At handoff, lint all affected packages and targets in one Clippy command.

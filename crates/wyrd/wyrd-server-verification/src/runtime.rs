@@ -5,9 +5,12 @@
 //! composes up to four capability tasks, restarts any that exits or panics
 //! while the server is running, publishes their liveness through
 //! [`VerificationHealth`], and on shutdown lets each drain before returning.
-//! The durable queue in `wyrd.verification_queue` is the only record of work; the
+//! The queue in `wyrd.verification_queue` coordinates live jobs only: their
+//! admission, leases, selected revision, cancellation and settlement. The
 //! runtime holds no process-local registry, so any process may crash and
-//! another reclaims its leases.
+//! another reclaims its leases. Bifrost retains each execution's history and
+//! published status, which keep answering once retirement removes the settled
+//! job.
 
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-support"))]

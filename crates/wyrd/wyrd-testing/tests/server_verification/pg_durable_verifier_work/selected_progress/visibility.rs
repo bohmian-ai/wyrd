@@ -5,7 +5,7 @@ use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use vala_sql::queries::olap_catalog::ExecutionGrant;
 use wiremock::{Request as ModelRequest, ResponseTemplate};
-use wyrd_client::bifrost::rows::text;
+use wyrd_client::bifrost::rows::{attribute_column, text};
 use wyrd_client::environment::Environment;
 use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_runtime::Permission;
@@ -15,7 +15,7 @@ use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_testing::principal::within_propagation;
 
 use super::publication::EXECUTIONS;
-use super::{Site, agent_turn, reviewed_release, successor};
+use super::{HISTORY, Site, agent_turn, reviewed_release, successor};
 use crate::pg_citation_index::{completion, tool_call, tool_results};
 use crate::pg_verification_routes::{
     as_user, bind_at, bind_records, decisions, read_response, user,
@@ -155,6 +155,71 @@ impl Site {
             batches.push(batch);
         }
         Ok(batches)
+    }
+
+    /// Check that `reader`'s own SQL names the one result `served` reports for
+    /// `execution`, with one input, one progress and one output, and that the
+    /// progress ended in that result with no input left to wait for, so no
+    /// other revision stored under it is shown in its place. `denied`, who may
+    /// query but not read executions, is shown no row and refused its status
+    /// and details.
+    ///
+    /// # Panics
+    /// Panics when SQL and status disagree, another revision is shown, or
+    /// `denied` learns anything of the execution.
+    pub(super) async fn read_alike(
+        &self,
+        [reader, denied]: [&str; 2],
+        execution: ExecutionId,
+        served: &Value,
+    ) {
+        let sql = format!(
+            "SELECT CAST(e.execution_id AS VARCHAR) AS execution, \
+             CAST(e.result_id AS VARCHAR) AS result, CAST(h.result_id AS VARCHAR) AS output, \
+             CAST(e.verdict AS VARCHAR) AS verdict \
+             FROM {EXECUTIONS} e JOIN {HISTORY} h ON h.execution_id = e.execution_id \
+             WHERE e.execution_id = '{execution}' AND h.kind = 'output'"
+        );
+        let batches = self.sql(reader, sql).await;
+        let batches = batches.unwrap_or_else(|code| panic!("{execution}: {code}"));
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|row| {
+                    ["execution", "result", "output", "verdict"]
+                        .map(|column| text(batch, column, row).expect("a text column"))
+                })
+            })
+            .collect();
+        let result = &served["result_id"];
+        let told = [
+            &served["execution_id"],
+            result,
+            result,
+            &served["result"]["outcome"]["verdict"],
+        ]
+        .map(|told| Some(told.as_str().expect("a decided execution").to_owned()));
+        assert_eq!(rows, [told], "{execution}");
+        let sql = format!(
+            "SELECT progress FROM {HISTORY} \
+             WHERE execution_id = '{execution}' AND kind = 'progress'"
+        );
+        let batches = self.sql(reader, sql).await;
+        let batches = batches.unwrap_or_else(|code| panic!("{execution}: {code}"));
+        let progress: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|row| {
+                    let shown = attribute_column(batch, "progress", row).expect("its progress");
+                    [&shown["terminal"]["result_id"], &shown["waiting"]].map(Value::clone)
+                })
+            })
+            .collect();
+        assert_eq!(progress, [[result.clone(), json!([])]], "{execution}");
+        assert_eq!(self.shown(reader, execution).await, [1; 4], "{execution}");
+        assert_eq!(self.shown(denied, execution).await, [0; 4], "{execution}");
+        self.hides(denied, execution, StatusCode::FORBIDDEN, DENIED)
+            .await;
     }
 
     /// How many rows of `execution` `jwt` reads from the verification table

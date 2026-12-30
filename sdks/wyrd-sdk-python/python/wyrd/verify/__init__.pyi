@@ -816,6 +816,10 @@ class ExecutionState(TypedDict, Generic[DataT]):
     """``Execution.status()``: the lifecycle, terminal error, visible result, and grouping."""
 
     execution_id: str
+    result_id: NotRequired[str]
+    """The selected result, once recorded and verified; a ``completed`` execution may briefly lack it."""
+    verifier_card_uid: NotRequired[str]
+    """The execution's Verifier Card, when the caller may see it."""
     status: ExecutionStatus
     error: NotRequired[VerificationError]
     result: NotRequired[VerificationResultWire[DataT]]

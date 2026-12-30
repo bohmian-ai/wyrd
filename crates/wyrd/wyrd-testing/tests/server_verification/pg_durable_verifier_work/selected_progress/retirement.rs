@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use uuid::Uuid;
 use wiremock::MockServer;
+use wyrd_runtime::Permission;
 use wyrd_server_verification::fault::PublicationFault;
 use wyrd_server_verification::scheduler::GroupHandoff;
 use wyrd_server_verification::{CapabilityCrash, RuntimeLimits};
@@ -470,7 +471,8 @@ impl Site {
 ///
 /// # Panics
 /// Panics when a job leaves early or stays for good, any retained result,
-/// decision, delivery or waiting job changes with a removal, work is repeated
+/// decision, delivery or waiting job changes with a removal, a reader's SQL
+/// disagrees with status or shows a revision nothing selected, work is repeated
 /// or recreated, or anything is left once nothing holds it.
 #[tokio::test(flavor = "multi_thread")]
 async fn settled_jobs_drain_and_what_was_decided_stays() {
@@ -802,13 +804,31 @@ async fn settled_jobs_drain_and_what_was_decided_stays() {
     settled.retain(|job| *job != tally.as_uuid());
     assert_eq!(site.jobs().await, settled, "no cancellation queues work");
 
-    // Whoever produced a removed job still answers with it, and queues nothing.
+    // Whoever produced a removed job still answers with it, and queues nothing,
+    // and what SQL shows a reader is that same result.
+    for (role, permissions) in [
+        (
+            "retired_reader",
+            &[
+                Permission::executions_read_any(),
+                Permission::bifrost_query_read(),
+            ][..],
+        ),
+        ("retired_denied", &[Permission::bifrost_query_read()][..]),
+    ] {
+        let seeded = site.server.seed_role(role, permissions).await;
+        seeded.expect("the role seeds");
+    }
+    let (_, reader) = user(&site.server, "retired-reader", &["retired_reader"]).await;
+    let (_, denied) = user(&site.server, "retired-denied", &["retired_denied"]).await;
     for (execution, before) in [
         (approved, &before),
         (grouped, &before_grouped),
         (failed, &before_failed),
     ] {
         assert_eq!(&site.inspect(execution).await, before, "{execution}");
+        site.read_alike([&reader, &denied], execution, &before.1)
+            .await;
     }
     let approval = &before.1["approvals"][0];
     assert_eq!(approval["approval_id"], receipt.approval_id.to_string());

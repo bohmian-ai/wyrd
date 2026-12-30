@@ -94,6 +94,7 @@ def test_published_evidence_resumes_the_waiting_execution(
     assert mock.deliver(server.base_url, "pull_request", payload) == 202
     execution = verify.Execution(binding_status(server, binding)["last_execution_id"], admin)
     state = until(execution, "waiting")
+    assert "result_id" not in state, "nothing is selected yet"
     assert state["waiting"] == ["ci"]
     assert state["input_waits"] == [{"task_id": "green", "slots": ["ci"]}]
 
@@ -104,7 +105,9 @@ def test_published_evidence_resumes_the_waiting_execution(
     assert accepted["repository"]["repository_id"] == "2"
     assert accepted["tags"] == {"commit": HEAD}
     assert execution.wait(30).verdict == "passed"
-    assert "input_waits" not in execution.status()
+    settled = execution.status()
+    assert "input_waits" not in settled
+    assert settled["result_id"]
 
     monkeypatch.setenv("WYRD_REPOSITORY", "acme/web")
     monkeypatch.setenv("WYRD_COMMIT", HEAD)

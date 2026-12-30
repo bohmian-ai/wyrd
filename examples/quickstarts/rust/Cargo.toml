@@ -4,6 +4,17 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# The console distributes this directory as a standalone Cargo workspace.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"
+
+[lints]
+workspace = true
+
 [dependencies]
 wyrd-ai = { version = "=0.4.2", features = ["otel"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

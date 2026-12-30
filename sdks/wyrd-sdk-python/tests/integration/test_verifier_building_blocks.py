@@ -1233,7 +1233,12 @@ def test_custom_verdict_data_is_typed_on_return(desk: WyrdState) -> None:
     assert isinstance(requirement(scored_review(desk), "helpful")["data"], dict)
     execution = submit_scored(desk)
     assert_typed(execution.wait_typed(WAIT_SECONDS, Scored).requirements)
-    assert_typed(execution.status_typed(Scored)["result"]["outcome"]["requirements"])
+    typed, plain = execution.status_typed(Scored), execution.status()
+    assert_typed(typed["result"]["outcome"]["requirements"])
+    assert (typed["result_id"], typed["verifier_card_uid"]) == (
+        plain["result_id"],
+        plain["verifier_card_uid"],
+    )
 
     with pytest.raises(WyrdError) as slot:
         desk.run().observe.verify_typed("scored-review", Scored, data_type={"text": "x"})

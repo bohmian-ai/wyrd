@@ -6,6 +6,8 @@
 //! What a target makes of them stays in the target's own protocol module,
 //! which names itself through the `adapter` argument of each rejection.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{self, Formatter};
@@ -338,61 +340,71 @@ struct CalledCustom<'a> {
     _input: Cow<'a, str>,
 }
 
-/// One message as [`pairing`] reads it.
-struct Turn<'a> {
+/// One message as [`pairing`] reads it, with its call identifiers `C` borrowed
+/// one by one.
+struct Turn<'a, C> {
     /// Who speaks.
     role: &'a str,
     /// Identifier of the call a tool message answers.
     answers: Option<&'a str>,
     /// Identifiers of the calls the message makes.
-    calls: Vec<&'a str>,
+    calls: C,
 }
 
 impl ToolMessage<'_> {
-    /// This message, at `index` in its conversation, as a [`Turn`].
+    /// Checks this message, at `index` in its conversation, apart from its
+    /// place in the history.
     ///
     /// # Errors
     ///
-    /// Returns [`UnsupportedRequest`] naming the message's `tool_calls` for a
-    /// call that is malformed, made by another role than the assistant, or has
-    /// arguments [`replayable`] refuses, and its `tool_call_id` when that is
-    /// not a string.
-    fn turn(&self, index: usize) -> Result<Turn<'_>, UnsupportedRequest> {
-        let field = format!("messages[{index}]");
-        let answers = match &self.tool_call_id {
-            None => None,
-            Some(Loose::Read(id)) => Some(id.as_ref()),
-            Some(Loose::Malformed(_)) => {
-                return Err(UnsupportedRequest::new(
-                    format!("{field}.tool_call_id"),
-                    "must be a string",
-                ));
-            }
-        };
-        let calls = match &self.tool_calls {
-            None => &[],
-            Some(Loose::Read(calls)) if self.role == "assistant" => calls.as_slice(),
-            Some(_) => {
-                return Err(UnsupportedRequest::new(
-                    format!("{field}.tool_calls"),
-                    "must be complete tool calls of an assistant message",
-                ));
-            }
-        };
-        let calls = calls
-            .iter()
-            .map(|call| match call {
-                ToolCall::Function { function, .. } if !replayable(&function.arguments) => {
-                    Err(not_replayable(&field))
+    /// Returns [`UnsupportedRequest`] naming the message's `tool_call_id` when
+    /// that is not a string, and its `tool_calls` for a call that is malformed,
+    /// made by another role than the assistant, or has arguments [`replayable`]
+    /// refuses.
+    fn check(&self, index: usize) -> Result<(), UnsupportedRequest> {
+        if let Some(Loose::Malformed(_)) = &self.tool_call_id {
+            return Err(UnsupportedRequest::new(
+                format!("messages[{index}].tool_call_id"),
+                "must be a string",
+            ));
+        }
+        match &self.tool_calls {
+            None => Ok(()),
+            Some(Loose::Read(calls)) if self.role == "assistant" => {
+                let replays = calls.iter().all(|call| match call {
+                    ToolCall::Function { function, .. } => replayable(&function.arguments),
+                    ToolCall::Custom { .. } => true,
+                });
+                if replays {
+                    Ok(())
+                } else {
+                    Err(not_replayable(&format!("messages[{index}]")))
                 }
-                ToolCall::Function { id, .. } | ToolCall::Custom { id, .. } => Ok(id.as_ref()),
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Turn {
+            }
+            Some(_) => Err(UnsupportedRequest::new(
+                format!("messages[{index}].tool_calls"),
+                "must be complete tool calls of an assistant message",
+            )),
+        }
+    }
+
+    /// This message as [`pairing`] reads it, once [`Self::check`] accepted it: a
+    /// malformed member counts as absent.
+    fn turn(&self) -> Turn<'_, impl Iterator<Item = &str>> {
+        let calls = match &self.tool_calls {
+            Some(Loose::Read(calls)) => calls.as_slice(),
+            _ => &[],
+        };
+        Turn {
             role: &self.role,
-            answers,
-            calls,
-        })
+            answers: match &self.tool_call_id {
+                Some(Loose::Read(id)) => Some(id),
+                _ => None,
+            },
+            calls: calls.iter().map(|call| match call {
+                ToolCall::Function { id, .. } | ToolCall::Custom { id, .. } => id.as_ref(),
+            }),
+        }
     }
 }
 
@@ -406,7 +418,7 @@ impl ToolMessage<'_> {
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] naming `messages` when they cannot be read as
-/// messages at all, and otherwise what [`ToolMessage::turn`] and [`pairing`]
+/// messages at all, and otherwise what [`ToolMessage::check`] and [`pairing`]
 /// return.
 pub(crate) fn tool_history(body: &RequestJson) -> Result<(), UnsupportedRequest> {
     let history: ToolHistory<'_> = body.view().map_err(|_| {
@@ -415,13 +427,10 @@ pub(crate) fn tool_history(body: &RequestJson) -> Result<(), UnsupportedRequest>
             "must be a list of messages that each have a role",
         )
     })?;
-    let turns = history
-        .messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| message.turn(index))
-        .collect::<Result<Vec<_>, _>>()?;
-    pairing(turns)
+    for (index, message) in history.messages.iter().enumerate() {
+        message.check(index)?;
+    }
+    pairing(history.messages.iter().map(ToolMessage::turn))
 }
 
 /// Checks that the tool calls of decoded `messages` and their results pair up.
@@ -430,17 +439,10 @@ pub(crate) fn tool_history(body: &RequestJson) -> Result<(), UnsupportedRequest>
 ///
 /// Returns what [`pairing`] returns.
 pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), UnsupportedRequest> {
-    pairing(messages.iter().map(|message| {
-        Turn {
-            role: message.role,
-            answers: message.tool_call_id,
-            calls: message
-                .tool_calls
-                .iter()
-                .flatten()
-                .map(|call| call.id)
-                .collect(),
-        }
+    pairing(messages.iter().map(|message| Turn {
+        role: message.role,
+        answers: message.tool_call_id,
+        calls: message.tool_calls.iter().flatten().map(|call| call.id),
     }))
 }
 
@@ -455,7 +457,9 @@ pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), Unsu
 /// Returns [`UnsupportedRequest`] naming the message whose call repeats an
 /// identifier or stays unanswered, or the tool message whose `tool_call_id`
 /// matches no waiting call.
-fn pairing<'a>(turns: impl IntoIterator<Item = Turn<'a>>) -> Result<(), UnsupportedRequest> {
+fn pairing<'a, C: Iterator<Item = &'a str>>(
+    turns: impl Iterator<Item = Turn<'a, C>>,
+) -> Result<(), UnsupportedRequest> {
     let unanswered = |index: usize| {
         UnsupportedRequest::new(
             format!("messages[{index}].tool_calls"),
@@ -466,7 +470,7 @@ fn pairing<'a>(turns: impl IntoIterator<Item = Turn<'a>>) -> Result<(), Unsuppor
     let mut waiting = HashSet::new();
     let mut caller = 0;
     let mut previous = "";
-    for (index, message) in turns.into_iter().enumerate() {
+    for (index, message) in turns.enumerate() {
         let same_turn = message.role == "assistant" && previous == "assistant";
         if message.role == "tool" {
             if !message.answers.is_some_and(|id| waiting.remove(id)) {

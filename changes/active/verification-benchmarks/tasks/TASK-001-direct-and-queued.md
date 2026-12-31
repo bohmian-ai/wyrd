@@ -1,7 +1,7 @@
 ---
 id: TASK-001
 kind: implementation
-status: in_progress
+status: review
 spec: SPEC-verification-benchmarks
 spec_revision: 2
 requirements: [REQ-002, REQ-003, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012]
@@ -95,11 +95,9 @@ until [003](TASK-003-seven-case-sweep.md). Follow the [shared checks](README.md#
 
 ## Execution record
 
-**Outcome: `BLOCKED`.** Entries 1, 3 and 5 pass. Every measured path now
-reconciles completely, queued cases included. Both queued cases are still
-INVALID for one reason: the server cannot flush Scribe inside its 35 s
-shutdown budget and exits 70 after the evidence is captured. Base
-`f0c068ed8`; code under test ends at `032076dff`.
+**Outcome: `IMPLEMENTED`, ready for independent review.** All six measured cases
+are VALID and reconcile completely inside the 150 s allowance. Base
+`f0c068ed8`; code under test ends at `9110f6dda`.
 
 ### Results on the current clock
 
@@ -118,6 +116,8 @@ against the 150 s allowance. Counts include warmup.
 | `queued-verify-assert-d64` | C, diagnostic | VALID (diagnostic) | 14,440 / 14,440 | 36,143,332 | 7.8 s | 23.9 s |
 | `queued-verify-assert-d64` | D | INVALID, stop only | 23,735 / 23,735 | 59,415,678 | 10.7 s | 25.1 s |
 | `queued-verify-d64` | D | INVALID, stop only | 18,331 / 18,331 | 93,547,340 | 18.5 s | 31.9 s |
+| `queued-verify-assert-d64` | E | **VALID** | 22,944 / 22,944 | 57,434,525 | 10.6 s | 75.3 s |
+| `queued-verify-d64` | E | **VALID** | 17,938 / 17,938 | 91,541,547 | 18.9 s | 82.9 s |
 
 - **A**: `20261231t031506315z`, `b80fcc44b`, `dist`:
   `mise run benchmark:l1:verification -- --cases direct-verify-assert-r3000,direct-verify-c64,direct-verify-assert-python-r3000,direct-verify-assert-typescript-r3000,queued-verify-assert-d64,queued-verify-d64`
@@ -128,26 +128,37 @@ against the 150 s allowance. Counts include warmup.
   Diagnosis only; it is not acceptance evidence.
 - **D**: `20261231t204200878z`, `032076dff`, non-LTO `release`:
   `mise run benchmark:l1:verification -- --cases queued-verify-assert-d64,queued-verify-d64 --release`
+- **E**: `20261231t210912247z`, `9110f6dda`, non-LTO `release`, exit 0: the same
+  command as D. Capture includes publishing Scribe's retained rows, 50.5 s for
+  Assert and 49.5 s for Agent. Teardown took 11.3 s and 11.2 s.
 
 The maintainer authorized non-LTO `bench:build:release` binaries for macOS runs
 in this task. `dist` stays the default, and `build.profile` in each record now
 names the build measured. Do not compare B's latency with A's: the builds differ.
-Commits after `b80fcc44b` change the build option, that label, the Python
-driver and the Arrow fork pin. The pin changes only how a buffer hands over
-its memory reservation, so A's and B's direct results were not rerun.
+The four direct cases were not rerun after `b80fcc44b` (A) and `3a3e4497b` (B).
+Later commits change the Arrow pin, which affects only how a buffer hands
+over its memory reservation, and add a publication after the last window.
+Neither touches a timed direct window. The publication now also runs in
+direct cases, and its share of their capture time is not measured.
 
 ### By entry
 
 1. **Pass.** The settlement journey `a_benchmark_credits_each_committed_win_once`
    passes on `032076dff` in `mise run test:bench:journeys`.
-2. **Blocked at server stop.** The early readback check passes for both direct
-   cases in A. In D both queued cases reconciled every identity, verdict and
-   detail with nothing lost, and commit credits cover every completion.
-   Assert completed 150.1/s with a median window submission-to-commit p99 of
-   542 ms and queue wait p99 of 124 ms. Agent completed 119.7/s with 689 ms
-   and 103 ms. Median outstanding depth was about 40 of the requested 64 for
-   Assert and 45 for Agent, so actual depth is below the target. These
-   numbers come from INVALID records and are not results.
+2. **Pass.** The early readback check passes for both direct cases in A. In E
+   both queued cases reconciled every identity, verdict and detail, lost no
+   write, and credited every completion.
+
+   | Reading in E | Assert | Agent |
+   |---|---:|---:|
+   | Durable completions | 148.1/s | 115.5/s |
+   | Submission to commit p99, all windows | 625 ms | 711 ms |
+   | Queue wait p99, median window | 160 ms | 114 ms |
+   | Outstanding depth held, median window | 40.8 | 45.5 |
+   | Driver headroom, median window | 0.979 | 0.962 |
+
+   The driver refills at 64 only on committed wins. The depth held is below 64,
+   so read these as results at the depth shown.
 3. **Pass.** No paced slot was missed. Goals per window:
 
    | SDK | Invocation to usable < 2 ms | Scheduled arrival to usable < 2 ms | Server HTTP < 500 µs |
@@ -158,17 +169,16 @@ its memory reservation, so A's and B's direct results were not rerun.
 
    The Rust miss is a valid measurement. The Rust driver's own start
    lateness p99 is 1.844–2.050 ms, which uses most of that goal.
-4. **Blocked at server stop.** The direct canonical Agent case reconciled its
-   full fanout for all 33,926 executions. Agent overhead p99 was
-   308–340 ms, so that goal is missed. Volume is 264.9/s. In D the queued
-   Agent case reconciled its full fanout for all 18,331 executions with no
-   unreconciled ledger entry. Its record is INVALID for the stop alone.
+4. **Pass.** The direct canonical Agent case reconciled its full fanout for all
+   33,926 executions, and the queued one for all 17,938 with no unreconciled
+   ledger entry. Direct Agent overhead p99 was 308–340 ms, so that goal is
+   missed. A missed goal leaves the case VALID.
 5. **Pass.** `-r2000`, `-r3000` and `-r4000` per SDK are selection-tested
    through the schedule and saved record. Only 3,000/s was run.
 
-### Blocker: Scribe does not flush within the shutdown budget
+### Resolved: Scribe did not flush within the shutdown budget
 
-From the queued Agent case's server log in D:
+In D both queued cases reconciled but the server exited 70 at stop. From the Agent case's server log in D:
 
 | Time after `SIGTERM` | Event |
 |---:|---|
@@ -189,18 +199,15 @@ From the queued Agent case's server log in D:
   lost evidence. The log also shows three usage records refused by the closed
   outbox and deferred to durable pending custody.
 
-No fix was attempted. Options:
+`9110f6dda` publishes what Scribe holds after the readback and before the stop,
+inside the 150 s allowance. No timed window, load, deadline or server code
+changed, and an unclean exit still makes the case INVALID. The publication
+outlasts the server's 30 s request timeout, which answers 504 while the server
+carries on. The harness asks again on that answer only. In E the Agent case
+needed one retry, and the server then stopped in under a second.
 
-1. **Recommended: publish Scribe before the stop.** `LocalServer::publish_scribe`
-   already exists. Calling it after reconciliation spends the 150 s capture
-   allowance, of which 118 s or more is unused, and changes no timed window,
-   load or deadline. It must be recorded in the capture time.
-2. **Speed up Scribe's shutdown flush.** `flush_all` flushes shards one after
-   another. This also helps production restarts, but it is a Bifrost
-   change outside this task.
-3. **Raise the benchmark server's drain budget.** The configuration allows 60 s,
-   but the harness's 45 s stop limit and the 60 s teardown allowance would
-   have to grow with it. This extends a deadline and is not recommended.
+A production server that stops with this much in memtables still leaves
+rows in the WAL and exits 70. That is Bifrost behavior outside this task.
 
 ### Resolved: `arrow-buffer` leaked a mutex per buffer conversion on macOS
 
@@ -240,9 +247,9 @@ with sleeps of two thirds of the remaining wait. Lateness p99 is now
 
 | Command | Revision | Result |
 |---|---|---|
-| `cargo nextest run --locked -p wyrd-capacity -E 'not test(pg_)'` | content of `cc0311a7b` | 234 passed, 8 skipped |
-| `cargo clippy --locked -p wyrd-capacity --all-targets -- -D warnings` | content of `cc0311a7b` | clean |
-| `cargo fmt --all --check` | content of `cc0311a7b` | clean |
+| `cargo nextest run --locked -p wyrd-capacity -E 'not test(pg_)'` | content of `9110f6dda` | 235 passed, 8 skipped |
+| `cargo clippy --locked -p wyrd-capacity --all-targets -- -D warnings` | content of `9110f6dda` | clean |
+| `cargo fmt --all --check` | content of `9110f6dda` | clean |
 | `ruff check` and `ruff format --check` on the Python driver | `3a3e4497b` | clean |
 | `wyrd-server-verification` telemetry tests with `bench` | `b80fcc44b` | 9 passed |
 | Clippy on the server crates with `bench` | `59e5909ce` | clean |
@@ -252,6 +259,9 @@ with sleeps of two thirds of the remaining wait. Lateness p99 is now
 | `mise run lints:bifrost` | `032076dff` | clean |
 | `mise run check:workspace-hack` | `032076dff` | clean |
 
-No Rust source changed after `cc0311a7b`; `032076dff` changes the Arrow pin.
+After `032076dff` only `wyrd-capacity` and its README entry changed. The L1
+smoke lane builds `dist`, which the maintainer ruled out for macOS here,
+so it was not rerun on the final code.
+
 The first journey attempt stopped before any test because an older
 Homebrew `pnpm` came first on `PATH`. The rerun put the pinned one first.

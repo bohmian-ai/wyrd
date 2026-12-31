@@ -498,7 +498,8 @@ impl Agent {
         };
 
         for iteration in 0..max_iterations {
-            if let Some(run) = self.iterate(&mut state, iteration).await? {
+            // Boxed, so callers hold a small future: one allocation per model call.
+            if let Some(run) = Box::pin(self.iterate(&mut state, iteration)).await? {
                 return Ok(run);
             }
         }
@@ -709,22 +710,22 @@ impl Agent {
             }
             ContextDecision::Compact { usage, .. } => usage,
         };
-        // Boxed, so the rare compaction does not size every run's future.
-        let compacted = Box::pin(self.compact_for_pending_call(CompactionInputs {
-            providers: state.providers,
-            provider: &state.provider,
-            model: state.model,
-            iteration,
-            before_usage,
-            prepared_request: prepared,
-            template: &state.template,
-            seed_messages: &state.seed_messages,
-            conversation: &state.conversation,
-            session_id: state.session_id,
-            hooked: state.hooked,
-            accounting: &mut state.accounting,
-        }))
-        .await?;
+        let compacted = self
+            .compact_for_pending_call(CompactionInputs {
+                providers: state.providers,
+                provider: &state.provider,
+                model: state.model,
+                iteration,
+                before_usage,
+                prepared_request: prepared,
+                template: &state.template,
+                seed_messages: &state.seed_messages,
+                conversation: &state.conversation,
+                session_id: state.session_id,
+                hooked: state.hooked,
+                accounting: &mut state.accounting,
+            })
+            .await?;
         let committed = match compacted {
             CompactionOutcome::Aborted(error) => return Ok(ControlFlow::Break(error)),
             CompactionOutcome::Committed(committed) => *committed,

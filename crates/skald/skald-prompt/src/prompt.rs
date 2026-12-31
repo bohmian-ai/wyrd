@@ -1,7 +1,5 @@
 //! Prompt wrapper and rendered request wrapper.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use skald_spec::ProviderRequest;
 use skald_spec::wire::anthropic_messages::AnthropicMessage;
 use skald_spec::wire::google_generate::{GoogleContent, GoogleFunctionResponse, GooglePart};

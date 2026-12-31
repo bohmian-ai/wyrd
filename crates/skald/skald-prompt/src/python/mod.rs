@@ -37,7 +37,6 @@
     missing_docs,
     reason = "the Python-facing docs of these PyO3 wrappers live in the authored Python stubs"
 )]
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;

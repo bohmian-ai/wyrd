@@ -1,8 +1,6 @@
 //! `PyProviderResponse` — top-level response wrapper that projects to each
 //! provider's typed Python response wrapper.
 
-#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-
 use std::sync::Arc;
 
 use pyo3::prelude::*;

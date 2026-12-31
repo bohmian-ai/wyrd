@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use wiremock::matchers::method;
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_spec::gateway::{GatewayCallId, GatewayCallOutcome, GatewayOperation};
 
@@ -544,6 +544,72 @@ async fn decisions_bad_forms_are_rejected_before_provider_io() {
                 ..
             }
         ),
+        "{result:?}"
+    );
+}
+
+/// A Google refusal reaches the Chat caller as the `OpenAI` error envelope with
+/// its status and the provider's message, and an answer no completion can
+/// represent is a rejection that keeps the usage it reported.
+#[tokio::test]
+async fn google_refusals_and_unrepresentable_answers_fail_explicitly() {
+    let server = MockServer::start().await;
+    let dispatch = dispatch(&server);
+    let chat = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    for (model, status, reply) in [
+        (
+            "refused",
+            400,
+            json!({"error": {"code": 400, "message": "bad image", "status": "INVALID_ARGUMENT"}}),
+        ),
+        (
+            "malformed",
+            200,
+            json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "MALFORMED_FUNCTION_CALL", "index": 0}],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1}
+            }),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/v1beta/models/{model}:generateContent")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(reply))
+            .mount(&server)
+            .await;
+    }
+    let target = |model: &str| {
+        deployment(
+            &format!("gemini/{model}"),
+            json!("gemini"),
+            api_key("x-goog-api-key"),
+        )
+    };
+
+    let refused = target("refused");
+    let result = attempt(
+        &dispatch,
+        IngressDialect::OpenAi,
+        &refused,
+        Some("g-key"),
+        &chat,
+    )
+    .await;
+    assert!(
+        matches!(&result, AttemptResult::Refused { class: FailureClass::Rejected, status: 400, body, .. } if *body == json!({"error": {"message": "bad image", "type": "invalid_request_error", "param": null, "code": null}})),
+        "{result:?}"
+    );
+
+    let malformed = target("malformed");
+    let result = attempt(
+        &dispatch,
+        IngressDialect::OpenAi,
+        &malformed,
+        Some("g-key"),
+        &chat,
+    )
+    .await;
+    assert!(
+        matches!(&result, AttemptResult::Failed { class: FailureClass::Rejected, usage } if usage.normalized == Some(tokens(3, 1))),
         "{result:?}"
     );
 }

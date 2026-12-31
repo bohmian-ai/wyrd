@@ -533,29 +533,46 @@ impl From<Vec<OpenAiResponseItem>> for OpenAiResponsesInput {
 }
 
 crate::wire_contract! {
+    /// One Responses item: conversation input, model output, or model output
+    /// replayed as input.
+    ///
+    /// Without stored provider state a caller continues by sending earlier items
+    /// back, so each variant keeps every field its replay needs.
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum OpenAiResponseItem as OpenAiResponseItemView {
+        /// Text and media from one role.
         Message {
+            /// Speaker, such as `user` or `assistant`.
             role: String,
+            /// Content parts, in order.
             content: Vec<OpenAiResponseContentPart>,
         },
+        /// The model's request that the caller run one function, identified by
+        /// `namespace` and `name` together.
         FunctionCall {
+            /// Identifier the matching `function_call_output` repeats.
             call_id: String,
+            /// Function name, without its namespace.
             name: String,
             /// Namespace declaring the function, absent for an ordinary one. A
             /// replayed call must keep it: `name` alone identifies a different
             /// function.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             namespace: Option<String>,
+            /// Arguments as the JSON text the model wrote, which may be
+            /// malformed.
             arguments: String,
         },
+        /// The caller's result for one function call.
         FunctionCallOutput {
+            /// `call_id` of the call this answers.
             call_id: String,
             /// Tool result, as text or as content parts.
             output: OpenAiFunctionCallOutput,
         },
+        /// The model's reasoning, replayed to keep it across turns.
         Reasoning {
             /// Provider item identity, required to replay the item statelessly.
             #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -568,11 +585,16 @@ crate::wire_contract! {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             encrypted_content: Option<String>,
         },
+        /// A file already uploaded to the provider.
         InputFile {
+            /// Provider file identifier.
             file_id: String,
         },
+        /// An image for the model to see.
         InputImage {
+            /// URL or data URL of the image.
             image_url: String,
+            /// Resolution the model sees it at; the provider chooses when absent.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             detail: Option<String>,
         },
@@ -700,6 +722,11 @@ crate::wire_contract! {
 }
 
 crate::wire_contract! {
+    /// One tool a Responses request offers the model: functions the caller runs,
+    /// alone or in a namespace, or a tool the provider runs.
+    ///
+    /// A tool of any other `type` does not decode, so an unsupported hosted tool
+    /// is refused rather than dropped.
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
     #[serde(tag = "type", rename_all = "snake_case")]
@@ -716,21 +743,34 @@ crate::wire_contract! {
             /// The member functions, with their own names and schemas.
             tools: Vec<OpenAiResponsesNamespaceTool>,
         },
+        /// Provider-hosted web search.
         WebSearchPreview {},
+        /// Provider-hosted search over uploaded files.
         FileSearch {
+            /// Vector stores to search.
             vector_store_ids: Vec<String>,
         },
+        /// Provider-hosted code execution.
         CodeInterpreter {},
+        /// Provider-hosted image generation.
         ImageGeneration {},
+        /// Tools of a remote MCP server the provider calls.
         Mcp {
+            /// Name each call to the server carries.
             server_label: String,
+            /// URL the provider reaches the server at.
             server_url: String,
+            /// Tools the model may call; every tool when absent.
             allowed_tools: Option<Vec<String>>,
         },
+        /// A tool the caller runs that takes free text instead of JSON arguments.
         Custom {
+            /// Tool name.
             name: String,
+            /// What the tool does, as shown to the model.
             #[serde(skip_serializing_if = "Option::is_none")]
             description: Option<String>,
+            /// Form its input must take; any text when absent.
             #[serde(skip_serializing_if = "Option::is_none")]
             format: Option<OpenAiResponsesCustomToolFormat>,
         },

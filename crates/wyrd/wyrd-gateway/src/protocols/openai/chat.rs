@@ -290,6 +290,22 @@ struct HistoryMessage<'a> {
     /// The calls an assistant message makes; no other role may carry any.
     #[serde(borrow)]
     tool_calls: Option<Vec<Object<ToolCall<'a>>>>,
+    /// An assistant's refusal, said in place of content.
+    refusal: Option<Written>,
+    /// An assistant's earlier spoken answer, said in place of content.
+    audio: Option<Object<SpokenAnswer>>,
+    /// The legacy form of one assistant call, made in place of content.
+    #[serde(borrow)]
+    function_call: Option<Object<CalledFunction<'a>>>,
+}
+
+/// The spoken answer of a [`HistoryMessage`], checked for shape only. A caller
+/// may send back the whole answer, so its other members are left alone.
+#[derive(serde::Deserialize)]
+struct SpokenAnswer {
+    /// Identifier of the answer.
+    #[serde(rename = "id")]
+    _id: Written,
 }
 
 /// A `T` written as a JSON object. A derived struct also reads an array of its
@@ -377,6 +393,8 @@ impl Visitor<'_> for WrittenVisitor {
 /// What a message says: a string, or a nonempty list of well-formed parts.
 #[derive(Default)]
 struct Content {
+    /// How many parts a list holds, or zero for a string.
+    parts: usize,
     /// Whether the string or any text part holds text.
     text: bool,
     /// Position of the first image, audio, or file part.
@@ -427,7 +445,6 @@ impl<'de> Visitor<'de> for ContentVisitor {
     /// Returns an error for an empty list or the first malformed part.
     fn visit_seq<A: SeqAccess<'de>>(self, mut parts: A) -> Result<Self::Value, A::Error> {
         let mut content = Content::default();
-        let mut count = 0;
         while let Some(Object(part)) = parts.next_element::<Object<ContentPart<'_>>>()? {
             match part {
                 ContentPart {
@@ -445,13 +462,13 @@ impl<'de> Visitor<'de> for ContentVisitor {
                     input_audio: None,
                     file: None,
                     ref kind,
-                } if kind == "refusal" => content.refusal = content.refusal.or(Some(count)),
-                part if part.is_media() => content.media = content.media.or(Some(count)),
+                } if kind == "refusal" => content.refusal = content.refusal.or(Some(content.parts)),
+                part if part.is_media() => content.media = content.media.or(Some(content.parts)),
                 _ => return Err(de::Error::custom("a malformed content part")),
             }
-            count += 1;
+            content.parts += 1;
         }
-        if count == 0 {
+        if content.parts == 0 {
             return Err(de::Error::invalid_length(0, &self));
         }
         Ok(content)
@@ -641,19 +658,27 @@ impl HistoryMessage<'_> {
     }
 
     /// Checks that this message, at `index` in its conversation, holds the
-    /// content its role may: media for a user, a refusal for an assistant, and
-    /// text for every role. Only an assistant and the legacy `function` role may
-    /// have none; an empty string is content.
+    /// content its role may: media for a user, one refusal and nothing else for
+    /// an assistant, and text for every role. Only the legacy `function` role,
+    /// and an assistant that calls a tool, refuses, or speaks instead, may have
+    /// none; an empty string is content.
     ///
     /// # Errors
     ///
     /// Returns [`UnsupportedRequest`] naming the message's unknown `role`, its
-    /// missing `content`, or the first part its role may not hold.
+    /// missing `content`, or the first part its role may not hold or that stands
+    /// beside a refusal.
     fn check_content(&self, index: usize) -> Result<(), UnsupportedRequest> {
         let (required, media, refusal) = match self.role.as_ref() {
             "user" => (true, true, false),
             "system" | "developer" | "tool" => (true, false, false),
-            "assistant" => (false, false, true),
+            "assistant" => {
+                let otherwise = self.tool_calls.is_some()
+                    || self.function_call.is_some()
+                    || self.refusal.is_some()
+                    || self.audio.is_some();
+                (!otherwise, false, true)
+            }
             "function" => (false, false, false),
             _ => {
                 return Err(UnsupportedRequest::new(
@@ -675,6 +700,12 @@ impl HistoryMessage<'_> {
         let misplaced = [
             content.media.filter(|_| !media),
             content.refusal.filter(|_| !refusal),
+            // A refusal stands alone, so the second part is one too many, or the
+            // refusal itself when only text precedes it.
+            content
+                .refusal
+                .filter(|_| content.parts > 1)
+                .map(|part| part.max(1)),
         ];
         match misplaced.into_iter().flatten().min() {
             Some(part) => Err(UnsupportedRequest::new(
@@ -730,6 +761,16 @@ fn malformed(body: &Value) -> UnsupportedRequest {
                 ".content"
             } else if present("tool_call_id").is_some_and(|value| !value.is_string()) {
                 ".tool_call_id"
+            } else if present("refusal").is_some_and(|value| !value.is_string()) {
+                ".refusal"
+            } else if present("audio")
+                .is_some_and(|value| Object::<SpokenAnswer>::deserialize(value).is_err())
+            {
+                ".audio"
+            } else if present("function_call")
+                .is_some_and(|value| Object::<CalledFunction<'_>>::deserialize(value).is_err())
+            {
+                ".function_call"
             } else {
                 ".tool_calls"
             };

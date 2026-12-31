@@ -1225,8 +1225,8 @@ fn function_call(id: &str, arguments: &str) -> Value {
 }
 
 /// Each role accepts only the content Chat Completions gives it: media for a
-/// user, a refusal for an assistant, text for all. Only an assistant may leave
-/// it out, and an empty string is not an omission.
+/// user, a refusal for an assistant, text for all. An empty string is not an
+/// omission.
 #[test]
 fn message_content_is_judged_by_its_role() {
     let text = json!({"type": "text", "text": "3 \"C\"\n"});
@@ -1237,17 +1237,18 @@ fn message_content_is_judged_by_its_role() {
     let any = ["system", "user", "assistant", "tool"];
     // Content, and the roles that accept it. Refused content is named as a
     // whole unless a well-formed part stands where its role cannot hold it.
-    let cases: [(Value, &[&str], &str); 19] = [
+    let cases: [(Value, &[&str], &str); 20] = [
         (json!("a \"quoted\" ☃\n"), &any, ""),
         (json!(""), &any, ""),
         (json!([text]), &any, ""),
         (json!([{"type": "text", "text": ""}, text]), &any, ""),
-        (Value::Null, &["assistant"], ".content"),
+        (Value::Null, &[], ".content"),
         (json!([image]), &["user"], ".content[0]"),
         (json!([text, image]), &["user"], ".content[1]"),
         (json!([text, audio]), &["user"], ".content[1]"),
         (json!([text, file]), &["user"], ".content[1]"),
-        (json!([text, refusal]), &["assistant"], ".content[1]"),
+        (json!([refusal]), &["assistant"], ".content[0]"),
+        (json!([text, refusal]), &[], ".content[1]"),
         (json!(42), &[], ".content"),
         (json!(true), &[], ".content"),
         (json!({"type": "text", "text": "a"}), &[], ".content"),
@@ -1275,12 +1276,7 @@ fn message_content_is_judged_by_its_role() {
         } else {
             json!({"role": "user", "content": "hi"})
         };
-        let omitted = if role == "assistant" {
-            ""
-        } else {
-            "messages[1].content"
-        };
-        assert_verdict(&json!([before, said]), omitted);
+        assert_verdict(&json!([before, said]), "messages[1].content");
         for (content, roles, member) in &cases {
             said["content"] = content.clone();
             let field = if roles.contains(&role) {
@@ -1290,6 +1286,43 @@ fn message_content_is_judged_by_its_role() {
             };
             assert_verdict(&json!([before, said]), &field);
         }
+    }
+}
+
+/// An assistant message says something: content, or a call, refusal or spoken
+/// answer in its place. A refusal part stands alone, without text or another.
+#[test]
+fn an_assistant_message_says_one_thing() {
+    let text = json!({"type": "text", "text": "a"});
+    let refusal = json!({"type": "refusal", "refusal": "no"});
+    let audio = json!({"id": "audio_1", "expires_at": 1, "data": "AA==", "transcript": "hi"});
+    for (members, member) in [
+        (
+            json!({"content": null, "tool_calls": null, "refusal": null}),
+            ".content",
+        ),
+        (json!({"refusal": "no"}), ""),
+        (json!({"content": null, "audio": audio}), ""),
+        (
+            json!({"function_call": {"name": "w", "arguments": "{}"}}),
+            "",
+        ),
+        (json!({"refusal": 42}), ".refusal"),
+        (json!({"audio": ["audio_1"]}), ".audio"),
+        (json!({"function_call": ["w", "{}"]}), ".function_call"),
+        (json!({"content": [text, text]}), ""),
+        (json!({"content": [text, text, refusal]}), ".content[2]"),
+        (json!({"content": [refusal, text]}), ".content[1]"),
+        (json!({"content": [refusal, refusal]}), ".content[1]"),
+    ] {
+        let mut said = members;
+        said["role"] = json!("assistant");
+        let field = if member.is_empty() {
+            String::new()
+        } else {
+            format!("messages[1]{member}")
+        };
+        assert_verdict(&json!([{"role": "user", "content": "hi"}, said]), &field);
     }
 }
 

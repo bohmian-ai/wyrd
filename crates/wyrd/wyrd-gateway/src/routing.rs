@@ -618,7 +618,14 @@ mod tests {
         let positional = json!({"id": "a", "type": "function", "function": ["w", "{}"]});
         let mut pictured = valid.clone();
         pictured["content"] = json!([image]);
+        let refusal = json!({"type": "refusal", "refusal": "no"});
+        let text = json!({"type": "text", "text": "a"});
+        let said = |content: Value| vec![json!({"role": "assistant", "content": content})];
         vec![
+            (vec![json!({"role": "assistant"})], 0, "content"),
+            (said(Value::Null), 0, "content"),
+            (said(json!([text, refusal])), 0, "content[1]"),
+            (said(json!([refusal, refusal])), 0, "content[1]"),
             (
                 vec![json!({"role": "assistant", "content": "", "tool_calls": []})],
                 0,
@@ -714,10 +721,20 @@ mod tests {
                 retained(requested, std::slice::from_ref(&user)).1,
                 [verified, "chat/gpt-4o"]
             );
+            let text = json!({"type": "text", "text": "a"});
+            let spoken = [
+                user.clone(),
+                json!({"role": "assistant", "content": [text, text]}),
+            ];
+            assert_eq!(retained(requested, &spoken).1, [verified, "chat/gpt-4o"]);
             let image =
                 json!([{"type": "image_url", "image_url": {"url": "https://x.example/a.png"}}]);
             let pictured = [json!({"role": "user", "content": image})];
-            for native_only in [&custom[..], &pictured] {
+            let refused = [
+                user.clone(),
+                json!({"role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}),
+            ];
+            for native_only in [&custom[..], &pictured, &refused] {
                 assert_eq!(retained(requested, native_only).1, ["chat/gpt-4o"]);
             }
         }

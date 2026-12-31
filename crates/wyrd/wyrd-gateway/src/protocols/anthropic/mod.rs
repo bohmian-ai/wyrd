@@ -277,9 +277,13 @@ fn conversation_message(
 /// `output_config`; `user` becomes `metadata.user_id`. Members [`check`]
 /// rejects are not represented.
 ///
+/// [`chat::history`] must have accepted the messages: it alone judges whether
+/// they are valid, and [`check`] only whether Anthropic can represent them.
+///
 /// # Errors
 ///
-/// Returns what [`chat::arguments_value`] returns, which [`check`] rules out.
+/// Returns what [`chat::arguments_value`] and [`tool_result`] return, both of
+/// which [`chat::history`] rules out.
 pub(crate) fn request(
     chat: OpenAiChatRequest,
     model: &str,
@@ -326,12 +330,13 @@ pub(crate) fn request(
     })
 }
 
-/// Translates the checked conversational messages that follow the system
-/// prefix.
+/// Translates the conversational messages that follow the system prefix, which
+/// [`chat::history`] accepted and [`check`] found representable.
 ///
 /// # Errors
 ///
-/// Returns what [`chat::arguments_value`] returns.
+/// Returns what [`assistant_blocks`] returns for unreadable call arguments and
+/// what [`tool_result`] returns for a result without an identifier or content.
 fn conversation(
     messages: &[OpenAiChatMessage],
 ) -> Result<Vec<AnthropicMessage>, UnsupportedRequest> {

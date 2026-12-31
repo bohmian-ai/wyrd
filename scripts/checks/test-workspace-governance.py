@@ -315,6 +315,7 @@ def test_clippy_opt_in_changed_file() -> None:
             "one-lint": "#![warn(clippy::too_many_lines)]\n",
             "conditional": f'#![cfg_attr(feature = "x", warn({both}))]\n',
             "outer": f"#[warn({both})]\n",
+            "macro-tokens": f"const S: &str = stringify!({OPT_IN});\n",
             "forbid": f"#![forbid({both})]\n",
             "nested-module": f"mod inner {{\n{OPT_IN}}}\n",
         }
@@ -330,6 +331,8 @@ def test_clippy_opt_in_changed_file() -> None:
             "deny": f"#![deny({both})]\n",
             "raw-identifiers": "#![warn(clippy::r#cognitive_complexity, clippy::r#too_many_lines)]\n",
             "comment-in-attribute": f"#! /* why */ [warn({both})]\n",
+            "macro-inner-allow": f"{OPT_IN}const S: &str = stringify!(#![allow(clippy::too_many_lines)]);\n",
+            "macro-item-allow": f"{OPT_IN}const S: &str = stringify!(#[allow(clippy::too_many_lines)]);\n",
             "shebang": f"#!/usr/bin/env run-cargo-script\n{OPT_IN}",
             "item-expect": f'{OPT_IN}#[expect(clippy::too_many_lines, reason = "table")]\n',
         }
@@ -347,6 +350,7 @@ def test_clippy_opt_in_changed_file() -> None:
             "inner-expect": "#![expect(clippy::too_many_lines)]\n",
             "conditional-allow": "#![cfg_attr(test, allow(clippy::too_many_lines))]\n",
             "raw-identifier-allow": '#![allow(clippy::r#too_many_lines, reason="fixture")]\n',
+            "allow-after-macro": "const S: &str = stringify!(a[0] { b });\n#[allow(clippy::too_many_lines)]\n",
             "item-allow": "#[allow(clippy::too_many_lines)]\n",
         }
         for label, header in suppressed.items():
@@ -377,40 +381,76 @@ def test_clippy_opt_in_changed_file() -> None:
 
 
 def test_clippy_opt_in_module_tree() -> None:
-    """A changed file answers to exactly the roots whose module trees compile it."""
-    # (label, opted-in lib, legacy bin, intermediate files, changed file, whether the bin compiles it)
+    """A changed file answers to exactly the roots whose module trees compile it.
+
+    Each crate's opted-in lib compiles the target directly, so only the legacy bin's own tree can flag it.
+    """
+    # (label, legacy bin, intermediate files, changed file, whether the bin compiles it)
     cases = [
-        ("path-reuse", "mod work;", '#[path = "work.rs"] mod reused;', {}, "work.rs", True),
-        ("unrelated-inline", "mod work { mod part; }", "mod work {}", {}, "work/part.rs", False),
-        ("inline-child", "mod work { mod part; }", "mod work { mod part; }", {}, "work/part.rs", True),
-        ("sibling-of-inline", "mod part;", "mod work { fn f() {} } mod part;", {}, "part.rs", True),
-        ("path-in-inline", "", 'mod work { #[path = "odd.rs"] mod part; }', {}, "work/odd.rs", True),
-        ("path-on-inline", "", '#[path = "odd"] mod work { mod part; }', {}, "odd/part.rs", True),
-        ("conditional-path", "mod a;", '#[cfg_attr(unix, path = "a.rs")] mod b;', {}, "a.rs", True),
-        ("nested-file", "", "mod a;", {"a.rs": "mod b;"}, "a/b.rs", True),
-        ("mod-rs", "", "mod a;", {"a/mod.rs": "mod b;"}, "a/b.rs", True),
-        ("path-from-nested", "", "mod a;", {"a.rs": '#[path = "b.rs"] mod c;'}, "b.rs", True),
-        ("path-child-dir", "", '#[path = "x/a.rs"] mod a;', {"x/a.rs": "mod b;"}, "x/b.rs", True),
-        ("include", "", 'include!("a.rs");', {}, "a.rs", True),
-        ("raw-identifier", "", "mod r#type;", {}, "type.rs", True),
-        ("commented", "mod a;", '// mod a;\nconst S: &str = "mod a;";', {}, "a.rs", False),
-        ("undeclared", "", "", {}, "macro_made.rs", True),
+        ("path-reuse", '#[path = "work.rs"] mod reused;', {}, "work.rs", True),
+        ("unrelated-inline", "mod work {}", {}, "work/part.rs", False),
+        ("inline-child", "mod work { mod part; }", {}, "work/part.rs", True),
+        ("sibling-of-inline", "mod work { fn f() {} } mod part;", {}, "part.rs", True),
+        ("path-in-inline", 'mod work { #[path = "odd.rs"] mod part; }', {}, "work/odd.rs", True),
+        ("path-on-inline", '#[path = "odd"] mod work { mod part; }', {}, "odd/part.rs", True),
+        ("conditional-path", '#[cfg_attr(unix, path = "a.rs")] mod b;', {}, "a.rs", True),
+        ("conditional-inline", '#[cfg_attr(all(), path = "work")] mod reused { mod part; }', {}, "work/part.rs", True),
+        ("conditional-inline-default", '#[cfg_attr(any(), path = "x")] mod work { mod part; }', {}, "work/part.rs", True),
+        ("nested-file", "mod a;", {"a.rs": "mod b;"}, "a/b.rs", True),
+        ("mod-rs", "mod a;", {"a/mod.rs": "mod b;"}, "a/b.rs", True),
+        ("path-from-nested", "mod a;", {"a.rs": '#[path = "b.rs"] mod c;'}, "b.rs", True),
+        ("path-child-dir", '#[path = "x/a.rs"] mod a;', {"x/a.rs": "mod b;"}, "x/b.rs", True),
+        ("include", 'include!("a.rs");', {}, "a.rs", True),
+        ("raw-identifier", "mod r#type;", {}, "type.rs", True),
+        ("escaped-path", r'#[path = "\x61\u{6_2}.rs"] mod c;', {}, "ab.rs", True),
+        ("escaped-include", r'include!("\u{61}.rs");', {}, "a.rs", True),
+        ("escaped-quote", r'#[path = "a\"b.rs"] mod c;', {}, 'a"b.rs', True),
+        ("line-continuation", '#[path = "a\\\n    b.rs"] mod c;', {}, "ab.rs", True),
+        ("raw-path", '#[path = r#"a.rs"#] mod c;', {}, "a.rs", True),
+        ("raw-path-keeps-escapes", r'#[path = r"\x61.rs"] mod c;', {}, "a.rs", False),
+        ("commented", '// mod a;\nconst S: &str = "mod a;";', {}, "a.rs", False),
+        ("macro-parens", "const S: &str = stringify!(mod a;);", {}, "a.rs", False),
+        ("macro-brackets", "const S: &str = stringify![{ x } mod a;];", {}, "a.rs", False),
+        ("macro-braces", "wrap! { mod a; }", {}, "a.rs", False),
+        ("macro-rules", "macro_rules! wrap { () => { mod a; } }", {}, "a.rs", False),
+        ("after-macro", "const S: &str = stringify!(mod b;); mod a;", {}, "a.rs", True),
+        ("negated-block", "fn f() { if !{ mod a; true } {} }", {}, "a.rs", True),
     ]
     with tempfile.TemporaryDirectory() as d:
         repo = Path(d)
         init_base_repo(repo)
-        for index, (label, lib, main_rs, between, target, _) in enumerate(cases):
-            files = {"lib.rs": OPT_IN + lib, "main.rs": main_rs, **between, target: "fn before() {}\n"}
-            write_crate(repo / f"crates/tree{index}", {f"src/{rel}": body for rel, body in files.items()})
+        sources = [repo / f"crates/tree{index}/src" for index in range(len(cases))]
+        for src, (_, main_rs, between, target, _) in zip(sources, cases, strict=True):
+            lib = f"{OPT_IN}#[path = r#\"{target}\"#] mod covered;\n"
+            files = {"lib.rs": lib, "main.rs": main_rs, **between, target: "fn before() {}\n"}
+            write_crate(src.parent, {f"src/{rel}": body for rel, body in files.items()})
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "module trees")
         git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-        for index, case in enumerate(cases):
-            (repo / f"crates/tree{index}/src" / case[4]).write_text("fn after() {}\n")
-        proc = run_cli(repo)
-        for index, (label, _, _, _, target, flagged) in enumerate(cases):
-            line = f"crates/tree{index}/src/{target} [working tree] {NOT_OPTED_IN}"
-            assert (line in proc.stderr) == flagged, f"[{label}] expected flagged={flagged}:\n{proc.stderr}"
+
+        def flagged_labels() -> set[str]:
+            out = run_cli(repo).stderr
+            return {
+                label
+                for src, (label, _, _, target, _) in zip(sources, cases, strict=True)
+                if f"{(src / target).relative_to(repo)} [working tree] {NOT_OPTED_IN}" in out
+            }
+
+        for src, (_, _, _, target, _) in zip(sources, cases, strict=True):
+            (src / target).write_text("fn after() {}\n")
+        expected = {label for label, _, _, _, compiled in cases if compiled}
+        assert flagged_labels() == expected, f"wrong owners: {sorted(flagged_labels() ^ expected)}"
+
+        # Dropping the bin's declaration leaves only the opted-in lib, so every target passes.
+        for src in sources:
+            (src / "main.rs").write_text("fn main() {}\n")
+        assert not flagged_labels(), f"still flagged without a bin declaration: {sorted(flagged_labels())}"
+
+        # A file no module tree reaches answers to every root of its crate.
+        git(repo, "reset", "-q", "--hard", "origin/main")
+        orphan = sources[0] / "orphan.rs"
+        orphan.write_text("fn after() {}\n")
+        assert_fail("orphan", run_cli(repo), f"{orphan.relative_to(repo)} [working tree] {NOT_OPTED_IN}")
 
 
 def test_clippy_opt_in_snapshots_and_exemptions() -> None:

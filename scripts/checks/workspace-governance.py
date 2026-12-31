@@ -32,6 +32,12 @@ MODULE_TOKEN = re.compile(
     r"""(?P<attr>#\s*!?\s*\[)|\bmod\s+(?P<name>\w+)\s*(?P<opener>[;{])"""
     r"""|\binclude\s*!\s*[(\[{]\s*"(?P<include>\d+)"\s*,?\s*[)\]}]|(?P<punct>[{};])"""
 )
+# `ident!(`, `ident![`, `ident!{`, and `macro_rules! name {`, but not `if !(...)`, whose `!` is an operator.
+# `include!` stays visible because it loads a file into the module tree.
+MACRO_CALL = re.compile(
+    r"\b(?!(?:as|break|else|if|in|include|match|return|while)\b)[^\W\d]\w*\s*!\s*(?:[^\W\d]\w*\s*)?[(\[{]"
+)
+STRING_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]+)\}|\r?\n[ \t\r\n]*|(.))")
 PATH_ATTRIBUTE = re.compile(r"""\bpath\s*=\s*"(\d+)\"""")
 
 
@@ -194,44 +200,82 @@ def mask_tokens(src: str) -> tuple[str, list[str]]:
             out.append(" ")
         else:
             out.append(f'"{len(literals)}"')
-            literals.append(token[0].partition('"')[2].rpartition('"')[0])
+            literals.append(token[0])
     out.append(src[pos:])
     return re.sub(r"\br#(?=[^\W\d])", "", "".join(out)), literals
 
 
+def token_tree_end(src: str, start: int) -> int:
+    """Return the position of the delimiter that closes the token tree opened just before `start`."""
+    depth = 1
+    for delim in re.compile(r"[()\[\]{}]").finditer(src, start):
+        depth += 1 if delim[0] in "([{" else -1
+        if not depth:
+            return delim.start()
+    return len(src)
+
+
+def blank_macro_bodies(src: str) -> str:
+    """Empty macro arguments and `macro_rules!` bodies: they are tokens, not live attributes or modules."""
+    out: list[str] = []
+    pos = 0
+    while call := MACRO_CALL.search(src, pos):
+        out.append(src[pos : call.end()])
+        pos = token_tree_end(src, call.end())
+    out.append(src[pos:])
+    return "".join(out)
+
+
+def string_value(literal: str) -> str:
+    """Return the text a Rust string literal denotes."""
+    prefix, _, rest = literal.partition('"')
+    text = rest.rpartition('"')[0]
+    if "r" in prefix:
+        return text
+
+    def decode(escape: re.Match[str]) -> str:
+        digits = escape[1] or escape[2]
+        if digits:
+            return chr(int(digits.replace("_", ""), 16))
+        # A line continuation captures nothing and denotes nothing.
+        return {"n": "\n", "r": "\r", "t": "\t", "0": "\0"}.get(escape[3], escape[3] or "")
+
+    return STRING_ESCAPE.sub(decode, text)
+
+
 @functools.cache
 def mask_rust(raw: bytes) -> tuple[str, list[str]]:
-    """Return Rust source reduced to plain tokens, and the text of the literals it replaced.
+    """Return Rust source reduced to live tokens, and the literals it replaced.
 
-    Comments become spaces, raw identifiers lose `r#`, and each string or char literal becomes `"<index>"`.
+    Comments become spaces, macro bodies are emptied, raw identifiers lose `r#`, and each string or char literal
+    becomes `"<index>"`.
     """
     src = raw.decode("utf-8-sig", errors="replace")
     masked = mask_tokens(src)
     # Like rustc, treat a leading `#!` as a shebang unless `[` follows it, ignoring comments.
     if src.startswith("#!") and not ATTRIBUTE.match(masked[0]):
         masked = mask_tokens(src.partition("\n")[2])
-    return masked
+    return blank_macro_bodies(masked[0]), masked[1]
 
 
 def attribute_body(src: str, start: int) -> tuple[str, int]:
     """Return the text of the attribute whose `[` ends at `start`, and the position after its `]`."""
-    depth, pos = 1, start
-    while depth and pos < len(src):
-        depth += {"[": 1, "]": -1}.get(src[pos], 0)
-        pos += 1
-    return src[start : pos - 1].strip(), pos
+    end = token_tree_end(src, start)
+    return src[start:end].strip(), end + 1
 
 
 def module_targets(raw: bytes, rel: str, mod_dir: str) -> list[tuple[str, str]]:
     """Return each file `rel` may load through `mod` or `include!`, with the directory of that file's own modules.
 
     `mod_dir` is where `rel` looks for plain `mod name;` files; `#[path]` is relative to the file's directory, or
-    to the inline module enclosing it. `#[cfg]` is ignored, so every configuration's files are returned.
+    to the inline module enclosing it. `#[cfg]` is ignored and a `cfg_attr` path adds an alternative, so every
+    configuration's files are returned.
     """
     src, literals = mask_rust(raw)
     here = posixpath.dirname(rel)
     targets: list[tuple[str, str]] = []
-    scopes = [(here, mod_dir)]
+    # Each scope holds the (`#[path]` base, plain module base) pairs its configurations allow.
+    scopes = [[(here, mod_dir)]]
     fixed: list[str] = []
     conditional: list[str] = []
     pos = 0
@@ -240,25 +284,24 @@ def module_targets(raw: bytes, rel: str, mod_dir: str) -> list[tuple[str, str]]:
         if token["attr"]:
             body, pos = attribute_body(src, pos)
             if path := PATH_ATTRIBUTE.fullmatch(body):
-                fixed.append(literals[int(path[1])])
+                fixed.append(string_value(literals[int(path[1])]))
             elif body.startswith("cfg_attr"):
-                conditional += [literals[int(index)] for index in PATH_ATTRIBUTE.findall(body)]
+                conditional += [string_value(literals[int(index)]) for index in PATH_ATTRIBUTE.findall(body)]
             continue
-        path_dir, name_dir = scopes[-1]
         if token["include"]:
-            target = posixpath.normpath(f"{here}/{literals[int(token['include'])]}")
+            target = posixpath.normpath(f"{here}/{string_value(literals[int(token['include'])])}")
             targets.append((target, posixpath.dirname(target)))
         elif token["name"]:
-            child = f"{name_dir}/{token['name']}"
+            inline: list[tuple[str, str]] = []
+            for path_dir, name_dir in scopes[-1]:
+                explicit = [posixpath.normpath(f"{path_dir}/{path}") for path in fixed[:1] + conditional]
+                default = [] if fixed else [f"{name_dir}/{token['name']}"]
+                inline += [(directory, directory) for directory in explicit + default]
+                if token["opener"] == ";":
+                    targets += [(target, posixpath.dirname(target)) for target in explicit]
+                    targets += [(f"{child}{suffix}", child) for child in default for suffix in (".rs", "/mod.rs")]
             if token["opener"] == "{":
-                child = posixpath.normpath(f"{path_dir}/{fixed[0]}") if fixed else child
-                scopes.append((child, child))
-            else:
-                for path in fixed[:1] + conditional:
-                    target = posixpath.normpath(f"{path_dir}/{path}")
-                    targets.append((target, posixpath.dirname(target)))
-                if not fixed:
-                    targets += [(f"{child}.rs", child), (f"{child}/mod.rs", child)]
+                scopes.append(inline)
         elif token["punct"] == "{":
             scopes.append(scopes[-1])
         elif token["punct"] == "}" and len(scopes) > 1:

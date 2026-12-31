@@ -21,14 +21,48 @@ Challenge any proposed subsystem or handoff that could disappear while
 the outcome stays intact. Correct task mechanics in place. Return material
 changes for renewed approval.
 
+## Per-task charter compliance
+
+The planner owns this pass. Before independent reading, check every task
+against the approved revision, the task contract and the actual owners
+and runners. Follow shared references as part of each charter.
+
+Use a compact outcome charter for each implementation task. Aim for
+60–80 lines without a hard ceiling. Name the outcome, owner, dependencies,
+approved decisions, exclusions and applicable file and Clippy caps. Pair
+each invariant or failure with its real trigger, independent expected result
+and observation boundary. Omit predicted line numbers, private helper
+designs and fixture file allowlists. Require justified fixture changes to
+preserve the trigger, resource pressure, expected result and assertion strength.
+
+Name required verification lanes and the affected surface or target.
+Check what the runner selects, excludes and requires. Identify a missing
+lane as work for its first consumer. Leave unverified baselines open. Require
+the same failing cases and diagnostics under equivalent conditions for
+[base parity](../../../AGENTS.md#changes).
+Equal counts alone cannot establish parity.
+
 Map the remaining gaps to one acceptance list per task. Distinguish focused
 local checks, reusable evidence and selected CI or integrated results.
 Apply [verification scope](../../../TESTING.md#which-lane-do-i-run).
 Justify broad local runs by the required gate or uncovered risk. Leave
 private implementation and execution scheduling to the writer.
 
+For each acceptance item, identify the regression that would make it fail.
+Keep later integration and release proof with its owner. Reference shared
+proof once and identify which items must run for this task. Check the slice
+can close on its declared inputs and delivery order. Correct omissions in
+place. Metadata, line counts and requirement coverage alone cannot pass.
+
+## Handoff
+
 Complete the [independent comprehension pass](../../../changes/spec-driven-development.md#independent-comprehension-pass)
 on spec and tasks together. Resolve gaps and remove redundant work.
+After any corrections, repeat the planner pass on changed tasks and
+affected consumers, including every task inheriting changed rules.
+Report the tasks checked and unresolved gaps. Do not propose a plan with
+an outstanding charter failure. A requested readiness review independently
+checks the final packet and never substitutes for the planner's pass.
 Report task paths, dependency order, evidence and limits with
 `TASKS_PROPOSED`, `PLAN_BLOCKED` or `SPEC_REVISION_REQUIRED`. Hand off to
 [delivery](../wyrd-deliver/SKILL.md) when authorized. Readiness review is optional.

@@ -40,6 +40,9 @@ impl Anthropic {
 
     /// Authenticates an Anthropic client for one attempt over `connection`.
     ///
+    /// The client sends the call's approved betas and Skald's own version
+    /// header, never a caller header.
+    ///
     /// Returns `None` when the provider does not accept the deployment's
     /// authentication or the attempt has no credential.
     pub(crate) fn client(&self, connection: &Connection<'_>) -> Option<AnthropicClient> {
@@ -49,6 +52,10 @@ impl Anthropic {
         let auth = AnthropicAuth::new(connection.key()?);
         let auth = match connection.base {
             Some(base) => auth.with_base_url(base),
+            None => auth,
+        };
+        let auth = match connection.betas.header() {
+            Some(betas) => auth.with_betas(betas),
             None => auth,
         };
         Some(AnthropicClient::with_transport(

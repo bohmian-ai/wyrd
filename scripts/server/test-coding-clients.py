@@ -1,0 +1,866 @@
+"""Complete one coding session per selected stock CLI through the Wyrd gateway.
+
+Each unmodified binary runs in an empty profile holding only a Wyrd API key. A
+controlled supplier drives it through a local file read, the client's own context
+summary, a file copy and an answer, refusing any turn that lost what the last one
+carried. A second session is interrupted mid-stream. No supplier is contacted:
+every connection of each client's process tree is traced, and one that reaches
+anything but Wyrd fails the lane.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from decimal import Decimal
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from wyrd.gateway_admin import Gateway, GatewayQuotaView, ModelRef
+from wyrd.testing import WyrdTestServer
+
+from tests.integration.gateway.support import (
+    PROVIDER_KEY,
+    access_token,
+    assert_upstream_credentials,
+    calls,
+    deploy,
+    subject,
+)
+from tests.integration.support import client_of
+from tests.upstream import Delivery, Receiver
+
+RATES = {
+    "input_tokens": "3",
+    "output_tokens": "15",
+    "cache_read_input_tokens": "0.3",
+    "cache_write_input_tokens": "3.75",
+}
+"""Price per million tokens of each usage dimension."""
+
+
+@dataclass
+class Observed:
+    """What a client process sent anywhere."""
+
+    url: str
+    requests: list[Delivery] = field(default_factory=list)
+    """Requests made to Wyrd, auxiliary ones included, in arrival order."""
+    denied: list[str] = field(default_factory=list)
+    """Every other destination, each refused."""
+
+
+@contextmanager
+def serve(handler: type[BaseHTTPRequestHandler]) -> Generator[str]:
+    """Serve ``handler`` on a loopback port until exit, yielding its URL."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+
+
+@contextmanager
+def observer(server: WyrdTestServer) -> Generator[Observed]:
+    """Stand between a client and ``server``, relaying its requests as sent.
+
+    It is also the client's proxy for every other host, all of which it denies.
+    """
+    target = urlsplit(server.base_url)
+    seen = Observed("")
+
+    class Observer(BaseHTTPRequestHandler):
+        def relay(self) -> None:
+            if not self.path.startswith("/"):
+                seen.denied.append(self.path)
+                self.send_error(403)
+                return
+            body = self.rfile.read(int(self.headers.get("content-length", 0)))
+            headers = {name.lower(): value for name, value in self.headers.items()}
+            seen.requests.append(Delivery(self.path, headers, json.loads(body or b"{}")))
+            upstream = HTTPConnection(target.hostname or "", target.port, timeout=60)
+            try:
+                upstream.request(self.command, self.path, body, dict(self.headers.items()))
+                answer = upstream.getresponse()
+                self.send_response(answer.status)
+                self.send_header("content-type", answer.getheader("content-type", ""))
+                self.end_headers()
+                while chunk := answer.read1():
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            finally:
+                upstream.close()
+
+        do_GET = do_HEAD = do_POST = do_CONNECT = relay
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    with serve(Observer) as seen.url:
+        yield seen
+
+
+def isolated(home: Path, seen: Observed) -> dict[str, str]:
+    """An environment with an empty profile whose traffic all reaches ``seen``."""
+    return {
+        "PATH": os.environ["PATH"],
+        "HOME": str(home),
+        **dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), seen.url),
+        **dict.fromkeys(("http_proxy", "https_proxy", "all_proxy"), seen.url),
+        **dict.fromkeys(("NO_PROXY", "no_proxy"), "127.0.0.1"),
+    }
+
+
+ADDRESS = re.compile(
+    r"""sin6?_port=htons\((\d+)\).*?(?:inet_addr\(|inet_pton\(AF_INET6, )"([^"]+)\""""
+)
+"""Port and address of an IP destination as strace prints it."""
+
+NAME = r"(NULL|\{sa_family=\w+[^{}]*\})"
+MESSAGE = re.compile(rf"msg_name={NAME}, msg_namelen=")
+DESTINATIONS = {
+    "connect": re.compile(rf"^connect\(\d+, {NAME}, "),
+    "sendto": re.compile(rf", \d+, [\w|]+, {NAME}, \d+\) += .+$"),
+    "sendmsg": MESSAGE,
+    "sendmmsg": MESSAGE,
+}
+"""Where each traced call prints its destination, once per message."""
+
+BATCH = re.compile(r"^sendmmsg\(\d+, \[.*\], (\d+), [\w|]+\)")
+"""Length of the message array of a ``sendmmsg`` call."""
+
+
+def traced_calls(lines: list[str]) -> list[str]:
+    """The system calls of a trace, rejoining each one another thread's output split.
+
+    Raises:
+        AssertionError: when a split call has no matching end, so part of it is
+            missing.
+    """
+    calls: list[str] = []
+    open_calls: dict[str, str] = {}
+    for line in lines:
+        pid, _, event = line.strip().partition(" ")
+        event = event.strip()
+        if event.startswith(("+++", "---")):
+            continue
+        if resumed := re.match(r"<\.\.\. (\w+) resumed>(.*)", event):
+            started = open_calls.pop(pid, "")
+            assert started.partition("(")[0] == resumed[1], ("mismatched resumed call", line)
+            event = started + resumed[2]
+        assert pid not in open_calls, ("overlapping traced calls", open_calls, line)
+        if event.endswith("<unfinished ...>"):
+            open_calls[pid] = event.removesuffix(" <unfinished ...>")
+        else:
+            calls.append(event)
+    assert not open_calls, ("unresolved traced call", open_calls)
+    return calls
+
+
+def addressed(call: str) -> set[str]:
+    """Every ``host:port`` one traced ``call`` addresses.
+
+    A message without a destination travels a socket whose own ``connect`` was
+    traced, and a local or netlink socket leaves no host.
+
+    Raises:
+        AssertionError: when the call is cut short, or any destination is
+            abbreviated, undecoded, of an unexpected family, or missing.
+    """
+    # The trace redacts every payload to an empty string marked as shortened.
+    text = call.replace('""...', '""')
+    name = text.partition("(")[0]
+    assert name in DESTINATIONS, ("network use the trace cannot attribute", call)
+    assert "..." not in text, ("abbreviated trace", call)
+    assert re.search(r"\) += .+$", text), ("truncated call", call)
+    batch = BATCH.match(text)
+    assert batch or name != "sendmmsg", ("unreadable batch", call)
+    found = DESTINATIONS[name].findall(text)
+    assert len(found) == (int(batch[1]) if batch else 1), ("unreadable destination", call)
+    hosts = set()
+    for destination in found:
+        if destination == "NULL":
+            assert name != "connect", ("unreadable destination", call)
+        elif destination.startswith("{sa_family=AF_INET"):
+            address = ADDRESS.search(destination)
+            assert address, ("unreadable destination", call)
+            hosts.add(f"{address[2]}:{address[1]}")
+        else:
+            # Only a connect may name no family: that dissolves an association.
+            local = ("AF_UNIX", "AF_NETLINK", *(["AF_UNSPEC"] if name == "connect" else []))
+            family = re.split(r"[=,}]", destination)[1]
+            assert family in local, ("unexpected address family", call)
+    return hosts
+
+
+@dataclass
+class Tracer:
+    """Every network destination of one process tree, whatever its proxy settings."""
+
+    pipe: Path
+    lines: list[str] = field(default_factory=list)
+    reader: threading.Thread = field(init=False)
+
+    def __post_init__(self) -> None:
+        os.mkfifo(self.pipe)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self) -> None:
+        with self.pipe.open() as trace:
+            self.lines.extend(trace)
+
+    def command(self, command: list[str]) -> list[str]:
+        """``command`` traced with all its descendants, still the caller's direct child."""
+        strace = shutil.which("strace")
+        if strace is None:
+            sys.exit(
+                "test:gateway:coding-clients requires strace on PATH to observe every connection"
+            )
+        calls = "trace=connect,sendto,sendmsg,sendmmsg,io_uring_setup"
+        # Print every array and structure in full, but no payload byte.
+        printed = ["-e", "abbrev=none", "-s", "0"]
+        return [strace, "-D", "-f", *printed, "-e", calls, "-o", str(self.pipe), *command]
+
+    def destinations(self) -> set[str]:
+        """Every ``host:port`` the tree addressed, once all of its processes have exited.
+
+        Raises:
+            AssertionError: when a process outlives the client, the trace is cut
+                short, or it holds network use the trace cannot attribute.
+        """
+        self.reader.join(30)
+        assert not self.reader.is_alive(), "a process the client started is still running"
+        assert self.lines and "+++" in self.lines[-1], ("incomplete trace", self.lines[-3:])
+        return {host for call in traced_calls(self.lines) for host in addressed(call)}
+
+
+@contextmanager
+def tracer() -> Generator[Tracer]:
+    """A tracer for one client process tree."""
+    with tempfile.TemporaryDirectory() as root:
+        yield Tracer(Path(root, "trace"))
+
+
+def reached_only(trace: Tracer, url: str) -> None:
+    """Fail unless the traced tree connected to ``url`` and to nothing else.
+
+    Requiring ``url`` itself keeps a tracer that saw nothing from passing.
+    """
+    reached = trace.destinations()
+    assert reached == {urlsplit(url).netloc}, f"client connected to {sorted(reached)}, not {url}"
+
+
+TCP_BYPASS = """
+import socket, sys
+wyrd, other = map(int, sys.argv[1:])
+for port in (wyrd, other):
+    socket.create_connection(("127.0.0.1", port)).close()
+for family, host in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+    with socket.socket(family) as remote:
+        remote.setblocking(False)
+        remote.connect_ex((host, 443))
+"""
+"""Connections that ignore the proxy settings; the remote hosts are reserved for documentation."""
+
+BATCH_BYPASS = """
+import ctypes, socket, struct, sys
+wyrd, other = map(int, sys.argv[1:])
+kept, headers = [], b""
+for host, port in (("127.0.0.1", wyrd), ("127.0.0.2", other)):
+    name = struct.pack("=HH4s8x", socket.AF_INET, socket.htons(port), socket.inet_aton(host))
+    name, data = ctypes.create_string_buffer(name, 16), ctypes.create_string_buffer(b"payload")
+    part = ctypes.create_string_buffer(struct.pack("PN", ctypes.addressof(data), 7))
+    kept += [name, data, part]
+    # One struct mmsghdr: name, its length, parts, their count, control, its length, flags, sent.
+    headers += struct.pack(
+        "PIPNPNi0PI0P", ctypes.addressof(name), 16, ctypes.addressof(part), 1, 0, 0, 0, 0
+    )
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+    if ctypes.CDLL(None).sendmmsg(sender.fileno(), headers, 2, 0) != 2:
+        sys.exit("sendmmsg failed")
+"""
+"""One ``sendmmsg`` call whose first datagram goes to Wyrd and whose second does not."""
+
+TRACED_WYRD = '{sa_family=AF_INET, sin_port=htons(7), sin_addr=inet_addr("127.0.0.1")}, 16'
+TRACED_OTHER = '{sa_family=AF_INET, sin_port=htons(9), sin_addr=inet_addr("127.0.0.1")}, 16'
+
+UNREADABLE = [
+    "7 sendmmsg(3, [...], 2, 0) = 2",
+    "7 sendmmsg(3, [{msg_hdr={msg_name=NULL, msg_namelen=0}, msg_len=1}], 2, 0) = 2",
+    "7 sendmsg(3, {msg_name=0x7ffc0, msg_namelen=16}, 0) = 1",
+    '7 sendto(3, ""..., 1, 0, {sa_family=AF_INET, sin_port=htons(9), ...}, 16) = 1',
+    '7 sendto(3, ""..., 1, 0, {sa_family=AF_UNSPEC, sa_data=""...}, 16) = 1',
+    "7 connect(3, 0x7ffc0, 16) = -1 EFAULT (Bad address)",
+    "7 io_uring_setup(8, {flags=0}) = 3",
+    "7 ????() = ?",
+    # Calls that never finish, even when the part shown looks harmless.
+    "7 sendmmsg(3,  <unfinished ...>",
+    "7 sendmsg(3, {msg_name=NULL, msg_namelen=0, msg_iov= <unfinished ...>",
+    # Calls cut short.
+    f"7 connect(3, {TRACED_WYRD}",
+    '7 sendto(3, ""..., 1, 0, NULL, 0',
+    "7 sendmsg(3, {msg_name=NULL, msg_namelen=0, msg_iov=",
+    # A second call starting inside the first, which would hide its destination.
+    f"7 connect(3, {TRACED_OTHER} <unfinished ...>\n"
+    f"7 connect(4, {TRACED_WYRD} <unfinished ...>\n"
+    "7 <... connect resumed>) = 0",
+    f"7 connect(3, {TRACED_OTHER} <unfinished ...>\n7 connect(4, {TRACED_WYRD}) = 0\n"
+    "7 <... connect resumed>) = 0",
+    # An end that belongs to another call, or to none.
+    f"7 connect(3, {TRACED_WYRD} <unfinished ...>\n7 <... sendto resumed>) = 0",
+    "7 <... connect resumed>) = 0",
+]
+"""Trace entries that hide a destination, each of which must fail qualification."""
+
+
+def traced_as(entries: str) -> None:
+    """Qualify a client whose trace is a Wyrd connection, ``entries`` and its exit."""
+    with tracer() as trace:
+        trace.pipe.write_text(
+            f"7 connect(3, {TRACED_WYRD}) = 0\n{entries}\n7 +++ exited with 0 +++\n"
+        )
+        reached_only(trace, "http://127.0.0.1:7")
+
+
+def bypass_is_caught() -> None:
+    """Prove a helper process that ignores the proxy settings fails ``reached_only``.
+
+    TCP connections and a batch of datagrams each fail on their own, as does
+    every trace entry whose destination cannot be read.
+    """
+
+    class Silent(BaseHTTPRequestHandler):
+        """A destination nothing needs to answer."""
+
+    with (
+        tempfile.TemporaryDirectory() as home,
+        serve(Silent) as wyrd,
+        serve(Silent) as other,
+    ):
+        ports = [str(urlsplit(url).port) for url in (wyrd, other)]
+        remote = {urlsplit(other).netloc, "192.0.2.1:443", "2001:db8::1:443"}
+        for label, script, escaped in (
+            ("TCP", TCP_BYPASS, remote),
+            ("sendmmsg", BATCH_BYPASS, {f"127.0.0.2:{ports[1]}"}),
+        ):
+            helper = ["sh", "-c", '"$@"; exit $?', "sh", sys.executable, "-c", script, *ports]
+            env = isolated(Path(home), Observed(wyrd))
+            with tracer() as trace:
+                subprocess.run(trace.command(helper), env=env, check=True, timeout=60)
+                reached = trace.destinations()
+                assert reached == {urlsplit(wyrd).netloc} | escaped, (label, reached)
+                assert not any("payload" in line for line in trace.lines), "payload traced"
+                try:
+                    reached_only(trace, wyrd)
+                except AssertionError as caught:
+                    print(f"Out-of-proxy {label} is caught:", caught, flush=True)
+                else:
+                    raise AssertionError(f"{label} that bypasses the proxy was not caught")
+    # The surrounding trace qualifies, split calls included, so only the entry can fail it.
+    traced_as(f"7 connect(4, {TRACED_WYRD} <unfinished ...>\n7 <... connect resumed>) = 0")
+    for entry in UNREADABLE:
+        try:
+            traced_as(entry)
+        except AssertionError:
+            continue
+        raise AssertionError(f"accepted an unreadable trace entry: {entry}")
+    print(f"All {len(UNREADABLE)} unreadable trace entries are refused", flush=True)
+
+
+def binary(name: str, version: str) -> str:
+    """Path of the installed CLI ``name``, which must report exactly ``version``."""
+    path = shutil.which(name)
+    if path is None:
+        sys.exit(f"test:gateway:coding-clients requires {name} {version} on PATH")
+    found = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60)
+    if version not in found.stdout.split():
+        sys.exit(
+            f"test:gateway:coding-clients requires {name} {version}, found {found.stdout.strip()!r}"
+        )
+    return path
+
+
+def quota(server: WyrdTestServer, measure: str) -> Decimal:
+    """What the tenant has consumed of its one ``measure`` quota."""
+    quotas: list[GatewayQuotaView] = Gateway(client_of(server)).status()["quotas"]
+    [view] = [view for view in quotas if view["measure"] == measure]
+    assert view["consumed"] is not None, view
+    return Decimal(view["consumed"])
+
+
+def govern(server: WyrdTestServer, model: ModelRef) -> None:
+    """Record calls and price ``model``, tracking the tenant's spend and concurrency."""
+    gateway = Gateway(client_of(server))
+    gateway.put_capture_policy({"mode": "metadata", "payload_fields": []})
+    gateway.put_governance_policy(
+        {
+            "limits": [
+                {
+                    "subject": "tenant",
+                    "target": "all",
+                    "requests_per_minute": None,
+                    "tokens_per_minute": None,
+                    "concurrent_calls": 100,
+                }
+            ],
+            "budgets": [
+                {
+                    "subject": "tenant",
+                    "target": "all",
+                    "period": "calendar_month_utc",
+                    "amount": "1000",
+                    "currency": "USD",
+                }
+            ],
+            "pricing": [
+                {
+                    "model": model,
+                    "version": "v1",
+                    "currency": "USD",
+                    "effective_at": "2026-01-01T00:00:00Z",
+                    "active": True,
+                    "rates": [
+                        {"dimension": dimension, "unit": "1m_tokens", "price": price}
+                        for dimension, price in RATES.items()
+                    ],
+                }
+            ],
+            "unknown_cost": "allow_unpriced",
+        }
+    )
+
+
+def settled(server: WyrdTestServer, key: str, count: int) -> list[dict[str, Any]]:
+    """The ``count`` recorded calls of ``key``'s principal, once all are published."""
+    principal = subject(access_token(server, key))
+    columns = (
+        "call_id, requested_model.deployment AS deployment, requested_model.model AS model, "
+        "ingress_dialect, outcome, attempt_count, usage, cost"
+    )
+    deadline = time.monotonic() + 30
+    while True:
+        rows = calls(server, f"sub_principal_id = '{principal}'", columns)
+        if len(rows) >= count or time.monotonic() > deadline:
+            assert len(rows) == count, rows
+            assert len({row["call_id"] for row in rows}) == count, rows
+            return rows
+        time.sleep(0.2)
+
+
+def cost(usage: dict[str, int]) -> Decimal:
+    """Price of normalized ``usage``, whose cached tokens are part of its input."""
+    cached = usage.get("cache_read_input_tokens", 0) + usage.get("cache_write_input_tokens", 0)
+    billed = {**usage, "input_tokens": usage["input_tokens"] - cached}
+    return sum((Decimal(RATES[name]) * count for name, count in billed.items()), Decimal(0)) / 10**6
+
+
+# Claude Code
+
+CLAUDE = "2.1.354"
+CLAUDE_MODEL: ModelRef = {"deployment": "anthropic", "model": "claude-sonnet-4-6"}
+CLAUDE_VERSION_HEADER = "2023-06-01"
+CLAUDE_BETAS = {
+    "claude-code-20250219",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "thinking-token-count-2026-05-13",
+    "effort-2025-11-24",
+    "thinking-display-updates-2026-08-18",
+}
+"""Betas every turn of a Claude Code session carries."""
+
+CLAUDE_TURNS: list[tuple[dict[str, int], dict[str, int]]] = [
+    # A nearly full context makes the client summarize before its next turn.
+    (
+        {"input_tokens": 1_000, "cache_creation_input_tokens": 198_000},
+        {
+            "input_tokens": 199_000,
+            "cache_write_input_tokens": 198_000,
+            "output_tokens": 20,
+        },
+    ),
+    (
+        {"input_tokens": 50, "cache_read_input_tokens": 900},
+        {"input_tokens": 950, "cache_read_input_tokens": 900, "output_tokens": 30},
+    ),
+    ({"input_tokens": 40}, {"input_tokens": 40, "output_tokens": 8}),
+    (
+        {
+            "input_tokens": 10,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 20,
+        },
+        {
+            "input_tokens": 60,
+            "cache_read_input_tokens": 30,
+            "cache_write_input_tokens": 20,
+            "output_tokens": 4,
+        },
+    ),
+]
+"""Each turn's reported usage, absent cache counters included, and its normalized form."""
+
+
+def betas(delivery: Delivery) -> set[str]:
+    """Beta capabilities a Messages request names."""
+    return {value.strip() for value in delivery.headers.get("anthropic-beta", "").split(",")} - {""}
+
+
+def tool_result(body: dict[str, Any], call: str) -> str:
+    """Text of the successful result of ``call`` in the last turn of ``body`` holding one."""
+    for message in reversed(body["messages"]):
+        blocks = message["content"] if isinstance(message["content"], list) else []
+        for block in blocks:
+            if block["type"] == "tool_result":
+                assert block["tool_use_id"] == call, block
+                assert not block.get("is_error"), block
+                return json.dumps(block["content"])
+    raise AssertionError(f"no result of {call} in {body['messages']}")
+
+
+@dataclass
+class ClaudeSupplier:
+    """Controlled Messages supplier for one Claude Code session.
+
+    ``turns`` answers each request in order; a failed expectation is kept in
+    ``failures`` and refused, so a client retry can never hide it.
+    """
+
+    received: Receiver = field(default_factory=lambda: Receiver(""))
+    turns: list[Callable[[dict[str, Any]], dict[str, Any]]] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+    streaming: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+
+    def answer(self, delivery: Delivery) -> tuple[int, dict[str, Any]]:
+        """The turn index and content block answering ``delivery``."""
+        index = len(self.received.deliveries)
+        self.received.record(delivery)
+        body = delivery.body
+        assert delivery.path == "/v1/messages", delivery.path
+        assert delivery.headers.get("anthropic-version") == CLAUDE_VERSION_HEADER, delivery.headers
+        assert betas(delivery) == CLAUDE_BETAS, betas(delivery) ^ CLAUDE_BETAS
+        assert "context_management" in body, sorted(body)
+        assert body["thinking"]["display"] == "updates", body["thinking"]
+        assert body["model"] == CLAUDE_MODEL["model"], body["model"]
+        assert body["stream"] is True
+        assert '"cache_control"' in json.dumps(body), "no cache marker"
+        assert index < len(self.turns), f"unexpected request {index + 1}"
+        return index, self.turns[index](body)
+
+    def handler(self) -> type[BaseHTTPRequestHandler]:
+        """The HTTP handler serving this session."""
+        supplier = self
+
+        class Messages(BaseHTTPRequestHandler):
+            def event(self, data: dict[str, Any]) -> None:
+                self.wfile.write(f"event: {data['type']}\ndata: {json.dumps(data)}\n\n".encode())
+                self.wfile.flush()
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                try:
+                    index, block = supplier.answer(Delivery(self.path, headers, body))
+                except (AssertionError, KeyError) as error:
+                    supplier.failures.append(repr(error))
+                    self.send_error(400)
+                    return
+                usage, normalized = CLAUDE_TURNS[index]
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                self.event(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": f"msg_{index}",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": body["model"],
+                            "content": [],
+                            "stop_reason": None,
+                            "stop_sequence": None,
+                            "usage": {**usage, "output_tokens": 1},
+                        },
+                    }
+                )
+                tool = block["type"] == "tool_use"
+                empty = {**block, "input": {}} if tool else {**block, "text": ""}
+                self.event({"type": "content_block_start", "index": 0, "content_block": empty})
+                delta = (
+                    {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(block["input"]),
+                    }
+                    if tool
+                    else {"type": "text_delta", "text": block["text"]}
+                )
+                self.event({"type": "content_block_delta", "index": 0, "delta": delta})
+                if block.get("text") == UNFINISHED:
+                    supplier.streaming.set()
+                    self.connection.settimeout(60)
+                    if self.connection.recv(1) == b"":
+                        supplier.closed.set()
+                    return
+                self.event({"type": "content_block_stop", "index": 0})
+                # Anthropic repeats its cumulative input counters with the final output count.
+                self.event(
+                    {
+                        "type": "message_delta",
+                        "delta": {
+                            "stop_reason": "tool_use" if tool else "end_turn",
+                            "stop_sequence": None,
+                        },
+                        "usage": {
+                            **usage,
+                            "output_tokens": normalized["output_tokens"],
+                        },
+                    }
+                )
+                self.event({"type": "message_stop"})
+
+            def log_message(self, format: str, *args: Any) -> None:
+                del format, args
+
+        return Messages
+
+
+UNFINISHED = "This answer never finishes."
+
+
+def claude_command(path: str, prompt: str) -> list[str]:
+    """A headless Claude Code run that may read files and copy the input, and nothing else."""
+    return [
+        path, "--bare", "--print", prompt,
+        "--model", f"{CLAUDE_MODEL['deployment']}/{CLAUDE_MODEL['model']}",
+        "--tools", "Read,Bash",
+        "--allowedTools", "Read,Bash(cp input.txt output.txt)",
+        "--no-session-persistence",
+        "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    ]  # fmt: skip
+
+
+def claude_env(home: Path, seen: Observed, url: str, key: str) -> dict[str, str]:
+    """Claude Code's settings for calling Wyrd at ``url``, and no one else, with ``key``."""
+    return {
+        **isolated(home, seen),
+        "ANTHROPIC_BASE_URL": url,
+        "ANTHROPIC_API_KEY": key,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+
+
+@contextmanager
+def claude_gateway(
+    supplier: ClaudeSupplier,
+) -> Generator[tuple[WyrdTestServer, str]]:
+    """A server whose Anthropic deployment reaches ``supplier``, and a workload's Wyrd key."""
+    os.environ["WYRD_TEST_GATEWAY_PROVIDER_KEY"] = PROVIDER_KEY
+    with (
+        serve(supplier.handler()) as url,
+        WyrdTestServer(provider_base_url=url, mutate_env=False) as server,
+    ):
+        deploy(server, "anthropic")
+        govern(server, CLAUDE_MODEL)
+        yield server, server.bootstrap_service(["workload"], name="claude-code")
+
+
+def claude_session(path: str) -> None:
+    """Read a secret, summarize, copy the file and answer, with every call accounted."""
+    secret, marker, done = (f"{name}-{uuid4().hex}" for name in ("value", "summary", "done"))
+    with tempfile.TemporaryDirectory() as root:
+        home, project = Path(root, "home"), Path(root, "project")
+        home.mkdir()
+        project.mkdir()
+        (project / "input.txt").write_text(secret)
+
+        def read(body: dict[str, Any]) -> dict[str, Any]:
+            assert secret not in json.dumps(body), "the prompt already holds the value"
+            file = {"file_path": str(project / "input.txt")}
+            return {
+                "type": "tool_use",
+                "id": "toolu_read",
+                "name": "Read",
+                "input": file,
+            }
+
+        def summarize(body: dict[str, Any]) -> dict[str, Any]:
+            assert secret in tool_result(body, "toolu_read")
+            assert "summary" in json.dumps(body["messages"][-1]).lower(), body["messages"][-1]
+            return {
+                "type": "text",
+                "text": f"<summary>{marker}: input.txt is read.</summary>",
+            }
+
+        def copy(body: dict[str, Any]) -> dict[str, Any]:
+            assert marker in json.dumps(body["messages"]), "the summary was not carried forward"
+            command = {
+                "command": "cp input.txt output.txt",
+                "description": "Copy the file",
+            }
+            return {
+                "type": "tool_use",
+                "id": "toolu_copy",
+                "name": "Bash",
+                "input": command,
+            }
+
+        def finish(body: dict[str, Any]) -> dict[str, Any]:
+            tool_result(body, "toolu_copy")
+            assert (project / "output.txt").read_text() == secret
+            return {"type": "text", "text": done}
+
+        supplier = ClaudeSupplier(turns=[read, summarize, copy, finish])
+        with (
+            claude_gateway(supplier) as (server, key),
+            observer(server) as seen,
+            tracer() as trace,
+        ):
+            before = Gateway(client_of(server)).status()["recording"]
+            command = claude_command(path, "Copy input.txt to output.txt, then say you are done.")
+            run = subprocess.run(
+                trace.command(command),
+                cwd=project,
+                env=claude_env(home, seen, seen.url, key),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert not supplier.failures, (supplier.failures, run.stdout[-4000:])
+            result = json.loads(run.stdout.splitlines()[-1])
+            assert (run.returncode, result["is_error"], result["result"]) == (
+                0,
+                False,
+                done,
+            ), (
+                run.stdout[-4000:],
+                run.stderr[-2000:],
+            )
+            assert (project / "output.txt").read_text() == secret
+            received = supplier.received.deliveries
+            assert len(received) == len(CLAUDE_TURNS), len(received)
+            assert_upstream_credentials(supplier.received, "x-api-key", PROVIDER_KEY, key)
+
+            assert not seen.denied, seen.denied
+            reached_only(trace, seen.url)
+            inference = [sent for sent in seen.requests if sent.path.startswith("/v1/messages")]
+            assert len(inference) == len(received), [sent.path for sent in inference]
+            for sent, arrived in zip(inference, received, strict=True):
+                assert sent.path == "/v1/messages?beta=true"
+                assert sent.body["model"] == "anthropic/claude-sonnet-4-6"
+                assert arrived.body == {**sent.body, "model": CLAUDE_MODEL["model"]}
+                assert sent.headers.get("anthropic-version") == CLAUDE_VERSION_HEADER
+                assert betas(arrived) == betas(sent)
+                assert not [name for name in arrived.headers if name.startswith("x-claude-code")]
+
+            rows = settled(server, key, len(CLAUDE_TURNS))
+            for row, (_, usage) in zip(rows, CLAUDE_TURNS, strict=True):
+                assert (row["deployment"], row["model"]) == (
+                    "anthropic",
+                    "claude-sonnet-4-6",
+                ), row
+                assert row["ingress_dialect"] == "anthropic_messages", row
+                assert (row["outcome"], row["attempt_count"]) == ("succeeded", 1), row
+                assert {u["dimension"]: int(u["quantity"]) for u in row["usage"]} == usage, row
+                assert Decimal(row["cost"]) == cost(usage), row
+            assert quota(server, "spend") == sum(cost(usage) for _, usage in CLAUDE_TURNS)
+            assert quota(server, "concurrent_calls") == 0
+            after = Gateway(client_of(server)).status()["recording"]
+            assert after["staged"] - before["staged"] == len(CLAUDE_TURNS), (
+                before,
+                after,
+            )
+            assert after["dropped"] == before["dropped"], after
+    print("Claude Code read, summarized, copied and answered through Wyrd", flush=True)
+
+
+def claude_cancellation(path: str) -> None:
+    """Interrupt an active stream, which must close upstream and settle once."""
+    supplier = ClaudeSupplier(turns=[lambda _: {"type": "text", "text": UNFINISHED}])
+    with (
+        tempfile.TemporaryDirectory() as home,
+        claude_gateway(supplier) as (server, key),
+        observer(server) as seen,
+        tracer() as trace,
+    ):
+        before = Gateway(client_of(server)).status()["recording"]
+        # Straight to Wyrd, so the disconnect it sees is the client's own.
+        env = claude_env(Path(home), seen, server.base_url, key)
+        with subprocess.Popen(
+            trace.command(claude_command(path, "Answer at length.")),
+            cwd=home,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as client:
+            watchdog = threading.Timer(60, client.kill)
+            watchdog.start()
+            try:
+                assert client.stdout is not None
+                shown = any(UNFINISHED in line for line in client.stdout)
+                assert shown, ("the client never showed the stream", supplier.failures)
+                assert supplier.streaming.is_set() and not supplier.closed.is_set()
+                assert quota(server, "concurrent_calls") == 1
+                client.send_signal(signal.SIGINT)
+                assert supplier.closed.wait(30), "the upstream connection stayed open"
+                client.stdout.read()
+                print("Interrupted Claude Code exited", client.wait(), flush=True)
+            finally:
+                watchdog.cancel()
+                client.kill()
+
+        [row] = settled(server, key, 1)
+        assert (row["outcome"], row["attempt_count"]) == ("cancelled", 1), row
+        assert row["usage"] is None and row["cost"] is None, row
+        assert quota(server, "concurrent_calls") == 0
+        assert quota(server, "spend") == 0
+        after = Gateway(client_of(server)).status()["recording"]
+        assert after["staged"] - before["staged"] == 1, (before, after)
+        assert not supplier.failures, supplier.failures
+        assert len(supplier.received.deliveries) == 1, "the call was replayed"
+        assert not seen.denied, seen.denied
+        reached_only(trace, server.base_url)
+    print(
+        "Interrupting Claude Code closed the upstream stream and settled once",
+        flush=True,
+    )
+
+
+def claude() -> None:
+    """Claude Code over native Messages."""
+    path = binary("claude", CLAUDE)
+    claude_session(path)
+    claude_cancellation(path)
+
+
+CLIENTS = {"claude": claude}
+
+
+if __name__ == "__main__":
+    selected = sys.argv[1:]
+    if not selected or not set(selected) <= CLIENTS.keys():
+        sys.exit(f"usage: {sys.argv[0]} {{{','.join(CLIENTS)}}}...")
+    bypass_is_caught()
+    for name in selected:
+        CLIENTS[name]()

@@ -24,20 +24,14 @@ and why. Continue authorized work. Status requests are read-only.
 Limit direct actions to read-only discovery, worktree and branch setup,
 recording verdicts in `review.md` and authorized Git, PR, CI and merge
 operations. Delegate all slice edits, local builds and verification loops.
-Check packet delivery order as well as `depends_on`, landed prerequisites,
-worktree conflicts and available build capacity before starting each
-[writer](../wyrd-implement/SKILL.md). Defer new heavy work on a saturated host.
-
-Delegate by task and spec reference. Pass the outcome, worktree, branch,
-base, predecessor evidence, known conflicts, maintainer instructions,
-authority and return point. Leave implementation and check selection to
-the writer. Do not add commands, gates, locks or proposed fixes.
+Once scope, prerequisites and worktree state are clear, spawn one
+[writer](../wyrd-implement/SKILL.md) per eligible slice. Start independent
+work when it shortens delivery without resource or ownership conflicts.
 
 Check handoffs against the intended result. If work expands into a new
 owner, repeated repairs or overlapping suites, compare the added cost
 with the [specific gap](../../../changes/spec-driven-development.md#reuse-evidence-and-task-conflicts).
-Ask the writer or, after handoff, the reviewer to check suspected defects.
-Assign repairs only for confirmed defects. Escalate a failed approach under
+Send the writer the underlying problem. Escalate a failed approach under
 [remediation](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
 before commissioning a redesign.
 

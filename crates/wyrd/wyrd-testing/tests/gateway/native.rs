@@ -5,7 +5,7 @@
 //! shared local upstream through the built-in adapters.
 
 use serde_json::{Value, json};
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, ResponseTemplate};
 use wyrd_telemetry::{TelemetryConfig, init_test_capture};
 use wyrd_testing::Bootstrap;
@@ -279,6 +279,157 @@ async fn anthropic_messages_ingress_is_native_governed_and_fail_closed() {
             );
         }
     }
+}
+
+/// Proves the `beta=true` Messages request an Anthropic coding client sends.
+///
+/// The literal query is accepted on `POST /v1/messages` alone, the approved
+/// betas and version reach a provider that answers nothing without them, cache
+/// markers relay unchanged and cache reads and writes count once inside input,
+/// and other caller headers stay behind. A repeated, false, renamed, or
+/// credential query, an unsupported version or beta, and a member without its
+/// beta are refused before dispatch, as is the query on every other route.
+///
+/// # Panics
+/// Panics when any status, upstream header or body, captured usage, or refusal
+/// differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn anthropic_beta_query_sends_only_approved_options() {
+    let journey = Journey::start().await;
+    journey.capture_metadata().await;
+    let betas = "claude-code-20250219,context-management-2025-06-27";
+    let message = json!({"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6", "content": [], "stop_reason": "end_turn", "stop_sequence": null, "usage": {"input_tokens": 5, "output_tokens": 3, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 11}});
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .and(wiremock::matchers::headers(
+            "anthropic-beta",
+            betas.split(',').collect::<Vec<_>>(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(message))
+        .mount(&journey.upstream)
+        .await;
+    journey
+        .deploy("anthropic", "x-api-key", &["chat_completions"])
+        .await;
+    let body = json!({"model": "anthropic/claude-sonnet-4-6", "max_tokens": 16,
+        "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+        "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": "hi"}]});
+
+    let answer = journey
+        .post(
+            "/v1/messages?beta=true",
+            &beta_headers(&journey, "2023-06-01", betas),
+            &body,
+        )
+        .await;
+    assert_eq!(answer.status().as_u16(), 200);
+    assert_eq!(
+        journey.settled_usage(1).await,
+        vec![json!([
+            {"dimension": "cache_read_input_tokens", "unit": "tokens", "quantity": "7"},
+            {"dimension": "cache_write_input_tokens", "unit": "tokens", "quantity": "11"},
+            {"dimension": "input_tokens", "unit": "tokens", "quantity": "23"},
+            {"dimension": "output_tokens", "unit": "tokens", "quantity": "3"},
+        ])]
+    );
+    let dispatched = journey.upstream_calls().await;
+    let sent = dispatched[0].body_json::<Value>().expect("upstream body");
+    assert_eq!(sent["system"], body["system"]);
+    assert_eq!(sent["context_management"], body["context_management"]);
+    assert!(!dispatched[0].headers.contains_key("x-app"));
+    assert!(dispatched[0].url.query().is_none());
+    assert_provider_credentials(&dispatched, "x-api-key", PROVIDER_KEY, &journey.caller);
+
+    refuse_unapproved_options(&journey, betas, &body).await;
+    assert_eq!(
+        journey.upstream_calls().await.len(),
+        1,
+        "no refusal reaches the provider"
+    );
+}
+
+/// Headers of an Anthropic client naming `version` and `betas`.
+fn beta_headers(journey: &Journey, version: &str, betas: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("x-api-key", journey.caller.clone()),
+        ("anthropic-version", version.to_owned()),
+        ("anthropic-beta", betas.to_owned()),
+        ("x-app", "cli".to_owned()),
+    ]
+}
+
+/// Asserts `body`, answered with the approved `betas`, is refused with any
+/// other query, version, or beta set, and that no other route takes the query.
+///
+/// # Panics
+/// Panics when a request is not refused with its code and envelope.
+async fn refuse_unapproved_options(journey: &Journey, betas: &str, body: &Value) {
+    let approved = beta_headers(journey, "2023-06-01", betas);
+    for query in [
+        "beta=true&beta=true".to_owned(),
+        "beta=false".to_owned(),
+        "beta".to_owned(),
+        "gamma=true".to_owned(),
+        format!("beta={}", journey.caller),
+        format!("beta=true&key={}", journey.caller),
+    ] {
+        refusal(
+            journey
+                .post(&format!("/v1/messages?{query}"), &approved, body)
+                .await,
+            400,
+            "WYRD_AUTH_400_BAD_TOKEN_FORMAT",
+            anthropic_code,
+        )
+        .await;
+    }
+    for options in [
+        beta_headers(journey, "2024-01-01", betas),
+        beta_headers(journey, "2023-06-01", "claude-code-20250219"),
+        beta_headers(
+            journey,
+            "2023-06-01",
+            &format!("{betas},files-api-2025-04-14"),
+        ),
+    ] {
+        refusal(
+            journey.post("/v1/messages?beta=true", &options, body).await,
+            400,
+            "WYRD_GATEWAY_400_INVALID_REQUEST",
+            anthropic_code,
+        )
+        .await;
+    }
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+    refusal(
+        journey
+            .post(
+                "/v1/chat/completions?beta=true",
+                &bearer,
+                &json!({"model": "anthropic/claude-sonnet-4-6", "max_completion_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await,
+        400,
+        "WYRD_AUTH_400_BAD_TOKEN_FORMAT",
+        openai_code,
+    )
+    .await;
+    refusal(
+        journey
+            .post(
+                "/v1beta/models/gemini/gemini-2.5-flash:generateContent?beta=true",
+                &bearer,
+                &json!({"contents": []}),
+            )
+            .await,
+        400,
+        "WYRD_AUTH_400_BAD_TOKEN_FORMAT",
+        google_code,
+    )
+    .await;
 }
 
 /// Proves `POST /v1beta/models/{model}:generateContent` and

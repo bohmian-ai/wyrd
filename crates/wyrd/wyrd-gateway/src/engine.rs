@@ -787,24 +787,11 @@ impl GatewayEngine {
         let mut attempts: Vec<AttemptRecord> = Vec::new();
         let mut refusal = None;
         let mut pending = false;
-        let retry_safe = matches!(
-            input.plan.operation,
-            GatewayOperation::ChatCompletions
-                | GatewayOperation::Responses
-                | GatewayOperation::Embeddings
-        );
-        let (healthy, cooling): (Vec<_>, Vec<_>) =
-            input.plan.candidates.iter().partition(|candidate| {
-                self.health
-                    .is_healthy(input.tenant, &candidate.deployment.name)
-            });
-        for candidate in healthy.into_iter().chain(cooling) {
+        let retry_safe = retry_safe(input.plan.operation);
+        for candidate in self.ordered(input) {
             let deployment = &candidate.deployment;
-            if Instant::now() >= input.deadline {
-                return finish(GatewayCallOutcome::TimedOut, attempts, None, None, None);
-            }
-            if input.cancel.is_cancelled() {
-                return finish(GatewayCallOutcome::Cancelled, attempts, None, None, None);
+            if let Some(outcome) = ended(input) {
+                return finish(outcome, attempts, None, None, None);
             }
             let ordinal = NonZeroU32::new(u32::try_from(attempts.len() + 1).unwrap_or(u32::MAX))
                 .unwrap_or(NonZeroU32::MIN);
@@ -895,6 +882,20 @@ impl GatewayEngine {
             credential_pending,
             ..finish(GatewayCallOutcome::Failed, attempts, None, refusal, None)
         }
+    }
+
+    /// Candidates of `input`'s plan in attempt order: healthy ones first, then
+    /// cooling ones, each group in plan order.
+    fn ordered<'a>(
+        &self,
+        input: &CallInput<'a>,
+    ) -> impl Iterator<Item = &'a PlannedCandidate> + use<'a> {
+        let (healthy, cooling): (Vec<_>, Vec<_>) =
+            input.plan.candidates.iter().partition(|candidate| {
+                self.health
+                    .is_healthy(input.tenant, &candidate.deployment.name)
+            });
+        healthy.into_iter().chain(cooling)
     }
 
     /// Resolves the credential and dispatches one attempt.
@@ -1001,6 +1002,28 @@ impl GatewayEngine {
                 Next::Stop(GatewayCallOutcome::Failed)
             }
         }
+    }
+}
+
+/// Whether a failed `operation` may run again without repeating a side effect.
+const fn retry_safe(operation: GatewayOperation) -> bool {
+    matches!(
+        operation,
+        GatewayOperation::ChatCompletions
+            | GatewayOperation::Responses
+            | GatewayOperation::Embeddings
+    )
+}
+
+/// The outcome of a call that may start no further attempt: timed out past
+/// its deadline, else cancelled when its token is. `None` while it may.
+fn ended(input: &CallInput<'_>) -> Option<GatewayCallOutcome> {
+    if Instant::now() >= input.deadline {
+        Some(GatewayCallOutcome::TimedOut)
+    } else if input.cancel.is_cancelled() {
+        Some(GatewayCallOutcome::Cancelled)
+    } else {
+        None
     }
 }
 

@@ -434,8 +434,8 @@ fn decisions_compact_and_decoded_bodies_validate_alike() {
 /// # Panics
 ///
 /// Panics when an unrepresentable request prepares or names another field.
-#[tokio::test]
-async fn decisions_bad_forms_are_rejected_before_provider_io() {
+#[test]
+fn decisions_bad_forms_are_rejected_before_provider_io() {
     let gemini = decisions_deployment();
     let decisions = GatewayOperation::Decisions;
     let with = |member: &str, value: Value| {
@@ -528,14 +528,25 @@ async fn decisions_bad_forms_are_rejected_before_provider_io() {
             "{ingress:?} {operation:?}"
         );
     }
+}
 
+/// A Decisions body preparation refuses is a rejection that never reaches the
+/// provider.
+///
+/// # Panics
+///
+/// Panics when the attempt is not rejected or the provider receives it.
+#[tokio::test]
+async fn refused_decisions_never_reach_the_provider() {
+    let mut body = decisions_body();
+    body["tools"] = json!([]);
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(decisions_answer()))
         .expect(0)
         .mount(&server)
         .await;
-    let result = decisions_attempt(&dispatch(&server), &gemini, &with("tools", json!([]))).await;
+    let result = decisions_attempt(&dispatch(&server), &decisions_deployment(), &body).await;
     assert!(
         matches!(
             result,

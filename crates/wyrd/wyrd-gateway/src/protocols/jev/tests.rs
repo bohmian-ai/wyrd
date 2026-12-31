@@ -131,8 +131,8 @@ fn jev_with_question(question: Value) -> Value {
 /// # Panics
 ///
 /// Panics when an unrepresentable request prepares or reaches the provider.
-#[tokio::test]
-async fn jev_bad_forms_are_rejected_before_provider_io() {
+#[test]
+fn jev_bad_forms_are_rejected_before_provider_io() {
     let jev = jev_deployment();
     let one = GatewayOperation::SystemOne;
     let mut extra = jev_body();
@@ -140,8 +140,6 @@ async fn jev_bad_forms_are_rejected_before_provider_io() {
     let mut structured_state = jev_body();
     structured_state["state"] = json!({"answer": "hi"});
     let chat = GatewayOperation::ChatCompletions;
-    let ordinary = json!({"model": "jev/jev-latest",
-        "messages": [{"role": "user", "content": "Is this reply helpful?"}]});
     let with_model = json!({"model": "jev/jev-latest",
         "messages": [{"role": "user", "content": jev_body().to_string()}]});
     let mut answered_last = jev_chat();
@@ -189,7 +187,7 @@ async fn jev_bad_forms_are_rejected_before_provider_io() {
         (
             IngressDialect::OpenAi,
             chat,
-            ordinary.clone(),
+            ordinary_chat(),
             false,
             "messages",
         ),
@@ -230,14 +228,35 @@ async fn jev_bad_forms_are_rejected_before_provider_io() {
             .field,
         "body"
     );
+}
 
+/// A Chat request whose content is ordinary text, not a Jev request.
+fn ordinary_chat() -> Value {
+    json!({"model": "jev/jev-latest",
+        "messages": [{"role": "user", "content": "Is this reply helpful?"}]})
+}
+
+/// A Chat request preparation refuses is a rejection that never reaches Jev.
+///
+/// # Panics
+///
+/// Panics when the attempt is not rejected or the provider receives it.
+#[tokio::test]
+async fn refused_jev_chat_never_reaches_the_provider() {
+    let chat = GatewayOperation::ChatCompletions;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(jev_answer()))
         .expect(0)
         .mount(&server)
         .await;
-    let result = jev_attempt(&dispatch(&server), chat, IngressDialect::OpenAi, &ordinary).await;
+    let result = jev_attempt(
+        &dispatch(&server),
+        chat,
+        IngressDialect::OpenAi,
+        &ordinary_chat(),
+    )
+    .await;
     assert!(
         matches!(
             result,

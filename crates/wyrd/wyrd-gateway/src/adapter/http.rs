@@ -13,7 +13,6 @@ use skald_providers::{
 };
 use skald_spec::ProviderRequest;
 use wyrd_spec::gateway::GatewayOperation;
-use wyrd_spec::ids::ModelId;
 
 use super::stream::{Frames, MediaCapture, relay, relay_media};
 use super::{Answer, NativeBody, Prepared, Unmapped, complete, prepare, refusal};
@@ -26,7 +25,6 @@ use crate::protocols::openai::media::MediaRequest;
 use crate::protocols::openai::{ChatChunks, embeddings, route};
 use crate::protocols::{IngressDialect, Wire};
 use crate::providers::{BuiltinEndpoints, Connection, Destination, Provider};
-use crate::snapshot::PreparedDeployment;
 use skald_providers::EndpointPolicy;
 
 /// Provider dispatch through Skald provider clients under an endpoint policy.
@@ -67,16 +65,16 @@ impl HttpProviderDispatch {
         })
     }
 
-    /// Authenticates the shared transport with `credential` for one attempt on
-    /// `deployment` and `model`.
+    /// Authenticates the shared transport with the credential of `attempt` for
+    /// that attempt alone.
     ///
     /// No network client is built: the pooled connection client, retry policy,
     /// and parsed endpoint are the prepared ones every attempt reuses. The
     /// returned Skald client pairs them with its own copy of the credential
-    /// and serves only this attempt, so neither `self` nor `deployment` ever
+    /// and serves only this attempt, so neither `self` nor the deployment ever
     /// holds one.
     ///
-    /// The engine resolved `credential` before dispatch and keeps it until the
+    /// The engine resolved the credential before dispatch and keeps it until the
     /// attempt ends. The endpoint policy is applied on every call, before the
     /// plaintext is exposed to build the client. An unusable endpoint is
     /// therefore refused after resolution, but its client never receives the
@@ -88,13 +86,8 @@ impl HttpProviderDispatch {
     /// Whether the credential is a valid header value is not checked here:
     /// Skald checks it while building the request headers and fails the
     /// exchange before sending.
-    fn client(
-        &self,
-        deployment: &PreparedDeployment,
-        model: &ModelId,
-        credential: Option<&ProviderSecret>,
-    ) -> Option<Client> {
-        let provider = deployment.provider();
+    fn client(&self, attempt: &ProviderAttempt<'_>) -> Option<Client> {
+        let provider = attempt.deployment.provider();
         let base = match provider.destination(&self.endpoints)? {
             Destination::Configured(url) if !self.policy.admits(url) => return None,
             Destination::Configured(url) => Some(url.as_str().trim_end_matches('/')),
@@ -102,10 +95,11 @@ impl HttpProviderDispatch {
         };
         let connection = Connection {
             base,
-            credential,
-            model: model.as_str(),
+            credential: attempt.credential,
+            model: attempt.model.as_str(),
             transport: &self.transport,
             retry: &self.retry,
+            betas: attempt.ingress.betas(),
         };
         Some(match provider {
             Provider::OpenAi(provider) => Client::OpenAi(provider.client(&connection)?),
@@ -579,6 +573,150 @@ impl Client {
             }
         }
     }
+
+    /// Sends `prepared` and buffers the whole answer to `attempt`.
+    ///
+    /// A JSON media answer maps like any other answer in the deployment's
+    /// `wire` format; other media content returns unchanged with its content
+    /// type. `translated` is whether the caller speaks another dialect than
+    /// `wire`, so both the answer and a refusal are translated back.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled,
+    /// which the exchange needs.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the exchange, which the provider may
+    /// already have received and may bill.
+    async fn answer(
+        self,
+        attempt: &ProviderAttempt<'_>,
+        prepared: Prepared<'_>,
+        wire: Wire,
+        translated: bool,
+    ) -> AttemptResult {
+        let response = match attempt.media {
+            Some(media) => match self.media(media, prepared).await {
+                Ok(answer) if json(&answer.content_type) => String::from_utf8(answer.bytes.into())
+                    .map(Answer::Native)
+                    .map_err(|error| ProviderError::decode("gateway", error)),
+                Ok(answer) => {
+                    return AttemptResult::Completed {
+                        capture: media_captured(attempt, &answer),
+                        body: ResponseBody::Media(answer),
+                        usage: AttemptUsage::default(),
+                    };
+                }
+                Err(error) => Err(error),
+            },
+            None => self.send(wire, attempt.operation, prepared).await,
+        };
+        match response {
+            Ok(response) => mapped(attempt, response, wire, translated),
+            Err(error) => call_failure(attempt, error, translated.then_some(wire)),
+        }
+    }
+}
+
+/// Prepares the body of `attempt` for its deployment's adapter, or logs why
+/// the deployment cannot represent it and returns `None`.
+fn prepared<'a>(attempt: &ProviderAttempt<'a>) -> Option<Prepared<'a>> {
+    tracing::debug_span!("gateway.translate", direction = "request")
+        .in_scope(|| {
+            prepare(
+                attempt.ingress,
+                attempt.operation,
+                attempt.stream,
+                attempt.body,
+                attempt.deployment,
+                attempt.model,
+                attempt.media,
+            )
+        })
+        .inspect_err(|error| {
+            tracing::warn!(
+                deployment = attempt.deployment.name.as_str(),
+                %error,
+                "gateway request not representable"
+            );
+        })
+        .ok()
+}
+
+/// Id of the Chat completion a translated answer to `attempt` carries.
+fn completion_id(attempt: &ProviderAttempt<'_>) -> String {
+    format!("chatcmpl-{}", attempt.call_id.as_uuid().simple())
+}
+
+/// Maps a buffered provider `response` in `wire` format to the result of
+/// `attempt`, in the caller's dialect when `translated`.
+///
+/// An answer that cannot be mapped, or an embeddings answer that ignores its
+/// request, fails as rejected with the usage it reported rather than returning
+/// as success; one that is not JSON fails as the provider's.
+fn mapped(
+    attempt: &ProviderAttempt<'_>,
+    response: Answer,
+    wire: Wire,
+    translated: bool,
+) -> AttemptResult {
+    let answer = tracing::debug_span!("gateway.translate", direction = "response").in_scope(|| {
+        complete(
+            response,
+            wire,
+            translated,
+            attempt.capture,
+            &completion_id(attempt),
+            attempt.model.as_str(),
+        )
+    });
+    match answer {
+        Ok((body, usage, decoded))
+            if attempt.operation != GatewayOperation::Embeddings
+                || embeddings::faithful(attempt.body, body.get()) =>
+        {
+            AttemptResult::Completed {
+                capture: match decoded {
+                    Some(decoded) => ResponseCapture::json(
+                        decoded,
+                        attempt.credential.map(ProviderSecret::expose),
+                    ),
+                    None => captured(attempt, body.get()),
+                },
+                body: ResponseBody::Json(body),
+                usage,
+            }
+        }
+        Ok((_, usage, _)) | Err(Unmapped::Unrepresentable(usage)) => AttemptResult::Failed {
+            class: FailureClass::Rejected,
+            usage,
+        },
+        Err(Unmapped::Undecodable(error)) => call_failure(
+            attempt,
+            ProviderError::decode("gateway", error),
+            translated.then_some(wire),
+        ),
+    }
+}
+
+/// Logs the failed provider call of `attempt` and maps `error` as [`failure`]
+/// does.
+///
+/// Only the stable code is logged: Skald error text can carry provider bodies
+/// and transport detail.
+fn call_failure(
+    attempt: &ProviderAttempt<'_>,
+    error: ProviderError,
+    translated: Option<Wire>,
+) -> AttemptResult {
+    tracing::warn!(
+        deployment = attempt.deployment.name.as_str(),
+        code = error.code(),
+        "gateway provider call failed"
+    );
+    failure(error, translated, attempt.credential)
 }
 
 impl HttpProviderDispatch {
@@ -606,137 +744,47 @@ impl HttpProviderDispatch {
     /// A returned stream outlives this call and ends through `attempt`'s
     /// deadline or cancellation.
     pub async fn dispatch(&self, attempt: ProviderAttempt<'_>) -> AttemptResult {
-        let deployment = attempt.deployment;
         let failed = |class| AttemptResult::Failed {
             class,
             usage: AttemptUsage::default(),
         };
-        let prepared = match tracing::debug_span!("gateway.translate", direction = "request")
-            .in_scope(|| {
-                prepare(
-                    attempt.ingress,
-                    attempt.operation,
-                    attempt.stream,
-                    attempt.body,
-                    deployment,
-                    attempt.model,
-                    attempt.media,
-                )
-            }) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                tracing::warn!(deployment = deployment.name.as_str(), %error, "gateway request not representable");
-                return failed(FailureClass::Rejected);
-            }
+        let Some(prepared) = prepared(&attempt) else {
+            return failed(FailureClass::Rejected);
         };
-        let Some(client) = self.client(deployment, attempt.model, attempt.credential) else {
+        let Some(client) = self.client(&attempt) else {
             tracing::warn!(
-                deployment = deployment.name.as_str(),
+                deployment = attempt.deployment.name.as_str(),
                 "gateway deployment endpoint, authentication, or credential is not usable"
             );
             return failed(FailureClass::BeforeDispatch);
         };
         // A Jev request is translated only on the Chat Completions
         // pass-through; on its native route it answers in its own dialect.
-        let wire = deployment.provider().protocol(attempt.operation);
-        let translated = (!matches!(prepared, Prepared::Native(_))
-            && attempt.ingress == IngressDialect::OpenAi)
-            .then_some(wire);
-        let id = format!("chatcmpl-{}", attempt.call_id.as_uuid().simple());
-        let model = attempt.model.as_str();
+        let wire = attempt.deployment.provider().protocol(attempt.operation);
+        let translated =
+            !matches!(prepared, Prepared::Native(_)) && attempt.ingress == IngressDialect::OpenAi;
+        let limit = self.transport.config().max_response_bytes;
         if attempt.stream {
-            let frames = if translated.is_some() {
-                Frames::Chat(ChatChunks::for_body(attempt.body, id, model))
+            let frames = if translated {
+                let model = attempt.model.as_str();
+                Frames::Chat(ChatChunks::for_body(
+                    attempt.body,
+                    completion_id(&attempt),
+                    model,
+                ))
             } else {
                 Frames::Native
             };
-            let limit = self.transport.config().max_response_bytes;
             return client.stream(&attempt, prepared, wire, frames, limit).await;
         }
         if let Some(action) = attempt.batch {
             return client.lifecycle(action, &attempt, prepared).await;
         }
-        if let Some(media) = attempt
-            .media
-            .filter(|media| media.route == OpenAiMediaRoute::AudioSpeech)
-        {
-            let limit = self.transport.config().max_response_bytes;
-            return client.speak(media, &attempt, prepared, limit).await;
-        }
-        let response = match attempt.media {
-            // A JSON media answer maps like any raw answer; other media
-            // content returns unchanged with its content type.
-            Some(media) => match client.media(media, prepared).await {
-                Ok(answer) if json(&answer.content_type) => String::from_utf8(answer.bytes.into())
-                    .map(Answer::Native)
-                    .map_err(|error| ProviderError::decode("gateway", error)),
-                Ok(answer) => {
-                    return AttemptResult::Completed {
-                        capture: media_captured(&attempt, &answer),
-                        body: ResponseBody::Media(answer),
-                        usage: AttemptUsage::default(),
-                    };
-                }
-                Err(error) => Err(error),
-            },
-            None => client.send(wire, attempt.operation, prepared).await,
-        };
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                // Only the stable code is logged: Skald error text can carry
-                // provider bodies and transport detail.
-                tracing::warn!(
-                    deployment = deployment.name.as_str(),
-                    code = error.code(),
-                    "gateway provider call failed"
-                );
-                return failure(error, translated, attempt.credential);
+        match attempt.media {
+            Some(media) if media.route == OpenAiMediaRoute::AudioSpeech => {
+                client.speak(media, &attempt, prepared, limit).await
             }
-        };
-        let mapped =
-            tracing::debug_span!("gateway.translate", direction = "response").in_scope(|| {
-                complete(
-                    response,
-                    wire,
-                    translated.is_some(),
-                    attempt.capture,
-                    &id,
-                    model,
-                )
-            });
-        match mapped {
-            Ok((body, usage, decoded))
-                if attempt.operation != GatewayOperation::Embeddings
-                    || embeddings::faithful(attempt.body, body.get()) =>
-            {
-                AttemptResult::Completed {
-                    capture: match decoded {
-                        Some(decoded) => ResponseCapture::json(
-                            decoded,
-                            attempt.credential.map(ProviderSecret::expose),
-                        ),
-                        None => captured(&attempt, body.get()),
-                    },
-                    body: ResponseBody::Json(body),
-                    usage,
-                }
-            }
-            // An answer that cannot be mapped, or an embeddings answer that
-            // ignores its request, fails rather than returning as success.
-            Ok((_, usage, _)) | Err(Unmapped::Unrepresentable(usage)) => AttemptResult::Failed {
-                class: FailureClass::Rejected,
-                usage,
-            },
-            Err(Unmapped::Undecodable(error)) => {
-                let error = ProviderError::decode("gateway", error);
-                tracing::warn!(
-                    deployment = deployment.name.as_str(),
-                    code = error.code(),
-                    "gateway provider call failed"
-                );
-                failure(error, translated, attempt.credential)
-            }
+            _ => client.answer(&attempt, prepared, wire, translated).await,
         }
     }
 }

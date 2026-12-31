@@ -1,10 +1,11 @@
 ---
 id: SPEC-gateway-jev-deepseek-providers
 revision: 1
-status: draft
+status: superseded
 ---
 
 # Jev and DeepSeek gateway providers
+Superseded by [gateway provider expansion](../../active/gateway-provider-expansion/spec.md). Jev already ships.
 
 ## Intent
 

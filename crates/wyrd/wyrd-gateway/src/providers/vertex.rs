@@ -51,7 +51,9 @@ impl Vertex {
     /// Authenticates a Vertex client for one attempt over `connection`.
     ///
     /// Returns `None` when the deployment's authentication is not a bearer
-    /// token, or the attempt's credential is absent or not a usable one.
+    /// token, the attempt has no credential, or another Rustls crypto provider
+    /// already owns the process, which [`GoogleOAuth::from_access_token`]
+    /// refuses. The token itself is accepted as issued, not checked here.
     pub(crate) fn client(&self, connection: &Connection<'_>) -> Option<VertexClient> {
         if !self.accepted {
             return None;

@@ -258,6 +258,17 @@ impl Client {
     /// Returns the Skald provider error of the exchange, or
     /// [`ProviderError::VariantMismatch`] for a request this client cannot
     /// carry, which preparation rules out.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled,
+    /// which the provider exchange needs.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the exchange and any partly read answer.
+    /// The provider may already have received the request and may bill it, so
+    /// a cancelled send is not known to be unsent.
     async fn send(
         self,
         wire: Wire,

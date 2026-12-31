@@ -774,6 +774,12 @@ impl GatewayEngine {
     /// Healthy candidates run first in plan order, then cooling ones in plan
     /// order, so a breaker only reorders attempts and each candidate runs at
     /// most once.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled: the
+    /// deadline timer of each attempt and [`HttpProviderDispatch::dispatch`]
+    /// need both.
     async fn walk(&self, input: &CallInput<'_>, timing: &mut ExecutionTiming) -> CallExecution {
         let mut attempts: Vec<AttemptRecord> = Vec::new();
         let mut refusal = None;

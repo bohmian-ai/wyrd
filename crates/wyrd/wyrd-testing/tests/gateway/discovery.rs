@@ -26,7 +26,7 @@ async fn page(journey: &Journey, limit: usize) -> Value {
     body
 }
 
-/// Lists `models` models on a deployment the caller is granted and as many on
+/// Lists `models` models served by the journey's upstream on a deployment the caller is granted and as many on
 /// one it is not.
 ///
 /// # Panics
@@ -36,7 +36,7 @@ async fn deploy(journey: &Journey, models: usize) {
     for name in ["denied", "openai"] {
         let document = json!({
             "name": name, "auth": "none", "models": names,
-            "adapter": {"openai_compatible": {"base_url": "https://acme.example/v1"}},
+            "adapter": {"openai_compatible": {"base_url": format!("{}/v1", journey.upstream.uri())}},
         });
         journey
             .put(&format!("provider-deployments/{name}"), document)
@@ -44,30 +44,10 @@ async fn deploy(journey: &Journey, models: usize) {
     }
 }
 
-/// The reads whole cold requests ran, sorted. Each opens its own transaction,
-/// so the framing every transaction repeats is left out here and only here; a
-/// warm page is held to the unfiltered capture.
-fn cold_reads(capture: &StatementCapture) -> Vec<String> {
-    let framing = ["BEGIN", "COMMIT", "ROLLBACK"];
-    let mut run: Vec<String> = capture
-        .take()
-        .into_iter()
-        .map(|(_, sql)| sql)
-        .filter(|sql| {
-            !framing
-                .iter()
-                .any(|frame| sql.trim_start().starts_with(frame))
-                && !sql.contains("set_config")
-        })
-        .collect();
-    run.sort();
-    run
-}
-
 /// A warm page reads memory only, authentication included, whether it judges
 /// two models or a hundred. A changed inventory reaches the next pages through
-/// the background reload, which no page waits on. Eight pages a restarted server answers at once share each missing
-/// read. No page reaches a supplier.
+/// the background reload, which no page waits on. Eight pages a restarted server answers at once share one
+/// authority read and one snapshot read. No page reaches a supplier.
 ///
 /// # Panics
 /// Panics when a page fails, omits a model, repeats a read or reaches a
@@ -77,6 +57,7 @@ fn cold_reads(capture: &StatementCapture) -> Vec<String> {
 async fn capability_pages_read_memory_from_authentication_to_answer() {
     let capture = StatementCapture::installed(&["request"]);
     let mut journey = Journey::start().await;
+    let mut cold_statements = Vec::new();
     for models in [1, 50] {
         deploy(&journey, models).await;
         page(&journey, 100).await;
@@ -104,12 +85,22 @@ async fn capability_pages_read_memory_from_authentication_to_answer() {
         capture.take();
         let cold = futures_util::future::join_all((0..8).map(|_| page(&journey, 100))).await;
         assert!(cold.iter().all(|answer| *answer == changed));
-        let read = cold_reads(capture);
-        let mut distinct = read.clone();
-        distinct.dedup();
-        assert_eq!(read, distinct, "concurrent cold pages share each read");
-        assert!(read.len() <= 4, "a cold page waits on few reads: {read:#?}");
+        let mut ran: Vec<String> = capture.take().into_iter().map(|(_, sql)| sql).collect();
+        let reads = |table: &str| ran.iter().filter(|sql| sql.contains(table)).count();
+        assert_eq!(
+            (
+                ran.len(),
+                reads("auth_authorization_rev"),
+                reads("gateway_provider_deployments"),
+                reads("COMMIT"),
+            ),
+            (4, 1, 1, 2),
+            "eight cold pages share one authority and one snapshot read: {ran:#?}"
+        );
+        ran.sort();
+        cold_statements.push(ran);
     }
+    assert_eq!(cold_statements[0], cold_statements[1], "at either size");
     let supplied = journey.upstream.received_requests().await;
     assert_eq!(supplied.map(|requests| requests.len()), Some(0));
 }

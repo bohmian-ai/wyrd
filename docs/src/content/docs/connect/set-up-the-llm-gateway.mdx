@@ -138,6 +138,8 @@ Pass an item's `address` as the `model` of your request. Then check every featur
 - An entry in `refused` contains only features you need: Wyrd refuses the request, and `reason` says why.
 - Neither: the combination is unknown. Try it before you depend on it.
 
+A chat request with a `json_schema` is translated for Anthropic and Gemini models. Use closed objects (`additionalProperties: false`) with required scalar properties and string enums. If your schema has a keyword the supplier doesn't enforce, such as `minLength`, Wyrd refuses the request with `WYRD_GATEWAY_400_INVALID_REQUEST` and names the keyword in `param`. It never falls back to a model that would ignore it. Remove the keyword and check the value in your code, or call an OpenAI model. Compare enum values without regard to case on `claude-sonnet-4-6`, because Anthropic doesn't guarantee their capitalization there.
+
 Any value that is `null` is unknown too. `payer` is `workspace` because the supplier bills the key you stored. `rates` says how much is known about the price:
 
 | `basis` | Meaning |

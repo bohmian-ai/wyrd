@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use skald_spec::SharedSchema;
 use skald_spec::wire::google_generate::{
@@ -14,16 +15,35 @@ use skald_spec::wire::google_generate::{
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatMessageView, OpenAiChatRequest,
     OpenAiChatRequestView, OpenAiChatResponse, OpenAiChatSettings, OpenAiChatSettingsView,
-    OpenAiChatToolChoice, OpenAiCompletionTokensDetails, OpenAiContentPart, OpenAiContentPartView,
-    OpenAiFunction, OpenAiMessageContent, OpenAiMessageContentView, OpenAiPromptTokensDetails,
-    OpenAiResponseFormat, OpenAiResponseFormatView, OpenAiTool, OpenAiToolCall,
-    OpenAiToolChoiceMode, OpenAiToolFunctionCall, OpenAiUsage,
+    OpenAiChatStreamChunk, OpenAiChatToolChoice, OpenAiCompletionTokensDetails, OpenAiContentPart,
+    OpenAiContentPartView, OpenAiFunction, OpenAiMessageContent, OpenAiMessageContentView,
+    OpenAiPromptTokensDetails, OpenAiResponseFormat, OpenAiResponseFormatView, OpenAiTool,
+    OpenAiToolCall, OpenAiToolChoiceMode, OpenAiToolFunctionCall, OpenAiUsage,
 };
+use wyrd_spec::gateway::GatewayCallOutcome;
+use wyrd_spec::gateway::native::{GoogleError, GoogleErrorEnvelope, GoogleErrorInfo};
 
-use super::UnsupportedRequest;
+use super::stream::ChatChunks;
+use super::{TokenCounts, UnsupportedRequest, UsageSubsets, items, present, typed};
 
 /// Adapter name used in rejections.
 const ADAPTER: &str = "google";
+
+/// Members a buffered answer may carry its usage object in, in precedence
+/// order.
+pub(super) const USAGE_NAMES: &[&str] = &["usage_metadata", "usageMetadata"];
+
+/// Usage subset dimensions `GenerateContent` reports.
+pub(super) const USAGE_SUBSETS: UsageSubsets = &[
+    (
+        "cache_read_input_tokens",
+        &["/cachedContentTokenCount", "/cached_content_token_count"],
+    ),
+    (
+        "reasoning_output_tokens",
+        &["/thoughtsTokenCount", "/thoughts_token_count"],
+    ),
+];
 
 /// Checks that a chat completion request has a faithful `GenerateContent`
 /// form, on its borrowed projection, without building it.
@@ -460,7 +480,7 @@ pub(super) fn response(
         created: super::now(),
         model: model.to_owned(),
         choices,
-        usage: native.usage_metadata.as_ref().map(chat_usage),
+        usage: native.usage_metadata.as_ref().and_then(chat_usage),
         system_fingerprint: None,
         service_tier: None,
     })
@@ -469,7 +489,7 @@ pub(super) fn response(
 /// Chat completion finish reason of a Google finish reason for a candidate
 /// that made function `calls` or not, or `None` for a reason a chat
 /// completion cannot represent.
-pub(super) const fn finish(reason: &GoogleFinishReason, calls: bool) -> Option<&'static str> {
+const fn finish(reason: &GoogleFinishReason, calls: bool) -> Option<&'static str> {
     match reason {
         GoogleFinishReason::Stop if calls => Some("tool_calls"),
         GoogleFinishReason::Stop => Some("stop"),
@@ -484,13 +504,13 @@ pub(super) const fn finish(reason: &GoogleFinishReason, calls: bool) -> Option<&
 }
 
 /// Chat completion usage of Google token counts: thought tokens count as
-/// completion and reasoning tokens.
-pub(super) fn chat_usage(usage: &GoogleUsageMetadata) -> OpenAiUsage {
-    let completion = usage.candidates_token_count + usage.thoughts_token_count;
-    OpenAiUsage {
+/// completion and reasoning tokens. `None` when a total overflows.
+fn chat_usage(usage: &GoogleUsageMetadata) -> Option<OpenAiUsage> {
+    let completion = output_tokens(usage)?;
+    Some(OpenAiUsage {
         prompt_tokens: usage.prompt_token_count,
         completion_tokens: completion,
-        total_tokens: usage.prompt_token_count + completion,
+        total_tokens: usage.prompt_token_count.checked_add(completion)?,
         prompt_tokens_details: Some(OpenAiPromptTokensDetails {
             audio_tokens: 0,
             cached_tokens: usage.cached_content_token_count,
@@ -499,5 +519,126 @@ pub(super) fn chat_usage(usage: &GoogleUsageMetadata) -> OpenAiUsage {
             reasoning_tokens: usage.thoughts_token_count,
             ..OpenAiCompletionTokensDetails::default()
         }),
+    })
+}
+
+/// Every output token of `usage`, thoughts included, or `None` when the sum
+/// overflows.
+fn output_tokens(usage: &GoogleUsageMetadata) -> Option<u64> {
+    usage
+        .candidates_token_count
+        .checked_add(usage.thoughts_token_count)
+}
+
+/// Token totals of a usage `object`, or `None` when it does not decode or its
+/// output overflows.
+pub(super) fn counts(object: &Value) -> Option<TokenCounts> {
+    let (usage, json) = typed::<GoogleUsageMetadata>(object)?;
+    Some(TokenCounts {
+        input: usage.prompt_token_count,
+        output: Some(output_tokens(&usage)?),
+        json,
+    })
+}
+
+/// Success when stream `event` has candidates and every one carries a finish
+/// reason, which is how a `GenerateContent` stream ends.
+pub(super) fn terminal(event: &Value) -> Option<GatewayCallOutcome> {
+    let candidates = items(event.get("candidates"));
+    (!candidates.is_empty()
+        && candidates.iter().all(|candidate| {
+            candidate.get("finishReason").is_some() || candidate.get("finish_reason").is_some()
+        }))
+    .then_some(GatewayCallOutcome::Succeeded)
+}
+
+/// Whether a candidate part of stream `event` holds text or a function call.
+pub(super) fn has_content(event: &Value) -> bool {
+    items(event.get("candidates")).iter().any(|candidate| {
+        items(candidate.pointer("/content/parts"))
+            .iter()
+            .any(|part| {
+                present(part.get("text"))
+                    || present(part.get("functionCall"))
+                    || present(part.get("function_call"))
+            })
+    })
+}
+
+/// Usage metadata of one stream `event`.
+pub(super) fn event_usage(event: &Value) -> Option<&Value> {
+    event
+        .get("usageMetadata")
+        .or_else(|| event.get("usage_metadata"))
+}
+
+/// Chat completion usage of a stream's merged usage `object`, or `None` when
+/// it does not decode or overflows.
+pub(super) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
+    chat_usage(&GoogleUsageMetadata::deserialize(object).ok()?)
+}
+
+/// Chat completion chunks of one stream `event`: one per candidate, carrying
+/// its text and finish reason. Thought parts are omitted.
+///
+/// Returns `None` for an event that is not a `GenerateContent` answer, a
+/// candidate beyond the choices the caller asked for, and other parts or
+/// finish reasons a chat completion cannot represent.
+pub(super) fn chunks(chat: &mut ChatChunks, event: Value) -> Option<Vec<OpenAiChatStreamChunk>> {
+    let native: GoogleGenerateContentResponse = serde_json::from_value(event).ok()?;
+    let mut chunks = Vec::with_capacity(native.candidates.len());
+    for (position, candidate) in native.candidates.into_iter().enumerate() {
+        let index = candidate
+            .index
+            .unwrap_or_else(|| u32::try_from(position).unwrap_or(u32::MAX));
+        let mut content = String::new();
+        for part in candidate.content.parts {
+            match part {
+                GooglePart::Text { text } => content.push_str(&text),
+                GooglePart::Thought { .. } => {}
+                _ => return None,
+            }
+        }
+        let finish = match candidate.finish_reason {
+            Some(reason) => Some(finish(&reason, false)?),
+            None => None,
+        };
+        chunks.push(chat.chunk(index, (!content.is_empty()).then_some(content), finish)?);
     }
+    Some(chunks)
+}
+
+/// Renders the Google error envelope `{"error": {code, message, status,
+/// details}}` whose single `ErrorInfo` detail names the stable Wyrd `code`.
+///
+/// `status` maps to the canonical Google RPC status name Google SDKs expose.
+#[must_use]
+pub fn google_error_body(status: u16, message: &str, code: &str) -> Value {
+    let name = match status {
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        409 => "ABORTED",
+        422 => "FAILED_PRECONDITION",
+        429 => "RESOURCE_EXHAUSTED",
+        499 => "CANCELLED",
+        501 => "UNIMPLEMENTED",
+        502 | 503 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED",
+        400..=499 => "INVALID_ARGUMENT",
+        _ => "INTERNAL",
+    };
+    let envelope = GoogleErrorEnvelope {
+        error: GoogleError {
+            code: status,
+            message: message.to_owned(),
+            status: name.to_owned(),
+            details: vec![GoogleErrorInfo {
+                kind: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+                reason: code.to_owned(),
+                domain: "wyrd".to_owned(),
+            }],
+        },
+    };
+    serde_json::to_value(envelope).unwrap_or(Value::Null)
 }

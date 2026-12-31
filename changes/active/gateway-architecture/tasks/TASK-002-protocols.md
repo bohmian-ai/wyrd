@@ -1,7 +1,7 @@
 ---
 id: TASK-002
 kind: implementation
-status: ready
+status: in_progress
 spec: SPEC-gateway-architecture
 spec_revision: 2
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-006, REQ-008]

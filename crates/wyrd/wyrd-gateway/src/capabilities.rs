@@ -1,0 +1,432 @@
+//! What one deployment's model accepts, described from the rules calls are
+//! routed by.
+//!
+//! Verified combinations come from the reviewed facts [`represent`] consults,
+//! and refusals from [`check`] judging one small request per feature
+//! combination. Nothing here decides support, so discovery cannot disagree
+//! with routing. Pure: it reads no storage, probes no supplier and resolves no
+//! credential.
+//!
+//! [`represent`]: crate::adapter::represent
+
+use std::sync::LazyLock;
+
+use serde_json::{Value, json};
+use wyrd_spec::gateway::{
+    GatewayDialect, GatewayFeature, GatewayModelCapabilities, GatewayOperation,
+    GatewayOperationCapabilities, GatewayPayer, GatewayRates, GatewayRefusedCombination,
+    GatewayVerifiedCombination, ModelFacts,
+};
+use wyrd_spec::ids::ModelId;
+
+use crate::adapter::check;
+use crate::protocols::IngressDialect;
+use crate::request::RequestJson;
+use crate::snapshot::PreparedDeployment;
+
+/// Every operation, in the order discovery lists them.
+const OPERATIONS: [GatewayOperation; 8] = [
+    GatewayOperation::ChatCompletions,
+    GatewayOperation::Responses,
+    GatewayOperation::Embeddings,
+    GatewayOperation::Images,
+    GatewayOperation::Audio,
+    GatewayOperation::Batches,
+    GatewayOperation::SystemOne,
+    GatewayOperation::Decisions,
+];
+
+/// Feature combinations judged for a Chat Completions request, each after the
+/// smaller ones it contains, so a refusal is reported at its smallest.
+const COMBINATIONS: [&[GatewayFeature]; 18] = {
+    use GatewayFeature as F;
+    [
+        &[F::Conversation],
+        &[F::Streaming],
+        &[F::UnboundedOutput],
+        &[F::FunctionTools],
+        &[F::StrictTools],
+        &[F::JsonObject],
+        &[F::JsonSchema],
+        &[F::ReasoningEffort],
+        &[F::ImageInput],
+        &[F::PromptCacheKey],
+        &[F::FunctionTools, F::ToolChoiceAuto],
+        &[F::FunctionTools, F::ToolChoiceNone],
+        &[F::FunctionTools, F::ToolChoiceRequired],
+        &[F::FunctionTools, F::ToolChoiceNamed],
+        &[F::FunctionTools, F::SequentialToolCalls],
+        &[F::Streaming, F::FunctionTools],
+        &[F::Streaming, F::FunctionTools, F::JsonSchema],
+        &[F::Streaming, F::FunctionTools, F::ImageInput],
+    ]
+};
+
+/// One Chat Completions request per entry of [`COMBINATIONS`], built once.
+static CHAT_REQUESTS: LazyLock<Vec<RequestJson>> = LazyLock::new(|| {
+    COMBINATIONS
+        .iter()
+        .map(|features| chat_request(features))
+        .collect()
+});
+
+/// A bounded Chat Completions request using exactly `features`.
+///
+/// Its message is a typed Jev request unless `features` asks for free-form
+/// conversation: every other supplier reads that as ordinary text, so one
+/// request judges a feature for all of them.
+fn chat_request(features: &[GatewayFeature]) -> RequestJson {
+    let questions = r#"{"state":"s","questions":{"q":{"type":"noul","instructions":"i"}}}"#;
+    let mut body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": questions}],
+        "max_completion_tokens": 16,
+    });
+    for feature in features {
+        apply(*feature, &mut body);
+    }
+    body.into()
+}
+
+/// Adds `feature` to a request [`chat_request`] is building.
+fn apply(feature: GatewayFeature, body: &mut Value) {
+    let tool = |strict: bool| {
+        let mut function = json!({"name": "f", "parameters": {"type": "object"}});
+        if strict {
+            function["strict"] = json!(true);
+        }
+        json!([{"type": "function", "function": function}])
+    };
+    let (member, value) = match feature {
+        GatewayFeature::KeyedQuestions => return,
+        GatewayFeature::Conversation => ("messages", json!([{"role": "user", "content": "hi"}])),
+        GatewayFeature::Streaming => ("stream", json!(true)),
+        GatewayFeature::UnboundedOutput => ("max_completion_tokens", Value::Null),
+        GatewayFeature::FunctionTools => ("tools", tool(false)),
+        GatewayFeature::StrictTools => ("tools", tool(true)),
+        GatewayFeature::ToolChoiceAuto => ("tool_choice", json!("auto")),
+        GatewayFeature::ToolChoiceNone => ("tool_choice", json!("none")),
+        GatewayFeature::ToolChoiceRequired => ("tool_choice", json!("required")),
+        GatewayFeature::ToolChoiceNamed => (
+            "tool_choice",
+            json!({"type": "function", "function": {"name": "f"}}),
+        ),
+        GatewayFeature::ParallelToolCalls => ("parallel_tool_calls", json!(true)),
+        GatewayFeature::SequentialToolCalls => ("parallel_tool_calls", json!(false)),
+        GatewayFeature::JsonObject => ("response_format", json!({"type": "json_object"})),
+        GatewayFeature::JsonSchema => (
+            "response_format",
+            json!({"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}),
+        ),
+        GatewayFeature::ReasoningEffort => ("reasoning_effort", json!("low")),
+        GatewayFeature::ImageInput => (
+            "messages",
+            json!([{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            ]}]),
+        ),
+        GatewayFeature::PromptCacheKey => ("prompt_cache_key", json!("k")),
+    };
+    body[member] = value;
+}
+
+impl PreparedDeployment {
+    /// Describes `model` on this deployment, priced at `rates`.
+    ///
+    /// The caller has decided that `model` may be shown. A model this release
+    /// reviewed no facts for is described with nulls and no verified
+    /// combination, which does not say whether the supplier offers it.
+    #[must_use]
+    pub fn capabilities(&self, model: &ModelId, rates: GatewayRates) -> GatewayModelCapabilities {
+        let facts = self.facts(model);
+        GatewayModelCapabilities {
+            address: format!("{}/{model}", self.name),
+            supplier: self.provider_name().to_owned(),
+            revision: facts.and_then(|facts| facts.revision).map(str::to_owned),
+            payer: GatewayPayer::Workspace,
+            rates,
+            operations: OPERATIONS
+                .into_iter()
+                .filter(|operation| self.serves(*operation))
+                .flat_map(|operation| {
+                    self.provider()
+                        .protocol(operation)
+                        .dialects(operation)
+                        .iter()
+                        .map(move |dialect| self.interface(model, facts, *dialect, operation))
+                })
+                .collect(),
+        }
+    }
+
+    /// Describes one dialect and operation of `model`.
+    fn interface(
+        &self,
+        model: &ModelId,
+        facts: Option<&'static ModelFacts>,
+        dialect: GatewayDialect,
+        operation: GatewayOperation,
+    ) -> GatewayOperationCapabilities {
+        let reviewed = facts.and_then(|facts| facts.interface(dialect, operation));
+        GatewayOperationCapabilities {
+            dialect,
+            operation,
+            input_modalities: reviewed.map(|reviewed| reviewed.input_modalities.to_vec()),
+            context_tokens: facts.and_then(|facts| facts.context_tokens),
+            max_output_tokens: facts.and_then(|facts| facts.max_output_tokens),
+            cache_controls: reviewed.map(|reviewed| reviewed.cache_controls.to_vec()),
+            verified: reviewed
+                .map(|reviewed| reviewed.verified)
+                .unwrap_or_default()
+                .iter()
+                .map(|combination| GatewayVerifiedCombination {
+                    features: combination.features().to_vec(),
+                })
+                .collect(),
+            refused: self.refusals(model, dialect, operation),
+        }
+    }
+
+    /// The smallest feature combinations this deployment refuses for `model`.
+    ///
+    /// A Chat Completions request is judged by [`check`], as a call is. Every
+    /// other body is the supplier's own to judge, except that an operation
+    /// which never streams refuses streaming.
+    fn refusals(
+        &self,
+        model: &ModelId,
+        dialect: GatewayDialect,
+        operation: GatewayOperation,
+    ) -> Vec<GatewayRefusedCombination> {
+        if (dialect, operation) != (GatewayDialect::OpenAi, GatewayOperation::ChatCompletions) {
+            return match crate::adapter::streams(operation) {
+                Ok(()) => Vec::new(),
+                Err(error) => vec![GatewayRefusedCombination {
+                    features: vec![GatewayFeature::Streaming],
+                    field: error.field,
+                    reason: error.reason,
+                }],
+            };
+        }
+        let mut refused: Vec<GatewayRefusedCombination> = Vec::new();
+        for (features, body) in COMBINATIONS.iter().zip(CHAT_REQUESTS.iter()) {
+            let known = refused
+                .iter()
+                .any(|smaller| smaller.features.iter().all(|f| features.contains(f)));
+            if known {
+                continue;
+            }
+            let stream = features.contains(&GatewayFeature::Streaming);
+            let ingress = IngressDialect::OpenAi;
+            if let Err(error) = check(ingress, operation, stream, body, self, model, None) {
+                refused.push(GatewayRefusedCombination {
+                    features: features.to_vec(),
+                    field: error.field,
+                    reason: error.reason,
+                });
+            }
+        }
+        refused
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocols::anthropic::AnthropicBetas;
+    use crate::protocols::google::tests::decisions_body;
+
+    /// Describes `model` on a deployment using `adapter`.
+    ///
+    /// # Panics
+    /// Panics when a fixture is invalid.
+    fn described(adapter: &Value, model: &str) -> (PreparedDeployment, GatewayModelCapabilities) {
+        let deployment: PreparedDeployment =
+            serde_json::from_value(json!({"name": "dep", "adapter": adapter, "auth": "none"}))
+                .expect("deployment decodes");
+        let model = ModelId::new(model).expect("model");
+        let described = deployment.capabilities(&model, GatewayRates::Unknown);
+        (deployment, described)
+    }
+
+    /// Every adapter a deployment may use.
+    fn adapters() -> [Value; 6] {
+        [
+            json!("openai"),
+            json!("anthropic"),
+            json!("gemini"),
+            json!({"vertex": {"project": "acme", "location": "us-central1"}}),
+            json!("jev"),
+            json!({"openai_compatible": {"base_url": "https://acme.example/v1"}}),
+        ]
+    }
+
+    /// The refused feature sets of the dialect at `index`.
+    fn refused(item: &GatewayModelCapabilities, index: usize) -> Vec<&[GatewayFeature]> {
+        item.operations[index]
+            .refused
+            .iter()
+            .map(|refusal| refusal.features.as_slice())
+            .collect()
+    }
+
+    /// Discovery lists a dialect for an operation exactly when the gateway
+    /// accepts a valid body of it there.
+    ///
+    /// # Panics
+    /// Panics when a listed dialect is refused or an accepted one is missing.
+    #[test]
+    fn listed_dialects_are_the_accepted_ones() {
+        let questions = json!({"q": {"type": "noul", "instructions": "i"}});
+        let chat = [GatewayFeature::KeyedQuestions];
+        let requests = [
+            (
+                GatewayDialect::OpenAi,
+                IngressDialect::OpenAi,
+                chat_request(&chat),
+            ),
+            (
+                GatewayDialect::AnthropicMessages,
+                IngressDialect::AnthropicMessages(AnthropicBetas::default()),
+                json!({}).into(),
+            ),
+            (
+                GatewayDialect::GeminiGenerateContent,
+                IngressDialect::GeminiGenerateContent,
+                json!({}).into(),
+            ),
+            (
+                GatewayDialect::JevSystemone,
+                IngressDialect::Jev,
+                json!({"model": "m", "state": "s", "questions": questions}).into(),
+            ),
+            (
+                GatewayDialect::GeminiDecisions,
+                IngressDialect::GeminiDecisions,
+                decisions_body().into(),
+            ),
+        ];
+        let model = ModelId::new("m").expect("model");
+        for adapter in adapters() {
+            let (deployment, item) = described(&adapter, "m");
+            for operation in [
+                GatewayOperation::ChatCompletions,
+                GatewayOperation::Responses,
+                GatewayOperation::SystemOne,
+                GatewayOperation::Decisions,
+            ] {
+                for (dialect, ingress, body) in &requests {
+                    let accepted =
+                        check(*ingress, operation, false, body, &deployment, &model, None).is_ok();
+                    let listed = item
+                        .operations
+                        .iter()
+                        .any(|entry| (entry.dialect, entry.operation) == (*dialect, operation));
+                    assert_eq!(listed, accepted, "{adapter} {operation:?} {dialect:?}");
+                }
+            }
+        }
+    }
+
+    /// The reviewed Anthropic model publishes its streamed tool combination
+    /// and nothing it cannot combine, a sibling refuses that combination, and
+    /// neither says anything about what was not judged.
+    ///
+    /// # Panics
+    /// Panics when a fact, a combination or a refusal differs.
+    #[test]
+    fn reviewed_and_unreviewed_models_differ_only_by_their_facts() {
+        use GatewayFeature as F;
+        let (_, reviewed) = described(&json!("anthropic"), "claude-sonnet-4-6");
+        let (_, sibling) = described(&json!("anthropic"), "claude-sonnet-5");
+        let shared: [&[F]; 6] = [
+            &[F::UnboundedOutput],
+            &[F::StrictTools],
+            &[F::JsonObject],
+            &[F::ReasoningEffort],
+            &[F::PromptCacheKey],
+            &[F::Streaming, F::FunctionTools],
+        ];
+        assert_eq!(refused(&sibling, 0), shared);
+        assert_eq!(refused(&reviewed, 0)[..5], shared[..5]);
+        let combined: [&[F]; 2] = [
+            &[F::Streaming, F::FunctionTools, F::JsonSchema],
+            &[F::Streaming, F::FunctionTools, F::ImageInput],
+        ];
+        assert_eq!(refused(&reviewed, 0)[5..], combined);
+        assert_eq!(reviewed.operations[0].verified.len(), 1);
+        assert_eq!(reviewed.operations[0].context_tokens, Some(1_000_000));
+        assert_eq!(reviewed.operations[0].max_output_tokens, Some(128_000));
+        for unknown in &sibling.operations {
+            assert!(unknown.verified.is_empty());
+            assert_eq!(
+                (unknown.context_tokens, &unknown.cache_controls),
+                (None, &None)
+            );
+        }
+        assert_eq!(
+            (sibling.revision, sibling.supplier.as_str()),
+            (None, "anthropic")
+        );
+        assert!(
+            refused(&reviewed, 1).is_empty(),
+            "native bodies pass through"
+        );
+        let (_, compatible) = described(&adapters()[5], "claude-sonnet-4-6");
+        assert!(compatible.operations.iter().all(|o| o.verified.is_empty()));
+        assert!(refused(&compatible, 0).is_empty(), "unjudged, so unknown");
+    }
+
+    /// Jev answers keyed questions only: free-form chat and streaming are
+    /// refused in both of its dialects' terms.
+    ///
+    /// # Panics
+    /// Panics when Jev lists another operation or omits a refusal.
+    #[test]
+    fn jev_lists_only_its_keyed_operations() {
+        let (_, item) = described(&json!("jev"), "jev-1.16.0");
+        let listed: Vec<_> = item
+            .operations
+            .iter()
+            .map(|entry| (entry.dialect, entry.operation))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (GatewayDialect::OpenAi, GatewayOperation::ChatCompletions),
+                (GatewayDialect::JevSystemone, GatewayOperation::SystemOne),
+            ]
+        );
+        for entry in &item.operations {
+            assert_eq!(entry.verified[0].features, [GatewayFeature::KeyedQuestions]);
+        }
+        assert!(refused(&item, 0).contains(&&[GatewayFeature::Conversation][..]));
+        for index in [0, 1] {
+            assert!(refused(&item, index).contains(&&[GatewayFeature::Streaming][..]));
+        }
+    }
+
+    /// No published combination contains one the gateway refuses.
+    ///
+    /// # Panics
+    /// Panics when a verified combination contains a refused one.
+    #[test]
+    fn verified_combinations_are_never_refused() {
+        for (adapter, model) in [("anthropic", "claude-sonnet-4-6"), ("jev", "jev-1.16.0")] {
+            let (_, item) = described(&json!(adapter), model);
+            for entry in &item.operations {
+                for verified in &entry.verified {
+                    assert!(
+                        entry.refused.iter().all(|refusal| {
+                            !refusal
+                                .features
+                                .iter()
+                                .all(|f| verified.features.contains(f))
+                        }),
+                        "{model}: {entry:?}"
+                    );
+                }
+            }
+        }
+    }
+}

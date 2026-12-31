@@ -14,6 +14,7 @@
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
 mod adapter;
+mod capabilities;
 mod charges;
 mod credential;
 mod engine;

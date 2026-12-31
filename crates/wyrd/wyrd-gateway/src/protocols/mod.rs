@@ -20,7 +20,7 @@ pub(crate) mod usage;
 use serde_json::Value;
 use skald_spec::wire::openai_chat::{OpenAiChatStreamChunk, OpenAiUsage};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::gateway::GatewayCallOutcome;
+use wyrd_spec::gateway::{GatewayCallOutcome, GatewayDialect, GatewayOperation};
 
 use wyrd_runtime::resources::ByteCharge;
 
@@ -122,6 +122,24 @@ pub(crate) enum Wire {
 }
 
 impl Wire {
+    /// Public dialects a deployment speaking this protocol for `operation`
+    /// accepts it in, its translated `OpenAI` form first.
+    pub(crate) const fn dialects(self, operation: GatewayOperation) -> &'static [GatewayDialect] {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => &[GatewayDialect::OpenAi],
+            Self::Anthropic => &[GatewayDialect::OpenAi, GatewayDialect::AnthropicMessages],
+            Self::Google => &[
+                GatewayDialect::OpenAi,
+                GatewayDialect::GeminiGenerateContent,
+            ],
+            Self::Jev if matches!(operation, GatewayOperation::SystemOne) => {
+                &[GatewayDialect::JevSystemone]
+            }
+            Self::Jev => &[GatewayDialect::OpenAi],
+            Self::GoogleDecisions => &[GatewayDialect::GeminiDecisions],
+        }
+    }
+
     /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
     /// ends its stream with, or `None` when it is not the terminator. Jev and
     /// Decisions never stream.

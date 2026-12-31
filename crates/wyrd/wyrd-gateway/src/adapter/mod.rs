@@ -204,11 +204,8 @@ pub(crate) fn represent<'a>(
     let tool_stream = deployment.verified(model, VerifiedCombination::StreamedChatTools);
     let model = model.as_str();
     media::validate(operation, media, body)?;
-    if stream && !operation.streams() {
-        return Err(UnsupportedRequest::new(
-            "stream",
-            format!("{operation:?} does not stream"),
-        ));
+    if stream {
+        streams(operation)?;
     }
     if ingress.streams_in_body()
         && body
@@ -270,6 +267,22 @@ pub(crate) fn represent<'a>(
                 deployment.provider_name()
             ),
         )),
+    }
+}
+
+/// Checks that `operation` may answer as a stream.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming `stream` when it always answers whole.
+pub(crate) fn streams(operation: GatewayOperation) -> Result<(), UnsupportedRequest> {
+    if operation.streams() {
+        Ok(())
+    } else {
+        Err(UnsupportedRequest::new(
+            "stream",
+            format!("{operation:?} does not stream"),
+        ))
     }
 }
 

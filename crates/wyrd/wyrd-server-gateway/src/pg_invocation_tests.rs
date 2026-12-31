@@ -72,6 +72,7 @@ use wyrd_server_outbox::recording::RecordingScribe;
 use observers::{SeriesRecorder, TraceBuffer};
 
 mod observers;
+mod prepared;
 
 /// Builds one serving replica over `fixture` whose engine uses `dispatch`.
 async fn replica(fixture: &PgFixture, dispatch: impl Into<GatewayEngine>) -> GatewayState {
@@ -385,65 +386,6 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
         4,
         "internal and public calls, and the authenticated refusal, share one accounting"
     );
-}
-
-/// A price change appends a version that values only calls admitted after
-/// it: a call admitted before, and still in flight when the change commits,
-/// keeps its original price version and cost.
-///
-/// # Panics
-/// Panics when the Postgres fixture, a seed or call, or an assertion fails.
-#[tokio::test]
-async fn a_price_change_values_only_calls_admitted_after_it() {
-    let fixture = PgFixture::start().await.expect("fixture starts");
-    let tenant = fixture.data_tenant_id();
-    let dispatch = Scripted::shared();
-    let scribe = Arc::new(RecordingScribe::default());
-    let state = crate::state::test_support::record_scribe(
-        &scribe,
-        replica(&fixture, dispatch.clone()).await,
-    );
-    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
-    capture_metadata(&state, tenant).await;
-    let caller = invoker(tenant, 1, [open_access()]);
-    let invocation = GatewayInvocation::new(&state);
-    let write: GatewayPriceVersionWrite = serde_json::from_value(json!({
-        "model": model("dep-a/a"), "currency": "USD",
-        "effective_at": Utc::now() - TimeDelta::seconds(1),
-        "rates": [
-            {"dimension": "input_tokens", "unit": "1m_tokens", "price": "4"},
-            {"dimension": "output_tokens", "unit": "1m_tokens", "price": "16"},
-        ],
-    }))
-    .expect("price decodes");
-
-    dispatch.push(Step::Park(completed(100, 50)));
-    let early = invocation.invoke(&caller, request("dep-a/a", None, Duration::from_secs(30)));
-    let change = async {
-        dispatch.entered().await;
-        let entry = GatewayAdministration::new(&state)
-            .add_price(&admin(tenant), write)
-            .await
-            .expect("price adds");
-        warm(&state, [tenant]).await;
-        dispatch.push(Step::Return(completed(100, 50)));
-        let late = invocation
-            .invoke(&caller, request("dep-a/a", None, Duration::from_secs(30)))
-            .await
-            .expect("later call completes");
-        dispatch.release(1);
-        (entry, late)
-    };
-    let (early, (entry, late)) = tokio::join!(early, change);
-    let early = early.expect("earlier call completes");
-    drain_gateway(&state).await;
-
-    let before = captured(&scribe, early.call_id);
-    assert_eq!(before["pricing_versions"], json!(["a-v1"]), "{before}");
-    assert_cost(&row_cost(&before), "0.0006");
-    let after = captured(&scribe, late.call_id);
-    assert_eq!(after["pricing_versions"], json!([entry.version]), "{after}");
-    assert_cost(&row_cost(&after), "0.0012");
 }
 
 /// A tenant ingress budget, with `on_exhaustion`, of 10 bytes, exhausted by
@@ -1311,6 +1253,19 @@ async fn gateway_budgets_charge_actual_attempts_by_target_and_action() {
         rows
     };
     let span = || tracing::info_span!("gateway_cache_budgets");
+
+    // Settlement runs in the call's own `gateway.execute` span, so the
+    // capture must see SQL there for its later silence to mean anything.
+    let settling = span().in_scope(|| tracing::info_span!("gateway.execute"));
+    capture.take();
+    day_spend(&fixture, tenant).instrument(settling).await;
+    assert!(
+        capture
+            .take()
+            .iter()
+            .any(|(_, sql)| sql.contains("gateway_usage_spend")),
+        "a read during a measured call is captured"
+    );
 
     // Each bounded attempt costs 1000 * 2 / 1M + 500 * 8 / 1M = 0.006.
     dispatch.push(Step::Return(failed(1000, 500)));

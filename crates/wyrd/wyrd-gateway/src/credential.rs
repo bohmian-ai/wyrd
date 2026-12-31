@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 
 use secrecy::{ExposeSecret, SecretString};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::gateway::{ProviderCredentialState, ProviderDeployment};
+use wyrd_spec::gateway::ProviderCredentialState;
 use wyrd_spec::ids::SecretBackendName;
 use wyrd_spec::security::SecretRef;
 use wyrd_utils::secret::read_secret_ref;
 
-use crate::snapshot::{GatewayCredentialSource, GatewayTenantSnapshot};
+use crate::snapshot::{GatewayCredentialSource, GatewayTenantSnapshot, PreparedDeployment};
 use crate::vault::VaultBackend;
 
 /// Redacted provider credential plaintext held for one upstream attempt.
@@ -103,7 +103,7 @@ impl CredentialResolver {
         &self,
         tenant: DataTenantId,
         snapshot: &GatewayTenantSnapshot,
-        deployment: &ProviderDeployment,
+        deployment: &PreparedDeployment,
     ) -> Result<Option<ProviderSecret>, CredentialError> {
         let Some(name) = deployment.auth.credential() else {
             return Ok(None);
@@ -127,7 +127,7 @@ impl CredentialResolver {
         );
         let assigned = managed
             || credential.assignment.as_ref().is_some_and(|assignment| {
-                assignment.permits(tenant, &credential.provider, Some(&deployment.adapter))
+                assignment.permits(tenant, &credential.provider, Some(deployment))
             });
         if !assigned {
             return Err(CredentialError::Unconfigured);
@@ -199,7 +199,7 @@ mod tests {
     ///
     /// # Panics
     /// Panics when the fixture is not a valid deployment.
-    fn deployment(adapter: &Value) -> ProviderDeployment {
+    fn deployment(adapter: &Value) -> PreparedDeployment {
         serde_json::from_value(json!({
             "name": "primary",
             "adapter": adapter,
@@ -302,7 +302,7 @@ mod tests {
     async fn resolve(
         resolver: &CredentialResolver,
         snap: GatewayTenantSnapshot,
-        target: &ProviderDeployment,
+        target: &PreparedDeployment,
     ) -> Result<Option<String>, CredentialError> {
         resolver
             .resolve(TENANT, &snap, target)

@@ -4,8 +4,10 @@
 //! gateway executes against them unchanged, so a concurrent administrative
 //! replacement affects only newly admitted calls.
 
+use std::ops::Deref;
 use std::sync::Arc;
 
+use reqwest::header::HeaderName;
 use secrecy::SecretString;
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -13,7 +15,7 @@ use url::Url;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::gateway::{
     ExternalSecretReference, GatewayCapturePolicy, GatewayFallbackPolicy, GatewayGovernancePolicy,
-    ProviderAdapter, ProviderCredentialState, ProviderDeployment,
+    ProviderAdapter, ProviderAuth, ProviderCredentialState, ProviderDeployment,
 };
 use wyrd_spec::ids::{
     CredentialBindingName, ProviderCredentialName, ProviderDeploymentName, ProviderId,
@@ -26,8 +28,9 @@ use crate::{CredentialError, PriceCatalog};
 /// Complete gateway configuration of one tenant at call admission.
 #[derive(Debug, Clone)]
 pub struct GatewayTenantSnapshot {
-    /// Deployments ordered by name.
-    pub deployments: Vec<ProviderDeployment>,
+    /// Deployments ordered by name, prepared once for every call the snapshot
+    /// admits.
+    pub deployments: Vec<PreparedDeployment>,
     /// Credential resolution inputs ordered by name.
     pub credentials: Vec<GatewayCredentialSnapshot>,
     /// Fallback policy.
@@ -47,7 +50,7 @@ pub struct GatewayTenantSnapshot {
 impl GatewayTenantSnapshot {
     /// Finds the deployment named `name`, if the tenant has one.
     #[must_use]
-    pub fn deployment(&self, name: &ProviderDeploymentName) -> Option<&ProviderDeployment> {
+    pub fn deployment(&self, name: &ProviderDeploymentName) -> Option<&PreparedDeployment> {
         self.deployments
             .iter()
             .find(|deployment| &deployment.name == name)
@@ -59,6 +62,83 @@ impl GatewayTenantSnapshot {
         self.credentials
             .iter()
             .find(|credential| &credential.name == name)
+    }
+}
+
+/// One deployment with the endpoint configuration every attempt on it reuses.
+///
+/// Decoding a tenant snapshot prepares each deployment once: a compatible base
+/// URL is parsed and a custom key header name is checked there, not per
+/// attempt. Clones share that one preparation, so a call keeps the destination
+/// it was admitted with after a newer snapshot replaces it.
+///
+/// It holds no secret. The credential is resolved per attempt and only ever
+/// enters that attempt's client, so rotating a secret needs no new
+/// preparation. It also carries no endpoint policy verdict: dispatch screens
+/// the prepared URL before each attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "ProviderDeployment")]
+pub struct PreparedDeployment(Arc<Prepared>);
+
+/// The shared value behind [`PreparedDeployment`].
+#[derive(Debug, PartialEq, Eq)]
+struct Prepared {
+    /// The deployment as the tenant configured it.
+    deployment: ProviderDeployment,
+    /// Parsed base URL of an `OpenAiCompatible` deployment.
+    endpoint: Option<Url>,
+    /// Header name of an `ApiKeyHeader` deployment.
+    key_header: Option<HeaderName>,
+}
+
+impl PreparedDeployment {
+    /// The parsed base URL of an `OpenAiCompatible` deployment; `None` for a
+    /// built-in adapter, and for a base URL that does not parse, which
+    /// dispatch refuses.
+    pub(crate) fn endpoint(&self) -> Option<&Url> {
+        self.0.endpoint.as_ref()
+    }
+
+    /// The header an `ApiKeyHeader` deployment authenticates with; `None` for
+    /// other authentication, and for an invalid name, which dispatch refuses.
+    pub(crate) fn key_header(&self) -> Option<&HeaderName> {
+        self.0.key_header.as_ref()
+    }
+}
+
+impl From<ProviderDeployment> for PreparedDeployment {
+    /// Prepares `deployment`. An unusable endpoint or header name is kept
+    /// absent rather than refused, so it fails only the attempts on that
+    /// deployment and never the tenant's whole snapshot.
+    fn from(deployment: ProviderDeployment) -> Self {
+        let endpoint = match &deployment.adapter {
+            ProviderAdapter::OpenAiCompatible { base_url } => Url::parse(base_url.as_str()).ok(),
+            ProviderAdapter::OpenAi
+            | ProviderAdapter::Anthropic
+            | ProviderAdapter::Gemini
+            | ProviderAdapter::Vertex { .. }
+            | ProviderAdapter::Jev => None,
+        };
+        let key_header = match &deployment.auth {
+            ProviderAuth::ApiKeyHeader { header, .. } => {
+                HeaderName::from_bytes(header.as_str().as_bytes()).ok()
+            }
+            ProviderAuth::None | ProviderAuth::Bearer { .. } => None,
+        };
+        Self(Arc::new(Prepared {
+            deployment,
+            endpoint,
+            key_header,
+        }))
+    }
+}
+
+impl Deref for PreparedDeployment {
+    type Target = ProviderDeployment;
+
+    /// Reads the configured deployment.
+    fn deref(&self) -> &ProviderDeployment {
+        &self.0.deployment
     }
 }
 
@@ -98,7 +178,7 @@ pub struct CredentialAssignment {
 
 impl CredentialAssignment {
     /// Whether `tenant` may use this source for `provider`, and, when
-    /// `adapter` is `OpenAiCompatible`, send it to that base URL's host.
+    /// `deployment` is `OpenAiCompatible`, send it to its endpoint's host.
     ///
     /// Built-in adapters are bound by their reserved provider identity, so the
     /// host is not consulted for them.
@@ -107,21 +187,18 @@ impl CredentialAssignment {
         &self,
         tenant: DataTenantId,
         provider: &ProviderId,
-        adapter: Option<&ProviderAdapter>,
+        deployment: Option<&PreparedDeployment>,
     ) -> bool {
         self.tenant == tenant
             && &self.provider == provider
-            && match adapter {
-                Some(ProviderAdapter::OpenAiCompatible { base_url }) => {
-                    let target = Url::parse(base_url.as_str()).ok();
-                    let target = target.as_ref().and_then(Url::host_str);
-                    self.host
+            && deployment.is_none_or(|deployment| {
+                deployment.adapter.builtin_provider().is_some()
+                    || self
+                        .host
                         .as_deref()
-                        .zip(target)
+                        .zip(deployment.endpoint().and_then(Url::host_str))
                         .is_some_and(|(host, target)| host.eq_ignore_ascii_case(target))
-                }
-                _ => true,
-            }
+            })
     }
 }
 

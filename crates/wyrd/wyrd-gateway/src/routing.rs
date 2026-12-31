@@ -13,21 +13,21 @@
 use skald_spec::ProviderName;
 use wyrd_spec::gateway::{
     FallbackScope, GatewayCallId, GatewayFallbackOverride, GatewayOperation, ModelRef,
-    ProviderAdapter, ProviderDeployment,
+    ProviderAdapter,
 };
 use wyrd_spec::ids::ProviderDeploymentName;
 
 use crate::adapter::{IngressDialect, MediaRequest, UnsupportedRequest, adapter_name, check};
 use crate::request::RequestJson;
-use crate::snapshot::GatewayTenantSnapshot;
+use crate::snapshot::{GatewayTenantSnapshot, PreparedDeployment};
 
 /// One address the call may use and the deployment it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedCandidate {
     /// Exact deployment/model address.
     pub model: ModelRef,
-    /// The deployment the address names.
-    pub deployment: ProviderDeployment,
+    /// The deployment the address names, as the admitted snapshot prepared it.
+    pub deployment: PreparedDeployment,
 }
 
 /// Immutable ordered candidates for one admitted call.
@@ -231,7 +231,7 @@ mod tests {
         name: &str,
         models: Option<&[&str]>,
         capabilities: Option<&[&str]>,
-    ) -> ProviderDeployment {
+    ) -> PreparedDeployment {
         let mut value = json!({
             "name": name,
             "adapter": {"openai_compatible": {"base_url": "https://acme.example/v1"}},
@@ -248,7 +248,7 @@ mod tests {
 
     /// Builds a snapshot from deployments and a fallback policy document.
     fn snapshot(
-        mut deployments: Vec<ProviderDeployment>,
+        mut deployments: Vec<PreparedDeployment>,
         fallback: serde_json::Value,
     ) -> GatewayTenantSnapshot {
         deployments.sort_by(|a, b| a.name.cmp(&b.name));
@@ -360,7 +360,7 @@ mod tests {
     /// admitted.
     #[test]
     fn agent_initial_target_follows_the_prompt_provider_matrix() {
-        let native = |name: &str, adapter: Value| -> ProviderDeployment {
+        let native = |name: &str, adapter: Value| -> PreparedDeployment {
             serde_json::from_value(json!({"name": name, "adapter": adapter, "auth": "none"}))
                 .expect("deployment decodes")
         };
@@ -512,7 +512,7 @@ mod tests {
     /// Panics when a plan keeps a candidate that cannot carry the request.
     #[test]
     fn fallback_keeps_only_capable_and_representable_candidates() {
-        let jev = |name: &str| -> ProviderDeployment {
+        let jev = |name: &str| -> PreparedDeployment {
             serde_json::from_value(json!({
                 "name": name,
                 "adapter": "jev",

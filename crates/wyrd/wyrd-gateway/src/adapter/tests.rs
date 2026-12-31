@@ -15,8 +15,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
-    GATEWAY_JSON_MAX_BYTES, GatewayCallId, GatewayCallOutcome, GatewayOperation,
-    GatewayUsageAmount, ProviderDeployment,
+    GATEWAY_JSON_MAX_BYTES, GatewayCallId, GatewayCallOutcome, GatewayOperation, GatewayUsageAmount,
 };
 use wyrd_spec::ids::ModelId;
 
@@ -24,12 +23,12 @@ use super::{
     BuiltinEndpoints, HttpProviderDispatch, IngressDialect, MediaRequest, Prepared,
     UnsupportedRequest,
 };
-use crate::RequestJson;
 use crate::credential::ProviderSecret;
 use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
     StreamEnd,
 };
+use crate::{PreparedDeployment, RequestJson};
 use skald_providers::EndpointPolicy;
 
 /// Parsed JSON of a buffered answer body.
@@ -50,7 +49,7 @@ fn parsed(body: &ResponseBody) -> Value {
 /// # Panics
 /// Panics when `model` is not an address or the fixture is not a valid
 /// deployment.
-fn deployment(model: &str, adapter: Value, auth: Value) -> ProviderDeployment {
+fn deployment(model: &str, adapter: Value, auth: Value) -> PreparedDeployment {
     let (_, native) = model.split_once('/').expect("fixture model is an address");
     let mut value = json!({"name": "dep", "models": [native]});
     value["adapter"] = adapter;
@@ -63,7 +62,7 @@ fn deployment(model: &str, adapter: Value, auth: Value) -> ProviderDeployment {
 /// # Panics
 ///
 /// Panics when the fixture deployment lists no models.
-fn model_of(deployment: &ProviderDeployment) -> &ModelId {
+fn model_of(deployment: &PreparedDeployment) -> &ModelId {
     &deployment.models.as_ref().expect("fixture lists its model")[0]
 }
 
@@ -91,7 +90,7 @@ fn prepare<'a>(
     operation: GatewayOperation,
     stream: bool,
     body: &Value,
-    deployment: &'a ProviderDeployment,
+    deployment: &'a PreparedDeployment,
     media: Option<&MediaRequest>,
 ) -> Result<Prepared<'a>, UnsupportedRequest> {
     super::prepare(
@@ -151,7 +150,7 @@ fn dispatch(server: &MockServer) -> HttpProviderDispatch {
 async fn attempt(
     dispatch: &HttpProviderDispatch,
     ingress: IngressDialect,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     credential: Option<&str>,
     body: &Value,
 ) -> AttemptResult {
@@ -169,7 +168,7 @@ fn unbounded() -> ByteCharge {
 async fn attempt_mode(
     dispatch: &HttpProviderDispatch,
     ingress: IngressDialect,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     credential: Option<&str>,
     body: &Value,
     stream: bool,
@@ -207,7 +206,7 @@ async fn attempt_mode(
 async fn streamed(
     dispatch: &HttpProviderDispatch,
     ingress: IngressDialect,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     credential: &str,
     body: &Value,
 ) -> (Vec<u8>, StreamEnd) {
@@ -982,7 +981,7 @@ async fn openai_chat_translates_to_gemini_and_back() {
 }
 
 /// Compatible, Anthropic, and Gemini deployments of one model each.
-fn targets() -> [ProviderDeployment; 3] {
+fn targets() -> [PreparedDeployment; 3] {
     [
         deployment(
             "acme/m",
@@ -1634,7 +1633,7 @@ async fn open_stream(
     dispatch: &HttpProviderDispatch,
     operation: GatewayOperation,
     ingress: IngressDialect,
-    deployment: ProviderDeployment,
+    deployment: PreparedDeployment,
     body: Value,
     deadline: Instant,
     cancel: CancellationToken,
@@ -2635,7 +2634,7 @@ fn upload(field: &str) -> UploadFile {
 /// Runs one buffered media attempt of `body` on `media` against `deployment`.
 async fn media_attempt(
     dispatch: &HttpProviderDispatch,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     operation: GatewayOperation,
     body: &Value,
     media: &MediaRequest,
@@ -2775,7 +2774,7 @@ async fn media_routes_relay_json_binary_and_text_answers() {
 /// selecting response capture when `capture` is set.
 async fn media_capturing(
     dispatch: &HttpProviderDispatch,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     body: &Value,
     route: OpenAiMediaRoute,
     secret: &str,
@@ -2959,7 +2958,7 @@ async fn dropping_a_media_exchange_closes_the_upstream_connection() {
 type MediaCase<'a> = (
     GatewayOperation,
     Option<MediaRequest>,
-    &'a ProviderDeployment,
+    &'a PreparedDeployment,
     Value,
     bool,
     &'static str,
@@ -3273,7 +3272,7 @@ const OPERATIONS: [(GatewayOperation, &str); 8] = [
 ];
 
 /// One deployment per adapter with its published name.
-fn adapters() -> [(&'static str, ProviderDeployment); 5] {
+fn adapters() -> [(&'static str, PreparedDeployment); 5] {
     [
         ("openai", deployment("openai/m", json!("openai"), bearer())),
         (
@@ -3626,7 +3625,7 @@ async fn failed_and_incomplete_responses_streams_end_failed() {
 /// capture selected and credential `secret`.
 async fn capturing(
     dispatch: &HttpProviderDispatch,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     secret: &str,
     body: &Value,
     stream: bool,
@@ -3780,7 +3779,7 @@ async fn selected_capture_is_scrubbed_bounded_and_leaves_answers_unchanged() {
 /// response capture selected and credential `secret`.
 async fn image_capturing(
     dispatch: &HttpProviderDispatch,
-    deployment: &ProviderDeployment,
+    deployment: &PreparedDeployment,
     prompt: &str,
     secret: &str,
 ) -> AttemptResult {
@@ -4086,7 +4085,7 @@ async fn held_open_streams_settle_at_their_terminator() {
 /// # Panics
 ///
 /// Panics when the URL or dispatch cannot be built.
-fn held_target(adapter: &str, port: u16) -> (ProviderDeployment, HttpProviderDispatch) {
+fn held_target(adapter: &str, port: u16) -> (PreparedDeployment, HttpProviderDispatch) {
     let base = url::Url::parse(&format!("http://127.0.0.1:{port}")).expect("url");
     if adapter == "anthropic" {
         let endpoints = BuiltinEndpoints {
@@ -4231,7 +4230,7 @@ fn jev_answer() -> Value {
 ///
 /// # Panics
 /// Panics when the fixture is not a valid deployment.
-fn jev_deployment() -> ProviderDeployment {
+fn jev_deployment() -> PreparedDeployment {
     serde_json::from_value(json!({
         "name": "jev",
         "models": ["jev-latest"],
@@ -4710,7 +4709,7 @@ fn decisions_answer() -> Value {
 }
 
 /// Gemini deployment of `gemini/gemini-decision-1` keyed by `x-goog-api-key`.
-fn decisions_deployment() -> ProviderDeployment {
+fn decisions_deployment() -> PreparedDeployment {
     deployment(
         "gemini/gemini-decision-1",
         json!("gemini"),
@@ -4721,7 +4720,7 @@ fn decisions_deployment() -> ProviderDeployment {
 /// Runs one buffered Decisions attempt of `body` against `target`.
 async fn decisions_attempt(
     dispatch: &HttpProviderDispatch,
-    target: &ProviderDeployment,
+    target: &PreparedDeployment,
     body: &Value,
 ) -> AttemptResult {
     let secret = ProviderSecret::new("g-key".to_owned().into());

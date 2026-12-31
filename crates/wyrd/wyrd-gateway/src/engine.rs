@@ -50,7 +50,7 @@ use crate::request::RequestJson;
 use crate::routing::{CallPlan, PlannedCandidate};
 #[cfg(any(test, feature = "test-support"))]
 use crate::scripted::Scripted;
-use crate::snapshot::GatewayTenantSnapshot;
+use crate::snapshot::{GatewayTenantSnapshot, PreparedDeployment};
 
 /// One upstream attempt handed to [`HttpProviderDispatch::dispatch`].
 #[derive(Debug)]
@@ -64,7 +64,7 @@ pub struct ProviderAttempt<'a> {
     /// Dialect of `body`.
     pub ingress: IngressDialect,
     /// Deployment to call.
-    pub deployment: &'a ProviderDeployment,
+    pub deployment: &'a PreparedDeployment,
     /// Model identifier forwarded to the deployment unchanged.
     pub model: &'a ModelId,
     /// Resolved credential, when the deployment authenticates.
@@ -1044,7 +1044,7 @@ fn attempt_span(ordinal: NonZeroU32, candidate: &PlannedCandidate) -> tracing::S
 /// provider, or `openai_compatible` for a custom OpenAI-compatible endpoint.
 /// Shared by the live attempt span and the retained [`AttemptRecord`], so
 /// both name the adapter rather than the operator-chosen deployment name.
-const fn provider_name(candidate: &PlannedCandidate) -> &'static str {
+fn provider_name(candidate: &PlannedCandidate) -> &'static str {
     match candidate.deployment.adapter.builtin_provider() {
         Some(provider) => provider,
         None => "openai_compatible",
@@ -1147,7 +1147,7 @@ mod tests {
     ///
     /// # Panics
     /// Panics when the fixture is not a valid deployment.
-    fn deployment(name: &str, credential: Option<&str>) -> ProviderDeployment {
+    fn deployment(name: &str, credential: Option<&str>) -> PreparedDeployment {
         let auth = credential.map_or(json!("none"), |c| json!({"bearer": {"credential": c}}));
         serde_json::from_value(json!({
             "name": name,

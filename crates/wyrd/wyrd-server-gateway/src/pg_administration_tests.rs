@@ -948,7 +948,7 @@ async fn gateway_deployments_guard_credential_references() {
         .expect("idempotent delete");
     assert_eq!(
         admitted.deployments,
-        vec![stored],
+        vec![stored.into()],
         "admitted snapshot is immutable"
     );
     gateway

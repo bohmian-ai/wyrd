@@ -51,6 +51,6 @@ pub use scripted::{Scripted, Step};
 pub use skald_providers::{MediaAnswer, OpenAiMediaRoute, UploadContent, UploadFile};
 pub use snapshot::{
     CredentialAssignment, GatewayCredentialSnapshot, GatewayCredentialSource,
-    GatewayTenantSnapshot, ManagedSecretPreparation,
+    GatewayTenantSnapshot, ManagedSecretPreparation, PreparedDeployment,
 };
 pub use vault::VaultBackend;

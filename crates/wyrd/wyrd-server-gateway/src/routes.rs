@@ -2716,8 +2716,8 @@ mod usage_bound_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wyrd_gateway::{
         AttemptResult, BatchAction, BatchInput, BuiltinEndpoints, CallPlan, GatewayTenantSnapshot,
-        HttpProviderDispatch, IngressDialect, MediaRequest, OpenAiMediaRoute, ProviderAttempt,
-        ProviderSecret, RequestJson, UploadContent, UploadFile,
+        HttpProviderDispatch, IngressDialect, MediaRequest, OpenAiMediaRoute, PreparedDeployment,
+        ProviderAttempt, ProviderSecret, RequestJson, UploadContent, UploadFile,
     };
     use wyrd_spec::error::WyrdError;
     use wyrd_spec::gateway::native::{
@@ -2730,7 +2730,6 @@ mod usage_bound_tests {
     };
     use wyrd_spec::gateway::{
         GatewayCallId, GatewayGovernancePolicy, GatewayOperation, GatewayUsageAmount, ModelRef,
-        ProviderDeployment,
     };
 
     use super::{Body, CONTENT_TYPE, HeaderValue, Json, JsonBody, typed_body, usage_bound};
@@ -2962,7 +2961,7 @@ mod usage_bound_tests {
     /// Panics when the attempt does not complete.
     fn dispatched(
         dispatch: &HttpProviderDispatch,
-        deployment: &ProviderDeployment,
+        deployment: &PreparedDeployment,
         native: &Native<'_>,
     ) -> usize {
         let secret = ProviderSecret::new("key".to_owned().into());
@@ -3274,7 +3273,7 @@ mod usage_bound_tests {
             },
         )
         .expect("dispatch builds");
-        let deployment: ProviderDeployment = serde_json::from_value(json!({
+        let deployment: PreparedDeployment = serde_json::from_value(json!({
             "name": "dep",
             "models": ["gpt-4o"],
             "adapter": "openai",
@@ -3379,7 +3378,7 @@ mod usage_bound_tests {
             let names: Vec<String> = (0..candidates)
                 .map(|index| format!("translated-{index}"))
                 .collect();
-            let mut deployments: Vec<ProviderDeployment> = names
+            let mut deployments: Vec<PreparedDeployment> = names
                 .iter()
                 .enumerate()
                 .map(|(index, name)| {

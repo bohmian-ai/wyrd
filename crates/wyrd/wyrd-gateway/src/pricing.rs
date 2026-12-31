@@ -17,10 +17,10 @@ use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
     CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayContractError, GatewayGovernancePolicy,
     GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef, ProviderAdapter,
-    ProviderDeployment,
 };
 
 use crate::request::RequestJson;
+use crate::snapshot::PreparedDeployment;
 
 /// Fractional digits kept in computed costs; longer fractions truncate.
 const COST_SCALE: i64 = 12;
@@ -355,7 +355,7 @@ pub struct PriceBook<'a> {
     /// Tenant governance with its pricing versions.
     governance: &'a GatewayGovernancePolicy,
     /// The tenant's deployments, which name each model's adapter.
-    deployments: &'a [ProviderDeployment],
+    deployments: &'a [PreparedDeployment],
     /// Catalog revision consulted after tenant prices, if any.
     catalog: Option<&'a PriceCatalog>,
 }
@@ -366,7 +366,7 @@ impl<'a> PriceBook<'a> {
     #[must_use]
     pub const fn new(
         governance: &'a GatewayGovernancePolicy,
-        deployments: &'a [ProviderDeployment],
+        deployments: &'a [PreparedDeployment],
         catalog: Option<&'a PriceCatalog>,
     ) -> Self {
         Self {
@@ -1052,7 +1052,7 @@ mod tests {
             "0.75"
         );
 
-        let deployments: Vec<ProviderDeployment> = serde_json::from_value(json!([
+        let deployments: Vec<PreparedDeployment> = serde_json::from_value(json!([
             {"name": "openai", "adapter": "openai", "auth": "none"}
         ]))
         .expect("deployments decode");

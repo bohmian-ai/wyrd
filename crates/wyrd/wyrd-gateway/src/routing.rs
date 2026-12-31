@@ -222,11 +222,12 @@ impl CallPlan {
     /// Checks the tool history of a Chat Completions `body` that Anthropic or
     /// Google would translate before any native candidate sees it.
     ///
-    /// Without it the translating candidate alone would drop out and the same malformed history
-    /// would reach a later candidate. A plan that starts at a native `OpenAI`
-    /// candidate is left to that provider's judgement, and one candidate to
-    /// its own check, which applies the same rules. A valid history the
-    /// translation cannot represent passes, so it still reaches a provider that can.
+    /// Without it the translating candidate alone would drop out and the same
+    /// malformed history would reach a later candidate. A plan that starts at a
+    /// native `OpenAI` candidate is left to that provider's judgement, and one
+    /// candidate to its own check, which applies the same rules. A valid
+    /// history the translation cannot represent passes, so it still reaches a
+    /// provider that can.
     ///
     /// Returns whether the history was checked, so that candidates need not
     /// check it again.

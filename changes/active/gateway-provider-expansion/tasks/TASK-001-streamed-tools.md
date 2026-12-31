@@ -50,46 +50,59 @@ No blanket relaxation for Google, discovery route or new provider here.
    details. Check upstream closure, released reservation and actual usage delta
    once per billable call independently of captured row count.
 4. Execution record. Base `ac4bfb164cc16717075818b78dcfbfdf299948ec`,
-   tested code revision `b87c6389b268ffa4ec8f721671513a2fe892065f`. Later
-   commits change this file only.
+   tested code revision `c1fa914cdbbba60be57cbc77b529239e2141b443`. Later
+   commits change this file only. Remediation round 1 is included.
    - **Item 1.** `test_openai_client_finishes_a_streamed_anthropic_tool_turn`
      selects the address from `/v1/models`, receives leading text and two
-     fragmented calls, runs the function, replays results in reverse order,
-     and checks SDK indices, IDs, usage, both Messages bodies and both Bifrost
-     rows. The existing backend case now also covers the exact model.
-     `test_supplier_refusal_reaches_the_caller_once` covers the supplier error.
+     fragmented calls, runs the function and replays results in reverse
+     order. It checks SDK indices, IDs, usage, both Messages bodies with
+     roles and leading text, the payer key, both Bifrost rows and the exact
+     request and token count of each call. The backend case also covers the
+     exact model. `test_supplier_refusal_reaches_the_caller_once` checks the
+     refused delivery's model, bound and key.
      `interleaved_calls_keep_their_own_index_and_arguments` covers interleaving.
-   - **Item 2.** The existing refusal test is unchanged and passes.
-     `test_mismatched_tool_history_is_refused_without_dispatch` shows zero
-     deliveries. At the conversion owner:
-     `tool_choice_and_parallel_permission_translate_separately`,
-     `unverified_streamed_tool_requests_are_refused`,
-     `history_pairs_every_call_with_one_result`,
-     `broken_tool_streams_never_finish` and
-     `length_and_refusal_inside_a_call_keep_their_outcome`.
+   - **Item 2.** The existing refusal test is unchanged.
+     `test_mismatched_tool_history_is_refused_without_dispatch` runs with an
+     eligible OpenAI fallback, shows zero deliveries and then reaches that
+     fallback with a valid history. The planner case is
+     `malformed_tool_history_never_moves_to_a_native_fallback`. Over HTTP
+     dispatch, `tool_choice_and_parallel_permission_translate_separately`
+     reads the forced name upstream, and
+     `unverified_streamed_tool_requests_are_refused` and
+     `history_pairs_every_call_with_one_result` show zero requests.
+     `broken_tool_streams_never_finish` covers block reuse, unknown and
+     repeated ends, a second `message_start` and unrepresentable arguments.
+     `only_arguments_that_replay_unchanged_are_accepted` pins the shared rule.
+     `length_and_refusal_inside_a_call_keep_their_outcome` keeps partial ends.
    - **Item 3.** `test_throttled_tool_stream_moves_to_the_next_eligible_model`
-     checks both attempts, the skipped unverified model and cooldown.
-     `test_lost_tool_stream_fails_without_a_finish_or_a_retry` and
-     `test_disconnecting_during_a_tool_call_closes_the_supplier_stream` check
-     single dispatch, upstream closure, the released concurrency slot and,
-     through quota status, one request and the reported tokens for the next
-     call. A lost or abandoned stream has no final usage, so its token
-     reservation is not asserted. Pinning and the shared deadline are proved in
-     `a_throttled_pin_never_moves_and_fallbacks_share_the_deadline`, because
-     Chat over HTTP cannot pin a deployment.
+     checks both attempts, each payer key, cooldown and the count of every
+     call. `test_lost_tool_stream_fails_without_a_finish_or_a_retry` and
+     `test_disconnecting_during_a_tool_call_closes_the_supplier_stream` prove
+     the fragment arrived first, then one dispatch, upstream closure, the
+     kept token reservation and the released slot. Unknown consumption fails.
+     `test_tool_stream_without_final_usage_reports_and_settles_none` and
+     `missing_or_malformed_final_usage_stays_unknown` cover absent usage.
+     `a_throttled_pin_never_moves_and_fallbacks_share_the_deadline` spends
+     two seconds before the retry. Chat over HTTP cannot pin a deployment.
+     Memory: `argument_text_grows_to_the_bound_and_never_past_it`,
+     `an_ended_call_returns_its_spare_room`,
+     `kept_tool_arguments_are_charged_until_the_stream_ends` and
+     `many_empty_calls_finish_under_constrained_memory`.
    - **Commands, all exit 0.** `mise run dev:test -- wyrd-gateway 'all()'`
-     (102 passed), `-- wyrd-spec 'test(/^gateway::/)'` (24 passed),
+     (108 passed), `-- wyrd-spec 'test(/^gateway::/)'` (24 passed),
      `-- wyrd-skald-spec 'test(/openai_chat/)'` (11 passed);
      `mise run test:ingress:journey` (all controls passed, includes `py:setup`);
      `test_gateway_openai_client.py` under
      `scripts/postgres/with-test-postgres.sh` after `db:migrate:all:inner`
-     (19 passed); `mise exec -- cargo clippy --locked -p wyrd-skald-spec
+     (20 passed); `mise exec -- cargo clippy --locked -p wyrd-skald-spec
      -p wyrd-spec -p wyrd-gateway --all-features --all-targets -- -D warnings`;
      `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`,
      `py:lints`, `py:typecheck`; `git diff --check`.
-   - **Baseline.** No base run was made: no required check failed on the final
-     revision, so there was nothing to compare. Clippy and type findings met
-     during the work were in new code and were fixed.
+   - **Falsification.** Removing, one at a time, the planner's history check,
+     the block-index check, the argument decode, the provisional-usage rule or
+     the growth bound fails the matching unit test above.
+   - **Baseline.** No base run was made: no required check failed on the
+     tested revision, so there was nothing to compare.
    - **Limits.** The supplier is the local mock. No live supplier call was made.
 
 ## Verification

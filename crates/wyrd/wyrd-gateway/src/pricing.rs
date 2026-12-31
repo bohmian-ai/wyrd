@@ -322,8 +322,9 @@ impl PricingContext {
     /// Inspects only the `tools` and `service_tier` members of `body` so
     /// canonical bodies stay undecoded when neither is present. Any tool that
     /// is neither a function nor a namespace of functions (or a malformed
-    /// `tools` value) conservatively sets `hosted_search_tools`; any batch call or explicit `service_tier`
-    /// other than `"default"` conservatively sets `non_default_variant`.
+    /// `tools` value) conservatively sets `hosted_search_tools`; any batch
+    /// call or explicit `service_tier` other than `"default"` conservatively
+    /// sets `non_default_variant`.
     #[must_use]
     pub fn from_request(is_batch: bool, body: &RequestJson) -> Self {
         let hosted_search_tools = match body.member("tools") {

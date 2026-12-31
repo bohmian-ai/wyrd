@@ -58,25 +58,25 @@ Retain separate library and release evidence. No benchmark or performance claim.
    no ProviderDispatch trait, exports, impls, erased future, dynamic predicate,
    shim or scripted branch. Preserve the OpenAI handler size bound. A larger
    concrete future needs size evidence before adding a typed box.
-   - Evidence at 0d8d8e8ad8: `Gateway::from_config` builds `HttpProviderDispatch`,
+   - Evidence (C1, C2, C7): `Gateway::from_config` builds `HttpProviderDispatch`,
      `GatewayEngine` owns it by value and `attempt` awaits its inherent
      `dispatch` once. Fallback scopes match inline without allocation. The
      trait, its export, impls and both `async-trait` dependencies are gone.
-     `mise run check:deps` passes and rejects `test-support` in the shipped
-     server's features, so the script field and branch compile out.
-   - Future sizes, base → candidate, dev profile, probe not committed: engine
-     walk 3,064 → 9,480 bytes; call task 13,944, boxed OpenAI invocation
-     10,760 and Chat handler 2,352 all unchanged. No typed box is needed.
+     C7 rejects `test-support` in the shipped server's features, so the
+     script field and branch compile out.
+   - Future sizes, base → candidate at 0d8d8e8ad8, dev profile, probe not
+     committed: engine walk 3,064 → 9,480 bytes; call task 13,944, boxed OpenAI
+     invocation 10,760 and Chat handler 2,352 unchanged. No typed box is needed.
+     Later production edits are documentation only, so the sizes still apply.
 2. **REQ-005/008 · Local consumers.** Enable typed actions and observations
    only for tests across crates. Keep database and server setup local.
    Exercise engine recording, pg_gateway_support holds, releases, credentials
    and failures, LaneProbe CPU admission and platform and verification
    pg_gateway_tests. Compile route and adapter tests to catch stale callers.
-   - Evidence at 0d8d8e8ad8: one `Scripted` type in wyrd-gateway, behind
-     `test-support`, replaces the five test dispatchers. Its counted entries
-     and releases keep concurrent holds distinct. Full `--lib` for wyrd-gateway
-     and wyrd-server-gateway: 199 passed, 0 skipped. `pg_gateway_tests` in
-     platform and verification: 5 passed.
+   - Evidence (C1, C3, C4): one `Scripted` type in wyrd-gateway, behind
+     `test-support`, replaces the five test dispatchers. One lock covers
+     recording an attempt and taking its action; `entered` counts only parked
+     attempts. C3: 199 passed, 0 skipped. C4: 5 passed.
 3. **REQ-001 · Local test_gateway_openai_client.py.** Via WyrdTestServer and
    Postgres call anthropic/claude-sonnet-5 with limit 16 buffered then streamed.
    Each sends one /v1/messages with deployment x-api-key only for auth.
@@ -86,33 +86,35 @@ Retain separate library and release evidence. No benchmark or performance claim.
    with zero sends. Before merge cover test_gateway_native_clients.py,
    gateway_onboards_compatible_provider_at_runtime, Jev adapter cases and
    responses_audio_and_batches_dispatch_through_the_public_server locally or in candidate CI.
-   - Evidence at 5f92fc9afa; later commits touch no production code. pytest over
-     test_gateway_openai_client.py and test_gateway_native_clients.py: 20 passed.
-     Added sole-credential, terminal finish and usage, and per-row usage
-     assertions, plus test_translated_tool_stream_is_refused_without_dispatch.
-   - The onboarding case and Jev adapter cases pass in the 199 above. The
-     Responses, audio and batches journey passes in the run under item 4.
+   - Evidence (C3, C5, C6): C6, 20 passed, covers both stock-client files:
+     sole credential, terminal finish and usage, one row per stream flag, each
+     naming the caller's subject, and
+     test_translated_tool_stream_is_refused_without_dispatch. C3 includes the
+     onboarding case and five Jev adapter cases. C5 includes the Responses,
+     audio and batches journey.
 4. **REQ-002/003 · Local routing, engine, public_ingress_fallback_override
    and resilience.** Check first-defined override → model → operation → global,
    deduplication and cooldown last. Observe ordered paths, caller context and
    auth at all targets through retry drain. A retryable throttle reaches the
    eligible fallback. Excluded, unrepresentable or pinned-out targets see nothing.
    No unsafe replay or retry of terminal refusal. Preserve its status and body.
-   - Evidence at 0d8d8e8ad8: `test:gateway:native:inner` under the Postgres
-     wrapper: 26 passed; its filter leaves out the 2 Vault cases. The failover
-     journey's first refusal changed from 503 to 429 to exercise a throttle. It
-     now pins both upstream paths in order and rejects the caller's token at
-     either target. Routing, engine and public_ingress_fallback_override
-     cases pass in the 199.
+   - Evidence (C3, C5): the failover journey's first refusal is now 429, not
+     503, to exercise a throttle. After drain it requires the exact ordered
+     paths, none of the three credential headers at its `auth: none` targets and
+     no caller token at either. C3 includes public_ingress_fallback_override and
+     the routing and engine cases.
 5. **REQ-003 · Local invocation, ledger and usage.rs.** With recording healthy
    count one audit per permission check including fallback. Requested-model
    denial reserves and sends nothing. Count billed failure then success once
    each in usage and budget independently of capture. In
    gateway_ledger_settles_unknown_cost_at_reservation confirm dispatch before
    timeout, unknown usage and cost, and 0.005 prior spend plus one 0.002 hold.
-   - Evidence at 0d8d8e8ad8: invocation and ledger cases pass in the 199,
-     including gateway_ledger_settles_unknown_cost_at_reservation (0.007 day
-     spend). The three usage.rs journeys pass in the 26.
+   - Evidence (C3, C5): requested-model denial, under an active request limit and
+     budget, leaves zero requests, zero spend and zero sends. The fallback path
+     then stages exactly two allowed permission checks.
+     gateway_ledger_settles_unknown_cost_at_reservation requires the dispatch to
+     be seen before the timeout and 0.007 day spend. C5 includes the three
+     usage.rs journeys.
 6. **REQ-002/003/006 · Local resilience and compatible HTTP.** Cancel pending
    work and separately disconnect after one frame. Require upstream termination,
    no replay or late delivery anywhere through drain, one settlement and terminal
@@ -120,14 +122,45 @@ Retain separate library and release evidence. No benchmark or performance claim.
    Saturate capture and count losses while answer and settlement survive.
    Compare waits, HTTP, SQL, Bifrost and read waves per endpoint against base.
    No increases. TASK-003 owns warm StatementCapture proof.
-   - Evidence at 0d8d8e8ad8: under a one-call concurrency limit, the cancelled
-     journey settles once, is never replayed and admits the next call. The
-     onboarding case does the same after one delivered frame and observes the
-     upstream close. Saturated capture passes in the 26.
+   - Evidence (C3, C5): under a one-call concurrency limit the cancelled journey
+     sees the upstream socket close, exactly one `cancelled` row with one attempt
+     and no usage, no replay connection, and the next call admitted. The
+     disconnect after one frame in C3 requires outcome `cancelled` and a listener
+     that stays bound and sees no replay through drain. C5 includes saturated
+     capture.
    - Waits and reads compared by inspection: the diff adds no await, lock, HTTP
-     request, SQL or Bifrost statement. Existing statement-capture cases pass.
+     request, SQL or Bifrost statement to production. Statement-capture cases
+     in C3 pass.
 
-Baseline disposition: the only base run was the future-size probe. Every
-required check passed on the candidate, so no failure needed a comparison.
-Affected-target Clippy with `-D warnings`, `fmt:check`, governance,
-workspace-hack and the Python format, lint and type checks pass.
+## Execution record
+
+All commands ran at b901fbad33dbe73b70997083f38b88cdee828c03 on Linux x86_64.
+The commit holding this record changes only this file. `PG "<cmd>"` means
+`mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && <cmd>"`.
+
+| Id | Command | Result |
+|---|---|---|
+| C1 | `mise exec -- cargo clippy --locked -p wyrd-gateway -p wyrd-server-gateway -p wyrd-server-platform -p wyrd-server-verification --lib --tests -- -D warnings`; the same packages plus `-p wyrd-testing` with `--lib --test gateway` | pass, pass |
+| C2 | `mise exec -- cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings` | pass |
+| C3 | `PG "cargo nextest run --locked -p wyrd-gateway -p wyrd-server-gateway --lib --no-tests=fail"` | 199 passed, 0 skipped |
+| C4 | `PG "cargo nextest run --locked -p wyrd-server-platform -p wyrd-server-verification --lib --no-tests=fail -E 'test(/^pg_gateway_tests::/)'"` | 5 passed, 279 filtered out |
+| C5 | `PG "mise run test:gateway:native:inner"` | 26 passed, 2 Vault cases filtered out |
+| C6 | `PG "cd sdks/wyrd-sdk-python && uv run python -m pytest -v -m integration tests/integration/gateway/test_gateway_openai_client.py tests/integration/gateway/test_gateway_native_clients.py"` | 20 passed |
+| C7 | `mise run check:deps`; `mise run check:workspace-hack` | pass, pass |
+| C8 | `mise run fmt:check`; `mise run lint:workspace:governance` | pass; OK (manifests=74, changed_rs=13, ceiling=2500) |
+| C9 | `mise run py:format:check`; `mise run py:lints`; `mise run py:typecheck` | 219 files formatted, pass, pass |
+| C10 | `git diff --check 2063ce15ca HEAD` | clean |
+
+C3, C4 and C5 ran in one PG lifecycle, in that order. C6 used the extension
+built by `mise run py:setup` before the first commit; production Rust has
+changed only in documentation since.
+
+One failure before commit, on the same source: C5 run beside C6 gave 25 passed
+and 1 failed. In gateway_cache_remote_preparation, GET /auth/tenant returned
+503 `route_unavailable` after a 5,003 ms connection-pool timeout while the
+journey held its price-catalog lock. That pool path and test body are unchanged
+from base. C5 alone then passed twice. Load from the parallel run is the likely
+trigger, not proven; the base was not run under the same load.
+
+Baseline disposition: the only base run was the future-size probe. The final
+candidate has no failing required check.

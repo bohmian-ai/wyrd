@@ -6,7 +6,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_spec::auth::{GatewayAccess, PermissionScope};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::advance_authorization_revision;
@@ -15,6 +15,7 @@ use wyrd_testing::billing::BillingSimulator;
 use wyrd_testing::kms::TransitFixture;
 
 use crate::harness::Journey;
+use crate::resilience::{revision_after, serve_prices};
 
 /// Spans whose statements a discovery budget counts: every HTTP request,
 /// authentication included, and the background reload of a changed tenant.
@@ -382,4 +383,69 @@ async fn cold_discovery_opens_no_managed_secret() {
     journey.settled(journey.invalidations()).await;
     let prepared = opened().await;
     assert_eq!(prepared, before.map(|count| count + 1), "each opens once");
+}
+
+/// A model's price is told by what is known of it: a public catalog price as
+/// a dated estimate with every component, the workspace's own price of the
+/// same supplier model only as existing, and any other model as unknown.
+///
+/// # Panics
+/// Panics when a rate differs or the workspace's terms are disclosed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn rates_disclose_dated_estimates_and_withhold_workspace_terms() {
+    let prices = MockServer::start().await;
+    serve_prices(&prices, 5).await;
+    let source = format!("{}/prices.json", prices.uri());
+    let journey = Journey::start_priced(None, Some(source.parse().expect("catalog URL"))).await;
+    let heard = journey.invalidations();
+    let secret = json!({"name": "openai-key", "provider": "openai",
+        "source": {"managed_secret": {"secret": "sk-managed"}}});
+    journey.put("provider-credentials/openai-key", secret).await;
+    for (name, models) in [
+        ("acme-first", json!(["gpt-4o"])),
+        ("openai", json!(["gpt-4o", "gpt-unlisted"])),
+    ] {
+        let deployment = json!({"name": name, "adapter": "openai", "models": models,
+            "auth": {"bearer": {"credential": "openai-key"}}});
+        journey
+            .put(&format!("provider-deployments/{name}"), deployment)
+            .await;
+    }
+    let negotiated = json!({
+        "model": {"deployment": "acme-first", "model": "gpt-4o"}, "version": "negotiated-v1",
+        "currency": "EUR", "effective_at": "2020-01-01T00:00:00Z", "active": true,
+        "rates": [{"dimension": "input_tokens", "unit": "1m_tokens", "price": "1.25"}],
+    });
+    let governance = json!({"limits": [], "budgets": [], "unknown_cost": "allow_unpriced",
+        "pricing": [negotiated]});
+    journey.put("governance-policy", governance).await;
+    journey.settled(heard + 4).await;
+    let revision = revision_after(&journey, None).await;
+    let catalog = journey.server.state().gateway.catalogs().active();
+    let fetched_at = catalog.expect("a catalog is active").fetched_at();
+
+    let page = page(&journey, 100).await;
+    let rates: Vec<(&str, &Value)> = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| (item["address"].as_str().expect("address"), &item["rates"]))
+        .collect();
+    let estimate = json!({
+        "basis": "reference_estimate", "revision": format!("catalog:{revision}"),
+        "as_of": fetched_at, "currency": "USD",
+        "components": [
+            {"dimension": "input_tokens", "unit": "1m_tokens", "price": "5"},
+            {"dimension": "output_tokens", "unit": "1m_tokens", "price": "15"},
+        ],
+    });
+    assert_eq!(
+        rates,
+        [
+            ("acme-first/gpt-4o", &json!({"basis": "workspace_private"})),
+            ("openai/gpt-4o", &estimate),
+            ("openai/gpt-unlisted", &json!({"basis": "unknown"})),
+        ]
+    );
 }

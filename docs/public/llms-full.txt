@@ -5864,7 +5864,7 @@ Three query options narrow the list. Each is optional:
 
 Without `model`, the list holds only models a deployment names in its `models`. A deployment without that list accepts any model, so ask for the exact address. An empty page means you may not call the model or it isn't configured.
 
-This route takes a Wyrd access token, not an API key. A malformed option gets `WYRD_GATEWAY_400_INVALID_REQUEST`, a missing token `WYRD_AUTH_401_UNAUTHENTICATED`, and an API key sent as the token `WYRD_AUTH_400_BAD_TOKEN_FORMAT`. `WYRD_SERVER_503_SERVICE_UNAVAILABLE` means the server is stopping or can't read its configuration, so retry. The [API reference](/wyrd/api/openapi/) lists every field.
+This route takes a Wyrd access token, not an API key. A malformed option gets `WYRD_GATEWAY_400_INVALID_REQUEST`, a missing token `WYRD_AUTH_401_UNAUTHENTICATED`, and an API key sent as the token `WYRD_AUTH_400_BAD_TOKEN_FORMAT`. `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` means your workspace is closed until an administrator pays its subscription. `WYRD_SERVER_503_SERVICE_UNAVAILABLE` means the server is stopping or can't read its configuration, so retry. The [API reference](/wyrd/api/openapi/) lists every field.
 
 ## Use Claude Code
 

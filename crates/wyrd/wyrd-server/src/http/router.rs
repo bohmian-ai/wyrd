@@ -55,7 +55,18 @@ use crate::http::openapi::{
 use crate::http::otlp::router as otlp_router;
 use crate::state::AppState;
 
-/// Build the HTTP router with shared server state.
+/// Builds the server's whole HTTP surface over `state`.
+///
+/// Health probes stay outside every fallible layer. The other routes are
+/// grouped by how a request proves its workspace: product and Bifrost routes
+/// under the tenant mount, whose key must name the caller's own tenant;
+/// capability discovery and GitHub setup beside it under `/v1`, where the
+/// verified caller alone selects the workspace; signed webhooks, OTLP, raw-key
+/// inference ingress and MCP, each with its own protocol's credential; and
+/// the sign-in and platform routes, which authenticate themselves. Product,
+/// Bifrost, discovery and GitHub setup routes also admit the workspace's
+/// seats and subscription. Every group but MCP contributes to the served
+/// `OpenAPI` document.
 pub fn build_router(state: AppState) -> Router {
     let tenant_spans = state.bifrost.tenant_span_sink();
     // Unprotected: /healthz and /readyz skip the fallible middleware stack so

@@ -153,12 +153,45 @@ async fn capability_discovery_publishes_its_typed_contract() {
         operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/GatewayCapabilitiesPage"
     );
-    for status in ["400", "401", "503", "default"] {
+    for (status, codes) in [
+        (
+            "400",
+            &[
+                "WYRD_GATEWAY_400_INVALID_REQUEST",
+                "WYRD_AUTH_400_BAD_TOKEN_FORMAT",
+            ][..],
+        ),
+        (
+            "401",
+            &[
+                "WYRD_AUTH_401_UNAUTHENTICATED",
+                "WYRD_AUTH_401_INVALID_TOKEN",
+                "WYRD_AUTH_401_TOKEN_EXPIRED",
+            ],
+        ),
+        ("402", &["WYRD_AUTH_402_SUBSCRIPTION_UNPAID"]),
+        (
+            "503",
+            &[
+                "WYRD_SERVER_503_SERVICE_UNAVAILABLE",
+                "WYRD_AUTH_503_VERIFY_UNAVAILABLE",
+            ],
+        ),
+        ("default", &["WYRD_SPEC_500_INTERNAL"]),
+    ] {
+        let response = &operation["responses"][status];
         assert_eq!(
-            operation["responses"][status]["content"][PROBLEM_MEDIA_TYPE]["schema"]["$ref"],
+            response["content"][PROBLEM_MEDIA_TYPE]["schema"]["$ref"],
             "#/components/schemas/WyrdProblem",
             "{status} is published as problem+json"
         );
+        let described = response["description"].as_str().unwrap_or_default();
+        for code in codes {
+            assert!(
+                described.contains(code),
+                "{status} names {code}: {described}"
+            );
+        }
     }
     let options: BTreeMap<&str, &Value> = operation["parameters"]
         .as_array()

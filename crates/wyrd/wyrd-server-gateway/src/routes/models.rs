@@ -94,9 +94,10 @@ pub fn gateway_capabilities_router(state: GatewayState) -> OpenApiRouter<()> {
     params(GatewayCapabilitiesQuery),
     responses(
         (status = 200, description = "Models the caller may invoke and the request features each accepts", body = GatewayCapabilitiesPage),
-        (status = 400, description = "Malformed model, cursor or limit, or an unknown parameter (WYRD_GATEWAY_400_INVALID_REQUEST)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 400, description = "Malformed model, cursor or limit, an unknown parameter, or a credential that is not a Wyrd access token (WYRD_GATEWAY_400_INVALID_REQUEST, WYRD_AUTH_400_BAD_TOKEN_FORMAT)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 401, description = "Access token required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
-        (status = 503, description = "The server is draining, or configuration or token verification is unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 402, description = "The workspace's subscription is unpaid and closed to this caller (WYRD_AUTH_402_SUBSCRIPTION_UNPAID)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "The server is draining, or configuration, subscription or token verification is unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
     ),
     tag = "Gateway"
@@ -221,17 +222,20 @@ async fn capabilities_page(
 
 #[cfg(test)]
 mod pg_tests {
+    use std::sync::Arc;
+
     use serde_json::{Value, json};
     use sqlx::AssertSqlSafe;
     use sqlx::types::Json as SqlJson;
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_dev_fixtures::statements::StatementCapture;
+    use wyrd_gateway::GatewayCredentialSource;
     use wyrd_server_http::HttpCaller;
     use wyrd_spec::gateway::GatewayRates;
 
     use super::*;
     use crate::GatewayAdministration;
-    use crate::pg_administration_tests::test_state;
+    use crate::pg_administration_tests::{test_state, with_kms};
     use crate::pg_gateway_support::{
         admin, audit_decisions, drain_gateway, invoker, model_access, open_access,
     };
@@ -515,6 +519,63 @@ mod pg_tests {
             cold.push(read);
         }
         assert_eq!(cold[0], cold[1], "a load does not grow with the models");
+    }
+
+    /// Cold pages open no managed secret with a key service this process could
+    /// answer itself, not even a granted model's; the calls that follow share
+    /// the same snapshot and find every secret opened.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, a page opens a secret, or a call reloads
+    /// the snapshot or finds a secret unopened.
+    #[tokio::test]
+    async fn gateway_capabilities_leave_managed_secrets_sealed() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let kms = crate::state::test_support::seeded_kms(1, &[]);
+        let state = with_kms(test_state(&fixture).await, &fixture, &kms);
+        let (admin, gateway) = (admin(tenant), GatewayAdministration::new(&state));
+        for name in ["denied", "granted"] {
+            let credential = json!({"name": name, "provider": "openai",
+                "source": {"managed_secret": {"secret": "sk-managed"}}});
+            gateway
+                .put_credential(
+                    &admin,
+                    &name.parse().expect("name"),
+                    serde_json::from_value(credential).expect("credential decodes"),
+                )
+                .await
+                .expect("credential stores");
+            deploy(&state, &admin, name, json!(["m"])).await;
+        }
+        let snapshots = state.gateway.snapshots();
+        snapshots.reset(true);
+
+        let caller = invoker(tenant, 7, [model_access("granted/m")]);
+        let pages = (0..8).map(|_| page(&state, &caller, json!({})));
+        for read in futures_util::future::join_all(pages).await {
+            assert_eq!(addresses(&read.expect("page")), ["granted/m"]);
+        }
+        let shared = snapshots.cached(tenant).expect("the pages cached it");
+        let opened = || -> Vec<bool> {
+            shared
+                .credentials
+                .iter()
+                .map(|credential| match &credential.source {
+                    GatewayCredentialSource::ManagedSecret { secret } => {
+                        secret.result().is_some_and(|opened| opened.is_ok())
+                    }
+                    other => panic!("a managed credential loads as {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(opened(), [false, false], "a page opened a secret");
+
+        let calls = (0..8).map(|_| gateway.snapshot(tenant));
+        for called in futures_util::future::join_all(calls).await {
+            assert!(Arc::ptr_eq(&called.expect("snapshot"), &shared));
+        }
+        assert_eq!(opened(), [true, true]);
     }
 
     /// The snapshot load a cold page waits on reads each of its tables by an

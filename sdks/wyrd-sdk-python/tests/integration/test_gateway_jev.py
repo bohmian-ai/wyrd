@@ -422,6 +422,24 @@ def test_native_systemone_answers_relay_intact(
     assert delivery.headers["authorization"] == f"Bearer {JEV_KEY}"
 
 
+def test_native_systemone_never_streams(jev: tuple[WyrdTestServer, Receiver]) -> None:
+    server, upstream = jev
+    body = {"model": "jev/jev-1.16.0", "state": "Thanks!", "questions": QUESTIONS}
+    assert post(server, "/v1/systemone", body).status_code == 200, "answers whole"
+    answered = len(upstream.deliveries)
+
+    reply = post(server, "/v1/systemone", {**body, "stream": True})
+
+    # Only the added member differs from the answered request.
+    error = reply.json()["error"]
+    assert (reply.status_code, error["code"], error["param"]) == (
+        400,
+        "WYRD_GATEWAY_400_INVALID_REQUEST",
+        "body",
+    )
+    assert len(upstream.deliveries) == answered, "a refused stream never reaches Jev"
+
+
 def test_invalid_jev_questions_are_refused_before_jev(
     jev: tuple[WyrdTestServer, Receiver],
 ) -> None:

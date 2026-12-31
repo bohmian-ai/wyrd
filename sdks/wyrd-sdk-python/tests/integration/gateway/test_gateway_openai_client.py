@@ -978,18 +978,15 @@ def fallback_override(*addresses: str) -> dict[str, str]:
     return {"wyrd-gateway-fallback": base64.urlsafe_b64encode(override).decode().rstrip("=")}
 
 
-@pytest.mark.parametrize("override", [False, True], ids=["policy", "override"])
 def test_fallback_never_reaches_a_denied_or_incapable_model(
-    tool_backends: tuple[WyrdTestServer, Receiver], override: bool
+    tool_backends: tuple[WyrdTestServer, Receiver],
 ) -> None:
     server, upstream = tool_backends
     allow_fallback(server)
-    fallbacks = ("anthropic/claude-sonnet-5", "openai/gpt-4o")
-    headers = fallback_override(*fallbacks) if override else {}
     held = [TOOL_MODEL, "anthropic/claude-sonnet-5"]
     grants: list[str | dict[str, object]] = [model_access(*address.split("/")) for address in held]
     token = access_token(server, server.scoped_api_key("tool_builder", grants))
-    client = openai_client(server, token).with_options(default_headers=headers)
+    client = openai_client(server, token)
     refused = {
         item["address"]: [refusal["features"] for refusal in chat_interface(item)["refused"]]
         for item in capabilities(client, token)["items"]
@@ -1003,15 +1000,54 @@ def test_fallback_never_reaches_a_denied_or_incapable_model(
     upstream.script("/v1/messages", THROTTLED)
     with pytest.raises(openai.RateLimitError):
         stream_tools(client, TOOL_MODEL)
-    assert [(d.path, d.body["model"]) for d in upstream.deliveries] == [
-        ("/v1/messages", "claude-sonnet-4-6")
-    ]
+    assert delivered(upstream) == [("/v1/messages", "claude-sonnet-4-6")]
 
     # As the requested model, the incapable one is refused outright.
     with pytest.raises(openai.BadRequestError) as incapable:
-        stream_tools(openai_client(server, token), "anthropic/claude-sonnet-5")
+        stream_tools(client, "anthropic/claude-sonnet-5")
     assert incapable.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
     assert len(upstream.deliveries) == 1
+    assert_payers(upstream, token)
+
+
+def delivered(upstream: Receiver) -> list[tuple[str, str]]:
+    """The path and model of every call the suppliers received, in order."""
+    return [(d.path, d.body["model"]) for d in upstream.deliveries]
+
+
+def test_fallback_override_replaces_the_policy_but_not_its_limits(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    deploy(
+        server,
+        "openai",
+        models=["gpt-4o", "gpt-4o-mini", "gpt-denied"],
+        secret=PAYERS["openai"],
+    )
+    allow_fallback(server)
+    held = [TOOL_MODEL, "anthropic/claude-sonnet-5", "openai/gpt-4o", "openai/gpt-4o-mini"]
+    grants: list[str | dict[str, object]] = [model_access(*address.split("/")) for address in held]
+    token = access_token(server, server.scoped_api_key("tool_builder", grants))
+    client = openai_client(server, token)
+    upstream.script("/v1/messages", *[THROTTLED] * 3)
+    primary = ("/v1/messages", "claude-sonnet-4-6")
+
+    def overridden(*fallbacks: str) -> openai.OpenAI:
+        return client.with_options(default_headers=fallback_override(*fallbacks))
+
+    # The same throttled call moves to the policy's model alone, and to the
+    # override's once a request names one.
+    list(stream_tools(client, TOOL_MODEL))
+    assert delivered(upstream) == [primary, ("/v1/chat/completions", "gpt-4o")]
+    list(stream_tools(overridden("openai/gpt-4o-mini"), TOOL_MODEL))
+    assert delivered(upstream)[2:] == [primary, ("/v1/chat/completions", "gpt-4o-mini")]
+
+    # An override of only an incapable and a denied model leaves the call with
+    # its throttled primary: neither they nor the policy's model is reached.
+    with pytest.raises(openai.RateLimitError):
+        stream_tools(overridden("anthropic/claude-sonnet-5", "openai/gpt-denied"), TOOL_MODEL)
+    assert delivered(upstream)[4:] == [primary]
     assert_payers(upstream, token)
 
 

@@ -54,4 +54,25 @@ pinned to `c38cbd78e9` with valid journey reuse from `a4a486e918`. Protocol
 separation, relay isolation, Gemini/Vertex shared conversion, Decisions
 isolation, overflow safety, and hot-path invariants passed.
 
+## TASK-003 · PASS
+
+Codex Astra 6.3 at medium effort applied `wyrd-task-review` to pinned candidate
+`ef13a67573..ec70a70581` (repair delta `810cb147c5..ec70a70581`) on branch
+`wyrd/gateway-architecture/TASK-003`.
+
+All three Round 1 blocking findings are closed with zero remaining blockers:
+distinct `held` and `next` request markers correlate each call's destination
+and price (`0.0006` vs `0.0012`) so swapped destinations fail; prepared and
+Vault fixtures enforce single expected credential headers and scan all
+delivered header values for forbidden credentials; production rustdoc in
+`adapter/http.rs` and `snapshot.rs` accurately states engine credential
+ownership, resolution-before-screening, Skald header validation, and snapshot
+deserialization failure boundaries; and the execution record qualifies
+authentication-specific costs and secret lifetimes with incremental checks
+pinned to `a3f410c77a` and valid reuse from `bcd093146a`. Production
+prepared-deployment ownership, warm SQL capture, hot-path invariants, and the
+2,500-line file ratchet passed. Pre-existing unrelated `wyrd-server-gateway`
+rustdoc links (P7) remain disclosed outside this slice.
+
+
 

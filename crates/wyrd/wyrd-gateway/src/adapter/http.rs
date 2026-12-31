@@ -6,7 +6,6 @@
 //! screens tenant-supplied base URLs, and maps the outcome to attempt
 //! evidence.
 
-use reqwest::header::HeaderName;
 use serde_json::value::RawValue;
 use skald_providers::auth::{
     AnthropicAuth, GoogleApiKeyAuth, GoogleOAuth, JevAuth, OpenAiAuth, VertexAuth,
@@ -18,7 +17,7 @@ use skald_providers::{
 };
 use skald_spec::ProviderRequest;
 use url::Url;
-use wyrd_spec::gateway::{GatewayOperation, ProviderAdapter, ProviderAuth, ProviderDeployment};
+use wyrd_spec::gateway::{GatewayOperation, ProviderAdapter, ProviderAuth};
 use wyrd_spec::ids::ModelId;
 
 use super::stream::{ChatChunks, Frames, MediaCapture, relay, relay_media};
@@ -30,6 +29,7 @@ use crate::credential::ProviderSecret;
 use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
 };
+use crate::snapshot::PreparedDeployment;
 use skald_providers::EndpointPolicy;
 
 /// Base URL overrides of the built-in adapters.
@@ -70,6 +70,8 @@ pub struct HttpProviderDispatch {
     policy: EndpointPolicy,
     /// Built-in adapter base URL overrides.
     endpoints: BuiltinEndpoints,
+    /// Single-send policy of every client, because the engine owns retry.
+    retry: RetryPolicy,
 }
 
 impl HttpProviderDispatch {
@@ -84,54 +86,65 @@ impl HttpProviderDispatch {
             transport: policy.transport()?,
             policy,
             endpoints,
+            retry: RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            },
         })
     }
 
-    /// Builds the Skald client of `deployment` for `model`, authenticated
-    /// with `credential`.
+    /// Authenticates the shared transport with `credential` for one attempt on
+    /// `deployment` and `model`.
+    ///
+    /// No network client is built: the pooled connection client, retry policy,
+    /// and parsed endpoint are the prepared ones every attempt reuses. The
+    /// returned Skald client pairs them with its own copy of the credential
+    /// and serves only this attempt, so neither `self` nor `deployment` ever
+    /// holds one.
+    ///
+    /// The engine resolved `credential` before dispatch and keeps it until the
+    /// attempt ends. The endpoint policy is applied on every call, before the
+    /// plaintext is exposed to build the client. An unusable endpoint is
+    /// therefore refused after resolution, but its client never receives the
+    /// credential.
     ///
     /// `OpenAI` takes bearer authentication; compatible endpoints take any
     /// style; Anthropic takes its `x-api-key` header; Gemini its
     /// `x-goog-api-key` header; Vertex a bearer access token; Jev a bearer API
     /// key. Returns `None`
-    /// for any other combination, a base URL the policy does not admit, a
-    /// missing credential, or a credential or header name that is not a valid
-    /// header.
+    /// for any other combination, a base URL the policy does not admit, or a
+    /// missing credential. Whether the credential is a valid header value is
+    /// not checked here: Skald checks it while building the request headers
+    /// and fails the exchange before sending.
     fn client(
         &self,
-        deployment: &ProviderDeployment,
+        deployment: &PreparedDeployment,
         model: &ModelId,
         credential: Option<&ProviderSecret>,
     ) -> Option<Client> {
         let base = match &deployment.adapter {
-            ProviderAdapter::OpenAi => self.endpoints.openai.clone(),
-            ProviderAdapter::Anthropic => self.endpoints.anthropic.clone(),
-            ProviderAdapter::Gemini => self.endpoints.gemini.clone(),
-            ProviderAdapter::Vertex { .. } => self.endpoints.vertex.clone(),
-            ProviderAdapter::Jev => self.endpoints.jev.clone(),
-            ProviderAdapter::OpenAiCompatible { base_url } => {
-                Some(Url::parse(base_url.as_str()).ok()?)
-            }
+            ProviderAdapter::OpenAi => self.endpoints.openai.as_ref(),
+            ProviderAdapter::Anthropic => self.endpoints.anthropic.as_ref(),
+            ProviderAdapter::Gemini => self.endpoints.gemini.as_ref(),
+            ProviderAdapter::Vertex { .. } => self.endpoints.vertex.as_ref(),
+            ProviderAdapter::Jev => self.endpoints.jev.as_ref(),
+            ProviderAdapter::OpenAiCompatible { .. } => Some(deployment.endpoint()?),
         };
         let base = match base {
-            Some(url) if !self.policy.admits(&url) => return None,
-            base => base.map(|url| url.as_str().trim_end_matches('/').to_owned()),
+            Some(url) if !self.policy.admits(url) => return None,
+            base => base.map(|url| url.as_str().trim_end_matches('/')),
         };
         let key = || credential.map(ProviderSecret::expose);
         let model = model.as_str();
-        let retry = RetryPolicy {
-            max_attempts: 1,
-            ..RetryPolicy::default()
-        };
         let openai = |auth: OpenAiAuth| {
-            let auth = match &base {
-                Some(base) => auth.with_base_url(base.as_str()),
+            let auth = match base {
+                Some(base) => auth.with_base_url(base),
                 None => auth,
             };
             Client::OpenAi(OpenAiClient::with_transport(
                 auth,
                 self.transport.clone(),
-                retry.clone(),
+                self.retry.clone(),
             ))
         };
         let client = match (&deployment.adapter, &deployment.auth) {
@@ -142,11 +155,8 @@ impl HttpProviderDispatch {
             (ProviderAdapter::OpenAiCompatible { .. }, ProviderAuth::None) => {
                 openai(OpenAiAuth::unauthenticated())
             }
-            (
-                ProviderAdapter::OpenAiCompatible { .. },
-                ProviderAuth::ApiKeyHeader { header, .. },
-            ) => {
-                let name = HeaderName::from_bytes(header.as_str().as_bytes()).ok()?;
+            (ProviderAdapter::OpenAiCompatible { .. }, ProviderAuth::ApiKeyHeader { .. }) => {
+                let name = deployment.key_header()?.clone();
                 openai(OpenAiAuth::with_key_header(name, key()?))
             }
             (ProviderAdapter::Anthropic, ProviderAuth::ApiKeyHeader { header, .. })
@@ -160,7 +170,7 @@ impl HttpProviderDispatch {
                 Client::Anthropic(AnthropicClient::with_transport(
                     auth,
                     self.transport.clone(),
-                    retry,
+                    self.retry.clone(),
                 ))
             }
             (ProviderAdapter::Gemini, ProviderAuth::ApiKeyHeader { header, .. })
@@ -175,12 +185,10 @@ impl HttpProviderDispatch {
                     auth,
                     model,
                     self.transport.clone(),
-                    retry,
+                    self.retry.clone(),
                 ))
             }
             (ProviderAdapter::Vertex { project, location }, ProviderAuth::Bearer { .. }) => {
-                // ponytail: builds GoogleOAuth's own reqwest client per
-                // attempt; share one when Vertex attempt latency matters.
                 let oauth = GoogleOAuth::from_access_token(key()?).ok()?;
                 let auth = VertexAuth::new(project.as_str(), location.as_str(), oauth);
                 let auth = match base {
@@ -191,7 +199,7 @@ impl HttpProviderDispatch {
                     auth,
                     model,
                     self.transport.clone(),
-                    retry,
+                    self.retry.clone(),
                 ))
             }
             (ProviderAdapter::Jev, ProviderAuth::Bearer { .. }) => {
@@ -203,7 +211,7 @@ impl HttpProviderDispatch {
                 Client::Jev(JevClient::with_transport(
                     auth,
                     self.transport.clone(),
-                    retry,
+                    self.retry.clone(),
                 ))
             }
             _ => return None,

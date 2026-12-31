@@ -1042,7 +1042,7 @@ impl<'a> GatewayAdministration<'a> {
                                     assignment.permits(
                                         caller.data_tenant_id,
                                         &provider,
-                                        Some(&deployment.adapter),
+                                        Some(&deployment.clone().into()),
                                     )
                                 });
                         credential_provider = Some(row.provider);

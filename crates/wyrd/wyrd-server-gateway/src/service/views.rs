@@ -10,7 +10,7 @@
 
 use chrono::Utc;
 use serde_json::Value;
-use wyrd_gateway::{PriceBook, PriceCatalog};
+use wyrd_gateway::{PreparedDeployment, PriceBook, PriceCatalog};
 use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
@@ -382,8 +382,10 @@ impl GatewayAdministration<'_> {
         // The book needs only each priced model's version in force and
         // deployment adapter; retained history never enters it.
         governance.pricing = priced.iter().filter_map(|m| m.in_force.clone()).collect();
-        let deployments: Vec<ProviderDeployment> =
-            priced.iter().filter_map(|m| m.stored.clone()).collect();
+        let deployments: Vec<PreparedDeployment> = priced
+            .iter()
+            .filter_map(|m| m.stored.clone().map(Into::into))
+            .collect();
         let analytics = PriceBook::new(&governance, &deployments, analytics_catalog.as_deref());
         let enforcement = PriceBook::new(&governance, &deployments, enforcement_catalog.as_deref());
         let summary = |model: ModelRef| {

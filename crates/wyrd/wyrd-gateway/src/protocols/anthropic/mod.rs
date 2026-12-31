@@ -21,8 +21,9 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::GatewayCallOutcome;
 use wyrd_spec::gateway::native::{AnthropicError, AnthropicErrorEnvelope};
 
-use super::stream::ChatChunks;
-use super::{TokenCounts, UnsupportedRequest, UsageSubsets, typed};
+use super::UnsupportedRequest;
+use super::openai::{ChatChunks, chat};
+use super::usage::{TokenCounts, UsageSubsets, typed};
 
 /// Adapter name used in rejections.
 const ADAPTER: &str = "anthropic";
@@ -31,7 +32,7 @@ const ADAPTER: &str = "anthropic";
 const MAX_TEMPERATURE: f32 = 1.0;
 
 /// Usage subset dimensions Anthropic reports.
-pub(super) const USAGE_SUBSETS: UsageSubsets = &[
+pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
     ("cache_read_input_tokens", &["/cache_read_input_tokens"]),
     (
         "cache_write_input_tokens",
@@ -50,7 +51,7 @@ pub(super) const USAGE_SUBSETS: UsageSubsets = &[
 /// seeds, log probabilities, audio or file parts, remote non-HTTP images,
 /// custom or strict tools, allowed-tools choices, `json_object` output, and
 /// any other member without an Anthropic equivalent.
-pub(super) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedRequest> {
+pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedRequest> {
     let OpenAiChatRequestView {
         model: _,
         messages,
@@ -87,8 +88,8 @@ pub(super) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
         top_logprobs,
         extra,
     } = settings;
-    super::streamable(ADAPTER, *stream, stream_options.as_ref(), tools.is_some())?;
-    super::reject_present(
+    chat::streamable(ADAPTER, *stream, stream_options.as_ref(), tools.is_some())?;
+    chat::reject_present(
         ADAPTER,
         &[
             ("n", n.is_some_and(|n| n > 1)),
@@ -113,19 +114,19 @@ pub(super) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
             ),
         ],
     )?;
-    super::reject_extra(ADAPTER, extra)?;
+    chat::reject_extra(ADAPTER, extra)?;
     if max_completion_tokens.or(*max_tokens).is_none() {
         return Err(UnsupportedRequest::new(
             "max_completion_tokens",
             "is required by the anthropic adapter",
         ));
     }
-    let offset = super::system_prefix(messages)?;
+    let offset = chat::system_prefix(messages)?;
     for (index, message) in messages.iter().enumerate().skip(offset) {
         conversation_message(message, &format!("messages[{index}]"))?;
     }
-    super::function_tools(ADAPTER, tools.as_deref().unwrap_or_default())?;
-    super::tool_choice(ADAPTER, tool_choice.as_ref())?;
+    chat::function_tools(ADAPTER, tools.as_deref().unwrap_or_default())?;
+    chat::tool_choice(ADAPTER, tool_choice.as_ref())?;
     match response_format {
         None
         | Some(
@@ -159,7 +160,7 @@ fn conversation_message(
     message: &OpenAiChatMessageView<'_>,
     field: &str,
 ) -> Result<(), UnsupportedRequest> {
-    super::plain_message(message, field)?;
+    chat::plain_message(message, field)?;
     match message.role {
         "user" => match &message.content {
             None => Err(UnsupportedRequest::new(
@@ -173,7 +174,7 @@ fn conversation_message(
                     match part {
                         OpenAiContentPartView::Text { .. } => {}
                         OpenAiContentPartView::ImageUrl { image_url } => {
-                            if !super::image(image_url, &field)?
+                            if !chat::image(image_url, &field)?
                                 && !image_url.url.starts_with("https://")
                                 && !image_url.url.starts_with("http://")
                             {
@@ -196,10 +197,10 @@ fn conversation_message(
             }
         },
         "assistant" => {
-            let text = super::text_only(message.content.as_ref(), field)?;
+            let text = chat::text_only(message.content.as_ref(), field)?;
             let calls = message.tool_calls.as_deref().unwrap_or_default();
             for call in calls {
-                super::arguments(call, field)?;
+                chat::arguments(call, field)?;
             }
             if !text && calls.is_empty() {
                 return Err(UnsupportedRequest::new(
@@ -216,7 +217,7 @@ fn conversation_message(
                     "is required",
                 ));
             }
-            super::text_only(message.content.as_ref(), field).map(drop)
+            chat::text_only(message.content.as_ref(), field).map(drop)
         }
         _ => Err(UnsupportedRequest::new(
             format!("{field}.role"),
@@ -234,7 +235,7 @@ fn conversation_message(
 /// `disable_parallel_tool_use`; a JSON-schema response format becomes
 /// `output_config`; `user` becomes `metadata.user_id`. Members [`check`]
 /// rejects are not represented.
-pub(super) fn request(chat: OpenAiChatRequest, model: &str) -> AnthropicMessagesRequest {
+pub(crate) fn request(chat: OpenAiChatRequest, model: &str) -> AnthropicMessagesRequest {
     let OpenAiChatRequest {
         messages,
         response_format,
@@ -254,7 +255,7 @@ pub(super) fn request(chat: OpenAiChatRequest, model: &str) -> AnthropicMessages
         user,
         ..
     } = settings;
-    let (system, offset) = super::system_text(&messages);
+    let (system, offset) = chat::system_text(&messages);
     AnthropicMessagesRequest {
         model: model.to_owned(),
         messages: conversation(&messages[offset..]),
@@ -268,7 +269,7 @@ pub(super) fn request(chat: OpenAiChatRequest, model: &str) -> AnthropicMessages
             temperature,
             top_p,
             top_k: None,
-            stop_sequences: super::stop_sequences(stop),
+            stop_sequences: chat::stop_sequences(stop),
             metadata: user
                 .map(|user| Map::from_iter([("user_id".to_owned(), Value::String(user))])),
             thinking: None,
@@ -317,7 +318,7 @@ fn user_blocks(content: Option<&OpenAiMessageContent>) -> Vec<AnthropicContentBl
             .filter_map(|part| match part {
                 OpenAiContentPart::Text { text: value } => Some(text(value.clone())),
                 OpenAiContentPart::ImageUrl { image_url } => Some(AnthropicContentBlock::Image {
-                    source: match super::data_url(&image_url.url) {
+                    source: match chat::data_url(&image_url.url) {
                         Some((media_type, data)) => AnthropicImageSource::Base64 {
                             media_type: media_type.to_owned(),
                             data: data.to_owned(),
@@ -336,7 +337,7 @@ fn user_blocks(content: Option<&OpenAiMessageContent>) -> Vec<AnthropicContentBl
 
 /// Translates a checked assistant turn: its text, then its tool calls.
 fn assistant_blocks(message: &OpenAiChatMessage) -> Vec<AnthropicContentBlock> {
-    let mut blocks: Vec<_> = super::text_content(message.content.as_ref())
+    let mut blocks: Vec<_> = chat::text_content(message.content.as_ref())
         .map(text)
         .into_iter()
         .collect();
@@ -344,7 +345,7 @@ fn assistant_blocks(message: &OpenAiChatMessage) -> Vec<AnthropicContentBlock> {
         blocks.push(AnthropicContentBlock::ToolUse {
             id: call.id.clone(),
             name: call.function.name.clone(),
-            input: super::arguments_value(call),
+            input: chat::arguments_value(call),
         });
     }
     blocks
@@ -355,7 +356,7 @@ fn tool_result(message: &OpenAiChatMessage) -> AnthropicContentBlock {
     AnthropicContentBlock::ToolResult {
         tool_use_id: message.tool_call_id.clone().unwrap_or_default(),
         content: AnthropicToolResultContent::Text(
-            super::text_content(message.content.as_ref()).unwrap_or_default(),
+            chat::text_content(message.content.as_ref()).unwrap_or_default(),
         ),
         is_error: None,
         cache_control: None,
@@ -378,7 +379,7 @@ fn translate_tools(tools: Vec<OpenAiTool>) -> Vec<AnthropicTool> {
             } => Some(AnthropicTool {
                 name,
                 description,
-                input_schema: super::parameters(parameters),
+                input_schema: chat::parameters(parameters),
                 cache_control: None,
                 kind: None,
                 display_width_px: None,
@@ -391,6 +392,9 @@ fn translate_tools(tools: Vec<OpenAiTool>) -> Vec<AnthropicTool> {
 }
 
 /// Translates a checked tool choice and the parallel tool-call switch.
+///
+/// Every translated choice is a JSON object, so adding the switch to it by
+/// member name cannot panic.
 fn choice(choice: Option<OpenAiChatToolChoice>, parallel: Option<bool>) -> Option<Value> {
     let mut translated = match choice {
         Some(OpenAiChatToolChoice::Mode(mode)) => Some(json!({"type": match mode {
@@ -436,7 +440,7 @@ fn output(format: Option<OpenAiResponseFormat>) -> Option<AnthropicOutputConfig>
 ///
 /// Returns `None` for thinking, citation, or other blocks and for a pause or
 /// missing stop reason, none of which a chat completion represents.
-pub(super) fn response(
+pub(crate) fn response(
     native: AnthropicMessagesResponse,
     model: &str,
 ) -> Option<OpenAiChatResponse> {
@@ -464,7 +468,7 @@ pub(super) fn response(
     Some(OpenAiChatResponse {
         id: native.id,
         object: "chat.completion".to_owned(),
-        created: super::now(),
+        created: chat::now(),
         model: model.to_owned(),
         choices: vec![OpenAiChatChoice {
             index: 0,
@@ -523,7 +527,7 @@ fn input_tokens(usage: &AnthropicUsage) -> Option<u64> {
 
 /// Token totals of a usage `object`, or `None` when it does not decode or its
 /// input overflows.
-pub(super) fn counts(object: &Value) -> Option<TokenCounts> {
+pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
     let (usage, json) = typed::<AnthropicUsage>(object)?;
     Some(TokenCounts {
         input: input_tokens(&usage)?,
@@ -533,18 +537,18 @@ pub(super) fn counts(object: &Value) -> Option<TokenCounts> {
 }
 
 /// Success when stream `event` is the `message_stop` terminator.
-pub(super) fn terminal(event: &Value) -> Option<GatewayCallOutcome> {
+pub(crate) fn terminal(event: &Value) -> Option<GatewayCallOutcome> {
     (event.get("type")?.as_str()? == "message_stop").then_some(GatewayCallOutcome::Succeeded)
 }
 
 /// Whether stream `event` is a `content_block_delta`.
-pub(super) fn has_content(event: &Value) -> bool {
+pub(crate) fn has_content(event: &Value) -> bool {
     event.get("type").and_then(Value::as_str) == Some("content_block_delta")
 }
 
 /// Usage of a `message_delta` event, or of the message a `message_start`
 /// event carries.
-pub(super) fn event_usage(event: &Value) -> Option<&Value> {
+pub(crate) fn event_usage(event: &Value) -> Option<&Value> {
     event
         .get("usage")
         .or_else(|| event.pointer("/message/usage"))
@@ -552,7 +556,7 @@ pub(super) fn event_usage(event: &Value) -> Option<&Value> {
 
 /// Chat completion usage of a stream's merged usage `object`, or `None` when
 /// it does not decode or overflows.
-pub(super) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
+pub(crate) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
     chat_usage(&AnthropicUsage::deserialize(object).ok()?)
 }
 
@@ -562,7 +566,7 @@ pub(super) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
 /// Pings and block or message boundaries yield nothing. Returns `None` for
 /// thinking, tool, citation, error, and unknown events, which have no
 /// representation.
-pub(super) fn chunks(
+pub(crate) fn chunks(
     chat: &mut ChatChunks,
     mut event: Value,
 ) -> Option<Vec<OpenAiChatStreamChunk>> {
@@ -607,7 +611,7 @@ pub(super) fn chunks(
 
 /// Terminal `error` event of `error` with `message`: a timeout for a passed
 /// deadline, an API error otherwise.
-pub(super) fn error_frame(error: &WyrdError, message: &str) -> Vec<u8> {
+pub(crate) fn error_frame(error: &WyrdError, message: &str) -> Vec<u8> {
     let kind = if matches!(error, WyrdError::GatewayDeadlineExceeded { .. }) {
         "timeout_error"
     } else {
@@ -615,6 +619,11 @@ pub(super) fn error_frame(error: &WyrdError, message: &str) -> Vec<u8> {
     };
     let data = json!({"type": "error", "error": {"type": kind, "message": message}});
     format!("event: error\ndata: {data}\n\n").into_bytes()
+}
+
+/// The provider's message in an Anthropic error `body`, if it carries one.
+pub(crate) fn refusal_message(body: &Value) -> Option<&str> {
+    body.pointer("/error/message")?.as_str()
 }
 
 /// Renders the Anthropic error envelope
@@ -645,3 +654,6 @@ pub fn anthropic_error_body(status: u16, message: &str, code: Option<&str>) -> V
     };
     serde_json::to_value(envelope).unwrap_or(Value::Null)
 }
+
+#[cfg(test)]
+mod tests;

@@ -9,22 +9,22 @@
 use serde_json::value::RawValue;
 use skald_providers::{
     AnthropicClient, GoogleClient, HttpTransport, JevClient, MediaAnswer, OpenAiClient,
-    OpenAiMediaRoute, OpenAiRoute, ProviderByteStream, ProviderError, ProviderResult, RetryPolicy,
-    VertexClient,
+    OpenAiMediaRoute, ProviderByteStream, ProviderError, ProviderResult, RetryPolicy, VertexClient,
 };
 use skald_spec::ProviderRequest;
 use wyrd_spec::gateway::GatewayOperation;
 use wyrd_spec::ids::ModelId;
 
-use super::stream::{ChatChunks, Frames, MediaCapture, relay, relay_media};
-use super::{
-    Answer, BatchAction, IngressDialect, MediaRequest, NativeBody, Prepared, Unmapped, Wire,
-    complete, faithful_embeddings, prepare, refusal,
-};
+use super::stream::{Frames, MediaCapture, relay, relay_media};
+use super::{Answer, NativeBody, Prepared, Unmapped, complete, prepare, refusal};
 use crate::credential::ProviderSecret;
 use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
 };
+use crate::protocols::openai::batch::BatchAction;
+use crate::protocols::openai::media::MediaRequest;
+use crate::protocols::openai::{ChatChunks, embeddings, route};
+use crate::protocols::{IngressDialect, Wire};
 use crate::providers::{BuiltinEndpoints, Connection, Destination, Provider};
 use crate::snapshot::PreparedDeployment;
 use skald_providers::EndpointPolicy;
@@ -321,23 +321,6 @@ impl Client {
     }
 }
 
-/// `OpenAI` raw route of `operation`.
-///
-/// # Errors
-///
-/// Returns [`ProviderError::VariantMismatch`] for an operation without one.
-fn route(operation: GatewayOperation) -> ProviderResult<OpenAiRoute> {
-    match operation {
-        GatewayOperation::ChatCompletions => Ok(OpenAiRoute::ChatCompletions),
-        GatewayOperation::Responses => Ok(OpenAiRoute::Responses),
-        GatewayOperation::Embeddings => Ok(OpenAiRoute::Embeddings),
-        _ => Err(ProviderError::variant_mismatch(
-            "openai",
-            format!("{operation:?}"),
-        )),
-    }
-}
-
 /// Whether `content_type` names JSON, ignoring parameters and case.
 fn json(content_type: &str) -> bool {
     content_type
@@ -363,7 +346,8 @@ const fn refusal_class(status: u16) -> FailureClass {
 /// Attempt evidence of a failed provider exchange.
 ///
 /// A non-redirect status is a refusal relayed with its status and body, with
-/// the attempt's resolved `credential` removed.
+/// the attempt's resolved `credential` removed, its message read as the
+/// `translated` protocol when the call was translated.
 /// Failures before any connection never dispatched. Timeouts, broken
 /// exchanges, redirects (never followed), and undecodable answers may have
 /// reached the provider; an invalid credential header also lands there
@@ -371,7 +355,7 @@ const fn refusal_class(status: u16) -> FailureClass {
 /// problem is likewise treated as possibly reaching the provider.
 fn failure(
     error: ProviderError,
-    translated: bool,
+    translated: Option<Wire>,
     credential: Option<&ProviderSecret>,
 ) -> AttemptResult {
     let class = match error {
@@ -441,33 +425,25 @@ fn media_captured(attempt: &ProviderAttempt<'_>, answer: &MediaAnswer) -> Option
     )
 }
 
-/// Frame relay of a streamed `attempt`: `OpenAI` chat chunks with call `id`
-/// and served `model` for a translated stream, or native passthrough.
-fn frames(attempt: &ProviderAttempt<'_>, translated: bool, id: String, model: &str) -> Frames {
-    if translated {
-        let include_usage = attempt
-            .body
-            .member("stream_options")
-            .is_some_and(|options| {
-                options.get("include_usage") == Some(&serde_json::Value::Bool(true))
-            });
-        let choices = attempt
-            .body
-            .member("n")
-            .and_then(|n| n.as_u64())
-            .map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
-        Frames::Chat(ChatChunks::new(id, model, include_usage, choices))
-    } else {
-        Frames::Native
-    }
-}
-
 impl Client {
     /// Opens the streamed call of `attempt` and relays its `wire` events as
-    /// `frames` within `limit` total bytes.
+    /// `frames`. `limit` bounds the bytes of each buffered event, not of the
+    /// whole stream.
     ///
     /// Usage arrives on the stream itself. A failure to open maps like any
     /// call's, translated when `frames` translate chat chunks.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled: the
+    /// provider exchange needs both, and the relay is spawned on that runtime.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the opening exchange. The provider may
+    /// already have received the request and may bill it, so a cancelled call is
+    /// not known to be unsent. A returned stream outlives this call and ends
+    /// through `attempt`'s deadline or cancellation.
     async fn stream(
         self,
         attempt: &ProviderAttempt<'_>,
@@ -476,7 +452,7 @@ impl Client {
         frames: Frames,
         limit: usize,
     ) -> AttemptResult {
-        let translated = matches!(frames, Frames::Chat(_));
+        let translated = matches!(frames, Frames::Chat(_)).then_some(wire);
         match self.open(attempt.operation, prepared).await {
             Ok(upstream) => AttemptResult::Completed {
                 body: ResponseBody::Events(relay(upstream, wire, frames, limit, attempt)),
@@ -502,6 +478,18 @@ impl Client {
     ///
     /// Speech answers carry no usage. A failure to open maps like any native
     /// call's, since media bodies are never translated.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled: the
+    /// provider exchange needs both, and the relay is spawned on that runtime.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the opening exchange. The provider may
+    /// already have received the request and may bill it, so a cancelled call is
+    /// not known to be unsent. A returned stream outlives this call and ends
+    /// through `attempt`'s deadline or cancellation.
     async fn speak(
         self,
         media: &MediaRequest,
@@ -540,7 +528,7 @@ impl Client {
                     code = error.code(),
                     "gateway provider speech failed to open"
                 );
-                failure(error, false, attempt.credential)
+                failure(error, None, attempt.credential)
             }
         }
     }
@@ -551,6 +539,17 @@ impl Client {
     /// JSON, with its capture projection when selected, and file content keeps
     /// its content type. A failure maps like any
     /// native call's, since Batches bodies are never translated.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled,
+    /// which the provider exchange needs.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the exchange and any partly read answer.
+    /// The provider may already have received the action, which may still take
+    /// effect and be billed.
     async fn lifecycle(
         self,
         action: &BatchAction,
@@ -576,7 +575,7 @@ impl Client {
                     code = error.code(),
                     "gateway batch lifecycle call failed"
                 );
-                failure(error, false, attempt.credential)
+                failure(error, None, attempt.credential)
             }
         }
     }
@@ -639,13 +638,18 @@ impl HttpProviderDispatch {
         };
         // A Jev request is translated only on the Chat Completions
         // pass-through; on its native route it answers in its own dialect.
-        let translated =
-            !matches!(prepared, Prepared::Native(_)) && attempt.ingress == IngressDialect::OpenAi;
         let wire = deployment.provider().protocol(attempt.operation);
+        let translated = (!matches!(prepared, Prepared::Native(_))
+            && attempt.ingress == IngressDialect::OpenAi)
+            .then_some(wire);
         let id = format!("chatcmpl-{}", attempt.call_id.as_uuid().simple());
         let model = attempt.model.as_str();
         if attempt.stream {
-            let frames = frames(&attempt, translated, id, model);
+            let frames = if translated.is_some() {
+                Frames::Chat(ChatChunks::for_body(attempt.body, id, model))
+            } else {
+                Frames::Native
+            };
             let limit = self.transport.config().max_response_bytes;
             return client.stream(&attempt, prepared, wire, frames, limit).await;
         }
@@ -690,12 +694,21 @@ impl HttpProviderDispatch {
                 return failure(error, translated, attempt.credential);
             }
         };
-        let mapped = tracing::debug_span!("gateway.translate", direction = "response")
-            .in_scope(|| complete(response, wire, translated, attempt.capture, &id, model));
+        let mapped =
+            tracing::debug_span!("gateway.translate", direction = "response").in_scope(|| {
+                complete(
+                    response,
+                    wire,
+                    translated.is_some(),
+                    attempt.capture,
+                    &id,
+                    model,
+                )
+            });
         match mapped {
             Ok((body, usage, decoded))
                 if attempt.operation != GatewayOperation::Embeddings
-                    || faithful_embeddings(attempt.body, body.get()) =>
+                    || embeddings::faithful(attempt.body, body.get()) =>
             {
                 AttemptResult::Completed {
                     capture: match decoded {

@@ -1,5 +1,7 @@
 //! `OpenAI` Chat Completions translation to and from Google `GenerateContent`,
-//! shared by the Gemini and Vertex adapters.
+//! shared by the Gemini and Vertex providers, and Gemini [`decisions`].
+
+pub(crate) mod decisions;
 
 use std::collections::{HashMap, HashSet};
 
@@ -23,18 +25,19 @@ use skald_spec::wire::openai_chat::{
 use wyrd_spec::gateway::GatewayCallOutcome;
 use wyrd_spec::gateway::native::{GoogleError, GoogleErrorEnvelope, GoogleErrorInfo};
 
-use super::stream::ChatChunks;
-use super::{TokenCounts, UnsupportedRequest, UsageSubsets, items, present, typed};
+use super::openai::{ChatChunks, chat};
+use super::usage::{TokenCounts, UsageSubsets, typed};
+use super::{UnsupportedRequest, items, present};
 
 /// Adapter name used in rejections.
 const ADAPTER: &str = "google";
 
 /// Members a buffered answer may carry its usage object in, in precedence
 /// order.
-pub(super) const USAGE_NAMES: &[&str] = &["usage_metadata", "usageMetadata"];
+pub(crate) const USAGE_NAMES: &[&str] = &["usage_metadata", "usageMetadata"];
 
 /// Usage subset dimensions `GenerateContent` reports.
-pub(super) const USAGE_SUBSETS: UsageSubsets = &[
+pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
     (
         "cache_read_input_tokens",
         &["/cachedContentTokenCount", "/cached_content_token_count"],
@@ -56,7 +59,7 @@ pub(super) const USAGE_SUBSETS: UsageSubsets = &[
 /// parts, custom or strict tools, allowed-tools choices, disabling parallel
 /// tool calls, a tool result without a matching call, and any other member
 /// without a `GenerateContent` equivalent.
-pub(super) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedRequest> {
+pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedRequest> {
     let OpenAiChatRequestView {
         model: _,
         messages,
@@ -93,8 +96,8 @@ pub(super) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
         top_logprobs,
         extra,
     } = settings;
-    super::streamable(ADAPTER, *stream, stream_options.as_ref(), tools.is_some())?;
-    super::reject_present(
+    chat::streamable(ADAPTER, *stream, stream_options.as_ref(), tools.is_some())?;
+    chat::reject_present(
         ADAPTER,
         &[
             ("parallel_tool_calls", *parallel_tool_calls == Some(false)),
@@ -113,8 +116,8 @@ pub(super) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
             ("top_logprobs", top_logprobs.is_some()),
         ],
     )?;
-    super::reject_extra(ADAPTER, extra)?;
-    let offset = super::system_prefix(messages)?;
+    chat::reject_extra(ADAPTER, extra)?;
+    let offset = chat::system_prefix(messages)?;
     if let Some(OpenAiResponseFormatView::JsonSchema { json_schema }) = response_format
         && (json_schema.schema.is_none() || json_schema.description.is_some())
     {
@@ -127,8 +130,8 @@ pub(super) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
     for (index, message) in messages.iter().enumerate().skip(offset) {
         conversation_message(message, &format!("messages[{index}]"), &mut calls)?;
     }
-    super::function_tools(ADAPTER, tools.as_deref().unwrap_or_default())?;
-    super::tool_choice(ADAPTER, tool_choice.as_ref())
+    chat::function_tools(ADAPTER, tools.as_deref().unwrap_or_default())?;
+    chat::tool_choice(ADAPTER, tool_choice.as_ref())
 }
 
 /// Checks one conversational message that follows the system prefix,
@@ -145,7 +148,7 @@ fn conversation_message<'a>(
     field: &str,
     calls: &mut HashSet<&'a str>,
 ) -> Result<(), UnsupportedRequest> {
-    super::plain_message(message, field)?;
+    chat::plain_message(message, field)?;
     let parts = match message.role {
         "user" => match &message.content {
             None => {
@@ -161,7 +164,7 @@ fn conversation_message<'a>(
                     match part {
                         OpenAiContentPartView::Text { .. } => {}
                         OpenAiContentPartView::ImageUrl { image_url } => {
-                            if !super::image(image_url, &field)? {
+                            if !chat::image(image_url, &field)? {
                                 return Err(UnsupportedRequest::new(
                                     format!("{field}.image_url.url"),
                                     "must be a base64 data URL for the google adapter",
@@ -181,11 +184,11 @@ fn conversation_message<'a>(
             }
         },
         "assistant" => {
-            let text = super::text_only(message.content.as_ref(), field)?;
+            let text = chat::text_only(message.content.as_ref(), field)?;
             let tool_calls = message.tool_calls.as_deref().unwrap_or_default();
             for call in tool_calls {
                 calls.insert(call.id);
-                super::arguments(call, field)?;
+                chat::arguments(call, field)?;
             }
             text || !tool_calls.is_empty()
         }
@@ -196,7 +199,7 @@ fn conversation_message<'a>(
                     "must name a tool call of an earlier assistant message",
                 ));
             }
-            super::text_only(message.content.as_ref(), field)?;
+            chat::text_only(message.content.as_ref(), field)?;
             true
         }
         _ => {
@@ -225,7 +228,7 @@ fn conversation_message<'a>(
 /// call, carrying a JSON-object result as-is or text as `{"content": ...}`.
 /// `n`, penalties, seed, stop sequences, and JSON output map onto the
 /// generation config. Members [`check`] rejects are not represented.
-pub(super) fn request(chat: OpenAiChatRequest) -> GoogleGenerateContentRequest {
+pub(crate) fn request(chat: OpenAiChatRequest) -> GoogleGenerateContentRequest {
     let OpenAiChatRequest {
         messages,
         response_format,
@@ -246,14 +249,14 @@ pub(super) fn request(chat: OpenAiChatRequest) -> GoogleGenerateContentRequest {
         seed,
         ..
     } = settings;
-    let (system, offset) = super::system_text(&messages);
+    let (system, offset) = chat::system_text(&messages);
     let (response_mime_type, response_json_schema) = output(response_format);
     let generation = GoogleGenerationConfig {
         temperature,
         top_p,
         candidate_count: n,
         max_output_tokens: max_completion_tokens.or(max_tokens),
-        stop_sequences: super::stop_sequences(stop),
+        stop_sequences: chat::stop_sequences(stop),
         response_mime_type,
         response_json_schema,
         presence_penalty,
@@ -286,7 +289,7 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
         let (role, parts) = match message.role.as_str() {
             "user" => ("user", user_parts(message.content.as_ref())),
             "assistant" => {
-                let mut parts: Vec<_> = super::text_content(message.content.as_ref())
+                let mut parts: Vec<_> = chat::text_content(message.content.as_ref())
                     .map(|text| GooglePart::Text { text })
                     .into_iter()
                     .collect();
@@ -296,7 +299,7 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
                         function_call: GoogleFunctionCall {
                             id: None,
                             name: call.function.name.clone(),
-                            args: super::arguments_value(call),
+                            args: chat::arguments_value(call),
                         },
                         thought_signature: None,
                     });
@@ -309,7 +312,7 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
                     .as_deref()
                     .and_then(|id| calls.get(id))
                     .map_or_else(String::new, |name| (*name).to_owned());
-                let text = super::text_content(message.content.as_ref()).unwrap_or_default();
+                let text = chat::text_content(message.content.as_ref()).unwrap_or_default();
                 let response = match serde_json::from_str::<Value>(&text) {
                     Ok(object @ Value::Object(_)) => object,
                     _ => json!({"content": text}),
@@ -348,13 +351,11 @@ fn user_parts(content: Option<&OpenAiMessageContent>) -> Vec<GooglePart> {
             .filter_map(|part| match part {
                 OpenAiContentPart::Text { text } => Some(GooglePart::Text { text: text.clone() }),
                 OpenAiContentPart::ImageUrl { image_url } => {
-                    super::data_url(&image_url.url).map(|(mime_type, data)| {
-                        GooglePart::InlineData {
-                            inline_data: GoogleInlineData {
-                                mime_type: mime_type.to_owned(),
-                                data: data.to_owned(),
-                            },
-                        }
+                    chat::data_url(&image_url.url).map(|(mime_type, data)| GooglePart::InlineData {
+                        inline_data: GoogleInlineData {
+                            mime_type: mime_type.to_owned(),
+                            data: data.to_owned(),
+                        },
                     })
                 }
                 OpenAiContentPart::InputAudio { .. } | OpenAiContentPart::File { .. } => None,
@@ -379,7 +380,7 @@ fn translate_tools(tools: Vec<OpenAiTool>) -> Vec<GoogleTool> {
             } => Some(GoogleFunctionDeclaration::json_schema(
                 name,
                 description,
-                super::parameters(parameters),
+                chat::parameters(parameters),
             )),
             OpenAiTool::Custom { .. } => None,
         })
@@ -431,7 +432,7 @@ fn output(format: Option<OpenAiResponseFormat>) -> (Option<String>, Option<Share
 ///
 /// Returns `None` without candidates, for other part kinds, or for a missing
 /// or unrepresentable finish reason.
-pub(super) fn response(
+pub(crate) fn response(
     native: GoogleGenerateContentResponse,
     id: &str,
     model: &str,
@@ -477,7 +478,7 @@ pub(super) fn response(
     Some(OpenAiChatResponse {
         id: id.to_owned(),
         object: "chat.completion".to_owned(),
-        created: super::now(),
+        created: chat::now(),
         model: model.to_owned(),
         choices,
         usage: native.usage_metadata.as_ref().and_then(chat_usage),
@@ -532,7 +533,7 @@ fn output_tokens(usage: &GoogleUsageMetadata) -> Option<u64> {
 
 /// Token totals of a usage `object`, or `None` when it does not decode or its
 /// output overflows.
-pub(super) fn counts(object: &Value) -> Option<TokenCounts> {
+pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
     let (usage, json) = typed::<GoogleUsageMetadata>(object)?;
     Some(TokenCounts {
         input: usage.prompt_token_count,
@@ -543,7 +544,7 @@ pub(super) fn counts(object: &Value) -> Option<TokenCounts> {
 
 /// Success when stream `event` has candidates and every one carries a finish
 /// reason, which is how a `GenerateContent` stream ends.
-pub(super) fn terminal(event: &Value) -> Option<GatewayCallOutcome> {
+pub(crate) fn terminal(event: &Value) -> Option<GatewayCallOutcome> {
     let candidates = items(event.get("candidates"));
     (!candidates.is_empty()
         && candidates.iter().all(|candidate| {
@@ -553,7 +554,7 @@ pub(super) fn terminal(event: &Value) -> Option<GatewayCallOutcome> {
 }
 
 /// Whether a candidate part of stream `event` holds text or a function call.
-pub(super) fn has_content(event: &Value) -> bool {
+pub(crate) fn has_content(event: &Value) -> bool {
     items(event.get("candidates")).iter().any(|candidate| {
         items(candidate.pointer("/content/parts"))
             .iter()
@@ -566,7 +567,7 @@ pub(super) fn has_content(event: &Value) -> bool {
 }
 
 /// Usage metadata of one stream `event`.
-pub(super) fn event_usage(event: &Value) -> Option<&Value> {
+pub(crate) fn event_usage(event: &Value) -> Option<&Value> {
     event
         .get("usageMetadata")
         .or_else(|| event.get("usage_metadata"))
@@ -574,7 +575,7 @@ pub(super) fn event_usage(event: &Value) -> Option<&Value> {
 
 /// Chat completion usage of a stream's merged usage `object`, or `None` when
 /// it does not decode or overflows.
-pub(super) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
+pub(crate) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
     chat_usage(&GoogleUsageMetadata::deserialize(object).ok()?)
 }
 
@@ -584,7 +585,7 @@ pub(super) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
 /// Returns `None` for an event that is not a `GenerateContent` answer, a
 /// candidate beyond the choices the caller asked for, and other parts or
 /// finish reasons a chat completion cannot represent.
-pub(super) fn chunks(chat: &mut ChatChunks, event: Value) -> Option<Vec<OpenAiChatStreamChunk>> {
+pub(crate) fn chunks(chat: &mut ChatChunks, event: Value) -> Option<Vec<OpenAiChatStreamChunk>> {
     let native: GoogleGenerateContentResponse = serde_json::from_value(event).ok()?;
     let mut chunks = Vec::with_capacity(native.candidates.len());
     for (position, candidate) in native.candidates.into_iter().enumerate() {
@@ -606,6 +607,11 @@ pub(super) fn chunks(chat: &mut ChatChunks, event: Value) -> Option<Vec<OpenAiCh
         chunks.push(chat.chunk(index, (!content.is_empty()).then_some(content), finish)?);
     }
     Some(chunks)
+}
+
+/// The provider's message in a Google error `body`, if it carries one.
+pub(crate) fn refusal_message(body: &Value) -> Option<&str> {
+    body.pointer("/error/message")?.as_str()
 }
 
 /// Renders the Google error envelope `{"error": {code, message, status,
@@ -642,3 +648,6 @@ pub fn google_error_body(status: u16, message: &str, code: &str) -> Value {
     };
     serde_json::to_value(envelope).unwrap_or(Value::Null)
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

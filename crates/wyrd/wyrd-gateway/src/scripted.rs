@@ -17,7 +17,9 @@ use wyrd_runtime::resources::WorkContext;
 
 use crate::adapter::HttpProviderDispatch;
 use crate::credential::{CredentialResolver, ProviderSecret};
-use crate::engine::{AttemptResult, GatewayEngine, ProviderAttempt};
+use crate::engine::{
+    AttemptResult, AttemptUsage, GatewayEngine, JsonAnswer, ProviderAttempt, ResponseBody,
+};
 use crate::health::DeploymentHealth;
 use crate::providers::BuiltinEndpoints;
 
@@ -31,6 +33,80 @@ pub enum Step {
     /// Never returns, so only the caller's deadline or cancellation ends the
     /// attempt.
     Hang,
+}
+
+/// Step played by every attempt past the queue.
+///
+/// It holds only answers that can be copied for each attempt, so a one-shot
+/// stream is refused when the script is built, not mid-test.
+enum Repeated {
+    /// Repeats [`Step::Return`].
+    Return(Answer),
+    /// Repeats [`Step::Park`].
+    Park(Answer),
+    /// Repeats [`Step::Hang`].
+    Hang,
+}
+
+/// Completed JSON answer a [`Repeated`] step copies for each attempt.
+struct Answer {
+    /// Operation response body.
+    body: JsonAnswer,
+    /// Usage evidence of the answer.
+    usage: AttemptUsage,
+}
+
+impl Repeated {
+    /// The step of the next attempt past the queue.
+    fn step(&self) -> Step {
+        match self {
+            Self::Return(answer) => Step::Return(answer.result()),
+            Self::Park(answer) => Step::Park(answer.result()),
+            Self::Hang => Step::Hang,
+        }
+    }
+}
+
+impl From<Step> for Repeated {
+    /// Keeps `step` in its repeatable form.
+    ///
+    /// # Panics
+    /// Panics when `step` carries anything but an uncaptured JSON completion.
+    fn from(step: Step) -> Self {
+        match step {
+            Step::Return(result) => Self::Return(result.into()),
+            Step::Park(result) => Self::Park(result.into()),
+            Step::Hang => Self::Hang,
+        }
+    }
+}
+
+impl Answer {
+    /// A fresh result carrying this answer.
+    fn result(&self) -> AttemptResult {
+        AttemptResult::Completed {
+            body: ResponseBody::Json(self.body.clone()),
+            usage: self.usage.clone(),
+            capture: None,
+        }
+    }
+}
+
+impl From<AttemptResult> for Answer {
+    /// Takes the answer of `result`.
+    ///
+    /// # Panics
+    /// Panics when `result` is not a JSON completion without a capture.
+    fn from(result: AttemptResult) -> Self {
+        match result {
+            AttemptResult::Completed {
+                body: ResponseBody::Json(body),
+                usage,
+                capture: None,
+            } => Self { body, usage },
+            other => panic!("only an uncaptured JSON completion repeats, not {other:?}"),
+        }
+    }
 }
 
 /// What one dispatched attempt carried.
@@ -64,8 +140,8 @@ struct Progress {
 pub struct Scripted {
     /// Queue and record, advanced under one lock.
     progress: Mutex<Progress>,
-    /// Builds the step of each attempt past the queue.
-    repeated: fn() -> Step,
+    /// Step of each attempt past the queue.
+    repeated: Repeated,
     /// One permit per attempt parked and not yet awaited by the test.
     entered: Semaphore,
     /// One permit per parked attempt the test released.
@@ -76,15 +152,26 @@ impl Scripted {
     /// Builds an empty shared script whose unscripted attempts hang.
     #[must_use]
     pub fn shared() -> Arc<Self> {
-        Self::repeating(|| Step::Hang)
+        Self::past_queue(Repeated::Hang)
     }
 
-    /// Builds a shared script whose every unscripted attempt plays `step`.
+    /// Builds a shared script whose every unscripted attempt plays the step
+    /// `step` builds; it is called once, here.
+    ///
+    /// # Panics
+    /// Panics when the step carries anything but a JSON completion without a
+    /// capture, the only result a script repeats. Queue any other with
+    /// [`Self::push`].
     #[must_use]
-    pub fn repeating(step: fn() -> Step) -> Arc<Self> {
+    pub fn repeating(step: impl FnOnce() -> Step) -> Arc<Self> {
+        Self::past_queue(step().into())
+    }
+
+    /// Builds an empty shared script playing `repeated` past its queue.
+    fn past_queue(repeated: Repeated) -> Arc<Self> {
         Arc::new(Self {
             progress: Mutex::default(),
-            repeated: step,
+            repeated,
             entered: Semaphore::new(0),
             released: Semaphore::new(0),
         })
@@ -167,7 +254,7 @@ impl Scripted {
             progress.observed.push(observed);
             progress.script.pop_front()
         };
-        match step.unwrap_or_else(self.repeated) {
+        match step.unwrap_or_else(|| self.repeated.step()) {
             Step::Return(result) => result,
             Step::Park(result) => {
                 self.entered.add_permits(1);

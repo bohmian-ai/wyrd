@@ -43,9 +43,12 @@ use wyrd_spec::ids::{ModelId, ProviderDeploymentName};
 use skald_providers::MediaAnswer;
 use skald_providers::exchange::{self, Exchange, Waits};
 
-use crate::adapter::{BatchAction, HttpProviderDispatch, IngressDialect, MediaRequest};
+use crate::adapter::HttpProviderDispatch;
 use crate::credential::{CredentialError, CredentialResolver, ProviderSecret};
 use crate::health::DeploymentHealth;
+use crate::protocols::IngressDialect;
+use crate::protocols::openai::batch::BatchAction;
+use crate::protocols::openai::media::MediaRequest;
 use crate::request::RequestJson;
 use crate::routing::{CallPlan, PlannedCandidate};
 #[cfg(any(test, feature = "test-support"))]

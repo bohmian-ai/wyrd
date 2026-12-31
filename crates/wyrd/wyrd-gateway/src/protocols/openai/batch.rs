@@ -33,6 +33,10 @@ pub struct BatchInput {
 
 impl Debug for BatchInput {
     /// Formats the input with its line count instead of its requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`fmt::Error`] when the formatter refuses the output.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("BatchInput")
             .field("model", &self.model)
@@ -123,6 +127,11 @@ impl BatchInput {
     /// Each line is written straight into a file buffer reserved from the
     /// lines' length hints with its body's model applied as it serializes, so
     /// no line is copied or encoded twice.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a line does not serialize, which [`Self::parse`] rules out:
+    /// every line is a decoded JSON value, and writing to memory cannot fail.
     fn native(&self, native: &str) -> Vec<u8> {
         let hint = self
             .lines
@@ -150,6 +159,10 @@ struct NativeLine<'a> {
 impl Serialize for NativeLine<'_> {
     /// Serializes every member as parsed except `body`, which serializes
     /// through [`RequestBody`] with the native model applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serializer's error.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Value::Object(members) = self.line else {
             return self.line.serialize(serializer);
@@ -192,6 +205,11 @@ pub enum BatchAction {
 impl BatchAction {
     /// Skald route of the action and, for an upload, its input file rewritten
     /// to the `native` model.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an upload's line does not serialize, which
+    /// [`BatchInput::parse`] rules out.
     pub(crate) fn route(&self, native: &str) -> (OpenAiBatchRoute, Option<UploadFile>) {
         match self {
             Self::UploadFile { filename, input } => (

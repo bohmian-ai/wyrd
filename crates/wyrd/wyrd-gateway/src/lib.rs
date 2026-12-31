@@ -18,6 +18,7 @@ mod engine;
 mod health;
 mod managed;
 mod pricing;
+mod protocols;
 mod providers;
 mod request;
 mod routing;
@@ -26,10 +27,7 @@ mod scripted;
 mod snapshot;
 mod vault;
 
-pub use adapter::{
-    BATCH_ENDPOINTS, BatchAction, BatchInput, HttpProviderDispatch, IngressDialect, MediaRequest,
-    UnsupportedRequest, anthropic_error_body, google_error_body, openai_error_body,
-};
+pub use adapter::HttpProviderDispatch;
 pub use charges::{CycleCharges, ingress_overage, prorate};
 pub use credential::{CredentialError, CredentialResolver, ProviderSecret};
 pub use engine::{
@@ -44,6 +42,12 @@ pub use pricing::{
     GatewayCost, PRICE_CATALOG_SOURCE, PriceBook, PriceCatalog, PriceCatalogError, PricedModel,
     PricingContext,
 };
+pub use protocols::anthropic::anthropic_error_body;
+pub use protocols::google::google_error_body;
+pub use protocols::openai::batch::{BATCH_ENDPOINTS, BatchAction, BatchInput};
+pub use protocols::openai::media::MediaRequest;
+pub use protocols::openai::openai_error_body;
+pub use protocols::{IngressDialect, UnsupportedRequest};
 pub use providers::BuiltinEndpoints;
 pub use request::RequestJson;
 pub use routing::{CallPlan, PlannedCandidate};

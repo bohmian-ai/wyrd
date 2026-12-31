@@ -7,7 +7,7 @@ use skald_spec::ProviderName;
 use wyrd_spec::gateway::{ProviderAuth, VertexLocation};
 
 use super::Connection;
-use crate::adapter::Wire;
+use crate::protocols::Wire;
 
 /// A deployment served by Vertex AI.
 #[derive(Debug, PartialEq, Eq)]

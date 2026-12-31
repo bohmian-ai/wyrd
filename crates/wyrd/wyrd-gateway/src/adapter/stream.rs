@@ -29,20 +29,20 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use skald_providers::stream::SseDecoder;
 use skald_providers::{MediaAnswer, ProviderByteStream};
-use skald_spec::wire::openai_chat::{
-    OpenAiChatChoiceDelta, OpenAiChatStreamChoice, OpenAiChatStreamChunk, OpenAiUsage,
-};
+use skald_spec::wire::openai_chat::OpenAiChatStreamChunk;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{GATEWAY_JSON_MAX_BYTES, GatewayCallOutcome};
 
-use super::{Wire, counted};
 use crate::credential::ProviderSecret;
 use crate::engine::{
     AttemptUsage, EventStream, Frame, ProviderAttempt, ResponseCapture, StreamEnd,
 };
+use crate::protocols::Wire;
+use crate::protocols::openai::{ChatChunks, DONE_FRAME};
+use crate::protocols::usage::counted;
 use wyrd_runtime::resources::{ByteCharge, Inherited};
 
 /// Frames buffered between the upstream reader and the caller; once full,
@@ -58,9 +58,6 @@ pub(crate) const FRAME_BYTES: usize = 64 * 1024;
 /// so further new members a provider sends are ignored while those kept
 /// still update.
 const USAGE_MEMBERS: usize = 32;
-
-/// The terminal frame of a successful Chat Completions stream.
-pub(crate) const DONE_FRAME: &[u8] = b"data: [DONE]\n\n";
 
 /// Longest wait to hand a terminal error frame to a caller that is not
 /// reading; past it the stream stays unterminated and the caller aborts.
@@ -278,102 +275,6 @@ enum Ended {
     },
     /// The caller dropped the stream; nobody is left to tell.
     Detached,
-}
-
-/// Translation state of one chat completion chunk stream.
-pub(crate) struct ChatChunks {
-    /// Chunk identifier, until the provider's own id is adopted.
-    id: String,
-    /// Model named in every chunk.
-    model: String,
-    /// Creation time shared by every chunk.
-    created: u64,
-    /// Whether the caller asked for a final usage chunk.
-    include_usage: bool,
-    /// Choices the caller asked for, `n`; a provider choice index at or
-    /// beyond it is a protocol failure.
-    choices: u32,
-    /// Choice indexes whose first chunk already carried the assistant role,
-    /// at most `choices` of them.
-    started: Vec<u32>,
-}
-
-impl ChatChunks {
-    /// Starts a chunk stream named `id` for `model` relaying `choices`
-    /// choices, at least one.
-    pub(crate) fn new(id: String, model: &str, include_usage: bool, choices: u32) -> Self {
-        Self {
-            id,
-            model: model.to_owned(),
-            created: super::now(),
-            include_usage,
-            choices: choices.max(1),
-            started: Vec::new(),
-        }
-    }
-
-    /// Names every later chunk `id`, the provider's identifier of the answer.
-    pub(super) fn adopt_id(&mut self, id: String) {
-        self.id = id;
-    }
-
-    /// Chunk of choice `index` carrying `content` and `finish`; the choice's
-    /// first chunk also announces the assistant role.
-    ///
-    /// Returns `None` for an `index` the caller did not ask for, which bounds
-    /// the choices one stream remembers.
-    pub(super) fn chunk(
-        &mut self,
-        index: u32,
-        content: Option<String>,
-        finish: Option<&str>,
-    ) -> Option<OpenAiChatStreamChunk> {
-        if index >= self.choices {
-            return None;
-        }
-        let role = (!self.started.contains(&index)).then(|| {
-            self.started.push(index);
-            "assistant".to_owned()
-        });
-        Some(self.envelope(
-            vec![OpenAiChatStreamChoice {
-                index,
-                delta: OpenAiChatChoiceDelta {
-                    role,
-                    content,
-                    ..OpenAiChatChoiceDelta::default()
-                },
-                finish_reason: finish.map(str::to_owned),
-                logprobs: None,
-            }],
-            None,
-        ))
-    }
-
-    /// Chunk envelope around `choices` and `usage`.
-    fn envelope(
-        &self,
-        choices: Vec<OpenAiChatStreamChoice>,
-        usage: Option<OpenAiUsage>,
-    ) -> OpenAiChatStreamChunk {
-        OpenAiChatStreamChunk {
-            id: self.id.clone(),
-            object: "chat.completion.chunk".to_owned(),
-            created: self.created,
-            model: self.model.clone(),
-            choices,
-            usage,
-        }
-    }
-
-    /// Final usage chunk from the `merged` usage of a `wire` stream, when the
-    /// caller asked for one and the usage decodes.
-    fn usage(&self, wire: Wire, merged: &Value) -> Option<OpenAiChatStreamChunk> {
-        if !self.include_usage {
-            return None;
-        }
-        Some(self.envelope(Vec::new(), Some(wire.chat_usage(merged)?)))
-    }
 }
 
 /// Relays a raw media answer, such as generated speech, chunk by chunk from a
@@ -929,93 +830,6 @@ mod tests {
     use wyrd_runtime::resources::ByteLedger;
 
     use super::{MediaCapture, StreamCapture, USAGE_MEMBERS, Wire, merge_usage};
-
-    /// Answer deltas, tool calls, and Google parts count as first content;
-    /// role-only, usage-only, empty, and lifecycle events do not.
-    #[test]
-    fn first_content_is_an_answer_delta_not_a_lifecycle_event() {
-        let content = [
-            (
-                Wire::OpenAi,
-                json!({"choices": [{"delta": {"content": "Hi"}}]}),
-            ),
-            (
-                Wire::OpenAi,
-                json!({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]}),
-            ),
-            (
-                Wire::OpenAiResponses,
-                json!({"type": "response.output_text.delta", "delta": "Hi"}),
-            ),
-            (
-                Wire::Anthropic,
-                json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}),
-            ),
-            (
-                Wire::Google,
-                json!({"candidates": [{"content": {"parts": [{"text": "Hi"}]}}]}),
-            ),
-            (
-                Wire::Google,
-                json!({"candidates": [{"content": {"parts": [{"functionCall": {"name": "f"}}]}}]}),
-            ),
-        ];
-        let lifecycle = [
-            (
-                Wire::OpenAi,
-                json!({"choices": [{"delta": {"role": "assistant", "content": ""}}]}),
-            ),
-            (
-                Wire::OpenAi,
-                json!({"choices": [], "usage": {"prompt_tokens": 1}}),
-            ),
-            (
-                Wire::OpenAiResponses,
-                json!({"type": "response.created", "response": {}}),
-            ),
-            (
-                Wire::OpenAiResponses,
-                json!({"type": "response.output_text.delta", "delta": ""}),
-            ),
-            (
-                Wire::Anthropic,
-                json!({"type": "message_start", "message": {}}),
-            ),
-            (
-                Wire::Anthropic,
-                json!({"type": "content_block_start", "content_block": {"type": "text", "text": ""}}),
-            ),
-            (
-                Wire::Google,
-                json!({"candidates": [{"content": {"parts": [{"text": ""}]}}]}),
-            ),
-            (Wire::Jev, json!({"answer": "Hi"})),
-        ];
-        for (wire, event) in content {
-            assert!(wire.has_content(&event), "{event}");
-        }
-        for (wire, event) in lifecycle {
-            assert!(!wire.has_content(&event), "{event}");
-        }
-    }
-
-    /// Provider token counts whose total overflows leave a translated stream
-    /// without a usage chunk instead of reporting a wrapped total.
-    #[test]
-    fn overflowing_provider_counts_have_no_chat_usage() {
-        for (wire, usage) in [
-            (
-                Wire::Anthropic,
-                json!({"input_tokens": u64::MAX, "output_tokens": 1}),
-            ),
-            (
-                Wire::Google,
-                json!({"promptTokenCount": u64::MAX, "candidatesTokenCount": 1}),
-            ),
-        ] {
-            assert!(wire.chat_usage(&usage).is_none(), "{usage}");
-        }
-    }
 
     /// A provider sending a new usage member in every event cannot grow what
     /// the relay remembers past [`USAGE_MEMBERS`], and a remembered member

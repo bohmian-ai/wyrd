@@ -1,0 +1,39 @@
+//! Gemini Decisions request bounds and usage.
+//!
+//! Decisions bodies and answers pass through natively and never stream.
+
+use serde_json::Value;
+use skald_spec::wire::google_decisions::{GoogleDecisionsRequestView, GoogleDecisionsUsage};
+
+use crate::protocols::UnsupportedRequest;
+use crate::protocols::usage::{TokenCounts, typed};
+use crate::request::RequestJson;
+
+/// Checks a native Decisions `body` on its borrowed projection, applying the
+/// documented Google bounds with the deployment's native `model`; the body
+/// itself then forwards natively, never decoded into an owned request.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming `body` when it is not a Decisions
+/// request (unknown members, generation options and tools included), or the
+/// member that breaks a documented bound.
+pub(crate) fn check(body: &RequestJson, model: &str) -> Result<(), UnsupportedRequest> {
+    let mut request = body.view::<GoogleDecisionsRequestView>().map_err(|error| {
+        UnsupportedRequest::new("body", format!("is not a valid Decisions request: {error}"))
+    })?;
+    request.model = model;
+    request
+        .validate()
+        .map_err(|error| UnsupportedRequest::new(error.field, error.reason))
+}
+
+/// Token totals of a Decisions usage `object`, or `None` when it does not
+/// decode.
+pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
+    typed::<GoogleDecisionsUsage>(object).map(|(usage, json)| TokenCounts {
+        input: usage.total_input_tokens,
+        output: Some(usage.total_output_tokens),
+        json,
+    })
+}

@@ -139,3 +139,23 @@ files fit within 1,387 physical lines (<= 2,500 cap), workspace lint
 inheritance and 110 -> 110 discovery parity hold, and executable logic is
 unchanged. Pre-existing unrelated `wyrd-server-gateway` rustdoc links (V10)
 remain disclosed outside this slice.
+
+## TASK-006 · PASS
+
+Codex Astra 6.3 at medium effort applied `wyrd-task-review` to pinned candidate
+`ab0eaf6386..924d3e82b4` (repair delta `5834908970..924d3e82b4`) on branch
+`wyrd/gateway-architecture/TASK-006`, cleanly rebased onto `origin/main`
+(`251a114783`) with zero conflicts and verified compiling against `TASK-007`.
+
+Both Round 1 blocking findings and the cost-table advisory are closed with zero
+remaining blockers: `Scripted` replaces indirect `repeated: fn() -> Step` with
+an exhaustive `Repeated` enum leaving zero function pointers across `wyrd-gateway`
+while preserving return, park, release, and hang semantics across all seven
+callers; grouped production rustdoc fixes (`BatchInput::fmt` `# Errors`,
+`Client::stream` per-event limit, `stream`/`speak`/`lifecycle` `# Panics` and
+`# Cancellation`, and `Target`/`check` Jev ownership qualification) and the
+translated-event cost-table qualification are complete. Protocol extraction
+under `wyrd-gateway/src/protocols/`, removal of former adapter implementations,
+`adapter/tests.rs` split (4,963 -> 1,903; max 1,903 <= 2,500 across 41 files),
+93 -> 94 discovery parity with the new falsifiable Google refusal test, stock
+SDK journeys, and hot-path invariants passed.

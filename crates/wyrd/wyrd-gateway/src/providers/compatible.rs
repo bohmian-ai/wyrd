@@ -9,7 +9,7 @@ use url::Url;
 use wyrd_spec::gateway::{GatewayOperation, ProviderAuth};
 
 use super::{Connection, OpenAi};
-use crate::adapter::Wire;
+use crate::protocols::Wire;
 
 /// A deployment served by the endpoint its tenant configured.
 ///

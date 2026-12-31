@@ -79,6 +79,9 @@ These are not open for discussion in a task or review.
   all three. Never use cgroups, namespaces, Landlock, seccomp, `/proc`,
   `prlimit`, credential switching, sandbox-exec, or `cfg(target_os)` gating;
   implement portably and report the platform-specific request as invalid.
+  **Benchmark exception.** Benchmark tooling may read Linux `/proc` and
+  cgroup metrics for resource measurement. This exception permits no
+  writes, resource enforcement or changes to production behavior.
 - **Deployment.** Self-hosted, multi-tenant SaaS, and single-tenant
   enterprise cloud share one code path with full tenant separation.
   "Single-server" means one logical `wyrd-server` surface, possibly many

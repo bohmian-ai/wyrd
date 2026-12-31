@@ -2,53 +2,27 @@
 
 Status: finalized
 
-A developer can already discard a verification engine and resume a queued
-graph from a readable checkpoint. The remaining risk is paying twice for
-an answer the queue has selected. A replacement must recover that exact
-answer or wait until it can. Every reader must agree on the winning result,
-even after the queue row is gone.
+A replacement worker resumes only the history selected by the queue.
+Every reader must agree on the winning result after the queue row is gone.
 
 [Roadmap](roadmap.md) · [Target architecture and flows](architecture.html)
 
 ## What works on main
 
-[Verification runtime](../../completed/2026/verification-runtime.md) landed
-in #308. The [server](../../../crates/wyrd/wyrd-server-verification/src/runtime.rs)
-builds one engine for direct and queued work. Its accepted evidence covers
-caller parity, authority, File identity, dependency isolation and boundary
-costs. The build timing was diagnostic. Comparative gains remain unverified.
+[Runtime](../../completed/2026/verification-runtime.md) put direct and queued
+work on one engine. [Replay](../../completed/2026/verification-replay.md)
+and [storage](../../completed/2026/verification-storage.md) replaced cumulative
+snapshots with selected incremental history. [Retirement](../../completed/2026/verification-retirement.md)
+removes eligible jobs once publication is proven. [Closeout](../../completed/2026/verification-engine-closeout.md)
+confirmed the combined behavior on `main`. Comparative performance remains
+unverified.
 
-In the [restart journey](../../../crates/vala/vala-verify/src/engine/tests/worker.rs#L527),
-a worker spends one Agent invocation on `review` and stops before parking
-commits. A fresh engine receives the stored rows and checkpoints. It calls
-only `publish`. The two calls exhaust the Agent budget, so `announce` fails
-without an attempt. Spend and ordered results match uninterrupted execution.
-
-That journey supplies the latest checkpoint. On reclaim,
-[Vala](../../../crates/vala/vala-verify/src/claim.rs#L735) asks the
-[host](../../../crates/wyrd/wyrd-server-verification/src/runner.rs#L191)
-for the newest readable revision. [History](../../../crates/vala/vala-verify-history/src/lib.rs#L21)
-restores a complete snapshot, starting fresh if a successful read returns
-none. The worker cannot distinguish an older visible snapshot from the
-latest committed work. Rewriting accumulated state also repeats early values
-on every flush.
-
-## First useful result
-
-Extend that journey through the same worker with in-memory resources.
-Give the replacement a claim selecting revision 8 and its digest, with the
-`review` answer in 8. Expose only revisions 1–7, then a different 8.
-Neither read may start a model call, consume a graph attempt or reset the
-deadline, even on the final claim. Once the exact chain is available,
-`publish` runs next and the original spend, identities and ordered outcome
-must match. A successful final verdict alone would miss a repeated call.
-
-A revision number alone cannot distinguish competing writes. A selected
-snapshot could resolve that ambiguity but still copies old values at each
-flush. Selecting incremental facts addresses both failures. It costs a
-fenced queue update and full chain validation on recovery. Prove recovery
-in isolation first. Only storage activation extends this guarantee to
-hosted workers. Calls made before selection can still repeat and incur spend.
+In the [hosted restart journey](../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_durable_verifier_work/selected_progress.rs#L978),
+a worker runs `review` and loses its lease. The replacement sees only an
+older revision, then a sibling with the right revision number and wrong
+digest. Neither spends an attempt or extends the deadline. Once the selected
+history is visible and approval arrives, only `publish` runs. Calls made
+before selection may still repeat and incur spend.
 
 ## Who makes each decision
 
@@ -156,10 +130,13 @@ the row. Demonstrate two cohorts draining, including delayed publication
 and WAL handoff. Account for retained rows by reason and age, receipts,
 reclaimable WAL and unused history bytes.
 
-**Rebuild acceptance** combines the merged evidence with a fresh installation,
-unchanged migration rerun, direct execution, queued restart after selection,
-settlement, retirement and authorized readback. Run the agreed aggregate
-`mise run gate` once at closeout. Release and deployment remain separate.
+**Rebuild acceptance** passed at `3ae3a8f55`. The [integrated evidence](../../completed/2026/verification-engine-closeout.md#acceptance-evidence)
+covers fresh installation, unchanged migration rerun, direct execution,
+queued restart after selection, settlement, retirement and authorized and
+denied readback. The maintainer selected complete affected journeys under
+[TESTING.md](../../../TESTING.md#which-lane-do-i-run). The Board fixture
+repair changed only browser tests, so the other results from `b512c18e2`
+still applied. CI, release and deployment keep their own requirements.
 
 ## Read and wait budgets
 
@@ -221,8 +198,9 @@ authorization. Report missing measurements as unverified.
 
 | Decision | Evidence when requested |
 |---|---|
-| Standalone replay | Time to next action, bytes read and peak retained memory as depth and duplicate volume increase. Hosted runs still use the old protocol. |
-| Storage activation | Full clean VALID `mise run benchmark:l1:verification` sweep, including canonical fanout and per-SDK client p99 at 3,000 requests/s. Measure a single Assert and queued single-step and multi-step settlement separately where routine cases lack coverage. |
+| Verification L1 | Follow the [seven finalized routine cases](../../active/verification-benchmarks/design/notes.md#seven-routine-cases). Report empty-engine speed, the shared SDK rate meeting client p99 < 2 ms and server p99 < 500 µs, durable completions at depth 64 and mixed performance under the same latency limits. |
+| Standalone replay | Time to next action, bytes read and peak retained memory as depth and duplicate volume increase. |
+| Storage activation | Full clean VALID L1 verification sweep, including canonical fanout and per-SDK client p99 at 3,000 requests/s. Measure a single Assert and queued single-step and multi-step settlement separately where routine cases lack coverage. |
 | Retirement | Measure affected cleanup and retained reads. Reuse unchanged hosted results. |
 | Throughput | Demonstrate more direct completions/s or lower client p99 at matched load against storage activation or newer comparable history. Confirm with the full clean VALID sweep. |
 
@@ -242,7 +220,7 @@ client latency. Exclude warmup, retries, submission acknowledgements and
 drain-only work from capacity. Reconcile all offered work and verify exact
 verdicts, identities and reconstructed detail after drain.
 
-At rebuild closeout compare 20 alternating warm edits per class against
+When build performance is authorized for measurement, compare 20 alternating warm edits per class against
 matched saved timings for graph readiness, history decode, provider verdict
 conversion and retry or settlement. Record rebuilt units, samples, median
 and p95. Require a **25% reduction** in summed matched medians and at most
@@ -252,7 +230,21 @@ lifecycle while evaluation and history stay fresh.
 
 ## Decision record
 
-The maintainer retained the five-change sequence after runtime acceptance.
+The maintainer selected one [Verification and Gateway benchmark packet](../../active/verification-benchmarks/design/notes.md)
+covering both L1 suites, the [public Gateway comparison](../../active/verification-benchmarks/design/gateway.md#public-gateway-leaderboard)
+and L2 retirement. The [finalized acceptance boundary](../../active/verification-benchmarks/design/notes.md#integrated-acceptance)
+requires a local unranked leaderboard smoke on macOS arm64. Official
+measurements and publication follow separately on authorization.
+Establish a measured Verification baseline before change 5. Carry the
+Bifrost Fast/Full convention into verification. Follow the
+[mixed-load baseline](../../active/verification-benchmarks/design/notes.md#mixed-load-baseline)
+to confirm the solo queue rate independently and hold mixed traffic fixed
+across builds. [Verify the harness on macOS arm64](../../active/verification-benchmarks/design/notes.md#task-acceptance-on-macos)
+and keep those results local. Reserve qualifying Verification history for
+complete, clean, unprofiled VALID Full sweeps with a confirmed reference
+on the designated Linux benchmark host.
+Retire L2 execution across all engines. Compare only matching clocks and
+modes. Preserve the performance objectives above.
 The original revision 7 packet is preserved in Git at
 `a0674798cbaa3b8c57315b333e7f46a00d019d0b`. Its eight proposed tasks, combined-branch preparation
 and baseline procedure are retired. Use the current architecture and

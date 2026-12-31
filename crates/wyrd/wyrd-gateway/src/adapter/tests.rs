@@ -27,8 +27,8 @@ use super::{
 use crate::RequestJson;
 use crate::credential::ProviderSecret;
 use crate::engine::{
-    AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ProviderDispatch, ResponseBody,
-    ResponseCapture, StreamEnd,
+    AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
+    StreamEnd,
 };
 use skald_providers::EndpointPolicy;
 

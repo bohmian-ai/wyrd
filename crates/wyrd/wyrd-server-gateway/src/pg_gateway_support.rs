@@ -1,23 +1,21 @@
 //! Test-only Gateway fixture mechanics shared by the Postgres-backed gateway
 //! cases here and in the crates that drive the gateway through their own
-//! owners: scripted provider dispatches, a serving replica's background work,
+//! owners: gateway composition, a serving replica's background work,
 //! callers, configuration, and settlement.
 //!
 //! The consuming test module owns its database fixture and state; nothing
 //! here names one.
 
-use std::collections::{BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, Semaphore, mpsc};
 use uuid::Uuid;
 use wyrd_gateway::{
-    AttemptResult, AttemptUsage, CredentialResolver, DeploymentHealth, FailureClass, GatewayEngine,
-    IngressDialect, ProviderAttempt, ProviderDispatch, ProviderSecret, ResponseBody,
+    AttemptResult, AttemptUsage, FailureClass, GatewayEngine, IngressDialect, ResponseBody,
 };
+pub use wyrd_gateway::{Scripted, Step};
 use wyrd_kms::WyrdKms;
 use wyrd_runtime::{Permission, PermissionSet, Principal, PrincipalId, PrincipalKind};
 use wyrd_server_auth::Caller;
@@ -40,23 +38,17 @@ use crate::state::GatewayState;
 use crate::{GatewayAdministration, GatewayCallRequest};
 
 /// A Gateway owner over the default configuration and the offline price
-/// catalog whose engine sends every attempt to `dispatch` and whose snapshot
-/// loads open managed secrets through `kms`.
+/// catalog, executing through the engine composed from `dispatch` — a script
+/// or real HTTP dispatch — whose snapshot loads open managed secrets through
+/// `kms`.
 #[must_use]
-pub fn gateway_over(
-    dispatch: Arc<dyn ProviderDispatch>,
-    kms: Option<Arc<WyrdKms>>,
-) -> Arc<Gateway> {
+pub fn gateway_over(dispatch: impl Into<GatewayEngine>, kms: Option<Arc<WyrdKms>>) -> Arc<Gateway> {
     Arc::new(Gateway::new(
         GatewayConfig {
             price_catalog: GatewayPriceCatalogConfig::offline_for_test(),
             ..GatewayConfig::default()
         },
-        GatewayEngine::new(
-            CredentialResolver::default(),
-            DeploymentHealth::default(),
-            dispatch,
-        ),
+        dispatch.into(),
         kms,
     ))
 }
@@ -74,154 +66,6 @@ pub fn assert_refused_before_admission(failure: &CallFailure) {
         "the passed bound refuses before admission: {:?}",
         failure.error
     );
-}
-
-/// One scripted provider attempt.
-pub enum Step {
-    /// Returns the result immediately.
-    Return(AttemptResult),
-    /// Signals `entered`, waits for `release`, then returns the result.
-    Park(AttemptResult),
-    /// Never returns, so only the caller deadline ends the attempt.
-    Hang,
-}
-
-/// Scripted provider dispatch recording every attempted deployment.
-#[derive(Default)]
-pub struct Scripted {
-    /// Remaining steps; an exhausted script hangs.
-    script: Mutex<VecDeque<Step>>,
-    /// Deployment names in dispatch order.
-    seen: Mutex<Vec<String>>,
-    /// Caller deadlines of the dispatched attempts, in dispatch order.
-    deadlines: Mutex<Vec<tokio::time::Instant>>,
-    /// Notified when a parked attempt starts.
-    pub entered: Notify,
-    /// Releases a parked attempt.
-    pub release: Notify,
-}
-
-impl Scripted {
-    /// Builds an empty shared script.
-    pub fn shared() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Appends one step.
-    ///
-    /// # Panics
-    /// Panics when a previous dispatch poisoned the lock.
-    pub fn push(&self, step: Step) {
-        self.script.lock().expect("script").push_back(step);
-    }
-
-    /// Deployments dispatched so far.
-    ///
-    /// # Panics
-    /// Panics when a previous dispatch poisoned the lock.
-    pub fn seen(&self) -> Vec<String> {
-        self.seen.lock().expect("seen").clone()
-    }
-
-    /// Caller deadlines of the dispatched attempts, in dispatch order.
-    ///
-    /// # Panics
-    /// Panics when a previous dispatch poisoned the lock.
-    pub fn deadlines(&self) -> Vec<tokio::time::Instant> {
-        self.deadlines.lock().expect("deadlines").clone()
-    }
-}
-
-#[async_trait]
-impl ProviderDispatch for Scripted {
-    /// Records the deployment and deadline and plays the next step.
-    ///
-    /// # Panics
-    /// Panics when the seen, deadlines, or script lock is poisoned by a
-    /// panicking holder.
-    async fn dispatch(&self, attempt: ProviderAttempt<'_>) -> AttemptResult {
-        self.seen
-            .lock()
-            .expect("seen")
-            .push(attempt.deployment.name.as_str().to_owned());
-        self.deadlines
-            .lock()
-            .expect("deadlines")
-            .push(attempt.deadline);
-        let step = self.script.lock().expect("script").pop_front();
-        match step {
-            Some(Step::Return(result)) => result,
-            Some(Step::Park(result)) => {
-                self.entered.notify_one();
-                self.release.notified().await;
-                result
-            }
-            Some(Step::Hang) | None => std::future::pending().await,
-        }
-    }
-}
-
-/// Dispatch holding every attempt until a permit is released, reporting each
-/// entry so a test can tell dispatched calls from rejected ones.
-pub struct Held {
-    /// Receives one message per dispatched attempt.
-    pub entered: mpsc::UnboundedSender<()>,
-    /// One permit completes one held attempt.
-    pub release: Semaphore,
-}
-
-#[async_trait]
-impl ProviderDispatch for Held {
-    /// Reports entry, waits for a permit, then completes with known usage.
-    async fn dispatch(&self, _attempt: ProviderAttempt<'_>) -> AttemptResult {
-        self.entered.send(()).expect("test observes dispatch");
-        self.release.acquire().await.expect("release open").forget();
-        completed(100, 50)
-    }
-}
-
-/// Dispatch recording the resolved provider key of every attempt, so a test
-/// can tell which tenant's secret reached upstream and prove that a refused
-/// call dispatched nothing at all.
-#[derive(Default)]
-pub struct RecordingKeys {
-    /// Exposed provider key of each dispatched attempt, in order.
-    seen: Mutex<Vec<String>>,
-}
-
-impl RecordingKeys {
-    /// Builds an empty shared recorder.
-    pub fn shared() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Keys dispatched so far.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a previous dispatch poisoned the lock.
-    pub fn seen(&self) -> Vec<String> {
-        self.seen.lock().expect("seen").clone()
-    }
-}
-
-#[async_trait]
-impl ProviderDispatch for RecordingKeys {
-    /// Records the attempt's resolved key and completes with known usage.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a previous dispatch poisoned the lock.
-    async fn dispatch(&self, attempt: ProviderAttempt<'_>) -> AttemptResult {
-        self.seen.lock().expect("seen").push(
-            attempt
-                .credential
-                .map(ProviderSecret::expose)
-                .unwrap_or_default()
-                .to_owned(),
-        );
-        completed(10, 5)
-    }
 }
 
 /// Starts `state`'s gateway background work and its tenant policy listener,

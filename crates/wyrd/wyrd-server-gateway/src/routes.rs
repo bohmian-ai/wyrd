@@ -2717,7 +2717,7 @@ mod usage_bound_tests {
     use wyrd_gateway::{
         AttemptResult, BatchAction, BatchInput, BuiltinEndpoints, CallPlan, GatewayTenantSnapshot,
         HttpProviderDispatch, IngressDialect, MediaRequest, OpenAiMediaRoute, ProviderAttempt,
-        ProviderDispatch, ProviderSecret, RequestJson, UploadContent, UploadFile,
+        ProviderSecret, RequestJson, UploadContent, UploadFile,
     };
     use wyrd_spec::error::WyrdError;
     use wyrd_spec::gateway::native::{

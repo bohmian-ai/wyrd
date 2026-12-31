@@ -108,13 +108,11 @@ impl Gateway {
                 .credential_resolver()
                 .map_err(|error| transport(&error))?,
             wyrd_gateway::DeploymentHealth::default(),
-            Arc::new(
-                wyrd_gateway::HttpProviderDispatch::new(
-                    skald_providers::EndpointPolicy::new(profile.is_production()),
-                    config.endpoints.clone(),
-                )
-                .map_err(|error| transport(&error))?,
-            ),
+            wyrd_gateway::HttpProviderDispatch::new(
+                skald_providers::EndpointPolicy::new(profile.is_production()),
+                config.endpoints.clone(),
+            )
+            .map_err(|error| transport(&error))?,
         );
         Ok(Self::new(config, engine, kms))
     }

@@ -667,12 +667,12 @@ async fn persisted_requests(journey: &Journey, tenant: DataTenantId) -> i64 {
 /// The provider holds the exchange open; once the upstream has recorded the
 /// dispatch the caller's request is dropped, which cancels the call. The
 /// gateway still settles it on its tracked task, so the tenant's captured
-/// row carries the call with no usage rather than losing it, and the server
-/// keeps serving.
+/// row carries the call with no usage rather than losing it, nothing replays
+/// it, and the tenant's only concurrent call returns to the next caller.
 ///
 /// # Panics
 /// Panics when the dispatch is not recorded within the bound, or a captured
-/// row or status expectation fails.
+/// row, status, or upstream-count expectation fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn a_cancelled_call_is_still_settled_and_the_server_keeps_serving() {
@@ -694,6 +694,17 @@ async fn a_cancelled_call_is_still_settled_and_the_server_keeps_serving() {
         .await;
     deploy_compatible(&journey, "acme-held", "/held").await;
     deploy_compatible(&journey, "acme-prompt", "/prompt").await;
+    journey
+        .put(
+            "governance-policy",
+            json!({
+                "limits": [{"subject": "tenant", "target": "all", "concurrent_calls": 1}],
+                "budgets": [],
+                "pricing": [],
+                "unknown_cost": "allow_unpriced",
+            }),
+        )
+        .await;
     let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
 
     let (http, base, token) = (
@@ -729,7 +740,7 @@ async fn a_cancelled_call_is_still_settled_and_the_server_keeps_serving() {
         "the cancelled call is accounted with no usage"
     );
 
-    // The server still serves the next caller.
+    // The cancelled call returned the tenant's only concurrent call.
     let answered = journey
         .post("/v1/chat/completions", &bearer, &chat("acme-prompt/m"))
         .await;
@@ -741,6 +752,16 @@ async fn a_cancelled_call_is_still_settled_and_the_server_keeps_serving() {
     assert_eq!(
         answered.json::<Value>().await.expect("answer json"),
         GatewayCapture::completion()
+    );
+    assert_eq!(
+        journey.settled_usage(2).await.len(),
+        2,
+        "each call settles once"
+    );
+    assert_eq!(
+        journey.upstream_calls().await.len(),
+        2,
+        "nothing replays the cancelled call"
     );
 }
 

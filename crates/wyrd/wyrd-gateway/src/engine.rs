@@ -23,7 +23,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -44,14 +43,16 @@ use wyrd_spec::ids::{ModelId, ProviderDeploymentName};
 use skald_providers::MediaAnswer;
 use skald_providers::exchange::{self, Exchange, Waits};
 
-use crate::adapter::{BatchAction, IngressDialect, MediaRequest};
+use crate::adapter::{BatchAction, HttpProviderDispatch, IngressDialect, MediaRequest};
 use crate::credential::{CredentialError, CredentialResolver, ProviderSecret};
 use crate::health::DeploymentHealth;
 use crate::request::RequestJson;
 use crate::routing::{CallPlan, PlannedCandidate};
+#[cfg(any(test, feature = "test-support"))]
+use crate::scripted::Scripted;
 use crate::snapshot::GatewayTenantSnapshot;
 
-/// One upstream attempt handed to the provider dispatch seam.
+/// One upstream attempt handed to [`HttpProviderDispatch::dispatch`].
 #[derive(Debug)]
 pub struct ProviderAttempt<'a> {
     /// Logical call.
@@ -463,7 +464,7 @@ impl ResponseCapture {
     }
 }
 
-/// Terminal result of one attempt reported by the dispatch seam.
+/// Terminal result of one attempt reported by its dispatch.
 #[derive(Debug)]
 pub enum AttemptResult {
     /// The provider completed the operation or began streaming it.
@@ -506,14 +507,6 @@ pub struct ProviderRefusal {
     pub status: u16,
     /// Answer rendered in the caller's dialect.
     pub body: Value,
-}
-
-/// Provider invocation seam. Task-owned adapters implement it; the engine
-/// owns ordering, retry, deadline, and credential lifetime around it.
-#[async_trait]
-pub trait ProviderDispatch: Send + Sync {
-    /// Performs one upstream attempt.
-    async fn dispatch(&self, attempt: ProviderAttempt<'_>) -> AttemptResult;
 }
 
 /// Attributable evidence of one attempt for accounting.
@@ -675,17 +668,23 @@ pub struct CallInput<'a> {
 }
 
 /// Dependency-owning gateway execution component.
+///
+/// It owns attempt ordering, retry, deadline, and credential lifetime around
+/// the one HTTP dispatcher that performs each attempt.
 pub struct GatewayEngine {
     /// Per-attempt credential resolver.
     resolver: CredentialResolver,
     /// Replica-local deployment health.
     health: DeploymentHealth,
-    /// Provider invocation seam.
-    dispatch: Arc<dyn ProviderDispatch>,
+    /// HTTP dispatch performing every attempt.
+    dispatch: HttpProviderDispatch,
+    /// Test script that performs every attempt in place of `dispatch`.
+    #[cfg(any(test, feature = "test-support"))]
+    script: Option<Arc<Scripted>>,
 }
 
 impl Debug for GatewayEngine {
-    /// Formats the engine with its health map; the resolver and dispatch seam
+    /// Formats the engine with its health map; the resolver and dispatcher
     /// carry no displayable state and are elided.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("GatewayEngine")
@@ -709,18 +708,28 @@ impl GatewayEngine {
         &self.health
     }
 
-    /// Composes the engine from its resolver, health map, and dispatch seam.
+    /// Composes the engine from its resolver, health map, and HTTP dispatcher.
     #[must_use]
     pub fn new(
         resolver: CredentialResolver,
         health: DeploymentHealth,
-        dispatch: Arc<dyn ProviderDispatch>,
+        dispatch: HttpProviderDispatch,
     ) -> Self {
         Self {
             resolver,
             health,
             dispatch,
+            #[cfg(any(test, feature = "test-support"))]
+            script: None,
         }
+    }
+
+    /// Plays every attempt from `script` instead of sending it over HTTP.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_script(mut self, script: Arc<Scripted>) -> Self {
+        self.script = Some(script);
+        self
     }
 
     /// Executes an admitted call and returns its attempt evidence.
@@ -924,26 +933,30 @@ impl GatewayEngine {
         dispatched.store(true, Ordering::Relaxed);
         drop(exchange::take());
         let dispatching = std::time::Instant::now();
-        let result = self
-            .dispatch
-            .dispatch(ProviderAttempt {
-                call_id: input.plan.call_id,
-                ordinal,
-                operation: input.plan.operation,
-                ingress: input.ingress,
-                deployment,
-                model: &candidate.model.model,
-                credential: credential.as_ref(),
-                body: input.body,
-                media: input.media,
-                batch: input.batch,
-                stream: input.stream,
-                capture: input.capture,
-                deadline: input.deadline,
-                cancel: input.cancel,
-                memory: input.memory,
-            })
-            .await;
+        let attempt = ProviderAttempt {
+            call_id: input.plan.call_id,
+            ordinal,
+            operation: input.plan.operation,
+            ingress: input.ingress,
+            deployment,
+            model: &candidate.model.model,
+            credential: credential.as_ref(),
+            body: input.body,
+            media: input.media,
+            batch: input.batch,
+            stream: input.stream,
+            capture: input.capture,
+            deadline: input.deadline,
+            cancel: input.cancel,
+            memory: input.memory,
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let result = self.dispatch.dispatch(attempt).await;
+        #[cfg(any(test, feature = "test-support"))]
+        let result = match &self.script {
+            Some(script) => script.dispatch(attempt).await,
+            None => self.dispatch.dispatch(attempt).await,
+        };
         timing.attempt(dispatching.elapsed(), &exchange::take());
         result
     }
@@ -1084,61 +1097,22 @@ fn record_failure(span: &tracing::Span, class: FailureClass) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scripted::Step;
     use crate::snapshot::{
         CredentialAssignment, GatewayCredentialSnapshot, GatewayCredentialSource,
     };
     use serde_json::json;
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::time::Duration;
     use wyrd_spec::gateway::{GatewayCapturePolicy, ProviderCredentialState};
     use wyrd_spec::ids::{CredentialBindingName, ProviderCredentialName, ProviderId};
     use wyrd_spec::security::SecretRef;
 
-    /// Scripted dispatch recording each attempt's deployment and credential.
-    #[derive(Default)]
-    struct Recording {
-        /// Results returned in order; `None` blocks forever.
-        script: Mutex<VecDeque<Option<AttemptResult>>>,
-        /// `(deployment, credential)` per dispatch.
-        seen: Mutex<Vec<(String, Option<String>)>>,
-    }
-
-    impl Recording {
-        /// Builds a dispatch returning `script` in order.
-        fn new(script: Vec<Option<AttemptResult>>) -> Arc<Self> {
-            Arc::new(Self {
-                script: Mutex::new(script.into()),
-                seen: Mutex::default(),
-            })
+    /// Builds a script playing `steps` in order, then hanging.
+    fn playing(steps: Vec<Step>) -> Arc<Scripted> {
+        let script = Scripted::shared();
+        for step in steps {
+            script.push(step);
         }
-
-        /// Deployments dispatched so far.
-        fn deployments(&self) -> Vec<String> {
-            self.seen
-                .lock()
-                .expect("seen")
-                .iter()
-                .map(|(d, _)| d.clone())
-                .collect()
-        }
-    }
-
-    #[async_trait]
-    impl ProviderDispatch for Recording {
-        /// Records the attempt's deployment and exposed credential, then returns
-        /// the next scripted result, blocking forever on a `None` entry.
-        async fn dispatch(&self, attempt: ProviderAttempt<'_>) -> AttemptResult {
-            self.seen.lock().expect("seen").push((
-                attempt.deployment.name.as_str().to_owned(),
-                attempt.credential.map(|c| c.expose().to_owned()),
-            ));
-            let next = self.script.lock().expect("script").pop_front().flatten();
-            match next {
-                Some(result) => result,
-                None => std::future::pending().await,
-            }
-        }
+        script
     }
 
     /// Completed result with provider-native usage.
@@ -1230,21 +1204,16 @@ mod tests {
     }
 
     /// Engine over `dispatch` with no Vault backends.
-    fn engine(dispatch: Arc<Recording>) -> GatewayEngine {
-        GatewayEngine::new(
-            CredentialResolver::default(),
-            DeploymentHealth::default(),
-            dispatch,
-        )
+    fn engine(dispatch: Arc<Scripted>) -> GatewayEngine {
+        GatewayEngine::from(dispatch)
     }
 
     /// Engine over `dispatch` whose breaker trips on the first failure.
-    fn tripping_engine(dispatch: Arc<Recording>) -> GatewayEngine {
-        GatewayEngine::new(
-            CredentialResolver::default(),
-            DeploymentHealth::new(1, Duration::from_secs(30)),
-            dispatch,
-        )
+    fn tripping_engine(dispatch: Arc<Scripted>) -> GatewayEngine {
+        GatewayEngine {
+            health: DeploymentHealth::new(1, Duration::from_secs(30)),
+            ..GatewayEngine::from(dispatch)
+        }
     }
 
     /// Runs `operation` for `dep-a1/a` against `snap`.
@@ -1304,11 +1273,11 @@ mod tests {
     #[tokio::test]
     async fn idempotent_failures_fall_back_and_one_failure_keeps_plan_order() {
         let snap = snapshot();
-        let dispatch = Recording::new(vec![
-            Some(failed(FailureClass::Upstream)),
-            Some(failed(FailureClass::BeforeDispatch)),
-            Some(completed()),
-            Some(completed()),
+        let dispatch = playing(vec![
+            Step::Return(failed(FailureClass::Upstream)),
+            Step::Return(failed(FailureClass::BeforeDispatch)),
+            Step::Return(completed()),
+            Step::Return(completed()),
         ]);
         let engine = engine(Arc::clone(&dispatch));
         let cancel = CancellationToken::new();
@@ -1331,8 +1300,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            dispatch.seen.lock().expect("seen")[2],
-            ("dep-b1".to_owned(), Some("wyrd-gateway".to_owned()))
+            dispatch.credentials(),
+            [None, None, Some("wyrd-gateway".to_owned())],
+            "only the bound deployment receives its credential"
         );
         let second = run(
             &engine,
@@ -1358,14 +1328,14 @@ mod tests {
     #[tokio::test]
     async fn cooling_deployments_move_last_and_are_never_skipped() {
         let snap = snapshot();
-        let dispatch = Recording::new(vec![
-            Some(failed(FailureClass::Upstream)),
-            Some(completed()),
-            Some(completed()),
-            Some(failed(FailureClass::Upstream)),
-            Some(failed(FailureClass::Upstream)),
-            Some(failed(FailureClass::Upstream)),
-            Some(completed()),
+        let dispatch = playing(vec![
+            Step::Return(failed(FailureClass::Upstream)),
+            Step::Return(completed()),
+            Step::Return(completed()),
+            Step::Return(failed(FailureClass::Upstream)),
+            Step::Return(failed(FailureClass::Upstream)),
+            Step::Return(failed(FailureClass::Upstream)),
+            Step::Return(completed()),
         ]);
         let engine = tripping_engine(Arc::clone(&dispatch));
         let cancel = CancellationToken::new();
@@ -1381,7 +1351,7 @@ mod tests {
             assert_eq!(execution.outcome, GatewayCallOutcome::Succeeded);
         }
         assert_eq!(
-            dispatch.deployments(),
+            dispatch.seen(),
             ["dep-a1", "dep-a2", "dep-a2"],
             "the tripped dep-a1 moves behind dep-a2"
         );
@@ -1419,7 +1389,7 @@ mod tests {
     async fn unsafe_failures_never_retry_and_credentials_fail_closed() {
         let mut snap = snapshot();
         snap.deployments[0] = deployment("dep-a1", Some("missing"));
-        let dispatch = Recording::new(vec![Some(completed())]);
+        let dispatch = playing(vec![Step::Return(completed())]);
         let credential = run(
             &engine(Arc::clone(&dispatch)),
             &snap,
@@ -1428,7 +1398,7 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
-        assert_eq!(dispatch.deployments(), ["dep-a2"], "a1 is never dispatched");
+        assert_eq!(dispatch.seen(), ["dep-a2"], "a1 is never dispatched");
         assert_eq!(credential.attempts[0].outcome, GatewayCallOutcome::Failed);
         assert!(!credential.attempts[0].billable);
 
@@ -1437,7 +1407,7 @@ mod tests {
             (GatewayOperation::ChatCompletions, FailureClass::Rejected),
             (GatewayOperation::ChatCompletions, FailureClass::AfterOutput),
         ] {
-            let dispatch = Recording::new(vec![Some(failed(class)), Some(completed())]);
+            let dispatch = playing(vec![Step::Return(failed(class)), Step::Return(completed())]);
             let execution = run(
                 &engine(Arc::clone(&dispatch)),
                 &snapshot(),
@@ -1451,11 +1421,7 @@ mod tests {
                 GatewayCallOutcome::Failed,
                 "{operation:?} {class:?}"
             );
-            assert_eq!(
-                dispatch.deployments(),
-                ["dep-a1"],
-                "{operation:?} {class:?}"
-            );
+            assert_eq!(dispatch.seen(), ["dep-a1"], "{operation:?} {class:?}");
         }
     }
 
@@ -1464,7 +1430,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_refusals_are_returned_to_the_caller() {
         let refused = |class| {
-            Some(AttemptResult::Refused {
+            Step::Return(AttemptResult::Refused {
                 class,
                 status: 400,
                 body: json!({"error": "bad"}),
@@ -1472,7 +1438,7 @@ mod tests {
             })
         };
         let execution = run(
-            &engine(Recording::new(vec![refused(FailureClass::Rejected)])),
+            &engine(playing(vec![refused(FailureClass::Rejected)])),
             &snapshot(),
             GatewayOperation::ChatCompletions,
             Duration::from_secs(5),
@@ -1490,10 +1456,10 @@ mod tests {
         assert!(execution.attempts[0].billable);
 
         let execution = run(
-            &engine(Recording::new(vec![
+            &engine(playing(vec![
                 refused(FailureClass::Upstream),
-                Some(failed(FailureClass::Upstream)),
-                Some(failed(FailureClass::Upstream)),
+                Step::Return(failed(FailureClass::Upstream)),
+                Step::Return(failed(FailureClass::Upstream)),
             ])),
             &snapshot(),
             GatewayOperation::ChatCompletions,
@@ -1509,7 +1475,7 @@ mod tests {
     /// explicit outcome, unknown usage, and no further attempts.
     #[tokio::test(start_paused = true)]
     async fn deadline_and_cancellation_bound_in_flight_attempts() {
-        let slow = engine(Recording::new(vec![None]));
+        let slow = engine(playing(vec![Step::Hang]));
         let timed_out = run(
             &slow,
             &snapshot(),
@@ -1525,7 +1491,7 @@ mod tests {
         );
         assert_eq!(timed_out.attempts[0].usage, AttemptUsage::default());
 
-        let blocked = engine(Recording::new(vec![None]));
+        let blocked = engine(playing(vec![Step::Hang]));
         let cancel = CancellationToken::new();
         let snap = snapshot();
         let (execution, ()) = tokio::join!(

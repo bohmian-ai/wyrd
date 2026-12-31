@@ -12846,7 +12846,6 @@ dependencies = [
 name = "wyrd-gateway"
 version = "0.4.2"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
  "bigdecimal",
  "bytes",
@@ -13392,7 +13391,6 @@ name = "wyrd-server-gateway"
 version = "0.4.2"
 dependencies = [
  "arrow",
- "async-trait",
  "axum",
  "base64 0.22.1",
  "bifrost-oracle",

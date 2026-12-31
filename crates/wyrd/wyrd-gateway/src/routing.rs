@@ -58,18 +58,24 @@ impl CallPlan {
         fallback: Option<&GatewayFallbackOverride>,
     ) -> Self {
         let rules = &snapshot.fallback.rules;
-        let rule = |matches: &dyn Fn(&FallbackScope) -> bool| {
-            rules
+        let fallback = match fallback {
+            Some(value) => value.candidates.as_slice(),
+            None => rules
                 .iter()
-                .find(|rule| matches(&rule.scope))
+                .find(|rule| matches!(&rule.scope, FallbackScope::Model { model } if *model == requested))
+                .or_else(|| {
+                    rules.iter().find(|rule| {
+                        matches!(rule.scope, FallbackScope::Operation { operation: op } if op == operation)
+                    })
+                })
+                .or_else(|| {
+                    rules
+                        .iter()
+                        .find(|rule| matches!(rule.scope, FallbackScope::Global))
+                })
                 .map(|rule| rule.candidates.as_slice())
+                .unwrap_or_default(),
         };
-        let fallback = fallback
-            .map(|value| value.candidates.as_slice())
-            .or_else(|| rule(&|scope| matches!(scope, FallbackScope::Model { model } if *model == requested)))
-            .or_else(|| rule(&|scope| matches!(scope, FallbackScope::Operation { operation: op } if *op == operation)))
-            .or_else(|| rule(&|scope| matches!(scope, FallbackScope::Global)))
-            .unwrap_or_default();
 
         let mut models: Vec<&ModelRef> = vec![&requested];
         for model in fallback {

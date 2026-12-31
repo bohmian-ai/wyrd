@@ -87,10 +87,11 @@ def calls(server: WyrdTestServer, where: str, columns: str) -> list[dict[str, An
 
 
 def assert_upstream_credentials(upstream: Receiver, header: str, value: str, token: str) -> None:
-    """Every upstream request carried ``header: value`` and never the caller token."""
+    """Every upstream request carried ``header: value`` as its only credential, never the caller token."""
     assert upstream.deliveries
     for delivery in upstream.deliveries:
         assert delivery.headers[header] == value
+        assert {"authorization", "x-api-key", "x-goog-api-key"} & set(delivery.headers) == {header}
         assert token not in delivery.path
         assert all(token not in value for value in delivery.headers.values())
         assert not any(name.startswith("x-wyrd") for name in delivery.headers)

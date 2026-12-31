@@ -20,6 +20,8 @@ mod managed;
 mod pricing;
 mod request;
 mod routing;
+#[cfg(any(test, feature = "test-support"))]
+mod scripted;
 mod snapshot;
 mod vault;
 
@@ -33,8 +35,8 @@ pub use credential::{CredentialError, CredentialResolver, ProviderSecret};
 pub use engine::{
     AttemptRecord, AttemptResult, AttemptUsage, CallExecution, CallInput, EventStream,
     ExecutionTiming, FailureClass, Frame, GatewayEngine, JsonAnswer, ProviderAttempt,
-    ProviderDispatch, ProviderRefusal, ResponseBody, ResponseCapture, StreamAborted, StreamEnd,
-    outcome_error_code, outcome_name,
+    ProviderRefusal, ResponseBody, ResponseCapture, StreamAborted, StreamEnd, outcome_error_code,
+    outcome_name,
 };
 pub use health::DeploymentHealth;
 pub use managed::ManagedSecretBinding;
@@ -44,6 +46,8 @@ pub use pricing::{
 };
 pub use request::RequestJson;
 pub use routing::{CallPlan, PlannedCandidate};
+#[cfg(any(test, feature = "test-support"))]
+pub use scripted::{Scripted, Step};
 pub use skald_providers::{MediaAnswer, OpenAiMediaRoute, UploadContent, UploadFile};
 pub use snapshot::{
     CredentialAssignment, GatewayCredentialSnapshot, GatewayCredentialSource,

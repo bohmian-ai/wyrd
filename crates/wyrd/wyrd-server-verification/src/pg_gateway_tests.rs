@@ -6,15 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use wyrd_dev_fixtures::pg::PgFixture;
-use wyrd_gateway::{AttemptResult, ProviderDispatch, ResponseBody};
+use wyrd_gateway::{AttemptResult, GatewayEngine, ResponseBody};
 use wyrd_server_foundation::ServerPostgres;
 use wyrd_server_gateway::pg_gateway_support::{
-    Held, Scripted, Step, admin, assert_refused_before_admission, audit_decisions,
-    capture_metadata, completed, configure, drain_gateway, failed, gateway_over, invoker, model,
-    open_access, request, serving, usage, warm,
+    Scripted, Step, admin, assert_refused_before_admission, audit_decisions, capture_metadata,
+    completed, configure, drain_gateway, failed, gateway_over, invoker, model, open_access,
+    request, serving, usage, warm,
 };
 use wyrd_server_gateway::{GatewayAdministration, GatewayCallRequest, GatewayInvocation};
 use wyrd_server_outbox::recording::RecordingScribe;
@@ -32,7 +32,7 @@ use crate::domain_state::test_support::test_state_over;
 /// Panics when the replica's runtime pools cannot connect.
 async fn replica(
     fixture: &PgFixture,
-    dispatch: Arc<dyn ProviderDispatch>,
+    dispatch: impl Into<GatewayEngine>,
     scribe: Option<Arc<RecordingScribe>>,
 ) -> VerificationState {
     let (wyrd, vala) = fixture
@@ -398,13 +398,13 @@ async fn lane_wait_spends_the_agent_call_budget() {
             .await
         })
     };
-    dispatch.entered.notified().await;
+    dispatch.entered().await;
     token.cancel();
     cancelling
         .await
         .expect("the call joins")
         .expect_err("a cancelled call fails");
-    dispatch.release.notify_one();
+    dispatch.release(1);
     assert_eq!(
         permits.available_permits(),
         1,
@@ -446,11 +446,7 @@ async fn critical_pressure_cancels_the_execution_a_model_call_belongs_to() {
     use wyrd_runtime::resources::{PressureState, Workload};
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
-    let (entered, mut dispatched) = mpsc::unbounded_channel();
-    let held = Arc::new(Held {
-        entered,
-        release: Semaphore::new(0),
-    });
+    let held = Scripted::repeating(|| Step::Park(completed(100, 50)));
     let state = replica(&fixture, held.clone(), None).await;
     configure(
         state.gateway_state(),
@@ -486,7 +482,7 @@ async fn critical_pressure_cancels_the_execution_a_model_call_belongs_to() {
             crate::hosted::blocks::as_one_operation(&state, tenant, call).await
         }
     });
-    dispatched.recv().await.expect("the call dispatches");
+    held.entered().await;
     assert!(workloads.workload_bytes(Workload::Verification) > 0);
     assert_eq!(
         workloads.workload_bytes(Workload::Gateway),

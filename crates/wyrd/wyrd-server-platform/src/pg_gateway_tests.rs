@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use serde_json::json;
 use wyrd_dev_fixtures::pg::PgFixture;
-use wyrd_gateway::ProviderDispatch;
+use wyrd_gateway::GatewayEngine;
 use wyrd_server_foundation::ServerPostgres;
 use wyrd_server_gateway::pg_gateway_support::{
-    RecordingKeys, admin, drain_gateway, gateway_over, invoker, model_access, reloaded, request,
-    served, serving, warm,
+    Scripted, Step, admin, completed, drain_gateway, gateway_over, invoker, model_access, reloaded,
+    request, served, serving, warm,
 };
 use wyrd_server_gateway::{
     GatewayAdministration, GatewayCallResponse, GatewayInvocation, GatewayState,
@@ -35,7 +35,7 @@ use crate::state::test_support::{owners_over_gateway, seeded_kms, test_catalog};
 async fn managed_replica(
     fixture: &PgFixture,
     kms: Option<Arc<wyrd_kms::WyrdKms>>,
-    dispatch: Arc<dyn ProviderDispatch>,
+    dispatch: impl Into<GatewayEngine>,
 ) -> PlatformState {
     let (wyrd, vala) = fixture
         .fresh_runtime_handles()
@@ -57,6 +57,18 @@ async fn managed_replica(
     ));
     serving(state.gateway_state().clone()).await;
     state
+}
+
+/// Exposed provider key of every attempt dispatched to `dispatch`, in order.
+///
+/// # Panics
+///
+/// Panics when an attempt reached dispatch without a resolved key.
+fn keys(dispatch: &Scripted) -> Vec<String> {
+    let credentials = dispatch.credentials().into_iter();
+    credentials
+        .map(|key| key.expect("a managed deployment resolves its key"))
+        .collect()
 }
 
 /// Reads `tenant`'s stored `managed` envelope through that tenant's own
@@ -204,7 +216,7 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
         .await
         .expect("second tenant");
     let tenants = [first, second];
-    let dispatch = RecordingKeys::shared();
+    let dispatch = Scripted::repeating(|| Step::Return(completed(10, 5)));
 
     let state = managed_replica(&fixture, Some(seeded_kms(1, &[])), dispatch.clone()).await;
     configure_managed(state.gateway_state(), first, "sk-first-tenant").await;
@@ -215,7 +227,7 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
             .expect("invoke");
     }
     assert_eq!(
-        dispatch.seen(),
+        keys(&dispatch),
         vec!["sk-first-tenant".to_owned(), "sk-second-tenant".to_owned()],
         "each tenant's own key, and only it, reaches dispatch"
     );
@@ -227,7 +239,7 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
     invoke_managed(restarted.gateway_state(), first)
         .await
         .expect("restart");
-    assert_eq!(dispatch.seen().len(), 3);
+    assert_eq!(dispatch.credentials().len(), 3);
 
     // Rotation follows the deployment procedure: the new active key with the
     // old one retained still resolves, while a replica holding only the new
@@ -247,7 +259,11 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
         "the old key was retired before rewrap",
     )
     .await;
-    assert_eq!(dispatch.seen().len(), 4, "the refusal did not dispatch");
+    assert_eq!(
+        dispatch.credentials().len(),
+        4,
+        "the refusal did not dispatch"
+    );
 
     let committed = managed_envelope(&fixture, first).await;
     let report = crate::platform::stored_secrets::StoredSecretMaintenance::new(
@@ -277,14 +293,14 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
             .expect("a rewrapped envelope opens under the new key alone");
     }
     assert_eq!(
-        dispatch.seen()[3..],
+        keys(&dispatch)[3..],
         ["sk-first-tenant", "sk-first-tenant", "sk-second-tenant"]
     );
 
     // Every tenant shares the deployment `[kms]`, yet an envelope copied into
     // another tenant's row never opens there, and a keyless deployment opens
     // nothing.
-    let dispatched = dispatch.seen().len();
+    let dispatched = dispatch.credentials().len();
     let foreign = managed_envelope(&fixture, second).await;
     let snapshot = served(rewrapped.gateway_state(), first);
     replace_managed_envelope(&fixture, first, &foreign).await;
@@ -307,7 +323,7 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
     )
     .await;
     assert_eq!(
-        dispatch.seen().len(),
+        dispatch.credentials().len(),
         dispatched,
         "no refusal reached the provider"
     );
@@ -336,7 +352,7 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
     )
     .await;
     assert_eq!(
-        dispatch.seen().len(),
+        dispatch.credentials().len(),
         dispatched + 1,
         "no refusal reached the provider"
     );
@@ -406,7 +422,7 @@ async fn a_maintenance_pass_refreshes_the_gateway_that_ran_it() {
     let kms = |active: &str, retained: &[&str]| {
         Arc::new(wyrd_kms::WyrdKms::new(&transit.config(active, retained), false).expect("facade"))
     };
-    let dispatch = RecordingKeys::shared();
+    let dispatch = Scripted::repeating(|| Step::Return(completed(10, 5)));
     let writer = managed_replica(&fixture, Some(kms("k1", &[])), dispatch.clone()).await;
     configure_managed(writer.gateway_state(), tenant, "sk-maintained").await;
 
@@ -430,7 +446,7 @@ async fn a_maintenance_pass_refreshes_the_gateway_that_ran_it() {
     )
     .await;
 
-    assert_eq!(dispatch.seen(), ["sk-maintained", "sk-maintained"]);
+    assert_eq!(keys(&dispatch), ["sk-maintained", "sk-maintained"]);
     drain_gateway(writer.gateway_state()).await;
     drain_gateway(rotating.gateway_state()).await;
     drain_gateway(recovering.gateway_state()).await;

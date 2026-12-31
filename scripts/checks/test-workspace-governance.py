@@ -317,6 +317,7 @@ def test_clippy_opt_in_changed_file() -> None:
             "conditional": f'#![cfg_attr(feature = "x", warn({both}))]\n',
             "outer": f"#[warn({both})]\n",
             "stringify-opt-in": f"const S: &str = stringify!({OPT_IN});\n",
+            "nested-opt-in": f"#![doc = stringify!({OPT_IN})]\n",
             "macro-opt-in": f"items! {{ {OPT_IN} }}\n",
             "forbid": f"#![forbid({both})]\n",
             "nested-module": f"mod inner {{\n{OPT_IN}}}\n",
@@ -407,6 +408,24 @@ def test_clippy_opt_in_policy_matrix() -> None:
             "inherited-expect",
             {"Cargo.toml": package, lib: opted},
             {work: f'#[expect(clippy::too_many_lines, reason = "table")]\n{code}'},
+            {},
+        ),
+        (
+            "item-group-allow",
+            {"Cargo.toml": package, lib: opted},
+            {work: f"#[allow(clippy::pedantic)]\n{code}"},
+            {},
+        ),
+        (
+            "inner-allow-in-outer-attribute",
+            {"Cargo.toml": package, lib: opted},
+            {work: f"#[doc = stringify!(#![allow(clippy::pedantic)])]\n{code}"},
+            {work: "suppresses clippy::pedantic"},
+        ),
+        (
+            "outer-allow-in-inner-attribute",
+            {"Cargo.toml": package, lib: opted},
+            {work: f"#![doc = stringify!(#[allow(clippy::pedantic)])]\n{code}"},
             {},
         ),
     ]

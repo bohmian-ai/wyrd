@@ -199,6 +199,15 @@ def mask_rust(raw: bytes) -> str:
     return masked
 
 
+def attribute_end(src: str, start: int) -> int:
+    """Return the position after the `]` closing the attribute whose `[` ends at `start`."""
+    depth, pos = 1, start
+    while depth and pos < len(src):
+        depth += {"[": 1, "]": -1}.get(src[pos], 0)
+        pos += 1
+    return pos
+
+
 @functools.cache
 def clippy_policy(raw: bytes) -> tuple[bool, tuple[str, ...]]:
     """Return whether the leading inner attributes enable every CLIPPY_LINTS entry, and what the file suppresses.
@@ -209,15 +218,19 @@ def clippy_policy(raw: bytes) -> tuple[bool, tuple[str, ...]]:
     src = mask_rust(raw)
     enabled: set[str] = set()
     suppressed: set[str] = set()
-    leading, pos = True, 0
-    while attr := ATTRIBUTE.search(src, pos):
+    in_header, outermost_end = True, 0
+    for attr in ATTRIBUTE.finditer(src):
         inner = attr[1] == "!"
-        leading = leading and inner and not src[pos : attr.start()].strip()
-        depth, pos = 1, attr.end()
-        while depth and pos < len(src):
-            depth += {"[": 1, "]": -1}.get(src[pos], 0)
-            pos += 1
-        body = src[attr.end() : pos - 1].strip()
+        end = attribute_end(src, attr.end())
+        nested = attr.start() < outermost_end
+        if not nested:
+            in_header = in_header and inner and not src[outermost_end : attr.start()].strip()
+            outermost_end = end
+        leading = in_header and not nested
+        body = src[attr.end() : end - 1].strip()
+        # Attributes nested in this one's arguments are visited separately, under their own `!`.
+        while child := ATTRIBUTE.search(body):
+            body = f"{body[: child.start()]} {body[attribute_end(body, child.end()) :]}"
         for directive in LINT_LEVEL.finditer(body):
             level = directive[1]
             paths = {re.sub(r"\s", "", path) for path in directive[2].split(",")}

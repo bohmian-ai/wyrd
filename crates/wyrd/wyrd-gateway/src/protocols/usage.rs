@@ -60,49 +60,81 @@ pub(crate) fn usage_member(wire: Wire, body: &str) -> serde_json::Result<Option<
 struct UsageMember(&'static [&'static str]);
 
 impl<'de> DeserializeSeed<'de> for UsageMember {
+    /// The kept member, or `None` when the value holds none of the names.
     type Value = Option<Value>;
 
+    /// Reads one value of any kind, as a [`Value`] decode does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the deserializer's error for text that is not JSON or nests past
+    /// its limit.
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for UsageMember {
+    /// The kept member, or `None` when the value holds none of the names.
     type Value = Option<Value>;
 
+    /// Names what was expected in a decode error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the formatter's write error.
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a JSON value")
     }
 
+    /// A boolean holds no usage member, so this never fails.
     fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
         Ok(None)
     }
 
+    /// A negative integer holds no usage member, so this never fails.
     fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
         Ok(None)
     }
 
+    /// An unsigned integer holds no usage member, so this never fails.
     fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
         Ok(None)
     }
 
+    /// A floating-point number holds no usage member, so this never fails.
     fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
         Ok(None)
     }
 
+    /// A string holds no usage member, so this never fails.
     fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
         Ok(None)
     }
 
+    /// A null holds no usage member, so this never fails.
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
         Ok(None)
     }
 
+    /// Checks every element and keeps none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first element that does not decode.
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         while seq.next_element_seed(Self(&[]))?.is_some() {}
         Ok(None)
     }
 
+    /// Keeps the last value of each wanted name and checks every other value.
+    ///
+    /// `found` has a slot for each name [`Wire::usage_names`] may list, at most
+    /// two, so indexing it by a name's position stays in bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first member that does not decode.
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut found: [Option<Value>; 2] = [None, None];
         while let Some(Name(name)) = map.next_key()? {

@@ -113,6 +113,10 @@ impl<'a> From<NativeBody<'a>> for RequestBody<'a> {
 
 impl Serialize for NativeBody<'_> {
     /// Serializes through [`RequestBody`], the encoders' one member order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serializer's error.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         RequestBody::from(*self).serialize(serializer)
     }

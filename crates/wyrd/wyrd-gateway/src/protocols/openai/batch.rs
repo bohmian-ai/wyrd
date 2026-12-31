@@ -155,6 +155,10 @@ struct NativeLine<'a> {
 impl Serialize for NativeLine<'_> {
     /// Serializes every member as parsed except `body`, which serializes
     /// through [`RequestBody`] with the native model applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serializer's error.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Value::Object(members) = self.line else {
             return self.line.serialize(serializer);

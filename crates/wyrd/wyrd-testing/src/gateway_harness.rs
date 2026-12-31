@@ -61,10 +61,11 @@ pub const PROVIDER_KEY: &str = "sk-native-upstream";
 
 /// Deployments the journeys deploy, and so the only ones the invoking principal
 /// is granted. It holds no administration permission at all.
-const INVOKED_DEPLOYMENTS: [&str; 7] = [
+const INVOKED_DEPLOYMENTS: [&str; 8] = [
     "openai",
     "anthropic",
     "gemini",
+    "vertex",
     "acme-first",
     "acme-second",
     "acme-held",

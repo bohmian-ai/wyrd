@@ -13,13 +13,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use skald_spec::wire::jev::{JevQuestion, JevRequest, JevRequestView, JevResponse};
+use serde_json::Value;
+use skald_spec::wire::jev::{JevQuestion, JevRequest, JevRequestView, JevResponse, JevUsage};
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatRequestView, OpenAiChatResponse,
     OpenAiContentPartView, OpenAiMessageContent, OpenAiMessageContentView, OpenAiUsage,
 };
 
-use super::UnsupportedRequest;
+use super::{TokenCounts, UnsupportedRequest, typed};
 use crate::request::RequestJson;
 
 /// Jev request carried in a chat message's text: the typed request without
@@ -173,5 +174,14 @@ pub(super) fn chat_response(answer: &JevResponse, id: &str) -> Option<OpenAiChat
         usage,
         system_fingerprint: None,
         service_tier: None,
+    })
+}
+
+/// Token totals of a Jev usage `object`, or `None` when it does not decode.
+pub(super) fn counts(object: &Value) -> Option<TokenCounts> {
+    typed::<JevUsage>(object).map(|(usage, json)| TokenCounts {
+        input: usage.input_tokens,
+        output: Some(usage.output_tokens),
+        json,
     })
 }

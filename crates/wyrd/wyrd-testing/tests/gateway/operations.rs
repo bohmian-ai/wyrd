@@ -487,10 +487,10 @@ async fn responses_audio_and_batches_dispatch_through_the_public_server() {
 /// Google's answer intact, Noul confidence included, and the captured row
 /// accounts Google's input tokens. Before any provider is called, the
 /// Gateway refuses a principal without invoke permission, an unknown member
-/// or generation option, a provider whose adapter cannot serve Decisions at
-/// administration and at dispatch, the `gemini` deployment once it no longer
-/// declares the capability, and a second tenant, which also sees none of
-/// the first tenant's captured calls.
+/// or generation option, Anthropic and Vertex deployments, whose adapters
+/// cannot serve Decisions, at administration and at dispatch, the `gemini`
+/// deployment once it no longer declares the capability, and a second tenant,
+/// which also sees none of the first tenant's captured calls.
 ///
 /// # Panics
 /// Panics when a status, body, upstream request, credential, capture, or
@@ -515,6 +515,30 @@ async fn gemini_decisions_dispatch_natively_within_their_boundaries() {
         .await;
     journey
         .deploy("anthropic", "x-api-key", &["chat_completions"])
+        .await;
+    let vertex = |name: &str, capability: &str| {
+        json!({
+            "name": name,
+            "adapter": {"vertex": {"project": "acme", "location": "us-central1"}},
+            "auth": {"bearer": {"credential": "vertex-key"}},
+            "capabilities": [capability],
+        })
+    };
+    journey
+        .put(
+            "provider-credentials/vertex-key",
+            json!({
+                "name": "vertex-key",
+                "provider": "vertex",
+                "source": {"managed_secret": {"secret": PROVIDER_KEY}},
+            }),
+        )
+        .await;
+    journey
+        .put(
+            "provider-deployments/vertex",
+            vertex("vertex", "chat_completions"),
+        )
         .await;
     let bearer = |token: &str| vec![("authorization", format!("Bearer {token}"))];
     let questions = json!({"billing": {"type": "noul", "instructions": "Is it about billing?"}});
@@ -570,37 +594,41 @@ async fn gemini_decisions_dispatch_natively_within_their_boundaries() {
         )
         .await;
     }
-    let declared = journey
-        .try_put(
-            "provider-deployments/anthropic-decisions",
-            json!({
-                "name": "anthropic-decisions",
-                "adapter": "anthropic",
-                "auth": {"api_key_header": {"header": "x-api-key", "credential": "anthropic-key"}},
-                "capabilities": ["decisions"],
-            }),
+    let anthropic = json!({
+        "name": "anthropic-decisions",
+        "adapter": "anthropic",
+        "auth": {"api_key_header": {"header": "x-api-key", "credential": "anthropic-key"}},
+        "capabilities": ["decisions"],
+    });
+    for (declaration, model) in [
+        (anthropic, "anthropic/claude-sonnet-5"),
+        (
+            vertex("vertex-decisions", "decisions"),
+            "vertex/gemini-decision-1",
+        ),
+    ] {
+        let route = format!(
+            "provider-deployments/{}",
+            declaration["name"].as_str().expect("deployment name")
+        );
+        let declared = journey.try_put(&route, declaration).await;
+        assert_eq!(declared.status().as_u16(), 400, "{route}");
+        let declared: Value = declared.json().await.expect("refusal is JSON");
+        assert_eq!(
+            declared.get("code").and_then(Value::as_str),
+            Some("WYRD_GATEWAY_400_INVALID_CONFIGURATION"),
+            "the adapter cannot declare Decisions: {declared}"
+        );
+        refusal(
+            journey
+                .post("/v1/decisions", &bearer(&journey.caller), &body(model))
+                .await,
+            404,
+            "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
+            openai_code,
         )
         .await;
-    assert_eq!(declared.status().as_u16(), 400);
-    let declared: Value = declared.json().await.expect("refusal is JSON");
-    assert_eq!(
-        declared.get("code").and_then(Value::as_str),
-        Some("WYRD_GATEWAY_400_INVALID_CONFIGURATION"),
-        "an Anthropic deployment cannot declare Decisions: {declared}"
-    );
-    refusal(
-        journey
-            .post(
-                "/v1/decisions",
-                &bearer(&journey.caller),
-                &body("anthropic/claude-sonnet-5"),
-            )
-            .await,
-        404,
-        "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
-        openai_code,
-    )
-    .await;
+    }
     journey
         .deploy("gemini", "x-goog-api-key", &["chat_completions"])
         .await;

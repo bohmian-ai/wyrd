@@ -541,9 +541,7 @@ fn frames(attempt: &ProviderAttempt<'_>, translated: bool, id: String, model: &s
             .map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
         Frames::Chat(ChatChunks::new(id, model, include_usage, choices))
     } else {
-        Frames::Native {
-            responses: attempt.operation == GatewayOperation::Responses,
-        }
+        Frames::Native
     }
 }
 

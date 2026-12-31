@@ -4,21 +4,21 @@
 //! the caller through a bounded channel: a full channel pauses upstream reads,
 //! and a dropped receiver, the deadline, or cancellation drops the upstream
 //! response, which aborts the request. Native frames relay byte for byte;
-//! Anthropic and Google events become typed `OpenAI` chat completion chunks.
+//! translated events become typed `OpenAI` chat completion chunks. What an
+//! event means (terminator, content, usage, chunks, terminal error) is asked
+//! of its [`Wire`], whose protocol module interprets it; the relay itself
+//! reads no provider event.
 //! Every event is parsed from a bounded copy for usage. The relay always ends
 //! by sending one [`StreamEnd`] carrying the terminal outcome, usage, and,
 //! only when response capture was selected, the bounded credential-scrubbed
 //! relayed content.
 //!
-//! Success requires the upstream protocol's terminator: `data: [DONE]` for
-//! Chat Completions, a terminal `response.*` event for Responses,
-//! `message_stop` for Anthropic, and a finish reason on every candidate for
-//! Google. Truncation, transport failure, an oversized or untranslatable
-//! event, the deadline, and cancellation or drain end the stream with the
-//! ingress protocol's terminal error when it can be appended at an event
-//! boundary, and otherwise leave it unterminated so the caller aborts its
-//! transport. Either way usage stays unknown. A Responses stream that ends in
-//! `response.failed` or `response.incomplete` is terminated but failed.
+//! Success requires the upstream protocol's terminator. Truncation, transport
+//! failure, an oversized or untranslatable event, the deadline, and
+//! cancellation or drain end the stream with the ingress protocol's terminal
+//! error when it can be appended at an event boundary, and otherwise leave it
+//! unterminated so the caller aborts its transport. Either way usage stays unknown. A terminator may itself report
+//! a failed answer, which leaves the stream terminated but failed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,10 +29,6 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use skald_providers::stream::SseDecoder;
 use skald_providers::{MediaAnswer, ProviderByteStream};
-use skald_spec::wire::anthropic_messages::{
-    AnthropicContentBlock, AnthropicDelta, AnthropicMessageDeltaFields,
-};
-use skald_spec::wire::google_generate::{GoogleGenerateContentResponse, GooglePart};
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoiceDelta, OpenAiChatStreamChoice, OpenAiChatStreamChunk, OpenAiUsage,
 };
@@ -42,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{GATEWAY_JSON_MAX_BYTES, GatewayCallOutcome};
 
-use super::{Wire, anthropic, google, openai_error_body, usage};
+use super::{Wire, counted};
 use crate::credential::ProviderSecret;
 use crate::engine::{
     AttemptUsage, EventStream, Frame, ProviderAttempt, ResponseCapture, StreamEnd,
@@ -73,12 +69,8 @@ const TERMINAL_GRACE: Duration = Duration::from_secs(5);
 /// Conversion applied to upstream events.
 pub(crate) enum Frames {
     /// Native passthrough: upstream bytes relay unchanged.
-    Native {
-        /// Whether the stream is an `OpenAI` Responses stream rather than
-        /// Chat Completions; ignored for other wires.
-        responses: bool,
-    },
-    /// Chat completion chunks translated from Anthropic or Google events.
+    Native,
+    /// Chat completion chunks translated from another protocol's events.
     Chat(ChatChunks),
 }
 
@@ -288,129 +280,9 @@ enum Ended {
     Detached,
 }
 
-/// Terminal error frame of the stream's ingress protocol, or `None` when the
-/// protocol has no in-band error (Google `GenerateContent`, and Jev, which
-/// never streams).
-///
-/// Chat Completions append an `OpenAI` error envelope and `[DONE]`; Responses
-/// an `error` event; Anthropic an `error` event.
-fn error_frame(wire: Wire, frames: &Frames, stop: Stop) -> Option<Vec<u8>> {
-    let error = stop.error();
-    let message = stop.message();
-    let (event, data) = match (frames, wire) {
-        (Frames::Chat(_), _) | (Frames::Native { responses: false }, Wire::OpenAi) => {
-            let body = openai_error_body(error.status(), message, Some(error.code()), None);
-            let mut frame = format!("data: {body}\n\n").into_bytes();
-            frame.extend_from_slice(DONE_FRAME);
-            return Some(frame);
-        }
-        (Frames::Native { responses: true }, Wire::OpenAi) => (
-            "error",
-            json!({"type": "error", "code": error.code(), "message": message, "param": null}),
-        ),
-        (Frames::Native { .. }, Wire::Anthropic) => {
-            let kind = if stop == Stop::Timeout {
-                "timeout_error"
-            } else {
-                "api_error"
-            };
-            (
-                "error",
-                json!({"type": "error", "error": {"type": kind, "message": message}}),
-            )
-        }
-        (Frames::Native { .. }, Wire::Google | Wire::Jev | Wire::GoogleDecisions) => return None,
-    };
-    Some(format!("event: {event}\ndata: {data}\n\n").into_bytes())
-}
-
-/// Whether upstream event `data` is its protocol's terminator.
-///
-/// `OpenAI` Chat Completions end with `[DONE]`; Responses with a
-/// `response.completed`, `response.incomplete`, or `response.failed` event;
-/// Anthropic with `message_stop`; Google with a response whose every
-/// candidate carries a finish reason. Jev never streams, so no event of it
-/// terminates a stream.
-fn terminates(wire: Wire, responses: bool, data: &str, event: Option<&Value>) -> bool {
-    match wire {
-        Wire::Jev | Wire::GoogleDecisions => false,
-        Wire::OpenAi if !responses => data == "[DONE]",
-        Wire::OpenAi => event
-            .and_then(|event| event.get("type"))
-            .and_then(Value::as_str)
-            .is_some_and(|kind| {
-                matches!(
-                    kind,
-                    "response.completed" | "response.incomplete" | "response.failed"
-                )
-            }),
-        Wire::Anthropic => {
-            event.and_then(|event| event.get("type")) == Some(&Value::from("message_stop"))
-        }
-        Wire::Google => event
-            .and_then(|event| event.get("candidates"))
-            .and_then(Value::as_array)
-            .is_some_and(|candidates| {
-                !candidates.is_empty()
-                    && candidates.iter().all(|candidate| {
-                        candidate.get("finishReason").is_some()
-                            || candidate.get("finish_reason").is_some()
-                    })
-            }),
-    }
-}
-
-/// Whether one decoded stream `event` carries answer content: an `OpenAI`
-/// Chat delta with content, a tool call, a refusal, or audio; a Responses
-/// `*.delta` event with a non-empty delta; an Anthropic
-/// `content_block_delta`; or a Google candidate part with text or a function
-/// call. Role-only, usage-only, and lifecycle events carry none.
-fn has_content(wire: Wire, event: &Value) -> bool {
-    fn array(value: Option<&Value>) -> &[Value] {
-        value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
-    }
-    let present = |value: Option<&Value>| {
-        value.is_some_and(|value| match value {
-            Value::Null => false,
-            Value::String(text) => !text.is_empty(),
-            Value::Array(items) => !items.is_empty(),
-            _ => true,
-        })
-    };
-    match wire {
-        Wire::Jev | Wire::GoogleDecisions => false,
-        Wire::OpenAi => {
-            let responses = event
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| {
-                    kind.rsplit_once('.')
-                        .is_some_and(|(_, last)| last == "delta")
-                })
-                && present(event.get("delta"));
-            responses
-                || array(event.get("choices")).iter().any(|choice| {
-                    ["content", "tool_calls", "refusal", "audio"]
-                        .iter()
-                        .any(|member| present(choice.pointer(&format!("/delta/{member}"))))
-                })
-        }
-        Wire::Anthropic => event.get("type") == Some(&Value::from("content_block_delta")),
-        Wire::Google => array(event.get("candidates")).iter().any(|candidate| {
-            array(candidate.pointer("/content/parts"))
-                .iter()
-                .any(|part| {
-                    present(part.get("text"))
-                        || present(part.get("functionCall"))
-                        || present(part.get("function_call"))
-                })
-        }),
-    }
-}
-
 /// Translation state of one chat completion chunk stream.
 pub(crate) struct ChatChunks {
-    /// Chunk identifier; an Anthropic stream adopts its message id.
+    /// Chunk identifier, until the provider's own id is adopted.
     id: String,
     /// Model named in every chunk.
     model: String,
@@ -440,19 +312,30 @@ impl ChatChunks {
         }
     }
 
+    /// Names every later chunk `id`, the provider's identifier of the answer.
+    pub(super) fn adopt_id(&mut self, id: String) {
+        self.id = id;
+    }
+
     /// Chunk of choice `index` carrying `content` and `finish`; the choice's
     /// first chunk also announces the assistant role.
-    fn chunk(
+    ///
+    /// Returns `None` for an `index` the caller did not ask for, which bounds
+    /// the choices one stream remembers.
+    pub(super) fn chunk(
         &mut self,
         index: u32,
         content: Option<String>,
         finish: Option<&str>,
-    ) -> OpenAiChatStreamChunk {
+    ) -> Option<OpenAiChatStreamChunk> {
+        if index >= self.choices {
+            return None;
+        }
         let role = (!self.started.contains(&index)).then(|| {
             self.started.push(index);
             "assistant".to_owned()
         });
-        self.envelope(
+        Some(self.envelope(
             vec![OpenAiChatStreamChoice {
                 index,
                 delta: OpenAiChatChoiceDelta {
@@ -464,7 +347,7 @@ impl ChatChunks {
                 logprobs: None,
             }],
             None,
-        )
+        ))
     }
 
     /// Chunk envelope around `choices` and `usage`.
@@ -483,103 +366,13 @@ impl ChatChunks {
         }
     }
 
-    /// Chunks of one `wire` event, or `None` when the event has no chat
-    /// completion representation.
-    fn event(&mut self, wire: Wire, event: Value) -> Option<Vec<OpenAiChatStreamChunk>> {
-        match wire {
-            Wire::Anthropic => self.anthropic(event),
-            Wire::Google => self.google(event),
-            Wire::OpenAi | Wire::Jev | Wire::GoogleDecisions => None,
-        }
-    }
-
-    /// Chunks of one Anthropic event: text becomes content and the stop
-    /// reason a finish reason. Pings and block or message boundaries yield
-    /// nothing; thinking, tool, citation, error, and unknown events have no
-    /// representation.
-    fn anthropic(&mut self, mut event: Value) -> Option<Vec<OpenAiChatStreamChunk>> {
-        let mut member = |name: &str| event.get_mut(name).map(Value::take);
-        let kind = member("type")?;
-        match kind.as_str()? {
-            "message_start" => {
-                if let Some(Value::String(id)) =
-                    member("message").and_then(|mut message| message.get_mut("id").map(Value::take))
-                {
-                    self.id = id;
-                }
-                Some(vec![self.chunk(0, None, None)])
-            }
-            "content_block_start" => match serde_json::from_value(member("content_block")?).ok()? {
-                AnthropicContentBlock::Text {
-                    text,
-                    citations: None,
-                    cache_control: _,
-                } => Some(
-                    (!text.is_empty())
-                        .then(|| self.chunk(0, Some(text), None))
-                        .into_iter()
-                        .collect(),
-                ),
-                _ => None,
-            },
-            "content_block_delta" => match serde_json::from_value(member("delta")?).ok()? {
-                AnthropicDelta::TextDelta { text } => Some(vec![self.chunk(0, Some(text), None)]),
-                _ => None,
-            },
-            "message_delta" => {
-                let delta: AnthropicMessageDeltaFields =
-                    serde_json::from_value(member("delta")?).ok()?;
-                let finish = anthropic::finish(&delta.stop_reason?)?;
-                Some(vec![self.chunk(0, None, Some(finish))])
-            }
-            "content_block_stop" | "message_stop" | "ping" => Some(Vec::new()),
-            _ => None,
-        }
-    }
-
-    /// Chunks of one Google response: one per candidate, carrying its text
-    /// and finish reason. Thought parts are omitted; other parts and
-    /// unrepresentable finish reasons have no representation.
-    fn google(&mut self, event: Value) -> Option<Vec<OpenAiChatStreamChunk>> {
-        let native: GoogleGenerateContentResponse = serde_json::from_value(event).ok()?;
-        let mut chunks = Vec::with_capacity(native.candidates.len());
-        for (position, candidate) in native.candidates.into_iter().enumerate() {
-            let index = candidate
-                .index
-                .unwrap_or_else(|| u32::try_from(position).unwrap_or(u32::MAX));
-            if index >= self.choices {
-                return None;
-            }
-            let mut content = String::new();
-            for part in candidate.content.parts {
-                match part {
-                    GooglePart::Text { text } => content.push_str(&text),
-                    GooglePart::Thought { .. } => {}
-                    _ => return None,
-                }
-            }
-            let finish = match candidate.finish_reason {
-                Some(reason) => Some(google::finish(&reason, false)?),
-                None => None,
-            };
-            chunks.push(self.chunk(index, (!content.is_empty()).then_some(content), finish));
-        }
-        Some(chunks)
-    }
-
-    /// Final usage chunk from the `merged` provider usage, when the caller
-    /// asked for one and the usage decodes.
-    fn usage(&self, wire: Wire, merged: &Map<String, Value>) -> Option<OpenAiChatStreamChunk> {
+    /// Final usage chunk from the `merged` usage of a `wire` stream, when the
+    /// caller asked for one and the usage decodes.
+    fn usage(&self, wire: Wire, merged: &Value) -> Option<OpenAiChatStreamChunk> {
         if !self.include_usage {
             return None;
         }
-        let merged = Value::Object(merged.clone());
-        let usage = match wire {
-            Wire::Anthropic => anthropic::chat_usage(&serde_json::from_value(merged).ok()?),
-            Wire::Google => google::chat_usage(&serde_json::from_value(merged).ok()?),
-            Wire::OpenAi | Wire::Jev | Wire::GoogleDecisions => return None,
-        };
-        Some(self.envelope(Vec::new(), Some(usage)))
+        Some(self.envelope(Vec::new(), Some(wire.chat_usage(merged)?)))
     }
 }
 
@@ -825,6 +618,10 @@ impl Relay {
     /// [`StreamEnd`] on `end` while the frame channel is still open: the
     /// terminator's outcome and usage, the stop's outcome with unknown usage,
     /// or `Cancelled` when the caller detached.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with time enabled.
     async fn run(
         mut self,
         upstream: ProviderByteStream,
@@ -837,9 +634,7 @@ impl Relay {
                 (outcome, usage)
             }
             Ended::Failed { stop, boundary } => {
-                if let Some(frame) = boundary
-                    .then(|| error_frame(self.wire, &self.frames, stop))
-                    .flatten()
+                if let Some(frame) = boundary.then(|| self.error_frame(stop)).flatten()
                     && let Ok(Ok(())) = tokio::time::timeout(
                         TERMINAL_GRACE,
                         self.sender.send(Frame::mandatory(frame, &self.memory)),
@@ -865,6 +660,17 @@ impl Relay {
             relay: self.busy,
         })
         .ok();
+    }
+
+    /// Terminal frame telling the caller why the stream stopped, in the
+    /// protocol the caller reads: Chat Completions for a translated stream,
+    /// the upstream's own otherwise. `None` when it has no in-band error.
+    fn error_frame(&self, stop: Stop) -> Option<Vec<u8>> {
+        let caller = match self.frames {
+            Frames::Chat(_) => Wire::OpenAi,
+            Frames::Native => self.wire,
+        };
+        caller.error_frame(&stop.error(), stop.message())
     }
 
     /// Charges `frame` and sends it as pieces of at most [`FRAME_BYTES`]
@@ -905,20 +711,23 @@ impl Relay {
     /// is delivered the stream settles immediately: the unread upstream body,
     /// including any later bytes, is dropped rather than awaited. When capture
     /// is selected, each native JSON event or translated chunk is kept as it
-    /// is relayed; a native non-JSON event other than the Chat Completions
-    /// `[DONE]` sentinel drops the capture.
+    /// is relayed; a native non-JSON event other than a terminator drops the
+    /// capture. Slices stay in bounds because each line ends at a newline found
+    /// inside the chunk, or at the chunk's end.
     ///
     /// Returns [`Ended::Terminated`] with the stream's usage once the
     /// terminator is delivered, [`Ended::Detached`] when the caller left, and
     /// otherwise [`Ended::Failed`], whose boundary is the decoder's idle state
     /// for native streams and always true for translated ones.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with time enabled.
     async fn pump(&mut self, mut upstream: ProviderByteStream) -> Ended {
         let mut decoder = SseDecoder::default();
         let mut merged = Map::new();
-        let mut finished = false;
-        let mut outcome = GatewayCallOutcome::Succeeded;
+        let mut finished = None;
         let wire = self.wire;
-        let responses = matches!(self.frames, Frames::Native { responses: true });
         loop {
             let failed = |stop, decoder: &SseDecoder, frames: &Frames| Ended::Failed {
                 stop,
@@ -940,7 +749,7 @@ impl Relay {
             self.last_byte = Some(received);
             let mut out = Vec::new();
             let mut read = 0;
-            while read < bytes.len() && !finished {
+            while read < bytes.len() && finished.is_none() {
                 let line = bytes[read..]
                     .iter()
                     .position(|byte| *byte == b'\n')
@@ -952,18 +761,12 @@ impl Relay {
                 for data in events {
                     let event = serde_json::from_str::<Value>(&data).ok();
                     if self.first_content.is_none()
-                        && event.as_ref().is_some_and(|event| has_content(wire, event))
+                        && event.as_ref().is_some_and(|event| wire.has_content(event))
                     {
                         self.first_content = Some(received);
                     }
-                    if !finished && terminates(wire, responses, &data, event.as_ref()) {
-                        finished = true;
-                        if responses
-                            && event.as_ref().and_then(|event| event.get("type"))
-                                != Some(&Value::from("response.completed"))
-                        {
-                            outcome = GatewayCallOutcome::Failed;
-                        }
+                    if finished.is_none() {
+                        finished = wire.terminal(&data, event.as_ref());
                     }
                     if self
                         .relay_event(&data, event, &mut merged, &mut out)
@@ -973,7 +776,7 @@ impl Relay {
                     }
                 }
             }
-            if matches!(self.frames, Frames::Native { .. }) {
+            if matches!(self.frames, Frames::Native) {
                 bytes.truncate(read);
                 out.push(bytes);
             }
@@ -989,27 +792,27 @@ impl Relay {
                     };
                 }
             }
-            if finished {
+            if finished.is_some() {
                 break;
             }
         }
         drop(upstream);
-        if !finished {
+        let Some(outcome) = finished else {
             return Ended::Failed {
                 stop: Stop::Upstream,
                 boundary: matches!(self.frames, Frames::Chat(_)) || decoder.is_idle(),
             };
-        }
+        };
         self.settle(merged, outcome).await
     }
 
     /// Relays one decoded event `data`, with its JSON `event` when it parsed.
     ///
     /// Native events add their usage to `merged` and are kept for a selected
-    /// capture (a native non-JSON event other than the Chat Completions
-    /// `[DONE]` sentinel drops it); their bytes are forwarded by the caller.
-    /// Translated events add their usage and push each resulting Chat chunk
-    /// frame onto `out`, keeping each chunk for a selected capture.
+    /// capture (a native non-JSON event other than a terminator drops it);
+    /// their bytes are forwarded by the caller. Translated events add their
+    /// usage and push each resulting Chat chunk frame onto `out`, keeping each
+    /// chunk for a selected capture.
     ///
     /// Returns `None` when a translated event is not JSON, does not translate,
     /// or yields a chunk that cannot be framed; the stream then fails upstream.
@@ -1022,21 +825,22 @@ impl Relay {
     ) -> Option<()> {
         let wire = self.wire;
         match (&mut self.frames, event) {
-            (Frames::Native { .. }, Some(event)) => {
+            (Frames::Native, Some(event)) => {
                 merge_usage(wire, &event, merged);
                 if let Some(capture) = &mut self.capture {
                     capture.push(Some(event), data.len());
                 }
             }
-            (Frames::Native { responses }, None) => {
-                let sentinel = wire == Wire::OpenAi && !*responses && data == "[DONE]";
-                if let Some(capture) = self.capture.as_mut().filter(|_| !sentinel) {
+            (Frames::Native, None) => {
+                if let Some(capture) = &mut self.capture
+                    && wire.terminal(data, None).is_none()
+                {
                     capture.push(None, data.len());
                 }
             }
             (Frames::Chat(chat), Some(event)) => {
                 merge_usage(wire, &event, merged);
-                for chunk in chat.event(wire, event)? {
+                for chunk in wire.chat_chunks(chat, event)? {
                     let frame = frame(&chunk)?;
                     if let Some(capture) = &mut self.capture {
                         capture.push(serde_json::to_value(&chunk).ok(), frame.len());
@@ -1058,8 +862,14 @@ impl Relay {
     /// Returns [`Ended::Terminated`] with the terminator's `outcome` and that
     /// usage, or the [`Ended`] state of a tail frame that could not be encoded
     /// or delivered.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with time enabled.
     async fn settle(&mut self, merged: Map<String, Value>, outcome: GatewayCallOutcome) -> Ended {
         let wire = self.wire;
+        let reported = !merged.is_empty();
+        let merged = Value::Object(merged);
         if let Frames::Chat(chat) = &self.frames {
             let mut tail = Vec::new();
             if let Some(chunk) = chat.usage(wire, &merged) {
@@ -1081,45 +891,21 @@ impl Relay {
                 }
             }
         }
-        if merged.is_empty() {
-            return Ended::Terminated {
-                outcome,
-                usage: AttemptUsage::default(),
-            };
-        }
-        let key = if wire == Wire::Google {
-            "usageMetadata"
-        } else {
-            "usage"
-        };
         Ended::Terminated {
             outcome,
-            usage: usage(
-                wire,
-                &Value::Object(Map::from_iter([(key.to_owned(), Value::Object(merged))])),
-            ),
+            usage: if reported {
+                counted(wire, &merged)
+            } else {
+                AttemptUsage::default()
+            },
         }
     }
 }
 
-/// Overlays the usage object `event` carries onto `merged`: `OpenAI` `usage`
-/// or a Responses event's `response.usage`, Anthropic `message.usage` then
-/// each later `usage`, Google `usageMetadata`, or Jev `usage`, though Jev
-/// never streams. At most [`USAGE_MEMBERS`] members are remembered.
+/// Overlays the usage object a `wire` `event` carries, if any, onto `merged`.
+/// At most [`USAGE_MEMBERS`] members are remembered.
 fn merge_usage(wire: Wire, event: &Value, merged: &mut Map<String, Value>) {
-    let found = match wire {
-        Wire::Jev | Wire::GoogleDecisions => event.get("usage"),
-        Wire::OpenAi => event
-            .get("usage")
-            .or_else(|| event.pointer("/response/usage")),
-        Wire::Anthropic => event
-            .get("usage")
-            .or_else(|| event.pointer("/message/usage")),
-        Wire::Google => event
-            .get("usageMetadata")
-            .or_else(|| event.get("usage_metadata")),
-    };
-    if let Some(Value::Object(object)) = found {
+    if let Some(Value::Object(object)) = wire.event_usage(event) {
         for (member, value) in object {
             if merged.len() < USAGE_MEMBERS || merged.contains_key(member) {
                 merged.insert(member.clone(), value.clone());
@@ -1142,7 +928,7 @@ mod tests {
 
     use wyrd_runtime::resources::ByteLedger;
 
-    use super::{MediaCapture, StreamCapture, USAGE_MEMBERS, Wire, has_content, merge_usage};
+    use super::{MediaCapture, StreamCapture, USAGE_MEMBERS, Wire, merge_usage};
 
     /// Answer deltas, tool calls, and Google parts count as first content;
     /// role-only, usage-only, empty, and lifecycle events do not.
@@ -1158,7 +944,7 @@ mod tests {
                 json!({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]}),
             ),
             (
-                Wire::OpenAi,
+                Wire::OpenAiResponses,
                 json!({"type": "response.output_text.delta", "delta": "Hi"}),
             ),
             (
@@ -1184,11 +970,11 @@ mod tests {
                 json!({"choices": [], "usage": {"prompt_tokens": 1}}),
             ),
             (
-                Wire::OpenAi,
+                Wire::OpenAiResponses,
                 json!({"type": "response.created", "response": {}}),
             ),
             (
-                Wire::OpenAi,
+                Wire::OpenAiResponses,
                 json!({"type": "response.output_text.delta", "delta": ""}),
             ),
             (
@@ -1206,10 +992,28 @@ mod tests {
             (Wire::Jev, json!({"answer": "Hi"})),
         ];
         for (wire, event) in content {
-            assert!(has_content(wire, &event), "{event}");
+            assert!(wire.has_content(&event), "{event}");
         }
         for (wire, event) in lifecycle {
-            assert!(!has_content(wire, &event), "{event}");
+            assert!(!wire.has_content(&event), "{event}");
+        }
+    }
+
+    /// Provider token counts whose total overflows leave a translated stream
+    /// without a usage chunk instead of reporting a wrapped total.
+    #[test]
+    fn overflowing_provider_counts_have_no_chat_usage() {
+        for (wire, usage) in [
+            (
+                Wire::Anthropic,
+                json!({"input_tokens": u64::MAX, "output_tokens": 1}),
+            ),
+            (
+                Wire::Google,
+                json!({"promptTokenCount": u64::MAX, "candidatesTokenCount": 1}),
+            ),
+        ] {
+            assert!(wire.chat_usage(&usage).is_none(), "{usage}");
         }
     }
 

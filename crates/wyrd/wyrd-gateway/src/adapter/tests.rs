@@ -1587,14 +1587,12 @@ async fn received_nth(server: &MockServer, index: usize) -> Value {
     serde_json::from_slice(&requests[index].body).expect("json body")
 }
 
-/// An untranslatable event ends a translated stream with the `OpenAI` error
-/// frame and `[DONE]` instead of a clean success, and the attempt's usage
-/// stays unknown.
+/// An untranslatable or malformed event ends either translated stream with the
+/// `OpenAI` error frame and `[DONE]`, and the attempt's usage stays unknown.
 ///
 /// # Panics
 ///
-/// Panics when the stream succeeds, lacks the terminal error, or reports
-/// usage.
+/// Panics when a stream succeeds, lacks the terminal error, or reports usage.
 #[tokio::test]
 async fn untranslatable_stream_event_closes_without_usage() {
     let server = MockServer::start().await;
@@ -1603,27 +1601,24 @@ async fn untranslatable_stream_event_closes_without_usage() {
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     )).await;
-    let anthropic = deployment("anthropic/claude", json!("anthropic"), api_key("x-api-key"));
+    events(&server, "/v1beta/models/m:streamGenerateContent", "data: {\"cand\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"h\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1}}\n\n").await;
+    let dispatch = dispatch(&server);
     let body = json!({"model": "m", "max_tokens": 5, "stream": true, "messages": [{"role": "user", "content": "hi"}]});
-    let (bytes, end) = streamed(
-        &dispatch(&server),
-        IngressDialect::OpenAi,
-        &anthropic,
-        "key",
-        &body,
-    )
-    .await;
-    let frames = payloads(&bytes);
-    assert_eq!(frames.last().map(String::as_str), Some("[DONE]"));
-    let error: Value = serde_json::from_str(&frames[frames.len() - 2]).expect("error frame");
-    assert_eq!(
-        error["error"]["code"],
-        "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE"
-    );
-    assert_eq!(
-        (end.outcome, end.usage),
-        (GatewayCallOutcome::Failed, AttemptUsage::default())
-    );
+    for (adapter, header) in [("anthropic", "x-api-key"), ("gemini", "x-goog-api-key")] {
+        let target = deployment("dep/m", json!(adapter), api_key(header));
+        let (bytes, end) = streamed(&dispatch, IngressDialect::OpenAi, &target, "key", &body).await;
+        let frames = payloads(&bytes);
+        assert_eq!(frames.last().map(String::as_str), Some("[DONE]"));
+        let error: Value = serde_json::from_str(&frames[frames.len() - 2]).expect("error frame");
+        assert_eq!(
+            error["error"]["code"],
+            "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE"
+        );
+        assert_eq!(
+            (end.outcome, end.usage),
+            (GatewayCallOutcome::Failed, AttemptUsage::default())
+        );
+    }
 }
 
 /// Streamed chat frame every abnormal-stop fixture sends before stopping.
@@ -2199,53 +2194,58 @@ fn unrepresentable_streams_are_rejected_with_the_offending_member() {
     }
 }
 
-/// `OpenAI` Chat Completions ingress translates to Vertex `GenerateContent`
-/// on the Vertex route with bearer authentication, and the answer translates
-/// back.
+/// One Chat Completions input reaches Gemini and Vertex as the same
+/// `GenerateContent` body and answers identically, while each keeps its own
+/// route and sole credential header.
 #[tokio::test]
-async fn openai_chat_translates_to_vertex_and_back() {
+async fn gemini_and_vertex_share_one_conversion_with_their_own_routes() {
+    const VERTEX: &str = "/v1/projects/acme/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent";
+    const GEMINI: &str = "/v1beta/models/gemini-2.5-pro:generateContent";
+    const KEY: &str = "x-goog-api-key";
     let server = MockServer::start().await;
-    answer(
-        &server,
-        "/v1/projects/acme/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent",
-        "authorization",
-        "Bearer ya29",
-        json!({
-            "candidates": [{"content": {"role": "model", "parts": [{"text": "Sunny"}]}, "finishReason": "MAX_TOKENS", "index": 0}],
-            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3}
-        }),
-    )
-    .await;
-    let target = deployment(
-        "vertex/gemini-2.5-pro",
-        json!({"vertex": {"project": "acme", "location": "us-central1"}}),
-        bearer(),
-    );
-    let body = json!({"model": "vertex/gemini-2.5-pro", "max_tokens": 3, "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather?"}]});
-    let result = attempt(
-        &dispatch(&server),
-        IngressDialect::OpenAi,
-        &target,
-        Some("ya29"),
-        &body,
-    )
-    .await;
-    assert_eq!(
-        received(&server).await,
-        json!({
-            "contents": [{"role": "user", "parts": [{"text": "Weather?"}]}],
-            "system_instruction": {"role": "user", "parts": [{"text": "Be brief."}]},
-            "generation_config": {"max_output_tokens": 3}
-        })
-    );
-    let AttemptResult::Completed { body, usage, .. } = result else {
-        panic!("translated completion expected, got {result:?}");
-    };
-    assert_eq!(
-        parsed(&body)["choices"],
-        json!([{"index": 0, "finish_reason": "length", "logprobs": null, "message": {"role": "assistant", "content": "Sunny"}}])
-    );
-    assert_eq!(usage.normalized, Some(tokens(5, 3)));
+    let dispatch = dispatch(&server);
+    let vertex = json!({"vertex": {"project": "acme", "location": "us-central1"}});
+    let chat = json!({"model": "m", "max_tokens": 3, "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather?"}]});
+    let reply = json!({
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "Sunny"}]}, "finishReason": "MAX_TOKENS", "index": 0}],
+        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3}
+    });
+    let vertex = deployment("dep/gemini-2.5-pro", vertex, bearer());
+    let gemini = deployment("dep/gemini-2.5-pro", json!("gemini"), api_key(KEY));
+    for (count, target, route, [name, value, absent]) in [
+        (1, &vertex, VERTEX, ["authorization", "Bearer key", KEY]),
+        (2, &gemini, GEMINI, [KEY, "key", "authorization"]),
+    ] {
+        answer(&server, route, name, value, reply.clone()).await;
+        let result = attempt(
+            &dispatch,
+            IngressDialect::OpenAi,
+            target,
+            Some("key"),
+            &chat,
+        )
+        .await;
+        let AttemptResult::Completed { body, usage, .. } = result else {
+            panic!("translated completion expected, got {result:?}");
+        };
+        assert_eq!(
+            parsed(&body)["choices"],
+            json!([{"index": 0, "finish_reason": "length", "logprobs": null, "message": {"role": "assistant", "content": "Sunny"}}])
+        );
+        assert_eq!(usage.normalized, Some(tokens(5, 3)));
+        let deliveries = server.received_requests().await.expect("recording");
+        assert_eq!(deliveries.len(), count, "one delivery per attempt");
+        let sent = &deliveries[count - 1];
+        assert!(!sent.headers.contains_key(absent), "{route}");
+        assert_eq!(
+            sent.body_json::<Value>().expect("json body"),
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "Weather?"}]}],
+                "system_instruction": {"role": "user", "parts": [{"text": "Be brief."}]},
+                "generation_config": {"max_output_tokens": 3}
+            })
+        );
+    }
 }
 
 /// Provider usage decodes through the typed Skald usage of its wire: only

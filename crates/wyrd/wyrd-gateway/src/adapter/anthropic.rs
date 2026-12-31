@@ -1,28 +1,43 @@
 //! `OpenAI` Chat Completions translation to and from Anthropic Messages.
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use skald_spec::wire::anthropic_messages::{
-    AnthropicContentBlock, AnthropicImageSource, AnthropicMessage, AnthropicMessagesRequest,
-    AnthropicMessagesResponse, AnthropicMessagesSettings, AnthropicOutputConfig,
-    AnthropicOutputFormat, AnthropicStopReason, AnthropicSystem, AnthropicTool,
-    AnthropicToolResultContent, AnthropicUsage,
+    AnthropicContentBlock, AnthropicDelta, AnthropicImageSource, AnthropicMessage,
+    AnthropicMessageDeltaFields, AnthropicMessagesRequest, AnthropicMessagesResponse,
+    AnthropicMessagesSettings, AnthropicOutputConfig, AnthropicOutputFormat, AnthropicStopReason,
+    AnthropicSystem, AnthropicTool, AnthropicToolResultContent, AnthropicUsage,
 };
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatMessageView, OpenAiChatRequest,
     OpenAiChatRequestView, OpenAiChatResponse, OpenAiChatSettings, OpenAiChatSettingsView,
-    OpenAiChatToolChoice, OpenAiContentPart, OpenAiContentPartView, OpenAiFunction,
-    OpenAiJsonSchema, OpenAiJsonSchemaView, OpenAiMessageContent, OpenAiMessageContentView,
-    OpenAiPromptTokensDetails, OpenAiResponseFormat, OpenAiResponseFormatView, OpenAiTool,
-    OpenAiToolCall, OpenAiToolChoiceMode, OpenAiToolFunctionCall, OpenAiUsage,
+    OpenAiChatStreamChunk, OpenAiChatToolChoice, OpenAiContentPart, OpenAiContentPartView,
+    OpenAiFunction, OpenAiJsonSchema, OpenAiJsonSchemaView, OpenAiMessageContent,
+    OpenAiMessageContentView, OpenAiPromptTokensDetails, OpenAiResponseFormat,
+    OpenAiResponseFormatView, OpenAiTool, OpenAiToolCall, OpenAiToolChoiceMode,
+    OpenAiToolFunctionCall, OpenAiUsage,
 };
+use wyrd_spec::error::WyrdError;
+use wyrd_spec::gateway::GatewayCallOutcome;
+use wyrd_spec::gateway::native::{AnthropicError, AnthropicErrorEnvelope};
 
-use super::UnsupportedRequest;
+use super::stream::ChatChunks;
+use super::{TokenCounts, UnsupportedRequest, UsageSubsets, typed};
 
 /// Adapter name used in rejections.
 const ADAPTER: &str = "anthropic";
 
 /// Largest sampling temperature Anthropic accepts.
 const MAX_TEMPERATURE: f32 = 1.0;
+
+/// Usage subset dimensions Anthropic reports.
+pub(super) const USAGE_SUBSETS: UsageSubsets = &[
+    ("cache_read_input_tokens", &["/cache_read_input_tokens"]),
+    (
+        "cache_write_input_tokens",
+        &["/cache_creation_input_tokens"],
+    ),
+];
 
 /// Checks that a chat completion request has a faithful Anthropic Messages
 /// form, on its borrowed projection, without building it.
@@ -462,7 +477,7 @@ pub(super) fn response(
             finish_reason: Some(finish.to_owned()),
             logprobs: None,
         }],
-        usage: Some(chat_usage(&native.usage)),
+        usage: chat_usage(&native.usage),
         system_fingerprint: None,
         service_tier: None,
     })
@@ -470,7 +485,7 @@ pub(super) fn response(
 
 /// Chat completion finish reason of an Anthropic stop reason, or `None` for a
 /// pause, which a chat completion cannot represent.
-pub(super) const fn finish(reason: &AnthropicStopReason) -> Option<&'static str> {
+const fn finish(reason: &AnthropicStopReason) -> Option<&'static str> {
     match reason {
         AnthropicStopReason::EndTurn | AnthropicStopReason::StopSequence => Some("stop"),
         AnthropicStopReason::MaxTokens => Some("length"),
@@ -481,18 +496,152 @@ pub(super) const fn finish(reason: &AnthropicStopReason) -> Option<&'static str>
 }
 
 /// Chat completion usage of Anthropic token counts: cache tokens count toward
-/// prompt tokens, with cache reads reported as cached tokens.
-pub(super) const fn chat_usage(usage: &AnthropicUsage) -> OpenAiUsage {
-    let prompt =
-        usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
-    OpenAiUsage {
+/// prompt tokens, with cache reads reported as cached tokens. `None` when a
+/// total overflows.
+fn chat_usage(usage: &AnthropicUsage) -> Option<OpenAiUsage> {
+    let prompt = input_tokens(usage)?;
+    Some(OpenAiUsage {
         prompt_tokens: prompt,
         completion_tokens: usage.output_tokens,
-        total_tokens: prompt + usage.output_tokens,
+        total_tokens: prompt.checked_add(usage.output_tokens)?,
         prompt_tokens_details: Some(OpenAiPromptTokensDetails {
             audio_tokens: 0,
             cached_tokens: usage.cache_read_input_tokens,
         }),
         completion_tokens_details: None,
-    }
+    })
+}
+
+/// Every input token of `usage`, cache writes and reads included, or `None`
+/// when the sum overflows.
+fn input_tokens(usage: &AnthropicUsage) -> Option<u64> {
+    usage
+        .input_tokens
+        .checked_add(usage.cache_creation_input_tokens)?
+        .checked_add(usage.cache_read_input_tokens)
+}
+
+/// Token totals of a usage `object`, or `None` when it does not decode or its
+/// input overflows.
+pub(super) fn counts(object: &Value) -> Option<TokenCounts> {
+    let (usage, json) = typed::<AnthropicUsage>(object)?;
+    Some(TokenCounts {
+        input: input_tokens(&usage)?,
+        output: Some(usage.output_tokens),
+        json,
+    })
+}
+
+/// Success when stream `event` is the `message_stop` terminator.
+pub(super) fn terminal(event: &Value) -> Option<GatewayCallOutcome> {
+    (event.get("type")?.as_str()? == "message_stop").then_some(GatewayCallOutcome::Succeeded)
+}
+
+/// Whether stream `event` is a `content_block_delta`.
+pub(super) fn has_content(event: &Value) -> bool {
+    event.get("type").and_then(Value::as_str) == Some("content_block_delta")
+}
+
+/// Usage of a `message_delta` event, or of the message a `message_start`
+/// event carries.
+pub(super) fn event_usage(event: &Value) -> Option<&Value> {
+    event
+        .get("usage")
+        .or_else(|| event.pointer("/message/usage"))
+}
+
+/// Chat completion usage of a stream's merged usage `object`, or `None` when
+/// it does not decode or overflows.
+pub(super) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
+    chat_usage(&AnthropicUsage::deserialize(object).ok()?)
+}
+
+/// Chat completion chunks of one stream `event`: text becomes content and the
+/// stop reason a finish reason, and the stream adopts the message id.
+///
+/// Pings and block or message boundaries yield nothing. Returns `None` for
+/// thinking, tool, citation, error, and unknown events, which have no
+/// representation.
+pub(super) fn chunks(
+    chat: &mut ChatChunks,
+    mut event: Value,
+) -> Option<Vec<OpenAiChatStreamChunk>> {
+    let mut member = |name: &str| event.get_mut(name).map(Value::take);
+    let kind = member("type")?;
+    let chunk = match kind.as_str()? {
+        "message_start" => {
+            if let Some(Value::String(id)) =
+                member("message").and_then(|mut message| message.get_mut("id").map(Value::take))
+            {
+                chat.adopt_id(id);
+            }
+            chat.chunk(0, None, None)?
+        }
+        "content_block_start" => match serde_json::from_value(member("content_block")?).ok()? {
+            AnthropicContentBlock::Text {
+                text,
+                citations: None,
+                ..
+            } if text.is_empty() => return Some(Vec::new()),
+            AnthropicContentBlock::Text {
+                text,
+                citations: None,
+                ..
+            } => chat.chunk(0, Some(text), None)?,
+            _ => return None,
+        },
+        "content_block_delta" => match serde_json::from_value(member("delta")?).ok()? {
+            AnthropicDelta::TextDelta { text } => chat.chunk(0, Some(text), None)?,
+            _ => return None,
+        },
+        "message_delta" => {
+            let delta: AnthropicMessageDeltaFields =
+                serde_json::from_value(member("delta")?).ok()?;
+            chat.chunk(0, None, Some(finish(&delta.stop_reason?)?))?
+        }
+        "content_block_stop" | "message_stop" | "ping" => return Some(Vec::new()),
+        _ => return None,
+    };
+    Some(vec![chunk])
+}
+
+/// Terminal `error` event of `error` with `message`: a timeout for a passed
+/// deadline, an API error otherwise.
+pub(super) fn error_frame(error: &WyrdError, message: &str) -> Vec<u8> {
+    let kind = if matches!(error, WyrdError::GatewayDeadlineExceeded { .. }) {
+        "timeout_error"
+    } else {
+        "api_error"
+    };
+    let data = json!({"type": "error", "error": {"type": kind, "message": message}});
+    format!("event: error\ndata: {data}\n\n").into_bytes()
+}
+
+/// Renders the Anthropic error envelope
+/// `{"type": "error", "error": {type, message, code}}`.
+///
+/// `error.type` follows `status` the way Anthropic SDKs classify errors;
+/// `code` carries the stable Wyrd code of a gateway-originated error.
+#[must_use]
+pub fn anthropic_error_body(status: u16, message: &str, code: Option<&str>) -> Value {
+    let kind = match status {
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        504 => "timeout_error",
+        503 | 529 => "overloaded_error",
+        400..=499 => "invalid_request_error",
+        _ => "api_error",
+    };
+    let envelope = AnthropicErrorEnvelope {
+        kind: "error".to_owned(),
+        error: AnthropicError {
+            kind: kind.to_owned(),
+            message: message.to_owned(),
+            code: code.map(str::to_owned),
+        },
+    };
+    serde_json::to_value(envelope).unwrap_or(Value::Null)
 }

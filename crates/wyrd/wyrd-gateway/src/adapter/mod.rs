@@ -11,6 +11,19 @@
 //! request in the last user message. [`complete`] maps the provider's answer back to the ingress
 //! dialect and extracts usage; streamed answers relay through
 //! [`stream::relay`].
+//!
+//! Each translated protocol's module owns its checks, request, reply, stream
+//! events, errors and usage, and never reads a peer's; this module checks the
+//! native Embeddings and Decisions bodies that only pass through. A deployment
+//! reaches a protocol through two exhaustive selections: [`check`] picks the
+//! request form from the ingress dialect, operation and adapter, and
+//! [`Wire::of`] picks the answer protocol from the adapter and operation. A
+//! rule only one provider needs belongs at those selections, where the adapter
+//! is still known, and calls a conversion of its own; the shared protocol
+//! module and its other providers stay unchanged. A stream reads its protocol
+//! from [`Wire`] alone, but [`complete`] picks a typed buffered reply's
+//! conversion from the [`ProviderResponse`] variant, so providers sharing that
+//! variant differ there only once its arm also matches the distinguished wire.
 
 mod anthropic;
 mod batch;
@@ -18,6 +31,7 @@ mod google;
 mod http;
 mod jev;
 mod media;
+mod openai;
 mod stream;
 
 use std::borrow::Cow;
@@ -32,37 +46,36 @@ use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
 use skald_providers::RequestBody;
 use skald_spec::ProviderResponse;
-use skald_spec::wire::anthropic_messages::{AnthropicMessagesRequest, AnthropicUsage};
+use skald_spec::wire::anthropic_messages::AnthropicMessagesRequest;
 use skald_spec::wire::borrowed::IgnoredObject;
 use skald_spec::wire::google_decisions::{GoogleDecisionsRequestView, GoogleDecisionsUsage};
-use skald_spec::wire::google_generate::{GoogleGenerateContentRequest, GoogleUsageMetadata};
-use skald_spec::wire::jev::{JevRequest, JevUsage};
+use skald_spec::wire::google_generate::GoogleGenerateContentRequest;
+use skald_spec::wire::jev::JevRequest;
 use skald_spec::wire::openai_chat::{
     OpenAiChatMessage, OpenAiChatMessageView, OpenAiChatRequest, OpenAiChatRequestView,
-    OpenAiChatResponse, OpenAiChatToolChoiceView, OpenAiContentPart, OpenAiContentPartView,
-    OpenAiImageUrlView, OpenAiMessageContent, OpenAiMessageContentView, OpenAiStop,
-    OpenAiStreamOptionsView, OpenAiToolCall, OpenAiToolCallView, OpenAiToolView, OpenAiUsage,
+    OpenAiChatResponse, OpenAiChatStreamChunk, OpenAiChatToolChoiceView, OpenAiContentPart,
+    OpenAiContentPartView, OpenAiImageUrlView, OpenAiMessageContent, OpenAiMessageContentView,
+    OpenAiStop, OpenAiStreamOptionsView, OpenAiToolCall, OpenAiToolCallView, OpenAiToolView,
+    OpenAiUsage,
 };
-use skald_spec::wire::openai_embeddings::{
-    OpenAiEmbeddingUsage, OpenAiEmbeddingsInputView, OpenAiEmbeddingsRequestView,
-};
-use skald_spec::wire::openai_responses::OpenAiResponsesUsage;
-use wyrd_spec::gateway::native::{
-    AnthropicError, AnthropicErrorEnvelope, GoogleError, GoogleErrorEnvelope, GoogleErrorInfo,
-};
-use wyrd_spec::gateway::openai::{OpenAiError, OpenAiErrorEnvelope};
+use skald_spec::wire::openai_embeddings::{OpenAiEmbeddingsInputView, OpenAiEmbeddingsRequestView};
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
-    GatewayOperation, GatewayUsageAmount, ProviderAdapter, ProviderDeployment,
+    GatewayCallOutcome, GatewayOperation, GatewayUsageAmount, ProviderAdapter, ProviderDeployment,
 };
 use wyrd_spec::ids::ModelId;
 
 use crate::credential::ProviderSecret;
 use crate::engine::{AttemptUsage, JsonAnswer};
 use crate::request::RequestJson;
+use stream::ChatChunks;
 
+pub use anthropic::anthropic_error_body;
 pub use batch::{BATCH_ENDPOINTS, BatchAction, BatchInput};
+pub use google::google_error_body;
 pub use http::{BuiltinEndpoints, HttpProviderDispatch};
 pub use media::MediaRequest;
+pub use openai::openai_error_body;
 
 /// Protocol of the request body a caller submitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +117,10 @@ impl UnsupportedRequest {
 /// Upstream protocol family of a deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wire {
-    /// `OpenAI` routes, built-in or compatible.
+    /// `OpenAI` routes other than Responses, built-in or compatible.
     OpenAi,
+    /// `OpenAI` Responses, whose stream events differ from Chat Completions.
+    OpenAiResponses,
     /// Anthropic Messages.
     Anthropic,
     /// Google `GenerateContent` on Gemini or Vertex.
@@ -120,6 +135,11 @@ impl Wire {
     /// Protocol family `adapter` speaks for `operation`.
     pub(crate) const fn of(adapter: &ProviderAdapter, operation: GatewayOperation) -> Self {
         match adapter {
+            ProviderAdapter::OpenAi | ProviderAdapter::OpenAiCompatible { .. }
+                if matches!(operation, GatewayOperation::Responses) =>
+            {
+                Self::OpenAiResponses
+            }
             ProviderAdapter::OpenAi | ProviderAdapter::OpenAiCompatible { .. } => Self::OpenAi,
             ProviderAdapter::Anthropic => Self::Anthropic,
             ProviderAdapter::Gemini if matches!(operation, GatewayOperation::Decisions) => {
@@ -127,6 +147,77 @@ impl Wire {
             }
             ProviderAdapter::Gemini | ProviderAdapter::Vertex { .. } => Self::Google,
             ProviderAdapter::Jev => Self::Jev,
+        }
+    }
+
+    /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
+    /// ends its stream with, or `None` when it is not the terminator. Jev and
+    /// Decisions never stream.
+    fn terminal(self, data: &str, event: Option<&Value>) -> Option<GatewayCallOutcome> {
+        match self {
+            Self::OpenAi => openai::chat_terminal(data),
+            Self::OpenAiResponses => openai::responses_terminal(event?),
+            Self::Anthropic => anthropic::terminal(event?),
+            Self::Google => google::terminal(event?),
+            Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// Whether one stream `event` carries answer content; role-only,
+    /// usage-only, and lifecycle events carry none.
+    fn has_content(self, event: &Value) -> bool {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => openai::has_content(event),
+            Self::Anthropic => anthropic::has_content(event),
+            Self::Google => google::has_content(event),
+            Self::Jev | Self::GoogleDecisions => false,
+        }
+    }
+
+    /// The usage object one stream `event` carries, if any.
+    fn event_usage(self, event: &Value) -> Option<&Value> {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => openai::event_usage(event),
+            Self::Anthropic => anthropic::event_usage(event),
+            Self::Google => google::event_usage(event),
+            Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// Chat completion chunks of one stream `event`, built on `chat`, or
+    /// `None` when it has no chat representation or the protocol has no
+    /// translated stream.
+    fn chat_chunks(
+        self,
+        chat: &mut ChatChunks,
+        event: Value,
+    ) -> Option<Vec<OpenAiChatStreamChunk>> {
+        match self {
+            Self::Anthropic => anthropic::chunks(chat, event),
+            Self::Google => google::chunks(chat, event),
+            Self::OpenAi | Self::OpenAiResponses | Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// Chat completion usage of a translated stream's merged usage `object`,
+    /// or `None` when it does not decode or its totals overflow.
+    fn chat_usage(self, object: &Value) -> Option<OpenAiUsage> {
+        match self {
+            Self::Anthropic => anthropic::stream_usage(object),
+            Self::Google => google::stream_usage(object),
+            Self::OpenAi | Self::OpenAiResponses | Self::Jev | Self::GoogleDecisions => None,
+        }
+    }
+
+    /// Terminal frame reporting `error` as `message` to a caller speaking this
+    /// protocol, or `None` when the protocol has no in-band error or never
+    /// streams.
+    fn error_frame(self, error: &WyrdError, message: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::OpenAi => Some(openai::chat_error_frame(error, message)),
+            Self::OpenAiResponses => Some(openai::responses_error_frame(error, message)),
+            Self::Anthropic => Some(anthropic::error_frame(error, message)),
+            Self::Google | Self::Jev | Self::GoogleDecisions => None,
         }
     }
 }
@@ -625,101 +716,6 @@ fn encodes_secret(text: &str, secret: &str) -> bool {
                 .windows(secret.len())
                 .any(|window| window == secret.as_bytes())
         })
-}
-
-/// Renders the `OpenAI` error envelope `{"error": {message, type, param, code}}`.
-///
-/// `type` follows `status` the way `OpenAI` SDKs classify errors. Translated
-/// provider refusals carry no code or parameter; gateway-originated errors
-/// pass their stable Wyrd code and offending request field.
-#[must_use]
-pub fn openai_error_body(
-    status: u16,
-    message: &str,
-    code: Option<&str>,
-    param: Option<&str>,
-) -> Value {
-    let kind = match status {
-        401 => "authentication_error",
-        403 => "permission_error",
-        404 => "not_found_error",
-        429 => "rate_limit_error",
-        400..=499 => "invalid_request_error",
-        _ => "api_error",
-    };
-    let envelope = OpenAiErrorEnvelope {
-        error: OpenAiError {
-            message: message.to_owned(),
-            kind: kind.to_owned(),
-            param: param.map(str::to_owned),
-            code: code.map(str::to_owned),
-        },
-    };
-    serde_json::to_value(envelope).unwrap_or(Value::Null)
-}
-
-/// Renders the Anthropic error envelope
-/// `{"type": "error", "error": {type, message, code}}`.
-///
-/// `error.type` follows `status` the way Anthropic SDKs classify errors;
-/// `code` carries the stable Wyrd code of a gateway-originated error.
-#[must_use]
-pub fn anthropic_error_body(status: u16, message: &str, code: Option<&str>) -> Value {
-    let kind = match status {
-        401 => "authentication_error",
-        403 => "permission_error",
-        404 => "not_found_error",
-        413 => "request_too_large",
-        429 => "rate_limit_error",
-        504 => "timeout_error",
-        503 | 529 => "overloaded_error",
-        400..=499 => "invalid_request_error",
-        _ => "api_error",
-    };
-    let envelope = AnthropicErrorEnvelope {
-        kind: "error".to_owned(),
-        error: AnthropicError {
-            kind: kind.to_owned(),
-            message: message.to_owned(),
-            code: code.map(str::to_owned),
-        },
-    };
-    serde_json::to_value(envelope).unwrap_or(Value::Null)
-}
-
-/// Renders the Google error envelope `{"error": {code, message, status,
-/// details}}` whose single `ErrorInfo` detail names the stable Wyrd `code`.
-///
-/// `status` maps to the canonical Google RPC status name Google SDKs expose.
-#[must_use]
-pub fn google_error_body(status: u16, message: &str, code: &str) -> Value {
-    let name = match status {
-        401 => "UNAUTHENTICATED",
-        403 => "PERMISSION_DENIED",
-        404 => "NOT_FOUND",
-        409 => "ABORTED",
-        422 => "FAILED_PRECONDITION",
-        429 => "RESOURCE_EXHAUSTED",
-        499 => "CANCELLED",
-        501 => "UNIMPLEMENTED",
-        502 | 503 => "UNAVAILABLE",
-        504 => "DEADLINE_EXCEEDED",
-        400..=499 => "INVALID_ARGUMENT",
-        _ => "INTERNAL",
-    };
-    let envelope = GoogleErrorEnvelope {
-        error: GoogleError {
-            code: status,
-            message: message.to_owned(),
-            status: name.to_owned(),
-            details: vec![GoogleErrorInfo {
-                kind: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
-                reason: code.to_owned(),
-                domain: "wyrd".to_owned(),
-            }],
-        },
-    };
-    serde_json::to_value(envelope).unwrap_or(Value::Null)
 }
 
 /// Name of `adapter` as it appears on the wire.
@@ -1227,8 +1223,12 @@ fn usage(wire: Wire, body: &Value) -> AttemptUsage {
 /// precedence order.
 const fn usage_names(wire: Wire) -> &'static [&'static str] {
     match wire {
-        Wire::OpenAi | Wire::Anthropic | Wire::Jev | Wire::GoogleDecisions => &["usage"],
-        Wire::Google => &["usage_metadata", "usageMetadata"],
+        Wire::Google => google::USAGE_NAMES,
+        Wire::OpenAi
+        | Wire::OpenAiResponses
+        | Wire::Anthropic
+        | Wire::Jev
+        | Wire::GoogleDecisions => &["usage"],
     }
 }
 
@@ -1327,40 +1327,24 @@ struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 /// totals plus each nonzero subset of [`subset_pointers`].
 fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     let counts = match wire {
-        Wire::OpenAi => typed::<OpenAiUsage>(object)
-            .map(|(usage, json)| (usage.prompt_tokens, Some(usage.completion_tokens), json))
-            .or_else(|| {
-                typed::<OpenAiResponsesUsage>(object)
-                    .map(|(usage, json)| (usage.input_tokens, Some(usage.output_tokens), json))
-            })
-            .or_else(|| {
-                typed::<OpenAiEmbeddingUsage>(object)
-                    .map(|(usage, json)| (usage.prompt_tokens, None, json))
-            }),
-        Wire::Anthropic => typed::<AnthropicUsage>(object).and_then(|(usage, json)| {
-            let input = usage
-                .input_tokens
-                .checked_add(usage.cache_creation_input_tokens)?
-                .checked_add(usage.cache_read_input_tokens)?;
-            Some((input, Some(usage.output_tokens), json))
-        }),
-        Wire::Google => typed::<GoogleUsageMetadata>(object).and_then(|(usage, json)| {
-            let output = usage
-                .candidates_token_count
-                .checked_add(usage.thoughts_token_count)?;
-            Some((usage.prompt_token_count, Some(output), json))
-        }),
-        Wire::Jev => typed::<JevUsage>(object)
-            .map(|(usage, json)| (usage.input_tokens, Some(usage.output_tokens), json)),
-        Wire::GoogleDecisions => typed::<GoogleDecisionsUsage>(object).map(|(usage, json)| {
-            (
-                usage.total_input_tokens,
-                Some(usage.total_output_tokens),
+        Wire::OpenAi | Wire::OpenAiResponses => openai::counts(object),
+        Wire::Anthropic => anthropic::counts(object),
+        Wire::Google => google::counts(object),
+        Wire::Jev => jev::counts(object),
+        Wire::GoogleDecisions => {
+            typed::<GoogleDecisionsUsage>(object).map(|(usage, json)| TokenCounts {
+                input: usage.total_input_tokens,
+                output: Some(usage.total_output_tokens),
                 json,
-            )
-        }),
+            })
+        }
     };
-    let Some((input, output, json)) = counts else {
+    let Some(TokenCounts {
+        input,
+        output,
+        json,
+    }) = counts
+    else {
         return AttemptUsage::default();
     };
     let subsets = subset_pointers(wire).iter().map(|(dimension, pointers)| {
@@ -1391,55 +1375,46 @@ fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     }
 }
 
-/// Usage subset dimensions each wire reports, with the JSON pointers into its
-/// usage object that carry them, first match wins. Each subset is a part of
-/// its parent in [`wyrd_spec::gateway::GATEWAY_USAGE_SUBSETS`], never an
-/// addition to it.
-fn subset_pointers(wire: Wire) -> &'static [(&'static str, &'static [&'static str])] {
+/// Token totals a protocol's typed usage decodes to.
+struct TokenCounts {
+    /// Every input token, cached ones included.
+    input: u64,
+    /// Every output token, or `None` for an operation without output tokens.
+    output: Option<u64>,
+    /// The typed projection as canonical JSON.
+    json: String,
+}
+
+/// Usage subset dimensions, each with the JSON pointers into a usage object
+/// that carry it, first match wins.
+type UsageSubsets = &'static [(&'static str, &'static [&'static str])];
+
+/// Usage subset dimensions each wire reports. Each subset is a part of its
+/// parent in [`wyrd_spec::gateway::GATEWAY_USAGE_SUBSETS`], never an addition
+/// to it.
+const fn subset_pointers(wire: Wire) -> UsageSubsets {
     match wire {
-        Wire::OpenAi => &[
-            (
-                "cache_read_input_tokens",
-                &[
-                    "/prompt_tokens_details/cached_tokens",
-                    "/input_tokens_details/cached_tokens",
-                ],
-            ),
-            (
-                "audio_input_tokens",
-                &["/prompt_tokens_details/audio_tokens"],
-            ),
-            (
-                "reasoning_output_tokens",
-                &[
-                    "/completion_tokens_details/reasoning_tokens",
-                    "/output_tokens_details/reasoning_tokens",
-                ],
-            ),
-            (
-                "audio_output_tokens",
-                &["/completion_tokens_details/audio_tokens"],
-            ),
-        ],
-        Wire::Anthropic => &[
-            ("cache_read_input_tokens", &["/cache_read_input_tokens"]),
-            (
-                "cache_write_input_tokens",
-                &["/cache_creation_input_tokens"],
-            ),
-        ],
-        Wire::Google => &[
-            (
-                "cache_read_input_tokens",
-                &["/cachedContentTokenCount", "/cached_content_token_count"],
-            ),
-            (
-                "reasoning_output_tokens",
-                &["/thoughtsTokenCount", "/thoughts_token_count"],
-            ),
-        ],
+        Wire::OpenAi | Wire::OpenAiResponses => openai::USAGE_SUBSETS,
+        Wire::Anthropic => anthropic::USAGE_SUBSETS,
+        Wire::Google => google::USAGE_SUBSETS,
         Wire::Jev | Wire::GoogleDecisions => &[],
     }
+}
+
+/// Items of a JSON array member, or none for any other value.
+fn items(value: Option<&Value>) -> &[Value] {
+    value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// Whether a stream event member holds content: neither absent, null, nor an
+/// empty string or array.
+fn present(value: Option<&Value>) -> bool {
+    value.is_some_and(|value| match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    })
 }
 
 /// Decodes `object` as the typed usage `T` and serializes that projection as

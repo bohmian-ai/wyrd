@@ -420,18 +420,20 @@ def test_malformed_tool_history_is_refused_without_dispatch(
 
     truncated = {**call, "function": {"name": "weather", "arguments": '{"city":'}}
     unnamed = {**call, "function": {"arguments": "{}"}}
+    unknown = {**call, "type": "procedure"}
 
     for asked, replies, field in (
         (call, [{**result, "tool_call_id": "toolu_bergen"}], "messages[2].tool_call_id"),
         (call, [result, result], "messages[3].tool_call_id"),
         (truncated, [result], "messages[1].tool_calls"),
-        (unnamed, [result], "messages[1].tool_calls"),
+        (unnamed, [result], "name"),
+        (unknown, [result], "messages[1].tool_calls"),
     ):
         broken = {**turn, "tool_calls": [asked]}
         with pytest.raises(openai.BadRequestError) as refused:
             stream_tools(client, TOOL_MODEL, [*MESSAGES, broken, *replies])
         assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
-        assert field in refused.value.message
+        assert refused.value.param == field
     assert upstream.deliveries == []
 
     # The same call with a valid history does reach that fallback.
@@ -533,12 +535,14 @@ def test_throttled_tool_stream_moves_to_the_next_eligible_model(
         "openai": False,
     }
     rows = calls(server, "outcome = 'succeeded'", "attempts, usage")
+    billed = {("input_tokens", "11"), ("output_tokens", "4")}
+    served = ("openai", "succeeded", billed)
     assert [
-        [(attempt["deployment"], attempt["outcome"]) for attempt in row["attempts"]] for row in rows
-    ] == [[("anthropic", "failed"), ("openai", "succeeded")]] * tries + [[("openai", "succeeded")]]
-    assert [usage([row]) for row in rows] == [
-        {("input_tokens", "11"), ("output_tokens", "4")},
-    ] * (tries + 1)
+        [(tried["deployment"], tried["outcome"], usage([tried])) for tried in row["attempts"]]
+        for row in rows
+    ] == [[("anthropic", "failed", set()), served]] * tries + [[served]]
+    # A call's total is known only when every attempt's usage is.
+    assert [usage([row]) for row in rows] == [set()] * tries + [billed]
 
 
 def limit_calls(server: WyrdTestServer) -> None:

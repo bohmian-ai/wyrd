@@ -126,16 +126,15 @@ impl Wire {
     /// accepts it in, its translated `OpenAI` form first.
     pub(crate) const fn dialects(self, operation: GatewayOperation) -> &'static [GatewayDialect] {
         match self {
-            Self::OpenAi | Self::OpenAiResponses => &[GatewayDialect::OpenAi],
+            Self::Jev if matches!(operation, GatewayOperation::SystemOne) => {
+                &[GatewayDialect::JevSystemone]
+            }
+            Self::OpenAi | Self::OpenAiResponses | Self::Jev => &[GatewayDialect::OpenAi],
             Self::Anthropic => &[GatewayDialect::OpenAi, GatewayDialect::AnthropicMessages],
             Self::Google => &[
                 GatewayDialect::OpenAi,
                 GatewayDialect::GeminiGenerateContent,
             ],
-            Self::Jev if matches!(operation, GatewayOperation::SystemOne) => {
-                &[GatewayDialect::JevSystemone]
-            }
-            Self::Jev => &[GatewayDialect::OpenAi],
             Self::GoogleDecisions => &[GatewayDialect::GeminiDecisions],
         }
     }

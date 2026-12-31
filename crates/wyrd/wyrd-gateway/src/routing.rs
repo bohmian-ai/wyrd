@@ -665,6 +665,14 @@ mod tests {
                 "messages[2].tool_call_id",
             ),
             (&valid, vec![json!({"content": "no role"})], "messages"),
+            (
+                &valid,
+                vec![
+                    result("a"),
+                    json!({"role": "user", "content": "go", "tool_call_id": "stray"}),
+                ],
+                "messages[3].tool_call_id",
+            ),
         ];
         for (call, results, field) in &malformed {
             for requested in ["claude/claude-sonnet-4-6", "claude/claude-sonnet-5"] {

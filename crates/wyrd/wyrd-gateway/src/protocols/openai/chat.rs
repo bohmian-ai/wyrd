@@ -275,10 +275,10 @@ struct ToolMessage<'a> {
     /// Who speaks.
     #[serde(borrow)]
     role: Cow<'a, str>,
-    /// The call a tool message answers.
+    /// The call a tool message answers; no other role may carry one.
     #[serde(borrow, default)]
     tool_call_id: Option<Loose<Cow<'a, str>>>,
-    /// The calls an assistant message makes.
+    /// The calls an assistant message makes; no other role may carry any.
     #[serde(borrow, default)]
     tool_calls: Option<Loose<Vec<ToolCall<'a>>>>,
 }
@@ -296,7 +296,7 @@ enum Loose<T> {
 
 /// A tool call of either kind Chat Completions defines.
 #[derive(serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum ToolCall<'a> {
     /// A function called with JSON arguments.
     Function {
@@ -312,18 +312,19 @@ enum ToolCall<'a> {
         /// Identifier its result repeats.
         #[serde(borrow)]
         id: Cow<'a, str>,
-        /// The tool called, required but not read.
-        #[serde(borrow, rename = "custom")]
-        _custom: CalledCustom<'a>,
+        /// The tool called.
+        #[serde(borrow)]
+        custom: CalledCustom<'a>,
     },
 }
 
 /// The function of a [`ToolCall`].
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CalledFunction<'a> {
-    /// Its name, required but not read.
-    #[serde(borrow, rename = "name")]
-    _name: Cow<'a, str>,
+    /// Its name.
+    #[serde(borrow)]
+    name: Cow<'a, str>,
     /// Its arguments as JSON text.
     #[serde(borrow)]
     arguments: Cow<'a, str>,
@@ -331,23 +332,23 @@ struct CalledFunction<'a> {
 
 /// The custom tool of a [`ToolCall`].
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CalledCustom<'a> {
-    /// Its name, required but not read.
-    #[serde(borrow, rename = "name")]
-    _name: Cow<'a, str>,
+    /// Its name.
+    #[serde(borrow)]
+    name: Cow<'a, str>,
     /// Its free-text input, required but not read.
     #[serde(borrow, rename = "input")]
     _input: Cow<'a, str>,
 }
 
-/// One message as [`pairing`] reads it, with its call identifiers `C` borrowed
-/// one by one.
+/// One message as [`pairing`] reads it, with its calls `C` borrowed one by one.
 struct Turn<'a, C> {
     /// Who speaks.
     role: &'a str,
     /// Identifier of the call a tool message answers.
     answers: Option<&'a str>,
-    /// Identifiers of the calls the message makes.
+    /// Identifier and tool name of each call the message makes.
     calls: C,
 }
 
@@ -358,15 +359,19 @@ impl ToolMessage<'_> {
     /// # Errors
     ///
     /// Returns [`UnsupportedRequest`] naming the message's `tool_call_id` when
-    /// that is not a string, and its `tool_calls` for a call that is malformed,
-    /// made by another role than the assistant, or has arguments [`replayable`]
-    /// refuses.
+    /// that is not a string or its role is not `tool`, and its `tool_calls` for
+    /// a call that is malformed or has arguments [`replayable`] refuses, and for
+    /// any list, even an empty one, when its role is not `assistant`.
     fn check(&self, index: usize) -> Result<(), UnsupportedRequest> {
-        if let Some(Loose::Malformed(_)) = &self.tool_call_id {
-            return Err(UnsupportedRequest::new(
-                format!("messages[{index}].tool_call_id"),
-                "must be a string",
-            ));
+        match &self.tool_call_id {
+            None => {}
+            Some(Loose::Read(_)) if self.role == "tool" => {}
+            Some(_) => {
+                return Err(UnsupportedRequest::new(
+                    format!("messages[{index}].tool_call_id"),
+                    "must be the string identifier a tool message answers",
+                ));
+            }
         }
         match &self.tool_calls {
             None => Ok(()),
@@ -390,7 +395,7 @@ impl ToolMessage<'_> {
 
     /// This message as [`pairing`] reads it, once [`Self::check`] accepted it: a
     /// malformed member counts as absent.
-    fn turn(&self) -> Turn<'_, impl Iterator<Item = &str>> {
+    fn turn(&self) -> Turn<'_, impl Iterator<Item = (&str, &str)>> {
         let calls = match &self.tool_calls {
             Some(Loose::Read(calls)) => calls.as_slice(),
             _ => &[],
@@ -402,14 +407,16 @@ impl ToolMessage<'_> {
                 _ => None,
             },
             calls: calls.iter().map(|call| match call {
-                ToolCall::Function { id, .. } | ToolCall::Custom { id, .. } => id.as_ref(),
+                ToolCall::Function { id, function } => (id.as_ref(), function.name.as_ref()),
+                ToolCall::Custom { id, custom } => (id.as_ref(), custom.name.as_ref()),
             }),
         }
     }
 }
 
 /// Checks the whole tool history of a Chat `body`: every call is well formed,
-/// has replayable arguments, and pairs with its result.
+/// has replayable arguments, and pairs with its result, and only the role each
+/// tool member belongs to carries it.
 ///
 /// Reads only the tool members, so a request with a member no translated target
 /// knows, or with well-formed custom tool calls, still passes on to a provider
@@ -418,7 +425,8 @@ impl ToolMessage<'_> {
 /// # Errors
 ///
 /// Returns [`UnsupportedRequest`] naming `messages` when they cannot be read as
-/// messages at all, and otherwise what [`ToolMessage::check`] and [`pairing`]
+/// messages at all, a message's `tool_calls` when they are an empty list and it
+/// has no text either, and otherwise what [`ToolMessage::check`] and [`pairing`]
 /// return.
 pub(crate) fn tool_history(body: &RequestJson) -> Result<(), UnsupportedRequest> {
     let history: ToolHistory<'_> = body.view().map_err(|_| {
@@ -427,8 +435,20 @@ pub(crate) fn tool_history(body: &RequestJson) -> Result<(), UnsupportedRequest>
             "must be a list of messages that each have a role",
         )
     })?;
+    // Content is read, once, only for the rare message with an empty call list.
+    let mut chat = None;
     for (index, message) in history.messages.iter().enumerate() {
         message.check(index)?;
+        if matches!(&message.tool_calls, Some(Loose::Read(calls)) if calls.is_empty())
+            && let Some(chat) = chat.get_or_insert_with(|| view(body).ok())
+            && let Some(message) = chat.messages.get(index)
+            && let Ok(false) = text_only(message.content.as_ref(), "")
+        {
+            return Err(UnsupportedRequest::new(
+                format!("messages[{index}].tool_calls"),
+                "must hold a tool call when the message has no text",
+            ));
+        }
     }
     pairing(history.messages.iter().map(ToolMessage::turn))
 }
@@ -439,25 +459,31 @@ pub(crate) fn tool_history(body: &RequestJson) -> Result<(), UnsupportedRequest>
 ///
 /// Returns what [`pairing`] returns.
 pub(crate) fn history(messages: &[OpenAiChatMessageView<'_>]) -> Result<(), UnsupportedRequest> {
-    pairing(messages.iter().map(|message| Turn {
-        role: message.role,
-        answers: message.tool_call_id,
-        calls: message.tool_calls.iter().flatten().map(|call| call.id),
+    pairing(messages.iter().map(|message| {
+        Turn {
+            role: message.role,
+            answers: message.tool_call_id,
+            calls: message
+                .tool_calls
+                .iter()
+                .flatten()
+                .map(|call| (call.id, call.function.name)),
+        }
     }))
 }
 
 /// Checks that the tool calls of a conversation and their results pair up.
 ///
-/// Every call identifier is unique across the conversation, and each turn's
-/// calls are answered exactly once, in any order, by the tool messages right
-/// after it. Consecutive assistant messages form one turn.
+/// Every call has a name and an identifier unique across the conversation, and
+/// each turn's calls are answered exactly once, in any order, by the tool
+/// messages right after it. Consecutive assistant messages form one turn.
 ///
 /// # Errors
 ///
-/// Returns [`UnsupportedRequest`] naming the message whose call repeats an
-/// identifier or stays unanswered, or the tool message whose `tool_call_id`
+/// Returns [`UnsupportedRequest`] naming the message whose call has an empty
+/// identifier or name, repeats an identifier, or stays unanswered, or the tool message whose `tool_call_id`
 /// matches no waiting call.
-fn pairing<'a, C: Iterator<Item = &'a str>>(
+fn pairing<'a, C: Iterator<Item = (&'a str, &'a str)>>(
     turns: impl Iterator<Item = Turn<'a, C>>,
 ) -> Result<(), UnsupportedRequest> {
     let unanswered = |index: usize| {
@@ -482,7 +508,13 @@ fn pairing<'a, C: Iterator<Item = &'a str>>(
         } else if !waiting.is_empty() && !same_turn {
             return Err(unanswered(caller));
         }
-        for call in message.calls {
+        for (call, name) in message.calls {
+            if call.is_empty() || name.is_empty() {
+                return Err(UnsupportedRequest::new(
+                    format!("messages[{index}].tool_calls"),
+                    "every tool call needs an identifier and a name",
+                ));
+            }
             if !seen.insert(call) {
                 return Err(UnsupportedRequest::new(
                     format!("messages[{index}].tool_calls"),

@@ -24,6 +24,7 @@ use crate::engine::{
     AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, ResponseBody, ResponseCapture,
 };
 use crate::protocols::IngressDialect;
+use crate::protocols::anthropic;
 use crate::protocols::openai::batch::{BatchAction, BatchInput};
 use crate::protocols::openai::chat;
 use crate::protocols::openai::media::MediaRequest;
@@ -1185,4 +1186,95 @@ fn only_arguments_that_replay_unchanged_are_accepted() {
     }))
     .expect("tool call");
     chat::arguments_value(&unbuildable).expect_err("never replaced by an empty object");
+}
+
+/// The planner's rules for a tool history and those Anthropic translation
+/// applies agree on every shape a message's tool members can take, in every
+/// role, so no malformed history drops Anthropic and moves on to a native
+/// fallback.
+///
+/// # Panics
+///
+/// Panics when only one of the two refuses a history.
+#[test]
+fn tool_history_rules_match_anthropic_translation() {
+    let call = |id: &str, name: &str, arguments: &str| json!([{"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}]);
+    let mut indexed = call("b", "w", "{}");
+    indexed[0]["index"] = json!(0);
+    let mut unknown = call("b", "w", "{}");
+    unknown[0]["type"] = json!("procedure");
+    let calls = [
+        None,
+        Some(Value::Null),
+        Some(json!([])),
+        Some(json!({})),
+        Some(call("b", "w", "{}")),
+        Some(call("a", "w", "{}")),
+        Some(call("", "w", "{}")),
+        Some(call("b", "", "{}")),
+        Some(call("b", "w", "")),
+        Some(json!([{"id": "b", "type": "function"}])),
+        Some(indexed),
+        Some(unknown),
+    ];
+    let ids = [
+        None,
+        Some(Value::Null),
+        Some(json!("")),
+        Some(json!("a")),
+        Some(json!("b")),
+        Some(json!(1)),
+    ];
+    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "3 C"});
+    let (mut accepted, mut refused) = (0, 0);
+    for role in ["system", "developer", "user", "assistant", "tool"] {
+        for (tool_calls, id) in calls
+            .iter()
+            .flat_map(|calls| ids.iter().map(move |id| (calls, id)))
+        {
+            for (content, answered) in [("x", false), ("x", true), ("", true)] {
+                let absent = tool_calls.as_ref().is_none_or(Value::is_null);
+                if role == "assistant" && content.is_empty() && absent {
+                    // An empty turn without tool members is no tool history.
+                    continue;
+                }
+                let mut message = json!({"role": role, "content": content});
+                for (member, value) in [("tool_calls", tool_calls), ("tool_call_id", id)] {
+                    if let Some(value) = value {
+                        message[member] = value.clone();
+                    }
+                }
+                let mut messages = vec![
+                    json!({"role": "user", "content": "hi"}),
+                    json!({"role": "assistant", "content": null, "tool_calls": call("a", "w", "{}")}),
+                    result("a"),
+                ];
+                // Later system messages are refused for their place alone.
+                let place = if matches!(role, "system" | "developer") {
+                    0
+                } else {
+                    3
+                };
+                messages.insert(place, message);
+                if answered {
+                    messages.push(result("b"));
+                }
+                let body =
+                    RequestJson::from(json!({"model": "m", "max_tokens": 8, "messages": messages}));
+                let planned = chat::tool_history(&body).is_ok();
+                let translated =
+                    chat::view(&body).is_ok_and(|view| anthropic::check(&view, true).is_ok());
+                assert_eq!(planned, translated, "{}", body.tree());
+                if planned {
+                    accepted += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        accepted > 0 && refused > 0,
+        "{accepted} accepted, {refused} refused"
+    );
 }

@@ -421,6 +421,8 @@ def test_malformed_tool_history_is_refused_without_dispatch(
     truncated = {**call, "function": {"name": "weather", "arguments": '{"city":'}}
     unnamed = {**call, "function": {"arguments": "{}"}}
     unknown = {**call, "type": "procedure"}
+    stray_result = {"role": "user", "content": "continue", "tool_call_id": "stray"}
+    stray_call = {"role": "user", "content": "continue", "tool_calls": [{**call, "id": "stray"}]}
 
     for asked, replies, field in (
         (call, [{**result, "tool_call_id": "toolu_bergen"}], "messages[2].tool_call_id"),
@@ -428,6 +430,8 @@ def test_malformed_tool_history_is_refused_without_dispatch(
         (truncated, [result], "messages[1].tool_calls"),
         (unnamed, [result], "name"),
         (unknown, [result], "messages[1].tool_calls"),
+        (call, [result, stray_result], "messages[3].tool_call_id"),
+        (call, [result, stray_call], "messages[3].tool_calls"),
     ):
         broken = {**turn, "tool_calls": [asked]}
         with pytest.raises(openai.BadRequestError) as refused:

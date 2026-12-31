@@ -113,10 +113,10 @@ before asking a binding for a protocol. Converters stay in `adapter/`.
 
 | Acceptance | Proof | Regression it catches |
 |---|---|---|
-| 1 | Source trace above. `providers_accept_only_their_own_authentication` covers every provider against four authentication styles. The normal dependency graph of `wyrd-server` enables no `wyrd-gateway` or `wyrd-server-gateway` feature, and gateway production source has no `dyn`, boxed future or `async_trait` | a binding that sends a credential in another supplier's style |
+| 1 | Source trace above. `providers_accept_only_their_own_authentication` covers every provider against four authentication styles. The normal dependency graph of `wyrd-server` enables no `wyrd-gateway` or `wyrd-server-gateway` feature, and gateway production source has no `dyn`, boxed future or `async_trait`. The [release binary](#release-build-inspection) confirms it | a binding that sends a credential in another supplier's style |
 | 2 | `preparation_matches_the_typed_capability_source`; `named_target_and_allowlist_resolution`; `gemini_and_vertex_share_one_conversion_with_their_own_routes`; the Decisions journey with one Gemini send and none for refused calls | capability drift, crossed Google routes or keys |
 | 2 | `gemini_alone_refuses_a_native_vertex_body` (new). `catalog_prices_supported_entries_and_tenant_prices_win` now also requires no OpenAI price for `gpt-4o` on a compatible deployment and the Google price on Vertex. `compatible_passthrough_rewrites_model_and_uses_provider_credential` | a restriction lost in shared Google handling, an inherited price |
-| 3 | `fallback_precedence_is_first_defined_without_merging`, `pin_keeps_only_the_requested_address_on_its_deployment`, `cooling_deployments_move_last_and_are_never_skipped`, `terminal_refusals_are_returned_to_the_caller`; `resilience` retryable refusal and cancellation journeys | changed target order, peers after a pin, replay |
+| 3 | `fallback_precedence_is_first_defined_without_merging`; deduplication in `fallback_keeps_only_capable_and_representable_candidates`, where the requested Jev address is also a global fallback and is planned once; `pin_keeps_only_the_requested_address_on_its_deployment`, `cooling_deployments_move_last_and_are_never_skipped`, `terminal_refusals_are_returned_to_the_caller`; `resilience` retryable refusal and cancellation journeys | changed target order, peers after a pin, replay |
 | 4 | Both `pg_invocation_tests::prepared` cases, the Vault lane, `gateway_budgets_charge_actual_attempts_by_target_and_action` | late route or price lookup, cached or foreign keys, foreground SQL |
 
 ### Comparison with base
@@ -140,8 +140,8 @@ location once per snapshot. Bindings hold no secret. `stream.rs` is unchanged.
 
 ## Execution record
 
-Every check ran at 28a51339608a4ec6cb78ac7044b1a51950e187f5 on Linux x86_64. The commit
-holding this record changes only this file. `PG "<cmd>"` means
+P1 to P10 ran at 28a51339608a4ec6cb78ac7044b1a51950e187f5 on Linux x86_64. Commits
+holding this record change only this file. `PG "<cmd>"` means
 `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && <cmd>"`.
 
 | Id | Command | Result |
@@ -159,8 +159,45 @@ holding this record changes only this file. `PG "<cmd>"` means
 
 **Baseline.** No check failed, so no base run was needed.
 
-**Limits.** Dispatch shape was inspected in source and in the feature graph. No
-optimized binary was built or disassembled.
+### Review repair, round 1
+
+R1 to R5 ran at 2b41e49f42e7e038c90733323ecd169d9d71e8f1. From 28a5133960 it changes
+only rustdoc: runtime and cancellation on `Client::send`, runtime on
+`GatewayEngine::walk`, and the real token failure on `Vertex::client`.
+
+| Id | Command | Result |
+|---|---|---|
+| R1 | `mise exec -- cargo build --locked --release -p wyrd-server --bin wyrd-server` | pass; inspected below |
+| R2 | the P4 command for `-p wyrd-gateway` only | pass |
+| R3 | the P8 command | pass; the same unchanged `request.rs` warning |
+| R4 | `mise run fmt:check`; `mise run lint:workspace:governance` | pass; OK (manifests=74, changed_rs=16, ceiling=2500) |
+| R5 | `mise exec -- git diff --check 2ece94341d HEAD` | clean |
+
+P1, P2, P3, P5, P6, `check:deps` in P7 and P10 are reused from 28a5133960, since no
+executable code changed.
+
+### Release build inspection
+
+R1 produced `target/release/wyrd-server`, SHA-256
+`66471874e025bfbd8668567086c414ac45ed68099053439329bedcf6d205eb29`, with symbols kept.
+It uses the `release` profile, not the published `dist` profile. Below, `B` is that
+file and `poll` is `HttpProviderDispatch::dispatch::{closure#0}`, the dispatch
+future's poll function, which has two compiled copies.
+
+| Check | Command | Observed |
+|---|---|---|
+| Removed trait | `nm -C $B \| grep -cP '(?<!Http)ProviderDispatch'` | 0; `HttpProviderDispatch` has 31 |
+| Test fixture | `nm -C $B \| grep -c Scripted`, also for `wyrd_gateway::scripted` | 0 and 0 |
+| Fixture source path | `grep -ac wyrd-gateway/src/scripted.rs $B` | 0; `engine.rs` is present |
+| `async_trait` | `nm -C $B \| grep -c async_trait` | 0 |
+| Erased future | `readelf -rW $B`, relative relocations whose target is `poll` or its drop glue | 0 for both copies of `poll` and all three of its drop glue |
+| Control for that check | the same relocations against every code symbol | 165,685 matches, including Axum's boxed handler futures |
+| Attempt to dispatch | `objdump -d` over `Instrumented<GatewayEngine::attempt>::poll`, calls to `poll` | each of its two copies calls one copy of `poll` directly, once |
+| Dispatch to client | `objdump -d` over `poll`, calls to `HttpProviderDispatch::client` | one per copy, through the linker's fixed GOT slot, not a vtable |
+| Provider choice | `objdump -d` over `HttpProviderDispatch::client` | calls `Vertex::client` directly; the other bindings are inlined |
+
+A boxed or `dyn` dispatch future needs a vtable holding its poll and drop addresses,
+so no pointer to either in the binary's data rules one out.
 
 **File limits.** `adapter/tests.rs` 4,963 (base 4,966), `pg_invocation_tests.rs` 7,584
 (7,584), `routes.rs` 3,763 (3,763), `pg_administration_tests.rs` 2,583 (2,583).

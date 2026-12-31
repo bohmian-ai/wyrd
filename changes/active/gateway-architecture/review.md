@@ -74,5 +74,29 @@ prepared-deployment ownership, warm SQL capture, hot-path invariants, and the
 2,500-line file ratchet passed. Pre-existing unrelated `wyrd-server-gateway`
 rustdoc links (P7) remain disclosed outside this slice.
 
+## Revision 3 readiness · TASK-005 through TASK-007 · READY
 
+Claude Code Opus 5.6 at medium effort applied wyrd-task-review to the
+proposed tasks together on base `f8cbd72295`. No blocking findings.
+The caller verified the working files before and after review.
 
+- Approved revision 3 spec SHA-256
+  `90cbd0ff8b870fe80c6d633dde66bbd47cc1714865fe1dfc32d24b0310c2df34`
+- TASK-005 through TASK-007 concatenated in ID order SHA-256
+  `aa3dd647340693ed2ed3eef2a44325784222ab722b3b6812a14486cb8cc2a362`
+
+TASK-005 delivers real provider selection before TASK-006 moves conversion.
+The split isolates credential and destination risk. TASK-007 can proceed
+independently. Coordinate packet edits and any shared invocation tests.
+Check consumers again if the public pricing signature changes.
+
+For TASK-007 compare the assembled routes from both `gateway_router` and
+`gateway_ingress_router`. The latter registers inference in ingress.rs.
+The caller confirmed existing models assertions in pg_invocation_tests.rs
+cover a listed caller and an outsider. Check differing permitted subsets
+as specified in TASK-007.
+
+The reviewer inspected selected owners and assertions, relying on packet
+evidence for SDK, resilience and Vault journeys. No implementation, tests,
+discovery, file counts or OpenAPI comparison were performed in this review.
+Readiness leaves delivery, CI and integrated acceptance outstanding.

@@ -1,6 +1,6 @@
 ---
 id: SPEC-gateway-architecture
-revision: 2
+revision: 3
 status: approved
 ---
 
@@ -10,19 +10,22 @@ status: approved
 
 ## Approval boundary
 
-Give maintainers a [standard way to add any provider](design/notes.md#how-to-add-a-provider).
-For each operation they can reuse a protocol, isolate a difference or
-implement a new wire format. All three paths share the same gateway
-execution and governance. Today the shared relay knows individual protocol
-formats and the sole production dispatcher sits behind a test interface.
-Public callers must see the same results and costs throughout the change.
-The dispatch trait exported by the [unpublished gateway crate](../../../crates/wyrd/wyrd-gateway/Cargo.toml)
-is internal to the workspace. Its consumers change together under REQ-008.
+Approve the [source layout](design/notes.md#gateway-source-layout) and
+ownership rules in REQ-004 for today's providers. A maintainer adding a
+provider can reuse a protocol, isolate one variation or supply a distinct
+format without changing shared execution or governance. Callers keep the
+same behavior and costs.
 
-Approve direct provider dispatch, isolated protocol conversion and smaller
-modules in the existing crates. A concrete future can retain more memory per
-concurrent call. Removing an indirect call and its erased future establishes
-a structural result. This change makes no throughput or memory savings claim.
+[TASK-001 through TASK-003](review.md) merged under revision 2.
+At `f8cbd72295` the gateway dispatches directly, shares Google conversion
+and reuses prepared deployments. The [remaining work](../../initiatives/gateway-access/gateway-audit.md#architecture-progress)
+separates supplier decisions and wire conversions from common dispatch
+and splits four oversized files. Preserve the integrated work and reuse
+valid evidence. The [revision 3 plan](tasks/TASK-005-provider-bindings.md) replaces TASK-004.
+
+Adding a built-in requires recompilation. Operators select compiled providers
+at runtime. A concrete future can retain more memory per concurrent call.
+This change makes no throughput or memory savings claim.
 
 This is the first of four P0 changes. It adds no providers, supported
 combinations, addresses, endpoints, SDK helpers, funding sources, prices,
@@ -97,7 +100,9 @@ independently of capture. Check these distinct failure modes.
   cost while counting the reserved amount once against the budget.
 - Cancel a pending call and interrupt a stream after one delivered frame.
   Observe upstream termination, one terminal outcome per call and capacity
-  available to the next call. Under capture saturation count recording
+  available to the next call. Reuse the [concurrency checks](../../../crates/wyrd/wyrd-server-gateway/src/pg_invocation_tests.rs)
+  to confirm a competing call cannot dispatch while the limit is held.
+  Under capture saturation count recording
   losses while preserving the answer and settlement. Delay background
   accounting and verify the caller can still receive the answer.
 
@@ -105,25 +110,49 @@ independently of capture. Check these distinct failure modes.
 
 ### REQ-004 — Reusable provider integration
 
-Within the [existing crate boundaries](../../initiatives/gateway-access/design.md#ownership-and-interfaces),
-expose one typed integration pattern for all providers. Select the protocol
-per operation. Keep provider identity, endpoint, authentication, capability
-restrictions and pricing identity independent of the wire format.
+Within the [existing crates](../../initiatives/gateway-access/design.md#ownership-and-interfaces),
+require three distinct directories under `crates/wyrd/wyrd-gateway/src/`.
+The [layout](design/notes.md#gateway-source-layout) fixes responsibility.
+Filenames within each directory can vary. A small binding can be a typed
+value or a single file.
 
-For operations the gateway already supports, a maintainer can bind an
-existing protocol without copying its implementation, isolate a variation
-without changing peer behavior, or add a protocol through the same adapter
-entry points. Each protocol owns its checks, request preparation, replies,
-stream events where supported, and conversion of errors and usage into
-the existing gateway results. Typed definitions and exhaustive selection
-may change. Supplier-specific rules must stay out of admission, retry,
-stream lifecycle and settlement. New gateway semantics remain out of scope.
+| Owner | Required result |
+|---|---|
+| `providers/` | OpenAI, Anthropic, Gemini, Vertex, Jev and custom OpenAI-compatible bindings each select the destination, accepted authentication, pricing identity, restrictions and protocol per operation. Keep each variation local to the affected provider and operation. |
+| `protocols/` | OpenAI, Anthropic, Google and Jev SystemOne each own their wire checks, request, reply, error and usage conversion, including tool and schema representation and stream events where supported. Implement each format once. |
+| `adapter/` | Shared `check`, `prepare`, `complete` and HTTP dispatch delegate to the typed selection. The bounded relay owns framing, backpressure, cancellation and one terminal signal. |
 
-**Proof.** Inspect the [adapter modules](../../../crates/wyrd/wyrd-gateway/src/adapter/mod.rs)
-and [relay](../../../crates/wyrd/wyrd-gateway/src/adapter/stream.rs) alongside
-the upstream and SDK observations in REQ-001. Demonstrate all three cases
-on existing routes. No new provider is required.
+Use the [existing capability contract](../../../crates/wyrd-spec/src/gateway/deployment.rs)
+for current discovery, deployment validation, translation eligibility and
+routing. Preserve authorized model listing and deployment restrictions.
+Check the actual request and current grants before sending. Validation and
+preparation must agree on representability. No parallel registry or second
+capability table. Skald owns wire types, concrete clients, credential
+application and transport. The server retains authorization, admission
+and settlement. Keep supplier rules out of these shared workflows and
+the retry loop.
 
+**Proof.** For each binding trace a supported operation and a refusal using
+the [maintainer checklist](design/notes.md#maintainer-checklist) and existing
+tests. Compare the [listed model addresses](../../../crates/wyrd/wyrd-server-gateway/src/invocation.rs)
+for callers with different grants against explicitly listed, authorized
+models. An omitted allowlist must not enumerate models. Verify that a
+deployment restriction excludes an otherwise supported operation from
+routing and that a rejected request cannot reach that target.
+Inspect the [current selection sites](design/notes.md#move-responsibilities-to-their-owners)
+and their replacements. Fail if supplier decisions remain in shared client
+construction or adapter checks, or if a new wire event requires editing
+the relay. Exhaustive typed wiring may change. Empty wrappers around the
+old implementations fail even when SDK journeys pass.
+
+Use REQ-001 traffic and results together with source inspection to prove
+all three [integration patterns](design/notes.md#how-to-add-a-provider).
+
+- Send Chat to a [custom compatible endpoint](../../../crates/wyrd/wyrd-testing/tests/gateway/compatible.rs). Verify its configured path
+  and credential, reuse of OpenAI conversion and no inherited OpenAI
+  [catalog price](../../../crates/wyrd/wyrd-gateway/src/pricing.rs) for the
+  same model name. Check the existing Jev SystemOne route through its own
+  converter.
 - Gemini and Vertex use one GenerateContent conversion. Duplicated
   converters fail even if both emit correct bytes.
 - Trace the same Chat input through that conversion to each Skald client.
@@ -141,39 +170,49 @@ on existing routes. No new provider is required.
 
 ### REQ-005 — Direct dispatch and deterministic tests
 
-The [agreed dispatch boundary](design/notes.md#direct-dispatch-and-test-support)
-is a structural requirement. In production, [CallPlan](../../../crates/wyrd/wyrd-gateway/src/routing.rs)
-matches fallback scopes directly. [GatewayEngine](../../../crates/wyrd/wyrd-gateway/src/engine.rs)
+Use [static dispatch](design/notes.md#direct-dispatch-and-test-support)
+throughout gateway provider selection, routing and execution, including
+scripted tests. Use exhaustive typed choices and concrete methods.
+No dynamic dispatch, erased dispatch futures or runtime provider loading.
+
+Preserve the integrated revision 2 dispatch boundary.
+[CallPlan](../../../crates/wyrd/wyrd-gateway/src/routing.rs) matches fallback
+scopes directly. [GatewayEngine](../../../crates/wyrd/wyrd-gateway/src/engine.rs)
 owns `HttpProviderDispatch` directly and awaits its inherent async method
-once per dispatched attempt using `ProviderAttempt` and `AttemptResult`.
-Remove the `ProviderDispatch` trait, its export and implementations,
-the erased dispatch future and the borrowed dynamic fallback predicate.
-Use one attempt loop. Only test builds may select typed scripted actions
-and observations at this boundary.
+once per production attempt that reaches dispatch using `ProviderAttempt`
+and `AttemptResult`. Only test builds may select typed scripted actions
+and observations in the same attempt loop.
 
 **Proof.** Inspect [server composition](../../../crates/wyrd/wyrd-server-gateway/src/owner.rs),
 the release feature set and the path from planning through HTTP dispatch.
 No provider trait object, indirect scope predicate, erased dispatch future,
 scripted fixture or test selection branch may remain on that production
-path. Exercise [cross-crate fixtures](../../initiatives/gateway-access/gateway-audit.md#dispatch-cost-per-attempt)
+path. Inspect [scripted dispatch](../../../crates/wyrd/wyrd-gateway/src/scripted.rs)
+for the same static selection and concrete futures. Exercise [cross-crate fixtures](../../initiatives/gateway-access/gateway-audit.md#dispatch-cost-per-attempt)
 for held calls, releases, credential observations, failures and CPU admission
 in gateway, platform and verification tests. Scripted replies cannot
 substitute for the HTTP evidence in REQ-001.
 
 ### REQ-006 — Cost of a warm call
 
-Prepare reusable client configuration and parsed endpoints at composition
-or snapshot preparation so each attempt reuses the configuration for its
-admitted deployment. Reuse the screened Skald transport and preserve
-[endpoint policy](../../../architecture/wyrd-security-posture.md#outbound-credentials-and-ssrf-defense).
-Resolve credentials at the existing attempt boundary. Keep them out of
-shared client configuration. Preserve the outer OpenAI handler's existing
+Bind provider identity and its typed operation-to-protocol mapping to the
+[prepared deployment](../../../crates/wyrd/wyrd-gateway/src/snapshot.rs).
+Reuse non-secret configuration, parsed endpoints and header names from
+composition or snapshot preparation. Keep one snapshot owner and reuse
+the Skald transport. Resolve credentials at each authorized attempt and
+preserve [endpoint screening](../../../architecture/wyrd-security-posture.md#outbound-credentials-and-ssrf-defense)
+on every attempt. Never share authenticated clients across tenants or
+retain attempt secrets in reusable configuration. Borrow request views
+for validation and native forwarding where possible. Translate only
+when the dialect changes. Preserve the outer OpenAI handler's existing
 future size protection. A typed box remains possible for a demonstrated
 size constraint.
 
 **Proof.** From invocation through stream termination, inspect each attempt
 for added waits, blocking operations, locks across awaits or extra payload
-serialization. Allow zero dispatch allocations per frame. With a current
+serialization. Selecting or invoking a protocol for a stream frame must
+allocate zero times per frame. This measures dispatch separately from
+payload conversion and buffering. With a current
 tenant snapshot, authority, price catalog and quota view, and a connected
 listener, admission and settlement issue zero foreground SQL statements
 per call. Check [statement capture](../../../crates/wyrd/wyrd-server-gateway/src/pg_invocation_tests.rs)
@@ -181,8 +220,9 @@ as well as the blocked-writer journey. Blocking writes alone misses reads.
 Keep the [existing read-through and background accounting rules](../../../architecture/wyrd-design.md#gateway-quota-enforcement),
 BYOK secret resolution and [asynchronous recording](../../../architecture/wyrd-design.md#recording-and-eventual-consistency).
 Inspect transport construction, secret lifetime and frame processing.
-For each affected endpoint, compare the pre-refactor and resulting call
-paths against the existing request and statement counts. Require zero
+For each affected endpoint compare request and statement counts against
+`f0c068ed87` (before TASK-001). Reuse valid evidence through `f8cbd72295`
+and check each subsequent change against its pinned base. Require zero
 additional HTTP requests, SQL or Bifrost statements or sequential read
 waves for the same input, state and upstream outcomes. Retain the
 [administration read checks](../../../crates/wyrd/wyrd-server-gateway/src/pg_administration_tests.rs)
@@ -211,16 +251,18 @@ schemas before and after the split. Run the applicable
 ### REQ-008 — Buildable cutover
 
 Each merge keeps deployed behavior and affected test targets working.
-Change the dispatch contract, constructors, exports and dependent callers
-together. No compatibility shim or second engine. Publish only complete
-snapshot replacements. In-flight calls retain their authorized route
+Move each responsibility with its consumers and remove the former
+implementation in the same merge. No compatibility shim or second engine.
+Publish only complete snapshot replacements. In-flight calls retain their authorized route
 and price. Normal deployment activates the refactor. Rolling back the
 binary requires no data migration, configuration switch or customer action.
 
 **Proof.** Check production composition and all affected test consumers
-at the cutover. Exercise snapshot replacement during an admitted call and
+at each cutover. Exercise snapshot replacement during an admitted call and
 verify both destination and applied price for the held call and a new
 call after the [replacement is installed](../../../crates/wyrd/wyrd-server-gateway/src/snapshots.rs).
-The first retains the old pair and the second uses the new pair.
-Require both behavioral and structural evidence before provider expansion.
+Correlate each request with its own destination and price. The held
+call retains the old pair and the next call uses the new pair.
+Require behavioral, structural and cost evidence on the integrated gateway
+before provider expansion or managed inference.
 Missing journey prerequisites fail explicitly.

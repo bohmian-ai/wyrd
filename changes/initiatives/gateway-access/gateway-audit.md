@@ -1,10 +1,28 @@
 # Gateway compatibility audit
 
-Reviewed at `8a2f3264cd` on 2026-12-30. [Design](design.md#provider-architecture) · [Roadmap](roadmap.md)
+Original baseline at `8a2f3264cd` on 2026-12-30. [Design](design.md#provider-architecture) · [Roadmap](roadmap.md)
 
 This is a source and test inspection. A checked-in journey identifies the
 behavior it exercises. It does not establish current live supplier support.
 “Absent” refers to the public Wyrd inference gateway at this revision.
+
+## Architecture progress
+
+Source comparison against `origin/main` at `f8cbd72295`. The sections below
+retain the pre-change baseline.
+
+| State | Evidence and remaining work |
+|---|---|
+| Integrated · TASK-001 | `e38584a731` replaced the dispatcher trait and dynamic fallback predicate. Preserve concrete HTTP dispatch and typed test actions in one loop. |
+| Integrated · TASK-002 | `158b8f4f5a` moved provider event conversion out of the relay. Gemini and Vertex share GenerateContent. Provider selection and wire conversion still share the adapter tree. |
+| Integrated · TASK-003 | `f8cbd72295` shares [prepared deployments](../../../crates/wyrd/wyrd-gateway/src/snapshot.rs) with parsed compatible endpoints and header names. Preserve per-attempt credential resolution and screening. See the [review record](../../active/gateway-architecture/review.md). |
+| Remaining | `HttpProviderDispatch::client` still selects supplier endpoints and auth. `Wire::of` and `check` still select provider behavior inside the adapter. Separate these from protocol conversion and common dispatch, and finish all four oversized file splits. |
+
+Verify each remaining move against the
+[ownership map](../../active/gateway-architecture/design/notes.md#move-responsibilities-to-their-owners)
+and correlate each call with its route, credential and applied price.
+The [structural checks](../../active/gateway-architecture/design/notes.md#how-to-verify-the-separation)
+also require inspecting where a provider variation would be implemented.
 
 ## What to retain and what to add
 

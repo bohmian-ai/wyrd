@@ -211,6 +211,14 @@ implementation and force unrelated changes across the workspace.
 | [wyrd-gateway](../../../crates/wyrd/wyrd-gateway/src/lib.rs) | Bind a built-in identity to its approved destination, protocol, auth requirements, catalog identity and provider-specific restrictions. Own translation, routing, retry safety, normalized usage and rate selection. |
 | [wyrd-server-gateway](../../../crates/wyrd/wyrd-server-gateway/src/owner.rs) | Compose shared resources, prepare snapshots, authorize principals, enforce policy, reserve and settle, and publish eligible targets. Reuse the [billing owners](../../active/managed-inference-billing/design/notes.md#what-already-exists) for commercial operations. |
 
+The first gateway change establishes the
+[provider and protocol source layout](../../active/gateway-architecture/design/notes.md#gateway-source-layout)
+inside `wyrd-gateway/src/`. Keep provider bindings and variations in
+`providers/`, reusable wire conversions in `protocols/` and common dispatch
+and relay mechanics in `adapter/`. Verify these boundaries on today's
+providers before expansion. The oversized file splits are a separate
+maintainability requirement.
+
 **Provider versus protocol.** Use [one pattern for every provider](../../active/gateway-architecture/design/notes.md#how-to-add-a-provider).
 Give each built-in its own typed definition. For each operation reuse a
 matching protocol, isolate a variation or implement a new protocol through
@@ -218,7 +226,11 @@ the same adapter interface. Keep provider-specific rules local. The pricing
 engine evaluates schedules for all providers. Keep custom endpoints
 separate from built-in credentials and prices.
 
-**Static dispatch inside the provider path.** Prepare the provider identity
+**Static dispatch inside the provider path.** Compile provider implementations
+into the binary. Adding a built-in requires recompilation. A deployment
+selects a compiled implementation at runtime. No dynamic dispatch in gateway
+provider selection, routing or execution, including test dispatch.
+Prepare the provider identity
 and its operation-to-protocol mapping with the deployment. Use exhaustive enums and concrete
 methods for the closed set of protocols. Use borrowed request views for
 validation and native forwarding. Translate only when the dialect changes.
@@ -227,24 +239,22 @@ Share the [bounded relay](../../../crates/wyrd/wyrd-gateway/src/adapter/stream.r
 deadlines, cancellation, error scrubbing and settlement. A different wire
 format for an existing operation uses the same lifecycle and governance.
 
-Use the existing [adapter entry points](../../../crates/wyrd/wyrd-gateway/src/adapter/mod.rs)
-as the internal interface. Keep `check` and `prepare` consistent, `complete`
-for buffered replies and protocol event decoding for streams. Move the
-Anthropic and Google event conversions out of `ChatChunks` into their
-respective protocol modules. Keep framing, stream lifetime and the single
-terminal signal in the relay. The server settles once. Share Google's wire conversion between
-Gemini and Vertex while keeping their authentication and endpoints separate.
-Introduce a small statically dispatched trait only where multiple concrete
-implementations actually need the same algorithm.
+Keep the [adapter entry points](../../../crates/wyrd/wyrd-gateway/src/adapter/mod.rs)
+shared. Delegate wire validation, conversion, errors and usage to the
+selected protocol. Keep `check` and `prepare` consistent. Follow the
+[ownership map](../../active/gateway-architecture/design/notes.md#move-responsibilities-to-their-owners)
+and [maintainer checklist](../../active/gateway-architecture/design/notes.md#maintainer-checklist)
+for every supplier. Shared execution, transport, governance and accounting
+must remain reusable without supplier branches.
 
 ### Direct provider dispatch
 
 Use one attempt loop and one concrete HTTP dispatcher in production.
-Remove the dispatch trait entirely, including from test fixtures.
+Keep the dispatch trait out of production and test fixtures.
 The [architecture change](../../active/gateway-architecture/design/notes.md#direct-dispatch-and-test-support)
 owns the cutover and the proof for cross-crate tests. Runtime deployment
 selection continues to use typed values. The [source audit](gateway-audit.md#dispatch-cost-per-attempt)
-explains where the existing indirect calls and boxed future occur.
+documents the former indirect calls and boxed future.
 
 ### Transport and capability checks
 
@@ -253,9 +263,11 @@ shares transport but assembles authenticated client values per attempt.
 Move reusable client configuration and endpoint parsing out of each attempt.
 Keep the resolved credential scoped to its authorized attempt. Never cache a
 tenant's secret in a shared client. The [issued-token Vertex path](../../../crates/skald/skald-providers/src/auth/google_oauth.rs)
-already avoids a second HTTP client despite the older dispatcher comment.
+already avoids a second HTTP client.
 
-**One effective capability decision.** Extend `ProviderAdapter::serves`,
+**One effective capability decision.** Use one typed contract for discovery,
+validation, translation eligibility and routing. Preserve current support
+in the architecture change. During provider expansion extend `ProviderAdapter::serves`,
 `ProviderDeployment::serves` and the [request checks](../../../crates/wyrd/wyrd-gateway/src/adapter/mod.rs).
 Intersect protocol support, verified model features, deployment restrictions
 and the caller's grants. Represent combinations such as streamed tools

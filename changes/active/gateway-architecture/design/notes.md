@@ -40,6 +40,17 @@ Gemini Decisions operation stays scoped to Gemini. Prove distinct conversion
 with Anthropic Messages and Google GenerateContent serving the same Chat
 caller. These examples exercise the pattern on today's providers.
 
+### Maintainer checklist
+
+For each provider, trace one supported operation and one refusal through
+the existing code and tests. A maintainer must be able to answer all five.
+
+1. Where do the typed capability contract and deployment restrict operations?
+2. Which protocol does each operation reuse or implement?
+3. Where does behavior unique to this provider live?
+4. How does Skald apply the credential, and how does the protocol report usage?
+5. Which integration tests show compatibility and prevent an invalid send?
+
 ## One request through the gateway
 
 Use the [stock OpenAI client journey](../../../../sdks/wyrd-sdk-python/tests/integration/gateway/test_gateway_openai_client.py).
@@ -68,9 +79,81 @@ a 16-token output limit, first buffered and then streaming.
 ## Module boundaries
 
 Keep the [current crate owners](../../../initiatives/gateway-access/design.md#ownership-and-interfaces).
-The existing typed adapter and operation definitions are sufficient. Use
-exhaustive matches for runtime choices. A separate crate per supplier would
-duplicate shared protocol code without isolating a new dependency.
+Reuse the typed provider and operation contracts in `wyrd-spec`. Skald
+owns wire types, concrete clients, authentication mechanics and transport.
+`wyrd-server-gateway` owns authorization, admission and settlement.
+
+### Gateway source layout
+
+Separate provider implementations from reusable protocols inside
+`wyrd-gateway` in this change, before adding providers. The target layout
+shows the Rust modules under the crate's source root.
+
+```text
+wyrd-gateway/src/
+├── providers/
+│   ├── openai/
+│   ├── anthropic/
+│   ├── gemini/
+│   ├── vertex/
+│   ├── jev/
+│   └── compatible/
+├── protocols/
+│   ├── openai/
+│   │   ├── request.rs
+│   │   ├── response.rs
+│   │   ├── stream.rs
+│   │   └── usage.rs
+│   ├── anthropic/
+│   ├── google/
+│   └── jev/
+├── engine/
+├── routing/
+├── adapter/
+├── credential/
+├── pricing/
+└── snapshot/
+```
+
+Keep `providers/`, `protocols/` and `adapter/` as distinct owners. Exact
+filenames within each can vary. Small modules can remain single Rust files.
+Use a typed binding for a provider that needs no special behavior. Avoid
+empty wrappers, a parallel registry and a second capability table.
+
+### Move responsibilities to their owners
+
+| Current responsibility | Target in wyrd-gateway |
+|---|---|
+| Endpoint selection and authentication requirements in `HttpProviderDispatch::client` | `providers/` binds destination, accepted auth, pricing identity and restrictions. Skald applies the attempt credential and owns the concrete client. |
+| Operation mapping in `Wire::of` and supplier choices in `check` | `providers/` selects a protocol per operation and owns local variations. Reuse the existing `wyrd-spec` capability contract. |
+| Wire-specific checks, encoding, reply and error conversion, tool and schema representation, events and usage extraction in the adapter | `protocols/` owns each format once. Move the existing converters, including Jev SystemOne. Preserve the shared Google conversion. |
+| Common `check`, `prepare`, `complete`, HTTP dispatch and bounded relay | `adapter/` delegates through typed choices and retains framing, cancellation, backpressure and one terminal signal. |
+| Prepared deployment lifetime | `snapshot/` retains reusable non-secret configuration for the admitted deployment. Keep credential resolution at each authorized attempt. |
+
+Move each responsibility with its consumers. Remove the old implementation
+in the same change. Preserve direct dispatch, shared transport and one
+attempt loop throughout. No second cache, provider trait hierarchy or
+compatibility shim.
+
+### How to verify the separation
+
+Trace the same Chat input through Gemini and Vertex. Each provider selects
+its own path and authentication, then both reuse one Google GenerateContent
+conversion. Gemini alone can select Decisions. Trace Anthropic Chat through
+the same adapter and engine to a separate Messages conversion. Send Chat
+to a custom OpenAI-compatible endpoint and observe its configured path
+and credential. It reuses OpenAI conversion without inheriting a built-in
+credential or price. Reuse the existing adapter, onboarding and stock SDK
+journeys. Inspect ownership as well as the upstream traffic and results.
+
+A reviewer must be able to locate each provider's binding and each
+protocol's conversion independently. If adding a provider-specific rule
+requires editing the shared HTTP client selection logic beyond wiring the
+typed choice, or a wire event requires changing the shared relay, the
+separation is incomplete. Passing SDK journeys and splitting the four
+oversized files alone cannot establish this structure.
+
+### Shared execution and file limits
 
 - Keep a provider's endpoint, supported authentication and restrictions
   together. Bind reusable, non-secret configuration when composing the
@@ -96,6 +179,12 @@ duplicate shared protocol code without isolating a new dependency.
 
 ## Direct dispatch and test support
 
+Use static dispatch throughout gateway provider selection, routing and
+execution, including scripted provider dispatch in tests. Compile provider
+implementations into the binary. Adding a built-in requires recompilation.
+Runtime deployment configuration selects among these implementations
+without loading code or erasing the dispatch future.
+
 [Production composition](../../../../crates/wyrd/wyrd-server-gateway/src/owner.rs)
 always supplies `HttpProviderDispatch`. Store it directly in `GatewayEngine`.
 Call its inherent `async fn dispatch` with the existing `ProviderAttempt`
@@ -120,10 +209,14 @@ selection branch. No runtime injection, second engine or compatibility shim.
 
 ## Integration and release
 
-Mechanical file moves can land independently. Replace the internal dispatch
-contract, constructors, exports and all [cross-crate callers](../../../initiatives/gateway-access/gateway-audit.md#dispatch-cost-per-attempt)
-together in one buildable change. Keep the current snapshot valid until a
-complete replacement is ready. In-flight calls retain their authorized
+TASK-001 through TASK-003 merged under approved revision 2. Preserve
+direct dispatch, shared conversion and prepared deployments. The
+[merged source audit](../../../initiatives/gateway-access/gateway-audit.md#architecture-progress)
+identifies the remaining ownership moves. The [approved revision 3](../spec.md)
+retains every file limit and valid proof. The [remaining tasks](../tasks/TASK-005-provider-bindings.md)
+replace TASK-004 and group each split with its owner.
+
+Keep the current snapshot valid until a complete replacement is ready. In-flight calls retain their authorized
 route and price. No migration, feature rollout switch or customer action
 is required. A normal binary rollback preserves the same stored state.
 
@@ -150,8 +243,8 @@ Require both kinds of evidence before expanding gateway behavior.
 A concrete future can retain more memory per concurrent call. Preserve
 the existing outer handler size bound. If size becomes a problem, inspect
 the concrete future before boxing a specific large value with its type
-intact. The audit identifies an indirect call and allocation per dispatched
-attempt. Throughput and memory improvements remain unmeasured.
+intact. The original dispatch boundary incurred an indirect call and
+allocation per dispatched attempt. Throughput and memory improvements remain unmeasured.
 
 ## Exclusions
 

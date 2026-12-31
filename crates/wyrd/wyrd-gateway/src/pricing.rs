@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
     CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayContractError, GatewayGovernancePolicy,
-    GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef,
+    GatewayModelPricing, GatewayPriceRate, GatewayRates, GatewayUsageAmount, ModelRef,
 };
 
 use crate::request::RequestJson;
@@ -413,6 +413,25 @@ impl<'a> PriceBook<'a> {
             self.catalog?
                 .price_for(deployment, model.model.as_str(), admitted_at, context)
         })
+    }
+
+    /// What a caller without `gateway:read` may know about the price of
+    /// `model` at `now` under standard request context.
+    ///
+    /// A catalog price is public and shown as an estimate. The tenant's own
+    /// version may hold negotiated terms, so only its existence is told.
+    #[must_use]
+    pub fn disclosed(&self, model: &ModelRef, now: DateTime<Utc>) -> GatewayRates {
+        match (self.select(model, now), self.catalog) {
+            (Some(price), Some(catalog)) if price.is_catalog() => GatewayRates::ReferenceEstimate {
+                revision: price.version().to_owned(),
+                as_of: catalog.fetched_at(),
+                currency: price.currency().clone(),
+                components: price.rates().to_vec(),
+            },
+            (Some(_), _) => GatewayRates::WorkspacePrivate,
+            (None, _) => GatewayRates::Unknown,
+        }
     }
 }
 

@@ -659,6 +659,11 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert_eq!(seen, turned_away);
     let refusal = counted_over_grpc(&srv, &member, spans).await;
     assert_eq!(refusal, Err(UNPAID.to_owned()));
+    let discovery = "/v1/gateway/capabilities";
+    let (code_, body) = tenant(&srv, &member, Method::GET, discovery, None).await;
+    assert_eq!((code_, code(&body)), (StatusCode::PAYMENT_REQUIRED, UNPAID));
+    let (code_, body) = tenant(&srv, &admin, Method::GET, discovery, None).await;
+    assert_eq!(code_, StatusCode::OK, "{body}");
     for jwt in [&member, &admin] {
         execution_reveals_no_target(&srv, jwt, &judged).await;
     }

@@ -1,5 +1,7 @@
 //! Axum router namespace for Wyrd server surfaces.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -23,6 +25,7 @@ use wyrd_server_analytics::{
     usage_router,
 };
 use wyrd_server_auth::AuthHandles;
+use wyrd_server_gateway::routes::gateway_capabilities_router;
 use wyrd_server_gateway::{gateway_ingress_router, gateway_router};
 use wyrd_server_github::{github_router, github_setup_router, github_webhook_router};
 use wyrd_server_http::HttpPrincipal;
@@ -52,7 +55,18 @@ use crate::http::openapi::{
 use crate::http::otlp::router as otlp_router;
 use crate::state::AppState;
 
-/// Build the HTTP router with shared server state.
+/// Builds the server's whole HTTP surface over `state`.
+///
+/// Health probes stay outside every fallible layer. The other routes are
+/// grouped by how a request proves its workspace: product and Bifrost routes
+/// under the tenant mount, whose key must name the caller's own tenant;
+/// capability discovery and GitHub setup beside it under `/v1`, where the
+/// verified caller alone selects the workspace; signed webhooks, OTLP, raw-key
+/// inference ingress and MCP, each with its own protocol's credential; and
+/// the sign-in and platform routes, which authenticate themselves. Product,
+/// Bifrost, discovery and GitHub setup routes also admit the workspace's
+/// seats and subscription. Every group but MCP contributes to the served
+/// `OpenAPI` document.
 pub fn build_router(state: AppState) -> Router {
     let tenant_spans = state.bifrost.tenant_span_sink();
     // Unprotected: /healthz and /readyz skip the fallible middleware stack so
@@ -60,8 +74,6 @@ pub fn build_router(state: AppState) -> Router {
     let unprotected = health_router().layer(CatchPanicLayer::custom(
         wyrd_server_http::error::wyrd_panic_response,
     ));
-
-    let auth_routes = auth_router(state.platform_state().clone());
 
     // Default-deny: authentication is a property of the whole /v1 nest, not any
     // single handler. Each route group carries the verification layer for its
@@ -79,22 +91,7 @@ pub fn build_router(state: AppState) -> Router {
     // then `require_seats` refuses a normal write of a workspace over its
     // plan's seats or unpaid, and a closed one's members.
     let auth = AuthHandles::from_ref(&state);
-    let tenant_route = || middleware::from_fn_with_state(auth.clone(), require_tenant_route);
-    let seats = || {
-        middleware::from_fn_with_state(
-            (auth.clone(), Arc::clone(&state.tenant_policies)),
-            require_seats,
-        )
-    };
-    let bifrost_group: OpenApiRouter<()> = OpenApiRouter::new()
-        .merge(bifrost_router(state.analytics().clone()))
-        .merge(query_router(state.analytics().clone()))
-        .layer(seats())
-        .layer(tenant_route())
-        .layer(middleware::from_fn_with_state(
-            auth.clone(),
-            require_bifrost_authenticated,
-        ));
+    let bifrost_group = bifrost_group(&state, &auth);
     // OTLP alone also admits a stock exporter's `x-wyrd-api-key`.
     let otlp_group: OpenApiRouter<()> =
         otlp_router()
@@ -103,41 +100,20 @@ pub fn build_router(state: AppState) -> Router {
                 auth.clone(),
                 require_otlp_authenticated,
             ));
-    let tenant_group: OpenApiRouter<()> = OpenApiRouter::new()
-        .merge(principals_router(state.platform_state().clone()))
-        .merge(operator_connections_router(state.platform_state().clone()))
-        .merge(admin_router(state.platform_state().clone()))
-        .merge(identity_router(state.platform_state().clone()))
-        .merge(tenant_policy_router(state.platform_state().clone()))
-        .merge(subscription_router(state.platform_state().clone()))
-        .merge(workspace_deletion_router(state.platform_state().clone()))
-        .merge(storage_router(state.registry().clone()))
-        .merge(cards_router(state.registry().clone()))
-        .merge(experiments_router(state.registry().clone()))
-        .merge(analytics_router(state.analytics().clone()))
-        .merge(observe_router(state.analytics().clone()))
-        .merge(short_links_router(state.analytics().clone()))
-        .merge(rum_router(state.analytics().clone()))
-        .merge(usage_router(state.analytics().clone()))
-        .merge(gateway_router(state.gateway_state().clone()))
-        .merge(github_router(state.github_state().clone()))
-        .merge(verification_router(state.verification_state().clone()))
-        .layer(seats())
-        .layer(tenant_route())
-        .layer(middleware::from_fn_with_state(
-            auth.clone(),
-            require_tenant_authenticated,
-        ));
+    let tenant_group = tenant_group(&state, &auth);
     // GitHub returns every tenant's browser to the one App's fixed Setup URL
     // and callback, so those two stay outside the tenant mount: they
     // authenticate the tenant caller exactly as the product routes do, and the
     // caller's verified tenant, not a path key, selects the connection.
-    let github_setup_group: OpenApiRouter<()> = github_setup_router(state.github_state().clone())
-        .layer(seats())
-        .layer(middleware::from_fn_with_state(
-            auth.clone(),
-            require_tenant_authenticated,
-        ));
+    let github_setup_group: OpenApiRouter<()> = seated(
+        &state,
+        &auth,
+        github_setup_router(state.github_state().clone()),
+    )
+    .layer(middleware::from_fn_with_state(
+        auth.clone(),
+        require_tenant_authenticated,
+    ));
     // The shared permission catalog carries static vocabulary only, so it
     // stays outside the tenant mount: cookie calls select one workspace with
     // `?tenant=<key>`, and bearer calls use the verified principal.
@@ -175,6 +151,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .merge(github_setup_group)
         .merge(shared_access_group)
+        .merge(discovery_group(&state, &auth))
         .merge(github_webhook_router(state.github_state().clone()))
         .merge(subscription_notice_router(state.platform_state().clone()))
         .merge(otlp_group);
@@ -205,24 +182,7 @@ pub fn build_router(state: AppState) -> Router {
     // keep in step with this one. Gateway inference sits outside `/v1`'s
     // default-deny layer because each protocol authenticates its own SDK
     // credential carrier, but it is documented by the same composition.
-    let platform = state.platform_state().clone();
-    let api: OpenApiRouter<()> = OpenApiRouter::with_openapi(WyrdApiDoc::openapi())
-        .merge(auth_routes)
-        .merge(platform_auth_router(platform.clone()))
-        .merge(platform_login_router(platform.clone()))
-        .merge(platform_console_router(platform.clone()))
-        .merge(platform_router(platform.clone()))
-        .merge(platform_reservations_router(platform.clone()))
-        .merge(platform_tenant_policy_router(platform.clone()))
-        .merge(platform_deletion_router(platform.clone()))
-        .merge(platform_identity_router(platform.clone()))
-        .merge(platform_social_router(platform.clone()))
-        .merge(platform_credentials_router(platform.clone()))
-        .merge(platform_stored_secrets_router(platform.clone()))
-        .merge(platform_telemetry_router(platform.clone()));
-    #[cfg(feature = "bench")]
-    let api = api.merge(wyrd_server_platform::platform_benchmark_router(platform));
-    let api: OpenApiRouter<()> = api
+    let api: OpenApiRouter<()> = platform_routes(&state)
         .merge(gateway_ingress_router(state.gateway_state().clone()))
         .nest("/v1", v1_group);
     let (routed, mut document) = api.split_for_parts();
@@ -257,6 +217,99 @@ pub fn build_router(state: AppState) -> Router {
             wyrd_server_http::middleware::trace_context::attach_trace_context,
         ));
     traced(router, tenant_spans)
+}
+
+/// Refuses in `group` a normal write of a workspace over its plan's seats or
+/// unpaid, and a closed one's members. The caller layers authentication
+/// outside it.
+fn seated(state: &AppState, auth: &AuthHandles, group: OpenApiRouter<()>) -> OpenApiRouter<()> {
+    group.layer(middleware::from_fn_with_state(
+        (auth.clone(), Arc::clone(&state.tenant_policies)),
+        require_seats,
+    ))
+}
+
+/// The Bifrost and query routes under the tenant mount, which also accept a
+/// `bifrost`-audience delegated token.
+fn bifrost_group(state: &AppState, auth: &AuthHandles) -> OpenApiRouter<()> {
+    let group = OpenApiRouter::new()
+        .merge(bifrost_router(state.analytics().clone()))
+        .merge(query_router(state.analytics().clone()));
+    seated(state, auth, group)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_tenant_route,
+        ))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_bifrost_authenticated,
+        ))
+}
+
+/// Every other product route under the tenant mount.
+fn tenant_group(state: &AppState, auth: &AuthHandles) -> OpenApiRouter<()> {
+    let group = OpenApiRouter::new()
+        .merge(principals_router(state.platform_state().clone()))
+        .merge(operator_connections_router(state.platform_state().clone()))
+        .merge(admin_router(state.platform_state().clone()))
+        .merge(identity_router(state.platform_state().clone()))
+        .merge(tenant_policy_router(state.platform_state().clone()))
+        .merge(subscription_router(state.platform_state().clone()))
+        .merge(workspace_deletion_router(state.platform_state().clone()))
+        .merge(storage_router(state.registry().clone()))
+        .merge(cards_router(state.registry().clone()))
+        .merge(experiments_router(state.registry().clone()))
+        .merge(analytics_router(state.analytics().clone()))
+        .merge(observe_router(state.analytics().clone()))
+        .merge(short_links_router(state.analytics().clone()))
+        .merge(rum_router(state.analytics().clone()))
+        .merge(usage_router(state.analytics().clone()))
+        .merge(gateway_router(state.gateway_state().clone()))
+        .merge(github_router(state.github_state().clone()))
+        .merge(verification_router(state.verification_state().clone()));
+    seated(state, auth, group)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_tenant_route,
+        ))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_tenant_authenticated,
+        ))
+}
+
+/// Capability discovery, outside the tenant mount: the caller's verified tenant
+/// selects the workspace. It admits only an access token, so neither a browser
+/// session nor, unlike the inference routes it describes, a raw API key.
+fn discovery_group(state: &AppState, auth: &AuthHandles) -> OpenApiRouter<()> {
+    let group = gateway_capabilities_router(state.gateway_state().clone());
+    seated(state, auth, group).layer(middleware::from_fn_with_state(
+        auth.clone(),
+        require_authenticated,
+    ))
+}
+
+/// The document root with the sign-in and platform routes, which authenticate
+/// themselves outside `/v1`.
+fn platform_routes(state: &AppState) -> OpenApiRouter<()> {
+    let platform = state.platform_state().clone();
+    let api: OpenApiRouter<()> = OpenApiRouter::with_openapi(WyrdApiDoc::openapi())
+        .merge(auth_router(platform.clone()))
+        .merge(platform_auth_router(platform.clone()))
+        .merge(platform_login_router(platform.clone()))
+        .merge(platform_console_router(platform.clone()))
+        .merge(platform_router(platform.clone()))
+        .merge(platform_reservations_router(platform.clone()))
+        .merge(platform_tenant_policy_router(platform.clone()))
+        .merge(platform_deletion_router(platform.clone()))
+        .merge(platform_identity_router(platform.clone()))
+        .merge(platform_social_router(platform.clone()))
+        .merge(platform_credentials_router(platform.clone()))
+        .merge(platform_stored_secrets_router(platform.clone()))
+        .merge(platform_telemetry_router(platform.clone()));
+    #[cfg(feature = "bench")]
+    let api = api.merge(wyrd_server_platform::platform_benchmark_router(platform));
+    api
 }
 
 /// Wraps `router` in the per-request trace span and response log.

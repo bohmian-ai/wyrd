@@ -554,7 +554,7 @@ async fn gateway_cache_remote_preparation() {
 
 /// Serves only a price catalog valuing `gpt-4o` input at `input_mtok` from
 /// `prices`, so each value is a distinct revision.
-async fn serve_prices(prices: &MockServer, input_mtok: u32) {
+pub(crate) async fn serve_prices(prices: &MockServer, input_mtok: u32) {
     let document = json!([{"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
         {"id": "gpt-4o", "match": {"equals": "gpt-4o"},
          "prices": {"input_mtok": input_mtok, "output_mtok": 15}}
@@ -572,7 +572,7 @@ async fn serve_prices(prices: &MockServer, input_mtok: u32) {
 /// # Panics
 /// Panics when the status cannot be read or no other revision is in force
 /// within ten seconds.
-async fn revision_after(journey: &Journey, previous: Option<&str>) -> String {
+pub(crate) async fn revision_after(journey: &Journey, previous: Option<&str>) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let status: Value = journey

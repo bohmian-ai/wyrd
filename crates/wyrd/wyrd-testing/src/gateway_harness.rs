@@ -16,9 +16,12 @@
 //! `wyrd-request-id`, zero upstream calls for every refusal, the provider key
 //! (never the caller token) upstream, and ledger usage equal to the mock's.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::time::Duration;
 
 use crate::Bootstrap;
+use crate::billing::BillingSimulator;
 use crate::server::{WyrdTestServer, WyrdTestServerBuilder};
 use reqwest::{Client, Response};
 use secrecy::{ExposeSecret, SecretString};
@@ -96,8 +99,18 @@ pub struct Journey {
     /// Durable API keys of the admin, caller, and reader, in that order,
     /// re-exchanged for fresh access tokens when the server restarts.
     api_keys: [SecretString; 3],
-    /// Price catalog source the server fetches, kept across restarts.
+    /// What the server is configured with beyond its upstream, kept across
+    /// restarts.
+    options: Options,
+}
+
+/// Optional deployment configuration of a journey's server.
+#[derive(Clone, Default)]
+struct Options {
+    /// Price catalog source the server fetches.
     catalog: Option<Url>,
+    /// Billing authority whose plans the server sells.
+    billing: Option<BillingSimulator>,
 }
 
 impl Journey {
@@ -128,12 +141,32 @@ impl Journey {
     /// # Panics
     /// Panics when startup, role seeding, bootstrap, or token exchange fails.
     pub async fn start_priced(kms: Option<KmsConfig>, catalog: Option<Url>) -> Self {
+        let options = Options {
+            catalog,
+            billing: None,
+        };
         let upstream = MockServer::start().await;
-        let mut builder = Self::builder(&upstream, catalog.as_ref());
+        let mut builder = Self::builder(&upstream, &options);
         if let Some(kms) = kms {
             builder = builder.with_kms_for_test(kms);
         }
-        Self::boot(builder, upstream, catalog).await
+        Self::boot(builder, upstream, options).await
+    }
+
+    /// Boots like [`Self::start`] on a deployment selling `billing`'s plans,
+    /// as restarts do too, so every request is admitted against its
+    /// workspace's subscription.
+    ///
+    /// # Panics
+    /// Panics when startup, role seeding, bootstrap, or token exchange fails.
+    pub async fn start_selling(billing: BillingSimulator) -> Self {
+        let options = Options {
+            catalog: None,
+            billing: Some(billing),
+        };
+        let upstream = MockServer::start().await;
+        let builder = Self::builder(&upstream, &options);
+        Self::boot(builder, upstream, options).await
     }
 
     /// Boots like [`Self::start`] with the smallest Scribe outbox a server
@@ -143,21 +176,18 @@ impl Journey {
     /// Panics when startup, role seeding, bootstrap, or token exchange fails.
     pub async fn start_with_smallest_outbox() -> Self {
         let upstream = MockServer::start().await;
-        let builder = Self::builder(&upstream, None).with_scribe_outbox_capacity_for_test(
+        let options = Options::default();
+        let builder = Self::builder(&upstream, &options).with_scribe_outbox_capacity_for_test(
             WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY,
         );
-        Self::boot(builder, upstream, None).await
+        Self::boot(builder, upstream, options).await
     }
 
     /// Starts `builder`'s server and provisions the journey's principals.
     ///
     /// # Panics
     /// Panics when startup, role seeding, bootstrap, or token exchange fails.
-    async fn boot(
-        builder: WyrdTestServerBuilder,
-        upstream: MockServer,
-        catalog: Option<Url>,
-    ) -> Self {
+    async fn boot(builder: WyrdTestServerBuilder, upstream: MockServer, options: Options) -> Self {
         let server = Box::pin(builder.start_bound())
             .await
             .expect("test server starts");
@@ -178,7 +208,7 @@ impl Journey {
             api_key(&server, "native_caller", &[INVOKER_ROLE]).await,
             api_key(&server, "native_reader", &[]).await,
         ];
-        Self::connect(server, upstream, api_keys, catalog).await
+        Self::connect(server, upstream, api_keys, options).await
     }
 
     /// Restarts the server over the same Postgres and storage, as a process
@@ -188,11 +218,11 @@ impl Journey {
     /// # Panics
     /// Panics when shutdown, restart, or token exchange fails.
     pub async fn restart(self) -> Self {
-        let builder = Self::builder(&self.upstream, self.catalog.as_ref());
+        let builder = Self::builder(&self.upstream, &self.options);
         let server = Box::pin(self.server.restart_bound(builder))
             .await
             .expect("test server restarts");
-        Self::connect(server, self.upstream, self.api_keys, self.catalog).await
+        Self::connect(server, self.upstream, self.api_keys, self.options).await
     }
 
     /// Invalidation notifications the server's snapshot cache has received.
@@ -218,18 +248,21 @@ impl Journey {
         }
     }
 
-    /// Server builder whose built-in adapters target `upstream` and which
-    /// fetches prices from `catalog` when given.
+    /// Server builder whose built-in adapters target `upstream`, configured
+    /// with `options`.
     ///
     /// # Panics
     /// Panics when the mock URL does not parse.
-    fn builder(upstream: &MockServer, catalog: Option<&Url>) -> WyrdTestServerBuilder {
+    fn builder(upstream: &MockServer, options: &Options) -> WyrdTestServerBuilder {
         let root = Url::parse(&upstream.uri()).expect("mock url");
-        let builder = WyrdTestServer::builder().with_gateway_provider_root_for_test(root);
-        match catalog {
-            Some(catalog) => builder.with_gateway_price_catalog_for_test(catalog.clone()),
-            None => builder,
+        let mut builder = WyrdTestServer::builder().with_gateway_provider_root_for_test(root);
+        if let Some(catalog) = &options.catalog {
+            builder = builder.with_gateway_price_catalog_for_test(catalog.clone());
         }
+        if let Some(billing) = &options.billing {
+            builder = builder.with_billing_for_test(billing);
+        }
+        builder
     }
 
     /// Assembles a journey over a started `server`, exchanging each API key
@@ -241,7 +274,7 @@ impl Journey {
         server: WyrdTestServer,
         upstream: MockServer,
         api_keys: [SecretString; 3],
-        catalog: Option<Url>,
+        options: Options,
     ) -> Self {
         let base = server.base_url().expect("bound url").to_owned();
         let admin = exchange(&server, &api_keys[0]).await;
@@ -256,7 +289,7 @@ impl Journey {
             caller,
             reader,
             api_keys,
-            catalog,
+            options,
         }
     }
 

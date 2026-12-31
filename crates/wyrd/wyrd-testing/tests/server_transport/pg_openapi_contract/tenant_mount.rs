@@ -1,4 +1,12 @@
-//! Operation inventories on either side of the tenant mount.
+//! Operation inventories on either side of the tenant mount, and the contract
+//! of the capability read mounted outside it.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+use wyrd_testing::WyrdTestServer;
+
+use super::{PROBLEM_MEDIA_TYPE, served_document};
 
 /// Every `METHOD path` operation the server served before tenant product
 /// routes moved under `/v1/tenants/{tenantKey}`, captured from the served
@@ -8,12 +16,12 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 
 /// Every operation added since the tenant mount, as it is served: tenant
 /// discovery and permissions, cancelling a platform re-authentication,
-/// workspace reservation, the Home, Gateway usage, Observe, usage summary and
+/// workspace reservation, Gateway capability discovery, the Home, Gateway usage, Observe, usage summary and
 /// Verify reads, short links, the stored-object listing, Bifrost bulk load,
 /// Experiment console reads, notification destinations with their test send,
 /// references and delivery history, and workspace deletion with its undo,
 /// operator holds and the erasure an operator approves after review.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 63] = [
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 64] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
@@ -24,6 +32,7 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 63] = [
     "DELETE /platform/tenants/{tenant_id}/holds/{hold_id}",
     "PUT /platform/tenants/{tenant_id}/holds/{hold_id}",
     "GET /v1/access/permissions",
+    "GET /v1/gateway/capabilities",
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/models",
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary",
     "POST /v1/tenants/{tenantKey}/analytics/home/services",
@@ -81,14 +90,16 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 63] = [
 
 /// `/v1` paths that stay outside the tenant mount, each matching itself and
 /// its sub-paths: OTLP ingest, the GitHub App setup, OAuth callback and
-/// signed webhook, and the provider-compatible gateway ingress.
-const UNSCOPED_V1_PATHS: [&str; 17] = [
+/// signed webhook, gateway capability discovery, and the provider-compatible
+/// gateway ingress.
+const UNSCOPED_V1_PATHS: [&str; 18] = [
     "/v1/traces",
     "/v1/metrics",
     "/v1/logs",
     "/v1/integrations/github/setup",
     "/v1/integrations/github/callback",
     "/v1/integrations/github/webhook",
+    "/v1/gateway/capabilities",
     "/v1/chat/completions",
     "/v1/messages",
     "/v1/systemone",
@@ -102,6 +113,14 @@ const UNSCOPED_V1_PATHS: [&str; 17] = [
     "/v1/files",
 ];
 
+/// Whether `path` is one of [`UNSCOPED_V1_PATHS`] or below one.
+pub(super) fn stays_unscoped(path: &str) -> bool {
+    UNSCOPED_V1_PATHS.iter().any(|kept| {
+        path.strip_prefix(kept)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// Move one pre-mount operation to where the tenant mount serves it: a `/v1`
 /// tenant product path gains the `/v1/tenants/{tenantKey}` prefix; every
 /// other path is unchanged.
@@ -110,12 +129,84 @@ const UNSCOPED_V1_PATHS: [&str; 17] = [
 /// Panics when the line is not `METHOD path`.
 pub(super) fn under_tenant_mount(operation: &str) -> String {
     let (method, path) = operation.split_once(' ').expect("METHOD path");
-    let unscoped = UNSCOPED_V1_PATHS.iter().any(|kept| {
-        path.strip_prefix(kept)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
     match path.strip_prefix("/v1/") {
-        Some(resource) if !unscoped => format!("{method} /v1/tenants/{{tenantKey}}/{resource}"),
+        Some(resource) if !stays_unscoped(path) => {
+            format!("{method} /v1/tenants/{{tenantKey}}/{resource}")
+        }
         _ => operation.to_owned(),
     }
+}
+
+/// Capability discovery, mounted outside the tenant prefix, publishes its
+/// typed page, its bounded query options and its problem+json refusals.
+///
+/// # Panics
+/// Panics when the test server fails or the operation's contract differs.
+#[tokio::test]
+async fn capability_discovery_publishes_its_typed_contract() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let document = served_document(&server).await;
+    let operation = &document["paths"]["/v1/gateway/capabilities"]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/GatewayCapabilitiesPage"
+    );
+    for (status, codes) in [
+        (
+            "400",
+            &[
+                "WYRD_GATEWAY_400_INVALID_REQUEST",
+                "WYRD_AUTH_400_BAD_TOKEN_FORMAT",
+            ][..],
+        ),
+        (
+            "401",
+            &[
+                "WYRD_AUTH_401_UNAUTHENTICATED",
+                "WYRD_AUTH_401_INVALID_TOKEN",
+                "WYRD_AUTH_401_TOKEN_EXPIRED",
+            ],
+        ),
+        ("402", &["WYRD_AUTH_402_SUBSCRIPTION_UNPAID"]),
+        (
+            "503",
+            &[
+                "WYRD_SERVER_503_SERVICE_UNAVAILABLE",
+                "WYRD_AUTH_503_VERIFY_UNAVAILABLE",
+            ],
+        ),
+        ("default", &["WYRD_SPEC_500_INTERNAL"]),
+    ] {
+        let response = &operation["responses"][status];
+        assert_eq!(
+            response["content"][PROBLEM_MEDIA_TYPE]["schema"]["$ref"],
+            "#/components/schemas/WyrdProblem",
+            "{status} is published as problem+json"
+        );
+        let described = response["description"].as_str().unwrap_or_default();
+        for code in codes {
+            assert!(
+                described.contains(code),
+                "{status} names {code}: {described}"
+            );
+        }
+    }
+    let options: BTreeMap<&str, &Value> = operation["parameters"]
+        .as_array()
+        .expect("query options")
+        .iter()
+        .filter_map(|option| Some((option["name"].as_str()?, option)))
+        .collect();
+    let names: Vec<&str> = options.keys().copied().collect();
+    assert_eq!(names, ["cursor", "limit", "model"]);
+    assert!(options.values().all(|option| option["required"] != true));
+    let limit = &options["limit"]["schema"];
+    assert_eq!(
+        (&limit["minimum"], &limit["maximum"]),
+        (&json!(1), &json!(100))
+    );
+
+    server.shutdown().await.expect("server shuts down");
 }

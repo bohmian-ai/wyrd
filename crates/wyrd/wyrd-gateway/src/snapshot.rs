@@ -4,6 +4,7 @@
 //! gateway executes against them unchanged, so a concurrent administrative
 //! replacement affects only newly admitted calls.
 
+use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use url::Url;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::gateway::{
     ExternalSecretReference, GatewayCapturePolicy, GatewayFallbackPolicy, GatewayGovernancePolicy,
-    ProviderCredentialState, ProviderDeployment,
+    ModelRef, ProviderCredentialState, ProviderDeployment,
 };
 use wyrd_spec::ids::{
     CredentialBindingName, ProviderCredentialName, ProviderDeploymentName, ProviderId,
@@ -54,6 +55,24 @@ impl GatewayTenantSnapshot {
         self.deployments
             .iter()
             .find(|deployment| &deployment.name == name)
+    }
+
+    /// Every exact model the tenant's deployments list, ordered by deployment
+    /// then model; an open deployment lists none.
+    ///
+    /// This is the tenant's whole inventory: callers authorize each model
+    /// before showing it.
+    #[must_use]
+    pub fn inventory(&self) -> BTreeSet<ModelRef> {
+        self.deployments
+            .iter()
+            .flat_map(|deployment| {
+                deployment.models.iter().flatten().map(|model| ModelRef {
+                    deployment: deployment.name.clone(),
+                    model: model.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Finds the credential named `name`, if the tenant has one.

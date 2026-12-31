@@ -8,6 +8,7 @@ reaches the shared recording upstream, and each call is recorded in
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from typing import Any
@@ -31,6 +32,7 @@ from .support import (
     access_token,
     assert_upstream_credentials,
     calls,
+    capabilities,
     deploy,
     subject,
     usage,
@@ -300,6 +302,20 @@ WEATHER_TOOL: Any = {
 }
 
 
+TOOL_FEATURES = {"conversation", "streaming", "function_tools", "tool_choice_auto"}
+"""What ``stream_tools`` asks one model to do in one call."""
+
+
+def chat_interface(item: dict[str, Any]) -> dict[str, Any]:
+    """What a discovered model accepts as an OpenAI Chat Completions request."""
+    [chat] = [
+        entry
+        for entry in item["operations"]
+        if (entry["dialect"], entry["operation"]) == ("openai", "chat_completions")
+    ]
+    return chat
+
+
 def weather(city: str) -> str:
     """The local function the model calls."""
     return {"Oslo": "3 C", "Bergen": "7 C"}[city]
@@ -399,9 +415,33 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
             )
         ),
     )
-    token = server.access_token()
+    listed = {"anthropic/claude-sonnet-4-6", "anthropic/claude-sonnet-5", "openai/gpt-4o"}
+    grants: list[str | dict[str, object]] = [
+        model_access(*address.split("/")) for address in listed
+    ]
+    token = access_token(server, server.scoped_api_key("tool_builder", grants))
     client = openai_client(server, token)
-    [model] = [m.id for m in client.models.list() if m.id == TOOL_MODEL]
+    assert {m.id for m in client.models.list()} == listed
+    page = capabilities(client, token)
+    assert [item["address"] for item in page["items"]] == sorted(listed)
+    # Only an exact verified combination qualifies, never features listed apart.
+    [found] = [
+        item
+        for item in page["items"]
+        if any(TOOL_FEATURES <= set(v["features"]) for v in chat_interface(item)["verified"])
+    ]
+    assert (found["supplier"], found["revision"], found["payer"], found["rates"]) == (
+        "anthropic",
+        "claude-sonnet-4-6",
+        "workspace",
+        {"basis": "unknown"},
+    )
+    chat = chat_interface(found)
+    assert (chat["context_tokens"], chat["max_output_tokens"]) == (1_000_000, 128_000)
+    assert (chat["input_modalities"], chat["cache_controls"]) == (["text", "image"], [])
+    assert ["strict_tools"] in [refusal["features"] for refusal in chat["refused"]]
+    assert upstream.deliveries == [], "discovery contacts no supplier"
+    model = found["address"]
 
     chunks = list(stream_tools(client, model))
 
@@ -976,6 +1016,140 @@ def test_revoked_user_never_dispatches(backends: tuple[WyrdTestServer, Receiver]
         )
     assert revoked.value.code == "WYRD_PERMISSION_403_DENIED_RBAC"
     assert upstream.deliveries == []
+
+
+def test_two_users_page_only_the_models_they_may_invoke(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    grants = {
+        "gateway_ada": ["anthropic/claude-sonnet-4-6", "openai/gpt-4o"],
+        "gateway_bea": ["anthropic/claude-sonnet-5"],
+    }
+    keys = {
+        role: server.scoped_api_key(role, [model_access(*a.split("/")) for a in addresses])
+        for role, addresses in grants.items()
+    }
+
+    for role, addresses in grants.items():
+        token = access_token(server, keys[role])
+        client = openai_client(server, token)
+        pages = [capabilities(client, token, limit=1)]
+        while cursor := pages[-1].get("next_cursor"):
+            pages.append(capabilities(client, token, limit=1, cursor=cursor))
+        assert [[item["address"] for item in page["items"]] for page in pages] == [
+            [address] for address in addresses
+        ]
+
+    ada = access_token(server, keys["gateway_ada"])
+    client = openai_client(server, ada)
+    hidden = capabilities(client, ada, model="anthropic/claude-sonnet-5")
+    missing = capabilities(client, ada, model="anthropic/no-such-model")
+    assert hidden == missing == {"items": []}
+    for query in ({"model": "gpt-4o"}, {"cursor": "gpt-4o"}, {"limit": 101}, {"page": 2}):
+        with pytest.raises(openai.BadRequestError) as malformed:
+            capabilities(client, ada, **query)
+        assert malformed.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
+    for raw in (keys["gateway_ada"], "sk-not-a-wyrd-token"):
+        with pytest.raises((openai.BadRequestError, openai.AuthenticationError)) as refused:
+            capabilities(client, raw)
+        assert refused.value.code in {
+            "WYRD_AUTH_400_BAD_TOKEN_FORMAT",
+            "WYRD_AUTH_401_UNAUTHENTICATED",
+        }
+
+    # The grant goes between two pages: the next one no longer holds the model
+    # its cursor promised, and the model already shown can no longer be called.
+    first = capabilities(client, ada, limit=1)
+    server.revoke_scoped_role("gateway_ada")
+    revoked = access_token(server, keys["gateway_ada"])
+    client = openai_client(server, revoked)
+    assert capabilities(client, revoked, limit=1, cursor=first["next_cursor"]) == {"items": []}
+    with pytest.raises(openai.PermissionDeniedError):
+        stream_tools(client, first["items"][0]["address"])
+    assert upstream.deliveries == []
+
+
+def fallback_override(*addresses: str) -> dict[str, str]:
+    """The header asking one call to fall back to exactly ``addresses``, in order."""
+    candidates = [
+        dict(zip(("deployment", "model"), address.split("/"), strict=True)) for address in addresses
+    ]
+    override = json.dumps({"candidates": candidates}).encode()
+    return {"wyrd-gateway-fallback": base64.urlsafe_b64encode(override).decode().rstrip("=")}
+
+
+def test_fallback_never_reaches_a_denied_or_incapable_model(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    allow_fallback(server)
+    held = [TOOL_MODEL, "anthropic/claude-sonnet-5"]
+    grants: list[str | dict[str, object]] = [model_access(*address.split("/")) for address in held]
+    token = access_token(server, server.scoped_api_key("tool_builder", grants))
+    client = openai_client(server, token)
+    refused = {
+        item["address"]: [refusal["features"] for refusal in chat_interface(item)["refused"]]
+        for item in capabilities(client, token)["items"]
+    }
+    assert list(refused) == held
+    assert ["streaming", "function_tools"] in refused["anthropic/claude-sonnet-5"]
+    assert ["streaming", "function_tools"] not in refused[TOOL_MODEL]
+
+    # Sonnet 5 is healthy and granted but cannot stream tools; OpenAI could but
+    # is not granted. The throttled primary is therefore the only delivery.
+    upstream.script("/v1/messages", THROTTLED)
+    with pytest.raises(openai.RateLimitError):
+        stream_tools(client, TOOL_MODEL)
+    assert delivered(upstream) == [("/v1/messages", "claude-sonnet-4-6")]
+
+    # As the requested model, the incapable one is refused outright.
+    with pytest.raises(openai.BadRequestError) as incapable:
+        stream_tools(client, "anthropic/claude-sonnet-5")
+    assert incapable.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
+    assert len(upstream.deliveries) == 1
+    assert_payers(upstream, token)
+
+
+def delivered(upstream: Receiver) -> list[tuple[str, str]]:
+    """The path and model of every call the suppliers received, in order."""
+    return [(d.path, d.body["model"]) for d in upstream.deliveries]
+
+
+def test_fallback_override_replaces_the_policy_but_not_its_limits(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    deploy(
+        server,
+        "openai",
+        models=["gpt-4o", "gpt-4o-mini", "gpt-denied"],
+        secret=PAYERS["openai"],
+    )
+    allow_fallback(server)
+    held = [TOOL_MODEL, "anthropic/claude-sonnet-5", "openai/gpt-4o", "openai/gpt-4o-mini"]
+    grants: list[str | dict[str, object]] = [model_access(*address.split("/")) for address in held]
+    token = access_token(server, server.scoped_api_key("tool_builder", grants))
+    client = openai_client(server, token)
+    upstream.script("/v1/messages", *[THROTTLED] * 3)
+    primary = ("/v1/messages", "claude-sonnet-4-6")
+
+    def overridden(*fallbacks: str) -> openai.OpenAI:
+        return client.with_options(default_headers=fallback_override(*fallbacks))
+
+    # The same throttled call moves to the policy's model alone, and to the
+    # override's once a request names one.
+    list(stream_tools(client, TOOL_MODEL))
+    assert delivered(upstream) == [primary, ("/v1/chat/completions", "gpt-4o")]
+    list(stream_tools(overridden("openai/gpt-4o-mini"), TOOL_MODEL))
+    assert delivered(upstream)[2:] == [primary, ("/v1/chat/completions", "gpt-4o-mini")]
+
+    # An override of only an incapable and a denied model leaves the call with
+    # its throttled primary: neither they nor the policy's model is reached.
+    with pytest.raises(openai.RateLimitError):
+        stream_tools(overridden("anthropic/claude-sonnet-5", "openai/gpt-denied"), TOOL_MODEL)
+    assert delivered(upstream)[4:] == [primary]
+    assert_payers(upstream, token)
 
 
 def test_embedding_and_image_evidence_reaches_bifrost(

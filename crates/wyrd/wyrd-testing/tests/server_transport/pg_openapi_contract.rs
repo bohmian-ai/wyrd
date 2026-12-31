@@ -22,7 +22,9 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::storage::ids::UploadId;
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
-use tenant_mount::{POST_TENANT_MOUNT_OPERATIONS, PRE_TENANT_MOUNT_OPERATIONS, under_tenant_mount};
+use tenant_mount::{
+    POST_TENANT_MOUNT_OPERATIONS, PRE_TENANT_MOUNT_OPERATIONS, stays_unscoped, under_tenant_mount,
+};
 
 mod tenant_mount;
 
@@ -3481,25 +3483,7 @@ async fn console_live_route_inventory() {
         let resource = path.strip_prefix(prefix);
         if path.starts_with("/v1/")
             && resource.is_none()
-            && !OTLP_PATHS.contains(&path.as_str())
-            && !matches!(
-                path.split('/').nth(2),
-                Some(
-                    "chat"
-                        | "models"
-                        | "messages"
-                        | "responses"
-                        | "embeddings"
-                        | "images"
-                        | "audio"
-                        | "files"
-                        | "batches"
-                        | "systemone"
-                        | "decisions"
-                )
-            )
-            && path != "/v1/integrations/github/webhook"
-            && !GITHUB_APP_PATHS.contains(&path.as_str())
+            && !stays_unscoped(path)
             && !SHARED_ACCESS_PATHS.contains(&path.as_str())
         {
             errors.push(format!("unscoped {path}"));

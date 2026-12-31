@@ -20,7 +20,7 @@ pub(crate) mod usage;
 use serde_json::Value;
 use skald_spec::wire::openai_chat::{OpenAiChatStreamChunk, OpenAiUsage};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::gateway::GatewayCallOutcome;
+use wyrd_spec::gateway::{GatewayCallOutcome, GatewayDialect, GatewayOperation};
 
 use wyrd_runtime::resources::ByteCharge;
 
@@ -68,6 +68,20 @@ impl IngressDialect {
             | Self::VertexGenerateContent
             | Self::Jev
             | Self::GeminiDecisions => AnthropicBetas::default(),
+        }
+    }
+
+    /// Public dialect the body is written in; Gemini and Vertex bodies share
+    /// one.
+    pub(crate) const fn public(self) -> GatewayDialect {
+        match self {
+            Self::OpenAi => GatewayDialect::OpenAi,
+            Self::AnthropicMessages(_) => GatewayDialect::AnthropicMessages,
+            Self::GeminiGenerateContent | Self::VertexGenerateContent => {
+                GatewayDialect::GeminiGenerateContent
+            }
+            Self::Jev => GatewayDialect::JevSystemone,
+            Self::GeminiDecisions => GatewayDialect::GeminiDecisions,
         }
     }
 
@@ -122,6 +136,27 @@ pub(crate) enum Wire {
 }
 
 impl Wire {
+    /// Public dialects a deployment speaking this protocol for `operation`
+    /// accepts it in, its translated `OpenAI` form first.
+    ///
+    /// The one owner of dialect eligibility: calls are admitted by it and
+    /// discovery lists it. The caller has decided that the deployment's
+    /// adapter serves `operation`.
+    pub(crate) const fn dialects(self, operation: GatewayOperation) -> &'static [GatewayDialect] {
+        match self {
+            Self::Jev if matches!(operation, GatewayOperation::SystemOne) => {
+                &[GatewayDialect::JevSystemone]
+            }
+            Self::OpenAi | Self::OpenAiResponses | Self::Jev => &[GatewayDialect::OpenAi],
+            Self::Anthropic => &[GatewayDialect::OpenAi, GatewayDialect::AnthropicMessages],
+            Self::Google => &[
+                GatewayDialect::OpenAi,
+                GatewayDialect::GeminiGenerateContent,
+            ],
+            Self::GoogleDecisions => &[GatewayDialect::GeminiDecisions],
+        }
+    }
+
     /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
     /// ends its stream with, or `None` when it is not the terminator. Jev and
     /// Decisions never stream.

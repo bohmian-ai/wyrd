@@ -52,3 +52,17 @@ the scale. It supplies no readback timing and establishes no failure.
 
 The reviewer inspected the packet and relevant source, tests and runner
 definitions. No builds, tests, benchmarks or external product checks ran.
+
+## TASK-001 · Direct and queued (Round 1)
+
+**FIX_REQUIRED** on `f0c068ed8..3f8d989156d691544b06e40385d09b4c0b0b938a` (`vb/task-001`).
+Reviewed read-only by Astra 6.3 medium (`wyrd-task-review`).
+
+Open blocking findings returned to the writer:
+1. **REQ-003, REQ-007 (Entry 1):** Grouped settlement records each winner under a separate recorder lock so a window snapshot can split one committed transaction across windows; `settlement.rs` does not pin commit-window attribution or exercise the grouped writer.
+2. **REQ-003 (Entry 2):** Submission-to-commit latency mixes PostgreSQL `age_ms` with a pre-claim process monotonic clock (with silent fallback), and reported depth omits in-flight work finishing during drain.
+3. **REQ-007, REQ-011 (Entries 2, 4):** Reconciler accepts contradictory retained detail (omits `check.kind`, Verifier/subject identities, and requirement IDs; its own canonical fixture had `check.kind = "assert"` on Agent requirements).
+4. **REQ-003, REQ-007 (Entries 1, 2, 4):** Queued p99s lack a 1,000-sample floor criterion; warmup validity/refusal/ledger failures are discarded; `outstanding()` discards the drain scrape result.
+5. **REQ-008, REQ-012 (Maintainer `--release` exception):** `sweep.rs::historical()` does not reject non-LTO `--release` sweeps based on `build.profile`.
+6. **REQ-007 (Entry 1):** Benchmark admission-timestamp plumbing and per-group `Vec` allocation run in production builds without `#[cfg(feature = "bench")]`.
+7. **REQ-002, REQ-007, REQ-012 (Entries 2, 3, 5):** Direct Assert and canonical Agent cases were not rechecked after adding post-reconcile `publish_scribe`, and above/below-3,000/s rate selection lacks focused schedule + saved-record proof across all three SDKs.

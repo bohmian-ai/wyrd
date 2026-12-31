@@ -246,12 +246,12 @@ pub(crate) fn represent<'a>(
             Ok(Target::Native(native(body, Some(model))?))
         }
         Wire::Anthropic if translated => {
-            anthropic::check(&chat::view(body)?, tool_stream)?;
+            anthropic::check(body, tool_stream)?;
             Ok(Target::Anthropic)
         }
         Wire::Anthropic => Ok(Target::Native(native(body, Some(model))?)),
         Wire::Google if translated => {
-            google::check(&chat::view(body)?)?;
+            google::check(body)?;
             Ok(Target::Google)
         }
         Wire::Google => Ok(Target::Native(native(body, None)?)),

@@ -4,12 +4,14 @@
 //! A caller's `OpenAI` body reaches an `OpenAI`-protocol provider unchanged,
 //! so this module checks requests and reads answers without rebuilding either.
 //! [`chat`] also reads a Chat Completions request for the protocols that
-//! translate it, and [`ChatChunks`] writes their streams back.
+//! translate it, [`schema`] the JSON Schema it carries, and [`ChatChunks`] writes
+//! their streams back.
 
 pub(crate) mod batch;
 pub(crate) mod chat;
 pub(crate) mod embeddings;
 pub(crate) mod media;
+pub(crate) mod schema;
 mod stream;
 mod usage;
 

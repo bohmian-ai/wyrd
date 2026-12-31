@@ -600,6 +600,78 @@ mod tests {
         );
     }
 
+    /// A schema constraint a translation would weaken excludes that candidate:
+    /// the call moves only to one that keeps it, and with none left it is refused
+    /// by the constraint. A schema every candidate keeps excludes none.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a plan keeps a weaker candidate or drops an exact one.
+    #[test]
+    fn a_schema_never_moves_to_a_weaker_candidate() {
+        let native = |name: &str, adapter: &str| -> PreparedDeployment {
+            serde_json::from_value(json!({"name": name, "adapter": adapter, "auth": "none"}))
+                .expect("deployment decodes")
+        };
+        let snap = snapshot(
+            vec![
+                native("claude", "anthropic"),
+                native("gemini", "gemini"),
+                native("openai", "openai"),
+            ],
+            json!({"rules": []}),
+        );
+        let (claude, sibling, gemini, openai) = (
+            "claude/claude-sonnet-4-6",
+            "claude/claude-sonnet-5",
+            "gemini/gemini-3.5-flash",
+            "openai/gpt-5.4",
+        );
+        let retained = |code: Value, fallbacks: &[&str]| {
+            let candidates: Vec<_> = fallbacks.iter().map(|address| model(address)).collect();
+            let fallback: GatewayFallbackOverride =
+                serde_json::from_value(json!({"candidates": candidates})).expect("override");
+            let mut plan = CallPlan::new(
+                &snap,
+                GatewayCallId::new_v7(),
+                GatewayOperation::ChatCompletions,
+                model(claude),
+                Some(&fallback),
+            );
+            let body = RequestJson::from(json!({
+                "model": "m", "max_completion_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {
+                    "type": "object", "properties": {"code": code},
+                    "required": ["code"], "additionalProperties": false,
+                }}},
+            }));
+            let kept = plan.retain_representable(IngressDialect::OpenAi, false, &body, None);
+            (kept.map_err(|error| error.field), models(&plan))
+        };
+        let all = [sibling, gemini, openai];
+        let plain = json!({"type": "string", "enum": ["a"]});
+        assert_eq!(
+            retained(plain, &all),
+            (
+                Ok(()),
+                [claude, sibling, gemini, openai]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        let bounded = json!({"type": "string", "minLength": 4});
+        assert_eq!(
+            retained(bounded.clone(), &all),
+            (Ok(()), vec![openai.to_owned()])
+        );
+        let field = "response_format.json_schema.schema.properties.code.minLength";
+        assert_eq!(
+            retained(bounded, &[sibling, gemini]),
+            (Err(field.to_owned()), Vec::new())
+        );
+    }
+
     /// Turns no provider could follow, with the message and member at fault
     /// counted from the turn's own start.
     fn malformed_turns() -> Vec<(Vec<Value>, usize, &'static str)> {

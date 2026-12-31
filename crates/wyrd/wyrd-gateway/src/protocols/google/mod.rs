@@ -6,7 +6,7 @@ pub(crate) mod decisions;
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use skald_spec::SharedSchema;
 use skald_spec::wire::google_generate::{
     GoogleContent, GoogleFinishReason, GoogleFunctionCall, GoogleFunctionCallingConfig,
@@ -25,9 +25,10 @@ use skald_spec::wire::openai_chat::{
 use wyrd_spec::gateway::GatewayCallOutcome;
 use wyrd_spec::gateway::native::{GoogleError, GoogleErrorEnvelope, GoogleErrorInfo};
 
-use super::openai::{ChatChunks, chat};
+use super::openai::{ChatChunks, chat, schema};
 use super::usage::{TokenCounts, UsageSubsets, typed};
 use super::{UnsupportedRequest, items, present};
+use crate::request::RequestJson;
 
 /// Adapter name used in rejections.
 const ADAPTER: &str = "google";
@@ -48,6 +49,45 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
     ),
 ];
 
+/// The JSON Schema Google enforces on an answer. It unrolls recursive
+/// references itself.
+const SCHEMA: schema::SchemaRules = schema::SchemaRules {
+    adapter: ADAPTER,
+    unenforced,
+    acyclic: false,
+};
+
+/// The first keyword of schema object `node` outside those Google documents for
+/// `responseJsonSchema`. It ignores every other one instead of refusing it.
+fn unenforced(node: &Map<String, Value>) -> Option<&str> {
+    node.iter()
+        .find(|(keyword, value)| !match keyword.as_str() {
+            "$id"
+            | "$defs"
+            | "$ref"
+            | "$anchor"
+            | "type"
+            | "format"
+            | "items"
+            | "prefixItems"
+            | "minItems"
+            | "maxItems"
+            | "minimum"
+            | "maximum"
+            | "anyOf"
+            | "oneOf"
+            | "properties"
+            | "additionalProperties"
+            | "required"
+            | "propertyOrdering" => true,
+            "enum" => value
+                .as_array()
+                .is_some_and(|all| all.iter().all(|one| one.is_string() || one.is_number())),
+            other => schema::describes(other),
+        })
+        .map(|(keyword, _)| keyword.as_str())
+}
+
 /// Checks that a chat completion request has a faithful `GenerateContent`
 /// form, on its borrowed projection, without building it.
 ///
@@ -58,8 +98,10 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 /// remote image URLs (Google needs inline or uploaded media), audio or file
 /// parts, custom or strict tools, allowed-tools choices, disabling parallel
 /// tool calls, a tool result without a matching call, and any other member
-/// without a `GenerateContent` equivalent.
-pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedRequest> {
+/// without a `GenerateContent` equivalent. Returns what [`chat::view`] returns
+/// for a `body` that is not a chat completion, and what [`schema::check`]
+/// returns for a schema Google does not enforce as written.
+pub(crate) fn check(body: &RequestJson) -> Result<(), UnsupportedRequest> {
     let OpenAiChatRequestView {
         model: _,
         messages,
@@ -70,7 +112,7 @@ pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
         tool_choice,
         parallel_tool_calls,
         settings,
-    } = chat;
+    } = &chat::view(body)?;
     let OpenAiChatSettingsView {
         temperature: _,
         top_p: _,
@@ -126,6 +168,7 @@ pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
             "a json_schema format needs a schema and no description for the google adapter",
         ));
     }
+    schema::check(body, &SCHEMA)?;
     let mut calls: HashSet<&str> = HashSet::new();
     for (index, message) in messages.iter().enumerate().skip(offset) {
         conversation_message(message, &format!("messages[{index}]"), &mut calls)?;

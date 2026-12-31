@@ -24,8 +24,9 @@ use wyrd_spec::gateway::GatewayCallOutcome;
 use wyrd_spec::gateway::native::{AnthropicError, AnthropicErrorEnvelope};
 
 use super::UnsupportedRequest;
-use super::openai::chat;
+use super::openai::{chat, schema};
 use super::usage::{TokenCounts, UsageSubsets, typed};
+use crate::request::RequestJson;
 
 pub use betas::AnthropicBetas;
 pub(crate) use stream::AnthropicStream;
@@ -45,6 +46,70 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
     ),
 ];
 
+/// String formats Anthropic holds an answer to.
+const FORMATS: [&str; 10] = [
+    "date-time",
+    "time",
+    "date",
+    "duration",
+    "email",
+    "hostname",
+    "uri",
+    "ipv4",
+    "ipv6",
+    "uuid",
+];
+
+/// The JSON Schema Anthropic enforces on an answer: closed, non-recursive
+/// objects.
+const SCHEMA: schema::SchemaRules = schema::SchemaRules {
+    adapter: ADAPTER,
+    unenforced,
+    acyclic: true,
+};
+
+/// The first keyword of schema object `node` that Anthropic refuses, or accepts
+/// without enforcing, as it does `minLength`; `additionalProperties` for an
+/// object that is not closed.
+///
+/// A `pattern` passes whatever it holds: Anthropic enforces it or refuses the
+/// request, and never ignores it.
+fn unenforced(node: &Map<String, Value>) -> Option<&str> {
+    let is_object = node.contains_key("properties")
+        || node.get("type").is_some_and(|kind| match kind {
+            Value::Array(kinds) => kinds.iter().any(|kind| kind == "object"),
+            kind => kind == "object",
+        });
+    if is_object && node.get("additionalProperties") != Some(&Value::Bool(false)) {
+        return Some("additionalProperties");
+    }
+    let scalar = |value: &Value| !value.is_array() && !value.is_object();
+    let combines = |schema: &Value| {
+        ["$ref", "anyOf", "allOf"]
+            .iter()
+            .any(|keyword| schema.get(keyword).is_some())
+    };
+    node.iter()
+        .find(|(keyword, value)| !match keyword.as_str() {
+            "type" | "properties" | "required" | "items" | "pattern" | "$ref" | "$defs"
+            | "definitions" => true,
+            "additionalProperties" => **value == Value::Bool(false),
+            "enum" => value.as_array().is_some_and(|all| all.iter().all(scalar)),
+            "const" => scalar(value),
+            "format" => value.as_str().is_some_and(|name| FORMATS.contains(&name)),
+            "minItems" => matches!(value.as_u64(), Some(0 | 1)),
+            "anyOf" => node.keys().all(|beside| {
+                matches!(beside.as_str(), "anyOf" | "$defs" | "definitions")
+                    || schema::describes(beside)
+            }),
+            "allOf" => value
+                .as_array()
+                .is_some_and(|all| all.len() < 2 || !all.iter().any(combines)),
+            other => schema::describes(other),
+        })
+        .map(|(keyword, _)| keyword.as_str())
+}
+
 /// Checks that a chat completion request has a faithful Anthropic Messages
 /// form, on its borrowed projection, without building it.
 ///
@@ -60,11 +125,10 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 /// output-token maximum (Anthropic requires one), penalties, seeds, log
 /// probabilities, audio or file parts, remote non-HTTP images, custom or strict
 /// tools, allowed-tools choices, `json_object` output, and any other member
-/// without an Anthropic equivalent.
-pub(crate) fn check(
-    chat: &OpenAiChatRequestView<'_>,
-    tool_stream: bool,
-) -> Result<(), UnsupportedRequest> {
+/// without an Anthropic equivalent. Returns what [`chat::view`] returns for a
+/// `body` that is not a chat completion, and what [`schema::check`] returns for
+/// a schema Anthropic does not enforce as written.
+pub(crate) fn check(body: &RequestJson, tool_stream: bool) -> Result<(), UnsupportedRequest> {
     let OpenAiChatRequestView {
         model: _,
         messages,
@@ -75,7 +139,7 @@ pub(crate) fn check(
         tool_choice,
         parallel_tool_calls: _,
         settings,
-    } = chat;
+    } = &chat::view(body)?;
     let OpenAiChatSettingsView {
         temperature,
         top_p: _,
@@ -156,7 +220,7 @@ pub(crate) fn check(
                         ..
                     },
             },
-        ) => Ok(()),
+        ) => schema::check(body, &SCHEMA),
         Some(_) => Err(UnsupportedRequest::new(
             "response_format",
             "only a json_schema format with a schema and no description is supported by the anthropic adapter",

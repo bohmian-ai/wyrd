@@ -116,7 +116,9 @@ fn apply(feature: GatewayFeature, body: &mut Value) {
         GatewayFeature::JsonObject => ("response_format", json!({"type": "json_object"})),
         GatewayFeature::JsonSchema => (
             "response_format",
-            json!({"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}),
+            json!({"type": "json_schema", "json_schema": {"name": "s", "schema": {
+                "type": "object", "properties": {}, "additionalProperties": false,
+            }}}),
         ),
         GatewayFeature::ReasoningEffort => ("reasoning_effort", json!("low")),
         GatewayFeature::ImageInput => (
@@ -354,7 +356,15 @@ mod tests {
             &[F::Streaming, F::FunctionTools, F::ImageInput],
         ];
         assert_eq!(refused(&reviewed, 0)[5..], combined);
-        assert_eq!(reviewed.operations[0].verified.len(), 1);
+        let verified = |features: &[F]| {
+            let entries = &reviewed.operations[0].verified;
+            entries.iter().any(|entry| entry.features == features)
+        };
+        assert!(verified(&[F::Conversation, F::JsonSchema]));
+        assert!(
+            !verified(&[F::Conversation, F::Streaming, F::JsonSchema]),
+            "the parts of two combinations are not a third"
+        );
         assert_eq!(reviewed.operations[0].context_tokens, Some(1_000_000));
         assert_eq!(reviewed.operations[0].max_output_tokens, Some(128_000));
         for unknown in &sibling.operations {
@@ -375,6 +385,47 @@ mod tests {
         let (_, compatible) = described(&adapters()[5], "claude-sonnet-4-6");
         assert!(compatible.operations.iter().all(|o| o.verified.is_empty()));
         assert!(refused(&compatible, 0).is_empty(), "unjudged, so unknown");
+    }
+
+    /// JSON mode, a schema and strict functions are separate verified
+    /// combinations of the reviewed `OpenAI` model in both of its operations. A
+    /// sibling has none, yet neither refuses anything, so native requests with
+    /// unlisted combinations still pass.
+    ///
+    /// # Panics
+    /// Panics when a combination merges with another, appears on the sibling, or
+    /// a native feature is refused.
+    #[test]
+    fn native_output_controls_are_verified_apart_and_never_refused() {
+        use GatewayFeature as F;
+        let (_, reviewed) = described(&json!("openai"), "gpt-5.4");
+        let (_, sibling) = described(&json!("openai"), "gpt-5.4-mini");
+        for index in [0, 1] {
+            let entry = &reviewed.operations[index];
+            for control in [F::JsonObject, F::JsonSchema, F::StrictTools] {
+                let holding: Vec<_> = entry
+                    .verified
+                    .iter()
+                    .filter(|verified| verified.features.contains(&control))
+                    .collect();
+                assert_eq!(holding.len(), 1, "{control:?}");
+                assert!(
+                    [F::JsonObject, F::JsonSchema, F::StrictTools]
+                        .iter()
+                        .all(|other| *other == control || !holding[0].features.contains(other))
+                );
+            }
+            assert!(sibling.operations[index].verified.is_empty());
+            assert!(refused(&reviewed, index).is_empty());
+            assert!(refused(&sibling, index).is_empty());
+        }
+        assert_eq!(
+            [&reviewed.operations[0], &reviewed.operations[1]].map(|entry| entry.operation),
+            [
+                GatewayOperation::ChatCompletions,
+                GatewayOperation::Responses
+            ]
+        );
     }
 
     /// Jev answers keyed questions only: free-form chat and streaming are
@@ -412,7 +463,11 @@ mod tests {
     /// Panics when a verified combination contains a refused one.
     #[test]
     fn verified_combinations_are_never_refused() {
-        for (adapter, model) in [("anthropic", "claude-sonnet-4-6"), ("jev", "jev-1.16.0")] {
+        for (adapter, model) in [
+            ("anthropic", "claude-sonnet-4-6"),
+            ("openai", "gpt-5.4"),
+            ("jev", "jev-1.16.0"),
+        ] {
             let (_, item) = described(&json!(adapter), model);
             for entry in &item.operations {
                 for verified in &entry.verified {

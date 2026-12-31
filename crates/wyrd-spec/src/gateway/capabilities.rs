@@ -238,6 +238,8 @@ pub enum GatewayInputModality {
 pub enum GatewayCacheControl {
     /// Anthropic `cache_control` markers on content blocks.
     CacheControlMarkers,
+    /// `OpenAI` `prompt_cache_key`.
+    PromptCacheKey,
 }
 
 /// One request feature a combination is made of.
@@ -269,11 +271,16 @@ pub enum GatewayFeature {
     ParallelToolCalls,
     /// `parallel_tool_calls: false`.
     SequentialToolCalls,
-    /// `response_format` of type `json_object`.
+    /// Any JSON object: `response_format` of type `json_object`, or `text.format`
+    /// in Responses.
     JsonObject,
-    /// `response_format` of type `json_schema`.
+    /// Output under a JSON Schema: `response_format` of type `json_schema`, or
+    /// `text.format` in Responses. A request translated for another supplier is
+    /// refused, naming the keyword, when that supplier would not enforce its
+    /// schema as written. Closed objects with required scalar properties and
+    /// string enums are always enforced.
     JsonSchema,
-    /// `reasoning_effort`.
+    /// `reasoning_effort`, or `reasoning.effort` in Responses.
     ReasoningEffort,
     /// Image content parts.
     ImageInput,

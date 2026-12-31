@@ -78,15 +78,18 @@ it screens the prepared URL and pairs the transport with that attempt's
 credential. `snapshots.rs` did not change, so cache, reload and failed-reload
 recovery are as at base.
 
-**No shared secret.** `PreparedDeployment` holds only the stored deployment, a
-URL and a header name. `CredentialResolver::resolve` still runs once per
-attempt, and the authenticated client is dropped with the attempt.
+**No newly retained secret.** `PreparedDeployment` and the shared HTTP
+configuration store no resolved credential: only the stored deployment, a URL,
+a header name, the transport and the retry policy. `CredentialResolver::resolve`
+still runs once per attempt; the engine keeps its result, and the client its own
+copy, until the attempt ends. A managed credential's opened key still lives in
+its snapshot's existing `ManagedSecretPreparation`, unchanged here.
 
 | Acceptance | Proof | Regression it catches |
 |---|---|---|
-| 1 | `prepared::a_price_and_destination_change_applies_only_to_calls_admitted_after_it` replaces the price-only case. Vault holds the call after admission; the new base URL and price are confirmed installed before release and the next call. Real HTTP upstreams see one call each, costed 0.0006 and 0.0012 | reading the route or price from the current snapshot at dispatch |
-| 2 | `prepared::prepared_deployments_share_no_credential_across_tenants_or_rotation`: exact path and key of every delivery for two tenants, same snapshot `Arc` across rotation, no delivery after a removed secret or a production policy refusal | a client or key cached per deployment, or shared by name across tenants |
-| 2 | The Vault rotation journey now also requires the same snapshot `Arc` before and after rotation | a rebuild that hides a cached secret |
+| 1 | `prepared::a_price_and_destination_change_applies_only_to_calls_admitted_after_it` replaces the price-only case. Vault holds the call after admission; the new base URL and price are confirmed installed before release and the next call. Each call carries its own message, so the held call is tied to the old upstream and 0.0006, and the next call to the new upstream and 0.0012 | swapped routes, or reading the route or price from the current snapshot at dispatch |
+| 2 | `prepared::prepared_deployments_share_no_credential_across_tenants_or_rotation`: exact path and the one `x-acme-key` value of every delivery for two tenants, no other credential header, no provider key in any other header value, same snapshot `Arc` across rotation, no delivery after a removed secret or a production policy refusal | a client or key cached per deployment, or shared by name across tenants |
+| 2 | The Vault rotation journey now also requires the same snapshot `Arc` before and after rotation, one `authorization` value per delivery, and no provider key, caller token or Vault token in any other header | a rebuild that hides a cached secret |
 | 2 | Existing adapter refusal cases and `compatible` journeys | delivery to an invalid or refused endpoint |
 | 3 | `gateway_budgets_charge_actual_attempts_by_target_and_action` first proves the capture sees a read in a `gateway.execute` child of `gateway_cache_budgets`, then requires no SQL, unfiltered, for two warm calls including a fallback | any foreground read or write, and a capture blind to settlement |
 | 3 | `resilience::gateway_cached_governance_answers_before_background_accounting` answers while the usage tables are locked | waiting on the accounting writer |
@@ -99,13 +102,17 @@ inference route shares this dispatch path.
 | Cost per call | Base | Now |
 |---|---|---|
 | Provider HTTP requests | 1 per attempt | same |
-| Secret read (environment, file or Vault) | 1 per attempt | same |
+| Secret read, authenticated by an environment, file or Vault source | 1 per attempt | same |
+| Secret read, managed credential | 0; uses the snapshot's prepared key | same |
+| Secret read, unauthenticated | 0 | same |
 | Foreground SQL, warm | 0 | 0 |
 | Foreground SQL, cold snapshot | shared read-through | same |
 | Foreground Bifrost waits | 0; records staged | same |
 | Sequential waves per attempt | resolve, then send | same |
 | Compatible URL parses per attempt | 1, plus 1 for a host-bound credential | 0 |
-| Header name parses, retry policy builds per attempt | 1, 1 | 0, 0 |
+| Header name parses per attempt, compatible with a custom key header | 1 | 0 |
+| Header name parses per attempt, any other authentication | 0 | 0 |
+| Retry policy builds per attempt | 1 | 0 |
 
 No wait, lock, serialization or per-frame work was added; stream relay, capture
 and release code is unchanged. Each attempt still builds its auth value, copies
@@ -116,8 +123,8 @@ in memory. Administration statement counts are unchanged.
 
 ## Execution record
 
-All rows ran at bcd093146a62d4f11ca2719827b50f885f7808c9 on Linux x86_64. The commit
-holding this record changes only this file. `PG "<cmd>"` means
+P1 to P8 ran at bcd093146a62d4f11ca2719827b50f885f7808c9 on Linux x86_64. The commits
+holding this record change only this file. `PG "<cmd>"` means
 `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && <cmd>"`.
 
 | Id | Command | Result |
@@ -132,9 +139,29 @@ holding this record changes only this file. `PG "<cmd>"` means
 | P8 | `git diff --check ef13a67573 HEAD` | clean |
 
 **P7 failure.** The links are `ingress.rs:124` and `:126`, `invocation.rs:8` and
-`:1135`, and `snapshots.rs:221`. All three files are identical to base, and no
-error is in a changed file. The base crate was not built separately. They are
-left for their owner.
+`:1135`, and `snapshots.rs:221`. This is an unrelated, pre-existing diagnostic:
+this change edits none of those files. Base was not built for comparison, so
+verified parity is not claimed. The links are left for their owner.
+
+### Review repair, round 1
+
+R1 to R5 ran at a3f410c77a3225089f3348df5ecd2d3c89a93ba1. From bcd093146a it
+changes only test code and rustdoc.
+
+| Id | Command | Result |
+|---|---|---|
+| R1 | `PG "cargo nextest run --locked -p wyrd-server-gateway --lib --no-tests=fail --no-fail-fast -E 'test(/^pg_invocation_tests::prepared::/)'"` | 2 passed |
+| R2 | `PG "mise run test:gateway:vault:inner"` | 2 passed, on the second run |
+| R3 | the P3 and P4 commands, on the same content just before it was committed | pass, pass |
+| R4 | `mise run fmt:check`; `mise run lint:workspace:governance`; `mise exec -- git diff --check ef13a67573 HEAD` | pass; OK (manifests=74, changed_rs=15, ceiling=2500); clean |
+| R5 | the P7 command for `-p wyrd-gateway` only | pass; one private-link warning in unchanged `request.rs` |
+
+The first R2 run failed while compiling, before any test started, because the
+disk was full. It passed after this worktree's incremental build cache was
+cleared.
+
+Reused from bcd093146a, since no production logic changed: P1 for every case
+outside `prepared`, the native lane of P2, P5, and `check:deps` in P6.
 
 **Baseline.** No behavioral check failed, so no base run was needed.
 

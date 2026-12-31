@@ -89,10 +89,20 @@ Round 2 repair, in the coding-client script only:
   printed and no payload byte is.
 - Each traced call must show one readable destination per message.
   Abbreviated, undecoded, cut-short and unknown entries fail, as does
-  io_uring. The self-check covers nine such entries, and proves a `sendmmsg`
+  io_uring. The self-check covers such entries, and proves a `sendmmsg`
   batch that hides a second destination behind Wyrd's fails by itself.
 - `test:gateway:coding-clients claude` passes again with both client runs.
   Rust, Postgres and ingress results above are unaffected and were not rerun.
+
+Round 3 repair, in the same script only:
+
+- A split call that never resumed was read as if complete, so an unfinished
+  `sendmsg` showing `msg_name=NULL` passed. Unresolved, overlapping and
+  mismatched split calls now fail, as does any call without its result.
+- The self-check puts each of 17 unreadable entries beside a valid Wyrd
+  connection and process exit, and `reached_only` must refuse it. The same
+  trace with a properly split call qualifies.
+- `test:gateway:coding-clients claude` passes with both client runs.
 
 Limits: the supplier is controlled, never live Anthropic. Only headless
 `--bare --print` is proven. The lane needs Linux strace. Settings are in the

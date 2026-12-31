@@ -228,7 +228,13 @@ fn conversation_message<'a>(
 /// call, carrying a JSON-object result as-is or text as `{"content": ...}`.
 /// `n`, penalties, seed, stop sequences, and JSON output map onto the
 /// generation config. Members [`check`] rejects are not represented.
-pub(crate) fn request(chat: OpenAiChatRequest) -> GoogleGenerateContentRequest {
+///
+/// # Errors
+///
+/// Returns what [`chat::arguments_value`] returns, which [`check`] rules out.
+pub(crate) fn request(
+    chat: OpenAiChatRequest,
+) -> Result<GoogleGenerateContentRequest, UnsupportedRequest> {
     let OpenAiChatRequest {
         messages,
         response_format,
@@ -264,8 +270,8 @@ pub(crate) fn request(chat: OpenAiChatRequest) -> GoogleGenerateContentRequest {
         seed,
         ..GoogleGenerationConfig::default()
     };
-    GoogleGenerateContentRequest {
-        contents: conversation(&messages[offset..]),
+    Ok(GoogleGenerateContentRequest {
+        contents: conversation(&messages[offset..])?,
         system_instruction: system.map(|text| GoogleContent {
             role: "user".to_owned(),
             parts: vec![GooglePart::Text { text }],
@@ -277,12 +283,16 @@ pub(crate) fn request(chat: OpenAiChatRequest) -> GoogleGenerateContentRequest {
                 .then_some(generation),
             ..GoogleGenerateSettings::default()
         },
-    }
+    })
 }
 
 /// Translates the checked conversational messages that follow the system
 /// prefix.
-fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
+///
+/// # Errors
+///
+/// Returns what [`chat::arguments_value`] returns.
+fn conversation(messages: &[OpenAiChatMessage]) -> Result<Vec<GoogleContent>, UnsupportedRequest> {
     let mut calls: HashMap<&str, &str> = HashMap::new();
     let mut contents: Vec<GoogleContent> = Vec::new();
     for message in messages {
@@ -299,7 +309,7 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
                         function_call: GoogleFunctionCall {
                             id: None,
                             name: call.function.name.clone(),
-                            args: chat::arguments_value(call),
+                            args: chat::arguments_value(call)?,
                         },
                         thought_signature: None,
                     });
@@ -338,7 +348,7 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
             }),
         }
     }
-    contents
+    Ok(contents)
 }
 
 /// Translates checked user content: text and base64 `data:` images.

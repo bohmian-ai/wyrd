@@ -76,7 +76,8 @@ pub(crate) fn responses_error_frame(error: &WyrdError, message: &str) -> Vec<u8>
     format!("event: error\ndata: {data}\n\n").into_bytes()
 }
 
-/// Translation state of one chat completion chunk stream.
+/// Writer of one chat completion chunk stream, shared by every protocol that
+/// translates into it. It judges no provider event.
 pub(crate) struct ChatChunks {
     /// Chunk identifier, until the provider's own id is adopted.
     id: String,
@@ -133,6 +134,24 @@ impl ChatChunks {
         content: Option<String>,
         finish: Option<&str>,
     ) -> Option<OpenAiChatStreamChunk> {
+        self.delta(
+            index,
+            OpenAiChatChoiceDelta {
+                content,
+                ..OpenAiChatChoiceDelta::default()
+            },
+            finish,
+        )
+    }
+
+    /// Chunk of choice `index` carrying `delta` and `finish`, as
+    /// [`Self::chunk`] describes.
+    pub(crate) fn delta(
+        &mut self,
+        index: u32,
+        delta: OpenAiChatChoiceDelta,
+        finish: Option<&str>,
+    ) -> Option<OpenAiChatStreamChunk> {
         if index >= self.choices {
             return None;
         }
@@ -143,11 +162,7 @@ impl ChatChunks {
         Some(self.envelope(
             vec![OpenAiChatStreamChoice {
                 index,
-                delta: OpenAiChatChoiceDelta {
-                    role,
-                    content,
-                    ..OpenAiChatChoiceDelta::default()
-                },
+                delta: OpenAiChatChoiceDelta { role, ..delta },
                 finish_reason: finish.map(str::to_owned),
                 logprobs: None,
             }],

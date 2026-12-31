@@ -1,5 +1,7 @@
 //! Provider deployment, adapter, and upstream authentication contracts.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -137,6 +139,30 @@ impl ProviderAdapter {
         }
     }
 }
+
+/// A set of request features a translated deployment carries together.
+///
+/// Each value is one combination reviewed end to end. Support for its parts,
+/// for another model of the family, or for a similar combination never implies
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VerifiedCombination {
+    /// A streamed `OpenAI` Chat Completions answer to a text conversation
+    /// with non-strict function tools: any mode or named tool choice, one or
+    /// several calls, the parallel-call switch, and the replay of those calls
+    /// with their results.
+    StreamedChatTools,
+}
+
+/// Reviewed combinations shipped with this release, each bound to the built-in
+/// provider identity and exact model it was verified on.
+///
+/// A combination absent here is unknown, which never enables a translation.
+const VERIFIED_COMBINATIONS: [(&str, &str, VerifiedCombination); 1] = [(
+    "anthropic",
+    "claude-sonnet-4-6",
+    VerifiedCombination::StreamedChatTools,
+)];
 
 /// Google Cloud project or location segment used by the Vertex adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
@@ -387,6 +413,19 @@ impl ProviderDeployment {
             .as_ref()
             .is_none_or(|models| models.contains(model))
     }
+
+    /// Whether this release verified `combination` for exactly `model` on the
+    /// deployment's built-in provider and the deployment permits that model.
+    ///
+    /// Only a request that needs a translation consults it; a request already
+    /// in the provider's own dialect passes through without a claim here.
+    #[must_use]
+    pub fn verified(&self, model: &ModelId, combination: VerifiedCombination) -> bool {
+        self.permits(model)
+            && self.adapter.builtin_provider().is_some_and(|provider| {
+                VERIFIED_COMBINATIONS.contains(&(provider, model.as_str(), combination))
+            })
+    }
 }
 
 /// `POST /v1/tenants/{tenantKey}/admin/gateway/provider-deployments` body: credentials and the
@@ -482,6 +521,7 @@ pub struct ProviderDeploymentsApplied {
 mod tests {
     use super::{
         DeploymentAccess, ProviderAuthHeader, ProviderDeployment, ProviderDeploymentsApply,
+        VerifiedCombination,
     };
     use crate::gateway::GatewayOperation;
     use crate::ids::{ModelId, ProviderId};
@@ -629,6 +669,46 @@ mod tests {
         let gemini = decode(json!({"name": "gemini", "adapter": "gemini", "auth": "none"}));
         assert!(gemini.serves(GatewayOperation::Decisions));
         assert!(!gemini.serves(GatewayOperation::SystemOne));
+    }
+
+    /// Proves a verified combination holds only for its exact provider and
+    /// model, whatever the deployment is named, and never past an allowlist.
+    ///
+    /// # Panics
+    /// Panics when a fixture is invalid or another target counts as verified.
+    #[test]
+    fn verified_combinations_bind_one_provider_and_exact_model() {
+        let compatible = json!({"openai_compatible": {"base_url": "https://example.com/v1"}});
+        for (adapter, models, model, verified) in [
+            (json!("anthropic"), json!(null), "claude-sonnet-4-6", true),
+            (json!("anthropic"), json!(null), "claude-sonnet-4-5", false),
+            (
+                json!("anthropic"),
+                json!(null),
+                "claude-sonnet-4-6-x",
+                false,
+            ),
+            (
+                json!("anthropic"),
+                json!(["other"]),
+                "claude-sonnet-4-6",
+                false,
+            ),
+            (json!("gemini"), json!(null), "claude-sonnet-4-6", false),
+            (compatible, json!(null), "claude-sonnet-4-6", false),
+        ] {
+            let target = decode(
+                json!({"name": "anthropic", "adapter": adapter, "auth": "none", "models": models}),
+            );
+            assert_eq!(
+                target.verified(
+                    &ModelId::new(model).expect("model"),
+                    VerifiedCombination::StreamedChatTools
+                ),
+                verified,
+                "{adapter} {models} {model}"
+            );
+        }
     }
 
     /// Proves credential-provider matching follows the adapter, never the

@@ -1,7 +1,7 @@
 ---
 id: TASK-001
 kind: implementation
-status: ready
+status: complete
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-005, REQ-009, REQ-010]
@@ -49,6 +49,92 @@ No blanket relaxation for Google, discovery route or new provider here.
    deadline. Verify no ambiguous retry, visible replay, payer switch or leaked
    details. Check upstream closure, released reservation and actual usage delta
    once per billable call independently of captured row count.
+4. Execution record. Base `ac4bfb164cc16717075818b78dcfbfdf299948ec`,
+   tested code revision `620fad39a0f07d09c80b5d5c67618ec66ed1b73d`. Later
+   commits change this file only. Remediation rounds 1 to 5 are included.
+   - **Item 1.** `test_openai_client_finishes_a_streamed_anthropic_tool_turn`
+     selects the address from `/v1/models`, receives leading text and two
+     fragmented calls, runs the function and replays results in reverse
+     order. It checks SDK indices, IDs, usage, both Messages bodies with
+     roles and leading text, the payer key, both Bifrost rows and the exact
+     request and token count of each call. The backend case also covers the
+     exact model. `test_supplier_refusal_reaches_the_caller_once` checks the
+     refused delivery's model, bound and key.
+     `interleaved_calls_keep_their_own_index_and_arguments` covers interleaving.
+   - **Item 2.** The existing refusal test is unchanged.
+     `test_malformed_tool_history_is_refused_without_dispatch` runs with an
+     eligible OpenAI fallback: mismatched results, broken calls, tool members
+     on a user message, assistant media beside a call and mixed, missing or
+     null results are each refused by field with zero deliveries, and a valid
+     history then reaches that fallback. `chat::history` alone decides whether
+     a history is valid; a target only decides whether it can represent it.
+     `message_content_is_judged_by_its_role` and
+     `tool_members_are_judged_by_role_shape_and_pairing` state each verdict
+     and require it of compact and decoded bodies alike.
+     `an_assistant_message_says_one_thing` covers an assistant message with
+     nothing to say and a refusal beside text or another refusal. Chat
+     Completions allows text parts or exactly one refusal part. The planner case is
+     `malformed_tool_history_never_moves_to_a_native_fallback`: each malformed
+     turn alone, after and before a valid custom call, for verified and
+     unverified models, with native-first controls. Valid custom calls and user
+     images still reach the fallback there; HTTP ingress refuses custom calls
+     earlier. `tool_results_are_sent_as_written_or_refused` covers standalone
+     preparation. Over HTTP
+     dispatch, `tool_choice_and_parallel_permission_translate_separately`
+     reads the forced name upstream, and
+     `unverified_streamed_tool_requests_are_refused` and
+     `history_pairs_every_call_with_one_result` show zero requests.
+     `broken_tool_streams_never_finish` covers block reuse, unknown and
+     repeated ends, a second `message_start` and unrepresentable arguments.
+     `only_arguments_that_replay_unchanged_are_accepted` pins the shared rule.
+     `length_and_refusal_inside_a_call_keep_their_outcome` keeps partial ends.
+   - **Item 3.** `test_throttled_tool_stream_moves_to_the_next_eligible_model`
+     checks both attempts, each payer key, cooldown, the count of every call
+     and the usage of every attempt and call in Bifrost. `test_lost_tool_stream_fails_without_a_finish_or_a_retry` and
+     `test_disconnecting_during_a_tool_call_closes_the_supplier_stream` prove
+     the fragment arrived first, then one dispatch, upstream closure, the
+     kept token reservation and the released slot. Unknown consumption fails.
+     `test_tool_stream_without_final_usage_reports_and_settles_none` and
+     `missing_or_malformed_final_usage_stays_unknown` cover absent usage,
+     usage on a `ping` and an overflowing total.
+     `overflowing_provider_counts_are_unknown_everywhere` holds the caller's
+     usage and accounting to one rule.
+     `a_throttled_pin_never_moves_and_fallbacks_share_the_deadline` spends
+     two seconds before the retry. Chat over HTTP cannot pin a deployment.
+     Memory: `argument_text_grows_to_the_bound_and_never_past_it`,
+     `an_ended_call_returns_its_spare_room`,
+     `kept_tool_arguments_are_charged_until_the_stream_ends` and
+     `many_empty_calls_finish_under_constrained_memory`.
+   - **Commands, all exit 0.** `mise run dev:test -- wyrd-gateway 'all()'`
+     (114 passed), `-- wyrd-spec 'test(/^gateway::/)'` (24 passed),
+     `-- wyrd-skald-spec 'test(/openai_chat/)'` (11 passed);
+     `mise run test:ingress:journey` (all controls passed, includes `py:setup`; run at
+     `bf6e29f3d8`; relay and ingress code are unchanged since);
+     `test_gateway_openai_client.py` under
+     `scripts/postgres/with-test-postgres.sh` after `db:migrate:all:inner`
+     (20 passed); `mise exec -- cargo clippy --locked -p wyrd-skald-spec
+     -p wyrd-spec -p wyrd-gateway --all-features --all-targets -- -D warnings`;
+     `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`,
+     `py:lints`, `py:typecheck`; `git diff --check`.
+     The two spec lanes, `check:deps` and `codegen:check` ran at `85517c4a06`;
+     rounds 3 to 5 changed no spec, dependency or generated file. The Python
+     lanes ran at `1b2566cb5a`; round 5 changed only gateway history validation,
+     its Rust tests and rustdoc.
+   - **Falsification.** Removing, one at a time, the planner's history check,
+     the block-index check, the argument decode, the provisional-usage rule or
+     the growth bound failed the matching unit test in round 1. Round 2 did the
+     same for the planner's argument check, its refusal of unreadable calls, the
+     usage event types and the total's overflow check. Round 3 did it for the
+     role, empty-name, empty-identifier and empty-list rules. Round 4 did it for
+     planner validation, standalone validation, result content, messages after a
+     custom call and positional objects, and round 5 for silent assistant
+     messages and refusal combinations.
+   - **Complexity lints.** Every new or edited `src/` Rust file warns on
+     cognitive complexity and function length. Child modules inherit that, so
+     long tests in the capture, Google and Jev modules were split as well.
+   - **Baseline.** No base run was made: no required check failed on the
+     tested revision, so there was nothing to compare.
+   - **Limits.** The supplier is the local mock. No live supplier call was made.
 
 ## Verification
 
@@ -61,9 +147,12 @@ exact-model native Messages. TASK-002 adds discovery selection to this same jour
 Apply to every charter in this directory. Follow [revision 1](../spec.md)
 and its [phase order](../design/notes.md#delivery-plan). Land the packet
 with the first slice or earlier. Merge and verify prerequisites before
-dependent rollout. Phase barriers are 001 → 002 → 003 → 004 → {005,006}
-→ 007 → {008,009} → {010,011,012}. Finish each group before the next.
-Check phase completion before marking any task ready. Metadata lists
+dependent rollout. Deliver by direct task dependencies. Start TASK-001
+and TASK-010 independently. TASK-002 follows TASK-001. TASK-003, TASK-007,
+TASK-008 and TASK-009 independently follow TASK-002. TASK-004 follows
+TASK-003. TASK-005 and TASK-006 independently follow TASK-004. TASK-011 and
+TASK-012 independently follow TASK-010. Start each eligible task as soon as
+its prerequisites have merged and been verified on main. Metadata lists
 direct inputs only. Within a phase, common files
 constrain simultaneous edits without creating new behavior dependencies.
 Coordinate shared fixtures,

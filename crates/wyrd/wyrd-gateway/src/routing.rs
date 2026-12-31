@@ -16,9 +16,10 @@ use wyrd_spec::gateway::{
 };
 use wyrd_spec::ids::ProviderDeploymentName;
 
-use crate::adapter::check;
+use crate::adapter::{check, represent};
+use crate::protocols::openai::chat;
 use crate::protocols::openai::media::MediaRequest;
-use crate::protocols::{IngressDialect, UnsupportedRequest};
+use crate::protocols::{IngressDialect, UnsupportedRequest, Wire};
 use crate::request::RequestJson;
 use crate::snapshot::{GatewayTenantSnapshot, PreparedDeployment};
 
@@ -168,12 +169,15 @@ impl CallPlan {
     ///
     /// Runs before admission so an unrepresentable request never reaches a
     /// provider or consumes budget, while a request some candidate can carry
-    /// still routes to it.
+    /// still routes to it. A tool history no provider could follow is not a
+    /// matter of representation: it refuses the call as [`Self::check_history`]
+    /// describes instead of moving it to a fallback.
     ///
     /// # Errors
     ///
     /// Returns the first [`UnsupportedRequest`] when no candidate can
-    /// represent the request; the plan is then empty.
+    /// represent the request, or the malformed history's; the plan is then
+    /// empty.
     pub fn retain_representable(
         &mut self,
         ingress: IngressDialect,
@@ -182,9 +186,18 @@ impl CallPlan {
         media: Option<&MediaRequest>,
     ) -> Result<(), UnsupportedRequest> {
         let operation = self.operation;
+        // One verdict on the history serves every candidate.
+        let represents = match self.check_history(ingress, body) {
+            Ok(true) => represent,
+            Ok(false) => check,
+            Err(error) => {
+                self.candidates.clear();
+                return Err(error);
+            }
+        };
         let mut first = None;
         self.candidates.retain(|candidate| {
-            match check(
+            match represents(
                 ingress,
                 operation,
                 stream,
@@ -204,6 +217,41 @@ impl CallPlan {
             Some(error) if self.candidates.is_empty() => Err(error),
             _ => Ok(()),
         }
+    }
+
+    /// Checks the tool history of a Chat Completions `body` that Anthropic
+    /// would translate before any native candidate sees it.
+    ///
+    /// Without it Anthropic alone would drop out and the same malformed history
+    /// would reach a later candidate. A plan that starts at a native `OpenAI`
+    /// candidate is left to that provider's judgement, and one candidate to
+    /// its own check, which applies the same rules. A valid history Anthropic
+    /// cannot represent passes, so it still reaches a provider that can.
+    ///
+    /// Returns whether the history was checked, so that candidates need not
+    /// check it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`chat::history`] returns.
+    fn check_history(
+        &self,
+        ingress: IngressDialect,
+        body: &RequestJson,
+    ) -> Result<bool, UnsupportedRequest> {
+        let translated = ingress == IngressDialect::OpenAi
+            && self.operation == GatewayOperation::ChatCompletions
+            && self.candidates.len() > 1
+            && self
+                .candidates
+                .iter()
+                .map(|candidate| candidate.deployment.provider().protocol(self.operation))
+                .take_while(|wire| *wire != Wire::OpenAi)
+                .any(|wire| wire == Wire::Anthropic);
+        if translated {
+            chat::history(body)?;
+        }
+        Ok(translated)
     }
 }
 
@@ -550,5 +598,143 @@ mod tests {
             ["chat/gpt-4o"],
             "an ordinary chat body is not a Jev request"
         );
+    }
+
+    /// Turns no provider could follow, with the message and member at fault
+    /// counted from the turn's own start.
+    fn malformed_turns() -> Vec<(Vec<Value>, usize, &'static str)> {
+        let call = |arguments: &str| json!({"id": "a", "type": "function", "function": {"name": "w", "arguments": arguments}});
+        let asked =
+            |call: Value| json!({"role": "assistant", "content": null, "tool_calls": [call]});
+        let answer =
+            |content: Value| json!({"role": "tool", "tool_call_id": "a", "content": content});
+        let image = json!({"type": "image_url", "image_url": {"url": "https://x.example/a.png"}});
+        let mixed = json!([{"type": "text", "text": "3 C"}, image]);
+        let valid = asked(call("{}"));
+        let result = answer(json!("3 C"));
+        let stray = json!({"role": "user", "content": "go", "tool_call_id": "stray"});
+        let positional = json!({"id": "a", "type": "function", "function": ["w", "{}"]});
+        let mut pictured = valid.clone();
+        pictured["content"] = json!([image]);
+        let refusal = json!({"type": "refusal", "refusal": "no"});
+        let text = json!({"type": "text", "text": "a"});
+        let said = |content: Value| vec![json!({"role": "assistant", "content": content})];
+        vec![
+            (vec![json!({"role": "assistant"})], 0, "content"),
+            (said(Value::Null), 0, "content"),
+            (said(json!([text, refusal])), 0, "content[1]"),
+            (said(json!([refusal, refusal])), 0, "content[1]"),
+            (
+                vec![json!({"role": "assistant", "content": "", "tool_calls": []})],
+                0,
+                "tool_calls",
+            ),
+            (
+                vec![json!({"role": "assistant", "content": [image], "tool_calls": []})],
+                0,
+                "content[0]",
+            ),
+            (vec![pictured, result.clone()], 0, "content[0]"),
+            (vec![valid.clone(), answer(mixed)], 1, "content[1]"),
+            (vec![valid.clone(), answer(Value::Null)], 1, "content"),
+            (vec![valid.clone(), answer(json!(42))], 1, "content"),
+            (vec![valid.clone()], 0, "tool_calls"),
+            (
+                vec![valid.clone(), result.clone(), result.clone()],
+                2,
+                "tool_call_id",
+            ),
+            (
+                vec![valid.clone(), result.clone(), valid.clone(), result.clone()],
+                2,
+                "tool_calls",
+            ),
+            (vec![valid, result.clone(), stray], 2, "tool_call_id"),
+            (
+                vec![asked(call("{\"city\":")), result.clone()],
+                0,
+                "tool_calls",
+            ),
+            (vec![asked(positional), result], 0, "tool_calls"),
+        ]
+    }
+
+    /// A history no provider could follow refuses the whole call when Anthropic
+    /// would translate it, whatever valid native-only turn stands before or
+    /// after the fault and even for a model it cannot stream tools on. A valid
+    /// history Anthropic cannot represent still reaches the native fallback, and
+    /// a call that starts at the native provider is left to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a malformed history keeps a candidate or a valid one loses
+    /// the native fallback.
+    #[test]
+    fn malformed_tool_history_never_moves_to_a_native_fallback() {
+        let anthropic: PreparedDeployment = serde_json::from_value(json!({
+            "name": "claude",
+            "adapter": "anthropic",
+            "auth": {"api_key_header": {"header": "x-api-key", "credential": "key"}},
+        }))
+        .expect("anthropic deployment decodes");
+        let snap = snapshot(
+            vec![anthropic, deployment("chat", None, None)],
+            json!({"rules": [{"scope": "global", "candidates": [
+                model("claude/claude-sonnet-4-6"), model("chat/gpt-4o"),
+            ]}]}),
+        );
+        let retained = |requested: &str, messages: &[Value]| {
+            let body = RequestJson::from(json!({
+                "model": "m", "max_completion_tokens": 8, "stream": true, "messages": messages,
+                "tools": [{"type": "function", "function": {"name": "w"}}],
+            }));
+            let mut plan = chat(&snap, requested);
+            let kept = plan.retain_representable(IngressDialect::OpenAi, true, &body, None);
+            (kept.map_err(|error| error.field), models(&plan))
+        };
+        let (verified, unverified) = ("claude/claude-sonnet-4-6", "claude/claude-sonnet-5");
+        let user = json!({"role": "user", "content": "hi"});
+        let custom = [
+            user.clone(),
+            json!({"role": "assistant", "tool_calls": [{"id": "c", "type": "custom", "custom": {"name": "w", "input": "free text"}}]}),
+            json!({"role": "tool", "tool_call_id": "c", "content": ""}),
+        ];
+        for (turn, message, member) in malformed_turns() {
+            for (messages, start) in [
+                ([&[user.clone()][..], &turn].concat(), 1),
+                ([&custom[..], &turn].concat(), 3),
+                ([&[user.clone()][..], &turn, &custom].concat(), 1),
+            ] {
+                let field = format!("messages[{}].{member}", start + message);
+                for requested in [verified, unverified] {
+                    let refused = (Err(field.clone()), Vec::new());
+                    assert_eq!(retained(requested, &messages), refused, "{messages:?}");
+                }
+                let native = (Ok(()), vec!["chat/gpt-4o".to_owned()]);
+                assert_eq!(retained("chat/gpt-4o", &messages), native);
+            }
+        }
+        for requested in [verified, unverified] {
+            assert_eq!(
+                retained(requested, std::slice::from_ref(&user)).1,
+                [verified, "chat/gpt-4o"]
+            );
+            let text = json!({"type": "text", "text": "a"});
+            let spoken = [
+                user.clone(),
+                json!({"role": "assistant", "content": [text, text]}),
+            ];
+            assert_eq!(retained(requested, &spoken).1, [verified, "chat/gpt-4o"]);
+            let image =
+                json!([{"type": "image_url", "image_url": {"url": "https://x.example/a.png"}}]);
+            let pictured = [json!({"role": "user", "content": image})];
+            let refused = [
+                user.clone(),
+                json!({"role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}),
+            ];
+            for native_only in [&custom[..], &pictured, &refused] {
+                assert_eq!(retained(requested, native_only).1, ["chat/gpt-4o"]);
+            }
+        }
     }
 }

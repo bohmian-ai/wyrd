@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
 use skald_providers::{EndpointPolicy, MediaAnswer, OpenAiMediaRoute, UploadContent, UploadFile};
+use skald_spec::wire::openai_chat::OpenAiToolCall;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};
@@ -22,6 +23,7 @@ use crate::engine::{
 };
 use crate::protocols::IngressDialect;
 use crate::protocols::openai::batch::{BatchAction, BatchInput};
+use crate::protocols::openai::chat;
 use crate::protocols::openai::media::MediaRequest;
 use crate::{BuiltinEndpoints, PreparedDeployment, RequestJson};
 
@@ -1138,5 +1140,290 @@ async fn failed_and_incomplete_responses_streams_end_failed() {
         assert!(!aborted, "response.{kind} terminates the stream");
         assert_eq!(String::from_utf8(bytes).expect("utf-8"), body);
         assert_eq!(end.outcome, GatewayCallOutcome::Failed, "response.{kind}");
+    }
+}
+
+/// Tool-call arguments are accepted exactly when they replay as they were
+/// written: a JSON object whose nesting and numbers a decode holds, with whole
+/// numbers inside 64 bits. Accepted text always decodes for the target.
+#[test]
+fn only_arguments_that_replay_unchanged_are_accepted() {
+    let deep = |levels: usize| format!("{{\"a\":{}{}}}", "[".repeat(levels), "]".repeat(levels));
+    for (text, accepted) in [
+        ("{}", true),
+        (" {\"city\": \"Oslo\"} ", true),
+        (
+            "{\"a\":[1,-2.5,1e30,true,null],\"b\":{\"c\":18446744073709551615,\"d\":-9223372036854775808}}",
+            true,
+        ),
+        ("{\"a\\\"1\":\"99999999999999999999 \\\\\"}", true),
+        (&deep(100), true),
+        ("", false),
+        ("[]", false),
+        ("null", false),
+        ("{\"a\":", false),
+        ("{} {}", false),
+        ("{\"a\":1e400}", false),
+        ("{\"a\":18446744073709551616}", false),
+        ("{\"a\":[\"\\\\\",-9223372036854775809]}", false),
+        (&deep(200), false),
+    ] {
+        assert_eq!(chat::replayable(text), accepted, "{text}");
+        let call: OpenAiToolCall = serde_json::from_value(json!({
+            "id": "a", "type": "function", "function": {"name": "w", "arguments": text},
+        }))
+        .expect("tool call");
+        if accepted {
+            chat::arguments_value(&call).expect("accepted arguments decode");
+        }
+    }
+    let unbuildable: OpenAiToolCall = serde_json::from_value(json!({
+        "id": "a", "type": "function", "function": {"name": "w", "arguments": "{\"a\":1e400}"},
+    }))
+    .expect("tool call");
+    chat::arguments_value(&unbuildable).expect_err("never replaced by an empty object");
+}
+
+/// The verdict on a history of `messages`: `Ok`, or the member it is refused for.
+/// The compact text and the decoded body must agree.
+///
+/// # Panics
+///
+/// Panics when the two representations are judged differently.
+fn verdict(messages: &Value) -> Result<(), String> {
+    let body = json!({"model": "m", "messages": messages});
+    let text = serde_json::to_vec(&body).expect("serializes");
+    let compact = RequestJson::parse(text.into()).expect("json");
+    assert!(compact.text().is_some(), "compact text is kept");
+    let judge = |body: &RequestJson| chat::history(body).map_err(|error| error.field);
+    let judged = judge(&compact);
+    assert_eq!(judged, judge(&RequestJson::from(body)), "{messages}");
+    judged
+}
+
+/// Asserts that a history of `messages` is refused for `field`, or accepted when
+/// `field` is empty.
+///
+/// # Panics
+///
+/// Panics on any other verdict.
+fn assert_verdict(messages: &Value, field: &str) {
+    let expected = if field.is_empty() {
+        Ok(())
+    } else {
+        Err(field.to_owned())
+    };
+    assert_eq!(verdict(messages), expected, "{messages}");
+}
+
+/// A function call `id` with `arguments`.
+fn function_call(id: &str, arguments: &str) -> Value {
+    json!({"id": id, "type": "function", "function": {"name": "w", "arguments": arguments}})
+}
+
+/// Each role accepts only the content Chat Completions gives it: media for a
+/// user, a refusal for an assistant, text for all. An empty string is not an
+/// omission.
+#[test]
+fn message_content_is_judged_by_its_role() {
+    let text = json!({"type": "text", "text": "3 \"C\"\n"});
+    let image = json!({"type": "image_url", "image_url": {"url": "https://x.example/a.png"}});
+    let audio = json!({"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}});
+    let file = json!({"type": "file", "file": {"file_id": "f"}});
+    let refusal = json!({"type": "refusal", "refusal": "no"});
+    let any = ["system", "user", "assistant", "tool"];
+    // Content, and the roles that accept it. Refused content is named as a
+    // whole unless a well-formed part stands where its role cannot hold it.
+    let cases: [(Value, &[&str], &str); 20] = [
+        (json!("a \"quoted\" ☃\n"), &any, ""),
+        (json!(""), &any, ""),
+        (json!([text]), &any, ""),
+        (json!([{"type": "text", "text": ""}, text]), &any, ""),
+        (Value::Null, &[], ".content"),
+        (json!([image]), &["user"], ".content[0]"),
+        (json!([text, image]), &["user"], ".content[1]"),
+        (json!([text, audio]), &["user"], ".content[1]"),
+        (json!([text, file]), &["user"], ".content[1]"),
+        (json!([refusal]), &["assistant"], ".content[0]"),
+        (json!([text, refusal]), &[], ".content[1]"),
+        (json!(42), &[], ".content"),
+        (json!(true), &[], ".content"),
+        (json!({"type": "text", "text": "a"}), &[], ".content"),
+        (json!([]), &[], ".content"),
+        (json!(["a"]), &[], ".content"),
+        (json!([["text", "a"]]), &[], ".content"),
+        (json!([{"type": "text"}]), &[], ".content"),
+        (
+            json!([{"type": "image_url", "image_url": ["https://x.example/a.png"]}]),
+            &[],
+            ".content",
+        ),
+        (
+            json!([{"type": "text", "text": "a", "refusal": "b"}]),
+            &[],
+            ".content",
+        ),
+    ];
+    for role in any {
+        // A tool message needs the call it answers in front of it.
+        let mut said = json!({"role": role});
+        let before = if role == "tool" {
+            said["tool_call_id"] = json!("a");
+            json!({"role": "assistant", "tool_calls": [function_call("a", "{}")]})
+        } else {
+            json!({"role": "user", "content": "hi"})
+        };
+        assert_verdict(&json!([before, said]), "messages[1].content");
+        for (content, roles, member) in &cases {
+            said["content"] = content.clone();
+            let field = if roles.contains(&role) {
+                String::new()
+            } else {
+                format!("messages[1]{member}")
+            };
+            assert_verdict(&json!([before, said]), &field);
+        }
+    }
+}
+
+/// An assistant message says something: content, or a call, refusal or spoken
+/// answer in its place. A refusal part stands alone, without text or another.
+#[test]
+fn an_assistant_message_says_one_thing() {
+    let text = json!({"type": "text", "text": "a"});
+    let refusal = json!({"type": "refusal", "refusal": "no"});
+    let audio = json!({"id": "audio_1", "expires_at": 1, "data": "AA==", "transcript": "hi"});
+    for (members, member) in [
+        (
+            json!({"content": null, "tool_calls": null, "refusal": null}),
+            ".content",
+        ),
+        (json!({"refusal": "no"}), ""),
+        (json!({"content": null, "audio": audio}), ""),
+        (
+            json!({"function_call": {"name": "w", "arguments": "{}"}}),
+            "",
+        ),
+        (json!({"refusal": 42}), ".refusal"),
+        (json!({"audio": ["audio_1"]}), ".audio"),
+        (json!({"function_call": ["w", "{}"]}), ".function_call"),
+        (json!({"content": [text, text]}), ""),
+        (json!({"content": [text, text, refusal]}), ".content[2]"),
+        (json!({"content": [refusal, text]}), ".content[1]"),
+        (json!({"content": [refusal, refusal]}), ".content[1]"),
+    ] {
+        let mut said = members;
+        said["role"] = json!("assistant");
+        let field = if member.is_empty() {
+            String::new()
+        } else {
+            format!("messages[1]{member}")
+        };
+        assert_verdict(&json!([{"role": "user", "content": "hi"}, said]), &field);
+    }
+}
+
+/// Tool members are judged on their own role, shape, arguments and pairing. A
+/// custom call is valid beside them and hides nothing in a later message.
+#[test]
+fn tool_members_are_judged_by_role_shape_and_pairing() {
+    let user = json!({"role": "user", "content": "hi"});
+    let call = function_call("a", "{\"city\":\"Oslo\"}");
+    let custom =
+        json!({"id": "a", "type": "custom", "custom": {"name": "w", "input": "free \"text\""}});
+    let asked = |call: &Value| json!({"role": "assistant", "content": null, "tool_calls": [call]});
+    let result = json!({"role": "tool", "tool_call_id": "a", "content": "3 C"});
+    for valid in [&call, &custom] {
+        assert_verdict(&json!([user, asked(valid), result]), "");
+    }
+    let mut named = function_call("a", "{}");
+    named["function"]["name"] = json!("");
+    let mut indexed = call.clone();
+    indexed["index"] = json!(0);
+    for broken in [
+        function_call("", "{}"),
+        named,
+        indexed,
+        function_call("a", ""),
+        function_call("a", "[]"),
+        function_call("a", "{\"city\":"),
+        function_call("a", "{\"n\":1e400}"),
+        json!({"id": "a", "type": "function"}),
+        json!({"id": "a", "type": "function", "function": ["w", "{}"]}),
+        json!({"id": "a", "type": "custom", "custom": ["w", "text"]}),
+        json!({"id": "a", "type": "custom", "custom": {"name": "w"}}),
+        json!({"id": "a", "type": "procedure", "function": {"name": "w", "arguments": "{}"}}),
+        json!({"id": 1, "type": "function", "function": {"name": "w", "arguments": "{}"}}),
+        json!(["function", "a", {"name": "w", "arguments": "{}"}]),
+    ] {
+        assert_verdict(
+            &json!([user, asked(&broken), result]),
+            "messages[1].tool_calls",
+        );
+    }
+    let image = json!([{"type": "image_url", "image_url": {"url": "https://x.example/a.png"}}]);
+    for (messages, field) in [
+        (
+            json!([user, {"role": "assistant", "content": "a", "tool_calls": []}]),
+            "",
+        ),
+        (
+            json!([user, asked(&custom), result, {"role": "assistant", "content": "", "tool_calls": []}]),
+            "messages[3].tool_calls",
+        ),
+        (
+            json!([user, asked(&custom), result, {"role": "assistant", "tool_calls": []}]),
+            "messages[3].tool_calls",
+        ),
+        (
+            json!([user, {"role": "assistant", "content": image, "tool_calls": []}]),
+            "messages[1].content[0]",
+        ),
+        (
+            json!([user, {"role": "assistant", "content": image, "tool_calls": [call]}, result]),
+            "messages[1].content[0]",
+        ),
+        (json!([user, asked(&call)]), "messages[1].tool_calls"),
+        (
+            json!([user, asked(&call), user, result]),
+            "messages[1].tool_calls",
+        ),
+        (
+            json!([user, asked(&call), result, result]),
+            "messages[3].tool_call_id",
+        ),
+        (
+            json!([user, asked(&call), result, asked(&call), result]),
+            "messages[3].tool_calls",
+        ),
+        (
+            json!([user, asked(&call), {"role": "tool", "content": "3 C"}]),
+            "messages[2].tool_call_id",
+        ),
+        (
+            json!([user, asked(&call), {"role": "tool", "tool_call_id": 1, "content": "3 C"}]),
+            "messages[2].tool_call_id",
+        ),
+        (
+            json!([{"role": "user", "content": "hi", "tool_call_id": ""}]),
+            "messages[0].tool_call_id",
+        ),
+        (
+            json!([{"role": "user", "content": "hi", "tool_calls": []}]),
+            "messages[0].tool_calls",
+        ),
+        (
+            json!([{"role": "user", "content": "hi", "tool_call_id": null, "tool_calls": null}]),
+            "",
+        ),
+        (
+            json!([{"role": "narrator", "content": "hi"}]),
+            "messages[0].role",
+        ),
+        (json!([{"content": "hi"}]), "messages[0].role"),
+        (json!([["user", "hi"]]), "messages[0]"),
+        (json!("hi"), "messages"),
+    ] {
+        assert_verdict(&messages, field);
     }
 }

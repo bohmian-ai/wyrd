@@ -6,6 +6,8 @@
 //! invariants established by the constructors (variant + Some-ness of the
 //! target field).
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::sync::Arc;
 
 use pyo3::prelude::*;
@@ -18,8 +20,8 @@ use skald_spec::wire::openai_responses::{
     OpenAiResponsesFunctionToolKind, OpenAiResponsesGrammar, OpenAiResponsesGrammarSyntax,
     OpenAiResponsesHostedToolChoice, OpenAiResponsesHostedToolKind,
     OpenAiResponsesInputTokensDetails, OpenAiResponsesMcpToolChoice, OpenAiResponsesMcpToolKind,
-    OpenAiResponsesOutputTokensDetails, OpenAiResponsesRequest, OpenAiResponsesSettings,
-    OpenAiResponsesText, OpenAiResponsesTool, OpenAiResponsesToolChoice,
+    OpenAiResponsesNamespaceTool, OpenAiResponsesOutputTokensDetails, OpenAiResponsesRequest,
+    OpenAiResponsesSettings, OpenAiResponsesText, OpenAiResponsesTool, OpenAiResponsesToolChoice,
     OpenAiResponsesToolChoiceMode, OpenAiResponsesUsage, OpenAiTextResponseFormat,
 };
 use skald_spec::{ProviderRequest, ProviderResponse};
@@ -563,6 +565,19 @@ impl PyOpenAiResponseItem {
             _ => Err(wrong_variant("function_call", self.kind()).into()),
         }
     }
+    /// Returns the namespace of a `function_call` item, `None` for an ordinary
+    /// function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::PromptBuilderError::WrongVariant`] when the item
+    /// is not a `function_call`.
+    fn as_function_call_namespace(&self) -> WyrdPyResult<Option<String>> {
+        match self.i() {
+            OpenAiResponseItem::FunctionCall { namespace, .. } => Ok(namespace.clone()),
+            _ => Err(wrong_variant("function_call", self.kind()).into()),
+        }
+    }
     fn as_function_call_arguments(&self) -> WyrdPyResult<String> {
         match self.i() {
             OpenAiResponseItem::FunctionCall { arguments, .. } => Ok(arguments.clone()),
@@ -633,10 +648,12 @@ impl PyOpenAiResponsesTool {
 }
 #[pymethods]
 impl PyOpenAiResponsesTool {
+    /// The tool's wire `type`.
     #[getter]
     fn kind(&self) -> &'static str {
         match self.t() {
-            OpenAiResponsesTool::Function { .. } => "function",
+            OpenAiResponsesTool::Function(_) => "function",
+            OpenAiResponsesTool::Namespace { .. } => "namespace",
             OpenAiResponsesTool::WebSearchPreview {} => "web_search_preview",
             OpenAiResponsesTool::FileSearch { .. } => "file_search",
             OpenAiResponsesTool::CodeInterpreter {} => "code_interpreter",
@@ -645,10 +662,44 @@ impl PyOpenAiResponsesTool {
             OpenAiResponsesTool::Custom { .. } => "custom",
         }
     }
+    /// Returns the name of a `function` tool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::PromptBuilderError::WrongVariant`] when the tool
+    /// is not a `function`.
     fn as_function_name(&self) -> WyrdPyResult<String> {
         match self.t() {
-            OpenAiResponsesTool::Function { name, .. } => Ok(name.clone()),
+            OpenAiResponsesTool::Function(function) => Ok(function.name.clone()),
             _ => Err(wrong_variant("function", self.kind()).into()),
+        }
+    }
+    /// Returns the name of a `namespace` tool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::PromptBuilderError::WrongVariant`] when the tool
+    /// is not a `namespace`.
+    fn as_namespace_name(&self) -> WyrdPyResult<String> {
+        match self.t() {
+            OpenAiResponsesTool::Namespace { name, .. } => Ok(name.clone()),
+            _ => Err(wrong_variant("namespace", self.kind()).into()),
+        }
+    }
+    /// Returns the names of a `namespace` tool's functions, in declared order
+    /// and without the namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::PromptBuilderError::WrongVariant`] when the tool
+    /// is not a `namespace`.
+    fn as_namespace_function_names(&self) -> WyrdPyResult<Vec<String>> {
+        match self.t() {
+            OpenAiResponsesTool::Namespace { tools, .. } => Ok(tools
+                .iter()
+                .map(|OpenAiResponsesNamespaceTool::Function(function)| function.name.clone())
+                .collect()),
+            _ => Err(wrong_variant("namespace", self.kind()).into()),
         }
     }
     fn as_mcp_server_label(&self) -> WyrdPyResult<String> {

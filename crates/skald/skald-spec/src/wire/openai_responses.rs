@@ -1,3 +1,5 @@
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
@@ -542,6 +544,11 @@ crate::wire_contract! {
         FunctionCall {
             call_id: String,
             name: String,
+            /// Namespace declaring the function, absent for an ordinary one. A
+            /// replayed call must keep it: `name` alone identifies a different
+            /// function.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            namespace: Option<String>,
             arguments: String,
         },
         FunctionCallOutput {
@@ -662,18 +669,52 @@ crate::wire_contract! {
 }
 
 crate::wire_contract! {
+    /// A function declaration, the same at the top level and in a namespace.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+    pub struct OpenAiResponsesFunctionTool as OpenAiResponsesFunctionToolView {
+        /// Function name, unique among its siblings.
+        pub name: String,
+        /// What the function does, as shown to the model.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        /// JSON Schema of the arguments.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub parameters: Option<Map<String, Value>>,
+        /// Whether the provider enforces the schema strictly.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub strict: Option<bool>,
+    }
+}
+
+crate::wire_contract! {
+    /// One member of a namespace. Only functions decode, so a namespace can
+    /// carry neither a provider-hosted tool nor another namespace.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum OpenAiResponsesNamespaceTool as OpenAiResponsesNamespaceToolView {
+        /// A function the caller runs.
+        Function(OpenAiResponsesFunctionTool),
+    }
+}
+
+crate::wire_contract! {
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum OpenAiResponsesTool as OpenAiResponsesToolView {
-        Function {
+        /// A function the caller runs.
+        Function(OpenAiResponsesFunctionTool),
+        /// Functions the caller runs, grouped under a shared namespace. A call
+        /// to one carries both its own name and the namespace's.
+        Namespace {
+            /// Name each call to a member function carries as its namespace.
             name: String,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            description: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            parameters: Option<Map<String, Value>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            strict: Option<bool>,
+            /// What the namespace offers, as shown to the model.
+            description: String,
+            /// The member functions, with their own names and schemas.
+            tools: Vec<OpenAiResponsesNamespaceTool>,
         },
         WebSearchPreview {},
         FileSearch {
@@ -864,9 +905,13 @@ pub enum OpenAiResponsesStreamEvent {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde::Deserialize;
+    use serde_json::{Value, json};
 
-    use super::{OpenAiResponseContentPart, OpenAiResponseItem, OpenAiResponsesRequest};
+    use super::{
+        OpenAiResponseContentPart, OpenAiResponseItem, OpenAiResponsesRequest,
+        OpenAiResponsesRequestView,
+    };
 
     /// Both `input` forms re-encode exactly as sent, and editing text
     /// shorthand expands it into the user message it stands for first.
@@ -963,5 +1008,88 @@ mod tests {
                 {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": "hi"}]}
             ])
         );
+    }
+
+    /// A request declaring `tool` and replaying `call`.
+    fn namespaced(tool: &Value, call: &Value) -> Value {
+        json!({
+            "model": "m",
+            "input": [call, {"type": "function_call_output", "call_id": "c1", "output": "found"}],
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}, tool]
+        })
+    }
+
+    /// A namespace keeps its functions' names and schemas, and a call keeps
+    /// the namespace that tells it from an ordinary function of the same name.
+    #[test]
+    fn namespaces_and_call_identity_round_trip() {
+        let tool = json!({
+            "type": "namespace",
+            "name": "crm",
+            "description": "Customer records.",
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "description": "Find a customer.",
+                "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+                "strict": false
+            }]
+        });
+        let call = json!({"type": "function_call", "call_id": "c1", "name": "lookup", "namespace": "crm", "arguments": "{}"});
+        let body = namespaced(&tool, &call);
+
+        let request = OpenAiResponsesRequest::deserialize(&body).expect("namespaces decode");
+
+        assert_eq!(serde_json::to_value(&request).expect("encodes"), body);
+        assert!(OpenAiResponsesRequestView::deserialize(&body).is_ok());
+    }
+
+    /// Malformed namespaces and call identities are refused by the owned
+    /// contract and by its borrowed projection. A namespace cannot smuggle in
+    /// a hosted tool or a nested namespace.
+    #[test]
+    fn malformed_namespaces_are_refused() {
+        let call = json!({"type": "function_call", "call_id": "c1", "name": "lookup", "namespace": "crm", "arguments": "{}"});
+        let namespace = |tools: Value| json!({"type": "namespace", "name": "crm", "description": "d", "tools": tools});
+        let valid = namespace(json!([{"type": "function", "name": "lookup"}]));
+        let misnamed = json!({"type": "function_call", "call_id": "c1", "name": "lookup", "namespace": 7, "arguments": "{}"});
+        for (tool, call) in [
+            (
+                json!({"type": "namespace", "name": "crm", "description": "d"}),
+                &call,
+            ),
+            (
+                json!({"type": "namespace", "description": "d", "tools": []}),
+                &call,
+            ),
+            (
+                json!({"type": "namespace", "name": "crm", "tools": []}),
+                &call,
+            ),
+            (
+                namespace(json!({"type": "function", "name": "lookup"})),
+                &call,
+            ),
+            (namespace(json!([{"name": "lookup"}])), &call),
+            (namespace(json!([{"type": "function"}])), &call),
+            (
+                namespace(json!([{"type": "function", "name": "lookup", "parameters": "{}"}])),
+                &call,
+            ),
+            (namespace(json!([{"type": "web_search_preview"}])), &call),
+            (namespace(json!([{"type": "web_search"}])), &call),
+            (namespace(json!([valid.clone()])), &call),
+            (valid.clone(), &misnamed),
+        ] {
+            let body = namespaced(&tool, call);
+            assert!(
+                OpenAiResponsesRequest::deserialize(&body).is_err(),
+                "{body}"
+            );
+            assert!(
+                OpenAiResponsesRequestView::deserialize(&body).is_err(),
+                "{body}"
+            );
+        }
     }
 }

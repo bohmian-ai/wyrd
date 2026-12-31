@@ -488,6 +488,7 @@ async fn hosted_agent_executor_compacts_natively_and_journals_events() {
         output: vec![OpenAiResponseItem::FunctionCall {
             call_id: "call_read_1".to_owned(),
             name: "wyrd_tool".to_owned(),
+            namespace: None,
             arguments: json!({"tool": "fs.read", "arguments": {}}).to_string(),
         }],
         usage: None,
@@ -809,6 +810,7 @@ async fn hosted_agent_executor_persists_and_recovers_session_checkpoint() {
         output: vec![OpenAiResponseItem::FunctionCall {
             call_id: "call_read_1".to_owned(),
             name: "wyrd_tool".to_owned(),
+            namespace: None,
             arguments: json!({"tool": "fs.read", "arguments": {}}).to_string(),
         }],
         usage: None,

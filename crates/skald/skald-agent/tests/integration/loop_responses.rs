@@ -12,7 +12,8 @@ use skald_prompt::Prompt;
 use skald_runtime::{MockProvider, ProviderRegistry};
 use skald_spec::wire::openai_responses::{
     OpenAiReasoningSummaryPart, OpenAiResponseContentPart, OpenAiResponseItem,
-    OpenAiResponsesRequest, OpenAiResponsesResponse, OpenAiResponsesSettings, OpenAiResponsesTool,
+    OpenAiResponsesFunctionTool, OpenAiResponsesRequest, OpenAiResponsesResponse,
+    OpenAiResponsesSettings, OpenAiResponsesTool,
 };
 use skald_spec::{
     MessageNum, Prompt as SpecPrompt, ProviderName, ProviderRequest, ProviderResponse,
@@ -58,12 +59,12 @@ fn responses_request(input: Vec<OpenAiResponseItem>, tools: bool) -> ProviderReq
         instructions: Some("be helpful".to_owned()),
         text: None,
         tools: tools.then(|| {
-            vec![OpenAiResponsesTool::Function {
+            vec![OpenAiResponsesTool::Function(OpenAiResponsesFunctionTool {
                 name: "lookup".to_owned(),
                 description: Some("returns a fixed answer".to_owned()),
                 parameters: json!({ "type": "object" }).as_object().cloned(),
                 strict: None,
-            }]
+            })]
         }),
         tool_choice: None,
         parallel_tool_calls: None,
@@ -111,6 +112,7 @@ fn lookup_call() -> OpenAiResponseItem {
     OpenAiResponseItem::FunctionCall {
         call_id: "c1".to_owned(),
         name: "lookup".to_owned(),
+        namespace: None,
         arguments: r#"{"q":"x"}"#.to_owned(),
     }
 }
@@ -303,11 +305,13 @@ async fn responses_malformed_tool_args_recover_per_call_without_aborting() {
     let bad_call = OpenAiResponseItem::FunctionCall {
         call_id: "call_bad".to_owned(),
         name: "lookup".to_owned(),
+        namespace: None,
         arguments: malformed_args,
     };
     let ok_call = OpenAiResponseItem::FunctionCall {
         call_id: "call_ok".to_owned(),
         name: "lookup".to_owned(),
+        namespace: None,
         arguments: "{}".to_owned(),
     };
     let mock = MockProvider::new(ProviderName::OpenAi)

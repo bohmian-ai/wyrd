@@ -78,6 +78,47 @@ def test_native_prompt_load_preserves_extension_options(tmp_path: Path) -> None:
     assert Prompt.load(path).model_dump() == authored
 
 
+def test_responses_namespace_keeps_its_functions_and_call_identity(tmp_path: Path) -> None:
+    path = tmp_path / "namespaces.json"
+    lookup = {
+        "type": "function",
+        "name": "lookup",
+        "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+    }
+    call = {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"}
+    authored = {
+        "provider": "openai",
+        "model": "gpt-5.4",
+        "format": "responses",
+        "body": {
+            "input": [call, {**call, "call_id": "c2", "namespace": "crm"}],
+            "tools": [
+                lookup,
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "description": "Customer records.",
+                    "tools": [lookup, {"type": "function", "name": "update"}],
+                },
+            ],
+        },
+    }
+    Prompt.model_validate_json(json.dumps(authored)).dump(path)
+
+    prompt = Prompt.load(path)
+    request = prompt.request.openai_responses()
+    ordinary, namespace = request.tools
+
+    assert prompt.model_dump() == authored
+    assert (ordinary.kind, ordinary.as_function_name()) == ("function", "lookup")
+    assert (namespace.kind, namespace.as_namespace_name()) == ("namespace", "crm")
+    assert namespace.as_namespace_function_names() == ["lookup", "update"]
+    assert [item.as_function_call_namespace() for item in request.input] == [None, "crm"]
+    with pytest.raises(WyrdError) as mismatch:
+        namespace.as_function_name()
+    assert mismatch.value.code == "WYRD_PROMPT_400_PROVIDER_MISMATCH"
+
+
 def test_missing_prompt_file_is_refused(tmp_path: Path) -> None:
     with pytest.raises(WyrdError) as error:
         Prompt.load(tmp_path / "missing.yaml")

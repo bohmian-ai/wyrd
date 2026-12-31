@@ -1,3 +1,5 @@
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::borrow::Cow;
 
 use serde_json::value::RawValue;
@@ -25,7 +27,9 @@ pub struct ResponseAdapter<'a> {
 pub struct ToolCallView<'a> {
     /// Provider call identifier.
     pub id: Cow<'a, str>,
-    /// Provider tool or function name.
+    /// Provider tool or function name. A namespaced function reads as
+    /// `<namespace>.<name>`, which no ordinary function can be named, so it
+    /// never matches one that shares its bare name.
     pub name: Cow<'a, str>,
     /// Provider-emitted arguments as JSON text when available.
     pub arguments: Cow<'a, str>,
@@ -76,10 +80,13 @@ impl<'a> ResponseAdapter<'a> {
                     OpenAiResponseItem::FunctionCall {
                         call_id,
                         name,
+                        namespace,
                         arguments,
                     } => Some(ToolCallView {
                         id: Cow::Borrowed(call_id),
-                        name: Cow::Borrowed(name),
+                        name: namespace.as_ref().map_or(Cow::Borrowed(name), |namespace| {
+                            Cow::Owned(format!("{namespace}.{name}"))
+                        }),
                         arguments: Cow::Borrowed(arguments),
                     }),
                     _ => None,
@@ -490,6 +497,24 @@ mod adapter_tests {
         );
         assert_eq!(adapter.usage().unwrap().usage.cache_read_input_tokens, 2);
         assert_eq!(adapter.finish_reason(), FinishReason::ToolCalls);
+    }
+
+    /// Two functions sharing a bare name stay distinct, so a namespaced call is
+    /// never dispatched to the ordinary function.
+    #[test]
+    fn openai_responses_adapter_qualifies_namespaced_calls() {
+        let mut response = common::openai_responses_response();
+        response.output = serde_json::from_value(json!([
+            {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "lookup", "namespace": "crm", "arguments": "{}"}
+        ]))
+        .unwrap();
+        let response = ProviderResponse::OpenAiResponses(response);
+
+        let calls = response.adapter().tool_calls();
+
+        let identities: Vec<_> = calls.iter().map(|call| (&*call.id, &*call.name)).collect();
+        assert_eq!(identities, [("c1", "lookup"), ("c2", "crm.lookup")]);
     }
 
     #[test]

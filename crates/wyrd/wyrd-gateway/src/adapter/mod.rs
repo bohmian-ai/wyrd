@@ -12,14 +12,15 @@
 //! dialect and extracts usage; streamed answers relay through
 //! [`stream::relay`].
 //!
-//! Each protocol module owns its checks, request, reply, stream events, errors
-//! and usage, and never reads a peer's. A deployment reaches one through two
-//! exhaustive selections: [`check`] picks the request form from the ingress
-//! dialect, operation and adapter, and [`Wire::of`] picks the answer protocol
-//! from the adapter and operation. A rule only one provider needs belongs at
-//! those selections, where the adapter is still known, and calls a conversion
-//! of its own; the shared protocol module and its other providers stay
-//! unchanged.
+//! Each translated protocol's module owns its checks, request, reply, stream
+//! events, errors and usage, and never reads a peer's; this module checks the
+//! native Embeddings and Decisions bodies that only pass through. A deployment
+//! reaches a protocol through two exhaustive selections: [`check`] picks the
+//! request form from the ingress dialect, operation and adapter, and
+//! [`Wire::of`] picks the answer protocol from the adapter and operation. A
+//! rule only one provider needs belongs at those selections, where the adapter
+//! is still known, and calls a conversion of its own; the shared protocol
+//! module and its other providers stay unchanged.
 
 mod anthropic;
 mod batch;

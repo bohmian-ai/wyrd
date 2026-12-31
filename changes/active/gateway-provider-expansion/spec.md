@@ -226,7 +226,7 @@ supplier branches in shared execution. Keep gateway Rust files within
 2,500 physical lines. No new blocking waits, per-call database writes,
 request-time price fetches or client rebuilds.
 
-Follow the [seven-phase sequence](design/notes.md#delivery-plan). Between
+Follow the [dependency-based delivery plan](design/notes.md#delivery-plan). Between
 merges retain existing calls and refusals outside delivered combinations.
 Ship each capability with its converter. Deploy all readers before new
 writes and hold activation during mixed versions. Rollback stops selection,

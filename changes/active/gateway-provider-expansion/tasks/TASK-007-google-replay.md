@@ -12,8 +12,8 @@ depends_on: [TASK-002]
 
 [Phase 5](../design/notes.md#delivery-plan) · [Spec](../spec.md) · [Shared delivery rules](TASK-001-streamed-tools.md#shared-delivery-rules)
 
-Reuse TASK-001 stream handling and TASK-002 eligibility. Phase 4 precedes
-rollout. The supplier additions do not implement Google translation.
+Reuse TASK-001 stream handling and TASK-002 eligibility.
+The supplier additions do not implement Google translation.
 Extend Skald openai_chat and Google wire contracts and wyrd-gateway
 protocols/google. Preserve the distinct Gemini and Vertex bindings.
 The [experiment](../design/experiments.md#google-signed-replay) proves SDK

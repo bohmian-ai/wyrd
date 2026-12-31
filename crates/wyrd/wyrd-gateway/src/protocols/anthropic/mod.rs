@@ -229,6 +229,7 @@ fn history(
     let mut caller = offset;
     let mut previous = "";
     for (index, message) in messages.iter().enumerate().skip(offset) {
+        let same_turn = message.role == "assistant" && previous == "assistant";
         if message.role == "tool" {
             if !message.tool_call_id.is_some_and(|id| waiting.remove(id)) {
                 return Err(UnsupportedRequest::new(
@@ -236,7 +237,7 @@ fn history(
                     "must match one unanswered tool call of the preceding assistant message",
                 ));
             }
-        } else if !waiting.is_empty() && !(message.role == "assistant" && previous == "assistant") {
+        } else if !waiting.is_empty() && !same_turn {
             return Err(unanswered(caller));
         }
         for call in message.tool_calls.iter().flatten() {

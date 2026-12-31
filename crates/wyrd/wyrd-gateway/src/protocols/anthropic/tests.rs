@@ -1,5 +1,7 @@
 //! Chat Completions translation to Anthropic Messages through HTTP dispatch.
 
+use std::fmt::Write as _;
+
 use serde_json::{Value, json};
 use wiremock::MockServer;
 use wyrd_spec::gateway::{GatewayCallOutcome, GatewayOperation};
@@ -135,11 +137,13 @@ fn stop(reason: &str) -> Value {
 async fn turn(sent: &[Value], terminated: bool) -> (Vec<Value>, StreamEnd) {
     let start = json!({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 10, "output_tokens": 1}}});
     let terminal = json!({"type": "message_stop"});
-    let body: String = std::iter::once(&start)
+    let mut body = String::new();
+    for event in std::iter::once(&start)
         .chain(sent)
         .chain(terminated.then_some(&terminal))
-        .map(|event| format!("data: {event}\n\n"))
-        .collect();
+    {
+        write!(body, "data: {event}\n\n").expect("a string accepts every write");
+    }
     let server = MockServer::start().await;
     events(&server, "/v1/messages", &body).await;
     let (bytes, end) = streamed(

@@ -15,6 +15,7 @@
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
 mod admin_view;
+mod capabilities;
 mod credential;
 mod deployment;
 pub mod native;
@@ -35,13 +36,21 @@ pub use admin_view::{
     GatewayPriceRetired, GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView,
     GatewayViewQuery, ProviderCredentialInventory, ProviderCredentialUse,
 };
+pub use capabilities::{
+    GATEWAY_CAPABILITIES_MAX_PAGE, GATEWAY_CAPABILITIES_PAGE, GatewayCacheControl,
+    GatewayCapabilitiesPage, GatewayCapabilitiesQuery, GatewayCapabilitiesSelection,
+    GatewayDialect, GatewayFeature, GatewayInputModality, GatewayModelCapabilities,
+    GatewayOperationCapabilities, GatewayPayer, GatewayRates, GatewayRefusedCombination,
+    GatewayVerifiedCombination,
+};
 pub use credential::{
     ExternalSecretReference, ProviderCredentialSourceView, ProviderCredentialState,
     ProviderCredentialView, ProviderCredentialWrite, ProviderCredentialWriteSource,
 };
 pub use deployment::{
-    DeploymentAccess, ProviderAdapter, ProviderAuth, ProviderAuthHeader, ProviderDeployment,
-    ProviderDeploymentsApplied, ProviderDeploymentsApply, VerifiedCombination, VertexLocation,
+    DeploymentAccess, InterfaceFacts, ModelFacts, ProviderAdapter, ProviderAuth,
+    ProviderAuthHeader, ProviderDeployment, ProviderDeploymentsApplied, ProviderDeploymentsApply,
+    VerifiedCombination, VertexLocation,
 };
 pub use policy::{
     FALLBACK_HEADER, FallbackRule, FallbackScope, GatewayBudget, GatewayCaptureMode,

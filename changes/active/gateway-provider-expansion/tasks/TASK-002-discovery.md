@@ -1,7 +1,7 @@
 ---
 id: TASK-002
 kind: implementation
-status: ready
+status: in_progress
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-003, REQ-005, REQ-009, REQ-010]

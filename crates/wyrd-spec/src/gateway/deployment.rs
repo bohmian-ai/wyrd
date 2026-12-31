@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    BUILTIN_PROVIDER_IDS, GatewayContractError, GatewayOperation, ProviderCredentialView,
+    BUILTIN_PROVIDER_IDS, GatewayCacheControl, GatewayContractError, GatewayDialect,
+    GatewayFeature, GatewayInputModality, GatewayOperation, ProviderCredentialView,
     ProviderCredentialWrite,
 };
 use crate::auth::AbsoluteUrl;
@@ -152,17 +153,132 @@ pub enum VerifiedCombination {
     /// several calls, the parallel-call switch, and the replay of those calls
     /// with their results.
     StreamedChatTools,
+    /// Jev's typed questions about one text, answered whole by key, either
+    /// natively or as the last user message of a Chat Completions request.
+    KeyedQuestions,
 }
 
-/// Reviewed combinations shipped with this release, each bound to the built-in
-/// provider identity and exact model it was verified on.
+impl VerifiedCombination {
+    /// The request features discovery names the combination by.
+    #[must_use]
+    pub const fn features(self) -> &'static [GatewayFeature] {
+        match self {
+            Self::StreamedChatTools => &[
+                GatewayFeature::Conversation,
+                GatewayFeature::Streaming,
+                GatewayFeature::FunctionTools,
+                GatewayFeature::ToolChoiceAuto,
+                GatewayFeature::ToolChoiceNone,
+                GatewayFeature::ToolChoiceRequired,
+                GatewayFeature::ToolChoiceNamed,
+                GatewayFeature::ParallelToolCalls,
+                GatewayFeature::SequentialToolCalls,
+            ],
+            Self::KeyedQuestions => &[GatewayFeature::KeyedQuestions],
+        }
+    }
+}
+
+/// Reviewed facts of one exact supplier model, shipped with this release.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModelFacts {
+    /// Built-in provider identity the facts were reviewed on.
+    provider: &'static str,
+    /// Exact native model identifier.
+    model: &'static str,
+    /// Supplier revision the identifier is pinned to, where known.
+    pub revision: Option<&'static str>,
+    /// Largest input and output together, in tokens.
+    pub context_tokens: Option<u64>,
+    /// Largest output, in tokens.
+    pub max_output_tokens: Option<u64>,
+    /// What was reviewed per dialect and operation.
+    interfaces: &'static [InterfaceFacts],
+}
+
+/// Reviewed facts of one model in one dialect and operation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InterfaceFacts {
+    /// Request and response format.
+    dialect: GatewayDialect,
+    /// Operation.
+    operation: GatewayOperation,
+    /// Input the model reads through the dialect.
+    pub input_modalities: &'static [GatewayInputModality],
+    /// Prompt cache controls a request may carry.
+    pub cache_controls: &'static [GatewayCacheControl],
+    /// Combinations verified end to end.
+    pub verified: &'static [VerifiedCombination],
+}
+
+impl ModelFacts {
+    /// The facts of `operation` in `dialect`, if they were reviewed.
+    #[must_use]
+    pub fn interface(
+        &self,
+        dialect: GatewayDialect,
+        operation: GatewayOperation,
+    ) -> Option<&'static InterfaceFacts> {
+        self.interfaces
+            .iter()
+            .find(|facts| facts.dialect == dialect && facts.operation == operation)
+    }
+}
+
+/// Every reviewed model, each bound to its built-in provider and exact
+/// identifier.
 ///
-/// A combination absent here is unknown, which never enables a translation.
-const VERIFIED_COMBINATIONS: [(&str, &str, VerifiedCombination); 1] = [(
-    "anthropic",
-    "claude-sonnet-4-6",
-    VerifiedCombination::StreamedChatTools,
-)];
+/// The one source routing enforces and discovery publishes. A model or
+/// combination absent here is unknown, which never enables a translation.
+const MODEL_FACTS: [ModelFacts; 2] = [
+    ModelFacts {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        // Anthropic pins dateless identifiers from the 4.6 generation on.
+        revision: Some("claude-sonnet-4-6"),
+        context_tokens: Some(1_000_000),
+        max_output_tokens: Some(128_000),
+        interfaces: &[
+            InterfaceFacts {
+                dialect: GatewayDialect::OpenAi,
+                operation: GatewayOperation::ChatCompletions,
+                input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+                cache_controls: &[],
+                verified: &[VerifiedCombination::StreamedChatTools],
+            },
+            InterfaceFacts {
+                dialect: GatewayDialect::AnthropicMessages,
+                operation: GatewayOperation::ChatCompletions,
+                input_modalities: &[GatewayInputModality::Text, GatewayInputModality::Image],
+                cache_controls: &[GatewayCacheControl::CacheControlMarkers],
+                verified: &[],
+            },
+        ],
+    },
+    ModelFacts {
+        provider: "jev",
+        model: "jev-1.16.0",
+        revision: Some("jev-1.16.0"),
+        context_tokens: None,
+        max_output_tokens: None,
+        interfaces: &[
+            InterfaceFacts {
+                dialect: GatewayDialect::OpenAi,
+                operation: GatewayOperation::ChatCompletions,
+                input_modalities: &[GatewayInputModality::Text],
+                cache_controls: &[],
+                verified: &[VerifiedCombination::KeyedQuestions],
+            },
+            InterfaceFacts {
+                dialect: GatewayDialect::JevSystemone,
+                operation: GatewayOperation::SystemOne,
+                input_modalities: &[GatewayInputModality::Text],
+                cache_controls: &[],
+                verified: &[VerifiedCombination::KeyedQuestions],
+            },
+        ],
+    },
+];
 
 /// Google Cloud project or location segment used by the Vertex adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
@@ -414,6 +530,20 @@ impl ProviderDeployment {
             .is_none_or(|models| models.contains(model))
     }
 
+    /// Reviewed facts of exactly `model` on the deployment's built-in
+    /// provider, or `None` when the deployment does not permit the model or
+    /// this release reviewed none.
+    #[must_use]
+    pub fn facts(&self, model: &ModelId) -> Option<&'static ModelFacts> {
+        let provider = self.adapter.builtin_provider()?;
+        if !self.permits(model) {
+            return None;
+        }
+        MODEL_FACTS
+            .iter()
+            .find(|facts| facts.provider == provider && facts.model == model.as_str())
+    }
+
     /// Whether this release verified `combination` for exactly `model` on the
     /// deployment's built-in provider and the deployment permits that model.
     ///
@@ -421,10 +551,12 @@ impl ProviderDeployment {
     /// in the provider's own dialect passes through without a claim here.
     #[must_use]
     pub fn verified(&self, model: &ModelId, combination: VerifiedCombination) -> bool {
-        self.permits(model)
-            && self.adapter.builtin_provider().is_some_and(|provider| {
-                VERIFIED_COMBINATIONS.contains(&(provider, model.as_str(), combination))
-            })
+        self.facts(model).is_some_and(|facts| {
+            facts
+                .interfaces
+                .iter()
+                .any(|interface| interface.verified.contains(&combination))
+        })
     }
 }
 

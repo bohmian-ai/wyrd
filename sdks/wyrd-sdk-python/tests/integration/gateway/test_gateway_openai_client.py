@@ -301,7 +301,7 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
     assert [finish for finish in finishes if finish] == ["tool_calls"]
     assert (chunks[-1].usage.prompt_tokens, chunks[-1].usage.completion_tokens) == (5, 17)
 
-    tool_calls = [
+    tool_calls: list[Any] = [
         {
             "id": f.id,
             "type": "function",
@@ -508,7 +508,7 @@ def consumed(server: WyrdTestServer) -> dict[str, int]:
     deadline = time.monotonic() + 30
     while True:
         quotas = Gateway(client_of(server)).status()["quotas"]
-        used = {quota["measure"]: int(quota["consumed"] or 0) for quota in quotas}
+        used: dict[str, int] = {quota["measure"]: int(quota["consumed"] or 0) for quota in quotas}
         if used["concurrent_calls"] == 0:
             return used
         assert time.monotonic() < deadline, "the call never released its concurrency slot"

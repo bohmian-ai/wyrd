@@ -63,6 +63,13 @@ class Receiver:
         """Answer the next requests to ``path`` with ``answers``, in order."""
         self.answers.setdefault(path, deque()).extend(answers)
 
+    def next_answer(self, path: str) -> Answer | None:
+        """Take the next scripted answer of ``path``; concurrent requests never share one."""
+        try:
+            return self.answers[path].popleft()
+        except (KeyError, IndexError):
+            return None
+
     def hold(self, fragment: str) -> threading.Event:
         """Hold the answer to every request carrying ``fragment``; the returned event is set
         once one arrives."""
@@ -268,8 +275,8 @@ class Upstream(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         headers = {k.lower(): v for k, v in self.headers.items()}
         self.upstream.record(Delivery(self.path, headers, body))
-        if scripted := self.upstream.answers.get(self.path):
-            self._answer(scripted.popleft())
+        if scripted := self.upstream.next_answer(self.path):
+            self._answer(scripted)
         elif self.path == "/v1/chat/completions" and body.get("stream"):
             self._send("text/event-stream", _sse([*OPENAI_CHUNKS, "[DONE]"]))
         elif self.path == "/v1/chat/completions" and _verdict(

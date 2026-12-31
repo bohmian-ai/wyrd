@@ -720,10 +720,44 @@ pub struct OpenAiChatChoiceDelta {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Tool-call fragments of this chunk, each naming the call it extends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<OpenAiToolCall>>,
+    pub tool_calls: Option<Vec<OpenAiToolCallDelta>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+}
+
+/// One fragment of a streamed tool call.
+///
+/// A call's first fragment carries its `id`, `type`, and function name; later
+/// ones carry only argument text. Clients join the fragments of one `index`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OpenAiToolCallDelta {
+    /// Position of the call among the choice's tool calls, constant for every
+    /// fragment of that call.
+    pub index: u32,
+    /// Call identifier the caller returns with the tool's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Call kind, `function`.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Function name or argument text this fragment adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<OpenAiToolFunctionCallDelta>,
+}
+
+/// Function part of a streamed tool-call fragment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OpenAiToolFunctionCallDelta {
+    /// Function name, on the call's first fragment only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Argument text to append; one fragment alone need not be valid JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
 }
 
 #[cfg(test)]

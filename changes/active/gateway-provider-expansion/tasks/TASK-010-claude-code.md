@@ -44,8 +44,8 @@ Do not forward arbitrary headers or change raw key scope.
    scoped local copy permission. A tool error with exit zero must fail.
    *Evidence:* the lane passes with exactly four supplier requests: read,
    client summary, copy and answer. Bodies match apart from the model ID.
-   Each has one recorded row with exact usage and cost, two without all
-   cache counters. A tool error, lost summary or retry fails it.
+   Each has one recorded row with exact usage and cost, three lacking some
+   cache counter. A tool error, lost summary or retry fails it.
 4. Apply the cancellation check below to Claude Code. Confirm upstream
    closure and settlement even if the interrupted client exits zero.
    *Evidence:* the interrupted client exits 0. The lane still observes

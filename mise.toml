@@ -2155,7 +2155,7 @@ description = "Exercise dev:full's wyrd-example-py checkout handling against a t
 run = "bash scripts/dev/test-example-app.sh"
 
 [tasks."lint:workspace:governance"]
-description = "Enforce workspace-wide [lints] workspace = true inheritance and the 2,500-line merge-base ratchet for Rust files"
+description = "Enforce workspace-wide [lints] workspace = true inheritance, the 2,500-line merge-base ratchet for Rust files, and the Clippy cognitive_complexity/too_many_lines opt-in for new crates and changed src/ files"
 run = "python3 scripts/checks/workspace-governance.py"
 
 [tasks.check]

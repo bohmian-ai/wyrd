@@ -8,7 +8,7 @@
 //! only when this replica does not hold it. Section mutations lock the
 //! policy row once and write only the section or model they name.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use wyrd_gateway::{PreparedDeployment, PriceBook, PriceCatalog};
 use wyrd_runtime::Permission;
@@ -31,7 +31,9 @@ use wyrd_sql::queries::gateway::{
     update_gateway_policies,
 };
 use wyrd_sql::queries::tenant_policies::advance;
-use wyrd_sql::row_types::gateway::GatewayPolicyRow;
+use wyrd_sql::row_types::gateway::{
+    GatewayModelPriceRow, GatewayPolicyRow, GatewayPriceVersionRow,
+};
 
 use super::super::ledger::GatewayLedger;
 use super::{
@@ -101,6 +103,94 @@ struct StoredModel {
     in_force: Option<GatewayModelPricing>,
     /// Whether any tenant version is active.
     overridden: bool,
+}
+
+impl TryFrom<GatewayModelPriceRow> for StoredModel {
+    type Error = WyrdError;
+
+    /// Decodes one priced or listed model.
+    ///
+    /// # Errors
+    /// Returns `Internal` when a stored name or document no longer decodes.
+    fn try_from(row: GatewayModelPriceRow) -> Result<Self, WyrdError> {
+        Ok(Self {
+            model: model_ref(row.deployment, row.model)?,
+            stored: row.stored.map(decode::<ProviderDeployment>).transpose()?,
+            in_force: row
+                .in_force
+                .map(decode::<GatewayModelPricing>)
+                .transpose()?,
+            overridden: row.overridden,
+        })
+    }
+}
+
+impl StoredModel {
+    /// `model`'s prices in force at `now` under the `analytics` and
+    /// `enforcement` books, with what `priced` stores of it. A model absent
+    /// from `priced` has no adapter and no override.
+    fn summary(
+        priced: &[Self],
+        model: ModelRef,
+        analytics: &PriceBook<'_>,
+        enforcement: &PriceBook<'_>,
+        now: DateTime<Utc>,
+    ) -> GatewayModelPricingSummary {
+        let stored = priced.iter().find(|m| m.model == model);
+        let in_force = stored.and_then(|m| m.in_force.as_ref());
+        let analytics = price_in_force(analytics, &model, now);
+        let since = analytics
+            .as_ref()
+            .filter(|price| price.source == GatewayPriceSource::Tenant)
+            .and(in_force)
+            .map(|entry| entry.effective_at);
+        GatewayModelPricingSummary {
+            analytics,
+            enforcement: price_in_force(enforcement, &model, now),
+            since,
+            adapter: stored
+                .and_then(|m| m.stored.as_ref())
+                .map(|d| d.adapter.clone()),
+            overridden: stored.is_some_and(|m| m.overridden),
+            model,
+        }
+    }
+}
+
+/// One history page of the model `summary` describes from `rows`, read newest
+/// first with one row past the page to tell whether another follows.
+///
+/// # Errors
+/// Returns `Internal` when a stored version no longer decodes.
+fn history_page(
+    summary: GatewayModelPricingSummary,
+    rows: Vec<GatewayPriceVersionRow>,
+) -> Result<GatewayPriceHistory, WyrdError> {
+    let mut versions = rows
+        .into_iter()
+        .map(|row| decode::<GatewayModelPricing>(row.entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    let size = GATEWAY_PRICE_HISTORY_PAGE as usize;
+    let next_before = (versions.len() > size).then(|| {
+        versions.truncate(size);
+        versions.last().map(|v| v.effective_at)
+    });
+    Ok(GatewayPriceHistory {
+        summary,
+        versions,
+        next_before: next_before.flatten(),
+    })
+}
+
+/// The model address a query parameter holds, if it was given.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for a malformed address.
+fn address(value: Option<&str>) -> Result<Option<ModelRef>, WyrdError> {
+    value
+        .map(ModelRef::from_projection)
+        .transpose()
+        .map_err(invalid)
 }
 
 /// A stored `(deployment, model)` key as a model address.
@@ -284,18 +374,8 @@ impl GatewayAdministration<'_> {
         query: &GatewayViewQuery,
     ) -> Result<GatewayPricingView, WyrdError> {
         let page = Page::of(query)?;
-        let after = page
-            .after
-            .as_deref()
-            .map(ModelRef::from_projection)
-            .transpose()
-            .map_err(invalid)?;
-        let history = query
-            .model
-            .as_deref()
-            .map(ModelRef::from_projection)
-            .transpose()
-            .map_err(invalid)?;
+        let after = address(page.after.as_deref())?;
+        let history = address(query.model.as_deref())?;
         let now = Utc::now();
         let (after_ref, history_ref, before, probe, size) = (
             after.as_ref(),
@@ -365,17 +445,7 @@ impl GatewayAdministration<'_> {
         let next = page.cut(&mut keys, |key| format!("{}/{}", key.deployment, key.model));
         let priced = prices
             .into_iter()
-            .map(|row| {
-                Ok(StoredModel {
-                    model: model_ref(row.deployment, row.model)?,
-                    stored: row.stored.map(decode::<ProviderDeployment>).transpose()?,
-                    in_force: row
-                        .in_force
-                        .map(decode::<GatewayModelPricing>)
-                        .transpose()?,
-                    overridden: row.overridden,
-                })
-            })
+            .map(StoredModel::try_from)
             .collect::<Result<Vec<_>, WyrdError>>()?;
         let enforcement_catalog = self.enforcement_catalog(caller, &governance).await?;
         let analytics_catalog = self.state.gateway.catalogs().active();
@@ -388,49 +458,15 @@ impl GatewayAdministration<'_> {
             .collect();
         let analytics = PriceBook::new(&governance, &deployments, analytics_catalog.as_deref());
         let enforcement = PriceBook::new(&governance, &deployments, enforcement_catalog.as_deref());
-        let summary = |model: ModelRef| {
-            let stored = priced.iter().find(|m| m.model == model);
-            let in_force = stored.and_then(|m| m.in_force.as_ref());
-            let analytics = price_in_force(&analytics, &model, now);
-            let since = analytics
-                .as_ref()
-                .filter(|price| price.source == GatewayPriceSource::Tenant)
-                .and(in_force)
-                .map(|entry| entry.effective_at);
-            GatewayModelPricingSummary {
-                analytics,
-                enforcement: price_in_force(&enforcement, &model, now),
-                since,
-                adapter: stored
-                    .and_then(|m| m.stored.as_ref())
-                    .map(|d| d.adapter.clone()),
-                overridden: stored.is_some_and(|m| m.overridden),
-                model,
-            }
-        };
+        let summary = |model| StoredModel::summary(&priced, model, &analytics, &enforcement, now);
         let models = keys
             .into_iter()
             .map(|key| Ok(summary(model_ref(key.deployment, key.model)?)))
             .collect::<Result<_, WyrdError>>()?;
-        let history = match history.zip(versions) {
-            Some((model, rows)) => {
-                let mut versions = rows
-                    .into_iter()
-                    .map(|row| decode::<GatewayModelPricing>(row.entry))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let size = GATEWAY_PRICE_HISTORY_PAGE as usize;
-                let next_before = (versions.len() > size).then(|| {
-                    versions.truncate(size);
-                    versions.last().map(|v| v.effective_at)
-                });
-                Some(GatewayPriceHistory {
-                    summary: summary(model),
-                    versions,
-                    next_before: next_before.flatten(),
-                })
-            }
-            None => None,
-        };
+        let history = history
+            .zip(versions)
+            .map(|(model, rows)| history_page(summary(model), rows))
+            .transpose()?;
         Ok(GatewayPricingView {
             catalog: self.state.gateway.catalogs().status(),
             enforcement_catalog_revision: governance.catalog_revision.clone(),

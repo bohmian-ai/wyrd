@@ -1,10 +1,14 @@
 //! Newtype identifiers used across Wyrd specs.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::fmt::{self, Display, Formatter, Result as FmtResult};
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
+
+use crate::gateway::BUILTIN_PROVIDER_IDS;
 
 macro_rules! id_type {
     ($name:ident, $doc:literal, $validator:ident) => {
@@ -162,8 +166,8 @@ id_type!(
 );
 id_type!(
     ProviderId,
-    "Tenant-visible gateway provider identifier using the canonical Wyrd name grammar.",
-    validate_token
+    "Tenant-visible gateway provider identifier: a canonical Wyrd name or one of the reserved `builtin:` identities.",
+    validate_provider
 );
 id_type!(
     ModelId,
@@ -513,6 +517,24 @@ pub fn uuid7() -> String {
 
 fn validate_token(value: &str) -> Result<(), IdError> {
     validate_token_with_min(value, 3)
+}
+
+/// Accepts a canonical Wyrd name or an exact
+/// [reserved identity](BUILTIN_PROVIDER_IDS).
+///
+/// The colon of a `builtin:` identity lies outside the name grammar, so a
+/// tenant's own provider can never carry one and no other prefixed value is
+/// accepted.
+///
+/// # Errors
+///
+/// Returns [`IdError::InvalidToken`] for any other value.
+fn validate_provider(value: &str) -> Result<(), IdError> {
+    if BUILTIN_PROVIDER_IDS.contains(&value) {
+        Ok(())
+    } else {
+        validate_token(value)
+    }
 }
 
 fn validate_card_token(value: &str) -> Result<(), IdError> {

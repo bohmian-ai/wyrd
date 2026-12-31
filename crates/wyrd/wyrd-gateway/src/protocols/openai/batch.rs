@@ -33,6 +33,10 @@ pub struct BatchInput {
 
 impl Debug for BatchInput {
     /// Formats the input with its line count instead of its requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`fmt::Error`] when the formatter refuses the output.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("BatchInput")
             .field("model", &self.model)

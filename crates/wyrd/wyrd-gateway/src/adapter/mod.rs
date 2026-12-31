@@ -122,8 +122,11 @@ impl Serialize for NativeBody<'_> {
     }
 }
 
-/// The upstream form [`check`] selects for a representable request, carrying
-/// only borrowed input, so selecting it builds no provider payload.
+/// The upstream form [`check`] selects for a representable request, before any
+/// provider payload is built.
+///
+/// [`Self::Native`] borrows the caller's body and the other forms carry no
+/// input, except [`Self::JevChat`], which owns the decoded questions.
 #[derive(Debug)]
 pub(crate) enum Target<'a> {
     /// The caller's body, already in the deployment's dialect.
@@ -144,10 +147,10 @@ pub(crate) enum Target<'a> {
 ///
 /// Planning runs it for every candidate before admission, and [`prepare`]
 /// runs it again for the dispatched attempt, so both apply one set of rules.
-/// Translated bodies are checked through their borrowed projections: no
-/// request text is copied and no target payload is built. Only the text of a
-/// Jev pass-through's last user message is decoded, as the request it
-/// carries.
+/// Native bodies are borrowed and translated bodies are checked through their
+/// borrowed projections, without building a target payload. The exception is a
+/// Chat Completions body for Jev: its last user message's text, joined first
+/// when split across parts, is decoded into owned [`jev::ChatQuestions`].
 ///
 /// # Errors
 ///

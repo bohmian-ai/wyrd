@@ -427,10 +427,23 @@ fn media_captured(attempt: &ProviderAttempt<'_>, answer: &MediaAnswer) -> Option
 
 impl Client {
     /// Opens the streamed call of `attempt` and relays its `wire` events as
-    /// `frames` within `limit` total bytes.
+    /// `frames`. `limit` bounds the bytes of each buffered event, not of the
+    /// whole stream.
     ///
     /// Usage arrives on the stream itself. A failure to open maps like any
     /// call's, translated when `frames` translate chat chunks.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled: the
+    /// provider exchange needs both, and the relay is spawned on that runtime.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the opening exchange. The provider may
+    /// already have received the request and may bill it, so a cancelled call is
+    /// not known to be unsent. A returned stream outlives this call and ends
+    /// through `attempt`'s deadline or cancellation.
     async fn stream(
         self,
         attempt: &ProviderAttempt<'_>,
@@ -465,6 +478,18 @@ impl Client {
     ///
     /// Speech answers carry no usage. A failure to open maps like any native
     /// call's, since media bodies are never translated.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled: the
+    /// provider exchange needs both, and the relay is spawned on that runtime.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the opening exchange. The provider may
+    /// already have received the request and may bill it, so a cancelled call is
+    /// not known to be unsent. A returned stream outlives this call and ends
+    /// through `attempt`'s deadline or cancellation.
     async fn speak(
         self,
         media: &MediaRequest,
@@ -514,6 +539,17 @@ impl Client {
     /// JSON, with its capture projection when selected, and file content keeps
     /// its content type. A failure maps like any
     /// native call's, since Batches bodies are never translated.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime with IO and time enabled,
+    /// which the provider exchange needs.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future abandons the exchange and any partly read answer.
+    /// The provider may already have received the action, which may still take
+    /// effect and be billed.
     async fn lifecycle(
         self,
         action: &BatchAction,

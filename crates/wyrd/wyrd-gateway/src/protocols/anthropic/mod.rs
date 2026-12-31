@@ -1,6 +1,8 @@
-//! `OpenAI` Chat Completions translation to and from Anthropic Messages.
+//! `OpenAI` translation to and from Anthropic Messages: Chat Completions here,
+//! stateless Responses in [`responses`].
 
 mod betas;
+pub(crate) mod responses;
 mod stream;
 
 use serde::Deserialize;
@@ -347,15 +349,20 @@ fn conversation(
             "assistant" => ("assistant", assistant_blocks(message)?),
             _ => ("user", vec![tool_result(message)?]),
         };
-        match translated.last_mut() {
-            Some(last) if last.role == role => last.content.extend(blocks),
-            _ => translated.push(AnthropicMessage {
-                role: role.to_owned(),
-                content: blocks,
-            }),
-        }
+        say(&mut translated, role, blocks);
     }
     Ok(translated)
+}
+
+/// Adds `blocks` said by `role` to `messages`, joining its previous turn.
+fn say(messages: &mut Vec<AnthropicMessage>, role: &str, blocks: Vec<AnthropicContentBlock>) {
+    match messages.last_mut() {
+        Some(last) if last.role == role => last.content.extend(blocks),
+        _ => messages.push(AnthropicMessage {
+            role: role.to_owned(),
+            content: blocks,
+        }),
+    }
 }
 
 /// Text content block.
@@ -455,32 +462,33 @@ fn translate_tools(tools: Vec<OpenAiTool>) -> Vec<AnthropicTool> {
                         parameters,
                         ..
                     },
-            } => Some(AnthropicTool {
-                name,
-                description,
-                input_schema: chat::parameters(parameters),
-                cache_control: None,
-                kind: None,
-                display_width_px: None,
-                display_height_px: None,
-                display_number: None,
-            }),
+            } => Some(function_tool(name, description, parameters)),
             OpenAiTool::Custom { .. } => None,
         })
         .collect()
 }
 
-/// Translates a checked tool choice and the parallel tool-call switch, which
-/// Anthropic does not accept beside `none`, where no call can happen anyway.
-///
-/// Every translated choice is a JSON object, so adding the switch to it by
-/// member name cannot panic.
+/// The tool a caller's non-strict function becomes.
+fn function_tool(
+    name: String,
+    description: Option<String>,
+    parameters: Option<Map<String, Value>>,
+) -> AnthropicTool {
+    AnthropicTool {
+        name,
+        description,
+        input_schema: chat::parameters(parameters),
+        cache_control: None,
+        kind: None,
+        display_width_px: None,
+        display_height_px: None,
+        display_number: None,
+    }
+}
+
+/// Translates a checked tool choice and the parallel tool-call switch.
 fn choice(choice: Option<OpenAiChatToolChoice>, parallel: Option<bool>) -> Option<Value> {
-    let calls = !matches!(
-        choice,
-        Some(OpenAiChatToolChoice::Mode(OpenAiToolChoiceMode::None))
-    );
-    let mut translated = match choice {
+    let translated = match choice {
         Some(OpenAiChatToolChoice::Mode(mode)) => Some(json!({"type": match mode {
             OpenAiToolChoiceMode::None => "none",
             OpenAiToolChoiceMode::Auto => "auto",
@@ -491,11 +499,25 @@ fn choice(choice: Option<OpenAiChatToolChoice>, parallel: Option<bool>) -> Optio
         }
         _ => None,
     };
-    if parallel == Some(false) && calls {
-        translated.get_or_insert_with(|| json!({"type": "auto"}))["disable_parallel_tool_use"] =
-            Value::Bool(true);
+    sequential(translated, parallel)
+}
+
+/// Adds the parallel tool-call switch to a translated `choice`, except beside
+/// `none`, where Anthropic does not accept it and no call can happen anyway.
+///
+/// Every translated choice is a JSON object, so adding the switch to it by
+/// member name cannot panic.
+fn sequential(choice: Option<Value>, parallel: Option<bool>) -> Option<Value> {
+    if parallel != Some(false)
+        || choice
+            .as_ref()
+            .is_some_and(|choice| choice["type"] == "none")
+    {
+        return choice;
     }
-    translated
+    let mut choice = choice.unwrap_or_else(|| json!({"type": "auto"}));
+    choice["disable_parallel_tool_use"] = Value::Bool(true);
+    Some(choice)
 }
 
 /// Translates a checked response format into `output_config`.

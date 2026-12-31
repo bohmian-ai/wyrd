@@ -1,19 +1,22 @@
-//! Anthropic Messages stream events translated into Chat Completions chunks.
+//! Anthropic Messages stream events translated into Chat Completions chunks or
+//! Responses events.
 //!
 //! This module owns the order an Anthropic answer's events come in: the relay
 //! hands it every event and never reads one itself.
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use skald_spec::wire::anthropic_messages::{
-    AnthropicContentBlock, AnthropicDelta, AnthropicMessageDeltaFields,
+    AnthropicContentBlock, AnthropicDelta, AnthropicMessageDeltaFields, AnthropicUsage,
 };
 use skald_spec::wire::openai_chat::{
-    OpenAiChatChoiceDelta, OpenAiChatStreamChunk, OpenAiToolCallDelta, OpenAiToolFunctionCallDelta,
+    OpenAiChatChoiceDelta, OpenAiToolCallDelta, OpenAiToolFunctionCallDelta,
 };
 
 use super::finish;
-use crate::protocols::openai::{ChatChunks, chat};
-use crate::protocols::{Retained, Untranslated};
+use super::responses::StreamedItems;
+use crate::protocols::openai::{ChatChunks, ResponseWriter, chat};
+use crate::protocols::{Retained, Translated, Untranslated};
 
 /// Where a stream stands between its `message_start` and its last chunk.
 #[derive(Clone, Copy)]
@@ -32,13 +35,13 @@ enum Phase {
 }
 
 /// One tool call the provider opened.
-struct StreamedCall {
+pub(super) struct StreamedCall {
     /// The provider's content block carrying the call.
     block: u64,
     /// Provider call identifier, relayed unchanged.
-    id: String,
-    /// Argument text relayed so far, judged only once the answer stops.
-    arguments: String,
+    pub(super) id: String,
+    /// Argument text relayed so far, judged only once the call is over.
+    pub(super) arguments: String,
     /// Whether the provider ended the call's block.
     closed: bool,
 }
@@ -46,9 +49,17 @@ struct StreamedCall {
 impl StreamedCall {
     /// Whether the call ended with arguments the caller can decode and send
     /// back, or with no text at all, which means an empty object.
-    fn complete(&self) -> bool {
+    pub(super) fn complete(&self) -> bool {
         self.closed && (self.arguments.is_empty() || chat::replayable(&self.arguments))
     }
+}
+
+/// The form the caller reads an answer in.
+enum Writer {
+    /// Chat Completions chunks.
+    Chat(ChatChunks),
+    /// Responses events and the output items they build.
+    Responses(StreamedItems),
 }
 
 /// Translation of one Anthropic Messages stream.
@@ -60,8 +71,8 @@ impl StreamedCall {
 /// cut before it never shows the caller a finished answer. Every buffer kept
 /// between events grows only through [`Retained`].
 pub(crate) struct AnthropicStream {
-    /// Writer of the caller's chunks.
-    chat: ChatChunks,
+    /// Writer of the caller's chunks or events.
+    writer: Writer,
     /// Progress through the message's lifecycle.
     phase: Phase,
     /// Lowest block index the provider may still open.
@@ -79,8 +90,18 @@ pub(crate) struct AnthropicStream {
 impl AnthropicStream {
     /// Starts translating a stream onto `chat`.
     pub(crate) const fn new(chat: ChatChunks) -> Self {
+        Self::writing(Writer::Chat(chat))
+    }
+
+    /// Starts translating a stream onto the response `writer` names.
+    pub(crate) const fn responses(writer: ResponseWriter) -> Self {
+        Self::writing(Writer::Responses(StreamedItems::new(writer)))
+    }
+
+    /// Starts translating a stream onto `writer`.
+    const fn writing(writer: Writer) -> Self {
         Self {
-            chat,
+            writer,
             phase: Phase::Created,
             next: 0,
             texts: Vec::new(),
@@ -89,16 +110,20 @@ impl AnthropicStream {
         }
     }
 
-    /// Writer of the caller's chunks, for the final usage chunk.
-    pub(crate) const fn chat(&self) -> &ChatChunks {
-        &self.chat
+    /// Writer of the caller's chunks, for the final usage chunk, or `None` for
+    /// Responses, whose last event carries the usage.
+    pub(crate) const fn chat(&self) -> Option<&ChatChunks> {
+        match &self.writer {
+            Writer::Chat(chat) => Some(chat),
+            Writer::Responses(_) => None,
+        }
     }
 
-    /// The chunk of one stream `event`, if it has one: text becomes content, a
-    /// `tool_use` block one tool call, and its JSON deltas argument fragments.
-    /// `message_start` announces the role and the message id. Pings, empty
-    /// text, block ends, and the stop events yield nothing; [`Self::tail`]
-    /// yields what `message_stop` releases.
+    /// The chunk or events of one stream `event`, if it has any: text becomes
+    /// content, a `tool_use` block one tool call, and its JSON deltas argument
+    /// fragments. `message_start` announces the answer. Pings, empty text, block
+    /// ends, and the stop events yield nothing; [`Self::tail`] yields what
+    /// `message_stop` releases.
     ///
     /// Blocks may interleave: each delta reaches the block its `index` opened.
     ///
@@ -117,7 +142,7 @@ impl AnthropicStream {
         &mut self,
         mut event: Value,
         kept: &mut Retained,
-    ) -> Result<Option<OpenAiChatStreamChunk>, Untranslated> {
+    ) -> Result<Vec<Translated>, Untranslated> {
         let mut member = |name: &str| event.get_mut(name).map(Value::take);
         let kind = member("type").ok_or(Untranslated::Event)?;
         let kind = kind.as_str().ok_or(Untranslated::Event)?;
@@ -125,7 +150,7 @@ impl AnthropicStream {
             .and_then(|index| index.as_u64())
             .ok_or(Untranslated::Event);
         match (self.phase, kind) {
-            (_, "ping") => Ok(None),
+            (_, "ping") => Ok(Vec::new()),
             (Phase::Created, "message_start") => {
                 let id =
                     member("message").and_then(|mut message| Some(message.get_mut("id")?.take()));
@@ -139,61 +164,81 @@ impl AnthropicStream {
             }
             (Phase::Answering, "content_block_stop") => {
                 self.close(block?, kept)?;
-                Ok(None)
+                Ok(Vec::new())
             }
             (Phase::Answering, "message_delta") => {
                 let delta: AnthropicMessageDeltaFields = decode(member("delta"))?;
                 let reason = delta.stop_reason.as_ref().and_then(finish);
                 self.stop(reason.ok_or(Untranslated::Event)?)?;
-                Ok(None)
+                Ok(Vec::new())
             }
             (Phase::Stopped(reason), "message_stop") => {
                 self.phase = Phase::Ending(reason);
-                Ok(None)
+                Ok(Vec::new())
             }
             _ => Err(Untranslated::Event),
         }
     }
 
-    /// The next chunk a stream owes its caller after `message_stop`: an empty
-    /// argument object for each completed call that streamed no text, then the
-    /// finish reason. `None` before `message_stop` and once all are taken.
+    /// The next events a stream owes its caller after `message_stop`, with the
+    /// usage its events `merged`, or none before `message_stop` and once all are
+    /// taken.
     ///
-    /// Each call builds one chunk, so the caller delivers it before the next
-    /// one exists.
-    pub(crate) fn tail(&mut self) -> Option<OpenAiChatStreamChunk> {
+    /// Chat receives an empty argument object for each completed call that
+    /// streamed no text, then the finish reason. Responses receives what closes
+    /// each item still open, then the finished response.
+    ///
+    /// Each call builds one chunk, or one item's events, so the caller delivers
+    /// them before the next exist.
+    pub(crate) fn tail(&mut self, merged: &Value) -> Vec<Translated> {
         let Phase::Ending(reason) = self.phase else {
-            return None;
+            return Vec::new();
         };
+        if let Writer::Responses(items) = &mut self.writer {
+            let usage = AnthropicUsage::deserialize(merged)
+                .map_or(Value::Null, |usage| super::responses::usage(&usage));
+            let (events, last) = items.tail(reason, usage, &self.calls);
+            if last {
+                self.phase = Phase::Finished;
+            }
+            return events.into_iter().map(Translated::Responses).collect();
+        }
         if matches!(reason, "tool_calls" | "stop") {
             while let Some(call) = self.calls.get(self.passed) {
                 let index = self.passed;
                 self.passed += 1;
                 if call.arguments.is_empty() {
-                    return self.fragment(index, "{}".to_owned());
+                    return self.fragment(call.block, index, "{}".to_owned());
                 }
             }
         }
         self.phase = Phase::Finished;
-        self.chat.chunk(0, None, Some(reason))
+        self.chunk(None, Some(reason))
     }
 
-    /// Starts the message, adopting its `id` when it is text.
+    /// Starts the message. Chat adopts its `id` when it is text; a response
+    /// keeps the gateway's own.
     ///
     /// # Errors
     ///
-    /// Returns [`Untranslated`] when `id` exceeds the stream's bound or memory.
+    /// Returns [`Untranslated`] when what the answer keeps from its start
+    /// exceeds the stream's bound or memory.
     fn start(
         &mut self,
         id: Option<Value>,
         kept: &mut Retained,
-    ) -> Result<Option<OpenAiChatStreamChunk>, Untranslated> {
-        if let Some(Value::String(id)) = id {
-            kept.grow(0, id.capacity(), 1)?;
-            self.chat.adopt_id(id);
-        }
+    ) -> Result<Vec<Translated>, Untranslated> {
         self.phase = Phase::Answering;
-        Ok(self.chat.chunk(0, None, None))
+        match &mut self.writer {
+            Writer::Chat(chat) => {
+                if let Some(Value::String(id)) = id {
+                    kept.grow(0, id.capacity(), 1)?;
+                    chat.adopt_id(id);
+                }
+                Ok(self.chunk(None, None))
+            }
+            Writer::Responses(items) => Ok(responses(items.start(kept)?)),
+        }
     }
 
     /// Opens content `block`.
@@ -201,19 +246,23 @@ impl AnthropicStream {
     /// # Errors
     ///
     /// Returns [`Untranslated::Event`] for an index already used, a block with
-    /// no Chat form, a call with input before its deltas, or a call whose `id`
-    /// or name is empty or whose `id` another call has, and what
-    /// [`Retained::grow`] returns.
+    /// no form in the caller's protocol, a call with input before its deltas, or
+    /// a call whose `id` or name is empty or whose `id` another call has, and
+    /// what [`StreamedItems::settle`] and [`Retained::grow`] return.
     fn open(
         &mut self,
         block: u64,
         content: AnthropicContentBlock,
         kept: &mut Retained,
-    ) -> Result<Option<OpenAiChatStreamChunk>, Untranslated> {
+    ) -> Result<Vec<Translated>, Untranslated> {
         if block < self.next {
             return Err(Untranslated::Event);
         }
         self.next = block.checked_add(1).ok_or(Untranslated::Event)?;
+        let mut events = match &mut self.writer {
+            Writer::Chat(_) => Vec::new(),
+            Writer::Responses(items) => responses(items.settle(&self.calls)?),
+        };
         match content {
             AnthropicContentBlock::Text {
                 text,
@@ -224,9 +273,9 @@ impl AnthropicStream {
                 let room = kept.grow(self.texts.capacity(), open + 1, size_of::<u64>())?;
                 self.texts.reserve_exact(room - open);
                 self.texts.push(block);
-                Ok((!text.is_empty())
-                    .then(|| self.chat.chunk(0, Some(text), None))
-                    .flatten())
+                if !text.is_empty() {
+                    events.extend(self.text(block, text, kept)?);
+                }
             }
             AnthropicContentBlock::ToolUse { id, name, input }
                 if input.as_object().is_some_and(Map::is_empty) =>
@@ -245,10 +294,18 @@ impl AnthropicStream {
                     arguments: String::new(),
                     closed: false,
                 });
-                Ok(self.call(index, Some(id), Some(name), String::new()))
+                match &mut self.writer {
+                    Writer::Chat(chat) => {
+                        events.extend(call(chat, index, Some(id), Some(name), String::new()));
+                    }
+                    Writer::Responses(items) => events.push(Translated::Responses(
+                        items.call(block, index, &id, name, kept)?,
+                    )),
+                }
             }
-            _ => Err(Untranslated::Event),
+            _ => return Err(Untranslated::Event),
         }
+        Ok(events)
     }
 
     /// Relays `delta` of open content `block`. An argument fragment is not
@@ -263,10 +320,10 @@ impl AnthropicStream {
         block: u64,
         delta: AnthropicDelta,
         kept: &mut Retained,
-    ) -> Result<Option<OpenAiChatStreamChunk>, Untranslated> {
+    ) -> Result<Vec<Translated>, Untranslated> {
         match delta {
             AnthropicDelta::TextDelta { text } if self.texts.contains(&block) => {
-                Ok(self.chat.chunk(0, Some(text), None))
+                self.text(block, text, kept)
             }
             AnthropicDelta::InputJsonDelta { partial_json } => {
                 let (index, call) = self.open_call(block)?;
@@ -275,7 +332,7 @@ impl AnthropicStream {
                 let room = kept.grow(call.arguments.capacity(), needed, 1)?;
                 call.arguments.reserve_exact(room - held);
                 call.arguments.push_str(&partial_json);
-                Ok(self.fragment(index, partial_json))
+                Ok(self.fragment(block, index, partial_json))
             }
             _ => Err(Untranslated::Event),
         }
@@ -287,6 +344,9 @@ impl AnthropicStream {
     ///
     /// Returns [`Untranslated::Event`] when `block` is not open.
     fn close(&mut self, block: u64, kept: &mut Retained) -> Result<(), Untranslated> {
+        if let Writer::Responses(items) = &mut self.writer {
+            items.end(block);
+        }
         if let Some(open) = self.texts.iter().position(|text| *text == block) {
             self.texts.swap_remove(open);
             return Ok(());
@@ -336,38 +396,80 @@ impl AnthropicStream {
             .ok_or(Untranslated::Event)
     }
 
-    /// Chunk adding argument `text` to the call at `index`.
-    fn fragment(&mut self, index: usize, text: String) -> Option<OpenAiChatStreamChunk> {
-        self.call(index, None, None, text)
+    /// Relays `text` of `block`.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`StreamedItems::text`] returns; Chat keeps no text.
+    fn text(
+        &mut self,
+        block: u64,
+        text: String,
+        kept: &mut Retained,
+    ) -> Result<Vec<Translated>, Untranslated> {
+        match &mut self.writer {
+            Writer::Chat(_) => Ok(self.chunk(Some(text), None)),
+            Writer::Responses(items) => Ok(responses(items.text(block, &text, kept)?)),
+        }
     }
 
-    /// Chunk carrying one fragment of the call at `index`: its `id` and
-    /// function `name` when it opens, and argument `text`. Calls belong to
-    /// choice 0, the only one Anthropic answers.
-    ///
-    /// Returns `None` for an index past what the wire carries.
-    fn call(
-        &mut self,
-        index: usize,
-        id: Option<String>,
-        name: Option<String>,
-        text: String,
-    ) -> Option<OpenAiChatStreamChunk> {
-        let call = OpenAiToolCallDelta {
-            index: u32::try_from(index).ok()?,
-            kind: id.is_some().then(|| "function".to_owned()),
-            id,
-            function: Some(OpenAiToolFunctionCallDelta {
-                name,
-                arguments: Some(text),
-            }),
-        };
-        let delta = OpenAiChatChoiceDelta {
-            tool_calls: Some(vec![call]),
-            ..OpenAiChatChoiceDelta::default()
-        };
-        self.chat.delta(0, delta, None)
+    /// Relays argument `text` of the call at `index`, which `block` carries.
+    fn fragment(&mut self, block: u64, index: usize, text: String) -> Vec<Translated> {
+        match &mut self.writer {
+            Writer::Chat(chat) => call(chat, index, None, None, text).into_iter().collect(),
+            Writer::Responses(items) => items
+                .arguments(block, &text)
+                .map(Translated::Responses)
+                .into_iter()
+                .collect(),
+        }
     }
+
+    /// The Chat chunk carrying `content` and `finish`, or none for Responses.
+    /// Anthropic answers choice 0 alone.
+    fn chunk(&mut self, content: Option<String>, finish: Option<&str>) -> Vec<Translated> {
+        match &mut self.writer {
+            Writer::Chat(chat) => chat
+                .chunk(0, content, finish)
+                .map(Translated::Chat)
+                .into_iter()
+                .collect(),
+            Writer::Responses(_) => Vec::new(),
+        }
+    }
+}
+
+/// Wraps Responses `events` for the relay.
+fn responses(events: Vec<Value>) -> Vec<Translated> {
+    events.into_iter().map(Translated::Responses).collect()
+}
+
+/// Chunk of `chat` carrying one fragment of the call at `index`: its `id` and
+/// function `name` when it opens, and argument `text`. Calls belong to choice 0,
+/// the only one Anthropic answers.
+///
+/// Returns `None` for an index past what the wire carries.
+fn call(
+    chat: &mut ChatChunks,
+    index: usize,
+    id: Option<String>,
+    name: Option<String>,
+    text: String,
+) -> Option<Translated> {
+    let call = OpenAiToolCallDelta {
+        index: u32::try_from(index).ok()?,
+        kind: id.is_some().then(|| "function".to_owned()),
+        id,
+        function: Some(OpenAiToolFunctionCallDelta {
+            name,
+            arguments: Some(text),
+        }),
+    };
+    let delta = OpenAiChatChoiceDelta {
+        tool_calls: Some(vec![call]),
+        ..OpenAiChatChoiceDelta::default()
+    };
+    chat.delta(0, delta, None).map(Translated::Chat)
 }
 
 /// Decodes a present event `member`.

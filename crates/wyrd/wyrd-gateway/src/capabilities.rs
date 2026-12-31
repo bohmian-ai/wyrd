@@ -36,14 +36,18 @@ const OPERATIONS: [GatewayOperation; 8] = [
     GatewayOperation::Decisions,
 ];
 
-/// Feature combinations judged for a Chat Completions request, each after the
-/// smaller ones it contains, so a refusal is reported at its smallest.
-const COMBINATIONS: [&[GatewayFeature]; 18] = {
+/// Feature combinations judged for a Chat Completions or Responses request,
+/// each after the smaller ones it contains, so a refusal is reported at its
+/// smallest. The first is the request without any: a model refusing that does
+/// not accept the operation at all.
+const COMBINATIONS: [&[GatewayFeature]; 20] = {
     use GatewayFeature as F;
     [
+        &[],
         &[F::Conversation],
         &[F::Streaming],
         &[F::UnboundedOutput],
+        &[F::StoredOutput],
         &[F::FunctionTools],
         &[F::StrictTools],
         &[F::JsonObject],
@@ -63,12 +67,12 @@ const COMBINATIONS: [&[GatewayFeature]; 18] = {
 };
 
 /// One Chat Completions request per entry of [`COMBINATIONS`], built once.
-static CHAT_REQUESTS: LazyLock<Vec<RequestJson>> = LazyLock::new(|| {
-    COMBINATIONS
-        .iter()
-        .map(|features| chat_request(features))
-        .collect()
-});
+static CHAT_REQUESTS: LazyLock<Vec<RequestJson>> =
+    LazyLock::new(|| COMBINATIONS.iter().map(|f| chat_request(f)).collect());
+
+/// One Responses request per entry of [`COMBINATIONS`], built once.
+static RESPONSES_REQUESTS: LazyLock<Vec<RequestJson>> =
+    LazyLock::new(|| COMBINATIONS.iter().map(|f| responses_request(f)).collect());
 
 /// A bounded Chat Completions request using exactly `features`.
 ///
@@ -83,13 +87,43 @@ fn chat_request(features: &[GatewayFeature]) -> RequestJson {
         "max_completion_tokens": 16,
     });
     for feature in features {
-        apply(*feature, &mut body);
+        if let Some((member, value)) = chat_member(*feature) {
+            body[member] = value;
+        }
     }
     body.into()
 }
 
-/// Adds `feature` to a request [`chat_request`] is building.
-fn apply(feature: GatewayFeature, body: &mut Value) {
+/// A bounded, stateless Responses request using exactly `features`.
+fn responses_request(features: &[GatewayFeature]) -> RequestJson {
+    let mut body = json!({"model": "m", "input": "hi", "max_output_tokens": 16, "store": false});
+    for feature in features {
+        if let Some((member, value)) = responses_member(*feature) {
+            body[member] = value;
+        }
+    }
+    body.into()
+}
+
+/// The member that adds `feature` to a request of either kind, or `None` for a
+/// feature the two write differently.
+fn shared_member(feature: GatewayFeature) -> Option<(&'static str, Value)> {
+    Some(match feature {
+        GatewayFeature::Streaming => ("stream", json!(true)),
+        GatewayFeature::StoredOutput => ("store", json!(true)),
+        GatewayFeature::ToolChoiceAuto => ("tool_choice", json!("auto")),
+        GatewayFeature::ToolChoiceNone => ("tool_choice", json!("none")),
+        GatewayFeature::ToolChoiceRequired => ("tool_choice", json!("required")),
+        GatewayFeature::ParallelToolCalls => ("parallel_tool_calls", json!(true)),
+        GatewayFeature::SequentialToolCalls => ("parallel_tool_calls", json!(false)),
+        GatewayFeature::PromptCacheKey => ("prompt_cache_key", json!("k")),
+        _ => return None,
+    })
+}
+
+/// The member that adds `feature` to a [`chat_request`], or `None` when the
+/// request has it as it is.
+fn chat_member(feature: GatewayFeature) -> Option<(&'static str, Value)> {
     let tool = |strict: bool| {
         let mut function = json!({"name": "f", "parameters": {"type": "object"}});
         if strict {
@@ -97,22 +131,15 @@ fn apply(feature: GatewayFeature, body: &mut Value) {
         }
         json!([{"type": "function", "function": function}])
     };
-    let (member, value) = match feature {
-        GatewayFeature::KeyedQuestions => return,
+    Some(match feature {
         GatewayFeature::Conversation => ("messages", json!([{"role": "user", "content": "hi"}])),
-        GatewayFeature::Streaming => ("stream", json!(true)),
         GatewayFeature::UnboundedOutput => ("max_completion_tokens", Value::Null),
         GatewayFeature::FunctionTools => ("tools", tool(false)),
         GatewayFeature::StrictTools => ("tools", tool(true)),
-        GatewayFeature::ToolChoiceAuto => ("tool_choice", json!("auto")),
-        GatewayFeature::ToolChoiceNone => ("tool_choice", json!("none")),
-        GatewayFeature::ToolChoiceRequired => ("tool_choice", json!("required")),
         GatewayFeature::ToolChoiceNamed => (
             "tool_choice",
             json!({"type": "function", "function": {"name": "f"}}),
         ),
-        GatewayFeature::ParallelToolCalls => ("parallel_tool_calls", json!(true)),
-        GatewayFeature::SequentialToolCalls => ("parallel_tool_calls", json!(false)),
         GatewayFeature::JsonObject => ("response_format", json!({"type": "json_object"})),
         GatewayFeature::JsonSchema => (
             "response_format",
@@ -125,9 +152,35 @@ fn apply(feature: GatewayFeature, body: &mut Value) {
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
             ]}]),
         ),
-        GatewayFeature::PromptCacheKey => ("prompt_cache_key", json!("k")),
-    };
-    body[member] = value;
+        shared => return shared_member(shared),
+    })
+}
+
+/// The member that adds `feature` to a [`responses_request`], or `None` when
+/// the request has it as it is.
+fn responses_member(feature: GatewayFeature) -> Option<(&'static str, Value)> {
+    let tool = |strict: bool| json!([{"type": "function", "name": "f", "parameters": {"type": "object"}, "strict": strict}]);
+    Some(match feature {
+        GatewayFeature::UnboundedOutput => ("max_output_tokens", Value::Null),
+        GatewayFeature::FunctionTools => ("tools", tool(false)),
+        GatewayFeature::StrictTools => ("tools", tool(true)),
+        GatewayFeature::ToolChoiceNamed => {
+            ("tool_choice", json!({"type": "function", "name": "f"}))
+        }
+        GatewayFeature::JsonObject => ("text", json!({"format": {"type": "json_object"}})),
+        GatewayFeature::JsonSchema => (
+            "text",
+            json!({"format": {"type": "json_schema", "name": "s", "schema": {"type": "object"}}}),
+        ),
+        GatewayFeature::ReasoningEffort => ("reasoning", json!({"effort": "low"})),
+        GatewayFeature::ImageInput => (
+            "input",
+            json!([{"role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+            ]}]),
+        ),
+        shared => return shared_member(shared),
+    })
 }
 
 impl PreparedDeployment {
@@ -153,22 +206,29 @@ impl PreparedDeployment {
                         .protocol(operation)
                         .dialects(operation)
                         .iter()
-                        .map(move |dialect| self.interface(model, facts, *dialect, operation))
+                        .filter_map(move |dialect| {
+                            self.interface(model, facts, *dialect, operation)
+                        })
                 })
                 .collect(),
         }
     }
 
-    /// Describes one dialect and operation of `model`.
+    /// Describes one dialect and operation of `model`, or `None` when routing
+    /// refuses it for this model whatever the request asks.
     fn interface(
         &self,
         model: &ModelId,
         facts: Option<&'static ModelFacts>,
         dialect: GatewayDialect,
         operation: GatewayOperation,
-    ) -> GatewayOperationCapabilities {
+    ) -> Option<GatewayOperationCapabilities> {
+        let refused = self.refusals(model, dialect, operation);
+        if refused.iter().any(|refusal| refusal.features.is_empty()) {
+            return None;
+        }
         let reviewed = facts.and_then(|facts| facts.interface(dialect, operation));
-        GatewayOperationCapabilities {
+        Some(GatewayOperationCapabilities {
             dialect,
             operation,
             input_modalities: reviewed.map(|reviewed| reviewed.input_modalities.to_vec()),
@@ -183,33 +243,38 @@ impl PreparedDeployment {
                     features: combination.features().to_vec(),
                 })
                 .collect(),
-            refused: self.refusals(model, dialect, operation),
-        }
+            refused,
+        })
     }
 
-    /// The smallest feature combinations this deployment refuses for `model`.
+    /// The smallest feature combinations this deployment refuses for `model`;
+    /// the empty one alone when it refuses every request.
     ///
-    /// A Chat Completions request is judged by [`check`], as a call is. Every
-    /// other body is the supplier's own to judge, except that an operation
-    /// which never streams refuses streaming.
+    /// A Chat Completions or Responses request is judged by [`check`], as a
+    /// call is. Every other body is the supplier's own to judge, except that an
+    /// operation which never streams refuses streaming.
     fn refusals(
         &self,
         model: &ModelId,
         dialect: GatewayDialect,
         operation: GatewayOperation,
     ) -> Vec<GatewayRefusedCombination> {
-        if (dialect, operation) != (GatewayDialect::OpenAi, GatewayOperation::ChatCompletions) {
-            return match crate::adapter::streams(operation) {
-                Ok(()) => Vec::new(),
-                Err(error) => vec![GatewayRefusedCombination {
-                    features: vec![GatewayFeature::Streaming],
-                    field: error.field,
-                    reason: error.reason,
-                }],
-            };
-        }
+        let requests = match (dialect, operation) {
+            (GatewayDialect::OpenAi, GatewayOperation::ChatCompletions) => &CHAT_REQUESTS,
+            (GatewayDialect::OpenAi, GatewayOperation::Responses) => &RESPONSES_REQUESTS,
+            _ => {
+                return match crate::adapter::streams(operation) {
+                    Ok(()) => Vec::new(),
+                    Err(error) => vec![GatewayRefusedCombination {
+                        features: vec![GatewayFeature::Streaming],
+                        field: error.field,
+                        reason: error.reason,
+                    }],
+                };
+            }
+        };
         let mut refused: Vec<GatewayRefusedCombination> = Vec::new();
-        for (features, body) in COMBINATIONS.iter().zip(CHAT_REQUESTS.iter()) {
+        for (features, body) in COMBINATIONS.iter().zip(requests.iter()) {
             let known = refused
                 .iter()
                 .any(|smaller| smaller.features.iter().all(|f| features.contains(f)));
@@ -270,8 +335,9 @@ mod tests {
             .collect()
     }
 
-    /// Discovery lists a dialect for an operation exactly when the gateway
-    /// accepts a valid body of it there.
+    /// Discovery lists a dialect for an operation of a model exactly when the
+    /// gateway accepts a valid body of it there, so an Anthropic model not
+    /// reviewed for Responses never lists it.
     ///
     /// # Panics
     /// Panics when a listed dialect is refused or an accepted one is missing.
@@ -306,9 +372,10 @@ mod tests {
                 decisions_body().into(),
             ),
         ];
-        let model = ModelId::new("m").expect("model");
-        for adapter in adapters() {
-            let (deployment, item) = described(&adapter, "m");
+        let models = ["m", "claude-sonnet-4-6"];
+        for (adapter, name) in adapters().iter().flat_map(|a| models.map(|m| (a, m))) {
+            let model = ModelId::new(name).expect("model");
+            let (deployment, item) = described(adapter, name);
             for operation in [
                 GatewayOperation::ChatCompletions,
                 GatewayOperation::Responses,
@@ -316,13 +383,20 @@ mod tests {
                 GatewayOperation::Decisions,
             ] {
                 for (dialect, ingress, body) in &requests {
+                    let stateless = responses_request(&[]);
+                    let responses = (*dialect, operation)
+                        == (GatewayDialect::OpenAi, GatewayOperation::Responses);
+                    let body = if responses { &stateless } else { body };
                     let accepted =
                         check(*ingress, operation, false, body, &deployment, &model, None).is_ok();
                     let listed = item
                         .operations
                         .iter()
                         .any(|entry| (entry.dialect, entry.operation) == (*dialect, operation));
-                    assert_eq!(listed, accepted, "{adapter} {operation:?} {dialect:?}");
+                    assert_eq!(
+                        listed, accepted,
+                        "{adapter} {name} {operation:?} {dialect:?}"
+                    );
                 }
             }
         }
@@ -339,8 +413,9 @@ mod tests {
         use GatewayFeature as F;
         let (_, reviewed) = described(&json!("anthropic"), "claude-sonnet-4-6");
         let (_, sibling) = described(&json!("anthropic"), "claude-sonnet-5");
-        let shared: [&[F]; 6] = [
+        let shared: [&[F]; 7] = [
             &[F::UnboundedOutput],
+            &[F::StoredOutput],
             &[F::StrictTools],
             &[F::JsonObject],
             &[F::ReasoningEffort],
@@ -348,12 +423,12 @@ mod tests {
             &[F::Streaming, F::FunctionTools],
         ];
         assert_eq!(refused(&sibling, 0), shared);
-        assert_eq!(refused(&reviewed, 0)[..5], shared[..5]);
+        assert_eq!(refused(&reviewed, 0)[..6], shared[..6]);
         let combined: [&[F]; 2] = [
             &[F::Streaming, F::FunctionTools, F::JsonSchema],
             &[F::Streaming, F::FunctionTools, F::ImageInput],
         ];
-        assert_eq!(refused(&reviewed, 0)[5..], combined);
+        assert_eq!(refused(&reviewed, 0)[6..], combined);
         assert_eq!(reviewed.operations[0].verified.len(), 1);
         assert_eq!(reviewed.operations[0].context_tokens, Some(1_000_000));
         assert_eq!(reviewed.operations[0].max_output_tokens, Some(128_000));
@@ -375,6 +450,38 @@ mod tests {
         let (_, compatible) = described(&adapters()[5], "claude-sonnet-4-6");
         assert!(compatible.operations.iter().all(|o| o.verified.is_empty()));
         assert!(refused(&compatible, 0).is_empty(), "unjudged, so unknown");
+    }
+
+    /// The reviewed Anthropic model publishes stateless Responses, streamed with
+    /// tools, and refuses a stored answer by the member that asks for it.
+    ///
+    /// # Panics
+    /// Panics when the entry is missing or tells anything else.
+    #[test]
+    fn the_reviewed_model_lists_stateless_responses() {
+        use GatewayFeature as F;
+        let (_, item) = described(&json!("anthropic"), "claude-sonnet-4-6");
+        let entry = item
+            .operations
+            .iter()
+            .position(|entry| entry.operation == GatewayOperation::Responses)
+            .expect("listed");
+        let verified = &item.operations[entry].verified[0].features;
+        for feature in [F::StatelessReplay, F::Streaming, F::FunctionTools] {
+            assert!(verified.contains(&feature), "{feature:?}");
+        }
+        let expected: [&[F]; 8] = [
+            &[F::UnboundedOutput],
+            &[F::StoredOutput],
+            &[F::StrictTools],
+            &[F::JsonObject],
+            &[F::JsonSchema],
+            &[F::ReasoningEffort],
+            &[F::ImageInput],
+            &[F::PromptCacheKey],
+        ];
+        assert_eq!(refused(&item, entry), expected);
+        assert_eq!(item.operations[entry].refused[1].field, "store");
     }
 
     /// Jev answers keyed questions only: free-form chat and streaming are

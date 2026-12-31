@@ -19,7 +19,7 @@ use super::{
 };
 use crate::PreparedDeployment;
 use crate::adapter::{
-    Answer, HttpProviderDispatch, Unmapped, complete, holds_encoded_secret, without_secret,
+    Answer, Caller, HttpProviderDispatch, Unmapped, complete, holds_encoded_secret, without_secret,
 };
 use crate::credential::ProviderSecret;
 use crate::engine::{
@@ -107,7 +107,7 @@ fn raw_metadata_usage_matches_selected_capture_without_materializing_content() {
             complete(
                 Answer::Native(body.clone()),
                 wire,
-                false,
+                Caller::Native,
                 capture,
                 "id",
                 "m",
@@ -206,7 +206,14 @@ fn native_response_validation_preserves_usage_capture_and_answer_bytes() {
             let mut text = String::with_capacity(body.len() + 64);
             text.push_str(body);
             let (backing, capacity) = (text.as_ptr(), text.capacity());
-            let single = complete(Answer::Native(text), wire, false, capture, "id", "m");
+            let single = complete(
+                Answer::Native(text),
+                wire,
+                Caller::Native,
+                capture,
+                "id",
+                "m",
+            );
             let kept = matches!(&single, Ok((answer, ..)) if answer.get().as_ptr() == backing);
             let single: Mapped = match single {
                 Ok((answer, usage, decoded)) => {
@@ -481,7 +488,7 @@ async fn selected_capture_is_scrubbed_bounded_and_leaves_answers_unchanged() {
         let (bytes, mapped, decoded) = complete(
             Answer::Native(answer.clone()),
             Wire::OpenAi,
-            false,
+            Caller::Native,
             selected,
             "c1",
             "m",

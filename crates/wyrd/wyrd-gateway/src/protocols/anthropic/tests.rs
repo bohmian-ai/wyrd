@@ -89,7 +89,7 @@ async fn openai_chat_translates_to_anthropic_and_back() {
 }
 
 /// The deployment of the model streamed tools are verified on.
-fn verified() -> PreparedDeployment {
+pub(crate) fn verified() -> PreparedDeployment {
     deployment(
         "anthropic/claude-sonnet-4-6",
         json!("anthropic"),
@@ -112,32 +112,32 @@ fn tool_turn(extra: &Value) -> Value {
 }
 
 /// A `tool_use` block start.
-fn call(index: u64, id: &str, name: &str) -> Value {
+pub(crate) fn call(index: u64, id: &str, name: &str) -> Value {
     json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}})
 }
 
 /// An argument fragment of block `index`.
-fn fragment(index: u64, text: &str) -> Value {
+pub(crate) fn fragment(index: u64, text: &str) -> Value {
     json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": text}})
 }
 
 /// The end of block `index`.
-fn end(index: u64) -> Value {
+pub(crate) fn end(index: u64) -> Value {
     json!({"type": "content_block_stop", "index": index})
 }
 
 /// The message start, counting output before any is generated.
-fn start() -> Value {
+pub(crate) fn start() -> Value {
     json!({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 10, "output_tokens": 1}}})
 }
 
 /// The start of text block `index`.
-fn text(index: u64) -> Value {
+pub(crate) fn text(index: u64) -> Value {
     json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}})
 }
 
 /// The stop reason with its final output count.
-fn stop(reason: &str) -> Value {
+pub(crate) fn stop(reason: &str) -> Value {
     json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": 9}})
 }
 
@@ -473,6 +473,7 @@ async fn dispatched(body: &Value) -> (AttemptResult, Vec<Value>) {
     events(&server, "/v1/messages", "").await;
     let result = attempt_mode(
         &dispatch(&server),
+        GatewayOperation::ChatCompletions,
         IngressDialect::OpenAi,
         &verified(),
         Some("key"),

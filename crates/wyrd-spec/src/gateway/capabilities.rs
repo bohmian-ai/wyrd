@@ -269,11 +269,16 @@ pub enum GatewayFeature {
     ParallelToolCalls,
     /// `parallel_tool_calls: false`.
     SequentialToolCalls,
-    /// `response_format` of type `json_object`.
+    /// The supplier may keep the answer: `store: true`, or in Responses no
+    /// `store: false`.
+    StoredOutput,
+    /// `store: false`, with the whole conversation sent in every request.
+    StatelessReplay,
+    /// `response_format`, or Responses `text.format`, of type `json_object`.
     JsonObject,
-    /// `response_format` of type `json_schema`.
+    /// `response_format`, or Responses `text.format`, of type `json_schema`.
     JsonSchema,
-    /// `reasoning_effort`.
+    /// `reasoning_effort`, or Responses `reasoning`.
     ReasoningEffort,
     /// Image content parts.
     ImageInput,

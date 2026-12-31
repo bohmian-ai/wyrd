@@ -2,9 +2,10 @@
 //!
 //! [`openai`], [`anthropic`], [`google`] and [`jev`] each own their format's
 //! checks, tool and schema representation, request encoding, buffered reply,
-//! refusal, stream events and usage. A module may read the `OpenAI` Chat
-//! Completions form it translates from or to, through [`openai::chat`] and
-//! [`openai::ChatChunks`], and otherwise never reads a peer.
+//! refusal, stream events and usage. A module may read the `OpenAI` form it
+//! translates from or to, Chat Completions through [`openai::chat`] and
+//! [`openai::ChatChunks`] and Responses through [`openai::responses`], and
+//! otherwise never reads a peer.
 //!
 //! [`Wire`] is the closed choice among them. A deployment's provider binding
 //! selects it per operation, and the shared adapter and relay only ask it, so
@@ -17,6 +18,7 @@ pub(crate) mod jev;
 pub(crate) mod openai;
 pub(crate) mod usage;
 
+use serde::Serialize;
 use serde_json::Value;
 use skald_spec::wire::openai_chat::{OpenAiChatStreamChunk, OpenAiUsage};
 use wyrd_spec::error::WyrdError;
@@ -25,8 +27,10 @@ use wyrd_spec::gateway::{GatewayCallOutcome, GatewayDialect, GatewayOperation};
 use wyrd_runtime::resources::ByteCharge;
 
 use anthropic::{AnthropicBetas, AnthropicStream};
-use openai::ChatChunks;
+use openai::{ChatChunks, ResponseWriter};
 use usage::{TokenCounts, UsageSubsets};
+
+use crate::request::RequestJson;
 
 /// Protocol of the request body a caller submitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +152,11 @@ impl Wire {
                 &[GatewayDialect::JevSystemone]
             }
             Self::OpenAi | Self::OpenAiResponses | Self::Jev => &[GatewayDialect::OpenAi],
+            // A native Messages body is a chat call; Responses reaches Anthropic
+            // only through its translation.
+            Self::Anthropic if matches!(operation, GatewayOperation::Responses) => {
+                &[GatewayDialect::OpenAi]
+            }
             Self::Anthropic => &[GatewayDialect::OpenAi, GatewayDialect::AnthropicMessages],
             Self::Google => &[
                 GatewayDialect::OpenAi,
@@ -271,7 +280,7 @@ impl Wire {
 /// Why an upstream event ends a translated stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Untranslated {
-    /// The event has no Chat Completions form, breaks its protocol's order, or
+    /// The event has no form in the caller's protocol, breaks its protocol's order, or
     /// needs more state than one stream may keep.
     Event,
     /// Process memory cannot hold the state the event adds.
@@ -330,59 +339,112 @@ impl Retained {
     }
 }
 
-/// Translation of one upstream stream into Chat Completions chunks, by the
-/// protocol that translates.
-pub(crate) enum ChatStream {
+/// One event of a translated stream, in the caller's protocol.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Translated {
+    /// A Chat Completions chunk.
+    Chat(OpenAiChatStreamChunk),
+    /// A Responses event.
+    Responses(Value),
+}
+
+impl Translated {
+    /// The server-sent event name the caller's protocol gives it, if any.
+    pub(crate) fn name(&self) -> Option<&str> {
+        match self {
+            Self::Chat(_) => None,
+            Self::Responses(event) => event.get("type")?.as_str(),
+        }
+    }
+
+    /// Outcome of the answer this event ends, when its protocol tells one in
+    /// the event itself: a response ends incomplete as well as completed.
+    pub(crate) fn outcome(&self) -> Option<GatewayCallOutcome> {
+        match self {
+            Self::Chat(_) => None,
+            Self::Responses(event) => openai::responses_terminal(event),
+        }
+    }
+}
+
+/// Translation of one upstream stream into the caller's `OpenAI` protocol, by
+/// the protocol that translates.
+pub(crate) enum Translation {
     /// Anthropic Messages, whose events form an ordered lifecycle.
     Anthropic(AnthropicStream),
     /// Google `GenerateContent`, whose events each stand alone.
     Google(ChatChunks),
 }
 
-impl ChatStream {
-    /// Translates a `wire` stream onto `chat`, or `None` when the protocol has
-    /// no translated stream.
-    pub(crate) fn new(wire: Wire, chat: ChatChunks) -> Option<Self> {
-        match wire {
-            Wire::Anthropic => Some(Self::Anthropic(AnthropicStream::new(chat))),
-            Wire::Google => Some(Self::Google(chat)),
-            Wire::OpenAi | Wire::OpenAiResponses | Wire::Jev | Wire::GoogleDecisions => None,
+impl Translation {
+    /// Translates a `wire` stream answering the `OpenAI` `body` of `operation`
+    /// into the answer `id` of `model`, or `None` when the protocol has no
+    /// translated stream for it.
+    pub(crate) fn new(
+        wire: Wire,
+        operation: GatewayOperation,
+        body: &RequestJson,
+        id: String,
+        model: &str,
+    ) -> Option<Self> {
+        match (wire, operation) {
+            (Wire::Anthropic, GatewayOperation::Responses) => Some(Self::Anthropic(
+                AnthropicStream::responses(ResponseWriter::for_body(body, id, model)),
+            )),
+            (Wire::Anthropic, _) => Some(Self::Anthropic(AnthropicStream::new(
+                ChatChunks::for_body(body, id, model),
+            ))),
+            (Wire::Google, _) => Some(Self::Google(ChatChunks::for_body(body, id, model))),
+            (Wire::OpenAi | Wire::OpenAiResponses | Wire::Jev | Wire::GoogleDecisions, _) => None,
         }
     }
 
-    /// Chunks of one stream `event`, whose lasting state is charged to `kept`.
+    /// The protocol the caller reads.
+    pub(crate) const fn caller(&self) -> Wire {
+        match self {
+            Self::Anthropic(stream) if stream.chat().is_none() => Wire::OpenAiResponses,
+            Self::Anthropic(_) | Self::Google(_) => Wire::OpenAi,
+        }
+    }
+
+    /// The caller's events of one stream `event`, whose lasting state is charged
+    /// to `kept`.
     ///
     /// # Errors
     ///
-    /// Returns [`Untranslated`] when the event has no chat representation or
-    /// its state cannot be kept.
+    /// Returns [`Untranslated`] when the event has no representation in the
+    /// caller's protocol or its state cannot be kept.
     pub(crate) fn event(
         &mut self,
         event: Value,
         kept: &mut Retained,
-    ) -> Result<Vec<OpenAiChatStreamChunk>, Untranslated> {
+    ) -> Result<Vec<Translated>, Untranslated> {
         match self {
-            Self::Anthropic(stream) => Ok(stream.event(event, kept)?.into_iter().collect()),
-            Self::Google(chat) => google::chunks(chat, event).ok_or(Untranslated::Event),
+            Self::Anthropic(stream) => stream.event(event, kept),
+            Self::Google(chat) => google::chunks(chat, event)
+                .map(|chunks| chunks.into_iter().map(Translated::Chat).collect())
+                .ok_or(Untranslated::Event),
         }
     }
 
-    /// The next chunk owed after the upstream terminator, one at a time, or
-    /// `None` when none is left.
-    pub(crate) fn tail(&mut self) -> Option<OpenAiChatStreamChunk> {
+    /// The next events owed after the upstream terminator, with the stream's
+    /// `merged` usage, or none when none is left.
+    pub(crate) fn tail(&mut self, merged: &Value) -> Vec<Translated> {
         match self {
-            Self::Anthropic(stream) => stream.tail(),
-            Self::Google(_) => None,
+            Self::Anthropic(stream) => stream.tail(merged),
+            Self::Google(_) => Vec::new(),
         }
     }
 
-    /// Final usage chunk from the stream's `merged` usage, when the caller
+    /// Final Chat usage chunk from the stream's `merged` usage, when the caller
     /// asked for one and the usage decodes.
-    pub(crate) fn usage(&self, merged: &Value) -> Option<OpenAiChatStreamChunk> {
+    pub(crate) fn usage(&self, merged: &Value) -> Option<Translated> {
         match self {
-            Self::Anthropic(stream) => stream.chat().usage(Wire::Anthropic, merged),
+            Self::Anthropic(stream) => stream.chat()?.usage(Wire::Anthropic, merged),
             Self::Google(chat) => chat.usage(Wire::Google, merged),
         }
+        .map(Translated::Chat)
     }
 }
 

@@ -17,8 +17,8 @@ use wyrd_spec::gateway::{
 use wyrd_spec::ids::ProviderDeploymentName;
 
 use crate::adapter::{check, represent};
-use crate::protocols::openai::chat;
 use crate::protocols::openai::media::MediaRequest;
+use crate::protocols::openai::{self, responses};
 use crate::protocols::{IngressDialect, UnsupportedRequest, Wire};
 use crate::request::RequestJson;
 use crate::snapshot::{GatewayTenantSnapshot, PreparedDeployment};
@@ -173,6 +173,10 @@ impl CallPlan {
     /// matter of representation: it refuses the call as [`Self::check_history`]
     /// describes instead of moving it to a fallback.
     ///
+    /// A Responses body that refers to state its provider holds is first
+    /// [pinned](Self::pin) to the requested deployment: no other one has that
+    /// state, so a fallback could only fail or answer without it.
+    ///
     /// # Errors
     ///
     /// Returns the first [`UnsupportedRequest`] when no candidate can
@@ -186,6 +190,9 @@ impl CallPlan {
         media: Option<&MediaRequest>,
     ) -> Result<(), UnsupportedRequest> {
         let operation = self.operation;
+        if operation == GatewayOperation::Responses && responses::holds_state(body) {
+            self.pin(&self.requested.deployment.clone());
+        }
         // One verdict on the history serves every candidate.
         let represents = match self.check_history(ingress, body) {
             Ok(true) => represent,
@@ -219,8 +226,8 @@ impl CallPlan {
         }
     }
 
-    /// Checks the tool history of a Chat Completions `body` that Anthropic
-    /// would translate before any native candidate sees it.
+    /// Checks the tool history of an `OpenAI` `body` that Anthropic would
+    /// translate before any native candidate sees it.
     ///
     /// Without it Anthropic alone would drop out and the same malformed history
     /// would reach a later candidate. A plan that starts at a native `OpenAI`
@@ -233,23 +240,22 @@ impl CallPlan {
     ///
     /// # Errors
     ///
-    /// Returns what [`chat::history`] returns.
+    /// Returns what [`openai::history`] returns.
     fn check_history(
         &self,
         ingress: IngressDialect,
         body: &RequestJson,
     ) -> Result<bool, UnsupportedRequest> {
         let translated = ingress == IngressDialect::OpenAi
-            && self.operation == GatewayOperation::ChatCompletions
             && self.candidates.len() > 1
             && self
                 .candidates
                 .iter()
                 .map(|candidate| candidate.deployment.provider().protocol(self.operation))
-                .take_while(|wire| *wire != Wire::OpenAi)
+                .take_while(|wire| !matches!(wire, Wire::OpenAi | Wire::OpenAiResponses))
                 .any(|wire| wire == Wire::Anthropic);
         if translated {
-            chat::history(body)?;
+            openai::history(self.operation, body)?;
         }
         Ok(translated)
     }
@@ -598,6 +604,80 @@ mod tests {
             ["chat/gpt-4o"],
             "an ordinary chat body is not a Jev request"
         );
+    }
+
+    /// A Responses call that refers to state its provider holds stays on the
+    /// requested deployment: it loses every fallback, and a target that cannot
+    /// continue it refuses the call instead of passing it on. A self-contained
+    /// call keeps the fallbacks that can serve it, and a history no provider
+    /// could follow refuses the call instead of moving to one.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a plan keeps another candidate or refuses otherwise.
+    #[test]
+    fn provider_held_responses_state_stays_on_its_deployment() {
+        let anthropic = serde_json::from_value(json!({
+            "name": "claude",
+            "adapter": "anthropic",
+            "auth": {"api_key_header": {"header": "x-api-key", "credential": "key"}},
+        }))
+        .expect("anthropic deployment decodes");
+        let claude = "claude/claude-sonnet-4-6";
+        let snap = snapshot(
+            vec![
+                anthropic,
+                deployment("chat", None, None),
+                deployment("other", None, None),
+            ],
+            json!({"rules": [{"scope": "global", "candidates": [
+                model(claude), model("chat/gpt-4o"), model("other/gpt-4o"),
+            ]}]}),
+        );
+        let retained = |requested: &str, extra: Value| {
+            let mut body =
+                json!({"model": "m", "input": "hi", "max_output_tokens": 8, "store": false});
+            body.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            let mut plan = CallPlan::new(
+                &snap,
+                GatewayCallId::new_v7(),
+                GatewayOperation::Responses,
+                model(requested),
+                None,
+            );
+            let body = RequestJson::from(body);
+            let kept = plan.retain_representable(IngressDialect::OpenAi, false, &body, None);
+            (kept.map_err(|error| error.field), models(&plan))
+        };
+        let native = ["chat/gpt-4o", "other/gpt-4o"].map(str::to_owned);
+        for (member, value) in [
+            ("previous_response_id", json!("resp_1")),
+            ("conversation", json!("conv_1")),
+            ("prompt", json!({"id": "pmpt_1"})),
+        ] {
+            let state = json!({ member: value });
+            assert_eq!(
+                retained("chat/gpt-4o", state.clone()),
+                (Ok(()), vec![native[0].clone()])
+            );
+            assert_eq!(retained(claude, state), (Err(member.to_owned()), vec![]));
+        }
+        let (kept, candidates) = retained("chat/gpt-4o", json!({"previous_response_id": null}));
+        assert_eq!((kept, candidates.len()), (Ok(()), 3));
+        assert_eq!(
+            retained(claude, json!({"store": true})),
+            (Ok(()), native.to_vec()),
+            "a stored call never reaches Anthropic"
+        );
+        let orphan =
+            json!({"input": [{"type": "function_call_output", "call_id": "a", "output": ""}]});
+        assert_eq!(
+            retained(claude, orphan.clone()),
+            (Err("input[0].call_id".to_owned()), vec![])
+        );
+        assert_eq!(retained("chat/gpt-4o", orphan).1, native);
     }
 
     /// Turns no provider could follow, with the message and member at fault

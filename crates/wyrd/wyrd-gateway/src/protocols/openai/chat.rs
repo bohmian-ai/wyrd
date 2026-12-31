@@ -780,11 +780,8 @@ fn malformed(body: &Value) -> UnsupportedRequest {
     )
 }
 
-/// Checks that the tool calls of a conversation and their results pair up.
-///
-/// Every call has a name and an identifier unique across the conversation, and
-/// each turn's calls are answered exactly once, in any order, by the tool
-/// messages right after it. Consecutive assistant messages form one turn.
+/// Checks that the tool calls of a conversation and their results pair up, as
+/// [`Pairing`] requires. Consecutive assistant messages form one turn.
 ///
 /// # Errors
 ///
@@ -792,50 +789,135 @@ fn malformed(body: &Value) -> UnsupportedRequest {
 /// identifier or name, repeats an identifier, or stays unanswered, or the tool
 /// message whose `tool_call_id` matches no waiting call.
 fn pairing(messages: &[Object<HistoryMessage<'_>>]) -> Result<(), UnsupportedRequest> {
-    let refuse = |index: usize, reason: &str| {
-        Err(UnsupportedRequest::new(
-            format!("messages[{index}].tool_calls"),
-            reason,
-        ))
+    let refuse = |error: Unpaired| {
+        let member = match error {
+            Unpaired::Result(_) => "tool_call_id",
+            Unpaired::Call(..) => "tool_calls",
+        };
+        let (index, reason) = error.place();
+        UnsupportedRequest::new(format!("messages[{index}].{member}"), reason)
     };
-    let unanswered = "every tool call must be answered by the tool messages right after it";
-    let mut seen = HashSet::new();
-    let mut waiting = HashSet::new();
-    let mut caller = 0;
-    let mut previous = "";
+    let mut pairing = Pairing::default();
     for (index, Object(message)) in messages.iter().enumerate() {
-        let same_turn = message.role == "assistant" && previous == "assistant";
         if message.role == "tool" {
-            let answers = message.tool_call_id.as_ref();
-            if !answers.is_some_and(|Text(id)| waiting.remove(id.as_ref())) {
-                return Err(UnsupportedRequest::new(
-                    format!("messages[{index}].tool_call_id"),
-                    "must match one unanswered tool call of the preceding assistant message",
-                ));
-            }
-        } else if !waiting.is_empty() && !same_turn {
-            return refuse(caller, unanswered);
+            let id = message.tool_call_id.as_ref().map(|Text(id)| id.as_ref());
+            pairing.result(index, id).map_err(refuse)?;
+        } else {
+            pairing.speak(message.role == "assistant").map_err(refuse)?;
         }
         for Object(call) in message.tool_calls.iter().flatten() {
             let (id, name) = call.identity();
-            if id.is_empty() || name.is_empty() {
-                return refuse(index, "every tool call needs an identifier and a name");
-            }
-            if !seen.insert(id) {
-                return refuse(
-                    index,
-                    "repeats a tool call id used earlier in the conversation",
-                );
-            }
-            waiting.insert(id);
-            caller = index;
+            pairing.call(index, id, name).map_err(refuse)?;
         }
-        previous = message.role.as_ref();
     }
-    if waiting.is_empty() {
+    pairing.finish().map_err(refuse)
+}
+
+/// The one rule on how a conversation's tool calls and results pair up,
+/// whichever `OpenAI` form writes them.
+///
+/// Every call has a name and an identifier unique across the conversation, and
+/// each assistant turn's calls are answered exactly once, in any order, by the
+/// results right after it.
+#[derive(Default)]
+pub(super) struct Pairing<'a> {
+    /// Identifiers of every call so far.
+    seen: HashSet<&'a str>,
+    /// Identifiers of the calls still unanswered.
+    waiting: HashSet<&'a str>,
+    /// Position of the latest call.
+    caller: usize,
+    /// Whether the assistant spoke last, so its turn may go on.
+    assistant: bool,
+}
+
+/// Why a conversation's calls and results do not pair up, with the position of
+/// the message or item at fault.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Unpaired {
+    /// The call there is unusable or unanswered, for this reason.
+    Call(usize, &'static str),
+    /// The result there answers no waiting call.
+    Result(usize),
+}
+
+impl Unpaired {
+    /// The position at fault and the reason.
+    pub(super) const fn place(self) -> (usize, &'static str) {
+        match self {
+            Self::Call(index, reason) => (index, reason),
+            Self::Result(index) => (
+                index,
+                "must match one unanswered tool call of the preceding assistant message",
+            ),
+        }
+    }
+}
+
+impl<'a> Pairing<'a> {
+    /// Reads text of the `assistant`, or of anyone else.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unpaired::Call`] when it starts a new turn while a call waits.
+    pub(super) fn speak(&mut self, assistant: bool) -> Result<(), Unpaired> {
+        let same_turn = assistant && self.assistant;
+        self.assistant = assistant;
+        if same_turn { Ok(()) } else { self.finish() }
+    }
+
+    /// Reads an assistant's call of function `name` at `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unpaired::Call`] for an empty `id` or `name` or a repeated
+    /// `id`.
+    pub(super) fn call(&mut self, index: usize, id: &'a str, name: &str) -> Result<(), Unpaired> {
+        if id.is_empty() || name.is_empty() {
+            return Err(Unpaired::Call(
+                index,
+                "every tool call needs an identifier and a name",
+            ));
+        }
+        if !self.seen.insert(id) {
+            return Err(Unpaired::Call(
+                index,
+                "repeats a tool call id used earlier in the conversation",
+            ));
+        }
+        self.waiting.insert(id);
+        self.caller = index;
         Ok(())
-    } else {
-        refuse(caller, unanswered)
+    }
+
+    /// Reads the result at `index` of the call `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unpaired::Result`] when `id` is missing or no such call waits.
+    pub(super) fn result(&mut self, index: usize, id: Option<&str>) -> Result<(), Unpaired> {
+        self.assistant = false;
+        if id.is_some_and(|id| self.waiting.remove(id)) {
+            Ok(())
+        } else {
+            Err(Unpaired::Result(index))
+        }
+    }
+
+    /// Ends the turn, or the conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unpaired::Call`] naming the latest call when one still waits.
+    pub(super) fn finish(&self) -> Result<(), Unpaired> {
+        if self.waiting.is_empty() {
+            Ok(())
+        } else {
+            Err(Unpaired::Call(
+                self.caller,
+                "every tool call must be answered by the tool messages right after it",
+            ))
+        }
     }
 }
 
@@ -864,9 +946,12 @@ pub(crate) fn arguments(
 /// Returns [`UnsupportedRequest`] for arguments that are not a JSON object,
 /// which [`arguments`] rejects first.
 pub(crate) fn arguments_value(call: &OpenAiToolCall) -> Result<Value, UnsupportedRequest> {
-    serde_json::from_str::<Map<String, Value>>(&call.function.arguments)
-        .map(Value::Object)
-        .map_err(|_| not_replayable("messages"))
+    object(&call.function.arguments).ok_or_else(|| not_replayable("messages"))
+}
+
+/// Call arguments `text` decoded, or `None` when they are not a JSON object.
+pub(crate) fn object(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok().map(Value::Object)
 }
 
 /// The rejection of a tool call below `field` that cannot be replayed.

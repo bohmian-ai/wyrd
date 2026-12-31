@@ -4,12 +4,14 @@
 //! A caller's `OpenAI` body reaches an `OpenAI`-protocol provider unchanged,
 //! so this module checks requests and reads answers without rebuilding either.
 //! [`chat`] also reads a Chat Completions request for the protocols that
-//! translate it, and [`ChatChunks`] writes their streams back.
+//! translate it, and [`ChatChunks`] writes their streams back. [`responses`]
+//! does both for a Responses request.
 
 pub(crate) mod batch;
 pub(crate) mod chat;
 pub(crate) mod embeddings;
 pub(crate) mod media;
+pub(crate) mod responses;
 mod stream;
 mod usage;
 
@@ -21,6 +23,7 @@ use wyrd_spec::gateway::openai::{OpenAiError, OpenAiErrorEnvelope};
 use super::UnsupportedRequest;
 use crate::request::RequestJson;
 
+pub(crate) use responses::ResponseWriter;
 pub(crate) use stream::{
     ChatChunks, DONE_FRAME, chat_error_frame, chat_terminal, event_usage, has_content,
     responses_error_frame, responses_terminal,
@@ -41,6 +44,24 @@ pub(crate) fn check(
         embeddings::check(body)?;
     }
     Ok(())
+}
+
+/// Checks the history a translated `body` of `operation` replays: that a caller
+/// could have received it, whichever provider serves the call.
+///
+/// # Errors
+///
+/// Returns what [`responses::history`] returns for a Responses body, and
+/// otherwise what [`chat::history`] returns.
+pub(crate) fn history(
+    operation: GatewayOperation,
+    body: &RequestJson,
+) -> Result<(), UnsupportedRequest> {
+    if operation == GatewayOperation::Responses {
+        responses::history(body)
+    } else {
+        chat::history(body)
+    }
 }
 
 /// Whether a body of `operation` names its model. A batch body does not; its

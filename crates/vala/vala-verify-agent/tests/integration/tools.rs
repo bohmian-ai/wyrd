@@ -9,7 +9,7 @@ use skald_prompt::{
     AnthropicOptions, GeminiOptions, OpenAiResponsesOptions, anthropic, gemini, openai_responses,
 };
 use skald_spec::wire::openai_chat::{
-    OpenAiChatChoice, OpenAiChatMessage, OpenAiChatResponse, OpenAiToolCall, OpenAiToolFunctionCall,
+    OpenAiChatChoice, OpenAiChatMessage, OpenAiChatResponse, OpenAiToolCall,
 };
 use skald_spec::{ProviderName, ProviderRequest, ProviderResponse};
 use skald_tool::{AgentTool, ToolError, ToolRegistry};
@@ -420,14 +420,11 @@ async fn a_grown_catalog_leaves_the_prepared_request_unchanged() {
                 index: 0,
                 message: OpenAiChatMessage {
                     role: "assistant".to_owned(),
-                    tool_calls: Some(vec![OpenAiToolCall {
-                        id: "call_search".to_owned(),
-                        kind: "function".to_owned(),
-                        function: OpenAiToolFunctionCall {
-                            name: "wyrd_search_tools".to_owned(),
-                            arguments: json!({"query": "sentinel", "limit": 5}).to_string(),
-                        },
-                    }]),
+                    tool_calls: Some(vec![OpenAiToolCall::function(
+                        "call_search".to_owned(),
+                        "wyrd_search_tools".to_owned(),
+                        json!({"query": "sentinel", "limit": 5}).to_string(),
+                    )]),
                     ..Default::default()
                 },
                 finish_reason: Some("tool_calls".to_owned()),

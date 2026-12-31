@@ -1,6 +1,6 @@
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::wire::common::{SharedObjectSchema, TokenUsage};
@@ -477,13 +477,31 @@ crate::wire_contract! {
         pub tool_call_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub refusal: Option<String>,
-        /// URL citations from web search, when present.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        /// URL citations from web search, when present. OpenAI's Python client
+        /// sends `null` for none when it replays a message it assembled.
+        #[serde(
+            default,
+            deserialize_with = "null_as_empty",
+            skip_serializing_if = "Vec::is_empty"
+        )]
         pub annotations: Vec<OpenAiMessageAnnotation>,
         /// Audio output, when present.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub audio: Option<OpenAiMessageAudio>,
     }
+}
+
+/// Reads a list, taking `null` for an empty one.
+///
+/// # Errors
+///
+/// Returns the deserializer's error for anything but `null` or a list of `T`.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 crate::wire_contract! {
@@ -579,24 +597,91 @@ crate::wire_contract! {
 }
 
 crate::wire_contract! {
+    /// A complete tool call of an assistant message.
+    ///
+    /// Besides OpenAI's own members it holds what OpenAI's Python client keeps
+    /// when it assembles a streamed call and the caller sends that message back.
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
     #[serde(deny_unknown_fields)]
     pub struct OpenAiToolCall as OpenAiToolCallView {
+        /// Identifier the tool's result repeats.
         pub id: String,
+        /// Call kind, `function`.
         #[serde(rename = "type")]
         pub kind: String,
+        /// The function called and its arguments.
         pub function: OpenAiToolFunctionCall,
+        /// Position the call had among its message's calls while it streamed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub index: Option<u32>,
+        /// Members another provider needs back with exactly this call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub extra_content: Option<OpenAiToolCallExtraContent>,
+    }
+}
+
+impl OpenAiToolCall {
+    /// A call `id` of the function `name` with `arguments` as JSON text, and none
+    /// of the members a streamed or another provider's call adds.
+    pub fn function(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: "function".to_owned(),
+            function: OpenAiToolFunctionCall {
+                name: name.into(),
+                arguments: arguments.into(),
+                parsed_arguments: None,
+            },
+            index: None,
+            extra_content: None,
+        }
     }
 }
 
 crate::wire_contract! {
+    /// Provider members of a tool call, as Google's OpenAI compatibility
+    /// extension defines them.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+    #[serde(deny_unknown_fields)]
+    pub struct OpenAiToolCallExtraContent as OpenAiToolCallExtraContentView {
+        /// Google's members.
+        pub google: OpenAiGoogleExtraContent,
+    }
+}
+
+crate::wire_contract! {
+    /// Google's members of a tool call.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+    #[serde(deny_unknown_fields)]
+    pub struct OpenAiGoogleExtraContent as OpenAiGoogleExtraContentView {
+        /// Opaque signature Google attached to the call. It returns unchanged
+        /// on the same call and is never read, synthesized, or logged.
+        pub thought_signature: String,
+    }
+}
+
+crate::wire_contract! {
+    /// The function of a complete tool call.
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
     #[serde(deny_unknown_fields)]
     pub struct OpenAiToolFunctionCall as OpenAiToolFunctionCallView {
+        /// Function name.
         pub name: String,
+        /// Arguments as JSON text.
         pub arguments: String,
+        /// Accepted only as `null`, which OpenAI's Python client adds to a call
+        /// whose arguments it did not parse. Parsed arguments could disagree
+        /// with `arguments`, so they are refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub parsed_arguments: Option<()>,
     }
 }
 
@@ -754,6 +839,9 @@ pub struct OpenAiToolCallDelta {
     /// Function name or argument text this fragment adds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<OpenAiToolFunctionCallDelta>,
+    /// Members another provider needs back with this call, on one fragment only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<OpenAiToolCallExtraContent>,
 }
 
 /// Function part of a streamed tool-call fragment.
@@ -770,12 +858,13 @@ pub struct OpenAiToolFunctionCallDelta {
 
 #[cfg(test)]
 mod openai_wire {
-    use serde_json::json;
+    use serde::Deserialize;
+    use serde_json::{Value, json};
 
     use crate::TokenUsage;
     use crate::wire::openai_chat::{
-        OpenAiAudioFormat, OpenAiChatRequest, OpenAiChatToolChoice, OpenAiPredictionPayload,
-        OpenAiResponseFormat, OpenAiTool, OpenAiUsage, OpenAiVoice,
+        OpenAiAudioFormat, OpenAiChatRequest, OpenAiChatRequestView, OpenAiChatToolChoice,
+        OpenAiPredictionPayload, OpenAiResponseFormat, OpenAiTool, OpenAiUsage, OpenAiVoice,
     };
     use crate::wire::openai_responses::{
         OpenAiResponsesRequest, OpenAiResponsesResponse, OpenAiResponsesStreamEvent,
@@ -869,6 +958,75 @@ mod openai_wire {
 
         let round_trip = serde_json::to_value(request).unwrap();
         assert_eq!(round_trip, body);
+    }
+
+    /// The assistant message `openai` 3.14.1 sends back after assembling a
+    /// streamed turn decodes alike as owned and borrowed, keeping each call's
+    /// index and only the first call's signature. The same members with any
+    /// other content are refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a form is judged differently or loses a member.
+    #[test]
+    fn a_replayed_sdk_message_keeps_its_calls_and_signature() {
+        let request = |call: Value| {
+            json!({"model": "m", "messages": [{
+                "role": "assistant", "content": null, "refusal": null, "annotations": null,
+                "audio": null, "function_call": null, "parsed": null,
+                "tool_calls": [call, {
+                    "index": 1, "id": "b", "type": "function",
+                    "function": {"name": "f", "arguments": "{}", "parsed_arguments": null},
+                }],
+            }]})
+        };
+        let with = |member: &str, value: Value| {
+            let mut call = json!({
+                "index": 0, "id": "a", "type": "function",
+                "function": {"name": "f", "arguments": "{}", "parsed_arguments": null},
+                "extra_content": {"google": {"thought_signature": "c2ln"}},
+            });
+            *call.pointer_mut(member).expect("member") = value;
+            request(call)
+        };
+
+        let body = with("/index", json!(0));
+        OpenAiChatRequestView::deserialize(&body).expect("borrowed form decodes");
+        let owned: OpenAiChatRequest = serde_json::from_value(body).expect("owned form decodes");
+        let [message] = &owned.messages[..] else {
+            panic!("one message expected");
+        };
+        assert!(message.annotations.is_empty());
+        let calls = message.tool_calls.as_deref().expect("calls");
+        let kept: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                let signature = call.extra_content.as_ref();
+                (
+                    call.index,
+                    signature.map(|extra| extra.google.thought_signature.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(kept, [(Some(0), Some("c2ln")), (Some(1), None)]);
+
+        for (member, value) in [
+            ("/index", json!("0")),
+            ("/function/parsed_arguments", json!({})),
+            ("/extra_content", json!({"vendor": {}})),
+            ("/extra_content/google", json!({})),
+            ("/extra_content/google/thought_signature", json!(null)),
+        ] {
+            let body = with(member, value);
+            assert!(
+                OpenAiChatRequestView::deserialize(&body).is_err(),
+                "{member}"
+            );
+            assert!(
+                serde_json::from_value::<OpenAiChatRequest>(body).is_err(),
+                "{member}"
+            );
+        }
     }
 
     #[test]

@@ -148,8 +148,8 @@ pub(crate) enum Target<'a> {
 /// Planning runs it for each candidate before admission, unless it already
 /// judged the history for the whole plan and needs only [`represent`], and
 /// [`prepare`] runs it again for the dispatched attempt, so both apply one set
-/// of rules. [`chat::history`] judges a Chat history before Anthropic translates
-/// it; a native provider judges its own.
+/// of rules. [`chat::history`] judges a Chat history before Anthropic or Google
+/// translates it; a native provider judges its own.
 ///
 /// # Errors
 ///
@@ -165,7 +165,10 @@ pub(crate) fn check<'a>(
 ) -> Result<Target<'a>, UnsupportedRequest> {
     if ingress == IngressDialect::OpenAi
         && deployment.adapter.serves(operation)
-        && deployment.provider().protocol(operation) == Wire::Anthropic
+        && deployment
+            .provider()
+            .protocol(operation)
+            .translates_history()
     {
         chat::history(body)?;
     }
@@ -201,7 +204,9 @@ pub(crate) fn represent<'a>(
     model: &'a ModelId,
     media: Option<&MediaRequest>,
 ) -> Result<Target<'a>, UnsupportedRequest> {
-    let tool_stream = deployment.verified(model, VerifiedCombination::StreamedChatTools);
+    let verified = |combination| deployment.verified(model, combination);
+    let tool_stream = verified(VerifiedCombination::StreamedChatTools);
+    let parallel_tool_stream = verified(VerifiedCombination::StreamedParallelChatTools);
     let model = model.as_str();
     media::validate(operation, media, body)?;
     if stream {
@@ -251,7 +256,7 @@ pub(crate) fn represent<'a>(
         }
         Wire::Anthropic => Ok(Target::Native(native(body, Some(model))?)),
         Wire::Google if translated => {
-            google::check(body)?;
+            google::check(body, parallel_tool_stream)?;
             Ok(Target::Google)
         }
         Wire::Google => Ok(Target::Native(native(body, None)?)),

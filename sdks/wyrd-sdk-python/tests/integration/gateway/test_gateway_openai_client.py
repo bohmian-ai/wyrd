@@ -13,7 +13,7 @@ import json
 import time
 from typing import Any, Literal
 
-import httpx
+import httpx2
 import openai
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -51,6 +51,8 @@ pytestmark = pytest.mark.integration
 
 MESSAGES: list[Any] = [{"role": "user", "content": "hi"}]
 VERTEX = "/v1/projects/acme/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+GEMINI_35 = "/v1beta/models/gemini-3.5-flash"
+VERTEX_35 = "/v1/projects/acme/locations/us-central1/publishers/google/models/gemini-3.5-flash"
 
 
 LOOKUP: dict[str, Any] = {
@@ -136,6 +138,18 @@ def backends(
             [f"{VERTEX}:generateContent", f"{VERTEX}:streamGenerateContent?alt=sse"],
             {("input_tokens", "7"), ("output_tokens", "2")},
         ),
+        (
+            "gemini/gemini-3.5-flash",
+            ("x-goog-api-key", PROVIDER_KEY),
+            [f"{GEMINI_35}:generateContent", f"{GEMINI_35}:streamGenerateContent?alt=sse"],
+            {("input_tokens", "7"), ("output_tokens", "2")},
+        ),
+        (
+            "vertex/gemini-3.5-flash",
+            ("authorization", f"Bearer {PROVIDER_KEY}"),
+            [f"{VERTEX_35}:generateContent", f"{VERTEX_35}:streamGenerateContent?alt=sse"],
+            {("input_tokens", "7"), ("output_tokens", "2")},
+        ),
     ],
 )
 def test_openai_client_reaches_the_backend_through_the_server(
@@ -180,10 +194,14 @@ def test_openai_client_reaches_the_backend_through_the_server(
             ("output_tokens", str(reported.completion_tokens)),
         } == expected_usage
     assert [delivery.path for delivery in upstream.deliveries] == paths
+    if "generateContent" in paths[0]:
+        assert [d.body["generation_config"] for d in upstream.deliveries] == [
+            {"max_output_tokens": 16}
+        ] * 2
     bounds = {"/v1/messages": "max_tokens", "/v1/chat/completions": "max_completion_tokens"}
     if bound := bounds.get(paths[0]):
         assert [(d.body["model"], d.body[bound]) for d in upstream.deliveries] == [
-            (model.split("/")[1], 16)
+            (model.split("/", 1)[1], 16)
         ] * 2
     assert_upstream_credentials(upstream, *header, token)
     assert [row["sub_principal_id"] for row in rows] == [subject(token)] * 2
@@ -559,6 +577,251 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
         assert row["sub_principal_id"] == subject(token)
         assert row["resolved_model"] == {"deployment": "anthropic", "model": "claude-sonnet-4-6"}
         assert (row["streaming"], row["outcome"], row["attempt_count"]) == (True, "succeeded", 1)
+
+
+SIGNATURE = "c2lnbmVkLWZpcnN0LWNhbGw/+=="
+"""The opaque signature Google attaches to the first of its parallel calls only."""
+
+
+def google_call(call_id: str | None, city: str, signature: str | None = None) -> dict[str, Any]:
+    """One Google ``weather`` call part, as the supplier sends it."""
+    call: dict[str, Any] = {"name": "weather", "args": {"city": city}}
+    part: dict[str, Any] = {"functionCall": {"id": call_id, **call} if call_id else call}
+    return {**part, "thoughtSignature": signature} if signature else part
+
+
+def google_answer(parts: list[dict[str, Any]], *, final: bool) -> dict[str, Any]:
+    """One Google answer or stream event of ``parts``; a ``final`` one finishes with usage."""
+    candidate: dict[str, Any] = {"content": {"role": "model", "parts": parts}, "index": 0}
+    if not final:
+        return {"candidates": [candidate]}
+    return {
+        "candidates": [{**candidate, "finishReason": "STOP"}],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 9,
+            "thoughtsTokenCount": 3,
+            "totalTokenCount": 22,
+        },
+    }
+
+
+def deploy_google(
+    server: WyrdTestServer, provider: Literal["gemini", "vertex"], models: list[str]
+) -> None:
+    """Deploy ``models`` on one Google channel and capture each call with both payloads."""
+    deploy(
+        server,
+        provider,
+        adapter={"vertex": {"project": "acme", "location": "us-central1"}}
+        if provider == "vertex"
+        else None,
+        models=models,
+    )
+    Gateway(client_of(server)).put_capture_policy(
+        {"mode": "payload", "payload_fields": ["request", "response"]}
+    )
+
+
+on_each_google_channel = pytest.mark.parametrize(
+    ("provider", "path", "header"),
+    [
+        ("gemini", GEMINI_35, ("x-goog-api-key", PROVIDER_KEY)),
+        ("vertex", VERTEX_35, ("authorization", f"Bearer {PROVIDER_KEY}")),
+    ],
+)
+"""Runs a case on Gemini and on Vertex, with each channel's path and credential header."""
+
+
+@pytest.mark.parametrize("identified", [True, False], ids=["supplier_ids", "no_ids"])
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered"])
+@on_each_google_channel
+def test_openai_client_replays_a_signed_google_tool_turn(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+    provider: Literal["gemini", "vertex"],
+    path: str,
+    header: tuple[str, str],
+    streamed: bool,
+    identified: bool,
+) -> None:
+    server, upstream = gateway_server
+    deploy_google(server, provider, ["gemini-2.5-flash", "gemini-3.5-flash"])
+    token = server.access_token()
+    written: list[dict[str, Any]] = []
+    recorder = httpx2.Client(
+        event_hooks={"request": [lambda sent: written.append(json.loads(sent.content or b"{}"))]}
+    )
+    client = openai_client(server, token).with_options(http_client=recorder)
+    page = capabilities(client, token)["items"]
+    assert [item["address"] for item in page] == [
+        f"{provider}/gemini-2.5-flash",
+        f"{provider}/gemini-3.5-flash",
+    ]
+    [found] = [
+        item
+        for item in page
+        if any(TOOL_FEATURES <= set(v["features"]) for v in chat_interface(item)["verified"])
+    ]
+    assert (found["address"], found["supplier"]) == (f"{provider}/gemini-3.5-flash", provider)
+    refused = [refusal["features"] for refusal in chat_interface(found)["refused"]]
+    assert ["function_tools", "sequential_tool_calls"] in refused
+    assert upstream.deliveries == [], "discovery contacts no supplier"
+
+    supplied = ["google-oslo", "google-bergen"] if identified else [None, None]
+    signed = google_call(supplied[0], "Oslo", SIGNATURE)
+    peer = google_call(supplied[1], "Bergen")
+    text = {"text": "Checking. "}
+    if streamed:
+        route = f"{path}:streamGenerateContent?alt=sse"
+        parts = ([text], [signed], [peer])
+        events = [*(google_answer(p, final=False) for p in parts), google_answer([], final=True)]
+        body = "".join(f"data: {json.dumps(event)}\r\n\r\n" for event in events)
+        upstream.script(route, Answer(body))
+    else:
+        route = f"{path}:generateContent"
+        body = json.dumps(google_answer([text, signed, peer], final=True))
+        upstream.script(route, Answer(body, content_type="application/json"))
+
+    def ask(messages: list[Any]) -> Any:
+        """One bounded turn offering ``weather``, assembled by the SDK alone."""
+        asked: dict[str, Any] = {
+            "model": found["address"],
+            "messages": messages,
+            "max_completion_tokens": 64,
+            "tools": [WEATHER_TOOL],
+        }
+        if not streamed:
+            return client.chat.completions.create(**asked)
+        with client.chat.completions.stream(
+            **asked, stream_options={"include_usage": True}
+        ) as stream:
+            return stream.get_final_completion()
+
+    completion = ask(MESSAGES)
+
+    [choice] = completion.choices
+    assert (choice.message.content, choice.finish_reason) == ("Checking. ", "tool_calls")
+    called = choice.message.tool_calls
+    assert [json.loads(call.function.arguments) for call in called] == [
+        {"city": "Oslo"},
+        {"city": "Bergen"},
+    ]
+    assert len({call.id for call in called}) == 2
+    if identified:
+        assert [call.id for call in called] == supplied
+    assert (completion.usage.prompt_tokens, completion.usage.completion_tokens) == (10, 12)
+    results = [
+        {
+            "role": "tool",
+            "tool_call_id": call.id,
+            "content": weather(**json.loads(call.function.arguments)),
+        }
+        for call in called
+    ]
+
+    # The message goes back exactly as the SDK assembled it.
+    answer = ask([*MESSAGES, choice.message, *reversed(results)])
+
+    assert (answer.choices[0].message.content, answer.choices[0].finish_reason) == ("hi", "stop")
+    if streamed:
+        [_, returned, *_] = written[-1]["messages"]
+        [first, second] = returned["tool_calls"]
+        assert (first["index"], second["index"]) == (0, 1)
+        assert returned["annotations"] is None
+        assert first["function"]["parsed_arguments"] is None
+    asked, replayed = upstream.to(route)
+    assert len(upstream.deliveries) == 2
+    for delivery in (asked, replayed):
+        assert delivery.body["generation_config"] == {"max_output_tokens": 64}
+        [declared] = delivery.body["tools"][0]["function_declarations"]
+        assert declared["name"] == "weather"
+
+    def named(index: int, member: str, value: dict[str, Any]) -> dict[str, Any]:
+        """The ``member`` part of call ``index``, with its identifier when the supplier gave one."""
+        identity = {"id": supplied[index]} if identified else {}
+        return {member: {**identity, "name": "weather", **value}}
+
+    assert replayed.body["contents"] == [
+        {"role": "user", "parts": [{"text": "hi"}]},
+        {
+            "role": "model",
+            "parts": [
+                text,
+                {
+                    **named(0, "function_call", {"args": {"city": "Oslo"}}),
+                    "thought_signature": SIGNATURE,
+                },
+                named(1, "function_call", {"args": {"city": "Bergen"}}),
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                named(0, "function_response", {"response": {"content": "3 C"}}),
+                named(1, "function_response", {"response": {"content": "7 C"}}),
+            ],
+        },
+    ]
+    assert_upstream_credentials(upstream, *header, token)
+    rows = calls(
+        server,
+        "ingress_dialect = 'openai_chat_completions'",
+        "resolved_model, usage, streaming, outcome, attempt_count, "
+        "to_json(request_payload) AS request, to_json(response_payload) AS response",
+    )
+    # The signed call is answered in the first turn and asked again in the second.
+    for payload in (rows[0]["response"], rows[1]["request"]):
+        assert "Oslo" in payload
+        assert SIGNATURE not in payload
+        assert '"[REDACTED]"' in payload
+    assert [usage([row]) for row in rows] == [
+        {("input_tokens", "10"), ("output_tokens", "12"), ("reasoning_output_tokens", "3")},
+        {("input_tokens", "7"), ("output_tokens", "2")},
+    ]
+    for row in rows:
+        assert row["resolved_model"] == {"deployment": provider, "model": "gemini-3.5-flash"}
+        assert (row["streaming"], row["outcome"], row["attempt_count"]) == (
+            streamed,
+            "succeeded",
+            1,
+        )
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered"])
+@on_each_google_channel
+def test_google_refusal_reaches_the_openai_client_once(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+    provider: Literal["gemini", "vertex"],
+    path: str,
+    header: tuple[str, str],
+    streamed: bool,
+) -> None:
+    server, upstream = gateway_server
+    deploy_google(server, provider, ["gemini-3.5-flash"])
+    token = server.access_token()
+    client = openai_client(server, token)
+    refusal = {"code": 400, "message": "too many tokens", "status": "INVALID_ARGUMENT"}
+    upstream.refusal = (400, {"error": refusal})
+
+    with pytest.raises(openai.BadRequestError) as refused:
+        client.chat.completions.create(
+            model=f"{provider}/gemini-3.5-flash",
+            messages=MESSAGES,
+            max_completion_tokens=64,
+            tools=[WEATHER_TOOL],
+            stream=streamed,
+        )
+
+    assert (refused.value.status_code, refused.value.type) == (400, "invalid_request_error")
+    assert "too many tokens" in refused.value.message
+    assert PROVIDER_KEY not in refused.value.response.text
+    method = "streamGenerateContent?alt=sse" if streamed else "generateContent"
+    assert [delivery.path for delivery in upstream.deliveries] == [f"{path}:{method}"]
+    assert_upstream_credentials(upstream, *header, token)
+    [row] = calls(server, "TRUE", "resolved_model, usage, streaming, outcome, attempt_count")
+    assert row["outcome"] == "failed"
+    assert (row["resolved_model"], row["usage"] or []) == (None, [])
+    assert (row["streaming"], row["attempt_count"]) == (streamed, 1)
 
 
 def test_malformed_tool_history_is_refused_without_dispatch(
@@ -1640,7 +1903,7 @@ def test_an_image_reaches_the_native_model_as_written_and_is_never_fetched(
     assert chat["messages"][0]["content"] == chat_parts
     assert response["input"][0]["content"] == response_parts
     # The receiver does record a fetch, so its absence above is evidence.
-    httpx.get(url)
+    httpx2.get(url)
     assert upstream.deliveries[-1].path == "/pictures/oslo.png"
 
 

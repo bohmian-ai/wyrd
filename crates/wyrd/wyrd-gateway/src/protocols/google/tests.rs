@@ -1,5 +1,6 @@
 //! `GenerateContent` translation and Gemini Decisions through HTTP dispatch.
 
+use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
@@ -10,11 +11,12 @@ use wyrd_spec::gateway::{GatewayCallId, GatewayCallOutcome, GatewayOperation};
 
 use crate::adapter::tests::{
     adapters, answer, api_key, attempt, attempt_mode, bearer, collect, deployment, dispatch,
-    events, later, model_of, parsed, prepare, received, request, tokens, tokens_with, unbounded,
+    events, later, model_of, parsed, payloads, prepare, received, request, streamed, tokens,
+    tokens_with, unbounded,
 };
 use crate::adapter::{HttpProviderDispatch, Prepared};
 use crate::credential::ProviderSecret;
-use crate::engine::{AttemptResult, FailureClass, ProviderAttempt};
+use crate::engine::{AttemptResult, AttemptUsage, FailureClass, ProviderAttempt, StreamEnd};
 use crate::protocols::IngressDialect;
 use crate::{PreparedDeployment, RequestJson};
 
@@ -61,8 +63,8 @@ async fn openai_chat_translates_to_gemini_and_back() {
         json!({
             "contents": [
                 {"role": "user", "parts": [{"text": "Weather?"}]},
-                {"role": "model", "parts": [{"function_call": {"name": "weather", "args": {"city": "Oslo"}}}]},
-                {"role": "user", "parts": [{"function_response": {"name": "weather", "response": {"temp": 20}}}]}
+                {"role": "model", "parts": [{"function_call": {"id": "call_1", "name": "weather", "args": {"city": "Oslo"}}}]},
+                {"role": "user", "parts": [{"function_response": {"id": "call_1", "name": "weather", "response": {"temp": 20}}}]}
             ],
             "system_instruction": {"role": "user", "parts": [{"text": "Be brief."}]},
             "tools": [{"function_declarations": [{"name": "weather", "parameters_json_schema": {"type": "object"}}]}],
@@ -80,7 +82,7 @@ async fn openai_chat_translates_to_gemini_and_back() {
         json!([
             {"index": 0, "finish_reason": "stop", "logprobs": null, "message": {"role": "assistant", "content": "Sunny"}},
             {"index": 1, "finish_reason": "tool_calls", "logprobs": null, "message": {"role": "assistant", "tool_calls": [
-                {"id": "call_1_0", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Oslo\"}"}}
+                {"id": "wyrd_00000000000000000000000000000abc_0", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Oslo\"}"}}
             ]}}
         ])
     );
@@ -623,4 +625,477 @@ async fn google_refusals_and_unrepresentable_answers_fail_explicitly() {
         matches!(&result, AttemptResult::Failed { class: FailureClass::Rejected, usage } if usage.normalized == Some(tokens(3, 1))),
         "{result:?}"
     );
+}
+
+/// The Gemini deployment of the model streamed tools are verified on.
+fn verified() -> PreparedDeployment {
+    deployment(
+        "gemini/gemini-3.5-flash",
+        json!("gemini"),
+        api_key("x-goog-api-key"),
+    )
+}
+
+/// Upstream path of a streamed call to [`verified`].
+const STREAM: &str = "/v1beta/models/gemini-3.5-flash:streamGenerateContent";
+
+/// A streamed Chat request offering `weather` and `time`, with `extra` members.
+fn tool_turn(extra: &Value) -> Value {
+    let function = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {"type": "object"}}});
+    let mut body = json!({
+        "model": "m", "max_completion_tokens": 64, "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [function("weather"), function("time")],
+    });
+    body.as_object_mut()
+        .expect("object")
+        .extend(extra.as_object().expect("object").clone());
+    body
+}
+
+/// A function call part of `weather` for `city`, with `extra` part members.
+fn call(id: Option<&str>, city: &str, extra: &Value) -> Value {
+    let mut part = json!({"functionCall": {"name": "weather", "args": {"city": city}}});
+    if let Some(id) = id {
+        part["functionCall"]["id"] = json!(id);
+    }
+    part.as_object_mut()
+        .expect("object")
+        .extend(extra.as_object().expect("object").clone());
+    part
+}
+
+/// A stream event of choice 0 holding `parts`, ending the answer for `finish`.
+fn event(parts: &Value, finish: Option<&str>) -> Value {
+    let mut candidate = json!({"content": {"role": "model", "parts": parts}, "index": 0});
+    let mut event = json!({});
+    if let Some(finish) = finish {
+        candidate["finishReason"] = json!(finish);
+        event["usageMetadata"] = json!({"promptTokenCount": 10, "candidatesTokenCount": 9});
+    }
+    event["candidates"] = json!([candidate]);
+    event
+}
+
+/// Streams one tool turn answered by `sent`; returns the Chat payloads before
+/// `[DONE]` and the relay end.
+///
+/// # Panics
+///
+/// Panics when the stream does not open or end with `[DONE]`.
+async fn turn(sent: &[Value]) -> (Vec<Value>, StreamEnd) {
+    let mut body = String::new();
+    for event in sent {
+        write!(body, "data: {event}\r\n\r\n").expect("a string accepts every write");
+    }
+    let server = MockServer::start().await;
+    events(&server, STREAM, &body).await;
+    let (bytes, end) = streamed(
+        &dispatch(&server),
+        IngressDialect::OpenAi,
+        &verified(),
+        "key",
+        &tool_turn(&json!({})),
+    )
+    .await;
+    let mut frames = payloads(&bytes);
+    assert_eq!(frames.pop().as_deref(), Some("[DONE]"));
+    let frames = frames
+        .iter()
+        .map(|frame| serde_json::from_str(frame).expect("chunk"))
+        .collect();
+    (frames, end)
+}
+
+/// Calls spread over events between text and thoughts each become one delta with
+/// their whole arguments, an index counted over calls alone, Google's identifier
+/// or a unique one, and only their own signature. The finish follows them all.
+///
+/// # Panics
+///
+/// Panics when a call is split, renumbered, or given another call's signature.
+#[tokio::test]
+async fn interleaved_calls_keep_their_own_identity_and_signature() {
+    let signature = json!({"thoughtSignature": "c2lnbmVk/+=="});
+    let (chunks, end) = turn(&[
+        event(
+            &json!([{"text": "hmm", "thought": true}, {"text": "Checking."}]),
+            None,
+        ),
+        event(&json!([call(Some("g1"), "Oslo", &signature)]), None),
+        event(
+            &json!([{"text": " And"}, call(None, "Bergen", &json!({}))]),
+            None,
+        ),
+        event(&json!([call(None, "Oslo", &json!({}))]), None),
+        event(
+            &json!([{"text": "", "thoughtSignature": "text"}]),
+            Some("STOP"),
+        ),
+    ])
+    .await;
+    let opened = |index: u64, id: &str, city: &str| json!({"index": index, "id": id, "type": "function", "function": {"name": "weather", "arguments": format!("{{\"city\":\"{city}\"}}")}});
+    let mut signed = opened(0, "g1", "Oslo");
+    signed["extra_content"] = json!({"google": {"thought_signature": "c2lnbmVk/+=="}});
+    let assigned = |ordinal: usize| format!("wyrd_00000000000000000000000000000abc_{ordinal}");
+    let choices: Vec<(Value, Value)> = chunks
+        .iter()
+        .map(|chunk| {
+            let choice = &chunk["choices"][0];
+            (choice["delta"].clone(), choice["finish_reason"].clone())
+        })
+        .collect();
+    assert_eq!(
+        choices,
+        [
+            (
+                json!({"role": "assistant", "content": "Checking."}),
+                Value::Null
+            ),
+            (json!({"tool_calls": [signed]}), Value::Null),
+            (
+                json!({"content": " And", "tool_calls": [opened(1, &assigned(1), "Bergen")]}),
+                Value::Null
+            ),
+            (
+                json!({"tool_calls": [opened(2, &assigned(2), "Oslo")]}),
+                Value::Null
+            ),
+            (json!({}), json!("tool_calls")),
+        ]
+    );
+    assert_eq!(end.outcome, GatewayCallOutcome::Succeeded);
+    assert_eq!(end.usage.normalized, Some(tokens(10, 9)));
+
+    // A length stop inside the turn stays one, whatever calls arrived.
+    let cut = event(
+        &json!([call(Some("g1"), "Oslo", &json!({}))]),
+        Some("MAX_TOKENS"),
+    );
+    let (chunks, _) = turn(&[cut]).await;
+    assert_eq!(chunks[0]["choices"][0]["finish_reason"], "length");
+}
+
+/// A stream that ends early, repeats or garbles a call, or names a choice twice
+/// ends in the terminal error, never in a finish a caller could act on.
+///
+/// # Panics
+///
+/// Panics when a broken stream finishes or reports usage.
+#[tokio::test]
+async fn broken_call_streams_never_finish() {
+    let none = json!({});
+    let first = || call(Some("g1"), "Oslo", &none);
+    let garbled = |args: Value| json!({"functionCall": {"name": "weather", "args": args}});
+    let stop = |parts: Value| event(&parts, Some("STOP"));
+    let mut twice = stop(json!([first()]));
+    let repeated = twice["candidates"][0].clone();
+    twice["candidates"]
+        .as_array_mut()
+        .expect("candidates")
+        .push(repeated);
+    let mut elsewhere = stop(json!([first()]));
+    elsewhere["candidates"][0]["index"] = json!(1);
+    let finished = |member: &str, reason: Value| {
+        let mut event = event(&json!([first()]), None);
+        event["candidates"][0][member] = reason;
+        event
+    };
+    for (name, sent) in [
+        ("no finish", vec![event(&json!([first()]), None)]),
+        ("null finish", vec![finished("finishReason", Value::Null)]),
+        ("null alias", vec![finished("finish_reason", Value::Null)]),
+        ("numeric finish", vec![finished("finishReason", json!(1))]),
+        (
+            "null finish before a stop",
+            vec![finished("finishReason", Value::Null), stop(json!([]))],
+        ),
+        (
+            "repeated id",
+            vec![event(&json!([first()]), None), stop(json!([first()]))],
+        ),
+        (
+            "list arguments",
+            vec![stop(json!([garbled(json!(["Oslo"]))]))],
+        ),
+        ("text arguments", vec![stop(json!([garbled(json!("{"))]))]),
+        (
+            "no name",
+            vec![stop(json!([{"functionCall": {"name": "", "args": {}}}]))],
+        ),
+        ("one choice twice", vec![twice]),
+        ("unasked choice", vec![elsewhere]),
+        (
+            "malformed call",
+            vec![event(&json!([]), Some("MALFORMED_FUNCTION_CALL"))],
+        ),
+    ] {
+        let (chunks, end) = turn(&sent).await;
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk["choices"][0]["finish_reason"].is_null()),
+            "{name}: {chunks:?}"
+        );
+        assert_eq!(
+            chunks.last().expect("terminal error")["error"]["code"],
+            "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE",
+            "{name}"
+        );
+        assert_eq!(
+            (end.outcome, end.usage),
+            (GatewayCallOutcome::Failed, AttemptUsage::default()),
+            "{name}"
+        );
+    }
+}
+
+/// A native stream fails at the first finish reason that is not text: it is
+/// aborted before anything after that event is relayed, even a proper stop.
+///
+/// # Panics
+///
+/// Panics when such a stream settles as a success or relays what follows.
+#[tokio::test]
+async fn a_native_stream_fails_at_a_finish_reason_that_is_not_text() {
+    let ended = |text: &str, reason: Value| {
+        let mut event = event(&json!([{"text": text}]), Some("STOP"));
+        event["candidates"][0]["finishReason"] = reason;
+        event
+    };
+    let stop = || ended("late", json!("STOP"));
+    for (sent, outcome) in [
+        (vec![stop()], GatewayCallOutcome::Succeeded),
+        (vec![ended("hi", Value::Null)], GatewayCallOutcome::Failed),
+        (vec![ended("hi", json!(123))], GatewayCallOutcome::Failed),
+        (
+            vec![ended("hi", Value::Null), stop()],
+            GatewayCallOutcome::Failed,
+        ),
+        (
+            vec![ended("hi", json!(123)), stop()],
+            GatewayCallOutcome::Failed,
+        ),
+    ] {
+        let mut body = String::new();
+        for event in &sent {
+            write!(body, "data: {event}\r\n\r\n").expect("a string accepts every write");
+        }
+        let server = MockServer::start().await;
+        events(&server, STREAM, &body).await;
+        let result = attempt_mode(
+            &dispatch(&server),
+            IngressDialect::GeminiGenerateContent,
+            &verified(),
+            Some("key"),
+            &json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+            true,
+        )
+        .await;
+        let (bytes, aborted, end) = collect(result).await;
+        let failed = outcome == GatewayCallOutcome::Failed;
+        assert_eq!((end.outcome, aborted), (outcome, failed), "{body}");
+        let relayed = String::from_utf8(bytes).expect("text");
+        assert_eq!(relayed.contains("late"), !failed, "{body}");
+        if failed {
+            assert_eq!(end.usage, AttemptUsage::default(), "{body}");
+        }
+    }
+}
+
+/// The body [`verified`] receives for streamed `body`, or the member it is
+/// refused for before anything is sent.
+///
+/// # Panics
+///
+/// Panics when a refused body reaches the provider.
+async fn sent(body: &Value) -> Result<Value, String> {
+    let server = MockServer::start().await;
+    events(&server, STREAM, "").await;
+    let target = verified();
+    let result = attempt_mode(
+        &dispatch(&server),
+        IngressDialect::OpenAi,
+        &target,
+        Some("key"),
+        body,
+        true,
+    )
+    .await;
+    if matches!(result, AttemptResult::Completed { .. }) {
+        return Ok(received(&server).await);
+    }
+    let requests = server.received_requests().await.expect("recording");
+    assert!(requests.is_empty(), "{body} was sent");
+    let refused = prepare(
+        IngressDialect::OpenAi,
+        GatewayOperation::ChatCompletions,
+        true,
+        body,
+        &target,
+        None,
+    );
+    Err(refused.expect_err("refused").field)
+}
+
+/// A replayed turn gives Google each call back as it sent it: the signature on
+/// its own call only, its identifier on call and result, and no identifier where
+/// Google sent none. Results follow their calls' order, which alone ties
+/// unidentified ones to calls of one function.
+///
+/// # Panics
+///
+/// Panics when a signature, identifier or result reaches another call.
+#[tokio::test]
+async fn replayed_calls_return_with_their_own_signature_and_result() {
+    let assigned = |ordinal: usize| format!("wyrd_00000000000000000000000000000abc_{ordinal}");
+    for ids in [
+        ["g1".to_owned(), "g2".to_owned()],
+        ["wyrd_google".to_owned(), "wyrd_abc_0".to_owned()],
+        [assigned(0), assigned(1)],
+    ] {
+        let asked = |index: usize, city: &str| json!({"index": index, "id": ids[index], "type": "function", "function": {"name": "weather", "arguments": format!("{{\"city\":\"{city}\"}}"), "parsed_arguments": null}});
+        let mut signed = asked(0, "Oslo");
+        signed["extra_content"] = json!({"google": {"thought_signature": "c2lnbmVk/+=="}});
+        let result = |index: usize, content: &str| json!({"role": "tool", "tool_call_id": ids[index], "content": content});
+        let body = tool_turn(&json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Checking.", "annotations": null, "tool_calls": [signed, asked(1, "Bergen")]},
+            result(1, "7 C"),
+            result(0, "3 C"),
+            {"role": "user", "content": "And?"},
+        ]}));
+        let provider_id = ids[0] != assigned(0);
+        let part = |index: usize, member: &str, mut value: Value| {
+            if provider_id {
+                value["id"] = json!(ids[index]);
+            }
+            value["name"] = json!("weather");
+            json!({member: value})
+        };
+        let mut first = part(0, "function_call", json!({"args": {"city": "Oslo"}}));
+        first["thought_signature"] = json!("c2lnbmVk/+==");
+        assert_eq!(
+            sent(&body).await.expect("representable")["contents"],
+            json!([
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [
+                    {"text": "Checking."},
+                    first,
+                    part(1, "function_call", json!({"args": {"city": "Bergen"}})),
+                ]},
+                {"role": "user", "parts": [
+                    part(0, "function_response", json!({"response": {"content": "3 C"}})),
+                    part(1, "function_response", json!({"response": {"content": "7 C"}})),
+                    {"text": "And?"},
+                ]},
+            ])
+        );
+    }
+}
+
+/// An identifier of Google's survives a whole turn whatever its text, even that
+/// of an identifier the gateway assigned or escaped, and stays apart from the
+/// one assigned to a call beside it. That call still returns without one.
+///
+/// # Panics
+///
+/// Panics when an identifier is lost, changed or invented on call or result.
+#[tokio::test]
+async fn supplier_identifiers_in_the_reserved_form_round_trip() {
+    // What the gateway assigns to the unidentified call at position 1.
+    let assigned = "wyrd_00000000000000000000000000000abc_1";
+    for id in [assigned, "wyrd_id_", "wyrd_id_wyrd_x", "wyrd_google"] {
+        let none = json!({});
+        let (chunks, end) = turn(&[event(
+            &json!([call(Some(id), "Oslo", &none), call(None, "Bergen", &none)]),
+            Some("STOP"),
+        )])
+        .await;
+        assert_eq!(end.outcome, GatewayCallOutcome::Succeeded, "{id}");
+        let calls = &chunks[0]["choices"][0]["delta"]["tool_calls"];
+        assert_eq!(calls[1]["id"], assigned, "{id}");
+        let result = |index: usize, content: &str| json!({"role": "tool", "tool_call_id": calls[index]["id"], "content": content});
+        let body = tool_turn(&json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": calls},
+            result(1, "7 C"),
+            result(0, "3 C"),
+        ]}));
+        assert_eq!(
+            sent(&body).await.expect("representable")["contents"],
+            json!([
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [
+                    {"function_call": {"id": id, "name": "weather", "args": {"city": "Oslo"}}},
+                    {"function_call": {"name": "weather", "args": {"city": "Bergen"}}},
+                ]},
+                {"role": "user", "parts": [
+                    {"function_response": {"id": id, "name": "weather", "response": {"content": "3 C"}}},
+                    {"function_response": {"name": "weather", "response": {"content": "7 C"}}},
+                ]},
+            ]),
+            "{id}"
+        );
+    }
+}
+
+/// Each tool choice reaches Google as its own mode with the forced function's
+/// name. What Google cannot say, or was not verified with streamed tools, is
+/// refused by member before anything is sent.
+///
+/// # Panics
+///
+/// Panics when a choice is lost or an unsupported setting is dispatched.
+#[tokio::test]
+async fn tool_settings_translate_or_are_refused() {
+    let named = json!({"type": "function", "function": {"name": "time"}});
+    for (extra, expected) in [
+        (json!({}), Value::Null),
+        (json!({"parallel_tool_calls": true}), Value::Null),
+        (json!({"tool_choice": "auto"}), json!({"mode": "AUTO"})),
+        (json!({"tool_choice": "none"}), json!({"mode": "NONE"})),
+        (json!({"tool_choice": "required"}), json!({"mode": "ANY"})),
+        (
+            json!({"tool_choice": named}),
+            json!({"mode": "ANY", "allowed_function_names": ["time"]}),
+        ),
+    ] {
+        let body = sent(&tool_turn(&extra)).await.expect("representable");
+        let config = body.pointer("/tool_config/function_calling_config");
+        assert_eq!(config.unwrap_or(&Value::Null), &expected, "{extra}");
+    }
+
+    let strict = json!([{"type": "function", "function": {"name": "w", "strict": true}}]);
+    let image = json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]);
+    let asked = |index: u64| json!({"role": "assistant", "tool_calls": [{"index": index, "id": "g1", "type": "function", "function": {"name": "time", "arguments": "{}"}}]});
+    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "3 C"});
+    let history = |turn: Value| {
+        let mut messages = vec![json!({"role": "user", "content": "hi"})];
+        messages.extend(turn.as_array().expect("turn").clone());
+        json!({"messages": messages})
+    };
+    for (extra, field) in [
+        (json!({"parallel_tool_calls": false}), "parallel_tool_calls"),
+        (json!({"n": 2}), "n"),
+        (json!({"tools": strict}), "tools[0]"),
+        (
+            json!({"response_format": {"type": "json_object"}}),
+            "response_format",
+        ),
+        (
+            json!({"messages": [{"role": "user", "content": image}]}),
+            "messages[0].content[0]",
+        ),
+        (
+            history(json!([asked(1), result("g1")])),
+            "messages[1].tool_calls[0].index",
+        ),
+        (
+            history(json!([asked(0), result("g2")])),
+            "messages[2].tool_call_id",
+        ),
+    ] {
+        assert_eq!(sent(&tool_turn(&extra)).await, Err(field.to_owned()));
+    }
 }

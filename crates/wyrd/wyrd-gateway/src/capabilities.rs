@@ -428,6 +428,37 @@ mod tests {
         );
     }
 
+    /// Both Google channels publish the streamed tool turn for the reviewed model
+    /// alone, without the parallel switch they refuse, and leave native
+    /// `GenerateContent` and Gemini Decisions unjudged.
+    ///
+    /// # Panics
+    /// Panics when a channel, a sibling or a native interface claims otherwise.
+    #[test]
+    fn google_channels_publish_the_turn_they_can_carry() {
+        use GatewayFeature as F;
+        let [_, _, gemini, vertex, ..] = adapters();
+        for (adapter, native) in [(gemini, 2), (vertex, 1)] {
+            let (_, reviewed) = described(&adapter, "gemini-3.5-flash");
+            let (_, sibling) = described(&adapter, "gemini-2.5-flash");
+            let [verified] = &reviewed.operations[0].verified[..] else {
+                panic!("one combination expected: {reviewed:?}");
+            };
+            assert!(verified.features.contains(&F::ParallelToolCalls));
+            assert!(!verified.features.contains(&F::SequentialToolCalls));
+            let sequential = &[F::FunctionTools, F::SequentialToolCalls][..];
+            assert!(refused(&reviewed, 0).contains(&sequential));
+            let streamed = &[F::Streaming, F::FunctionTools][..];
+            assert!(!refused(&reviewed, 0).contains(&streamed));
+            assert!(refused(&sibling, 0).contains(&streamed));
+            assert!(sibling.operations[0].verified.is_empty());
+            assert_eq!(reviewed.operations.len(), 1 + native);
+            for entry in &reviewed.operations[1..] {
+                assert!(entry.verified.is_empty(), "{entry:?}");
+            }
+        }
+    }
+
     /// Jev answers keyed questions only: free-form chat and streaming are
     /// refused in both of its dialects' terms.
     ///
@@ -463,12 +494,15 @@ mod tests {
     /// Panics when a verified combination contains a refused one.
     #[test]
     fn verified_combinations_are_never_refused() {
+        let [openai, anthropic, gemini, vertex, jev, _] = adapters();
         for (adapter, model) in [
-            ("anthropic", "claude-sonnet-4-6"),
-            ("openai", "gpt-5.4"),
-            ("jev", "jev-1.16.0"),
+            (openai, "gpt-5.4"),
+            (anthropic, "claude-sonnet-4-6"),
+            (gemini, "gemini-3.5-flash"),
+            (vertex, "gemini-3.5-flash"),
+            (jev, "jev-1.16.0"),
         ] {
-            let (_, item) = described(&json!(adapter), model);
+            let (_, item) = described(&adapter, model);
             for entry in &item.operations {
                 for verified in &entry.verified {
                     assert!(

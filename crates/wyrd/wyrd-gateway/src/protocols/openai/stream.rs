@@ -118,6 +118,11 @@ impl ChatChunks {
         }
     }
 
+    /// Identifier every chunk carries.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     /// Names every later chunk `id`, the provider's identifier of the answer.
     pub(crate) fn adopt_id(&mut self, id: String) {
         self.id = id;

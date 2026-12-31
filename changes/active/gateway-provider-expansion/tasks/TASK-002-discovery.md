@@ -50,8 +50,8 @@ client wrappers, persistence, live probes or second capability table.
    unqualified upstream ID, unchanged answers and refusal of streaming.
    Retain existing alias coverage without duplicating the policy suite.
 
-7. Execution record. Original base `87de7954b3`; `main` at `f737621c43` is
-   merged. Tested code revision `6dda15aa4d`; later commits change this file only.
+7. Execution record. Original base `87de7954b3`; `main` at `63ef461d14` is
+   merged. Tested code revision `d72028dce4`; later commits change this file only.
    - **Design.** One table in `wyrd-spec` holds the reviewed model facts and
      verified combinations; routing and discovery both read it. Refusals come
      from running the gateway's own request check on one small body per feature
@@ -92,6 +92,8 @@ client wrappers, persistence, live probes or second capability table.
      authority read, one snapshot read and no other query, or one more shared
      policy read on a deployment that sells plans. `require_seats` reads
      nothing where none are sold. No request reaches the supplier.
+     No cold, warm or invalidated request, nor a background reload, queries
+     Bifrost; a real Bifrost read over HTTP shows the same count would see one.
    - **Item 4, invalidation.** `callers_racing_an_invalidation_share_one_load`
      races eight callers with changes heard through the server's own
      listeners: a changed inventory costs the pages nothing and the background
@@ -105,8 +107,11 @@ client wrappers, persistence, live probes or second capability table.
      `gateway_capabilities_leave_managed_secrets_sealed` shows the same with a
      local key.
    - **Item 4, plans.** `gateway_capabilities_cold_load_uses_indexes`: beside
-     20,000 rows of another tenant, all three snapshot tables are read by an
-     ordinary `Index Scan`.
+     20,000 rows of another tenant in the credential, deployment and pricing
+     tables, and the policy rows of 20,000 other tenants, all six reads were an
+     ordinary `Index Scan`: one of each of those tables and three of
+     `gateway_policies` (fallback, governance, capture). The test requires an
+     indexed read at every table node and allows any index scan type.
      `the_load_reads_only_its_tenant_through_indexes`: beside 40,000 rows of
      other tenants in six of its tables, and 2,000 in the revision table, the
      authority read uses bitmap heap scans fed by an index on those six and an
@@ -122,7 +127,15 @@ client wrappers, persistence, live probes or second capability table.
      request, then refuses the same one with `stream` before Jev; Chat streaming
      is refused too. `test_jev_discovery_lists_only_keyed_questions` covers
      discovery.
-   - **Commands, all exit 0.** `mise run dev:test -- wyrd-spec
+   - **Commands on `d72028dce4`, all exit 0.** Under Postgres
+     `wyrd-server-gateway --lib` (116) and `wyrd-testing --test gateway`
+     `discovery::` (6); `mise run dev:test -- wyrd-gateway 'all()'` (123);
+     `mise run py:setup`; `test_gateway_openai_client.py` (29); Clippy over
+     `wyrd-gateway`, `wyrd-server-gateway` and `wyrd-testing` with all features
+     and targets; `fmt:check`, `lint:workspace:governance` on `63ef461d14`,
+     `py:lints`, `py:typecheck`, `docs:check`;
+     `git diff --check origin/main HEAD`.
+   - **Commands before the latest merge, all exit 0.** `mise run dev:test -- wyrd-spec
      'test(/^gateway::/)'` (25 passed), `-- wyrd-gateway 'all()'` (122); under
      Postgres `wyrd-server-gateway --lib` (116), `wyrd-sql --lib` authority
      tests (2), and `wyrd-testing --test gateway` without Vault (33, of which
@@ -136,7 +149,7 @@ client wrappers, persistence, live probes or second capability table.
      `git diff --check`. The tested commit adds only a lint attribute to the
      gateway test harness over `f6a9166160`; the `wyrd-testing` Clippy, format,
      governance, gateway and Vault lanes ran again with it, the others on
-     `f6a9166160`.
+     `f6a9166160`. They were not repeated on `d72028dce4`.
    - **Falsification.** Loading discovery's snapshot as a call does failed
      `cold_discovery_opens_no_managed_secret`. Ignoring the authorization
      verdict failed the disclosure, filter and size-independence tests before

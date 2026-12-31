@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Collection
 from pathlib import Path, PurePosixPath
 
 MAX_LINES = 2500
@@ -25,7 +26,13 @@ OPAQUE_TOKEN = re.compile(
     r"""//[^\n]*|/\*|\b(?:r|br|cr)(?P<hashes>#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|'(?:\\.[^']*|[^\\'])'""",
     re.DOTALL,
 )
-LINT_LEVEL = re.compile(r"\b(allow|expect|warn|deny|forbid)\s*\(([^()]*)\)")
+ATTRIBUTE = re.compile(r"#\s*(!?)\s*\[")
+LINT_LEVEL = re.compile(r"\b(allow|expect|warn|deny)\s*\(([^()]*)\)")
+MODULE_TOKEN = re.compile(
+    r"""(?P<attr>#\s*!?\s*\[)|\bmod\s+(?P<name>\w+)\s*(?P<opener>[;{])"""
+    r"""|\binclude\s*!\s*[(\[{]\s*"(?P<include>\d+)"\s*,?\s*[)\]}]|(?P<punct>[{};])"""
+)
+PATH_ATTRIBUTE = re.compile(r"""\bpath\s*=\s*"(\d+)\"""")
 
 
 class GovernanceError(RuntimeError):
@@ -169,13 +176,9 @@ def check_rust_ratchet(base_ref: str, violations: list[str]) -> int:
     return checked
 
 
-@functools.cache
-def mask_rust(raw: bytes) -> str:
-    """Return Rust source with comments blanked and string and char literals emptied."""
-    src = raw.decode("utf-8-sig", errors="replace")
-    if re.match(r"#!(?!\s*\[)", src):
-        src = src.partition("\n")[2]
+def mask_tokens(src: str) -> tuple[str, list[str]]:
     out: list[str] = []
+    literals: list[str] = []
     pos = 0
     while token := OPAQUE_TOKEN.search(src, pos):
         out.append(src[pos : token.start()])
@@ -187,9 +190,81 @@ def mask_rust(raw: bytes) -> str:
                 pos = delim.end()
             if depth:
                 pos = len(src)
-        out.append(" " if token[0].startswith("/") else '""')
+        if token[0].startswith("/"):
+            out.append(" ")
+        else:
+            out.append(f'"{len(literals)}"')
+            literals.append(token[0].partition('"')[2].rpartition('"')[0])
     out.append(src[pos:])
-    return "".join(out)
+    return re.sub(r"\br#(?=[^\W\d])", "", "".join(out)), literals
+
+
+@functools.cache
+def mask_rust(raw: bytes) -> tuple[str, list[str]]:
+    """Return Rust source reduced to plain tokens, and the text of the literals it replaced.
+
+    Comments become spaces, raw identifiers lose `r#`, and each string or char literal becomes `"<index>"`.
+    """
+    src = raw.decode("utf-8-sig", errors="replace")
+    masked = mask_tokens(src)
+    # Like rustc, treat a leading `#!` as a shebang unless `[` follows it, ignoring comments.
+    if src.startswith("#!") and not ATTRIBUTE.match(masked[0]):
+        masked = mask_tokens(src.partition("\n")[2])
+    return masked
+
+
+def attribute_body(src: str, start: int) -> tuple[str, int]:
+    """Return the text of the attribute whose `[` ends at `start`, and the position after its `]`."""
+    depth, pos = 1, start
+    while depth and pos < len(src):
+        depth += {"[": 1, "]": -1}.get(src[pos], 0)
+        pos += 1
+    return src[start : pos - 1].strip(), pos
+
+
+def module_targets(raw: bytes, rel: str, mod_dir: str) -> list[tuple[str, str]]:
+    """Return each file `rel` may load through `mod` or `include!`, with the directory of that file's own modules.
+
+    `mod_dir` is where `rel` looks for plain `mod name;` files; `#[path]` is relative to the file's directory, or
+    to the inline module enclosing it. `#[cfg]` is ignored, so every configuration's files are returned.
+    """
+    src, literals = mask_rust(raw)
+    here = posixpath.dirname(rel)
+    targets: list[tuple[str, str]] = []
+    scopes = [(here, mod_dir)]
+    fixed: list[str] = []
+    conditional: list[str] = []
+    pos = 0
+    while token := MODULE_TOKEN.search(src, pos):
+        pos = token.end()
+        if token["attr"]:
+            body, pos = attribute_body(src, pos)
+            if path := PATH_ATTRIBUTE.fullmatch(body):
+                fixed.append(literals[int(path[1])])
+            elif body.startswith("cfg_attr"):
+                conditional += [literals[int(index)] for index in PATH_ATTRIBUTE.findall(body)]
+            continue
+        path_dir, name_dir = scopes[-1]
+        if token["include"]:
+            target = posixpath.normpath(f"{here}/{literals[int(token['include'])]}")
+            targets.append((target, posixpath.dirname(target)))
+        elif token["name"]:
+            child = f"{name_dir}/{token['name']}"
+            if token["opener"] == "{":
+                child = posixpath.normpath(f"{path_dir}/{fixed[0]}") if fixed else child
+                scopes.append((child, child))
+            else:
+                for path in fixed[:1] + conditional:
+                    target = posixpath.normpath(f"{path_dir}/{path}")
+                    targets.append((target, posixpath.dirname(target)))
+                if not fixed:
+                    targets += [(f"{child}.rs", child), (f"{child}/mod.rs", child)]
+        elif token["punct"] == "{":
+            scopes.append(scopes[-1])
+        elif token["punct"] == "}" and len(scopes) > 1:
+            scopes.pop()
+        fixed, conditional = [], []
+    return targets
 
 
 @functools.cache
@@ -198,24 +273,20 @@ def clippy_policy(raw: bytes) -> tuple[bool, tuple[str, ...]]:
 
     An item-level `#[expect]` is the documented exception and is not a suppression here.
     """
-    src = mask_rust(raw)
+    src, _ = mask_rust(raw)
     enabled: set[str] = set()
     named: set[str] = set()
     grouped: set[str] = set()
     leading, pos = True, 0
-    while attr := re.compile(r"#\s*(!?)\s*\[").search(src, pos):
+    while attr := ATTRIBUTE.search(src, pos):
         inner = attr[1] == "!"
         leading = leading and inner and not src[pos : attr.start()].strip()
-        depth, pos = 1, attr.end()
-        while depth and pos < len(src):
-            depth += {"[": 1, "]": -1}.get(src[pos], 0)
-            pos += 1
-        body = src[attr.end() : pos - 1].strip()
+        body, pos = attribute_body(src, attr.end())
         for directive in LINT_LEVEL.finditer(body):
             level = directive[1]
             paths = {re.sub(r"\s", "", path) for path in directive[2].split(",")}
             lints = {lint for lint in CLIPPY_LINTS if f"clippy::{lint}" in paths}
-            if level in ("warn", "deny", "forbid"):
+            if level in ("warn", "deny"):
                 # A cfg_attr-wrapped level is conditional, so it never counts as opting in.
                 if leading and directive[0] == body:
                     enabled |= lints
@@ -233,16 +304,18 @@ def clippy_policy(raw: bytes) -> tuple[bool, tuple[str, ...]]:
 class Snapshot:
     """Governed files as they stand in the git index or in the working tree."""
 
-    def __init__(self, paths: set[str], *, staged: bool) -> None:
+    def __init__(self, paths: set[str], *, index_only: Collection[str] = ()) -> None:
+        """Read `index_only` paths from the git index and every other path from disk, where the two agree."""
         self.paths = paths
-        self.staged = staged
-        # Many changed files share one crate root and manifest; cache per snapshot, not per class.
+        self.index_only = index_only
+        # Many changed files share crate roots and manifests; cache per snapshot, not per class.
         self.read = functools.cache(self._read)
         self.manifest = functools.cache(self._manifest)
         self.crate_roots = functools.cache(self._crate_roots)
+        self.compiled_by = functools.cache(self._compiled_by)
 
     def _read(self, rel: str) -> bytes:
-        return run_git("show", f":{rel}").stdout if self.staged else Path(rel).read_bytes()
+        return run_git("show", f":{rel}").stdout if rel in self.index_only else Path(rel).read_bytes()
 
     def _manifest(self, crate: str) -> dict:
         """Return a package manifest, or {} when absent, virtual, or unparsable (reported by check_manifests)."""
@@ -259,7 +332,7 @@ class Snapshot:
         return next((str(d) for d in PurePosixPath(rel).parents if self.manifest(str(d))), None)
 
     def _crate_roots(self, crate: str) -> set[str]:
-        """Return the declared and auto-discovered lib and bin roots under the crate's src/."""
+        """Return the crate's existing lib and bin roots, wherever the manifest declares them."""
         data = self.manifest(crate)
         if not data:
             return set()
@@ -274,27 +347,33 @@ class Snapshot:
         if data["package"].get("autobins", True):
             auto = re.compile(re.escape(f"{crate}/src/") + r"(?:main\.rs|bin/[^/]+\.rs|bin/[^/]+/main\.rs)")
             roots |= {path for path in self.paths if auto.fullmatch(path)}
-        return {root for root in roots if root.startswith(f"{crate}/src/")}
+        return roots
 
-    def owning_roots(self, crate: str, rel: str) -> list[str]:
-        """Return the roots that compile `rel`: itself, or the nearest roots above it that declare its module.
+    def all_roots(self) -> set[str]:
+        crates = {posixpath.dirname(path) for path in self.paths if posixpath.basename(path) == "Cargo.toml"}
+        return {root for crate in crates for root in self.crate_roots(crate)}
 
-        An inline `mod name {}` compiles files nested under `name/`, but never the module's own file.
-        When no nearby root names the module (for example `#[path]`), every nearby root is returned so an
-        unresolved owner cannot pass unchecked; a file-level opt-in always satisfies the check.
+    def _compiled_by(self) -> dict[str, set[str]]:
+        """Map each file to every crate root whose module tree reaches it, including the root itself."""
+        targets = functools.cache(lambda rel, mod_dir: module_targets(self.read(rel), rel, mod_dir))
+        owners: dict[str, set[str]] = {}
+        for root in self.all_roots():
+            pending, seen = [(root, posixpath.dirname(root))], set()
+            while pending:
+                node = pending.pop()
+                if node in seen or node[0] not in self.paths:
+                    continue
+                seen.add(node)
+                owners.setdefault(node[0], set()).add(root)
+                pending += targets(*node)
+        return owners
+
+    def owning_roots(self, rel: str) -> set[str]:
+        """Return the roots that compile `rel`.
+
+        A file no module tree reaches (for example, one declared by a macro) answers to every root of its crate.
         """
-        roots = self.crate_roots(crate)
-        if rel in roots:
-            return [rel]
-        for parent in PurePosixPath(rel).parents:
-            nearby = sorted(root for root in roots if posixpath.dirname(root) == str(parent))
-            if nearby:
-                parts = PurePosixPath(rel).relative_to(parent).parts
-                module = parts[0].removesuffix(".rs")
-                opener = ";" if parts in ((f"{module}.rs",), (module, "mod.rs")) else "[;{]"
-                declares = re.compile(rf"\bmod\s+(?:r#)?{re.escape(module)}\s*{opener}")
-                return [root for root in nearby if declares.search(mask_rust(self.read(root)))] or nearby
-        return []
+        return self.compiled_by().get(rel) or self.crate_roots(self.owning_crate(rel) or "")
 
 
 def clippy_violations(snapshot: Snapshot, changed: set[str], base_paths: set[str]) -> dict[str, str]:
@@ -303,20 +382,26 @@ def clippy_violations(snapshot: Snapshot, changed: set[str], base_paths: set[str
     hack = posixpath.dirname(GENERATED_MANIFEST)
     crates = {posixpath.dirname(p) for p in snapshot.paths - base_paths if posixpath.basename(p) == "Cargo.toml"}
     new_roots = {root for crate in crates - {hack} for root in snapshot.crate_roots(crate)}
-    for rel in new_roots | {p for p in changed if p.endswith(".rs")}:
+    changed_rs = {path for path in changed if path.endswith(".rs")}
+    all_roots = snapshot.all_roots() if changed_rs else set()
+    for rel in new_roots | changed_rs:
         crate = snapshot.owning_crate(rel)
-        if crate is None or crate == hack or not rel.startswith(f"{crate}/src/"):
+        in_src = crate is not None and rel.startswith(f"{crate}/src/")
+        if rel.startswith(f"{hack}/") or not (in_src or rel in new_roots | all_roots):
             continue
         opted_in, suppressed = clippy_policy(snapshot.read(rel))
-        roots = snapshot.owning_roots(crate, rel)
         if suppressed:
             lints = ", ".join(f"clippy::{lint}" for lint in suppressed)
             found[rel] = f'suppresses {lints}; fix the function or use #[expect(<lint>, reason = "...")] on that item'
         elif rel in new_roots and not opted_in:
             found[rel] = f"new crate root must enable {CLIPPY_OPT_IN}"
-        elif not opted_in and not (roots and all(clippy_policy(snapshot.read(root))[0] for root in roots)):
-            where = " or ".join(["this file", *(root for root in roots if root != rel)])
-            found[rel] = f"changed without the Clippy opt-in; add {CLIPPY_OPT_IN} to {where}"
+        elif not opted_in:
+            roots = snapshot.owning_roots(rel)
+            missing = sorted(root for root in roots if not clippy_policy(snapshot.read(root))[0])
+            if missing or not roots:
+                where = " and ".join(root for root in missing if root != rel)
+                where = f"this file or to {where}" if where else "this file"
+                found[rel] = f"changed without the Clippy opt-in; add {CLIPPY_OPT_IN} to {where}"
     return found
 
 
@@ -329,8 +414,9 @@ def check_clippy_opt_in(base_ref: str, violations: list[str]) -> None:
 
     staged_changed = set(git_paths(*diff, "--cached", base_ref, "--", *GOVERNED_ROOTS))
     wt_changed = set(git_paths(*diff, base_ref, "--", *GOVERNED_ROOTS)) | untracked
-    staged = clippy_violations(Snapshot(cached, staged=True), staged_changed, base_paths)
-    worktree = clippy_violations(Snapshot(on_disk, staged=False), wt_changed & on_disk, base_paths)
+    unstaged = set(git_paths("diff", "--name-only", "--no-renames", "-z", "--", *GOVERNED_ROOTS))
+    staged = clippy_violations(Snapshot(cached, index_only=unstaged), staged_changed, base_paths)
+    worktree = clippy_violations(Snapshot(on_disk), wt_changed & on_disk, base_paths)
     for rel in sorted(staged.keys() | worktree.keys()):
         if staged.get(rel) == worktree.get(rel):
             violations.append(f"{rel} {staged[rel]}")

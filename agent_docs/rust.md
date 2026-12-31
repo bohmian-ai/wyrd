@@ -196,8 +196,9 @@ runs it with `-D warnings`.
   function length 100 lines, and 7 arguments. The first two lints are off
   workspace-wide, so `mise run lint:workspace:governance` requires
   `#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]` in every
-  new crate's roots, and in each added or edited `src/**/*.rs` file or the
-  crate root that compiles it. `deny` also counts; `cfg_attr` does not. The
+  new crate's lib and bin roots, and in each added or edited `src/**/*.rs`
+  file or crate root, or in every root that compiles the file. Only `warn` and
+  `deny` count, and not inside `cfg_attr`. The
   check rejects `allow` of either lint and file-wide `expect`; use
   `#[expect(..., reason = "...")]` on the one item that needs it.
 

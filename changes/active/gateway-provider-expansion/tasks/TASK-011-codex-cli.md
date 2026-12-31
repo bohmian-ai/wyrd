@@ -109,6 +109,12 @@ Round 1 repairs:
   `openai_responses()` to the two classes that stay in `skald-prompt`.
 - Responses items, function calls, tools and every moved view have rustdoc.
 
+Round 2 repair, rustdoc only, at 26f46697e0: the Responses request view's
+field is documented and the item `kind` doc names `compaction`. `fmt:check`,
+`lint:wyrd-sdk-python`, `lint:workspace:governance` and
+`git diff --check origin/main HEAD` exit 0. The behavioral results above still
+apply, as no code or test changed.
+
 Corrections beyond the named owners, each needed by this contract:
 
 - Codex reaches github.com, api.github.com, chatgpt.com and ab.chatgpt.com by

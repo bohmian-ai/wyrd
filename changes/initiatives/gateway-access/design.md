@@ -176,7 +176,7 @@ for shared behavior. No server, wire, Rust SDK or TypeScript SDK change.
 
 [Full-size diagram](provider-architecture/implementation-diagram.svg) · [Reading guide](provider-architecture/diagram-notes.md)
 
-The [gateway architecture change](../../active/gateway-architecture/design/notes.md)
+The [gateway architecture change](../../completed/2026/gateway-architecture.md)
 applies this structure to the providers available today. The diagram also
 shows the future providers in spec 2 and the commercial responsibilities
 in spec 3. The first change adds no provider or paid access.
@@ -212,14 +212,14 @@ implementation and force unrelated changes across the workspace.
 | [wyrd-server-gateway](../../../crates/wyrd/wyrd-server-gateway/src/owner.rs) | Compose shared resources, prepare snapshots, authorize principals, enforce policy, reserve and settle, and publish eligible targets. Reuse the [billing owners](../../active/managed-inference-billing/design/notes.md#what-already-exists) for commercial operations. |
 
 The first gateway change establishes the
-[provider and protocol source layout](../../active/gateway-architecture/design/notes.md#gateway-source-layout)
+[provider and protocol source layout](../../completed/2026/gateway-architecture.md#gateway-source-layout)
 inside `wyrd-gateway/src/`. Keep provider bindings and variations in
 `providers/`, reusable wire conversions in `protocols/` and common dispatch
 and relay mechanics in `adapter/`. Verify these boundaries on today's
 providers before expansion. The oversized file splits are a separate
 maintainability requirement.
 
-**Provider versus protocol.** Use [one pattern for every provider](../../active/gateway-architecture/design/notes.md#how-to-add-a-provider).
+**Provider versus protocol.** Use [one pattern for every provider](../../completed/2026/gateway-architecture.md#how-to-add-a-provider).
 Give each built-in its own typed definition. For each operation reuse a
 matching protocol, isolate a variation or implement a new protocol through
 the same adapter interface. Keep provider-specific rules local. The pricing
@@ -242,8 +242,8 @@ format for an existing operation uses the same lifecycle and governance.
 Keep the [adapter entry points](../../../crates/wyrd/wyrd-gateway/src/adapter/mod.rs)
 shared. Delegate wire validation, conversion, errors and usage to the
 selected protocol. Keep `check` and `prepare` consistent. Follow the
-[ownership map](../../active/gateway-architecture/design/notes.md#move-responsibilities-to-their-owners)
-and [maintainer checklist](../../active/gateway-architecture/design/notes.md#maintainer-checklist)
+[gateway source layout](../../completed/2026/gateway-architecture.md#gateway-source-layout)
+and [maintainer checklist](../../completed/2026/gateway-architecture.md#maintainer-checklist)
 for every supplier. Shared execution, transport, governance and accounting
 must remain reusable without supplier branches.
 
@@ -251,7 +251,7 @@ must remain reusable without supplier branches.
 
 Use one attempt loop and one concrete HTTP dispatcher in production.
 Keep the dispatch trait out of production and test fixtures.
-The [architecture change](../../active/gateway-architecture/design/notes.md#direct-dispatch-and-test-support)
+The [architecture change](../../completed/2026/gateway-architecture.md#decisions-and-lasting-constraints)
 owns the cutover and the proof for cross-crate tests. Runtime deployment
 selection continues to use typed values. The [source audit](gateway-audit.md#dispatch-cost-per-attempt)
 documents the former indirect calls and boxed future.
@@ -279,7 +279,7 @@ capability table in the UI, SDK or router.
 
 ### Safe decomposition
 
-Complete [spec 1's behavior-preserving refactor](../../active/gateway-architecture/design/notes.md#integration-and-release)
+Complete [spec 1's behavior-preserving refactor](../../completed/2026/gateway-architecture.md)
 before expanding provider behavior or managed access. Keep the existing
 [translated stream refusal](#first-compatibility-journey) until spec 2 can
 prove the entire tool exchange. Preserve the existing authorization,

@@ -4,7 +4,7 @@
 
 Read down the left and up the right. The boxes represent responsibilities
 inside one Wyrd server. Only the client and supplier sit outside it.
-[Gateway architecture](../../../active/gateway-architecture/design/notes.md)
+[Gateway architecture](../../../completed/2026/gateway-architecture.md)
 applies the structure to today's providers. The [roadmap](../roadmap.md)
 assigns new suppliers to spec 2 and managed access to spec 3.
 
@@ -15,7 +15,7 @@ assigns new suppliers to spec 2 and managed access to spec 3.
    `HttpProviderDispatch` async method once per dispatched attempt. The
    production path carries no provider trait object or erased dispatch future.
    Scripted test fixtures are outside this diagram.
-3. One attempt uses one provider. The [target layout](../../../active/gateway-architecture/design/notes.md#gateway-source-layout)
+3. One attempt uses one provider. The [target layout](../../../completed/2026/gateway-architecture.md#gateway-source-layout)
    uses `snapshot/` for prepared configuration, `routing/` for eligible
    targets, `engine/` for the single attempt loop and `adapter/` for direct
    dispatch. The `providers/` bindings select compiled behavior per operation.
@@ -26,7 +26,7 @@ assigns new suppliers to spec 2 and managed access to spec 3.
    OpenAI conversion with their own credentials and pricing identity.
    Green labels show future built-ins. Each model still has its own qualified operations.
 4. Skald owns wire types, credential application, network transport and decoding.
-   Follow the [provider integration pattern](../../../active/gateway-architecture/design/notes.md#how-to-add-a-provider)
+   Follow the [provider integration pattern](../../../completed/2026/gateway-architecture.md#how-to-add-a-provider)
    for each operation. A provider can reuse a protocol, vary just one rule
    or use a different wire format while sharing the same attempt loop.
 5. Each protocol converts its own events and usage. The shared adapter

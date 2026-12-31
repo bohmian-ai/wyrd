@@ -111,7 +111,7 @@
     "One capability contract for discovery, validation and routing",
     "New built-ins require recompilation"
   ],
-  "layout": "../../../active/gateway-architecture/design/notes.md#gateway-source-layout",
+  "layout": "../../../completed/2026/gateway-architecture.md#gateway-source-layout",
   "modules": {
     "providers/": "Endpoint, authentication requirements, pricing identity, restrictions and protocol per operation",
     "protocols/": "Wire validation, conversion, errors, events and usage",

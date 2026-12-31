@@ -15,14 +15,12 @@ retain the pre-change baseline.
 |---|---|
 | Integrated · TASK-001 | `e38584a731` replaced the dispatcher trait and dynamic fallback predicate. Preserve concrete HTTP dispatch and typed test actions in one loop. |
 | Integrated · TASK-002 | `158b8f4f5a` moved provider event conversion out of the relay. Gemini and Vertex share GenerateContent. Provider selection and wire conversion still share the adapter tree. |
-| Integrated · TASK-003 | `f8cbd72295` shares [prepared deployments](../../../crates/wyrd/wyrd-gateway/src/snapshot.rs) with parsed compatible endpoints and header names. Preserve per-attempt credential resolution and screening. See the [review record](../../active/gateway-architecture/review.md). |
-| Remaining | `HttpProviderDispatch::client` still selects supplier endpoints and auth. `Wire::of` and `check` still select provider behavior inside the adapter. Separate these from protocol conversion and common dispatch, and finish all four oversized file splits. |
+| Integrated · TASK-003 | `f8cbd72295` shares [prepared deployments](../../../crates/wyrd/wyrd-gateway/src/snapshot.rs) with parsed compatible endpoints and header names. Preserve per-attempt credential resolution and screening. See the [completed record](../../completed/2026/gateway-architecture.md). |
+| Completed · TASK-005..007 | `ab5d68a05c` (PR #359), `251a114783` (PR #360), and `5357662e60` (PR #361) completed `providers/`, `protocols/`, and all four oversized file splits (all 82 files <= 1,903 lines). Final integrated `$wyrd-change-review` passed on `5357662e60`. |
 
-Verify each remaining move against the
-[ownership map](../../active/gateway-architecture/design/notes.md#move-responsibilities-to-their-owners)
-and correlate each call with its route, credential and applied price.
-The [structural checks](../../active/gateway-architecture/design/notes.md#how-to-verify-the-separation)
-also require inspecting where a provider variation would be implemented.
+Verify future provider work against the
+[gateway source layout](../../completed/2026/gateway-architecture.md#gateway-source-layout)
+and [maintainer checklist](../../completed/2026/gateway-architecture.md#maintainer-checklist).
 
 ## What to retain and what to add
 

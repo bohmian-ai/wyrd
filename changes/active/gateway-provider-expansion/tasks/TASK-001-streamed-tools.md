@@ -1,7 +1,7 @@
 ---
 id: TASK-001
 kind: implementation
-status: ready
+status: review
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-005, REQ-009, REQ-010]
@@ -49,6 +49,48 @@ No blanket relaxation for Google, discovery route or new provider here.
    deadline. Verify no ambiguous retry, visible replay, payer switch or leaked
    details. Check upstream closure, released reservation and actual usage delta
    once per billable call independently of captured row count.
+4. Execution record. Base `ac4bfb164cc16717075818b78dcfbfdf299948ec`,
+   tested code revision `b87c6389b268ffa4ec8f721671513a2fe892065f`. Later
+   commits change this file only.
+   - **Item 1.** `test_openai_client_finishes_a_streamed_anthropic_tool_turn`
+     selects the address from `/v1/models`, receives leading text and two
+     fragmented calls, runs the function, replays results in reverse order,
+     and checks SDK indices, IDs, usage, both Messages bodies and both Bifrost
+     rows. The existing backend case now also covers the exact model.
+     `test_supplier_refusal_reaches_the_caller_once` covers the supplier error.
+     `interleaved_calls_keep_their_own_index_and_arguments` covers interleaving.
+   - **Item 2.** The existing refusal test is unchanged and passes.
+     `test_mismatched_tool_history_is_refused_without_dispatch` shows zero
+     deliveries. At the conversion owner:
+     `tool_choice_and_parallel_permission_translate_separately`,
+     `unverified_streamed_tool_requests_are_refused`,
+     `history_pairs_every_call_with_one_result`,
+     `broken_tool_streams_never_finish` and
+     `length_and_refusal_inside_a_call_keep_their_outcome`.
+   - **Item 3.** `test_throttled_tool_stream_moves_to_the_next_eligible_model`
+     checks both attempts, the skipped unverified model and cooldown.
+     `test_lost_tool_stream_fails_without_a_finish_or_a_retry` and
+     `test_disconnecting_during_a_tool_call_closes_the_supplier_stream` check
+     single dispatch, upstream closure, the released concurrency slot and,
+     through quota status, one request and the reported tokens for the next
+     call. A lost or abandoned stream has no final usage, so its token
+     reservation is not asserted. Pinning and the shared deadline are proved in
+     `a_throttled_pin_never_moves_and_fallbacks_share_the_deadline`, because
+     Chat over HTTP cannot pin a deployment.
+   - **Commands, all exit 0.** `mise run dev:test -- wyrd-gateway 'all()'`
+     (102 passed), `-- wyrd-spec 'test(/^gateway::/)'` (24 passed),
+     `-- wyrd-skald-spec 'test(/openai_chat/)'` (11 passed);
+     `mise run test:ingress:journey` (all controls passed, includes `py:setup`);
+     `test_gateway_openai_client.py` under
+     `scripts/postgres/with-test-postgres.sh` after `db:migrate:all:inner`
+     (19 passed); `mise exec -- cargo clippy --locked -p wyrd-skald-spec
+     -p wyrd-spec -p wyrd-gateway --all-features --all-targets -- -D warnings`;
+     `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`,
+     `py:lints`, `py:typecheck`; `git diff --check`.
+   - **Baseline.** No base run was made: no required check failed on the final
+     revision, so there was nothing to compare. Clippy and type findings met
+     during the work were in new code and were fixed.
+   - **Limits.** The supplier is the local mock. No live supplier call was made.
 
 ## Verification
 

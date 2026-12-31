@@ -100,3 +100,22 @@ The reviewer inspected selected owners and assertions, relying on packet
 evidence for SDK, resilience and Vault journeys. No implementation, tests,
 discovery, file counts or OpenAPI comparison were performed in this review.
 Readiness leaves delivery, CI and integrated acceptance outstanding.
+
+## TASK-005 · PASS
+
+Codex Astra 6.3 at medium effort applied `wyrd-task-review` to pinned candidate
+`2ece94341d..59b4e9743d` (repair delta `396721493a..59b4e9743d`) on branch
+`wyrd/gateway-architecture/TASK-005`.
+
+Both Round 1 blocking findings and the deduplication citation advisory are
+closed with zero remaining blockers: independent inspection of the compiled
+`wyrd-server --release` binary matched its recorded SHA-256, confirmed absence
+of `ProviderDispatch`/`Scripted`/`async_trait`, zero dispatch poll/drop
+relocation targets (against 165,685 positive controls), and direct dispatch
+calls on both compiled attempt paths; grouped rustdoc repairs (`Client::send`,
+`GatewayEngine::walk`, `Vertex::client`) accurately state Tokio runtime,
+cancellation/billing, and Rustls ownership preconditions; and the deduplication
+citation matches `routing.rs`. Provider extraction across all six bindings in
+`wyrd-gateway/src/providers/`, static dispatch, routing/HTTP/retry/Vault/prepared
+behavior, hot-path invariants, and line ratchet (`adapter/tests.rs` at 4,963
+<= 4,966) passed.

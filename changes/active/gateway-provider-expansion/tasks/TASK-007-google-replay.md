@@ -1,7 +1,7 @@
 ---
 id: TASK-007
 kind: implementation
-status: proposed
+status: review
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-005, REQ-006, REQ-009, REQ-010]
@@ -42,6 +42,68 @@ assembly only. Current Chat validation rejects its actual replay shape.
    in fixtures, fabricate signatures, log opaque state or cache the turn.
 4. Verify discovery exposes the working combination only for qualified
    targets. Keep native Google Decisions and Vertex restrictions intact.
+
+5. Execution record. Base `08f60d687f35`, tested code revision
+   `b8a79bd959`. Later commits change this file only.
+   - **Items 1 and 2.** `test_openai_client_replays_a_signed_google_tool_turn`
+     runs eight cases: Gemini and Vertex, streamed and buffered, with and
+     without supplier IDs. Each finds the model through
+     `GET /v1/gateway/capabilities`, receives a signed first call and an
+     unsigned peer, and sends the message the SDK assembled back unchanged with
+     results reversed. An HTTP hook on the SDK's client confirms the streamed
+     replay carries both indices, `annotations: null` and
+     `parsed_arguments: null`. Both upstream bodies are read: the signature is
+     on the first call only, each result has its call's ID, and without
+     supplier IDs no ID is sent and results return in call order. The client
+     finishes, and Bifrost holds one attempt and the exact usage per turn.
+     `test_openai_client_reaches_the_backend_through_the_server` covers bounded
+     buffered and streamed text on both channels: path, project, location,
+     `alt=sse`, usage, and API key versus bearer.
+     `test_genai_client_reaches_gemini_3_5_flash_on_each_google_channel` does
+     the same for native `GenerateContent` and checks a supplier error on each.
+   - **Interleaving.** Google supplies whole arguments, so its owner test,
+     `interleaved_calls_keep_their_own_identity_and_signature`, spreads whole
+     calls over events between text and thought parts. Interleaved argument
+     fragments stay covered by TASK-001 at the Anthropic owner.
+   - **Item 3.** `broken_call_streams_never_finish` covers malformed streams.
+     `tool_settings_translate_or_are_refused` reads the forced function
+     upstream and shows bad indices, mismatched results, strict tools, `n > 1`
+     and `parallel_tool_calls: false` refused by field with nothing sent.
+     `members_of_a_replayed_call_are_judged_by_shape_and_position` and
+     `a_replayed_sdk_message_keeps_its_calls_and_signature` pin the members.
+   - **Item 4.** `google_channels_publish_the_turn_they_can_carry` and the
+     Python cases show the combination on `gemini-3.5-flash` only, with
+     sequential calls refused. The facts are separate for Gemini and Vertex.
+   - **Decision: calls without an ID.** Chat needs one, so the gateway assigns
+     `wyrd_<call id>_<position>` and omits that exact form on replay. A Google
+     ID that only shares the prefix is kept. Nothing is cached.
+   - **Commands, all exit 0.** `mise run dev:test --` with `wyrd-gateway 'all()'`
+     (129 passed), `wyrd-skald-spec 'all()'` (121), `wyrd-spec
+     'test(/^gateway::/)'` (25), and `'all()'` for `wyrd-skald-tool`,
+     `wyrd-skald-agent` and `vala-verify-agent`. Under repository Postgres after
+     `py:setup`: `test_gateway_openai_client.py` (39) and
+     `test_gateway_native_clients.py` (11).
+     Rust gateway journeys, `test:gateway:native:inner` (33 passed).
+     `mise run test:principals:integration` passed; it was needed because the
+     served Chat body schema gains the new tool-call members.
+     `mise run test:ingress:journey` passed on a rerun by itself. Its first run,
+     beside another Postgres stack, stopped before any test because Mailpit's
+     published port never accepted a connection.
+     Clippy `--all-targets --all-features -- -D warnings` on every changed
+     crate; `fmt:check`, `lint:workspace:governance`, `check:deps`,
+     `codegen:check`, `py:lints`, `py:typecheck` and
+     `git diff --check origin/main HEAD`. The Python lanes ran before a
+     comment-only edit in `routing.rs`.
+   - **Falsification.** Matching IDs by prefix alone, dropping the signature,
+     accepting a repeated ID and ignoring the index each failed a named test.
+   - **Baseline.** No base run was made: no required check failed on the tested
+     revision.
+   - **Limits.** The supplier is the local mock; no live call was made.
+     Signatures on text parts are not carried to Chat. Google's documents
+     disagree about the model: Google Cloud lists `gemini-3.5-flash` as
+     current, while AI Studio calls it deprecated and says Gemini API requests
+     route to `gemini-3.6-flash`. Its revision is therefore published as
+     unknown, and live qualification must settle what the Gemini channel serves.
 
 ## Verification
 

@@ -2,8 +2,9 @@
 //! shared by the Gemini and Vertex providers, and Gemini [`decisions`].
 
 pub(crate) mod decisions;
+mod stream;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,20 +18,26 @@ use skald_spec::wire::google_generate::{
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatMessageView, OpenAiChatRequest,
     OpenAiChatRequestView, OpenAiChatResponse, OpenAiChatSettings, OpenAiChatSettingsView,
-    OpenAiChatStreamChunk, OpenAiChatToolChoice, OpenAiCompletionTokensDetails, OpenAiContentPart,
-    OpenAiContentPartView, OpenAiFunction, OpenAiMessageContent, OpenAiMessageContentView,
+    OpenAiChatToolChoice, OpenAiCompletionTokensDetails, OpenAiContentPart, OpenAiContentPartView,
+    OpenAiFunction, OpenAiGoogleExtraContent, OpenAiMessageContent, OpenAiMessageContentView,
     OpenAiPromptTokensDetails, OpenAiResponseFormat, OpenAiResponseFormatView, OpenAiTool,
-    OpenAiToolCall, OpenAiToolChoiceMode, OpenAiToolFunctionCall, OpenAiUsage,
+    OpenAiToolCall, OpenAiToolCallExtraContent, OpenAiToolChoiceMode, OpenAiUsage,
 };
 use wyrd_spec::gateway::GatewayCallOutcome;
 use wyrd_spec::gateway::native::{GoogleError, GoogleErrorEnvelope, GoogleErrorInfo};
 
-use super::openai::{ChatChunks, chat};
+use super::openai::chat;
 use super::usage::{TokenCounts, UsageSubsets, typed};
 use super::{UnsupportedRequest, items, present};
 
+pub(crate) use stream::GoogleStream;
+
 /// Adapter name used in rejections.
 const ADAPTER: &str = "google";
+
+/// Prefix of the Chat identifiers given to calls Google sent without one.
+/// [`is_assigned`] recognizes the whole form in a replayed history.
+const ASSIGNED: &str = "wyrd_";
 
 /// Members a buffered answer may carry its usage object in, in precedence
 /// order.
@@ -51,15 +58,24 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 /// Checks that a chat completion request has a faithful `GenerateContent`
 /// form, on its borrowed projection, without building it.
 ///
+/// `tool_stream` tells whether streamed function tools were verified on the
+/// target model and channel. The verified turn is one text choice, so its other
+/// features stay refused while tools stream. [`chat::history`] has already
+/// judged whether the messages are valid; this only asks whether Google can say
+/// the same.
+///
 /// # Errors
 ///
-/// Returns [`UnsupportedRequest`] for streamed tools or obfuscation, `user`,
-/// log probabilities,
-/// remote image URLs (Google needs inline or uploaded media), audio or file
-/// parts, custom or strict tools, allowed-tools choices, disabling parallel
-/// tool calls, a tool result without a matching call, and any other member
+/// Returns [`UnsupportedRequest`] for streamed tools the model was not verified
+/// on or combined with images, structured output or `n > 1`, stream
+/// obfuscation, `user`, log probabilities, remote image URLs (Google needs
+/// inline or uploaded media), audio or file parts, custom or strict tools,
+/// allowed-tools choices, disabling parallel tool calls, and any other member
 /// without a `GenerateContent` equivalent.
-pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedRequest> {
+pub(crate) fn check(
+    chat: &OpenAiChatRequestView<'_>,
+    tool_stream: bool,
+) -> Result<(), UnsupportedRequest> {
     let OpenAiChatRequestView {
         model: _,
         messages,
@@ -76,7 +92,7 @@ pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
         top_p: _,
         max_tokens: _,
         max_completion_tokens: _,
-        n: _,
+        n,
         stop: _,
         presence_penalty: _,
         frequency_penalty: _,
@@ -96,10 +112,15 @@ pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
         top_logprobs,
         extra,
     } = settings;
-    chat::streamable(ADAPTER, *stream, stream_options.as_ref(), tools.is_some())?;
+    chat::streamable(ADAPTER, stream_options.as_ref())?;
+    let streams_tools = *stream == Some(true) && tools.is_some();
+    if streams_tools {
+        chat::streamed_tools(ADAPTER, tool_stream, messages, response_format.as_ref())?;
+    }
     chat::reject_present(
         ADAPTER,
         &[
+            ("n", streams_tools && n.is_some_and(|n| n > 1)),
             ("parallel_tool_calls", *parallel_tool_calls == Some(false)),
             ("logit_bias", logit_bias.is_some()),
             ("user", user.is_some()),
@@ -126,38 +147,29 @@ pub(crate) fn check(chat: &OpenAiChatRequestView<'_>) -> Result<(), UnsupportedR
             "a json_schema format needs a schema and no description for the google adapter",
         ));
     }
-    let mut calls: HashSet<&str> = HashSet::new();
     for (index, message) in messages.iter().enumerate().skip(offset) {
-        conversation_message(message, &format!("messages[{index}]"), &mut calls)?;
+        conversation_message(message, &format!("messages[{index}]"))?;
     }
     chat::function_tools(ADAPTER, tools.as_deref().unwrap_or_default())?;
     chat::tool_choice(ADAPTER, tool_choice.as_ref())
 }
 
-/// Checks one conversational message that follows the system prefix,
-/// recording the ids of its tool calls in `calls` for later tool results.
+/// Checks that Google can represent one conversational message of a valid
+/// history, after the system prefix.
 ///
 /// # Errors
 ///
-/// Returns [`UnsupportedRequest`] for an unsupported member or role, absent
-/// user content, remote image URLs, a detail hint, audio or file parts,
-/// non-text assistant or tool content, invalid tool calls, a tool result
-/// without a matching earlier call, or a message that translates to no parts.
-fn conversation_message<'a>(
-    message: &OpenAiChatMessageView<'a>,
+/// Returns [`UnsupportedRequest`] for an unsupported member or role, remote
+/// image URLs, a detail hint, audio or file parts, or an assistant turn with
+/// neither text nor calls.
+fn conversation_message(
+    message: &OpenAiChatMessageView<'_>,
     field: &str,
-    calls: &mut HashSet<&'a str>,
 ) -> Result<(), UnsupportedRequest> {
     chat::plain_message(message, field)?;
-    let parts = match message.role {
+    match message.role {
         "user" => match &message.content {
-            None => {
-                return Err(UnsupportedRequest::new(
-                    format!("{field}.content"),
-                    "is required",
-                ));
-            }
-            Some(OpenAiMessageContentView::Text(_)) => true,
+            None | Some(OpenAiMessageContentView::Text(_)) => Ok(()),
             Some(OpenAiMessageContentView::Parts(parts)) => {
                 for (index, part) in parts.iter().enumerate() {
                     let field = format!("{field}.content[{index}]");
@@ -180,42 +192,25 @@ fn conversation_message<'a>(
                         }
                     }
                 }
-                !parts.is_empty()
+                Ok(())
             }
         },
         "assistant" => {
             let text = chat::text_only(message.content.as_ref(), field)?;
-            let tool_calls = message.tool_calls.as_deref().unwrap_or_default();
-            for call in tool_calls {
-                calls.insert(call.id);
-                chat::arguments(call, field)?;
+            if text || message.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) {
+                Ok(())
+            } else {
+                Err(UnsupportedRequest::new(
+                    format!("{field}.content"),
+                    "an assistant message needs content or tool calls",
+                ))
             }
-            text || !tool_calls.is_empty()
         }
-        "tool" => {
-            if !message.tool_call_id.is_some_and(|id| calls.contains(id)) {
-                return Err(UnsupportedRequest::new(
-                    format!("{field}.tool_call_id"),
-                    "must name a tool call of an earlier assistant message",
-                ));
-            }
-            chat::text_only(message.content.as_ref(), field)?;
-            true
-        }
-        _ => {
-            return Err(UnsupportedRequest::new(
-                format!("{field}.role"),
-                "must be user, assistant, or tool",
-            ));
-        }
-    };
-    if parts {
-        Ok(())
-    } else {
-        Err(UnsupportedRequest::new(
-            format!("{field}.content"),
-            "a message needs content",
-        ))
+        "tool" => Ok(()),
+        _ => Err(UnsupportedRequest::new(
+            format!("{field}.role"),
+            "must be user, assistant, or tool",
+        )),
     }
 }
 
@@ -223,15 +218,21 @@ fn conversation_message<'a>(
 /// `GenerateContent`.
 ///
 /// Leading system messages become `system_instruction`; assistant turns use
-/// the `model` role; consecutive same-role turns merge; tool results become
-/// `function_response` parts named by the function of the matching earlier
-/// call, carrying a JSON-object result as-is or text as `{"content": ...}`.
+/// the `model` role; consecutive same-role turns merge. A tool call returns with
+/// its identifier and its opaque signature. Tool results become
+/// `function_response` parts in the order of their calls, named and identified
+/// as the call was, carrying a JSON-object result as-is or text as
+/// `{"content": ...}`.
 /// `n`, penalties, seed, stop sequences, and JSON output map onto the
 /// generation config. Members [`check`] rejects are not represented.
 ///
+/// [`chat::history`] must have accepted the messages: it alone judges whether
+/// they are valid, and [`check`] only whether Google can represent them.
+///
 /// # Errors
 ///
-/// Returns what [`chat::arguments_value`] returns, which [`check`] rules out.
+/// Returns what [`chat::arguments_value`] returns, which [`chat::history`]
+/// rules out.
 pub(crate) fn request(
     chat: OpenAiChatRequest,
 ) -> Result<GoogleGenerateContentRequest, UnsupportedRequest> {
@@ -286,58 +287,48 @@ pub(crate) fn request(
     })
 }
 
-/// Translates the checked conversational messages that follow the system
-/// prefix.
+/// Translates the conversational messages that follow the system prefix, which
+/// [`chat::history`] accepted and [`check`] found representable.
+///
+/// The history answers each run of assistant messages completely in the run of
+/// tool messages after it. Results are written in the order of their calls,
+/// which is all that ties them together when Google sent no identifiers.
 ///
 /// # Errors
 ///
-/// Returns what [`chat::arguments_value`] returns.
+/// Returns what [`model_parts`] returns.
 fn conversation(messages: &[OpenAiChatMessage]) -> Result<Vec<GoogleContent>, UnsupportedRequest> {
-    let mut calls: HashMap<&str, &str> = HashMap::new();
+    let mut calls: Vec<&OpenAiToolCall> = Vec::new();
     let mut contents: Vec<GoogleContent> = Vec::new();
-    for message in messages {
-        let (role, parts) = match message.role.as_str() {
-            "user" => ("user", user_parts(message.content.as_ref())),
-            "assistant" => {
-                let mut parts: Vec<_> = chat::text_content(message.content.as_ref())
-                    .map(|text| GooglePart::Text { text })
-                    .into_iter()
+    for run in messages.chunk_by(|message, next| message.role == next.role) {
+        let (role, parts) = match run.first().map(|message| message.role.as_str()) {
+            Some("user") => (
+                "user",
+                run.iter()
+                    .flat_map(|message| user_parts(message.content.as_ref()))
+                    .collect(),
+            ),
+            Some("assistant") => {
+                calls = run
+                    .iter()
+                    .flat_map(|message| message.tool_calls.iter().flatten())
                     .collect();
-                for call in message.tool_calls.iter().flatten() {
-                    calls.insert(&call.id, &call.function.name);
-                    parts.push(GooglePart::FunctionCall {
-                        function_call: GoogleFunctionCall {
-                            id: None,
-                            name: call.function.name.clone(),
-                            args: chat::arguments_value(call)?,
-                        },
-                        thought_signature: None,
-                    });
+                let mut parts = Vec::new();
+                for message in run {
+                    parts.extend(model_parts(message)?);
                 }
                 ("model", parts)
             }
             _ => {
-                let name = message
-                    .tool_call_id
-                    .as_deref()
-                    .and_then(|id| calls.get(id))
-                    .map_or_else(String::new, |name| (*name).to_owned());
-                let text = chat::text_content(message.content.as_ref()).unwrap_or_default();
-                let response = match serde_json::from_str::<Value>(&text) {
-                    Ok(object @ Value::Object(_)) => object,
-                    _ => json!({"content": text}),
-                };
-                (
-                    "user",
-                    vec![GooglePart::FunctionResponse {
-                        function_response: GoogleFunctionResponse {
-                            id: None,
-                            name,
-                            response,
-                            parts: Vec::new(),
-                        },
-                    }],
-                )
+                let results: HashMap<Option<&str>, &OpenAiChatMessage> = run
+                    .iter()
+                    .map(|message| (message.tool_call_id.as_deref(), message))
+                    .collect();
+                let answered = calls.iter().filter_map(|call| {
+                    let result = results.get(&Some(call.id.as_str()))?;
+                    Some(result_part(call, result))
+                });
+                ("user", answered.collect())
             }
         };
         match contents.last_mut() {
@@ -349,6 +340,108 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Result<Vec<GoogleContent>, Un
         }
     }
     Ok(contents)
+}
+
+/// Translates a checked assistant message: its text, then its tool calls, each
+/// with the signature Google attached to it.
+///
+/// # Errors
+///
+/// Returns what [`chat::arguments_value`] returns.
+fn model_parts(message: &OpenAiChatMessage) -> Result<Vec<GooglePart>, UnsupportedRequest> {
+    let mut parts: Vec<_> = chat::text_content(message.content.as_ref())
+        .map(|text| GooglePart::Text { text })
+        .into_iter()
+        .collect();
+    for call in message.tool_calls.iter().flatten() {
+        parts.push(GooglePart::FunctionCall {
+            function_call: GoogleFunctionCall {
+                id: provider_id(call),
+                name: call.function.name.clone(),
+                args: chat::arguments_value(call)?,
+            },
+            thought_signature: call
+                .extra_content
+                .as_ref()
+                .map(|extra| extra.google.thought_signature.clone()),
+        });
+    }
+    Ok(parts)
+}
+
+/// Translates the tool message `result` that answers `call`.
+fn result_part(call: &OpenAiToolCall, result: &OpenAiChatMessage) -> GooglePart {
+    let text = chat::text_content(result.content.as_ref()).unwrap_or_default();
+    let response = match serde_json::from_str::<Value>(&text) {
+        Ok(object @ Value::Object(_)) => object,
+        _ => json!({"content": text}),
+    };
+    GooglePart::FunctionResponse {
+        function_response: GoogleFunctionResponse {
+            id: provider_id(call),
+            name: call.function.name.clone(),
+            response,
+            parts: Vec::new(),
+        },
+    }
+}
+
+/// Identifier of `call` to send to Google, or `None` for one [`tool_call`]
+/// assigned because Google sent none.
+fn provider_id(call: &OpenAiToolCall) -> Option<String> {
+    (!is_assigned(&call.id)).then(|| call.id.clone())
+}
+
+/// Whether [`tool_call`] assigned `id`: the prefix, the 32 hexadecimal digits of
+/// a gateway call and a position. An identifier of Google's that merely starts
+/// with the prefix is not assigned, and one of this whole form would have to
+/// repeat a random gateway call identifier.
+fn is_assigned(id: &str) -> bool {
+    id.strip_prefix(ASSIGNED)
+        .and_then(|rest| rest.split_once('_'))
+        .is_some_and(|(call, ordinal)| {
+            call.len() == 32
+                && call.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && !ordinal.is_empty()
+                && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+/// The Chat form of one function call of the answer named `completion`, whose
+/// earlier calls number `ordinal`.
+///
+/// The call keeps Google's identifier. Without one it gets an identifier unique
+/// to this answer and position, so later turns never repeat it. A `signature`
+/// travels with exactly this call.
+///
+/// Returns `None` for a call without a name or whose arguments could not be sent
+/// back, as [`chat::replayable`] judges.
+fn tool_call(
+    call: GoogleFunctionCall,
+    signature: Option<String>,
+    completion: &str,
+    ordinal: usize,
+) -> Option<OpenAiToolCall> {
+    let arguments = call.args.to_string();
+    if call.name.is_empty() || !chat::replayable(&arguments) {
+        return None;
+    }
+    let id = call.id.filter(|id| !id.is_empty()).unwrap_or_else(|| {
+        // OpenAI refuses identifiers past 40 characters, so the prefix goes.
+        let answer = completion.trim_start_matches("chatcmpl-");
+        format!("{ASSIGNED}{answer}_{ordinal}")
+    });
+    Some(OpenAiToolCall {
+        extra_content: signature.map(|thought_signature| OpenAiToolCallExtraContent {
+            google: OpenAiGoogleExtraContent { thought_signature },
+        }),
+        ..OpenAiToolCall::function(id, call.name, arguments)
+    })
+}
+
+/// Chat choice index of a candidate: the one it names, else its `position`.
+fn choice_index(index: Option<u32>, position: usize) -> u32 {
+    index.unwrap_or_else(|| u32::try_from(position).unwrap_or(u32::MAX))
 }
 
 /// Translates checked user content: text and base64 `data:` images.
@@ -437,11 +530,12 @@ fn output(format: Option<OpenAiResponseFormat>) -> (Option<String>, Option<Share
 /// Translates a `GenerateContent` answer into a chat completion named `id`.
 ///
 /// Each candidate becomes a choice: text parts join into content, function
-/// calls become tool calls with synthesized ids, and thought summaries are
-/// omitted. Thought tokens count as completion and reasoning tokens.
+/// calls become tool calls as [`tool_call`] describes, and thought summaries
+/// are omitted. Thought tokens count as completion and reasoning tokens.
 ///
-/// Returns `None` without candidates, for other part kinds, or for a missing
-/// or unrepresentable finish reason.
+/// Returns `None` without candidates, for other part kinds, for a call
+/// [`tool_call`] refuses or whose identifier another call of its choice has, or
+/// for a missing or unrepresentable finish reason.
 pub(crate) fn response(
     native: GoogleGenerateContentResponse,
     id: &str,
@@ -451,24 +545,26 @@ pub(crate) fn response(
         return None;
     }
     let mut choices = Vec::with_capacity(native.candidates.len());
+    let mut made = 0;
     for (position, candidate) in native.candidates.into_iter().enumerate() {
-        let index = candidate
-            .index
-            .unwrap_or_else(|| u32::try_from(position).unwrap_or(u32::MAX));
+        let index = choice_index(candidate.index, position);
         let mut content = String::new();
-        let mut calls = Vec::new();
+        let mut calls: Vec<OpenAiToolCall> = Vec::new();
         for part in candidate.content.parts {
             match part {
                 GooglePart::Text { text } => content.push_str(&text),
                 GooglePart::Thought { .. } => {}
-                GooglePart::FunctionCall { function_call, .. } => calls.push(OpenAiToolCall {
-                    id: format!("call_{index}_{}", calls.len()),
-                    kind: "function".to_owned(),
-                    function: OpenAiToolFunctionCall {
-                        name: function_call.name,
-                        arguments: function_call.args.to_string(),
-                    },
-                }),
+                GooglePart::FunctionCall {
+                    function_call,
+                    thought_signature,
+                } => {
+                    let call = tool_call(function_call, thought_signature, id, made)?;
+                    if calls.iter().any(|earlier| earlier.id == call.id) {
+                        return None;
+                    }
+                    made += 1;
+                    calls.push(call);
+                }
                 _ => return None,
             }
         }
@@ -587,36 +683,6 @@ pub(crate) fn event_usage(event: &Value) -> Option<&Value> {
 /// it does not decode or overflows.
 pub(crate) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
     chat_usage(&GoogleUsageMetadata::deserialize(object).ok()?)
-}
-
-/// Chat completion chunks of one stream `event`: one per candidate, carrying
-/// its text and finish reason. Thought parts are omitted.
-///
-/// Returns `None` for an event that is not a `GenerateContent` answer, a
-/// candidate beyond the choices the caller asked for, and other parts or
-/// finish reasons a chat completion cannot represent.
-pub(crate) fn chunks(chat: &mut ChatChunks, event: Value) -> Option<Vec<OpenAiChatStreamChunk>> {
-    let native: GoogleGenerateContentResponse = serde_json::from_value(event).ok()?;
-    let mut chunks = Vec::with_capacity(native.candidates.len());
-    for (position, candidate) in native.candidates.into_iter().enumerate() {
-        let index = candidate
-            .index
-            .unwrap_or_else(|| u32::try_from(position).unwrap_or(u32::MAX));
-        let mut content = String::new();
-        for part in candidate.content.parts {
-            match part {
-                GooglePart::Text { text } => content.push_str(&text),
-                GooglePart::Thought { .. } => {}
-                _ => return None,
-            }
-        }
-        let finish = match candidate.finish_reason {
-            Some(reason) => Some(finish(&reason, false)?),
-            None => None,
-        };
-        chunks.push(chat.chunk(index, (!content.is_empty()).then_some(content), finish)?);
-    }
-    Some(chunks)
 }
 
 /// The provider's message in a Google error `body`, if it carries one.

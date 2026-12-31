@@ -1,3 +1,5 @@
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use serde_json::Value;
 
 use crate::error::{SkaldError, SkaldResult};
@@ -11,7 +13,6 @@ use crate::wire::google_generate::{
 };
 use crate::wire::openai_chat::{
     OpenAiChatMessage, OpenAiContentPart, OpenAiMessageContent, OpenAiToolCall,
-    OpenAiToolFunctionCall,
 };
 
 /// Directed native-to-native message conversion.
@@ -103,14 +104,9 @@ impl ProviderMessageConversion<OpenAiChatMessage> for AnthropicMessage {
             .content
             .iter()
             .filter_map(|block| match block {
-                AnthropicContentBlock::ToolUse { id, name, input } => Some(OpenAiToolCall {
-                    id: id.clone(),
-                    kind: "function".to_string(),
-                    function: OpenAiToolFunctionCall {
-                        name: name.clone(),
-                        arguments: input.to_string(),
-                    },
-                }),
+                AnthropicContentBlock::ToolUse { id, name, input } => Some(
+                    OpenAiToolCall::function(id.clone(), name.clone(), input.to_string()),
+                ),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -191,14 +187,11 @@ impl ProviderMessageConversion<OpenAiChatMessage> for GoogleContent {
             .parts
             .iter()
             .filter_map(|part| match part {
-                GooglePart::FunctionCall { function_call, .. } => Some(OpenAiToolCall {
-                    id: function_call.name.clone(),
-                    kind: "function".to_string(),
-                    function: OpenAiToolFunctionCall {
-                        name: function_call.name.clone(),
-                        arguments: function_call.args.to_string(),
-                    },
-                }),
+                GooglePart::FunctionCall { function_call, .. } => Some(OpenAiToolCall::function(
+                    function_call.name.clone(),
+                    function_call.name.clone(),
+                    function_call.args.to_string(),
+                )),
                 _ => None,
             })
             .collect::<Vec<_>>();

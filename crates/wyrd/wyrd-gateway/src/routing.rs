@@ -219,14 +219,14 @@ impl CallPlan {
         }
     }
 
-    /// Checks the tool history of a Chat Completions `body` that Anthropic
-    /// would translate before any native candidate sees it.
+    /// Checks the tool history of a Chat Completions `body` that Anthropic or
+    /// Google would translate before any native candidate sees it.
     ///
-    /// Without it Anthropic alone would drop out and the same malformed history
+    /// Without it the translating candidate alone would drop out and the same malformed history
     /// would reach a later candidate. A plan that starts at a native `OpenAI`
     /// candidate is left to that provider's judgement, and one candidate to
-    /// its own check, which applies the same rules. A valid history Anthropic
-    /// cannot represent passes, so it still reaches a provider that can.
+    /// its own check, which applies the same rules. A valid history the
+    /// translation cannot represent passes, so it still reaches a provider that can.
     ///
     /// Returns whether the history was checked, so that candidates need not
     /// check it again.
@@ -247,7 +247,7 @@ impl CallPlan {
                 .iter()
                 .map(|candidate| candidate.deployment.provider().protocol(self.operation))
                 .take_while(|wire| *wire != Wire::OpenAi)
-                .any(|wire| wire == Wire::Anthropic);
+                .any(Wire::translates_history);
         if translated {
             chat::history(body)?;
         }
@@ -660,7 +660,7 @@ mod tests {
     }
 
     /// A history no provider could follow refuses the whole call when Anthropic
-    /// would translate it, whatever valid native-only turn stands before or
+    /// or Google would translate it, whatever valid native-only turn stands before or
     /// after the fault and even for a model it cannot stream tools on. A valid
     /// history Anthropic cannot represent still reaches the native fallback, and
     /// a call that starts at the native provider is left to it.
@@ -677,8 +677,14 @@ mod tests {
             "auth": {"api_key_header": {"header": "x-api-key", "credential": "key"}},
         }))
         .expect("anthropic deployment decodes");
+        let gemini: PreparedDeployment = serde_json::from_value(json!({
+            "name": "google",
+            "adapter": "gemini",
+            "auth": {"api_key_header": {"header": "x-goog-api-key", "credential": "key"}},
+        }))
+        .expect("gemini deployment decodes");
         let snap = snapshot(
-            vec![anthropic, deployment("chat", None, None)],
+            vec![anthropic, gemini, deployment("chat", None, None)],
             json!({"rules": [{"scope": "global", "candidates": [
                 model("claude/claude-sonnet-4-6"), model("chat/gpt-4o"),
             ]}]}),
@@ -706,7 +712,7 @@ mod tests {
                 ([&[user.clone()][..], &turn, &custom].concat(), 1),
             ] {
                 let field = format!("messages[{}].{member}", start + message);
-                for requested in [verified, unverified] {
+                for requested in [verified, unverified, "google/gemini-3.5-flash"] {
                     let refused = (Err(field.clone()), Vec::new());
                     assert_eq!(retained(requested, &messages), refused, "{messages:?}");
                 }

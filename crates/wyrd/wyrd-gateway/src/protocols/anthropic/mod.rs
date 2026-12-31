@@ -17,7 +17,7 @@ use skald_spec::wire::openai_chat::{
     OpenAiChatToolChoice, OpenAiContentPart, OpenAiContentPartView, OpenAiFunction,
     OpenAiJsonSchema, OpenAiJsonSchemaView, OpenAiMessageContent, OpenAiMessageContentView,
     OpenAiPromptTokensDetails, OpenAiResponseFormat, OpenAiResponseFormatView, OpenAiTool,
-    OpenAiToolCall, OpenAiToolChoiceMode, OpenAiToolFunctionCall, OpenAiUsage,
+    OpenAiToolCall, OpenAiToolChoiceMode, OpenAiUsage,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::GatewayCallOutcome;
@@ -101,10 +101,9 @@ pub(crate) fn check(
         top_logprobs,
         extra,
     } = settings;
-    // Whether tools may stream depends on the model, which is judged here.
-    chat::streamable(ADAPTER, *stream, stream_options.as_ref(), false)?;
+    chat::streamable(ADAPTER, stream_options.as_ref())?;
     if *stream == Some(true) && tools.is_some() {
-        streamed_tools(tool_stream, messages, response_format.as_ref())?;
+        chat::streamed_tools(ADAPTER, tool_stream, messages, response_format.as_ref())?;
     }
     chat::reject_present(
         ADAPTER,
@@ -164,46 +163,6 @@ pub(crate) fn check(
     }
 }
 
-/// Checks that a request streaming tools targets a model it was `verified` on
-/// and asks for nothing outside the verified text turn.
-///
-/// # Errors
-///
-/// Returns [`UnsupportedRequest`] naming `tools` for an unverified model, or a
-/// response format or content part other than text.
-fn streamed_tools(
-    verified: bool,
-    messages: &[OpenAiChatMessageView<'_>],
-    format: Option<&OpenAiResponseFormatView<'_>>,
-) -> Result<(), UnsupportedRequest> {
-    if !verified {
-        return Err(UnsupportedRequest::new(
-            "tools",
-            "streamed tools are not verified for this model on the anthropic adapter; \
-             send the request without `stream`",
-        ));
-    }
-    let refuse = |field: String| {
-        Err(UnsupportedRequest::new(
-            field,
-            "is not verified together with streamed tools on the anthropic adapter",
-        ))
-    };
-    if !matches!(format, None | Some(OpenAiResponseFormatView::Text)) {
-        return refuse("response_format".to_owned());
-    }
-    for (index, message) in messages.iter().enumerate() {
-        if let Some(OpenAiMessageContentView::Parts(parts)) = &message.content
-            && let Some(part) = parts
-                .iter()
-                .position(|part| !matches!(part, OpenAiContentPartView::Text { .. }))
-        {
-            return refuse(format!("messages[{index}].content[{part}]"));
-        }
-    }
-    Ok(())
-}
-
 /// Checks that Anthropic can represent one conversational message of a valid
 /// history, after the system prefix.
 ///
@@ -211,7 +170,8 @@ fn streamed_tools(
 ///
 /// Returns [`UnsupportedRequest`] for an unsupported member or role, audio or
 /// file parts, a detail hint, an image URL that is neither HTTP(S) nor `data:`,
-/// or an assistant turn with neither text nor calls.
+/// an assistant turn with neither text nor calls, or a call carrying another
+/// provider's `extra_content`.
 fn conversation_message(
     message: &OpenAiChatMessageView<'_>,
     field: &str,
@@ -255,6 +215,12 @@ fn conversation_message(
                 return Err(UnsupportedRequest::new(
                     format!("{field}.content"),
                     "an assistant message needs content or tool calls",
+                ));
+            }
+            if let Some(call) = calls.iter().position(|call| call.extra_content.is_some()) {
+                return Err(UnsupportedRequest::new(
+                    format!("{field}.tool_calls[{call}].extra_content"),
+                    "holds another provider's signature, which the anthropic adapter cannot send",
                 ));
             }
             Ok(())
@@ -537,14 +503,9 @@ pub(crate) fn response(
                 citations: None,
                 ..
             } => content.push_str(&text),
-            AnthropicContentBlock::ToolUse { id, name, input } => calls.push(OpenAiToolCall {
-                id,
-                kind: "function".to_owned(),
-                function: OpenAiToolFunctionCall {
-                    name,
-                    arguments: input.to_string(),
-                },
-            }),
+            AnthropicContentBlock::ToolUse { id, name, input } => {
+                calls.push(OpenAiToolCall::function(id, name, input.to_string()));
+            }
             _ => return None,
         }
     }

@@ -25,6 +25,7 @@ use wyrd_spec::gateway::{GatewayCallOutcome, GatewayDialect, GatewayOperation};
 use wyrd_runtime::resources::ByteCharge;
 
 use anthropic::{AnthropicBetas, AnthropicStream};
+use google::GoogleStream;
 use openai::ChatChunks;
 use usage::{TokenCounts, UsageSubsets};
 
@@ -155,6 +156,13 @@ impl Wire {
             ],
             Self::GoogleDecisions => &[GatewayDialect::GeminiDecisions],
         }
+    }
+
+    /// Whether a Chat Completions conversation is rebuilt message by message for
+    /// this protocol, so [`openai::chat::history`] must judge it first. A native
+    /// provider judges its own, and Jev reads only the last message.
+    pub(crate) const fn translates_history(self) -> bool {
+        matches!(self, Self::Anthropic | Self::Google)
     }
 
     /// Outcome that upstream event `data`, parsed as `event` when it is JSON,
@@ -335,8 +343,8 @@ impl Retained {
 pub(crate) enum ChatStream {
     /// Anthropic Messages, whose events form an ordered lifecycle.
     Anthropic(AnthropicStream),
-    /// Google `GenerateContent`, whose events each stand alone.
-    Google(ChatChunks),
+    /// Google `GenerateContent`, whose events each carry whole parts.
+    Google(GoogleStream),
 }
 
 impl ChatStream {
@@ -345,7 +353,7 @@ impl ChatStream {
     pub(crate) fn new(wire: Wire, chat: ChatChunks) -> Option<Self> {
         match wire {
             Wire::Anthropic => Some(Self::Anthropic(AnthropicStream::new(chat))),
-            Wire::Google => Some(Self::Google(chat)),
+            Wire::Google => Some(Self::Google(GoogleStream::new(chat))),
             Wire::OpenAi | Wire::OpenAiResponses | Wire::Jev | Wire::GoogleDecisions => None,
         }
     }
@@ -363,7 +371,7 @@ impl ChatStream {
     ) -> Result<Vec<OpenAiChatStreamChunk>, Untranslated> {
         match self {
             Self::Anthropic(stream) => Ok(stream.event(event, kept)?.into_iter().collect()),
-            Self::Google(chat) => google::chunks(chat, event).ok_or(Untranslated::Event),
+            Self::Google(stream) => stream.event(event, kept),
         }
     }
 
@@ -381,7 +389,7 @@ impl ChatStream {
     pub(crate) fn usage(&self, merged: &Value) -> Option<OpenAiChatStreamChunk> {
         match self {
             Self::Anthropic(stream) => stream.chat().usage(Wire::Anthropic, merged),
-            Self::Google(chat) => chat.usage(Wire::Google, merged),
+            Self::Google(stream) => stream.chat().usage(Wire::Google, merged),
         }
     }
 }

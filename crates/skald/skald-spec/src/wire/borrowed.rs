@@ -8,6 +8,8 @@
 //! payload text. A projection is validation data, never a serializable
 //! request.
 
+#![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -116,7 +118,7 @@ macro_rules! borrowed_as_self {
     };
 }
 
-borrowed_as_self!(bool, u32, u64, i64, f32, f64);
+borrowed_as_self!((), bool, u32, u64, i64, f32, f64);
 
 /// Declares a wire contract and its borrowed validation projection.
 ///

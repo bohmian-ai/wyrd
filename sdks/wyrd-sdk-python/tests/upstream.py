@@ -165,7 +165,7 @@ ANTHROPIC_MESSAGE = {
     "usage": {"input_tokens": 5, "output_tokens": 3},
 }
 
-ANTHROPIC_EVENTS = [
+ANTHROPIC_EVENTS: list[tuple[str, dict[str, Any]]] = [
     (
         "message_start",
         {
@@ -311,14 +311,16 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/images/generations":
             self._send("application/json", json.dumps(IMAGE))
         elif self.path == "/v1/messages" and body.get("stream"):
-            self._send("text/event-stream", anthropic_sse(ANTHROPIC_EVENTS))
+            self._send("text/event-stream", anthropic_sse(anthropic_events(body["model"])))
         elif self.path == "/v1/messages" and _verdict(
             body.get("output_config", {}).get("format", {}).get("schema")
         ):
             content = [{"type": "text", "text": json.dumps(VERDICT)}]
             self._send("application/json", json.dumps({**ANTHROPIC_MESSAGE, "content": content}))
         elif self.path == "/v1/messages":
-            self._send("application/json", json.dumps(ANTHROPIC_MESSAGE))
+            self._send(
+                "application/json", json.dumps({**ANTHROPIC_MESSAGE, "model": body["model"]})
+            )
         elif ":streamGenerateContent" in self.path:
             self._send(
                 "text/event-stream",
@@ -481,6 +483,12 @@ def _choices(body: dict[str, Any]) -> dict[str, Any]:
             "probabilities": {"passed": 0.9},
         }
     return answers
+
+
+def anthropic_events(model: str) -> list[tuple[str, dict[str, Any]]]:
+    """The fixed Anthropic greeting stream, answered as ``model``."""
+    [(name, start), *rest] = ANTHROPIC_EVENTS
+    return [(name, {**start, "message": {**start["message"], "model": model}}), *rest]
 
 
 def anthropic_sse(events: list[tuple[str, dict[str, Any]]]) -> str:

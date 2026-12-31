@@ -36,8 +36,9 @@ def deploy(
     name: str | None = None,
     access: Literal["open", "granted"] = "open",
     models: list[str] | None = None,
+    secret: str | None = None,
 ) -> None:
-    """Store a provider's ``Environment`` credential and its deployment named ``name``.
+    """Store a provider's credential and its deployment named ``name``.
 
     ``name`` defaults to ``provider``; callers then address any model as
     ``<name>/<model>``. A ``"granted"`` deployment needs a deployment- or
@@ -46,7 +47,9 @@ def deploy(
 
     The credential goes through in-process ``wyrd gateway credential put`` and
     the deployment through the public Python ``Gateway``, both as the harness
-    admin, reading the operator binding the test server assigns to ``provider``.
+    admin. It is the managed ``secret`` when one is given, so deployments can
+    pay with distinct keys, and otherwise reads the operator binding the test
+    server assigns to ``provider``.
     """
     gateway = Gateway(client_of(server))
     name = name or provider
@@ -55,7 +58,9 @@ def deploy(
         {
             "name": credential,
             "provider": provider,
-            "source": {"environment": {"binding": BINDINGS[provider]}},
+            "source": {"managed_secret": {"secret": secret}}
+            if secret
+            else {"environment": {"binding": BINDINGS[provider]}},
         },
         client=client_of(server),
     )

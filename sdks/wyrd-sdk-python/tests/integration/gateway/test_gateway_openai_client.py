@@ -18,11 +18,11 @@ from wyrd.gateway_admin import Gateway
 from wyrd.testing import WyrdTestServer
 
 from ...upstream import (
-    ANTHROPIC_EVENTS,
     IMAGE_BYTES,
     IMAGE_DIGEST,
     Answer,
     Receiver,
+    anthropic_events,
     anthropic_sse,
 )
 from ..support import client_of
@@ -182,6 +182,9 @@ def test_translated_tool_stream_is_refused_without_dispatch(
 
 TOOL_MODEL = "anthropic/claude-sonnet-4-6"
 
+PAYERS = {"anthropic": "sk-anthropic-payer", "openai": "sk-openai-payer"}
+"""The distinct provider key each tool deployment pays with."""
+
 WEATHER_TOOL: Any = {
     "type": "function",
     "function": {
@@ -213,7 +216,7 @@ def tool_events(*calls: tuple[str, list[str]]) -> list[tuple[str, dict[str, Any]
                 [{"type": "input_json_delta", "partial_json": part} for part in fragments],
             )
         )
-    events = [ANTHROPIC_EVENTS[0]]
+    events = anthropic_events("claude-sonnet-4-6")[:1]
     for index, (block, deltas) in enumerate(blocks):
         start = {"type": "content_block_start", "index": index, "content_block": block}
         events.append(("content_block_start", start))
@@ -236,6 +239,19 @@ def unfinished_tool_events() -> str:
     return anthropic_sse(events[: first + 1])
 
 
+def assert_payers(upstream: Receiver, token: str) -> None:
+    """Every delivery carried its own deployment's key as its only credential."""
+    expected = {
+        "/v1/messages": {"x-api-key": PAYERS["anthropic"]},
+        "/v1/chat/completions": {"authorization": f"Bearer {PAYERS['openai']}"},
+    }
+    assert upstream.deliveries
+    for delivery in upstream.deliveries:
+        names = {"authorization", "x-api-key", "x-goog-api-key"} & set(delivery.headers)
+        assert {name: delivery.headers[name] for name in names} == expected[delivery.path]
+        assert all(token not in value for value in delivery.headers.values())
+
+
 def stream_tools(client: openai.OpenAI, model: str, messages: list[Any] = MESSAGES) -> Any:
     """Start one bounded, streamed Chat turn offering ``weather`` and reporting usage."""
     return client.chat.completions.create(
@@ -252,10 +268,16 @@ def stream_tools(client: openai.OpenAI, model: str, messages: list[Any] = MESSAG
 def tool_backends(
     gateway_server: tuple[WyrdTestServer, Receiver],
 ) -> tuple[WyrdTestServer, Receiver]:
-    """A server listing its Anthropic and OpenAI models, with metadata capture."""
+    """A server listing its Anthropic and OpenAI models, each paid by its own key, with
+    metadata capture."""
     server, upstream = gateway_server
-    deploy(server, "anthropic", models=["claude-sonnet-4-6", "claude-sonnet-5"])
-    deploy(server, "openai", models=["gpt-4o"])
+    deploy(
+        server,
+        "anthropic",
+        models=["claude-sonnet-4-6", "claude-sonnet-5"],
+        secret=PAYERS["anthropic"],
+    )
+    deploy(server, "openai", models=["gpt-4o"], secret=PAYERS["openai"])
     Gateway(client_of(server)).put_capture_policy({"mode": "metadata", "payload_fields": []})
     return server, upstream
 
@@ -264,6 +286,7 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
     tool_backends: tuple[WyrdTestServer, Receiver],
 ) -> None:
     server, upstream = tool_backends
+    limit_calls(server)
     upstream.script(
         "/v1/messages",
         Answer(
@@ -300,6 +323,7 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
     finishes = [c.choices[0].finish_reason for c in chunks if c.choices]
     assert [finish for finish in finishes if finish] == ["tool_calls"]
     assert (chunks[-1].usage.prompt_tokens, chunks[-1].usage.completion_tokens) == (5, 17)
+    assert consumed(server, "anthropic") == (1, 5 + 17)
 
     tool_calls: list[Any] = [
         {
@@ -324,6 +348,7 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
     assert "".join(c.choices[0].delta.content or "" for c in answer if c.choices) == "hi"
     assert [c.choices[0].finish_reason for c in answer if c.choices][-1] == "stop"
     assert (answer[-1].usage.prompt_tokens, answer[-1].usage.completion_tokens) == (5, 3)
+    assert consumed(server, "anthropic") == (2, 5 + 17 + 5 + 3)
 
     asked, replayed = upstream.to("/v1/messages")
     assert len(upstream.deliveries) == 2
@@ -338,6 +363,12 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
             "weather",
             WEATHER_TOOL["function"]["parameters"],
         )
+    assert [message["role"] for message in replayed.body["messages"]] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert replayed.body["messages"][1]["content"][0] == {"type": "text", "text": "Checking. "}
     blocks = [
         block
         for message in replayed.body["messages"]
@@ -356,7 +387,7 @@ def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
         for b in blocks
         if b["type"] == "tool_result"
     ] == [("toolu_bergen", "7 C"), ("toolu_oslo", "3 C")]
-    assert_upstream_credentials(upstream, "x-api-key", PROVIDER_KEY, token)
+    assert_payers(upstream, token)
 
     rows = calls(
         server,
@@ -377,6 +408,8 @@ def test_mismatched_tool_history_is_refused_without_dispatch(
     tool_backends: tuple[WyrdTestServer, Receiver],
 ) -> None:
     server, upstream = tool_backends
+    allow_fallback(server)
+    client = openai_client(server, server.access_token())
     call = {
         "id": "toolu_oslo",
         "type": "function",
@@ -385,16 +418,23 @@ def test_mismatched_tool_history_is_refused_without_dispatch(
     turn = {"role": "assistant", "content": None, "tool_calls": [call]}
     result = {"role": "tool", "tool_call_id": "toolu_oslo", "content": "3 C"}
 
-    for replies in ([{**result, "tool_call_id": "toolu_bergen"}], [result, result]):
+    for replies, index in (
+        ([{**result, "tool_call_id": "toolu_bergen"}], 2),
+        ([result, result], 3),
+    ):
         with pytest.raises(openai.BadRequestError) as refused:
-            stream_tools(
-                openai_client(server, server.access_token()),
-                TOOL_MODEL,
-                [*MESSAGES, turn, *replies],
-            )
+            stream_tools(client, TOOL_MODEL, [*MESSAGES, turn, *replies])
         assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
-        assert "tool_call_id" in refused.value.message
+        assert f"messages[{index}].tool_call_id" in refused.value.message
     assert upstream.deliveries == []
+
+    # The same call with a valid history does reach that fallback.
+    upstream.script("/v1/messages", THROTTLED)
+    list(stream_tools(client, TOOL_MODEL, [*MESSAGES, turn, result]))
+    assert [delivery.path for delivery in upstream.deliveries] == [
+        "/v1/messages",
+        "/v1/chat/completions",
+    ]
 
 
 def test_supplier_refusal_reaches_the_caller_once(
@@ -410,12 +450,24 @@ def test_supplier_refusal_reaches_the_caller_once(
         Answer(json.dumps(refusal), status=400, content_type="application/json"),
     )
 
+    token = server.access_token()
     with pytest.raises(openai.BadRequestError) as refused:
-        stream_tools(openai_client(server, server.access_token()), TOOL_MODEL)
+        stream_tools(openai_client(server, token), TOOL_MODEL)
 
     assert "max_tokens is too large" in refused.value.message
-    assert PROVIDER_KEY not in refused.value.response.text
-    assert [delivery.path for delivery in upstream.deliveries] == ["/v1/messages"]
+    assert PAYERS["anthropic"] not in refused.value.response.text
+    [delivery] = upstream.deliveries
+    assert delivery.path == "/v1/messages"
+    assert (delivery.body["model"], delivery.body["max_tokens"]) == ("claude-sonnet-4-6", 64)
+    assert_payers(upstream, token)
+
+
+THROTTLED = Answer(
+    json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}),
+    status=429,
+    content_type="application/json",
+)
+"""The supplier's answer to a call over its rate limit."""
 
 
 def allow_fallback(server: WyrdTestServer) -> None:
@@ -444,20 +496,23 @@ def test_throttled_tool_stream_moves_to_the_next_eligible_model(
 ) -> None:
     server, upstream = tool_backends
     allow_fallback(server)
-    throttle = {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}
+    limit_calls(server)
     tries = 5
-    upstream.script(
-        "/v1/messages",
-        *(
-            Answer(json.dumps(throttle), status=429, content_type="application/json")
-            for _ in range(tries)
-        ),
-    )
-    client = openai_client(server, server.access_token())
+    upstream.script("/v1/messages", *[THROTTLED] * tries)
+    token = server.access_token()
+    client = openai_client(server, token)
 
-    for _ in range(tries + 1):
+    held = 0
+    for call in range(1, tries + 2):
         chunks = list(stream_tools(client, TOOL_MODEL))
         assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "hi"
+        # Each call bills OpenAI its own reported tokens. A throttle reports no
+        # usage, so Anthropic keeps that attempt's reservation.
+        assert consumed(server, "openai") == (call, call * (11 + 4))
+        requests, tokens = consumed(server, "anthropic")
+        held = held or tokens
+        assert held >= 64
+        assert (requests, tokens) == (call, min(call, tries) * held)
 
     # The unverified model never receives the stream, and the last call skips
     # the deployment the throttles put into cooldown.
@@ -465,20 +520,20 @@ def test_throttled_tool_stream_moves_to_the_next_eligible_model(
         ("/v1/messages", "claude-sonnet-4-6"),
         ("/v1/chat/completions", "gpt-4o"),
     ] * tries + [("/v1/chat/completions", "gpt-4o")]
+    assert_payers(upstream, token)
     health = Gateway(client_of(server)).status()["deployments"]
     assert {view["deployment"]: view["cooling_down"] for view in health} == {
         "anthropic": True,
         "openai": False,
     }
     rows = calls(server, "outcome = 'succeeded'", "attempts, usage")
-    assert [[attempt["outcome"] for attempt in row["attempts"]] for row in rows] == [
-        ["failed", "succeeded"]
-    ] * tries + [["succeeded"]]
-    assert usage(rows) == {("input_tokens", "11"), ("output_tokens", "4")}
+    assert [
+        [(attempt["deployment"], attempt["outcome"]) for attempt in row["attempts"]] for row in rows
+    ] == [[("anthropic", "failed"), ("openai", "succeeded")]] * tries + [[("openai", "succeeded")]]
 
 
 def limit_calls(server: WyrdTestServer) -> None:
-    """Allow the tenant one call at a time, and count its requests and tokens.
+    """Allow each deployment one call at a time, and count its requests and tokens.
 
     Quota windows are clock minutes, so a test starting near the end of one
     waits for the next: its counts then never span a reset.
@@ -490,11 +545,12 @@ def limit_calls(server: WyrdTestServer) -> None:
             "limits": [
                 {
                     "subject": "tenant",
-                    "target": "all",
+                    "target": {"deployment": {"deployment": deployment}},
                     "requests_per_minute": 100,
                     "tokens_per_minute": 1_000_000,
                     "concurrent_calls": 1,
                 }
+                for deployment in PAYERS
             ],
             "budgets": [],
             "pricing": [],
@@ -503,25 +559,48 @@ def limit_calls(server: WyrdTestServer) -> None:
     )
 
 
-def consumed(server: WyrdTestServer) -> dict[str, int]:
-    """Consumption of each tenant quota, once no call holds the concurrency slot."""
+def consumed(server: WyrdTestServer, deployment: str) -> tuple[int, int]:
+    """Requests and tokens ``deployment``'s limit counts once no call holds its slot.
+
+    Fails when the server never reports the consumption, rather than reading
+    an unknown amount as zero.
+    """
+    scope = {"limit": {"subject": "tenant", "target": {"deployment": {"deployment": deployment}}}}
     deadline = time.monotonic() + 30
     while True:
         quotas = Gateway(client_of(server)).status()["quotas"]
-        used: dict[str, int] = {quota["measure"]: int(quota["consumed"] or 0) for quota in quotas}
-        if used["concurrent_calls"] == 0:
-            return used
-        assert time.monotonic() < deadline, "the call never released its concurrency slot"
+        used: dict[str, str | None] = {
+            quota["measure"]: quota["consumed"] for quota in quotas if quota["scope"] == scope
+        }
+        requests, tokens = used["requests_per_minute"], used["tokens_per_minute"]
+        if used["concurrent_calls"] == "0" and requests is not None and tokens is not None:
+            return int(requests), int(tokens)
+        assert time.monotonic() < deadline, f"consumption never settled: {used}"
         time.sleep(0.05)
 
 
-def assert_next_call_is_billed_once(server: WyrdTestServer, client: openai.OpenAI) -> None:
-    """One more call is admitted and adds exactly its own request and reported tokens."""
-    before = consumed(server)
+def assert_reservation_kept_and_slot_released(
+    server: WyrdTestServer, client: openai.OpenAI
+) -> None:
+    """The one call so far reported no final usage: its token reservation stands in for it,
+    no other deployment paid, and the next call is admitted and billed what it reports."""
+    requests, held = consumed(server, "anthropic")
+    assert requests == 1
+    assert held >= 64
+    assert consumed(server, "openai") == (1, 0)
     list(stream_tools(client, TOOL_MODEL))
-    after = consumed(server)
-    assert after["requests_per_minute"] - before["requests_per_minute"] == 1
-    assert after["tokens_per_minute"] - before["tokens_per_minute"] == 5 + 3
+    assert consumed(server, "anthropic") == (2, held + 5 + 3)
+    assert consumed(server, "openai") == (2, 0)
+
+
+def argument_text(chunks: list[Any]) -> str:
+    """The tool-call argument text ``chunks`` delivered."""
+    return "".join(
+        call.function.arguments or ""
+        for chunk in chunks
+        for choice in chunk.choices
+        for call in choice.delta.tool_calls or []
+    )
 
 
 def test_lost_tool_stream_fails_without_a_finish_or_a_retry(
@@ -531,23 +610,22 @@ def test_lost_tool_stream_fails_without_a_finish_or_a_retry(
     allow_fallback(server)
     limit_calls(server)
     upstream.script("/v1/messages", Answer(unfinished_tool_events(), ending="cut"))
-    client = openai_client(server, server.access_token())
+    token = server.access_token()
+    client = openai_client(server, token)
 
     seen = []
     with pytest.raises(openai.APIError) as lost:
         for chunk in stream_tools(client, TOOL_MODEL):
             seen.append(chunk)
 
-    assert [c.id for chunk in seen for c in chunk.choices[0].delta.tool_calls or [] if c.id] == [
-        "toolu_oslo"
-    ]
+    assert argument_text(seen) == '{"city":'
     assert all(chunk.choices[0].finish_reason is None for chunk in seen)
     assert lost.value.code == "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE"
-    assert PROVIDER_KEY not in str(lost.value.body)
-    assert upstream.url not in str(lost.value.body)
+    for private in (*PAYERS.values(), upstream.url):
+        assert private not in str(lost.value.body)
     assert [delivery.path for delivery in upstream.deliveries] == ["/v1/messages"]
-    assert consumed(server)["requests_per_minute"] == 1
-    assert_next_call_is_billed_once(server, client)
+    assert_reservation_kept_and_slot_released(server, client)
+    assert_payers(upstream, token)
     rows = calls(server, "streaming", "outcome, attempt_count")
     assert rows == [
         {"outcome": "failed", "attempt_count": 1},
@@ -563,23 +641,49 @@ def test_disconnecting_during_a_tool_call_closes_the_supplier_stream(
     limit_calls(server)
     held = Answer(unfinished_tool_events(), ending="open")
     upstream.script("/v1/messages", held)
-    client = openai_client(server, server.access_token())
+    token = server.access_token()
+    client = openai_client(server, token)
 
+    seen = []
     with stream_tools(client, TOOL_MODEL) as stream:
         for chunk in stream:
-            if any(c.function.arguments for c in chunk.choices[0].delta.tool_calls or []):
+            seen.append(chunk)
+            if argument_text(seen):
                 break
+        assert argument_text(seen) == '{"city":'
         assert not held.closed.is_set()
 
     assert held.closed.wait(30), "the supplier connection stayed open after the caller left"
-    assert consumed(server)["requests_per_minute"] == 1
     assert [delivery.path for delivery in upstream.deliveries] == ["/v1/messages"]
-    assert_next_call_is_billed_once(server, client)
+    assert_reservation_kept_and_slot_released(server, client)
+    assert_payers(upstream, token)
     rows = calls(server, "streaming", "outcome, attempt_count")
     assert rows == [
         {"outcome": "cancelled", "attempt_count": 1},
         {"outcome": "succeeded", "attempt_count": 1},
     ]
+
+
+def test_tool_stream_without_final_usage_reports_and_settles_none(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    allow_fallback(server)
+    limit_calls(server)
+    events = tool_events(("toolu_oslo", ['{"city": "Oslo"}']))
+    for _, event in events:
+        event.pop("usage", None)
+    upstream.script("/v1/messages", Answer(anthropic_sse(events)))
+    client = openai_client(server, server.access_token())
+
+    chunks = list(stream_tools(client, TOOL_MODEL))
+
+    assert json.loads(argument_text(chunks)) == {"city": "Oslo"}
+    assert chunks[-1].choices[0].finish_reason == "tool_calls"
+    assert all(chunk.usage is None for chunk in chunks)
+    assert_reservation_kept_and_slot_released(server, client)
+    [unreported, _] = calls(server, "streaming", "outcome, usage")
+    assert unreported == {"outcome": "succeeded", "usage": None}
 
 
 def test_openai_client_authenticates_with_a_wyrd_api_key(

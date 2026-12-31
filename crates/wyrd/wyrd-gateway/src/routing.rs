@@ -660,16 +660,21 @@ mod tests {
                     .to_vec()
             )
         );
-        let bounded = json!({"type": "string", "minLength": 4});
-        assert_eq!(
-            retained(bounded.clone(), &all),
-            (Ok(()), vec![openai.to_owned()])
-        );
-        let field = "response_format.json_schema.schema.properties.code.minLength";
-        assert_eq!(
-            retained(bounded, &[sibling, gemini]),
-            (Err(field.to_owned()), Vec::new())
-        );
+        for (keyword, code) in [
+            ("minLength", json!({"type": "string", "minLength": 4})),
+            ("oneOf", json!({"oneOf": [{"type": "string"}]})),
+            (
+                "anyOf",
+                json!({"type": "string", "anyOf": [{"enum": ["a"]}]}),
+            ),
+        ] {
+            assert_eq!(
+                retained(code.clone(), &all),
+                (Ok(()), vec![openai.to_owned()])
+            );
+            let field = format!("response_format.json_schema.schema.properties.code.{keyword}");
+            assert_eq!(retained(code, &[sibling, gemini]), (Err(field), Vec::new()));
+        }
     }
 
     /// Turns no provider could follow, with the message and member at fault

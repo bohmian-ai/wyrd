@@ -34,21 +34,27 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
 ];
 
 /// Token totals of a chat, Responses, or embeddings usage `object`, tried in
-/// that order.
+/// that order, or `None` when none decodes or the reported total is not the sum
+/// of its input and output.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
-    typed::<OpenAiUsage>(object)
-        .map(|(usage, json)| (usage.prompt_tokens, Some(usage.completion_tokens), json))
+    let (input, output, total, json) = typed::<OpenAiUsage>(object)
+        .map(|(usage, json)| {
+            let output = Some(usage.completion_tokens);
+            (usage.prompt_tokens, output, usage.total_tokens, json)
+        })
         .or_else(|| {
-            typed::<OpenAiResponsesUsage>(object)
-                .map(|(usage, json)| (usage.input_tokens, Some(usage.output_tokens), json))
+            typed::<OpenAiResponsesUsage>(object).map(|(usage, json)| {
+                let output = Some(usage.output_tokens);
+                (usage.input_tokens, output, usage.total_tokens, json)
+            })
         })
         .or_else(|| {
             typed::<OpenAiEmbeddingUsage>(object)
-                .map(|(usage, json)| (usage.prompt_tokens, None, json))
-        })
-        .map(|(input, output, json)| TokenCounts {
-            input,
-            output,
-            json,
-        })
+                .map(|(usage, json)| (usage.prompt_tokens, None, usage.total_tokens, json))
+        })?;
+    (input.checked_add(output.unwrap_or(0)) == Some(total)).then_some(TokenCounts {
+        input,
+        output,
+        json,
+    })
 }

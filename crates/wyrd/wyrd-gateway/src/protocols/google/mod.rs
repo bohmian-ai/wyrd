@@ -49,6 +49,10 @@ pub(crate) const USAGE_SUBSETS: UsageSubsets = &[
     ),
 ];
 
+/// String formats Google holds an answer to; it accepts any other without
+/// enforcing it.
+const FORMATS: [&str; 3] = ["date-time", "date", "time"];
+
 /// The JSON Schema Google enforces on an answer. It unrolls recursive
 /// references itself.
 const SCHEMA: schema::SchemaRules = schema::SchemaRules {
@@ -57,8 +61,12 @@ const SCHEMA: schema::SchemaRules = schema::SchemaRules {
     acyclic: false,
 };
 
-/// The first keyword of schema object `node` outside those Google documents for
-/// `responseJsonSchema`. It ignores every other one instead of refusing it.
+/// The first keyword of schema object `node` that Google would ignore, or hold
+/// an answer to more loosely than written, instead of refusing it.
+///
+/// That is every keyword outside those it documents for `responseJsonSchema`,
+/// `anyOf` beside a `type`, `oneOf`, which it reads as `anyOf`, and a `format`
+/// outside [`FORMATS`].
 fn unenforced(node: &Map<String, Value>) -> Option<&str> {
     node.iter()
         .find(|(keyword, value)| !match keyword.as_str() {
@@ -67,19 +75,18 @@ fn unenforced(node: &Map<String, Value>) -> Option<&str> {
             | "$ref"
             | "$anchor"
             | "type"
-            | "format"
             | "items"
             | "prefixItems"
             | "minItems"
             | "maxItems"
             | "minimum"
             | "maximum"
-            | "anyOf"
-            | "oneOf"
             | "properties"
             | "additionalProperties"
             | "required"
             | "propertyOrdering" => true,
+            "anyOf" => !node.contains_key("type"),
+            "format" => value.as_str().is_some_and(|name| FORMATS.contains(&name)),
             "enum" => value
                 .as_array()
                 .is_some_and(|all| all.iter().all(|one| one.is_string() || one.is_number())),
@@ -558,13 +565,13 @@ const fn finish(reason: &GoogleFinishReason, calls: bool) -> Option<&'static str
 }
 
 /// Chat completion usage of Google token counts: thought tokens count as
-/// completion and reasoning tokens. `None` when a total overflows.
+/// completion and reasoning tokens. `None` when [`totals`] finds none.
 fn chat_usage(usage: &GoogleUsageMetadata) -> Option<OpenAiUsage> {
-    let completion = output_tokens(usage)?;
+    let (completion, total) = totals(usage)?;
     Some(OpenAiUsage {
         prompt_tokens: usage.prompt_token_count,
         completion_tokens: completion,
-        total_tokens: usage.prompt_token_count.checked_add(completion)?,
+        total_tokens: total,
         prompt_tokens_details: Some(OpenAiPromptTokensDetails {
             audio_tokens: 0,
             cached_tokens: usage.cached_content_token_count,
@@ -576,21 +583,30 @@ fn chat_usage(usage: &GoogleUsageMetadata) -> Option<OpenAiUsage> {
     })
 }
 
-/// Every output token of `usage`, thoughts included, or `None` when the sum
-/// overflows.
-fn output_tokens(usage: &GoogleUsageMetadata) -> Option<u64> {
-    usage
+/// Every output token of `usage`, thoughts included, and those with its prompt
+/// tokens. `None` when a sum overflows or `usage` contradicts itself: more
+/// cached than prompt tokens, or a total below its parts.
+///
+/// A total above its parts is no contradiction, since Google also counts
+/// tool-use prompts there. A zero total is one that was not reported.
+fn totals(usage: &GoogleUsageMetadata) -> Option<(u64, u64)> {
+    let output = usage
         .candidates_token_count
-        .checked_add(usage.thoughts_token_count)
+        .checked_add(usage.thoughts_token_count)?;
+    let total = usage.prompt_token_count.checked_add(output)?;
+    let reported = usage.total_token_count;
+    let consistent = usage.cached_content_token_count <= usage.prompt_token_count
+        && (reported == 0 || reported >= total);
+    consistent.then_some((output, total))
 }
 
-/// Token totals of a usage `object`, or `None` when it does not decode or its
-/// output overflows.
+/// Token totals of a usage `object`, or `None` when it does not decode, or
+/// overflows or contradicts itself as [`totals`] defines.
 pub(crate) fn counts(object: &Value) -> Option<TokenCounts> {
     let (usage, json) = typed::<GoogleUsageMetadata>(object)?;
     Some(TokenCounts {
         input: usage.prompt_token_count,
-        output: Some(output_tokens(&usage)?),
+        output: Some(totals(&usage)?.0),
         json,
     })
 }
@@ -627,7 +643,7 @@ pub(crate) fn event_usage(event: &Value) -> Option<&Value> {
 }
 
 /// Chat completion usage of a stream's merged usage `object`, or `None` when
-/// it does not decode or overflows.
+/// it does not decode, overflows or contradicts itself.
 pub(crate) fn stream_usage(object: &Value) -> Option<OpenAiUsage> {
     chat_usage(&GoogleUsageMetadata::deserialize(object).ok()?)
 }

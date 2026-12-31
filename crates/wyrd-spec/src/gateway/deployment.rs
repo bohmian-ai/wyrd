@@ -164,7 +164,8 @@ pub enum VerifiedCombination {
     /// A text conversation answered with one JSON object of any shape.
     JsonObject,
     /// A text conversation answered under a JSON Schema of closed objects with
-    /// required scalar properties and string enums.
+    /// required scalar properties and string enums. The enum values'
+    /// capitalization is the supplier's to keep.
     JsonSchema,
     /// Strict function tools the model may call, one at a time.
     StrictTools,

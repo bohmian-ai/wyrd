@@ -278,7 +278,9 @@ pub enum GatewayFeature {
     /// `text.format` in Responses. A request translated for another supplier is
     /// refused, naming the keyword, when that supplier would not enforce its
     /// schema as written. Closed objects with required scalar properties and
-    /// string enums are always enforced.
+    /// string enums are always accepted. Anthropic does not guarantee the
+    /// capitalization of enum values on `claude-sonnet-4-6`, so compare them
+    /// there without regard to case.
     JsonSchema,
     /// `reasoning_effort`, or `reasoning.effort` in Responses.
     ReasoningEffort,

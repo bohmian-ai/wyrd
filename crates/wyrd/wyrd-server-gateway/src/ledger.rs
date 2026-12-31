@@ -1024,7 +1024,14 @@ fn cost_unbounded() -> WyrdError {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
+    use wyrd_gateway::AttemptUsage;
+    use wyrd_spec::gateway::GatewayCallOutcome;
+    use wyrd_spec::ids::ProviderDeploymentName;
+
     use super::*;
+    use crate::pg_gateway_support::{amount, model, usage};
 
     /// Minute windows are the UTC boundaries containing the admission time.
     #[test]
@@ -1036,5 +1043,35 @@ mod tests {
             whole_units(&GatewayCost::parse("1500.75").expect("cost")),
             1500
         );
+    }
+    /// A settled limit counts cached and reasoning tokens once, in the totals
+    /// they are part of, and has no count when any billed attempt's usage is
+    /// unknown, so the hold stays.
+    #[test]
+    fn covered_tokens_count_subsets_once_and_keep_unknown_usage_unknown() {
+        let attempt = |usage: AttemptUsage| AttemptRecord {
+            ordinal: NonZeroU32::MIN,
+            deployment: ProviderDeploymentName::new("dep-a").expect("name"),
+            model: model("dep-a/a"),
+            provider: "openai",
+            outcome: GatewayCallOutcome::Succeeded,
+            failure: None,
+            billable: true,
+            usage,
+            started_at: Utc::now(),
+            terminal_at: Utc::now(),
+        };
+        let mut known = usage(100, 50);
+        known.normalized.as_mut().expect("known usage").extend([
+            amount("cache_read_input_tokens", 40),
+            amount("reasoning_output_tokens", 30),
+        ]);
+        let mut attempts = vec![attempt(known)];
+        assert_eq!(
+            covered_tokens(&GatewayPolicyTarget::All, &attempts),
+            Some(150)
+        );
+        attempts.push(attempt(AttemptUsage::default()));
+        assert_eq!(covered_tokens(&GatewayPolicyTarget::All, &attempts), None);
     }
 }

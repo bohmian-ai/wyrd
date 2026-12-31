@@ -479,10 +479,11 @@ mod tests {
         }
     }
 
-    /// Provider token counts whose total overflows are unknown to the caller and
-    /// to accounting alike, instead of a wrapped total or a one-sided count.
+    /// Provider token counts that overflow or contradict themselves are unknown
+    /// to the caller and to accounting alike, instead of a wrapped total or a
+    /// one-sided count.
     #[test]
-    fn overflowing_provider_counts_are_unknown_everywhere() {
+    fn impossible_provider_counts_are_unknown_everywhere() {
         for (wire, usage) in [
             (
                 Wire::Anthropic,
@@ -491,6 +492,14 @@ mod tests {
             (
                 Wire::Google,
                 json!({"promptTokenCount": u64::MAX, "candidatesTokenCount": 1}),
+            ),
+            (
+                Wire::Google,
+                json!({"promptTokenCount": 3, "candidatesTokenCount": 1, "cachedContentTokenCount": 4}),
+            ),
+            (
+                Wire::Google,
+                json!({"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 3}),
             ),
         ] {
             assert!(wire.chat_usage(&usage).is_none(), "{usage}");

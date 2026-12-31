@@ -16,7 +16,7 @@ from typing import Any, Literal
 import httpx
 import openai
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 from wyrd.gateway_admin import Gateway
 from wyrd.testing import WyrdTestServer
 
@@ -1268,6 +1268,17 @@ def events_answer(events: list[dict[str, Any]]) -> Answer:
     return Answer("".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events))
 
 
+def incomplete_answers(text: str) -> tuple[Answer, Answer]:
+    """A Responses answer that ran out of output tokens after ``text``, buffered and streamed."""
+    answer = responses_body(
+        {**responses_message(text), "status": "incomplete"},
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+    )
+    [*events, last] = responses_events(answer)
+    return json_answer(answer), events_answer([*events, {**last, "type": "response.incomplete"}])
+
+
 def schema_format(schema: dict[str, Any]) -> Any:
     """The Chat ``response_format`` asking for a strict answer under ``schema``."""
     return {"type": "json_schema", "json_schema": {"name": "r", "strict": True, "schema": schema}}
@@ -1349,22 +1360,30 @@ def test_a_schema_no_candidate_can_keep_is_refused_without_dispatch(
     deploy(server, "gemini", models=["gemini-3.5-flash"])
     allow_fallback(server)
     client = openai_client(server, server.access_token())
-    bounded = {**REPORT_SCHEMA["properties"], "city": {"type": "string", "minLength": 2}}
     request: dict[str, Any] = {
         "model": TOOL_MODEL,
         "messages": MESSAGES,
         "max_completion_tokens": 64,
-        "response_format": schema_format({**REPORT_SCHEMA, "properties": bounded}),
     }
 
-    # Both fallbacks are healthy, but neither supplier enforces a string length.
+    # Both fallbacks are healthy, but Gemini ignores a string length and an
+    # `anyOf` beside a `type`, and reads `oneOf` as `anyOf`.
     weaker = fallback_override("anthropic/claude-sonnet-5", "gemini/gemini-3.5-flash")
-    with pytest.raises(openai.BadRequestError) as refused:
-        client.with_options(default_headers=weaker).chat.completions.create(**request)
+    names = [{"type": "string"}, {"enum": ["Oslo"]}]
+    for keyword, city in (
+        ("oneOf", {"oneOf": names}),
+        ("anyOf", {"type": "string", "anyOf": names}),
+        ("minLength", {"type": "string", "minLength": 2}),
+    ):
+        properties = {**REPORT_SCHEMA["properties"], "city": city}
+        request["response_format"] = schema_format({**REPORT_SCHEMA, "properties": properties})
+        with pytest.raises(openai.BadRequestError) as refused:
+            client.with_options(default_headers=weaker).chat.completions.create(**request)
 
-    assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
-    assert refused.value.param == "response_format.json_schema.schema.properties.city.minLength"
-    assert upstream.deliveries == []
+        assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
+        path = f"response_format.json_schema.schema.properties.city.{keyword}"
+        assert refused.value.param == path
+        assert upstream.deliveries == []
 
     # The policy's OpenAI fallback keeps the constraint, so it alone is called.
     client.chat.completions.create(**request)
@@ -1535,23 +1554,45 @@ def test_refused_and_truncated_native_answers_are_not_structured_results(
         chat.parse(model=REVIEWED, messages=MESSAGES, response_format=Report)
 
     refusal = {**responses_message(""), "content": [{"type": "refusal", "refusal": declined}]}
-    cut = {**responses_message(whole), "status": "incomplete"}
-    truncated = responses_body(
-        cut, status="incomplete", incomplete_details={"reason": "max_output_tokens"}
-    )
-    [*events, last] = responses_events(truncated)
+    cut = whole[:-2]
+    (early, early_stream), (truncated, cut_stream) = map(incomplete_answers, (whole, cut))
     upstream.script(
         "/v1/responses",
         json_answer(responses_body(refusal)),
-        json_answer(truncated),
-        events_answer([*events, {**last, "type": "response.incomplete"}]),
+        early,
+        early_stream,
+        truncated,
+        truncated,
+        cut_stream,
     )
     responses = client.responses
     refused_response = responses.parse(model=REVIEWED, input="hi", text_format=Report)
     assert refused_response.output_parsed is None
     assert refused_response.output[0].model_dump()["content"][0]["refusal"] == declined
-    incomplete = responses.parse(model=REVIEWED, input="hi", text_format=Report)
-    streamed = list(responses.create(model=REVIEWED, input="hi", stream=True))
+
+    # The client parses whatever JSON is whole, so the status is what tells a
+    # caller that the answer ended early. A typed stream never returns it.
+    unfinished = responses.parse(model=REVIEWED, input="hi", text_format=Report)
+    assert (unfinished.output_parsed, unfinished.status) == (OSLO, "incomplete")
+    with (
+        responses.stream(model=REVIEWED, input="hi", text_format=Report) as stream,
+        pytest.raises(RuntimeError, match=r"response\.completed"),
+    ):
+        stream.get_final_response()
+    with pytest.raises(ValidationError):
+        responses.parse(model=REVIEWED, input="hi", text_format=Report)
+
+    # The plain calls show why it ended, with the partial text as the model left it.
+    form: Any = {
+        "format": {
+            "type": "json_schema",
+            "name": "Report",
+            "strict": True,
+            "schema": REPORT_SCHEMA,
+        }
+    }
+    incomplete = responses.create(model=REVIEWED, input="hi", text=form)
+    streamed = list(responses.create(model=REVIEWED, input="hi", text=form, stream=True))
     ending = streamed[-1]
     assert ending.type == "response.incomplete"
     assert "response.completed" not in {event.type for event in streamed}
@@ -1559,8 +1600,14 @@ def test_refused_and_truncated_native_answers_are_not_structured_results(
         assert response.status == "incomplete"
         assert response.incomplete_details is not None
         assert response.incomplete_details.reason == "max_output_tokens"
-    [streamed_row] = calls(server, "operation = 'responses' AND streaming", "outcome")
-    assert streamed_row["outcome"] == "failed"
+        assert response.output_text == cut
+        with pytest.raises(ValidationError):
+            Report.model_validate_json(response.output_text)
+    asked = [d.body for d in upstream.deliveries if d.path == "/v1/responses"]
+    assert [body["text"] for body in asked] == [form] * 6
+    assert [body.get("stream", False) for body in asked] == [False, False, True, False, False, True]
+    streamed_rows = calls(server, "operation = 'responses' AND streaming", "outcome")
+    assert streamed_rows == [{"outcome": "failed"}] * 2
 
 
 def test_an_image_reaches_the_native_model_as_written_and_is_never_fetched(
@@ -1663,3 +1710,42 @@ def test_reported_reasoning_is_counted_once_whatever_effort_was_asked(
     ]
     assert [usage([row]) for row in rows] == expected
     assert private not in repr(rows)
+
+
+def test_contradictory_usage_is_unknown_and_keeps_its_reservation(
+    backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = backends
+    limit_calls(server)
+    client = openai_client(server, server.access_token())
+    # More reasoning than output cannot be true.
+    chat_usage = {
+        "prompt_tokens": 11,
+        "completion_tokens": 20,
+        "total_tokens": 31,
+        "completion_tokens_details": {"reasoning_tokens": 30},
+    }
+    upstream.script("/v1/chat/completions", chat_answer({"content": "hi"}, usage=chat_usage))
+    responses_usage = {
+        "input_tokens": 11,
+        "output_tokens": 20,
+        "total_tokens": 31,
+        "output_tokens_details": {"reasoning_tokens": 30},
+    }
+    answer = responses_body(responses_message("hi"), usage=responses_usage)
+    upstream.script("/v1/responses", json_answer(answer))
+
+    completion = client.chat.completions.create(
+        model=REVIEWED, messages=MESSAGES, max_completion_tokens=64
+    )
+    requests, held = consumed(server, "openai")
+    assert (requests, held >= 64) == (1, True)
+    client.responses.create(model=REVIEWED, input="hi", max_output_tokens=64)
+    requests, both = consumed(server, "openai")
+    assert (requests, both - held >= 64) == (2, True)
+
+    # A native caller still reads what the supplier reported.
+    assert completion.usage is not None
+    assert completion.usage.completion_tokens == 20
+    rows = calls(server, "outcome = 'succeeded'", "usage")
+    assert rows == [{"usage": None}] * 2

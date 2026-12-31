@@ -15,6 +15,7 @@ use wyrd_spec::gateway::GatewayUsageAmount;
 
 use super::Wire;
 use crate::engine::AttemptUsage;
+use crate::pricing::subset_parent;
 
 /// Reads token usage of `wire` from a provider answer.
 ///
@@ -157,9 +158,11 @@ struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 /// Reads token usage of `wire` from its usage `object`: input and output
 /// totals plus each nonzero subset of [`Wire::usage_subsets`].
 ///
-/// Usage is unknown when the object does not decode or when its input and
-/// output together overflow, which a chat completion's total cannot report
+/// Usage is unknown when the object does not decode or contradicts itself, as
+/// when a subset exceeds the total it is part of, or when its input and output
+/// together overflow. A translated chat completion reports no usage then
 /// either, so a caller and accounting always agree on whether usage is known.
+/// Pricing and token limits rely on every subset fitting its total.
 pub(crate) fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     let Some(TokenCounts {
         input,
@@ -179,6 +182,16 @@ pub(crate) fn counted(wire: Wire, object: &Value) -> AttemptUsage {
             .filter(|quantity| *quantity > 0);
         (*dimension, quantity)
     });
+    let exceeds = |(dimension, quantity): (&str, Option<u64>)| {
+        let total = match subset_parent(dimension) {
+            Some("output_tokens") => output.unwrap_or(0),
+            _ => input,
+        };
+        quantity.is_some_and(|quantity| quantity > total)
+    };
+    if subsets.clone().any(exceeds) {
+        return AttemptUsage::default();
+    }
     let normalized = [("input_tokens", Some(input)), ("output_tokens", output)]
         .into_iter()
         .chain(subsets)
@@ -351,6 +364,44 @@ mod tests {
             ),
         ] {
             assert_eq!(usage(wire, &body), AttemptUsage::default(), "{body}");
+        }
+    }
+
+    /// Counts that cannot all be true leave usage unknown, while a subset equal
+    /// to its total and a Google total that also counts tool-use prompts stay
+    /// known.
+    #[test]
+    fn contradictory_usage_is_unknown() {
+        let chat = |total: u64, cached: u64, audio: u64, reasoning: u64, spoken: u64| {
+            json!({"usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": total,
+                "prompt_tokens_details": {"cached_tokens": cached, "audio_tokens": audio},
+                "completion_tokens_details": {"reasoning_tokens": reasoning, "audio_tokens": spoken}}})
+        };
+        let responses = |cached: u64, reasoning: u64| {
+            json!({"usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30,
+                "input_tokens_details": {"cached_tokens": cached},
+                "output_tokens_details": {"reasoning_tokens": reasoning}}})
+        };
+        for (wire, body, known) in [
+            (Wire::OpenAi, chat(30, 10, 10, 20, 20), true),
+            (Wire::OpenAi, chat(30, 11, 0, 0, 0), false),
+            (Wire::OpenAi, chat(30, 0, 11, 0, 0), false),
+            (Wire::OpenAi, chat(30, 0, 0, 21, 0), false),
+            (Wire::OpenAi, chat(30, 0, 0, 0, 21), false),
+            (Wire::OpenAi, chat(29, 0, 0, 0, 0), false),
+            (Wire::OpenAi, chat(31, 0, 0, 0, 0), false),
+            (Wire::OpenAiResponses, responses(10, 20), true),
+            (Wire::OpenAiResponses, responses(11, 0), false),
+            (Wire::OpenAiResponses, responses(0, 21), false),
+            (
+                Wire::Google,
+                json!({"usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 9}}),
+                true,
+            ),
+        ] {
+            let counted = usage(wire, &body);
+            assert_eq!(counted.normalized.is_some(), known, "{body}");
+            assert_eq!(counted.provider_usage_json.is_some(), known, "{body}");
         }
     }
 }

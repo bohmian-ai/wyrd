@@ -347,7 +347,7 @@ mod tests {
                 "minItems",
                 kept,
             ),
-            (json!({"oneOf": [{"type": "string"}]}), "oneOf", kept),
+            (json!({"oneOf": [{"type": "string"}]}), "oneOf", "oneOf"),
             (
                 json!({"type": "object", "properties": {}}),
                 "additionalProperties",
@@ -358,7 +358,8 @@ mod tests {
                 "additionalProperties",
                 kept,
             ),
-            (json!({"type": "string", "format": "color"}), "format", kept),
+            (json!({"format": "color"}), "format", "format"),
+            (json!({"type": "string", "format": "uuid"}), kept, "format"),
             (json!({"type": "string", "pattern": "^a$"}), kept, "pattern"),
             (json!({"const": "a"}), kept, "const"),
             (json!({"allOf": [{"type": "string"}]}), kept, "allOf"),
@@ -383,7 +384,7 @@ mod tests {
             (
                 json!({"anyOf": [{"type": "string"}], "type": "string"}),
                 "anyOf",
-                kept,
+                "anyOf",
             ),
             (
                 json!({"allOf": [{"type": "string"}, {"anyOf": []}]}),

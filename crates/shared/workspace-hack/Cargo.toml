@@ -20,13 +20,13 @@ ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
 allocator-api2 = { version = "0.2" }
 arrayvec = { version = "0.7" }
-arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
-arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
-arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["pool"] }
-arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["prettyprint"] }
-arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi", "pool"] }
-arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["lz4", "zstd"] }
-arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["canonical_extension_types", "ffi"] }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
+arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["pool"] }
+arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["prettyprint"] }
+arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["ffi", "pool"] }
+arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", features = ["lz4", "zstd"] }
+arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["canonical_extension_types", "ffi"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "0.45", default-features = false, features = ["prebuilt-nasm"] }
 axum = { version = "0.8", features = ["multipart"] }
@@ -113,7 +113,7 @@ opentelemetry-proto = { version = "0.31", default-features = false, features = [
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
 parking_lot = { version = "0.12", features = ["nightly"] }
 parking_lot_core = { version = "0.9", default-features = false, features = ["nightly"] }
-parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["encryption", "object_store", "variant_experimental"] }
+parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", features = ["encryption", "object_store", "variant_experimental"] }
 percent-encoding = { version = "2" }
 petgraph = { version = "0.8" }
 phf = { version = "0.12", features = ["macros"] }
@@ -185,13 +185,13 @@ ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
 allocator-api2 = { version = "0.2" }
 arrayvec = { version = "0.7" }
-arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
-arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
-arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["pool"] }
-arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["prettyprint"] }
-arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi", "pool"] }
-arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["lz4", "zstd"] }
-arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["canonical_extension_types", "ffi"] }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
+arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["pool"] }
+arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["prettyprint"] }
+arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["ffi", "pool"] }
+arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", features = ["lz4", "zstd"] }
+arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", default-features = false, features = ["canonical_extension_types", "ffi"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "0.45", default-features = false, features = ["prebuilt-nasm"] }
 axum = { version = "0.8", features = ["multipart"] }
@@ -279,7 +279,7 @@ opentelemetry-proto = { version = "0.31", default-features = false, features = [
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
 parking_lot = { version = "0.12", features = ["nightly"] }
 parking_lot_core = { version = "0.9", default-features = false, features = ["nightly"] }
-parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["encryption", "object_store", "variant_experimental"] }
+parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "36b5f638eac388a87a72fc8dd182d98c6ea88172", features = ["encryption", "object_store", "variant_experimental"] }
 percent-encoding = { version = "2" }
 petgraph = { version = "0.8" }
 phf = { version = "0.12", features = ["macros"] }

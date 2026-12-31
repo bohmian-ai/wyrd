@@ -13,11 +13,12 @@ import base64
 import json
 import struct
 import threading
+from collections import deque
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass
@@ -30,6 +31,22 @@ class Delivery:
 
 
 @dataclass
+class Answer:
+    """One scripted answer replacing a route's fixed one.
+
+    A ``"complete"`` answer sends its whole ``body``. The others announce more
+    than ``body``: ``"cut"`` then drops the connection, and ``"open"`` keeps it
+    until the caller hangs up, which sets ``closed``.
+    """
+
+    body: str
+    status: int = 200
+    content_type: str = "text/event-stream"
+    ending: Literal["complete", "cut", "open"] = "complete"
+    closed: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
 class Receiver:
     """A loopback endpoint that records every request in arrival order."""
 
@@ -39,6 +56,12 @@ class Receiver:
     holds: dict[str, tuple[threading.Event, threading.Event]] = field(default_factory=dict)
     """The ``(arrived, released)`` events of each held answer, by the request fragment that
     holds it."""
+    answers: dict[str, deque[Answer]] = field(default_factory=dict)
+    """Scripted answers by path, each used once in order before the fixed ones."""
+
+    def script(self, path: str, *answers: Answer) -> None:
+        """Answer the next requests to ``path`` with ``answers``, in order."""
+        self.answers.setdefault(path, deque()).extend(answers)
 
     def hold(self, fragment: str) -> threading.Event:
         """Hold the answer to every request carrying ``fragment``; the returned event is set
@@ -245,7 +268,9 @@ class Upstream(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         headers = {k.lower(): v for k, v in self.headers.items()}
         self.upstream.record(Delivery(self.path, headers, body))
-        if self.path == "/v1/chat/completions" and body.get("stream"):
+        if scripted := self.upstream.answers.get(self.path):
+            self._answer(scripted.popleft())
+        elif self.path == "/v1/chat/completions" and body.get("stream"):
             self._send("text/event-stream", _sse([*OPENAI_CHUNKS, "[DONE]"]))
         elif self.path == "/v1/chat/completions" and _verdict(
             body.get("response_format", {}).get("json_schema", {}).get("schema")
@@ -279,10 +304,7 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/images/generations":
             self._send("application/json", json.dumps(IMAGE))
         elif self.path == "/v1/messages" and body.get("stream"):
-            frames = [
-                f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in ANTHROPIC_EVENTS
-            ]
-            self._send("text/event-stream", "".join(frames))
+            self._send("text/event-stream", anthropic_sse(ANTHROPIC_EVENTS))
         elif self.path == "/v1/messages" and _verdict(
             body.get("output_config", {}).get("format", {}).get("schema")
         ):
@@ -315,12 +337,23 @@ class Upstream(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def _send(self, content_type: str, text: str) -> None:
-        payload = text.encode()
-        self.send_response(200)
-        self.send_header("content-type", content_type)
-        self.send_header("content-length", str(len(payload)))
+        self._answer(Answer(text, content_type=content_type))
+
+    def _answer(self, answer: Answer) -> None:
+        """Send ``answer`` and end the connection the way it names."""
+        payload = answer.body.encode()
+        self.send_response(answer.status)
+        self.send_header("content-type", answer.content_type)
+        self.send_header("content-length", str(len(payload) + (answer.ending != "complete")))
         self.end_headers()
         self.wfile.write(payload)
+        if answer.ending == "open":
+            self.connection.settimeout(60)
+            try:
+                self.connection.recv(1)
+            except ConnectionError:
+                pass  # A reset is the caller hanging up too.
+            answer.closed.set()
 
     def log_message(self, format: str, *args: Any) -> None:
         del format, args
@@ -441,6 +474,11 @@ def _choices(body: dict[str, Any]) -> dict[str, Any]:
             "probabilities": {"passed": 0.9},
         }
     return answers
+
+
+def anthropic_sse(events: list[tuple[str, dict[str, Any]]]) -> str:
+    """Encode named Anthropic server-sent events."""
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events)
 
 
 def _sse(events: list[Any]) -> str:

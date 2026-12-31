@@ -8,6 +8,8 @@ reaches the shared recording upstream, and each call is recorded in
 
 from __future__ import annotations
 
+import json
+import time
 from typing import Any
 
 import openai
@@ -15,7 +17,14 @@ import pytest
 from wyrd.gateway_admin import Gateway
 from wyrd.testing import WyrdTestServer
 
-from ...upstream import IMAGE_BYTES, IMAGE_DIGEST, Receiver
+from ...upstream import (
+    ANTHROPIC_EVENTS,
+    IMAGE_BYTES,
+    IMAGE_DIGEST,
+    Answer,
+    Receiver,
+    anthropic_sse,
+)
 from ..support import client_of
 from .support import (
     PROVIDER_KEY,
@@ -67,6 +76,12 @@ def backends(
         ),
         (
             "anthropic/claude-sonnet-5",
+            ("x-api-key", PROVIDER_KEY),
+            ["/v1/messages", "/v1/messages"],
+            {("input_tokens", "5"), ("output_tokens", "3")},
+        ),
+        (
+            "anthropic/claude-sonnet-4-6",
             ("x-api-key", PROVIDER_KEY),
             ["/v1/messages", "/v1/messages"],
             {("input_tokens", "5"), ("output_tokens", "3")},
@@ -130,6 +145,10 @@ def test_openai_client_reaches_the_backend_through_the_server(
             ("output_tokens", str(reported.completion_tokens)),
         } == expected_usage
     assert [delivery.path for delivery in upstream.deliveries] == paths
+    if paths == ["/v1/messages"] * 2:
+        assert [(d.body["model"], d.body["max_tokens"]) for d in upstream.deliveries] == [
+            (model.removeprefix("anthropic/"), 16)
+        ] * 2
     assert_upstream_credentials(upstream, *header, token)
     assert [row["sub_principal_id"] for row in rows] == [subject(token)] * 2
     assert sorted(row["streaming"] for row in rows) == [False, True]
@@ -159,6 +178,408 @@ def test_translated_tool_stream_is_refused_without_dispatch(
     assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
     assert "tools" in refused.value.message
     assert upstream.deliveries == []
+
+
+TOOL_MODEL = "anthropic/claude-sonnet-4-6"
+
+WEATHER_TOOL: Any = {
+    "type": "function",
+    "function": {
+        "name": "weather",
+        "description": "Current temperature of one city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}
+
+
+def weather(city: str) -> str:
+    """The local function the model calls."""
+    return {"Oslo": "3 C", "Bergen": "7 C"}[city]
+
+
+def tool_events(*calls: tuple[str, list[str]]) -> list[tuple[str, dict[str, Any]]]:
+    """An Anthropic answer saying "Checking. ", then calling ``weather`` once per ``(id, fragments)``."""
+    blocks: list[tuple[dict[str, Any], list[dict[str, Any]]]] = [
+        ({"type": "text", "text": ""}, [{"type": "text_delta", "text": "Checking. "}])
+    ]
+    for call_id, fragments in calls:
+        blocks.append(
+            (
+                {"type": "tool_use", "id": call_id, "name": "weather", "input": {}},
+                [{"type": "input_json_delta", "partial_json": part} for part in fragments],
+            )
+        )
+    events = [ANTHROPIC_EVENTS[0]]
+    for index, (block, deltas) in enumerate(blocks):
+        start = {"type": "content_block_start", "index": index, "content_block": block}
+        events.append(("content_block_start", start))
+        for delta in deltas:
+            event = {"type": "content_block_delta", "index": index, "delta": delta}
+            events.append(("content_block_delta", event))
+        events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+    stop = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+        "usage": {"output_tokens": 17},
+    }
+    return [*events, ("message_delta", stop), ("message_stop", {"type": "message_stop"})]
+
+
+def unfinished_tool_events() -> str:
+    """The start of a tool answer, ending after its first argument fragment."""
+    events = tool_events(("toolu_oslo", ['{"city":', '"Oslo"}']))
+    [first, _] = [i for i, (_, e) in enumerate(events) if "partial_json" in e.get("delta", {})]
+    return anthropic_sse(events[: first + 1])
+
+
+def stream_tools(client: openai.OpenAI, model: str, messages: list[Any] = MESSAGES) -> Any:
+    """Start one bounded, streamed Chat turn offering ``weather`` and reporting usage."""
+    return client.chat.completions.create(
+        model=model,
+        messages=messages,
+        max_completion_tokens=64,
+        tools=[WEATHER_TOOL],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+
+
+@pytest.fixture
+def tool_backends(
+    gateway_server: tuple[WyrdTestServer, Receiver],
+) -> tuple[WyrdTestServer, Receiver]:
+    """A server listing its Anthropic and OpenAI models, with metadata capture."""
+    server, upstream = gateway_server
+    deploy(server, "anthropic", models=["claude-sonnet-4-6", "claude-sonnet-5"])
+    deploy(server, "openai", models=["gpt-4o"])
+    Gateway(client_of(server)).put_capture_policy({"mode": "metadata", "payload_fields": []})
+    return server, upstream
+
+
+def test_openai_client_finishes_a_streamed_anthropic_tool_turn(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    upstream.script(
+        "/v1/messages",
+        Answer(
+            anthropic_sse(
+                tool_events(
+                    ("toolu_oslo", ['{"ci', 'ty": "Os', 'lo"}']),
+                    ("toolu_bergen", ['{"city"', ': "Bergen"}']),
+                )
+            )
+        ),
+    )
+    token = server.access_token()
+    client = openai_client(server, token)
+    [model] = [m.id for m in client.models.list() if m.id == TOOL_MODEL]
+
+    chunks = list(stream_tools(client, model))
+
+    deltas = [chunk.choices[0].delta for chunk in chunks if chunk.choices]
+    fragments = [call for delta in deltas for call in delta.tool_calls or []]
+    assert "".join(delta.content or "" for delta in deltas) == "Checking. "
+    assert [(f.index, f.id, f.function.name) for f in fragments if f.id] == [
+        (0, "toolu_oslo", "weather"),
+        (1, "toolu_bergen", "weather"),
+    ]
+    arguments = {
+        index: "".join(f.function.arguments or "" for f in fragments if f.index == index)
+        for index in (0, 1)
+    }
+    assert {i: json.loads(text) for i, text in arguments.items()} == {
+        0: {"city": "Oslo"},
+        1: {"city": "Bergen"},
+    }
+    assert sum(bool(f.function.arguments) for f in fragments) > 2
+    finishes = [c.choices[0].finish_reason for c in chunks if c.choices]
+    assert [finish for finish in finishes if finish] == ["tool_calls"]
+    assert (chunks[-1].usage.prompt_tokens, chunks[-1].usage.completion_tokens) == (5, 17)
+
+    tool_calls = [
+        {
+            "id": f.id,
+            "type": "function",
+            "function": {"name": f.function.name, "arguments": arguments[f.index]},
+        }
+        for f in fragments
+        if f.id
+    ]
+    results = [
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": weather(**json.loads(call["function"]["arguments"])),
+        }
+        for call in tool_calls
+    ]
+    turn = {"role": "assistant", "content": "Checking. ", "tool_calls": tool_calls}
+    answer = list(stream_tools(client, model, [*MESSAGES, turn, *reversed(results)]))
+
+    assert "".join(c.choices[0].delta.content or "" for c in answer if c.choices) == "hi"
+    assert [c.choices[0].finish_reason for c in answer if c.choices][-1] == "stop"
+    assert (answer[-1].usage.prompt_tokens, answer[-1].usage.completion_tokens) == (5, 3)
+
+    asked, replayed = upstream.to("/v1/messages")
+    assert len(upstream.deliveries) == 2
+    for body in (asked.body, replayed.body):
+        assert (body["model"], body["max_tokens"], body["stream"]) == (
+            "claude-sonnet-4-6",
+            64,
+            True,
+        )
+        [tool] = body["tools"]
+        assert (tool["name"], tool["input_schema"]) == (
+            "weather",
+            WEATHER_TOOL["function"]["parameters"],
+        )
+    blocks = [
+        block
+        for message in replayed.body["messages"]
+        if isinstance(message["content"], list)
+        for block in message["content"]
+    ]
+    assert [(b["id"], b["name"], b["input"]) for b in blocks if b["type"] == "tool_use"] == [
+        ("toolu_oslo", "weather", {"city": "Oslo"}),
+        ("toolu_bergen", "weather", {"city": "Bergen"}),
+    ]
+    assert [
+        (
+            b["tool_use_id"],
+            b["content"] if isinstance(b["content"], str) else b["content"][0]["text"],
+        )
+        for b in blocks
+        if b["type"] == "tool_result"
+    ] == [("toolu_bergen", "7 C"), ("toolu_oslo", "3 C")]
+    assert_upstream_credentials(upstream, "x-api-key", PROVIDER_KEY, token)
+
+    rows = calls(
+        server,
+        "ingress_dialect = 'openai_chat_completions'",
+        "sub_principal_id, resolved_model, usage, streaming, outcome, attempt_count",
+    )
+    assert [usage([row]) for row in rows] == [
+        {("input_tokens", "5"), ("output_tokens", "17")},
+        {("input_tokens", "5"), ("output_tokens", "3")},
+    ]
+    for row in rows:
+        assert row["sub_principal_id"] == subject(token)
+        assert row["resolved_model"] == {"deployment": "anthropic", "model": "claude-sonnet-4-6"}
+        assert (row["streaming"], row["outcome"], row["attempt_count"]) == (True, "succeeded", 1)
+
+
+def test_mismatched_tool_history_is_refused_without_dispatch(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    call = {
+        "id": "toolu_oslo",
+        "type": "function",
+        "function": {"name": "weather", "arguments": '{"city": "Oslo"}'},
+    }
+    turn = {"role": "assistant", "content": None, "tool_calls": [call]}
+    result = {"role": "tool", "tool_call_id": "toolu_oslo", "content": "3 C"}
+
+    for replies in ([{**result, "tool_call_id": "toolu_bergen"}], [result, result]):
+        with pytest.raises(openai.BadRequestError) as refused:
+            stream_tools(
+                openai_client(server, server.access_token()),
+                TOOL_MODEL,
+                [*MESSAGES, turn, *replies],
+            )
+        assert refused.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
+        assert "tool_call_id" in refused.value.message
+    assert upstream.deliveries == []
+
+
+def test_supplier_refusal_reaches_the_caller_once(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    refusal = {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "max_tokens is too large"},
+    }
+    upstream.script(
+        "/v1/messages",
+        Answer(json.dumps(refusal), status=400, content_type="application/json"),
+    )
+
+    with pytest.raises(openai.BadRequestError) as refused:
+        stream_tools(openai_client(server, server.access_token()), TOOL_MODEL)
+
+    assert "max_tokens is too large" in refused.value.message
+    assert PROVIDER_KEY not in refused.value.response.text
+    assert [delivery.path for delivery in upstream.deliveries] == ["/v1/messages"]
+
+
+def allow_fallback(server: WyrdTestServer) -> None:
+    """Let the tool model fall back to an unverified Anthropic model, then to OpenAI."""
+    Gateway(client_of(server)).put_fallback_policy(
+        {
+            "rules": [
+                {
+                    "scope": {
+                        "model": {
+                            "model": {"deployment": "anthropic", "model": "claude-sonnet-4-6"}
+                        }
+                    },
+                    "candidates": [
+                        {"deployment": "anthropic", "model": "claude-sonnet-5"},
+                        {"deployment": "openai", "model": "gpt-4o"},
+                    ],
+                }
+            ]
+        }
+    )
+
+
+def test_throttled_tool_stream_moves_to_the_next_eligible_model(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    allow_fallback(server)
+    throttle = {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}
+    tries = 5
+    upstream.script(
+        "/v1/messages",
+        *(
+            Answer(json.dumps(throttle), status=429, content_type="application/json")
+            for _ in range(tries)
+        ),
+    )
+    client = openai_client(server, server.access_token())
+
+    for _ in range(tries + 1):
+        chunks = list(stream_tools(client, TOOL_MODEL))
+        assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "hi"
+
+    # The unverified model never receives the stream, and the last call skips
+    # the deployment the throttles put into cooldown.
+    assert [(delivery.path, delivery.body["model"]) for delivery in upstream.deliveries] == [
+        ("/v1/messages", "claude-sonnet-4-6"),
+        ("/v1/chat/completions", "gpt-4o"),
+    ] * tries + [("/v1/chat/completions", "gpt-4o")]
+    health = Gateway(client_of(server)).status()["deployments"]
+    assert {view["deployment"]: view["cooling_down"] for view in health} == {
+        "anthropic": True,
+        "openai": False,
+    }
+    rows = calls(server, "outcome = 'succeeded'", "attempts, usage")
+    assert [[attempt["outcome"] for attempt in row["attempts"]] for row in rows] == [
+        ["failed", "succeeded"]
+    ] * tries + [["succeeded"]]
+    assert usage(rows) == {("input_tokens", "11"), ("output_tokens", "4")}
+
+
+def limit_calls(server: WyrdTestServer) -> None:
+    """Allow the tenant one call at a time, and count its requests and tokens.
+
+    Quota windows are clock minutes, so a test starting near the end of one
+    waits for the next: its counts then never span a reset.
+    """
+    if (left := 60 - time.time() % 60) < 20:
+        time.sleep(left)
+    Gateway(client_of(server)).put_governance_policy(
+        {
+            "limits": [
+                {
+                    "subject": "tenant",
+                    "target": "all",
+                    "requests_per_minute": 100,
+                    "tokens_per_minute": 1_000_000,
+                    "concurrent_calls": 1,
+                }
+            ],
+            "budgets": [],
+            "pricing": [],
+            "unknown_cost": "allow_unpriced",
+        }
+    )
+
+
+def consumed(server: WyrdTestServer) -> dict[str, int]:
+    """Consumption of each tenant quota, once no call holds the concurrency slot."""
+    deadline = time.monotonic() + 30
+    while True:
+        quotas = Gateway(client_of(server)).status()["quotas"]
+        used = {quota["measure"]: int(quota["consumed"] or 0) for quota in quotas}
+        if used["concurrent_calls"] == 0:
+            return used
+        assert time.monotonic() < deadline, "the call never released its concurrency slot"
+        time.sleep(0.05)
+
+
+def assert_next_call_is_billed_once(server: WyrdTestServer, client: openai.OpenAI) -> None:
+    """One more call is admitted and adds exactly its own request and reported tokens."""
+    before = consumed(server)
+    list(stream_tools(client, TOOL_MODEL))
+    after = consumed(server)
+    assert after["requests_per_minute"] - before["requests_per_minute"] == 1
+    assert after["tokens_per_minute"] - before["tokens_per_minute"] == 5 + 3
+
+
+def test_lost_tool_stream_fails_without_a_finish_or_a_retry(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    allow_fallback(server)
+    limit_calls(server)
+    upstream.script("/v1/messages", Answer(unfinished_tool_events(), ending="cut"))
+    client = openai_client(server, server.access_token())
+
+    seen = []
+    with pytest.raises(openai.APIError) as lost:
+        for chunk in stream_tools(client, TOOL_MODEL):
+            seen.append(chunk)
+
+    assert [c.id for chunk in seen for c in chunk.choices[0].delta.tool_calls or [] if c.id] == [
+        "toolu_oslo"
+    ]
+    assert all(chunk.choices[0].finish_reason is None for chunk in seen)
+    assert lost.value.code == "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE"
+    assert PROVIDER_KEY not in str(lost.value.body)
+    assert upstream.url not in str(lost.value.body)
+    assert [delivery.path for delivery in upstream.deliveries] == ["/v1/messages"]
+    assert consumed(server)["requests_per_minute"] == 1
+    assert_next_call_is_billed_once(server, client)
+    rows = calls(server, "streaming", "outcome, attempt_count")
+    assert rows == [
+        {"outcome": "failed", "attempt_count": 1},
+        {"outcome": "succeeded", "attempt_count": 1},
+    ]
+
+
+def test_disconnecting_during_a_tool_call_closes_the_supplier_stream(
+    tool_backends: tuple[WyrdTestServer, Receiver],
+) -> None:
+    server, upstream = tool_backends
+    allow_fallback(server)
+    limit_calls(server)
+    held = Answer(unfinished_tool_events(), ending="open")
+    upstream.script("/v1/messages", held)
+    client = openai_client(server, server.access_token())
+
+    with stream_tools(client, TOOL_MODEL) as stream:
+        for chunk in stream:
+            if any(c.function.arguments for c in chunk.choices[0].delta.tool_calls or []):
+                break
+        assert not held.closed.is_set()
+
+    assert held.closed.wait(30), "the supplier connection stayed open after the caller left"
+    assert consumed(server)["requests_per_minute"] == 1
+    assert [delivery.path for delivery in upstream.deliveries] == ["/v1/messages"]
+    assert_next_call_is_billed_once(server, client)
+    rows = calls(server, "streaming", "outcome, attempt_count")
+    assert rows == [
+        {"outcome": "cancelled", "attempt_count": 1},
+        {"outcome": "succeeded", "attempt_count": 1},
+    ]
 
 
 def test_openai_client_authenticates_with_a_wyrd_api_key(

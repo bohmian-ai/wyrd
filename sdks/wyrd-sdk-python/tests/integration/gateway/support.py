@@ -12,7 +12,7 @@ import json
 from typing import Any, Literal
 
 from wyrd.bifrost import Bifrost
-from wyrd.gateway_admin import Gateway, ProviderAdapter, ProviderAuth
+from wyrd.gateway_admin import Gateway, ProviderAdapter, ProviderAuth, ProviderDeployment
 from wyrd.testing import WyrdTestServer, cli
 
 from ...upstream import Receiver
@@ -35,12 +35,14 @@ def deploy(
     *,
     name: str | None = None,
     access: Literal["open", "granted"] = "open",
+    models: list[str] | None = None,
 ) -> None:
     """Store a provider's ``Environment`` credential and its deployment named ``name``.
 
     ``name`` defaults to ``provider``; callers then address any model as
     ``<name>/<model>``. A ``"granted"`` deployment needs a deployment- or
-    model-scoped grant.
+    model-scoped grant. ``models`` limits the deployment to those models, which
+    ``/v1/models`` then lists.
 
     The credential goes through in-process ``wyrd gateway credential put`` and
     the deployment through the public Python ``Gateway``, both as the harness
@@ -66,14 +68,15 @@ def deploy(
     if adapter is None:
         assert provider != "vertex", "a Vertex deployment needs its project and location adapter"
         adapter = provider
-    gateway.put_deployment(
-        {
-            "name": name,
-            "adapter": adapter,
-            "auth": auth,
-            "access": access,
-        }
-    )
+    deployment: ProviderDeployment = {
+        "name": name,
+        "adapter": adapter,
+        "auth": auth,
+        "access": access,
+    }
+    if models is not None:
+        deployment["models"] = models
+    gateway.put_deployment(deployment)
 
 
 def access_token(server: WyrdTestServer, api_key: str) -> str:

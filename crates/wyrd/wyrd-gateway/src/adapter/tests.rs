@@ -207,7 +207,7 @@ pub(crate) async fn attempt_mode(
 ///
 /// Panics when the attempt does not open an event stream or the stream ends
 /// unterminated.
-async fn streamed(
+pub(crate) async fn streamed(
     dispatch: &HttpProviderDispatch,
     ingress: IngressDialect,
     deployment: &PreparedDeployment,
@@ -964,7 +964,7 @@ async fn native_streams_relay_bytes_and_usage() {
 }
 
 /// Decodes the `data:` payloads of relayed frames.
-fn payloads(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn payloads(bytes: &[u8]) -> Vec<String> {
     String::from_utf8(bytes.to_vec())
         .expect("utf-8")
         .split("\n\n")
@@ -1563,6 +1563,115 @@ async fn a_frame_memory_cannot_hold_ends_the_stream_with_capacity() {
         "the capacity error is the terminal error: {relayed}"
     );
     assert_eq!(end.outcome, GatewayCallOutcome::Failed);
+    assert_eq!(ledger.used(), 0, "nothing stays charged");
+}
+
+/// Relays the Anthropic stream of a call answered by `sent` between its start
+/// and nothing more, charging `ledger`: the relayed text, whether it aborted,
+/// and its end.
+///
+/// # Panics
+///
+/// Panics when the stream does not open or relays anything but UTF-8.
+async fn tool_stream(sent: &str, ledger: &ByteLedger) -> (String, bool, StreamEnd) {
+    let body = format!(
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{}\"}}}}\n\n{sent}",
+        "m".repeat(4096)
+    );
+    let (_, dispatch) = held_target("anthropic", served_stream(body).await);
+    let target = deployment(
+        "anthropic/claude-sonnet-4-6",
+        json!("anthropic"),
+        api_key("x-api-key"),
+    );
+    let secret = ProviderSecret::new("key".to_owned().into());
+    let result = dispatch
+        .dispatch(ProviderAttempt {
+            call_id: GatewayCallId::from_uuid(uuid::Uuid::from_u128(0xabc)),
+            ordinal: NonZeroU32::MIN,
+            operation: GatewayOperation::ChatCompletions,
+            ingress: IngressDialect::OpenAi,
+            deployment: &target,
+            model: model_of(&target),
+            credential: Some(&secret),
+            body: &request(&json!({
+                "model": "m", "max_tokens": 5, "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "w"}}],
+            })),
+            media: None,
+            batch: None,
+            stream: true,
+            capture: false,
+            deadline: later(),
+            cancel: &CancellationToken::new(),
+            memory: &ledger.empty_charge(),
+        })
+        .await;
+    let (relayed, aborted, end) = collect(result).await;
+    (
+        String::from_utf8(relayed).expect("utf-8 frames"),
+        aborted,
+        end,
+    )
+}
+
+/// The start of an Anthropic tool call in content block `index`.
+fn tool_start(index: usize) -> String {
+    format!(
+        "data: {{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t{index}\",\"name\":\"w\",\"input\":{{}}}}}}\n\n"
+    )
+}
+
+/// Tool-call text a translated stream keeps is charged to the call, so
+/// arguments that outgrow process memory end the stream with the capacity
+/// error although every single frame would fit, and nothing stays charged.
+///
+/// # Panics
+///
+/// Panics when the stream does not open, finishes the call, or leaves bytes
+/// charged.
+#[tokio::test]
+async fn kept_tool_arguments_are_charged_until_the_stream_ends() {
+    let fragment = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": " ".repeat(1024)}});
+    let sent = tool_start(0) + &format!("data: {fragment}\n\n").repeat(256);
+    // Holds every frame the channel can queue, but not all 256 KiB of arguments.
+    let ledger = ByteLedger::new(200 * 1024);
+    let (relayed, aborted, end) = tool_stream(&sent, &ledger).await;
+    assert!(!aborted, "the capacity error terminates the stream");
+    assert!(
+        relayed.contains("WYRD_SERVER_503_SERVICE_UNAVAILABLE"),
+        "{relayed}"
+    );
+    assert_eq!(end.outcome, GatewayCallOutcome::Failed);
+    assert_eq!(ledger.used(), 0, "nothing stays charged");
+}
+
+/// Many calls without arguments each get their empty object before the finish,
+/// one frame at a time, so memory far smaller than those frames together is
+/// enough and nothing stays charged.
+///
+/// # Panics
+///
+/// Panics when the stream fails, loses a call, or leaves bytes charged.
+#[tokio::test]
+async fn many_empty_calls_finish_under_constrained_memory() {
+    const CALLS: usize = 200;
+    let mut sent = String::new();
+    for index in 0..CALLS {
+        sent.push_str(&tool_start(index));
+        sent.push_str("data: {\"type\":\"content_block_stop\",\"index\":");
+        sent.push_str(&index.to_string());
+        sent.push_str("}\n\n");
+    }
+    sent.push_str("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
+    let ledger = ByteLedger::new(200 * 1024);
+    let (relayed, aborted, end) = tool_stream(&sent, &ledger).await;
+    assert!(!aborted, "{relayed}");
+    assert_eq!(end.outcome, GatewayCallOutcome::Succeeded);
+    assert_eq!(relayed.matches("\"arguments\":\"{}\"").count(), CALLS);
+    assert!(relayed.len() > 1024 * 1024, "the frames exceed the memory");
+    assert!(relayed.ends_with("data: [DONE]\n\n"));
     assert_eq!(ledger.used(), 0, "nothing stays charged");
 }
 

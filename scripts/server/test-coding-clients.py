@@ -10,6 +10,7 @@ anything but Wyrd fails the lane.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -153,6 +154,16 @@ BATCH = re.compile(r"^sendmmsg\(\d+, \[.*\], (\d+), [\w|]+\)")
 """Length of the message array of a ``sendmmsg`` call."""
 
 
+NETLINK_PAYLOAD = re.compile(
+    r"^(sendto\(\d+, )\[?\{nlmsg_len=.*[\]}](, \d+, [\w|]+, \{sa_family=AF_NETLINK, [^{}]*\}, \d+\) += .+)$"
+)
+"""A message to the local kernel, which strace decodes, marking fields it is too short to hold."""
+
+
+ADDRESS_SORTING = {"127.0.0.1:0", "::1:0"}
+"""Where the C library connects a socket, sending nothing, to sort the addresses of ``localhost``."""
+
+
 def traced_calls(lines: list[str]) -> list[str]:
     """The system calls of a trace, rejoining each one another thread's output split.
 
@@ -191,7 +202,7 @@ def addressed(call: str) -> set[str]:
             abbreviated, undecoded, of an unexpected family, or missing.
     """
     # The trace redacts every payload to an empty string marked as shortened.
-    text = call.replace('""...', '""')
+    text = NETLINK_PAYLOAD.sub(r"\1\2", call.replace('""...', '""'))
     name = text.partition("(")[0]
     assert name in DESTINATIONS, ("network use the trace cannot attribute", call)
     assert "..." not in text, ("abbreviated trace", call)
@@ -207,7 +218,9 @@ def addressed(call: str) -> set[str]:
         elif destination.startswith("{sa_family=AF_INET"):
             address = ADDRESS.search(destination)
             assert address, ("unreadable destination", call)
-            hosts.add(f"{address[2]}:{address[1]}")
+            host = f"{address[2]}:{address[1]}"
+            if name != "connect" or host not in ADDRESS_SORTING:
+                hosts.add(host)
         else:
             # Only a connect may name no family: that dissolves an association.
             local = ("AF_UNIX", "AF_NETLINK", *(["AF_UNSPEC"] if name == "connect" else []))
@@ -265,13 +278,14 @@ def tracer() -> Generator[Tracer]:
         yield Tracer(Path(root, "trace"))
 
 
-def reached_only(trace: Tracer, url: str) -> None:
-    """Fail unless the traced tree connected to ``url`` and to nothing else.
+def reached_only(trace: Tracer, *urls: str) -> None:
+    """Fail unless the traced tree connected to every one of ``urls`` and to nothing else.
 
-    Requiring ``url`` itself keeps a tracer that saw nothing from passing.
+    Requiring each URL itself keeps a tracer that saw nothing from passing.
     """
     reached = trace.destinations()
-    assert reached == {urlsplit(url).netloc}, f"client connected to {sorted(reached)}, not {url}"
+    expected = {urlsplit(url).netloc for url in urls}
+    assert reached == expected, f"client connected to {sorted(reached)}, not {', '.join(urls)}"
 
 
 TCP_BYPASS = """
@@ -308,7 +322,17 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
 TRACED_WYRD = '{sa_family=AF_INET, sin_port=htons(7), sin_addr=inet_addr("127.0.0.1")}, 16'
 TRACED_OTHER = '{sa_family=AF_INET, sin_port=htons(9), sin_addr=inet_addr("127.0.0.1")}, 16'
 
+TRACED_NETLINK = "7 sendto(3, [{nlmsg_len=20, nlmsg_type=RTM_GETADDR}, {ifa_family=AF_UNSPEC, ...}], 20, 0, %s) = 20"
+"""An interface listing whose payload is abbreviated, awaiting its destination."""
+
 UNREADABLE = [
+    TRACED_NETLINK % "{sa_family=AF_INET, sin_port=htons(9), ...}, 16",
+    TRACED_NETLINK % "{sa_family=AF_NETLINK, ...}, 12",
+    TRACED_NETLINK % TRACED_OTHER,
+    # Port 0 is only harmless on loopback, and only when nothing is sent.
+    '7 connect(3, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("192.0.2.1")}, 16) = 0',
+    '7 sendto(3, ""..., 1, 0, {sa_family=AF_INET, sin_port=htons(0), '
+    'sin_addr=inet_addr("127.0.0.1")}, 16) = 1',
     "7 sendmmsg(3, [...], 2, 0) = 2",
     "7 sendmmsg(3, [{msg_hdr={msg_name=NULL, msg_namelen=0}, msg_len=1}], 2, 0) = 2",
     "7 sendmsg(3, {msg_name=0x7ffc0, msg_namelen=16}, 0) = 1",
@@ -334,7 +358,7 @@ UNREADABLE = [
     f"7 connect(3, {TRACED_WYRD} <unfinished ...>\n7 <... sendto resumed>) = 0",
     "7 <... connect resumed>) = 0",
 ]
-"""Trace entries that hide a destination, each of which must fail qualification."""
+"""Trace entries that hide or name another destination, each of which must fail qualification."""
 
 
 def traced_as(entries: str) -> None:
@@ -382,6 +406,8 @@ def bypass_is_caught() -> None:
                     raise AssertionError(f"{label} that bypasses the proxy was not caught")
     # The surrounding trace qualifies, split calls included, so only the entry can fail it.
     traced_as(f"7 connect(4, {TRACED_WYRD} <unfinished ...>\n7 <... connect resumed>) = 0")
+    traced_as(TRACED_NETLINK % "{sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12")
+    traced_as(f"7 connect(3, {TRACED_WYRD.replace('htons(7)', 'htons(0)')}) = 0")
     for entry in UNREADABLE:
         try:
             traced_as(entry)
@@ -392,16 +418,41 @@ def bypass_is_caught() -> None:
 
 
 def binary(name: str, version: str) -> str:
-    """Path of the installed CLI ``name``, which must report exactly ``version``."""
+    """Path of the installed CLI ``name``, which must succeed and report ``version`` first."""
     path = shutil.which(name)
     if path is None:
         sys.exit(f"test:gateway:coding-clients requires {name} {version} on PATH")
     found = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60)
-    if version not in found.stdout.split():
+    if found.returncode != 0 or found.stdout.split()[:1] != [version]:
         sys.exit(
-            f"test:gateway:coding-clients requires {name} {version}, found {found.stdout.strip()!r}"
+            f"test:gateway:coding-clients requires {name} {version}, "
+            f"found {found.stdout.strip()!r} with exit code {found.returncode}"
         )
     return path
+
+
+def wrong_version_is_refused() -> None:
+    """Prove ``binary`` accepts only a CLI that succeeds and reports the exact version first."""
+    with tempfile.TemporaryDirectory() as root:
+        cli = Path(root, "cli")
+        for reported, code, accepted in (
+            ("1.6.7", 0, True),
+            ("1.6.7 (Some CLI)", 0, True),
+            ("1.6.7", 1, False),
+            ("agy 1.6.8 previous 1.6.7", 0, False),
+            ("agy 1.6.8 previous 1.6.7", 1, False),
+            ("1.6.8 previous 1.6.7", 0, False),
+            ("", 0, False),
+        ):
+            cli.write_text(f"#!/bin/sh\necho '{reported}'\nexit {code}\n")
+            cli.chmod(0o755)
+            try:
+                binary(str(cli), "1.6.7")
+                found = True
+            except SystemExit:
+                found = False
+            assert found == accepted, (reported, code, found)
+    print("Wrong and failing CLI versions are refused", flush=True)
 
 
 def quota(server: WyrdTestServer, measure: str) -> Decimal:
@@ -1050,15 +1101,385 @@ class Codex(Client):
         return [item["text"] for item in items if item["type"] == "agent_message"][-1]
 
 
-CLIENTS: dict[str, type[Client]] = {client.NAME: client for client in (Claude, Codex)}
+# Antigravity
+
+ANTIGRAVITY = "1.6.7"
+ANTIGRAVITY_MODEL: ModelRef = {"deployment": "gemini", "model": "gemini-3.5-flash"}
+ANTIGRAVITY_SELECTOR = "gemini-api://gemini/gemini-3.5-flash"
+"""The model setting that makes this version address ``gemini/gemini-3.5-flash``."""
+ANTIGRAVITY_TELEMETRY = "play.googleapis.com:443"
+"""Usage reporting this version has no headless setting to stop. The observer denies it."""
+
+
+@dataclass
+class GeminiTurn:
+    """One supplier answer: the part ``reply`` makes of the request, and its reported usage."""
+
+    reply: Callable[[dict[str, Any]], dict[str, Any]]
+    prompt: int
+    output: int
+    cached: int | None = None
+    """Cached part of ``prompt``, or ``None`` to leave the counter out."""
+
+    def metadata(self) -> dict[str, int]:
+        """The usage as Gemini reports it."""
+        cached = {} if self.cached is None else {"cachedContentTokenCount": self.cached}
+        total = self.prompt + self.output
+        return {
+            "promptTokenCount": self.prompt,
+            "candidatesTokenCount": self.output,
+            "totalTokenCount": total,
+            **cached,
+        }
+
+    def usage(self) -> dict[str, int]:
+        """The usage as Wyrd records it, which leaves out an empty part of a total."""
+        cached = {} if not self.cached else {"cache_read_input_tokens": self.cached}
+        return {"input_tokens": self.prompt, "output_tokens": self.output, **cached}
+
+
+@dataclass
+class GeminiSupplier:
+    """Controlled GenerateContent supplier for one Antigravity session.
+
+    ``turns`` answers each request in order; a failed expectation is kept in
+    ``failures`` and refused, so a client retry can never hide it.
+    """
+
+    turns: list[GeminiTurn]
+    received: Receiver = field(default_factory=lambda: Receiver(""))
+    failures: list[str] = field(default_factory=list)
+    streaming: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+
+    def answer(self, delivery: Delivery) -> tuple[GeminiTurn, dict[str, Any]]:
+        """The turn answering ``delivery`` and the part it replies with."""
+        index = len(self.received.deliveries)
+        self.received.record(delivery)
+        model = ANTIGRAVITY_MODEL["model"]
+        assert delivery.path == f"/v1beta/models/{model}:streamGenerateContent?alt=sse", (
+            delivery.path
+        )
+        assert index < len(self.turns), f"unexpected request {index + 1}"
+        return self.turns[index], self.turns[index].reply(delivery.body)
+
+    def handler(self) -> type[BaseHTTPRequestHandler]:
+        """The HTTP handler serving this session."""
+        supplier = self
+
+        class GenerateContent(BaseHTTPRequestHandler):
+            def event(self, part: dict[str, Any], **final: Any) -> None:
+                candidate = {"content": {"role": "model", "parts": [part]}, "index": 0}
+                if final:
+                    candidate["finishReason"] = "STOP"
+                data = {
+                    "candidates": [candidate],
+                    "modelVersion": ANTIGRAVITY_MODEL["model"],
+                    **final,
+                }
+                self.wfile.write(f"data: {json.dumps(data)}\r\n\r\n".encode())
+                self.wfile.flush()
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                try:
+                    turn, part = supplier.answer(Delivery(self.path, headers, body))
+                except (AssertionError, KeyError) as error:
+                    supplier.failures.append(repr(error))
+                    self.send_error(400)
+                    return
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                if part.get("text") == UNFINISHED:
+                    self.event(part)
+                    supplier.streaming.set()
+                    self.connection.settimeout(60)
+                    if self.connection.recv(1) == b"":
+                        supplier.closed.set()
+                    return
+                self.event(part, usageMetadata=turn.metadata())
+
+            def log_message(self, format: str, *args: Any) -> None:
+                del format, args
+
+        return GenerateContent
+
+
+def signed_call(name: str, args: dict[str, str]) -> dict[str, Any]:
+    """A call of the local tool ``name`` with an unpredictable ID and opaque signature."""
+    return {
+        "functionCall": {"id": f"{name}-{uuid4().hex}", "name": name, "args": args},
+        "thoughtSignature": base64.b64encode(uuid4().bytes).decode(),
+    }
+
+
+def signed_output(body: dict[str, Any], call: dict[str, Any]) -> str:
+    """Output of ``call``, which ``body`` must replay exactly, signature included.
+
+    Raises:
+        AssertionError: when the call is missing or altered, or the next part is
+            not its one successful result.
+    """
+    parts = [part for content in body["contents"] for part in content["parts"]]
+    assert parts.count(call) == 1, ("the signed call was not replayed", call, parts)
+    result = parts[parts.index(call) + 1].get("functionResponse", {})
+    expected = {name: call["functionCall"][name] for name in ("id", "name")}
+    assert {name: result.get(name) for name in expected} == expected, result
+    assert result["response"].keys() == {"output"}, result
+    return result["response"]["output"]
+
+
+def antigravity_command(path: str, prompt: str) -> list[str]:
+    """A headless Antigravity run that may edit files in its project."""
+    return [
+        path, "--no-server", "--mode", "accept-edits",
+        "--print-timeout", "90s",
+        "--model", ANTIGRAVITY_SELECTOR,
+        "--output-format", "stream-json",
+        "--print", prompt,
+    ]  # fmt: skip
+
+
+def antigravity_env(home: Path, seen: Observed, url: str, key: str) -> dict[str, str]:
+    """Write Antigravity's settings into ``home``; its environment for calling ``url`` with ``key``."""
+    settings = home / ".gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    models = [{"label": "WyrdFlash", "modelName": ANTIGRAVITY_SELECTOR}]
+    settings.write_text(
+        json.dumps({"modelProvider": "gemini", "customModelsConfig": {"customModels": models}})
+    )
+    return {
+        **isolated(home, seen),
+        "GOOGLE_GEMINI_BASE_URL": url,
+        "GEMINI_API_KEY": key,
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+    }
+
+
+@contextmanager
+def antigravity_gateway(supplier: GeminiSupplier) -> Generator[tuple[WyrdTestServer, str]]:
+    """A server whose Gemini deployment reaches ``supplier``, and a workload's Wyrd key."""
+    os.environ["WYRD_TEST_GATEWAY_PROVIDER_KEY"] = PROVIDER_KEY
+    with (
+        serve(supplier.handler()) as url,
+        WyrdTestServer(provider_base_url=url, mutate_env=False) as server,
+    ):
+        deploy(server, "gemini")
+        govern(server, ANTIGRAVITY_MODEL)
+        yield server, server.bootstrap_service(["workload"], name="antigravity")
+
+
+def antigravity_denied(seen: Observed) -> None:
+    """Report the attempts to leave Wyrd that were denied, which may only be usage reporting."""
+    print("Antigravity was denied", seen.denied, flush=True)
+    assert set(seen.denied) <= {ANTIGRAVITY_TELEMETRY}, seen.denied
+
+
+def antigravity_turns(
+    project: Path, secret: str, done: str, *, summarize: bool
+) -> list[GeminiTurn]:
+    """Read ``input.txt``, write its value to ``output.txt`` and answer ``done``.
+
+    The client's read result must hold exactly ``secret`` before the supplier
+    uses it. With ``summarize`` the first usage nearly fills the context, so the
+    client must ask for a summary, and must then carry that whole summary, value
+    included, in one part. Without it, every earlier signed part must still be
+    there at the end.
+    """
+    summarized = f"<summary>summary-{uuid4().hex}: input.txt holds {secret}.</summary>"
+    read_call = signed_call("read_file", {"Path": str(project / "input.txt")})
+    write_calls: list[dict[str, Any]] = []
+
+    def holds_value(body: dict[str, Any]) -> None:
+        output = signed_output(body, read_call)
+        assert secret in output.splitlines(), ("the read did not return the value", output)
+
+    def carries_summary(body: dict[str, Any]) -> None:
+        texts = [part.get("text", "") for content in body["contents"] for part in content["parts"]]
+        assert any(summarized in text for text in texts), ("the summary was not carried", texts)
+
+    def read(body: dict[str, Any]) -> dict[str, Any]:
+        assert secret not in json.dumps(body), "the prompt already holds the value"
+        return read_call
+
+    def summary(body: dict[str, Any]) -> dict[str, Any]:
+        holds_value(body)
+        request = json.dumps(body["contents"][-1]).lower()
+        assert "summary" in request and "do not call any tools" in request, request
+        return {"text": summarized}
+
+    def write(body: dict[str, Any]) -> dict[str, Any]:
+        if summarize:
+            carries_summary(body)
+            read_id = read_call["functionCall"]["id"]
+            assert read_id not in json.dumps(body["contents"]), "nothing was reduced"
+        else:
+            holds_value(body)
+        output = {"Path": str(project / "output.txt"), "Content": secret}
+        write_calls.append(signed_call("write_file", output))
+        return write_calls[-1]
+
+    def finish(body: dict[str, Any]) -> dict[str, Any]:
+        [write_call] = write_calls
+        signed_output(body, write_call)
+        if summarize:
+            carries_summary(body)
+        else:
+            holds_value(body)
+        assert (project / "output.txt").read_text() == secret
+        return {"text": done}
+
+    return [
+        GeminiTurn(read, 980_000 if summarize else 1_000, 20),
+        *([GeminiTurn(summary, 950, 30, cached=900)] if summarize else []),
+        GeminiTurn(write, 40, 8, cached=0),
+        GeminiTurn(finish, 60, 4, cached=30),
+    ]
+
+
+def antigravity_session(path: str, *, summarize: bool) -> None:
+    """Copy a secret between files, with every call relayed intact and accounted."""
+    secret, done = (f"{name}-{uuid4().hex}" for name in ("value", "done"))
+    with tempfile.TemporaryDirectory() as root:
+        home, project = Path(root, "home"), Path(root, "project")
+        home.mkdir()
+        project.mkdir()
+        (project / "input.txt").write_text(secret)
+        turns = antigravity_turns(project, secret, done, summarize=summarize)
+        supplier = GeminiSupplier(turns)
+        with (
+            antigravity_gateway(supplier) as (server, key),
+            observer(server) as seen,
+            tracer() as trace,
+        ):
+            before = Gateway(client_of(server)).status()["recording"]
+            prompt = "Copy input.txt to output.txt with your file tools, then say you are done."
+            run = subprocess.run(
+                trace.command(antigravity_command(path, prompt)),
+                cwd=project,
+                env=antigravity_env(home, seen, seen.url, key),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert not supplier.failures, (supplier.failures, run.stdout[-4000:])
+            assert run.returncode == 0, (run.stdout[-4000:], run.stderr[-2000:])
+            result = json.loads(run.stdout.splitlines()[-1])["result"]
+            assert (result["status"], result["response"].strip()) == ("SUCCESS", done), result
+            assert (project / "output.txt").read_text() == secret
+            received = supplier.received.deliveries
+            assert len(received) == len(turns), len(received)
+            assert_upstream_credentials(supplier.received, "x-goog-api-key", PROVIDER_KEY, key)
+
+            antigravity_denied(seen)
+            reached_only(trace, seen.url)
+            assert len(seen.requests) == len(received), [sent.path for sent in seen.requests]
+            for sent, arrived in zip(seen.requests, received, strict=True):
+                address = "gemini/gemini-3.5-flash"
+                assert sent.path == f"/v1beta/models/{address}:streamGenerateContent?alt=sse"
+                assert arrived.body == sent.body
+
+            rows = settled(server, key, len(turns))
+            for row, turn in zip(rows, turns, strict=True):
+                assert (row["deployment"], row["model"]) == ("gemini", "gemini-3.5-flash"), row
+                assert row["ingress_dialect"] == "gemini_generate_content", row
+                assert (row["outcome"], row["attempt_count"]) == ("succeeded", 1), row
+                recorded = {u["dimension"]: int(u["quantity"]) for u in row["usage"]}
+                assert recorded == turn.usage(), row
+                assert Decimal(row["cost"]) == cost(turn.usage()), row
+            assert quota(server, "spend") == sum(cost(turn.usage()) for turn in turns)
+            assert quota(server, "concurrent_calls") == 0
+            after = Gateway(client_of(server)).status()["recording"]
+            assert after["staged"] - before["staged"] == len(turns), (before, after)
+            assert after["dropped"] == before["dropped"], after
+    steps = "read, summarized, wrote" if summarize else "read, wrote with its full signed history"
+    print(f"Antigravity {steps} and answered through Wyrd", flush=True)
+
+
+def antigravity_cancellation(path: str) -> None:
+    """Interrupt an active stream, which must close upstream and settle once."""
+    supplier = GeminiSupplier([GeminiTurn(lambda _: {"text": UNFINISHED}, 0, 0)])
+    with (
+        tempfile.TemporaryDirectory() as root,
+        antigravity_gateway(supplier) as (server, key),
+        observer(server) as seen,
+        tracer() as trace,
+    ):
+        home, project = Path(root, "home"), Path(root, "project")
+        home.mkdir()
+        project.mkdir()
+        before = Gateway(client_of(server)).status()["recording"]
+        with subprocess.Popen(
+            trace.command(antigravity_command(path, "Answer at length.")),
+            cwd=project,
+            # Straight to Wyrd, so the disconnect it sees is the client's own.
+            env=antigravity_env(home, seen, server.base_url, key),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as client:
+            watchdog = threading.Timer(60, client.kill)
+            watchdog.start()
+            try:
+                assert client.stdout is not None
+                shown = any(UNFINISHED in line for line in client.stdout)
+                assert shown, ("the client never showed the stream", supplier.failures)
+                assert supplier.streaming.is_set() and not supplier.closed.is_set()
+                assert quota(server, "concurrent_calls") == 1
+                client.send_signal(signal.SIGINT)
+                assert supplier.closed.wait(30), "the upstream connection stayed open"
+                client.stdout.read()
+                print("Interrupted Antigravity exited", client.wait(), flush=True)
+            finally:
+                watchdog.cancel()
+                client.kill()
+
+        [row] = settled(server, key, 1)
+        assert (row["outcome"], row["attempt_count"]) == ("cancelled", 1), row
+        assert row["usage"] is None and row["cost"] is None, row
+        assert quota(server, "concurrent_calls") == 0
+        assert quota(server, "spend") == 0
+        after = Gateway(client_of(server)).status()["recording"]
+        assert after["staged"] - before["staged"] == 1, (before, after)
+        assert not supplier.failures, supplier.failures
+        assert len(supplier.received.deliveries) == 1, "the call was replayed"
+        antigravity_denied(seen)
+        assert not seen.requests, [sent.path for sent in seen.requests]
+        # The observer is only the proxy here, reached for nothing but what it denied.
+        reached_only(trace, server.base_url, *([seen.url] if seen.denied else []))
+    print("Interrupting Antigravity closed the upstream stream and settled once", flush=True)
+
+
+def antigravity() -> None:
+    """Antigravity over native GenerateContent."""
+    path = binary("agy", ANTIGRAVITY)
+    antigravity_session(path, summarize=False)
+    antigravity_session(path, summarize=True)
+    antigravity_cancellation(path)
+
+
+def qualify(kind: type[Client]) -> None:
+    """Run the session and the cancellation of one ``Client``."""
+    path = binary(kind.NAME, kind.VERSION)
+    session(kind, path)
+    cancellation(kind, path)
+
+
+CLIENTS: dict[str, Callable[[], None]] = {
+    "claude": lambda: qualify(Claude),
+    "codex": lambda: qualify(Codex),
+    "antigravity": antigravity,
+}
 
 
 if __name__ == "__main__":
     selected = sys.argv[1:]
     if not selected or not set(selected) <= CLIENTS.keys():
         sys.exit(f"usage: {sys.argv[0]} {{{','.join(CLIENTS)}}}...")
+    wrong_version_is_refused()
     bypass_is_caught()
-    for client in (CLIENTS[name] for name in selected):
-        path = binary(client.NAME, client.VERSION)
-        session(client, path)
-        cancellation(client, path)
+    for name in selected:
+        CLIENTS[name]()

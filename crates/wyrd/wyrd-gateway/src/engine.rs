@@ -1241,10 +1241,21 @@ mod tests {
         }
     }
 
-    /// Runs `operation` for `dep-a1/a` against `snap`.
+    /// Plans `operation` for `dep-a1/a` over `snap` with its fallbacks.
     ///
     /// # Panics
     /// Panics when the static address is invalid.
+    fn plan(snap: &GatewayTenantSnapshot, operation: GatewayOperation) -> CallPlan {
+        CallPlan::new(
+            snap,
+            GatewayCallId::from_uuid(uuid::Uuid::from_u128(7_u128 << 76)),
+            operation,
+            ModelRef::from_projection("dep-a1/a").expect("model"),
+            None,
+        )
+    }
+
+    /// Runs `operation` for `dep-a1/a` against `snap`.
     async fn run(
         engine: &GatewayEngine,
         snap: &GatewayTenantSnapshot,
@@ -1252,19 +1263,22 @@ mod tests {
         deadline: Duration,
         cancel: &CancellationToken,
     ) -> CallExecution {
-        let call = GatewayCallId::from_uuid(uuid::Uuid::from_u128(7_u128 << 76));
-        let plan = CallPlan::new(
-            snap,
-            call,
-            operation,
-            ModelRef::from_projection("dep-a1/a").expect("model"),
-            None,
-        );
+        run_plan(engine, snap, &plan(snap, operation), deadline, cancel).await
+    }
+
+    /// Runs `plan` against `snap`.
+    async fn run_plan(
+        engine: &GatewayEngine,
+        snap: &GatewayTenantSnapshot,
+        plan: &CallPlan,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> CallExecution {
         engine
             .execute(CallInput {
                 tenant: DataTenantId::SYSTEM_OWNER,
                 snapshot: snap,
-                plan: &plan,
+                plan,
                 body: &RequestJson::from(json!({})),
                 ingress: IngressDialect::OpenAi,
                 batch: None,
@@ -1402,6 +1416,55 @@ mod tests {
             [("dep-a1".to_owned(), GatewayCallOutcome::Succeeded, true)],
             "every deployment cooling is still attempted in plan order"
         );
+    }
+
+    /// A throttled call spends one deadline across its fallbacks, while a
+    /// pinned call stays on its deployment: the throttle is its answer, and
+    /// neither a healthy sibling nor the pin's own cooldown moves the next one.
+    ///
+    /// # Panics
+    /// Panics when a fallback gets another deadline, or a pinned call reaches
+    /// another deployment or loses its refusal.
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_pin_never_moves_and_fallbacks_share_the_deadline() {
+        let throttled = || AttemptResult::Refused {
+            class: FailureClass::Upstream,
+            status: 429,
+            body: json!({"error": "slow down"}),
+            usage: AttemptUsage::default(),
+        };
+        let snap = snapshot();
+        let cancel = CancellationToken::new();
+        let limit = Duration::from_secs(5);
+        let mut pinned = plan(&snap, GatewayOperation::ChatCompletions);
+
+        let dispatch = playing(vec![Step::Park(throttled()), Step::Return(completed())]);
+        let engine = tripping_engine(Arc::clone(&dispatch));
+        let began = Instant::now();
+        let spent = Duration::from_secs(2);
+        let (moved, ()) = tokio::join!(run_plan(&engine, &snap, &pinned, limit, &cancel), async {
+            dispatch.entered().await;
+            tokio::time::advance(spent).await;
+            dispatch.release(1);
+        });
+        assert!(began.elapsed() >= spent, "the throttle took time");
+        assert_eq!(moved.outcome, GatewayCallOutcome::Succeeded);
+        assert_eq!(dispatch.seen(), ["dep-a1", "dep-a2"]);
+        assert_eq!(
+            dispatch.deadlines(),
+            [began + limit; 2],
+            "the retry keeps the call's deadline"
+        );
+
+        pinned.pin(&ProviderDeploymentName::new("dep-a1").expect("name"));
+        let dispatch = playing(vec![Step::Return(throttled()), Step::Return(throttled())]);
+        let engine = tripping_engine(Arc::clone(&dispatch));
+        for _ in 0..2 {
+            let execution = run_plan(&engine, &snap, &pinned, limit, &cancel).await;
+            assert_eq!(execution.outcome, GatewayCallOutcome::Failed);
+            assert_eq!(execution.refusal.map(|refusal| refusal.status), Some(429));
+        }
+        assert_eq!(dispatch.seen(), ["dep-a1", "dep-a1"]);
     }
 
     /// A credential failure never dispatches and falls through; non-idempotent

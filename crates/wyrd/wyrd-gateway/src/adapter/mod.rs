@@ -220,54 +220,63 @@ pub(crate) fn represent<'a>(
         ));
     }
     let provider = deployment.provider();
-    let wire = deployment
+    let accepted = deployment
         .adapter
         .serves(operation)
-        .then(|| provider.protocol(operation));
-    match (wire, ingress) {
-        (Some(Wire::OpenAi | Wire::OpenAiResponses), IngressDialect::OpenAi) => {
+        .then(|| provider.protocol(operation))
+        .filter(|wire| wire.dialects(operation).contains(&ingress.public()))
+        .filter(|_| !provider.refuses(ingress));
+    let Some(wire) = accepted else {
+        return Err(refused_dialect(ingress, operation, deployment));
+    };
+    let translated = ingress == IngressDialect::OpenAi;
+    match wire {
+        Wire::OpenAi | Wire::OpenAiResponses => {
             openai::check(operation, body)?;
             let model = openai::carries_model(operation).then_some(model);
             Ok(Target::Native(native(body, model)?))
         }
-        (Some(Wire::Jev), IngressDialect::Jev) if operation == GatewayOperation::SystemOne => {
+        Wire::Jev if translated => Ok(Target::JevChat(jev::chat_questions(&chat::view(body)?)?)),
+        Wire::Jev => {
             jev::check(body, model)?;
             Ok(Target::Jev)
         }
-        (Some(Wire::Jev), IngressDialect::OpenAi)
-            if operation == GatewayOperation::ChatCompletions =>
-        {
-            Ok(Target::JevChat(jev::chat_questions(&chat::view(body)?)?))
-        }
-        (Some(Wire::GoogleDecisions), IngressDialect::GeminiDecisions) => {
+        Wire::GoogleDecisions => {
             google::decisions::check(body, model)?;
             Ok(Target::Native(native(body, Some(model))?))
         }
-        (Some(Wire::Anthropic), IngressDialect::OpenAi) => {
+        Wire::Anthropic if translated => {
             anthropic::check(&chat::view(body)?, tool_stream)?;
             Ok(Target::Anthropic)
         }
-        (Some(Wire::Anthropic), IngressDialect::AnthropicMessages(_)) => {
-            Ok(Target::Native(native(body, Some(model))?))
-        }
-        (Some(Wire::Google), IngressDialect::OpenAi) => {
+        Wire::Anthropic => Ok(Target::Native(native(body, Some(model))?)),
+        Wire::Google if translated => {
             google::check(&chat::view(body)?)?;
             Ok(Target::Google)
         }
-        (
-            Some(Wire::Google),
-            IngressDialect::GeminiGenerateContent | IngressDialect::VertexGenerateContent,
-        ) if !provider.refuses(ingress) => Ok(Target::Native(native(body, None)?)),
-        (_, IngressDialect::OpenAi) => Err(unsupported_operation(operation, deployment)),
-        (_, dialect) => Err(UnsupportedRequest::new(
-            "body",
-            format!(
-                "a native {} request cannot be sent to the {} adapter",
-                dialect.name(),
-                deployment.provider_name()
-            ),
-        )),
+        Wire::Google => Ok(Target::Native(native(body, None)?)),
     }
+}
+
+/// The rejection of an `ingress` body that `deployment` does not accept for
+/// `operation`: the operation itself for the `OpenAI` dialect, whose routes
+/// reach every adapter, else the native body.
+fn refused_dialect(
+    ingress: IngressDialect,
+    operation: GatewayOperation,
+    deployment: &PreparedDeployment,
+) -> UnsupportedRequest {
+    if ingress == IngressDialect::OpenAi {
+        return unsupported_operation(operation, deployment);
+    }
+    UnsupportedRequest::new(
+        "body",
+        format!(
+            "a native {} request cannot be sent to the {} adapter",
+            ingress.name(),
+            deployment.provider_name()
+        ),
+    )
 }
 
 /// Checks that `operation` may answer as a stream.

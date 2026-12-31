@@ -71,6 +71,20 @@ impl IngressDialect {
         }
     }
 
+    /// Public dialect the body is written in; Gemini and Vertex bodies share
+    /// one.
+    pub(crate) const fn public(self) -> GatewayDialect {
+        match self {
+            Self::OpenAi => GatewayDialect::OpenAi,
+            Self::AnthropicMessages(_) => GatewayDialect::AnthropicMessages,
+            Self::GeminiGenerateContent | Self::VertexGenerateContent => {
+                GatewayDialect::GeminiGenerateContent
+            }
+            Self::Jev => GatewayDialect::JevSystemone,
+            Self::GeminiDecisions => GatewayDialect::GeminiDecisions,
+        }
+    }
+
     /// Name of the dialect in rejections.
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -124,6 +138,10 @@ pub(crate) enum Wire {
 impl Wire {
     /// Public dialects a deployment speaking this protocol for `operation`
     /// accepts it in, its translated `OpenAI` form first.
+    ///
+    /// The one owner of dialect eligibility: calls are admitted by it and
+    /// discovery lists it. The caller has decided that the deployment's
+    /// adapter serves `operation`.
     pub(crate) const fn dialects(self, operation: GatewayOperation) -> &'static [GatewayDialect] {
         match self {
             Self::Jev if matches!(operation, GatewayOperation::SystemOne) => {

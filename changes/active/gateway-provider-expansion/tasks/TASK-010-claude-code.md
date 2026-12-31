@@ -1,7 +1,7 @@
 ---
 id: TASK-010
 kind: implementation
-status: proposed
+status: review
 spec: SPEC-gateway-provider-expansion
 spec_revision: 1
 requirements: [REQ-005, REQ-008, REQ-009, REQ-010]
@@ -27,15 +27,53 @@ Do not forward arbitrary headers or change raw key scope.
    Anthropic SDK cases for this exact model on the query-free path. Check
    bounded buffered and streamed text, native errors and terminal usage.
    Verify the Messages path, unqualified ID and supplier-only auth.
+   *Evidence:* `native::anthropic_beta_query_sends_only_approved_options`
+   and `test_gateway_native_clients.py` pass, including the unchanged
+   supplier error. OpenAPI names the query and both headers.
 2. Check the actual version and supported beta/body pairs. Reject
    incompatible options before sending content. A receiver must refuse
    missing required headers. Observe cache markers and read/write usage
    without double charging. Include absent counters. Preserve supplier
    auth without passing caller credentials. The prototype lost betas.
+   *Evidence:* `betas_are_rebuilt_from_the_approved_list` and the native
+   journey pin the approved set, refusals and cache usage. The CLI supplier
+   refuses a missing version or beta. The client sends six betas, one more
+   than the experiment recorded (`thinking-display-updates-2026-08-18`).
+   Unknown betas are refused, so a newer client may need a new entry.
 3. Complete the common session below through Messages using Read and
    scoped local copy permission. A tool error with exit zero must fail.
+   *Evidence:* the lane passes with exactly four supplier requests: read,
+   client summary, copy and answer. Bodies match apart from the model ID.
+   Each has one recorded row with exact usage and cost, two without all
+   cache counters. A tool error, lost summary or retry fails it.
 4. Apply the cancellation check below to Claude Code. Confirm upstream
    closure and settlement even if the interrupted client exits zero.
+   *Evidence:* the interrupted client exits 0. The lane still observes
+   upstream EOF, one request, one `cancelled` row, one staged record and
+   released concurrency.
+
+Execution record, code at 459968fb53 on base ac4bfb164c. All commands exit 0:
+
+- `test:gateway:coding-clients claude`, which also names a missing or
+  2.1.300 binary and exits 1
+- `test:gateway:native:inner` 27/27 and `wyrd-server-gateway --lib` 110/110,
+  both under repository Postgres
+- `wyrd-gateway` and `wyrd-skald-providers` `--lib` 164/164
+- `py:test:gateway:native:inner` 9/9, `test:ingress:journey`,
+  `test:principals:integration`
+- Clippy with warnings denied on the affected crates and gateway test,
+  `fmt:check`, `lint:workspace:governance`, `check:deps`, `codegen:check`,
+  `py:lints`, `py:typecheck`, `docs:check`, `git diff --check`
+
+Baseline: no base run. The final candidate has no failure to compare. Two
+earlier failures were in new proof: a usage-order assertion, and direct
+connections to api.anthropic.com. The lane now sets, and the docs publish,
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and any other destination fails.
+
+Limits: the supplier is controlled, never live Anthropic. Only headless
+`--bare --print` is proven. Other destinations are seen through the client's
+proxy settings, so a socket that ignores them would be missed. Settings are
+in the existing gateway page.
 
 ## Common session proof for phase 7
 

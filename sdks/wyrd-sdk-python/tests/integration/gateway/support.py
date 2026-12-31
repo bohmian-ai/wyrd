@@ -11,6 +11,7 @@ import base64
 import json
 from typing import Any, Literal
 
+import openai
 from wyrd.bifrost import Bifrost
 from wyrd.gateway_admin import Gateway, ProviderAdapter, ProviderAuth, ProviderDeployment
 from wyrd.testing import WyrdTestServer, cli
@@ -87,6 +88,21 @@ def deploy(
 def access_token(server: WyrdTestServer, api_key: str) -> str:
     """A Wyrd access token for ``api_key``, from the public client the way a third-party caller gets one."""
     return client_of(server, api_key).access_token()
+
+
+def capabilities(client: openai.OpenAI, token: str, **query: str | int) -> dict[str, Any]:
+    """One page of ``GET /v1/gateway/capabilities``, read by a stock OpenAI client.
+
+    The page is a Wyrd API read, so ``token`` travels as the Wyrd access token
+    beside the client's own ``Authorization`` header.
+    """
+    page = client.get(
+        "/gateway/capabilities",
+        cast_to=object,
+        options={"headers": {"X-Wyrd-Access-Token": f"Bearer {token}"}, "params": query},
+    )
+    assert isinstance(page, dict)
+    return page
 
 
 def subject(token: str) -> str:

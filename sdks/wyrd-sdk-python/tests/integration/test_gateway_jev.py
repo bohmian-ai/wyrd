@@ -46,6 +46,7 @@ from wyrd.verify import (
 )
 
 from ..upstream import Delivery, Receiver
+from .gateway.support import capabilities
 from .support import client_of
 
 pytestmark = pytest.mark.integration
@@ -405,12 +406,15 @@ def post(server: WyrdTestServer, route: str, body: dict[str, Any]) -> httpx.Resp
     )
 
 
-def test_native_systemone_answers_relay_intact(jev: tuple[WyrdTestServer, Receiver]) -> None:
+@pytest.mark.parametrize("model", ["jev-latest", "jev-1.16.0"])
+def test_native_systemone_answers_relay_intact(
+    jev: tuple[WyrdTestServer, Receiver], model: str
+) -> None:
     server, upstream = jev
     asked = len(upstream.deliveries)
-    body = {"model": "jev-latest", "state": "Thanks!", "questions": QUESTIONS}
+    body = {"model": model, "state": "Thanks!", "questions": QUESTIONS}
 
-    reply = post(server, "/v1/systemone", {**body, "model": "jev/jev-latest"})
+    reply = post(server, "/v1/systemone", {**body, "model": f"jev/{model}"})
 
     assert (reply.status_code, reply.json()) == (200, answer(0.93, "polite"))
     (delivery,) = upstream.deliveries[asked:]
@@ -456,15 +460,16 @@ def chat(state: str) -> list[ChatCompletionMessageParam]:
     ]
 
 
+@pytest.mark.parametrize("model", ["jev-latest", "jev-1.16.0"])
 def test_chat_completions_pass_typed_jev_requests_through(
-    jev: tuple[WyrdTestServer, Receiver],
+    jev: tuple[WyrdTestServer, Receiver], model: str
 ) -> None:
     server, upstream = jev
     asked = len(upstream.deliveries)
     client = openai_client(server)
     state = 'He said "thanks".\nAnything else?'
 
-    completion = client.chat.completions.create(model="jev/jev-latest", messages=chat(state))
+    completion = client.chat.completions.create(model=f"jev/{model}", messages=chat(state))
 
     content = completion.choices[0].message.content
     assert content is not None
@@ -478,17 +483,47 @@ def test_chat_completions_pass_typed_jev_requests_through(
     (delivery,) = upstream.deliveries[asked:]
     assert (delivery.path, delivery.body) == (
         "/v1/systemone",
-        {"model": "jev-latest", "state": state, "questions": QUESTIONS},
+        {"model": model, "state": state, "questions": QUESTIONS},
     )
     assert delivery.headers["authorization"] == f"Bearer {JEV_KEY}"
 
     with pytest.raises(openai.BadRequestError) as raised:
         client.chat.completions.create(
-            model="jev/jev-latest",
+            model=f"jev/{model}",
             messages=[{"role": "user", "content": "Is this reply helpful?"}],
         )
     assert raised.value.code == "WYRD_GATEWAY_400_INVALID_REQUEST"
-    assert len(upstream.deliveries) == asked + 1, "ordinary chat never reaches Jev"
+    with pytest.raises(openai.BadRequestError) as streamed:
+        client.chat.completions.create(model=f"jev/{model}", messages=chat(state), stream=True)
+    assert (streamed.value.code, streamed.value.param) == (
+        "WYRD_GATEWAY_400_INVALID_REQUEST",
+        "stream",
+    )
+    assert len(upstream.deliveries) == asked + 1, "ordinary and streamed chat never reach Jev"
+
+
+def test_jev_discovery_lists_only_keyed_questions(jev: tuple[WyrdTestServer, Receiver]) -> None:
+    server, upstream = jev
+    asked = len(upstream.deliveries)
+    client, token = openai_client(server), server.access_token()
+
+    assert capabilities(client, token) == {"items": []}, "an open deployment has no inventory"
+    [pinned] = capabilities(client, token, model="jev/jev-1.16.0")["items"]
+    [alias] = capabilities(client, token, model="jev/jev-latest")["items"]
+
+    assert (pinned["supplier"], pinned["revision"], alias["revision"]) == (
+        "jev",
+        "jev-1.16.0",
+        None,
+    )
+    for item, verified in ((pinned, [{"features": ["keyed_questions"]}]), (alias, [])):
+        assert [
+            (entry["dialect"], entry["operation"], entry["verified"])
+            for entry in item["operations"]
+        ] == [("openai", "chat_completions", verified), ("jev_systemone", "system_one", verified)]
+        for entry in item["operations"]:
+            assert ["streaming"] in [refusal["features"] for refusal in entry["refused"]]
+    assert upstream.deliveries[asked:] == [], "discovery never contacts Jev"
 
 
 def test_jev_refusals_relay_like_other_providers(jev: tuple[WyrdTestServer, Receiver]) -> None:

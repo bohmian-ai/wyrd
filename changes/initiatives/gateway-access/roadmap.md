@@ -12,14 +12,14 @@ the standard path for customers with keys.
 
 **Four specs.** Each can span several implementation tasks and PRs. The
 numbers identify the changes. Before implementing provider expansion or
-managed inference, verify the [module ownership](../../active/gateway-architecture/design/notes.md#how-to-verify-the-separation),
+managed inference, verify the [module ownership](../../completed/2026/gateway-architecture.md#gateway-source-layout),
 static dispatch, file limits and unchanged caller behavior together on
 the integrated gateway. Specs 2 and 3 can then proceed in parallel.
 Python helpers and supplier qualification remain independent.
 
 | Spec | Outcome and acceptance | Design status |
 |---|---|---|
-| 1. [Gateway architecture](../../active/gateway-architecture/design/notes.md) | Establish [one integration pattern for any provider](../../active/gateway-architecture/design/notes.md#how-to-add-a-provider). Reuse protocols, isolate differences and support distinct wire formats through the same gateway. Split oversized modules and use direct dispatch while preserving behavior. | TASK-001 through TASK-003 merged under revision 2. [Revision 3](../../active/gateway-architecture/spec.md) approved. [TASK-005 through TASK-007](../../active/gateway-architecture/tasks/TASK-005-provider-bindings.md) proposed for the remaining work. |
+| 1. [Gateway architecture](../../completed/2026/gateway-architecture.md) | Establish [one integration pattern for any provider](../../completed/2026/gateway-architecture.md#how-to-add-a-provider). Reuse protocols, isolate differences and support distinct wire formats through the same gateway. Split oversized modules and use direct dispatch while preserving behavior. | **Completed** on `5357662e60` (PRs #356–#361, `SPEC-gateway-architecture` revision 3). |
 | 2. [Gateway provider expansion](design.md#provider-coverage) | Ship Grok, DeepSeek, Mistral and Meta Muse alongside existing providers. Verify [discovery](design.md#p0-provider-capabilities), [streamed tool calls and results](design.md#first-compatibility-journey), [structured outputs, reasoning, stateless Responses and coding clients](design.md#p0-tool-calling-and-client-compatibility). | Scope agreed. Finalize the change design before specification. |
 | 3. [Managed inference and billing](../../active/managed-inference-billing/design/notes.md) | Fund a workspace once. Grant access without provisioning keys at signup. Apply tier fees, scheduled prices, accurate cache charges, separate traffic limits, overage recovery and financial stops. | Finalized. Prove the first purchase, authorized call, debit and recovery on an existing provider. |
 | 4. [Python SDK helpers](design.md#python-client-helpers) | Construct native sync and async OpenAI, Anthropic and Gemini clients from a login or attributed state. Keep dependencies optional and preserve provider options, authentication and renewal. | Scope agreed. Finalize the design independently using existing BYOK deployments. |

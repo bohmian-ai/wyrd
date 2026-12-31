@@ -102,8 +102,9 @@ Reuse TASK-001 evidence for unchanged variants. Recheck affected paths.
 
 ## Execution record
 
-All commands ran at a4a486e9182575a2bcda6dbd281c564248858b40 on Linux x86_64.
-The commit holding this record changes only this file. `PG "<cmd>"` means
+P1 to P10 ran at a4a486e9182575a2bcda6dbd281c564248858b40 and R1 to R4 at
+c38cbd78e935050fb5ec9ad9d7d13afe466d671b, on Linux x86_64. The commits holding
+this record change only this file. `PG "<cmd>"` means
 `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && <cmd>"`.
 P4 and P5 also set `WYRD_TEST_GATEWAY_PROVIDER_KEY=sk-native-upstream`, as
 `test:gateway:native:inner` does. `J` means
@@ -121,8 +122,18 @@ P4 and P5 also set `WYRD_TEST_GATEWAY_PROVIDER_KEY=sk-native-upstream`, as
 | P8 | `mise run fmt:check`; `mise run lint:workspace:governance` | pass; OK (manifests=74, changed_rs=10, ceiling=2500) |
 | P9 | `RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links"` with `mise exec -- cargo doc --locked -p wyrd-gateway --no-deps --document-private-items` | pass; one private-link warning in unchanged `request.rs` |
 | P10 | `mise exec -- git diff --check cd3919dcba HEAD` | clean |
+| R1 | `mise run dev:test -- wyrd-gateway 'all()'` | 91 passed, 0 skipped |
+| R2 | `mise exec -- cargo clippy --locked -p wyrd-gateway --lib --tests -- -D warnings` | pass |
+| R3 | `mise run fmt:check`; `mise run lint:workspace:governance` | pass; OK (manifests=74, changed_rs=10, ceiling=2500) |
+| R4 | the P9 command; the P10 command | pass with the same warning; clean |
 
-`adapter/tests.rs` went from 4,967 to 4,966 lines. No Python file, manifest or
+R1 to R4 cover the first review repair: an exact delivery count per attempt in
+the shared-conversion case, Responses fixtures on `Wire::OpenAiResponses`, and
+the buffered-reply variation text. From a4a486e918 to c38cbd78e9 the crates
+change only test code and one module comment, so P2, P4, P5, P6, P7 and the
+`wyrd-server-gateway` part of P1 and P3 are reused.
+
+`adapter/tests.rs` is 4,967 lines, as at base. No Python file, manifest or
 generated contract changed, so Python static checks and `check:workspace-hack`
 did not apply.
 

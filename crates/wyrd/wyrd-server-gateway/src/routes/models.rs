@@ -6,7 +6,7 @@
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
@@ -578,12 +578,13 @@ mod pg_tests {
         assert_eq!(opened(), [true, true]);
     }
 
-    /// The snapshot load a cold page waits on reads each of its tables by an
-    /// index, in index order, however many rows other tenants hold.
+    /// The snapshot load a cold page waits on makes every one of its table
+    /// reads, the three of the tenant's policies included, by an index and in
+    /// index order, however many rows other tenants hold.
     ///
     /// # Panics
     /// Panics when the fixture fails, the load is not captured, or its plan
-    /// scans a table or sorts.
+    /// scans a table, sorts, or omits a read.
     #[tokio::test]
     async fn gateway_capabilities_cold_load_uses_indexes() {
         let capture = StatementCapture::installed(&["gateway_capabilities"]);
@@ -612,9 +613,15 @@ mod pg_tests {
                     .expect("rows seed");
             }
         }
+        // A tenant holds one policy row, so only more tenants grow that table.
         sqlx::raw_sql(
-            "ANALYZE wyrd.gateway_provider_credentials; ANALYZE wyrd.gateway_provider_deployments;
-             ANALYZE wyrd.gateway_model_pricing",
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT gen_random_uuid(), 'policy-' || g, 'policy-' || g, 'active'
+               FROM generate_series(1, 20000) AS g;
+             INSERT INTO wyrd.gateway_policies (data_tenant_id, fallback, governance, capture)
+             SELECT data_tenant_id, '{}', '{}', '{}' FROM platform.tenants;
+             ANALYZE wyrd.gateway_provider_credentials; ANALYZE wyrd.gateway_provider_deployments;
+             ANALYZE wyrd.gateway_model_pricing; ANALYZE wyrd.gateway_policies",
         )
         .execute(&superuser)
         .await
@@ -633,26 +640,21 @@ mod pg_tests {
                 .await
                 .expect("load explains");
         let mut nodes = vec![&plan[0]["Plan"]];
-        let mut indexed = BTreeSet::new();
+        let mut reads = BTreeMap::new();
         while let Some(node) = nodes.pop() {
             let kind = node["Node Type"].as_str().unwrap_or_default();
-            let table = node["Relation Name"].as_str().unwrap_or_default();
             assert!(!kind.contains("Sort"), "the load sorts: {plan}");
-            if [
-                "gateway_provider_credentials",
-                "gateway_provider_deployments",
-                "gateway_model_pricing",
-            ]
-            .contains(&table)
-            {
-                assert!(
-                    kind.starts_with("Index"),
-                    "{table} is read by {kind}: {plan}"
-                );
-                indexed.insert(table);
+            if let Some(table) = node["Relation Name"].as_str() {
+                *reads.entry((table, kind)).or_insert(0) += 1;
             }
             nodes.extend(node["Plans"].as_array().into_iter().flatten());
         }
-        assert_eq!(indexed.len(), 3, "every growing table is explained: {plan}");
+        let expected = BTreeMap::from([
+            (("gateway_model_pricing", "Index Scan"), 1),
+            (("gateway_policies", "Index Scan"), 3),
+            (("gateway_provider_credentials", "Index Scan"), 1),
+            (("gateway_provider_deployments", "Index Scan"), 1),
+        ]);
+        assert_eq!(reads, expected, "{plan}");
     }
 }
